@@ -152,6 +152,7 @@ async fn handle_pair_create(
     let policy = PairingPolicy {
         source_id: req.source_id,
         planes: req.planes,
+        extension: req.extension,
     };
     let ttl = req.ttl_secs.map(Duration::from_secs);
     let label = req

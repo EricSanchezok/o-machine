@@ -4,7 +4,7 @@
 
 //! End-to-end integration tests for cloud-authoritative `Skill` storage, owner-pinned
 //! incremental GC, `SignalTopic::Skills`, `Zone 0B` / `Zone B0C` awareness, read-only Bot
-//! built-in (`read_skill`), `SyscallScope::Skills` write scoping, and `EXTENSION_ONLY` readonly auth.
+//! built-in (`read_skill`), `SyscallScope::Skills` write scoping, and least-privilege extension readonly auth.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -660,20 +660,21 @@ async fn skill_syscall_scope_grants_supervised_extension_write_without_opening_r
 }
 
 #[tokio::test]
-async fn skill_control_plane_auth_extension_only_and_zero_arc_cycles() -> TestResult {
+async fn skill_control_plane_auth_scoped_extension_and_zero_arc_cycles() -> TestResult {
     let h = TestHarness::new();
     let admin_tok = "tok-admin";
-    let ext_only_tok = "tok-remote-node";
+    let remote_ext_tok = "tok-remote-node";
     let local_ext_tok = "tok-local-ext";
     let data_only_tok = "tok-data-only";
 
     h.kernel
         .gateway()
         .set_memory_token(admin_tok, TokenPolicy::full(SourceId::new("cli:admin")?))?;
-    h.kernel.gateway().set_memory_token(
-        ext_only_tok,
-        TokenPolicy::extension_only(SourceId::new("node:mac-remote")?),
-    )?;
+    let mut remote_perms = ExtensionPermissions::minimal(ExtensionId::new("mac-remote")?);
+    remote_perms.upcalls.insert(UpcallKind::Capability);
+    h.kernel
+        .gateway()
+        .set_memory_token(remote_ext_tok, TokenPolicy::extension(remote_perms))?;
     h.kernel.gateway().set_memory_token(
         local_ext_tok,
         TokenPolicy::extension(ExtensionPermissions::minimal(ExtensionId::new("viewer")?)),
@@ -694,13 +695,13 @@ async fn skill_control_plane_auth_extension_only_and_zero_arc_cycles() -> TestRe
     let created: SkillRecord = serde_json::from_value(put_resp.payload["skill"].clone())?;
     assert_eq!(created.name, "aws-cdk");
 
-    // Generic `PlaneAccess::EXTENSION_ONLY` remote node: readonly metadata OK; writes & sensitive ops denied.
+    // Scoped remote extension without `SyscallScope::Skills`: readonly metadata OK; writes & sensitive ops denied.
     for (op, payload) in [
         ("skill.list", json!({})),
         ("skill.get", json!({ "name": "aws-cdk" })),
         ("status", json!({})),
     ] {
-        assert!(control_rpc(&h.kernel, ext_only_tok, op, payload).await.ok);
+        assert!(control_rpc(&h.kernel, remote_ext_tok, op, payload).await.ok);
     }
     for (op, payload) in [
         (
@@ -711,7 +712,7 @@ async fn skill_control_plane_auth_extension_only_and_zero_arc_cycles() -> TestRe
         ("config.get", json!({})),
         ("token.list", json!({})),
     ] {
-        let resp = control_rpc(&h.kernel, ext_only_tok, op, payload).await;
+        let resp = control_rpc(&h.kernel, remote_ext_tok, op, payload).await;
         assert!(!resp.ok && resp.payload["code"] == "unauthorized");
     }
 

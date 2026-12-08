@@ -25,9 +25,9 @@ use host::fs::write_bytes_atomic;
 
 pub use schema::{
     CONFIG_SCHEMA_VERSION, DEFAULT_BIND, DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL,
-    DaemonConfig, ExtensionsSection, ExternalExtensionTokenEntry, FileLoggingSection,
-    KernelSection, LogFormat, LogRotation, LoggingSection, OracleSection, ProviderEntry,
-    RateLimitSection, RouteEntry, ServerSection, SqliteSyncMode, StorageSection, WorkspaceSection,
+    DaemonConfig, ExtensionsSection, ExternalExtensionEntry, FileLoggingSection, KernelSection,
+    LogFormat, LogRotation, LoggingSection, OracleSection, ProviderEntry, RateLimitSection,
+    RouteEntry, ServerSection, SqliteSyncMode, StorageSection, WorkspaceSection,
 };
 
 /// Default configuration filename inside `<data-dir>`.
@@ -51,8 +51,8 @@ pub struct CliConfigOverrides {
     pub log_format: Option<LogFormat>,
     /// Override `[logging.file].enabled`.
     pub log_file_enabled: Option<bool>,
-    /// Additional or overriding external sidecar extension token files (`--extension-token-file`).
-    pub external_extension_tokens: Vec<ExternalExtensionTokenEntry>,
+    /// Additional or overriding external sidecar extensions (`--external-extension`).
+    pub external_extensions: Vec<ExternalExtensionEntry>,
 }
 
 impl DaemonConfig {
@@ -130,16 +130,16 @@ impl DaemonConfig {
         if let Some(enabled) = cli.log_file_enabled {
             self.logging.file.enabled = enabled;
         }
-        for entry in &cli.external_extension_tokens {
-            if let Some(existing) = self
-                .extensions
-                .external_tokens
-                .iter_mut()
-                .find(|e| e.source_id.trim() == entry.source_id.trim())
-            {
+        for entry in &cli.external_extensions {
+            if let Some(existing) = self.extensions.external.iter_mut().find(|e| {
+                (entry.manifest_file.is_some() && e.manifest_file == entry.manifest_file)
+                    || (entry.extension_id.is_some()
+                        && e.extension_id.as_deref().map(str::trim)
+                            == entry.extension_id.as_deref().map(str::trim))
+            }) {
                 existing.clone_from(entry);
             } else {
-                self.extensions.external_tokens.push(entry.clone());
+                self.extensions.external.push(entry.clone());
             }
         }
     }

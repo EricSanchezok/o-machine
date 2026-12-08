@@ -45,7 +45,7 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
         ))
         .await?;
 
-    let ext_source = proto::SourceId::new("node:browser")?;
+    let ext_source = proto::SourceId::new("ext:browser")?;
     let cap_open = encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_OPEN);
     let cap_snap = encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_SNAPSHOT);
     let cap_act = encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_ACT);

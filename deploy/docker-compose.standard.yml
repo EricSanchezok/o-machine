@@ -14,9 +14,10 @@
 # Security guarantees:
 #   - `workspace_token` is mounted strictly as a file secret (`/run/secrets/workspace_token`),
 #     never exposed in CLI arguments, environment variables, `ps`, or `docker inspect`.
-#   - `oms` registers `node:workspace` strictly with `PlaneAccess::EXTENSION_ONLY` after
+#   - `oms` reads `extensions/workspace/extension.toml` directly from the trusted host mount and
+#     binds `ext:workspace` strictly to `TokenPolicy::extension(ExtensionPermissions)` after
 #     first-boot peer pairing evaluation, so first-boot QR onboarding stays intact and the
-#     sidecar can never invoke privileged Control Plane or Data Plane operations.
+#     sidecar gets exact manifest-declared permissions (symmetric with host-supervised mode).
 
 services:
   oms:
@@ -24,8 +25,10 @@ services:
       - serve
       - --recovery-key-file
       - /run/handoff/recovery.key
-      - --extension-token-file
-      - node:workspace=/run/secrets/workspace_token
+      - --external-extension
+      - /etc/o-machine/manifests/workspace.toml=/run/secrets/workspace_token
+    volumes:
+      - ${OMS_WORKSPACE_MANIFEST_FILE:-../extensions/workspace/extension.toml}:/etc/o-machine/manifests/workspace.toml:ro
     secrets:
       - source: workspace_token
         target: workspace_token
@@ -51,7 +54,7 @@ services:
       - /run/secrets/workspace_token
       - --allow-insecure-http
       - --source
-      - node:workspace
+      - ext:workspace
       - --workdir
       - /workspace
     environment:

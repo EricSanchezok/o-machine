@@ -96,10 +96,10 @@ pub(super) async fn handle_control(
             return error_response(&map_kernel_error(&err));
         }
     };
-    // Tokens with `planes.extension` (e.g. remote `PlaneAccess::EXTENSION_ONLY` nodes) may invoke
-    // non-sensitive read-only introspection ops (`skill.list`, `skill.get`, `status`, etc.);
-    // `kernel::gateway::Gateway::handle_control` enforces per-op authorization strictly.
-    if !policy.planes.control && !policy.planes.extension {
+    // Scoped extension tokens (`PlaneAccess::EXTENSION`) and operator tokens both carry
+    // `planes.control = true`; `kernel::gateway::Gateway::handle_control` enforces per-op
+    // `ExtensionPermissions` strictly.
+    if !policy.planes.control {
         return error_response(&GatewayError::Forbidden(format!(
             "token for '{}' lacks control-plane permission",
             policy.source_id

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{MachineId, SourceId};
 use crate::identity::IdentitySnapshot;
-use crate::permissions::PlaneAccess;
+use crate::permissions::{ExtensionPermissions, PlaneAccess};
 
 /// Canonical compact URI prefix for QR-encodable single-use pairing tickets (`om://p/<base64url>`).
 pub const PAIRING_URI_PREFIX: &str = "om://p/";
@@ -324,6 +324,10 @@ pub struct CreatePairingRequest {
     /// Optional explicit endpoint list overriding the server profile's advertised endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoints: Option<Vec<String>>,
+    /// Optional least-privilege extension permission scope bound to the paired token
+    /// (required whenever `planes.extension == true` and `planes != PlaneAccess::FULL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
 }
 
 impl CreatePairingRequest {
@@ -342,6 +346,7 @@ impl CreatePairingRequest {
             ttl_secs: None,
             label: None,
             endpoints: None,
+            extension: None,
         }
     }
 
@@ -354,6 +359,7 @@ impl CreatePairingRequest {
             ttl_secs: None,
             label: None,
             endpoints: None,
+            extension: None,
         }
     }
 
@@ -366,18 +372,21 @@ impl CreatePairingRequest {
             ttl_secs: None,
             label: None,
             endpoints: None,
+            extension: None,
         }
     }
 
-    /// Creates an Extension-Plane-only pairing request (ideal for remote device nodes and extensions).
+    /// Creates a least-privilege scoped extension/node pairing request pinned authoritatively to
+    /// `permissions.extension_id.source_id()` (`"ext:<id>"`) over [`PlaneAccess::EXTENSION`].
     #[must_use]
-    pub const fn extension_only(source_id: Option<SourceId>) -> Self {
+    pub fn extension(permissions: ExtensionPermissions) -> Self {
         Self {
-            source_id,
-            planes: PlaneAccess::EXTENSION_ONLY,
+            source_id: Some(permissions.extension_id.source_id()),
+            planes: PlaneAccess::EXTENSION,
             ttl_secs: None,
             label: None,
             endpoints: None,
+            extension: Some(permissions),
         }
     }
 }
@@ -393,6 +402,9 @@ pub struct PairingTicketSummary {
     pub source_id: Option<SourceId>,
     /// Three-plane authorization mask granted upon redemption.
     pub planes: PlaneAccess,
+    /// Optional least-privilege extension permission scope granted upon redemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
     /// Optional human-readable device note (e.g. `"Eric's iPhone 16"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -448,6 +460,9 @@ pub struct PairingRedeemResponse {
     pub label: Option<String>,
     /// Three-plane authorization mask granted to the issued token.
     pub planes: PlaneAccess,
+    /// Optional least-privilege extension permission scope bound to the issued token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
     /// Verified identity snapshot including the live `proof` signing `client_nonce`.
     pub identity: IdentitySnapshot,
 }
@@ -460,6 +475,7 @@ impl fmt::Debug for PairingRedeemResponse {
             .field("source_id", &self.source_id)
             .field("label", &self.label)
             .field("planes", &self.planes)
+            .field("extension", &self.extension)
             .field("identity", &self.identity)
             .finish()
     }

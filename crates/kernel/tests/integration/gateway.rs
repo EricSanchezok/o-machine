@@ -2170,3 +2170,210 @@ async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestR
     assert_ne!(gw.list_model_ids(), [] as [String; 0]);
     Ok(())
 }
+
+#[tokio::test]
+async fn symmetric_extension_auth_blocks_unscoped_non_full_and_roundtrips_scoped_pairing()
+-> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.init_ephemeral_identity(
+        Some("Symmetry Host".to_owned()),
+        None,
+        vec!["http://127.0.0.1:8080".to_owned()],
+    )
+    .await?;
+
+    gw.set_memory_token("tok-full", TokenPolicy::full(SourceId::new("cli:owner")?))?;
+    gw.set_memory_token(
+        "tok-ctrl",
+        TokenPolicy::control_only(SourceId::new("cli:ctrl")?),
+    )?;
+
+    // 1. Unscoped non-FULL extension tokens are rejected everywhere (memory, token.create, pair.create).
+    for bad_planes in [
+        proto::PlaneAccess {
+            data: false,
+            control: false,
+            extension: true,
+        },
+        proto::PlaneAccess::EXTENSION,
+        proto::PlaneAccess {
+            data: true,
+            control: false,
+            extension: true,
+        },
+    ] {
+        assert!(
+            gw.set_memory_token(
+                "tok-bad-mem",
+                TokenPolicy {
+                    source_id: SourceId::new("node:rogue")?,
+                    planes: bad_planes,
+                    label: None,
+                    extension: None,
+                }
+            )
+            .is_err()
+        );
+        let create_resp = ctl(
+            &h,
+            "tok-full",
+            "token.create",
+            json!({
+                "source_id": "node:rogue",
+                "planes": bad_planes,
+            }),
+        )
+        .await;
+        assert!(!create_resp.ok && create_resp.payload["code"] == "invalid_argument");
+
+        let pair_resp = ctl(
+            &h,
+            "tok-full",
+            "pair.create",
+            json!({
+                "source_id": "node:rogue",
+                "planes": bad_planes,
+            }),
+        )
+        .await;
+        assert!(!pair_resp.ok && pair_resp.payload["code"] == "invalid_argument");
+    }
+
+    // 2. CONTROL_ONLY operator cannot mint PlaneAccess::EXTENSION token or pairing ticket.
+    let mut robot_perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("robot")?);
+    robot_perms.upcalls.insert(proto::UpcallKind::Capability);
+    robot_perms.upcalls.insert(proto::UpcallKind::Signal);
+    robot_perms.syscalls.insert(proto::SyscallScope::Storage);
+    robot_perms.signal_emit.insert("robot".to_owned());
+
+    let ctrl_token_denied = ctl(
+        &h,
+        "tok-ctrl",
+        "token.create",
+        serde_json::to_value(proto::CreateTokenRequest::extension(robot_perms.clone()))?,
+    )
+    .await;
+    assert!(!ctrl_token_denied.ok && ctrl_token_denied.payload["code"] == "unauthorized");
+
+    let ctrl_pair_denied = ctl(
+        &h,
+        "tok-ctrl",
+        "pair.create",
+        serde_json::to_value(proto::pairing::CreatePairingRequest::extension(
+            robot_perms.clone(),
+        ))?,
+    )
+    .await;
+    assert!(!ctrl_pair_denied.ok && ctrl_pair_denied.payload["code"] == "unauthorized");
+    assert_scoped_robot_pairing_roundtrip(&h, &robot_perms).await
+}
+
+async fn assert_scoped_robot_pairing_roundtrip(
+    h: &TestHarness,
+    robot_perms: &proto::ExtensionPermissions,
+) -> TestResult {
+    let gw = h.kernel.gateway();
+    // 3. FULL peer mints a scoped extension pairing ticket and redeems it into TokenPolicy::extension.
+    let pair_ok = ctl(
+        h,
+        "tok-full",
+        "pair.create",
+        serde_json::to_value(proto::pairing::CreatePairingRequest::extension(
+            robot_perms.clone(),
+        ))?,
+    )
+    .await;
+    assert!(pair_ok.ok, "pair.create failed: {:?}", pair_ok.payload);
+    let ticket: proto::pairing::PairingTicket =
+        serde_json::from_value(pair_ok.payload["ticket"].clone())?;
+
+    let redeemed = gw
+        .redeem_pairing_ticket(&proto::pairing::PairingRedeemRequest {
+            code: ticket.code,
+            client_nonce: "nonce-robot-pair-symmetry-1".to_owned(),
+            device_label: Some("Lab Robot".to_owned()),
+            device_kind: Some("node".to_owned()),
+            // Must be ignored because the extension ticket pins `ext:robot`.
+            source_id: Some(SourceId::new("node:spoofed")?),
+        })
+        .await?;
+    assert_eq!(redeemed.source_id.as_str(), "ext:robot");
+    assert_eq!(redeemed.planes, proto::PlaneAccess::EXTENSION);
+    assert_eq!(redeemed.extension.as_ref(), Some(robot_perms));
+
+    // Redeemed token enforces ExtensionPermissions symmetrically across Upcalls, Signal, and Syscalls:
+    // - Undeclared Hook upcall rejected.
+    let hook_attempt = gw
+        .connect_extension(
+            &redeemed.token,
+            proto::wire::ExtensionRegistration::new(Source::new(
+                redeemed.source_id.clone(),
+                "extension",
+            ))
+            .with_hooks(vec![proto::hook::HookMeta::new(
+                "hijack",
+                proto::hook::HookPoint::BeforeInput,
+            )]),
+        )
+        .await;
+    assert!(matches!(hook_attempt, Err(KernelError::Unauthorized(_))));
+
+    // - Undeclared transcript subscription (Events/Stream without TimelineRead) rejected.
+    let transcript_attempt = gw
+        .connect_extension(
+            &redeemed.token,
+            proto::wire::ExtensionRegistration::new(Source::new(
+                redeemed.source_id.clone(),
+                "extension",
+            ))
+            .with_signal_filter(proto::signal::SignalFilter::topics(vec![
+                proto::signal::SignalTopic::Events,
+            ])),
+        )
+        .await;
+    assert!(matches!(
+        transcript_attempt,
+        Err(KernelError::Unauthorized(_))
+    ));
+
+    // - Declared signal_emit + storage work; undeclared skills & operator RPCs fail closed.
+    let emit_ok = ctl(
+        h,
+        &redeemed.token,
+        "signal.emit",
+        json!({ "name": "robot.battery_low", "payload": { "pct": 12 } }),
+    )
+    .await;
+    assert!(
+        emit_ok.ok,
+        "declared signal.emit should succeed: {:?}",
+        emit_ok.payload
+    );
+
+    let state_ok = ctl(
+        h,
+        &redeemed.token,
+        "state.set",
+        json!({ "key": "pose", "value": { "x": 1 } }),
+    )
+    .await;
+    assert!(
+        state_ok.ok,
+        "declared storage syscall should succeed: {:?}",
+        state_ok.payload
+    );
+
+    let skill_denied = ctl(
+        h,
+        &redeemed.token,
+        "skill.put",
+        json!({ "name": "s", "description": "d", "content": "# c" }),
+    )
+    .await;
+    assert!(!skill_denied.ok && skill_denied.payload["code"] == "unauthorized");
+
+    let op_denied = ctl(h, &redeemed.token, "token.list", json!({})).await;
+    assert!(!op_denied.ok && op_denied.payload["code"] == "unauthorized");
+    Ok(())
+}

@@ -34,7 +34,7 @@ pub const OMACHINE_BROWSER_TOKEN_FILE: &str = "OMACHINE_BROWSER_TOKEN_FILE";
 /// Explicitly permit connecting to non-loopback plaintext `http://`/`ws://` (e.g. Docker bridge).
 pub const OMACHINE_ALLOW_INSECURE_HTTP: &str =
     host::extension::OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
-/// Standalone / Sidecar authoritative `SourceId` bound to the bearer token (e.g. `"node:browser"`).
+/// Standalone / Sidecar authoritative `SourceId` bound to the bearer token (e.g. `"ext:browser"`).
 pub const OMACHINE_BROWSER_SOURCE_ID: &str = "OMACHINE_BROWSER_SOURCE_ID";
 /// Capability group name registered by `oms-ext-browser` (default `"browser"`).
 pub const OMACHINE_BROWSER_GROUP: &str = "OMACHINE_BROWSER_GROUP";
@@ -100,7 +100,7 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         scope: "browser.sidecar",
         default_hint: "<unset; falls back to OMACHINE_EXT_SOURCE_ID>",
         sensitive: false,
-        description: "Authoritative SourceId bound to the browser sidecar token (e.g. node:browser)",
+        description: "Authoritative SourceId bound to the browser sidecar token (e.g. ext:browser)",
     },
     EnvVarSpec {
         name: OMACHINE_BROWSER_GROUP,

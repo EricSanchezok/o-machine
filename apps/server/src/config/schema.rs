@@ -498,13 +498,26 @@ const fn is_default_media_keep_recent_turns(v: &usize) -> bool {
     *v == proto::runtime::DEFAULT_MEDIA_KEEP_RECENT_TURNS
 }
 
-/// External sidecar extension bearer token loaded from a non-world-readable secret file
-/// (`[[extensions.external_tokens]]` or `--extension-token-file <source_id>=<path>`).
+/// External sidecar extension registration loaded from a non-world-readable secret file
+/// (`[[extensions.external]]` or `--external-extension <manifest_path>=<token_path>`).
+///
+/// Every external sidecar binds an explicit least-privilege [`proto::ExtensionPermissions`] policy
+/// identical to host-supervised extensions — either by referencing a canonical `extension.toml`
+/// (`manifest_file`, single source of truth) or by declaring inline `extension_id` + `[permissions]`
+/// (mutually exclusive).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExternalExtensionTokenEntry {
-    /// Authoritative `SourceId` bound to this least-privilege extension token (e.g. `"node:workspace"`).
-    pub source_id: String,
+pub struct ExternalExtensionEntry {
+    /// Path to a canonical `extension.toml` manifest (mutually exclusive with `extension_id`/`permissions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_file: Option<PathBuf>,
+    /// Inline canonical kebab-case `ExtensionId` (mutually exclusive with `manifest_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<String>,
+    /// Inline declarative `[permissions]` matching `extension.toml` (mutually exclusive with `manifest_file`;
+    /// defaults to deny-all minimal permissions when omitted alongside `extension_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<proto::ExtensionPermissionsSection>,
     /// Path to a non-world-readable secret file (`0400`/`0600` or container `0440`/`0640` mount).
     pub token_file: PathBuf,
     /// Optional human-readable audit label.
@@ -527,10 +540,10 @@ pub struct ExtensionsSection {
     /// Maximum remote `.tar.gz` bundle download size in MiB (`128` default; must be `>= 1`).
     #[serde(default = "default_max_remote_bundle_mb")]
     pub max_remote_bundle_mb: usize,
-    /// Pre-shared extension-only tokens loaded from Docker/Kubernetes/systemd secret files
-    /// (always scoped strictly to `TokenPolicy::extension_only(source_id)`).
+    /// Pre-shared least-privilege external sidecar extensions loaded from Docker/Kubernetes/systemd
+    /// secret files and bound to canonical `TokenPolicy::extension(ExtensionPermissions)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_tokens: Vec<ExternalExtensionTokenEntry>,
+    pub external: Vec<ExternalExtensionEntry>,
 }
 
 impl Default for ExtensionsSection {
@@ -539,7 +552,7 @@ impl Default for ExtensionsSection {
             allowed_install_hosts: Vec::new(),
             allow_private_registry_hosts: Vec::new(),
             max_remote_bundle_mb: default_max_remote_bundle_mb(),
-            external_tokens: Vec::new(),
+            external: Vec::new(),
         }
     }
 }

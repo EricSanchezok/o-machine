@@ -215,10 +215,10 @@ impl GatewayTestRig {
             TOKEN_CONTROL,
             TokenPolicy::control_only(SourceId::new("admin:ctrl")?),
         )?;
-        gw.set_memory_token(
-            TOKEN_EXTENSION,
-            TokenPolicy::extension_only(SourceId::new("node:macbook")?),
-        )?;
+        let mut mac_perms =
+            proto::ExtensionPermissions::minimal(proto::ExtensionId::new("macbook")?);
+        mac_perms.upcalls.insert(proto::UpcallKind::Capability);
+        gw.set_memory_token(TOKEN_EXTENSION, TokenPolicy::extension(mac_perms))?;
         gw.set_memory_token(TOKEN_FULL, TokenPolicy::full(SourceId::new("ops:root")?))?;
 
         let kernel_runner = Arc::clone(&kernel);

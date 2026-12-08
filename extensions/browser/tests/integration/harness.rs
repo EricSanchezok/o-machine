@@ -157,11 +157,22 @@ impl LiveGateway {
             .gateway()
             .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
 
-        let ext_source = SourceId::new("node:browser")?;
-        let ext_token = "tok_node_browser_test".to_owned();
+        let ext_id = proto::ExtensionId::new("browser")?;
+        let ext_source = ext_id.source_id();
+        let ext_token = "tok_ext_browser_test".to_owned();
+        let mut browser_perms = proto::ExtensionPermissions::minimal(ext_id);
+        browser_perms.upcalls.insert(proto::UpcallKind::Capability);
+        browser_perms.upcalls.insert(proto::UpcallKind::Hook);
+        browser_perms.upcalls.insert(proto::UpcallKind::Control);
+        browser_perms.upcalls.insert(proto::UpcallKind::Signal);
+        browser_perms
+            .hook_points
+            .insert(proto::hook::HookPoint::BeforeInfer);
+        browser_perms.control_provide.insert("browser".to_owned());
+        browser_perms.syscalls.insert(proto::SyscallScope::Storage);
         kernel
             .gateway()
-            .set_memory_token(&ext_token, TokenPolicy::extension_only(ext_source.clone()))?;
+            .set_memory_token(&ext_token, TokenPolicy::extension(browser_perms))?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);

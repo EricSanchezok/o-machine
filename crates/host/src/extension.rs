@@ -72,18 +72,20 @@ mod bundle_io {
         Ok(manifest)
     }
 
-    /// Loads and validates `<bundle_dir>/extension.toml`.
-    pub fn load_extension_manifest_from_dir(bundle_dir: &Path) -> Result<ExtensionManifest> {
-        let (manifest, _) = load_extension_manifest_with_sha256_from_dir(bundle_dir)?;
+    /// Loads and validates an `extension.toml` manifest from an explicit file path.
+    pub fn load_extension_manifest_from_file(path: &Path) -> Result<ExtensionManifest> {
+        let (manifest, _) = load_extension_manifest_with_sha256_from_file(path)?;
         Ok(manifest)
     }
 
-    /// Loads, validates, and hashes `<bundle_dir>/extension.toml`.
-    pub fn load_extension_manifest_with_sha256_from_dir(
-        bundle_dir: &Path,
+    /// Loads, validates, and hashes an `extension.toml` manifest from an explicit file path.
+    pub fn load_extension_manifest_with_sha256_from_file(
+        path: &Path,
     ) -> Result<(ExtensionManifest, String)> {
-        let path = bundle_dir.join(EXTENSION_MANIFEST_FILE);
-        let raw_bytes = fs::read(&path)?;
+        let file = File::open(path)?;
+        let mut raw_bytes = Vec::new();
+        file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)?;
         if u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
             return Err(HostError::Serialization(format!(
                 "{EXTENSION_MANIFEST_FILE} exceeds maximum size ({MAX_MANIFEST_BYTES} bytes)"
@@ -96,6 +98,19 @@ mod bundle_io {
         })?;
         let manifest = parse_extension_manifest(raw)?;
         Ok((manifest, sha256_hex(&raw_bytes)))
+    }
+
+    /// Loads and validates `<bundle_dir>/extension.toml`.
+    pub fn load_extension_manifest_from_dir(bundle_dir: &Path) -> Result<ExtensionManifest> {
+        let (manifest, _) = load_extension_manifest_with_sha256_from_dir(bundle_dir)?;
+        Ok(manifest)
+    }
+
+    /// Loads, validates, and hashes `<bundle_dir>/extension.toml`.
+    pub fn load_extension_manifest_with_sha256_from_dir(
+        bundle_dir: &Path,
+    ) -> Result<(ExtensionManifest, String)> {
+        load_extension_manifest_with_sha256_from_file(&bundle_dir.join(EXTENSION_MANIFEST_FILE))
     }
 
     /// Packages a local extension bundle directory (containing `extension.toml` and every declared
@@ -435,7 +450,8 @@ mod bundle_io {
 pub use bundle_io::{
     BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz,
     extract_extension_bundle_tar_gz_reader, extract_file_from_tar_gz,
-    load_extension_manifest_from_dir, load_extension_manifest_with_sha256_from_dir,
+    load_extension_manifest_from_dir, load_extension_manifest_from_file,
+    load_extension_manifest_with_sha256_from_dir, load_extension_manifest_with_sha256_from_file,
     pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_with_sha256_from_tar_gz,
     sha256_hex,
 };

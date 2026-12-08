@@ -12,7 +12,7 @@ use host::theme::{
 };
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 use proto::pairing::PairingTicketSummary;
-use proto::permissions::TokenSummary;
+use proto::permissions::{ExtensionPermissions, TokenSummary};
 use sdk::{CreatedPairingTicket, CreatedToken, RotatedToken};
 
 use crate::env::{detect_color_mode, detect_terminal_graphics};
@@ -63,7 +63,7 @@ pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
         .source_id
         .as_ref()
         .map_or_else(|| "<auto>".to_owned(), ToString::to_string);
-    let rows = vec![
+    let mut rows = vec![
         ("Ticket ID", created.summary.ticket_id.clone()),
         ("SourceId", source_display),
         ("Planes", created.summary.planes.to_string()),
@@ -76,6 +76,9 @@ pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
                 .unwrap_or_else(|| "<unset>".to_owned()),
         ),
     ];
+    if let Some(perms) = &created.summary.extension {
+        rows.push(("Extension Scope", format_extension_scope(perms)));
+    }
     println!("{}", render_header("Pairing Ticket Created", mode));
     println!("{}", render_kv_table(&rows, mode));
     println!(
@@ -95,12 +98,16 @@ pub fn print_pairing_tickets_table(tickets: &[PairingTicketSummary]) {
     let rows: Vec<Vec<String>> = tickets
         .iter()
         .map(|t| {
+            let planes_display = t.extension.as_ref().map_or_else(
+                || t.planes.to_string(),
+                |perms| format!("{} [{}]", t.planes, perms.extension_id),
+            );
             vec![
                 t.ticket_id.clone(),
                 t.source_id
                     .as_ref()
                     .map_or_else(|| "<auto>".to_owned(), ToString::to_string),
-                t.planes.to_string(),
+                planes_display,
                 t.label.clone().unwrap_or_else(|| "-".to_owned()),
             ]
         })
@@ -210,11 +217,15 @@ pub fn print_tokens_table(tokens: &[TokenSummary]) {
     let rows: Vec<Vec<String>> = tokens
         .iter()
         .map(|t| {
+            let planes_display = t.policy.extension.as_ref().map_or_else(
+                || t.policy.planes.to_string(),
+                |perms| format!("{} [{}]", t.policy.planes, perms.extension_id),
+            );
             vec![
                 t.id.clone(),
                 t.policy.source_id.to_string(),
                 t.policy.label.as_deref().unwrap_or("-").to_owned(),
-                t.policy.planes.to_string(),
+                planes_display,
                 format_optional_utc_ms(t.created_at, "-"),
                 format_optional_utc_ms(t.last_used_at, "never"),
                 format_optional_utc_ms(t.expires_at, "never"),
@@ -243,7 +254,7 @@ pub fn print_tokens_table(tokens: &[TokenSummary]) {
 /// Prints a newly minted bearer token card after `om token create`.
 pub fn print_created_token_card(created: &CreatedToken) {
     let mode = detect_color_mode();
-    let rows = vec![
+    let mut rows = vec![
         ("Token ID", created.summary.id.clone()),
         ("SourceId", created.summary.policy.source_id.to_string()),
         (
@@ -261,6 +272,9 @@ pub fn print_created_token_card(created: &CreatedToken) {
             format_optional_utc_ms(created.summary.expires_at, "never"),
         ),
     ];
+    if let Some(perms) = &created.summary.policy.extension {
+        rows.push(("Extension Scope", format_extension_scope(perms)));
+    }
     println!("{}", success_badge("Created new bearer token.", mode));
     println!("{}", render_kv_table(&rows, mode));
     println!(
@@ -304,6 +318,31 @@ pub fn print_rotated_token_card(rotated: &RotatedToken, local_profile_updated: O
             warning_badge("Save this replacement bearer token now (shown ONCE):", mode)
         );
         println!("  {}", accent(&rotated.token, mode));
+    }
+}
+
+fn format_extension_scope(perms: &ExtensionPermissions) -> String {
+    let mut parts = Vec::new();
+    if !perms.upcalls.is_empty() {
+        let vals: Vec<&str> = perms.upcalls.iter().map(|u| u.as_str()).collect();
+        parts.push(format!("upcalls={}", vals.join(",")));
+    }
+    if !perms.syscalls.is_empty() {
+        let vals: Vec<&str> = perms.syscalls.iter().map(|s| s.as_str()).collect();
+        parts.push(format!("syscalls={}", vals.join(",")));
+    }
+    if !perms.control_call.is_empty() {
+        let vals: Vec<&str> = perms.control_call.iter().map(String::as_str).collect();
+        parts.push(format!("control_call={}", vals.join(",")));
+    }
+    if !perms.signal_emit.is_empty() {
+        let vals: Vec<&str> = perms.signal_emit.iter().map(String::as_str).collect();
+        parts.push(format!("signal_emit={}", vals.join(",")));
+    }
+    if parts.is_empty() {
+        format!("ext:{} (minimal)", perms.extension_id)
+    } else {
+        format!("ext:{} ({})", perms.extension_id, parts.join("; "))
     }
 }
 

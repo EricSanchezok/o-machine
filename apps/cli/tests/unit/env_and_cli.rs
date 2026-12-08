@@ -175,8 +175,76 @@ fn cli_parser_supports_wave1_insecure_http_and_token_create_rotate() -> TestResu
         tok_create.command,
         Command::Token {
             command: TokenCommand::Create(ref a)
-        } if a.source == "cli:ci" && a.ttl_secs == Some(3600)
+        } if a.source.as_deref() == Some("cli:ci") && a.ttl_secs == Some(3600)
     ));
+
+    // Symmetrical extension permission flags work identically on `token create` and `pair create`.
+    let ext_tok = Cli::try_parse_from([
+        "om",
+        "token",
+        "create",
+        "--extension-id",
+        "robot",
+        "--upcall",
+        "capability",
+        "--upcall",
+        "signal",
+        "--syscall",
+        "storage",
+        "--control-call",
+        "realtime.*",
+        "--signal-emit",
+        "robot",
+    ])?;
+    let Command::Token {
+        command: TokenCommand::Create(ref ext_args),
+    } = ext_tok.command
+    else {
+        return Err("expected TokenCommand::Create".into());
+    };
+    let (preset, perms) = ext_args
+        .extension
+        .resolve_preset_and_permissions(ext_args.planes, None)?;
+    assert_eq!(preset, o_machine_cli::cli::pair::PlanePreset::Extension);
+    let perms = perms.ok_or("expected resolved ExtensionPermissions")?;
+    assert_eq!(perms.extension_id.as_str(), "robot");
+    assert!(perms.allows_upcall(proto::UpcallKind::Capability));
+    assert!(perms.allows_syscall(proto::SyscallScope::Storage));
+    assert!(perms.allows_control_call("realtime.session.open"));
+    assert!(perms.allows_signal_emit("robot.ready"));
+
+    let ext_pair = Cli::try_parse_from([
+        "om",
+        "pair",
+        "create",
+        "--planes",
+        "extension",
+        "--extension-id",
+        "mac-node",
+        "--upcall",
+        "capability",
+    ])?;
+    assert!(matches!(
+        ext_pair.command,
+        Command::Pair {
+            command: o_machine_cli::cli::pair::PairCommand::Create(ref a)
+        } if a.extension.extension_id.as_deref() == Some("mac-node")
+    ));
+
+    // Unscoped `--planes extension` without `--extension-manifest` or `--extension-id` is rejected.
+    let missing_ext = Cli::try_parse_from(["om", "pair", "create", "--planes", "extension"])?;
+    let Command::Pair {
+        command: o_machine_cli::cli::pair::PairCommand::Create(ref bad_args),
+    } = missing_ext.command
+    else {
+        return Err("expected PairCommand::Create".into());
+    };
+    assert!(
+        bad_args
+            .extension
+            .resolve_preset_and_permissions(bad_args.planes, None)
+            .is_err()
+    );
 
     let tok_rotate = Cli::try_parse_from([
         "om",

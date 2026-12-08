@@ -36,7 +36,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
 use crate::gateway::control::{
     ExtensionInferenceLimiter, SignalCausalTracker, SignalEmitLimiter, dispatch_control_op,
-    is_public_readonly_control_op, json_serialized_len_bounded,
+    json_serialized_len_bounded,
 };
 use crate::gateway::data::{ActiveForegroundTurn, DataPlaneState};
 use crate::gateway::extension::ExtensionPlaneState;
@@ -849,9 +849,6 @@ impl Gateway {
             .tokens
             .authenticate_with_revocation(token, self.clock.now_ms())?;
         if auth.policy.planes.control {
-            return Ok(auth);
-        }
-        if auth.policy.planes.extension && is_public_readonly_control_op(op) {
             return Ok(auth);
         }
         Err(KernelError::Unauthorized(format!(

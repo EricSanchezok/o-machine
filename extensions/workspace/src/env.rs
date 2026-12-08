@@ -38,7 +38,7 @@ pub const OMACHINE_WORKSPACE_TOKEN_FILE: &str = "OMACHINE_WORKSPACE_TOKEN_FILE";
 /// Explicitly permit connecting to non-loopback plaintext `http://`/`ws://` (e.g. private Docker bridge `http://oms:8080`).
 pub const OMACHINE_ALLOW_INSECURE_HTTP: &str =
     host::extension::OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
-/// Standalone / Sidecar authoritative `SourceId` bound to the bearer token (e.g. `"cloud"`).
+/// Standalone / Sidecar authoritative `SourceId` bound to the bearer token (e.g. `"ext:workspace"`).
 pub const OMACHINE_WORKSPACE_SOURCE_ID: &str = "OMACHINE_WORKSPACE_SOURCE_ID";
 /// Standalone / Sidecar default workspace root directory (defaults to `"/workspace"` or cwd).
 pub const OMACHINE_WORKSPACE_DIR: &str = "OMACHINE_WORKSPACE_DIR";
@@ -52,7 +52,7 @@ pub const OMACHINE_WORKSPACE_CLAIM: &str = "OMACHINE_WORKSPACE_CLAIM";
 pub const OMACHINE_WORKSPACE_SPOOL_DIR: &str = "OMACHINE_WORKSPACE_SPOOL_DIR";
 /// Optional read-only local directory where OMS skills are synced (`$OMACHINE_SKILLS_DIR`).
 pub const OMACHINE_WORKSPACE_SKILLS_DIR: &str = "OMACHINE_WORKSPACE_SKILLS_DIR";
-/// Optional boolean toggle exposing `install_skill` / `delete_skill` tools in standalone sidecar mode.
+/// Optional boolean toggle exposing `install_skill` / `delete_skill` tools (default `true`).
 pub const OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE: &str = "OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE";
 /// Child process environment variable pointing to the synced read-only skills directory.
 pub const OMACHINE_SKILLS_DIR: &str = "OMACHINE_SKILLS_DIR";
@@ -118,7 +118,7 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
         scope: "workspace.sidecar",
         default_hint: "<unset; falls back to OMACHINE_EXT_SOURCE_ID>",
         sensitive: false,
-        description: "Authoritative SourceId bound to the sidecar token (e.g. 'cloud')",
+        description: "Authoritative SourceId bound to the sidecar token (e.g. 'ext:workspace')",
     },
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_DIR,
@@ -165,9 +165,9 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE,
         scope: "workspace.sidecar",
-        default_hint: "false (true in supervised mode)",
+        default_hint: "true",
         sensitive: false,
-        description: "Expose install_skill/delete_skill tools in standalone sidecar mode (requires skill write token)",
+        description: "Expose install_skill/delete_skill tools (set false for read-only workspace sidecars without 'skills' syscall)",
     },
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_SANDBOX,

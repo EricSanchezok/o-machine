@@ -34,7 +34,6 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::AuthenticatedToken;
 
-pub(super) use self::authorize::is_public_readonly_control_op;
 pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
 pub(super) use self::signal_guard::{
     SignalCausalTracker, SignalEmitLimiter, json_serialized_len_bounded,

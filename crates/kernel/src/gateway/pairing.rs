@@ -12,7 +12,7 @@ use proto::pairing::{
     PAIRING_TICKET_VERSION, PairingRedeemRequest, PairingRedeemResponse, PairingTicket,
     PairingTicketSummary,
 };
-use proto::{PlaneAccess, SourceId};
+use proto::{ExtensionPermissions, PlaneAccess, SourceId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KernelError, Result};
@@ -43,6 +43,9 @@ pub struct PairingPolicy {
     pub source_id: Option<SourceId>,
     /// Three-plane authorization mask granted upon redemption.
     pub planes: PlaneAccess,
+    /// Optional least-privilege extension permission scope bound to the redeemed token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
 }
 
 impl PairingPolicy {
@@ -58,6 +61,7 @@ impl PairingPolicy {
         Self {
             source_id,
             planes: PlaneAccess::FULL,
+            extension: None,
         }
     }
 
@@ -67,6 +71,7 @@ impl PairingPolicy {
         Self {
             source_id,
             planes: PlaneAccess::DATA_ONLY,
+            extension: None,
         }
     }
 
@@ -76,15 +81,49 @@ impl PairingPolicy {
         Self {
             source_id,
             planes: PlaneAccess::CONTROL_ONLY,
+            extension: None,
         }
     }
 
-    /// Creates an Extension-Plane-only pairing policy (e.g. remote `o-machine-node` devices).
+    /// Creates a least-privilege scoped extension/node pairing policy pinned authoritatively to
+    /// `permissions.extension_id.source_id()` (`"ext:<id>"`) over [`PlaneAccess::EXTENSION`].
     #[must_use]
-    pub const fn extension_only(source_id: Option<SourceId>) -> Self {
+    pub fn extension(permissions: ExtensionPermissions) -> Self {
         Self {
-            source_id,
-            planes: PlaneAccess::EXTENSION_ONLY,
+            source_id: Some(permissions.extension_id.source_id()),
+            planes: PlaneAccess::EXTENSION,
+            extension: Some(permissions),
+        }
+    }
+
+    /// Validates cross-field authorization invariants mirroring [`TokenPolicy::validate`].
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.planes.is_empty() {
+            return Err("pairing policy must grant at least one plane permission".to_owned());
+        }
+        if let Some(perms) = &self.extension {
+            if self.planes != PlaneAccess::EXTENSION {
+                return Err(format!(
+                    "scoped extension pairing policy must use planes '{}' (got '{}')",
+                    PlaneAccess::EXTENSION,
+                    self.planes
+                ));
+            }
+            let expected = perms.extension_id.source_id();
+            if self.source_id.as_ref() != Some(&expected) {
+                return Err(format!(
+                    "extension pairing policy source_id must be pinned to canonical '{expected}'"
+                ));
+            }
+            perms.validate()
+        } else {
+            if self.planes.extension && self.planes != PlaneAccess::FULL {
+                return Err(format!(
+                    "non-full extension plane pairing policy ('{}') must declare explicit ExtensionPermissions",
+                    self.planes
+                ));
+            }
+            Ok(())
         }
     }
 }
@@ -94,6 +133,7 @@ impl From<TokenPolicy> for PairingPolicy {
         Self {
             source_id: Some(policy.source_id),
             planes: policy.planes,
+            extension: policy.extension,
         }
     }
 }
@@ -125,6 +165,7 @@ impl PairingRecord {
             ticket_id: self.ticket_id.clone(),
             source_id: self.policy.source_id.clone(),
             planes: self.policy.planes,
+            extension: self.policy.extension.clone(),
             label: self.label.clone(),
             created_at: self.created_at,
             expires_at: self.expires_at,
@@ -164,11 +205,7 @@ impl PairingStore {
                 MAX_PAIRING_TTL.as_secs()
             )));
         }
-        if policy.planes.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "pairing policy must grant at least one plane permission".to_owned(),
-            ));
-        }
+        policy.validate().map_err(KernelError::InvalidArgument)?;
 
         let ticket_id = generate_random_secret("pair_", 12);
         let code = generate_random_secret("om_pair_", 16);
@@ -341,7 +378,7 @@ impl PairingStore {
                 let _ = state.delete(&key).await;
                 continue;
             };
-            if persisted.expires_at <= now_ms {
+            if persisted.expires_at <= now_ms || persisted.policy.validate().is_err() {
                 let _ = state.delete(&key).await;
                 continue;
             }
@@ -491,7 +528,7 @@ impl Gateway {
             source_id: effective_source_id,
             planes: consumed.policy.planes,
             label: effective_label,
-            extension: None,
+            extension: consumed.policy.extension,
         };
 
         let token = generate_random_secret("om_tok_", 32);
@@ -513,6 +550,7 @@ impl Gateway {
             source_id: token_policy.source_id,
             label: token_policy.label,
             planes: token_policy.planes,
+            extension: token_policy.extension,
             identity,
         })
     }

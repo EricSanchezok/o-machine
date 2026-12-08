@@ -778,6 +778,10 @@ impl TokenStore {
                     kind: crate::error::StoreErrorKind::Serialization,
                     message: format!("corrupt persisted token record: {err}"),
                 })?;
+            validate_token_policy(&parsed.policy).map_err(|err| KernelError::Store {
+                kind: crate::error::StoreErrorKind::Serialization,
+                message: format!("invalid persisted token policy for '{}': {err}", parsed.id),
+            })?;
             if parsed.expires_at.is_some_and(|exp| now_ms >= exp) {
                 expired_keys.push(key);
                 continue;
@@ -1139,22 +1143,7 @@ impl Gateway {
 }
 
 fn validate_token_policy(policy: &TokenPolicy) -> Result<()> {
-    if policy.planes.is_empty() {
-        return Err(KernelError::InvalidArgument(
-            "token policy must grant at least one plane permission".to_owned(),
-        ));
-    }
-    if let Some(perms) = &policy.extension {
-        let expected = perms.extension_id.source_id();
-        if policy.source_id != expected {
-            return Err(KernelError::InvalidArgument(format!(
-                "extension token source_id '{}' must match canonical '{expected}'",
-                policy.source_id
-            )));
-        }
-        perms.validate().map_err(KernelError::InvalidArgument)?;
-    }
-    Ok(())
+    policy.validate().map_err(KernelError::InvalidArgument)
 }
 
 fn compute_expires_at(now_ms: i64, ttl_secs: Option<u64>) -> Result<Option<i64>> {

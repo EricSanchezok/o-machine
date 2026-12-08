@@ -9,9 +9,11 @@
 #   sudo systemctl enable --now oms
 #
 # Optional Sidecar Secret Credential (systemd >= 250):
-#   Uncomment `LoadCredential=workspace_token:/etc/o-machine/workspace_token` and append
-#   `--extension-token-file node:workspace=%d/workspace_token` to ExecStart so the sidecar
-#   token never appears in environment variables or `ps`.
+#   Uncomment `LoadCredential=workspace_token:/etc/o-machine/workspace_token`, install
+#   `extensions/workspace/extension.toml` to `/etc/o-machine/manifests/workspace.toml`, and append
+#   `--external-extension /etc/o-machine/manifests/workspace.toml=%d/workspace_token` to ExecStart
+#   so the sidecar token never appears in environment variables or `ps` and binds exact manifest
+#   `ExtensionPermissions` (`ext:workspace`).
 
 [Unit]
 Description=O-Machine Server (oms)

@@ -289,14 +289,14 @@ fn plane_access_contains_enforces_monotonic_subset_lattice() {
     assert!(PlaneAccess::FULL.contains(PlaneAccess::FULL));
     assert!(PlaneAccess::FULL.contains(PlaneAccess::CONTROL_ONLY));
     assert!(PlaneAccess::FULL.contains(PlaneAccess::DATA_ONLY));
-    assert!(PlaneAccess::FULL.contains(PlaneAccess::EXTENSION_ONLY));
+    assert!(PlaneAccess::FULL.contains(PlaneAccess::EXTENSION));
     assert!(PlaneAccess::FULL.contains(none));
 
     assert!(PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::CONTROL_ONLY));
     assert!(PlaneAccess::CONTROL_ONLY.contains(none));
     assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::FULL));
     assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::DATA_ONLY));
-    assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::EXTENSION_ONLY));
+    assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::EXTENSION));
 
     let dc = PlaneAccess {
         data: true,
@@ -305,6 +305,71 @@ fn plane_access_contains_enforces_monotonic_subset_lattice() {
     };
     assert!(dc.contains(PlaneAccess::DATA_ONLY));
     assert!(dc.contains(PlaneAccess::CONTROL_ONLY));
-    assert!(!dc.contains(PlaneAccess::EXTENSION_ONLY));
+    assert!(!dc.contains(PlaneAccess::EXTENSION));
     assert!(!dc.contains(PlaneAccess::FULL));
+}
+
+#[test]
+fn token_policy_validate_enforces_symmetric_extension_invariants()
+-> Result<(), Box<dyn std::error::Error>> {
+    use proto::{ExtensionId, ExtensionPermissions, PlaneAccess, SourceId, TokenPolicy};
+
+    let cli_src = SourceId::new("cli:owner")?;
+    assert!(TokenPolicy::full(cli_src.clone()).validate().is_ok());
+    assert!(TokenPolicy::data_only(cli_src.clone()).validate().is_ok());
+    assert!(TokenPolicy::control_only(cli_src).validate().is_ok());
+
+    let perms = ExtensionPermissions::minimal(ExtensionId::new("browser")?);
+    let ext_policy = TokenPolicy::extension(perms.clone());
+    assert_eq!(ext_policy.planes, PlaneAccess::EXTENSION);
+    assert_eq!(ext_policy.source_id.as_str(), "ext:browser");
+    assert!(ext_policy.validate().is_ok());
+
+    // Unscoped non-FULL Extension Plane tokens are strictly forbidden.
+    for bad_planes in [
+        PlaneAccess {
+            data: false,
+            control: false,
+            extension: true,
+        },
+        PlaneAccess {
+            data: false,
+            control: true,
+            extension: true,
+        },
+        PlaneAccess {
+            data: true,
+            control: false,
+            extension: true,
+        },
+    ] {
+        let unscoped = TokenPolicy {
+            source_id: SourceId::new("node:sidecar")?,
+            planes: bad_planes,
+            label: None,
+            extension: None,
+        };
+        assert!(
+            unscoped.validate().is_err(),
+            "unscoped non-FULL extension planes '{bad_planes}' must be rejected"
+        );
+    }
+
+    // Scoped extension tokens must use PlaneAccess::EXTENSION and canonical ext:<id> source_id.
+    let bad_scoped_planes = TokenPolicy {
+        source_id: perms.extension_id.source_id(),
+        planes: PlaneAccess::FULL,
+        label: None,
+        extension: Some(perms.clone()),
+    };
+    assert!(bad_scoped_planes.validate().is_err());
+
+    let bad_scoped_source = TokenPolicy {
+        source_id: SourceId::new("node:browser")?,
+        planes: PlaneAccess::EXTENSION,
+        label: None,
+        extension: Some(perms),
+    };
+    assert!(bad_scoped_source.validate().is_err());
+    Ok(())
 }

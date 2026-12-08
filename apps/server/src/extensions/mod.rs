@@ -17,7 +17,7 @@ mod supervisor;
 
 pub use fetch::RemoteBundleFetchPolicy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -72,6 +72,9 @@ pub struct ExtensionHostConfig {
     pub env: ExtensionHostEnv,
     /// Anti-SSRF policy governing remote `ExtensionInstallSource::Url` bundle downloads.
     pub fetch_policy: RemoteBundleFetchPolicy,
+    /// Canonical `ExtensionId`s already reserved by external sidecars (`[[extensions.external]]` /
+    /// `--external-extension`), preventing colliding local installs that would contend on `ext:<id>`.
+    pub reserved_external_ids: BTreeSet<ExtensionId>,
 }
 
 enum ReadinessOutcome {
@@ -92,6 +95,7 @@ pub struct ExtensionHost {
     clock: Arc<dyn Clock>,
     deps: SupervisorDeps,
     fetch_policy: RemoteBundleFetchPolicy,
+    reserved_external_ids: BTreeSet<ExtensionId>,
     op_lock: Mutex<()>,
     handles: RwLock<BTreeMap<ExtensionId, ExtensionHandle>>,
 }
@@ -140,6 +144,7 @@ impl ExtensionHost {
             clock,
             deps,
             fetch_policy: config.fetch_policy,
+            reserved_external_ids: config.reserved_external_ids,
             op_lock: Mutex::new(()),
             handles: RwLock::new(BTreeMap::new()),
         })
@@ -374,6 +379,11 @@ impl ExtensionHost {
         now_ms: i64,
     ) -> Result<ExtensionInstallResult> {
         let id = staged.id.clone();
+        if self.reserved_external_ids.contains(&id) {
+            return Err(ServerError::InvalidArgument(format!(
+                "extension '{id}' is already reserved by an external sidecar ([[extensions.external]] / --external-extension); remove the external binding or install a distinct extension ID"
+            )));
+        }
         let replaced = staged.existed;
         let new_version = staged.manifest.extension.version.clone();
         let has_upcalls = !staged.manifest.permissions.upcalls.is_empty();

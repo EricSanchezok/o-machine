@@ -277,33 +277,79 @@ fn write_raw_tar_gz(dest: &Path, entries: &[(&str, &[u8])]) -> TestResult {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_and_restricts_plane()
+async fn external_extensions_enforce_manifest_permissions_preserves_first_boot_qr_and_blocks_escalation()
 -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use o_machine_server::cli::serve::parse_extension_token_file_arg;
-    use o_machine_server::{ExternalExtensionTokenEntry, StorageSection};
-    use proto::SourceId;
+    use o_machine_server::cli::serve::parse_external_extension_arg;
+    use o_machine_server::{ExternalExtensionEntry, StorageSection};
+    use proto::{ExtensionPermissionsSection, UpcallKind};
 
-    // 1. CLI `--extension-token-file` parser validates `<source_id>=<path>`.
-    let parsed = parse_extension_token_file_arg("node:workspace=/run/secrets/workspace_token")?;
-    assert_eq!(parsed.source_id, "node:workspace");
+    // 1. CLI `--external-extension` parser validates `<manifest_path>=<token_path>`.
+    let parsed = parse_external_extension_arg(
+        "/etc/o-machine/manifests/workspace.toml=/run/secrets/workspace_token",
+    )?;
+    assert_eq!(
+        parsed.manifest_file.as_deref(),
+        Some(Path::new("/etc/o-machine/manifests/workspace.toml"))
+    );
     assert_eq!(parsed.token_file, Path::new("/run/secrets/workspace_token"));
-    assert!(parse_extension_token_file_arg("missing-equals").is_err());
-    assert!(parse_extension_token_file_arg("invalid id=/tmp/tok").is_err());
+    assert!(parse_external_extension_arg("missing-equals").is_err());
+    assert!(parse_external_extension_arg("=/tmp/tok").is_err());
+    assert!(parse_external_extension_arg("/tmp/extension.toml=").is_err());
 
     let tmp = tempfile::tempdir()?;
-    let tok_file = tmp.path().join("workspace_token");
-    fs::write(&tok_file, "om_sidecar_secret_token_value_123456\n")?;
+    let ws_tok_file = tmp.path().join("workspace_token");
+    fs::write(&ws_tok_file, "om_sidecar_secret_token_value_123456\n")?;
+    let ws_manifest = tmp.path().join("workspace.extension.toml");
+    fs::write(
+        &ws_manifest,
+        r#"
+schema_version = 1
 
-    let make_ext_cfg = |tok: &Path| {
+[extension]
+id = "workspace"
+version = "0.1.0"
+name = "Workspace Sidecar"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-workspace"
+
+[permissions]
+upcalls = ["capability", "control", "signal"]
+control_provide = ["workspace"]
+syscalls = ["storage", "skills"]
+"#,
+    )?;
+
+    let inline_tok_file = tmp.path().join("robot_token");
+    fs::write(&inline_tok_file, "om_robot_secret_token_value_654321\n")?;
+    fs::set_permissions(&inline_tok_file, fs::Permissions::from_mode(0o400))?;
+
+    let make_ext_cfg = |tok: &Path, manifest: &Path| {
         let mut cfg = local_sqlite_config();
         cfg.storage = StorageSection::InMemory {};
-        cfg.extensions.external_tokens = vec![ExternalExtensionTokenEntry {
-            source_id: "node:workspace".to_owned(),
-            token_file: tok.to_path_buf(),
-            label: Some("Cloud Sidecar".to_owned()),
-        }];
+        let mut robot_perms = ExtensionPermissionsSection::default();
+        robot_perms.upcalls.insert(UpcallKind::Capability);
+        robot_perms.signal_emit.insert("robot".to_owned());
+        robot_perms.control_call.insert("workspace.*".to_owned());
+        cfg.extensions.external = vec![
+            ExternalExtensionEntry {
+                manifest_file: Some(manifest.to_path_buf()),
+                extension_id: None,
+                permissions: None,
+                token_file: tok.to_path_buf(),
+                label: Some("Cloud Workspace Sidecar".to_owned()),
+            },
+            ExternalExtensionEntry {
+                manifest_file: None,
+                extension_id: Some("robot".to_owned()),
+                permissions: Some(robot_perms),
+                token_file: inline_tok_file.clone(),
+                label: Some("Lab Robot".to_owned()),
+            },
+        ];
         cfg
     };
 
@@ -311,11 +357,11 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     //    initializing `identity/` so a bad token file on first boot never drops an unseen Recovery Key.
     let bad_dir = tmp.path().join("node-bad");
     for bad_mode in [0o644, 0o660] {
-        fs::set_permissions(&tok_file, fs::Permissions::from_mode(bad_mode))?;
+        fs::set_permissions(&ws_tok_file, fs::Permissions::from_mode(bad_mode))?;
         assert!(
             ServerDaemon::start(DaemonStartOptions {
                 data_dir: bad_dir.clone(),
-                config: make_ext_cfg(&tok_file),
+                config: make_ext_cfg(&ws_tok_file, &ws_manifest),
                 startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
                 oracle_override: None,
             })
@@ -326,39 +372,49 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     }
     assert!(
         !bad_dir.join("identity/signing.key").exists(),
-        "failed external token load on first boot must not initialize identity keystore"
+        "failed external extension load on first boot must not initialize identity keystore"
     );
 
     // 3. Group-readable (0440 Docker/K8s fsGroup mount) succeeds AND preserves first-boot QR!
-    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o440))?;
+    fs::set_permissions(&ws_tok_file, fs::Permissions::from_mode(0o440))?;
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.path().join("node-ok"),
-        config: make_ext_cfg(&tok_file),
+        config: make_ext_cfg(&ws_tok_file, &ws_manifest),
         startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
         oracle_override: None,
     })
     .await?;
     assert!(
         daemon.startup_pairing().is_some(),
-        "first-boot AutoIfNoTokens peer QR must still be minted when external_tokens are configured"
+        "first-boot AutoIfNoTokens peer QR must still be minted when extensions.external are configured"
     );
 
-    // 4. External sidecar token is strictly `extension_only`: privileged Control Plane RPCs,
-    //    Signal stream, and Data Plane are rejected while Extension Plane authenticates cleanly.
-    let sidecar_client = OMachineClient::new(ClientConfig::new(
+    assert_external_sidecar_enforcement(&daemon).await?;
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_external_sidecar_enforcement(daemon: &ServerDaemon) -> TestResult {
+    use proto::SourceId;
+
+    // 4. Manifest-backed sidecar (`ext:workspace`) gets 100% of its declared permissions (including
+    //    `skills` + `storage` + `capability`/`control`/`signal`) while undeclared hooks, transcript
+    //    signals, operator RPCs, Data Plane, and Signal Plane are strictly forbidden.
+    let ws_client = OMachineClient::new(ClientConfig::new(
         daemon.local_http_url(),
         "om_sidecar_secret_token_value_123456",
     ))?;
     assert!(
         matches!(
-            sidecar_client.tokens().list().await,
+            ws_client.tokens().list().await,
             Err(gateway::GatewayError::Unauthorized(_) | gateway::GatewayError::Forbidden(_))
         ),
-        "external extension token must not grant privileged control-plane access"
+        "external extension token must not grant operator control-plane access"
     );
     assert!(
         matches!(
-            sidecar_client
+            ws_client
                 .connect_signals(proto::signal::SignalFilter::default())
                 .await,
             Err(gateway::GatewayError::Forbidden(_))
@@ -367,26 +423,108 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     );
     assert!(
         matches!(
-            sidecar_client.connect_data("cli").await,
+            ws_client.connect_data("cli").await,
             Err(gateway::GatewayError::Forbidden(_))
         ),
         "external extension token must be forbidden from WS /v1/data"
     );
-    let source_id = SourceId::new("node:workspace")?;
-    let ext_conn = sidecar_client
+
+    // Declared `skills` syscall works symmetrically in sidecar mode!
+    let put_skill = ws_client
+        .skills()
+        .put(&proto::skill::SkillPutRequest {
+            name: "sidecar-skill".to_owned(),
+            description: "Published by isolated workspace sidecar".to_owned(),
+            files: Vec::new(),
+            content: Some("# Sidecar Skill".to_owned()),
+        })
+        .await?;
+    assert_eq!(put_skill.name, "sidecar-skill");
+
+    // Undeclared Hook upcall and transcript SignalFilter (`Events` without `TimelineRead`) are rejected!
+    let ws_source = SourceId::new("ext:workspace")?;
+    assert!(
+        ws_client
+            .connect_extension(
+                proto::wire::ExtensionRegistration::new(proto::event::Source::new(
+                    ws_source.clone(),
+                    "extension",
+                ))
+                .with_hooks(vec![proto::hook::HookMeta::new(
+                    "hijack",
+                    proto::hook::HookPoint::BeforeInput,
+                )]),
+            )
+            .await
+            .is_err(),
+        "undeclared BeforeInput hook must be rejected for manifest-backed sidecar"
+    );
+    assert!(
+        ws_client
+            .connect_extension(
+                proto::wire::ExtensionRegistration::new(proto::event::Source::new(
+                    ws_source.clone(),
+                    "extension",
+                ))
+                .with_signal_filter(proto::signal::SignalFilter::topics(vec![
+                    proto::signal::SignalTopic::Events,
+                ])),
+            )
+            .await
+            .is_err(),
+        "undeclared transcript SignalTopic::Events must be rejected without TimelineRead"
+    );
+
+    // Valid declared registration connects cleanly under canonical `ext:workspace`.
+    let ext_conn = ws_client
         .connect_extension(proto::wire::ExtensionRegistration::new(
-            proto::event::Source::new(source_id.clone(), "extension"),
+            proto::event::Source::new(ws_source.clone(), "extension"),
         ))
         .await?;
     assert!(
         daemon
             .kernel()
             .gateway()
-            .extension_session_epoch(&source_id)
+            .extension_session_epoch(&ws_source)
             .is_some()
     );
+
+    assert_inline_robot_sidecar_enforcement(daemon).await?;
     ext_conn.close().await;
-    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_inline_robot_sidecar_enforcement(daemon: &ServerDaemon) -> TestResult {
+    // 5. Inline-configured sidecar (`ext:robot`) can emit declared `robot.*` signals, while
+    //    undeclared `storage` blobs and `skills` writes are denied!
+    let robot_client = OMachineClient::new(ClientConfig::new(
+        daemon.local_http_url(),
+        "om_robot_secret_token_value_654321",
+    ))?;
+    let emit_receipt = robot_client
+        .signals()
+        .emit(&proto::signal::SignalEmitRequest {
+            name: "robot.telemetry_online".to_owned(),
+            payload: serde_json::json!({ "cams": 4 }),
+            parent_signal_id: None,
+        })
+        .await?;
+    assert_eq!(emit_receipt.name, "robot.telemetry_online");
+    assert!(
+        matches!(
+            robot_client
+                .blobs()
+                .upload(proto::event::BlobData::new(
+                    "text/plain",
+                    None,
+                    proto::Bytes::from_static(b"nope"),
+                ))
+                .await,
+            Err(gateway::GatewayError::Forbidden(_) | gateway::GatewayError::Unauthorized(_))
+        ),
+        "inline sidecar without Storage syscall must not upload blobs"
+    );
     Ok(())
 }
 

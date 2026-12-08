@@ -10,12 +10,12 @@ use proto::{PlaneAccess, SourceId};
 use sdk::{CreateTokenRequest, RotateTokenRequest};
 use serde_json::json;
 
-use crate::cli::pair::PlanePreset;
+use crate::cli::pair::{ExtensionPermissionArgs, PlanePreset};
 use crate::cli::ui::{
     print_created_token_card, print_json, print_rotated_token_card, print_tokens_table,
 };
 use crate::env::detect_color_mode;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
 /// Subcommands under `om token`.
@@ -24,7 +24,7 @@ pub enum TokenCommand {
     /// List active bearer tokens, granted planes, and lifecycle timestamps.
     List,
     /// Mint a new scoped bearer token directly for scripts, CI, or headless clients.
-    Create(TokenCreateArgs),
+    Create(Box<TokenCreateArgs>),
     /// Rotate a persisted bearer token (defaults to the caller's own active token).
     Rotate(TokenRotateArgs),
     /// Revoke a persisted bearer token by its `token_id`.
@@ -34,18 +34,22 @@ pub enum TokenCommand {
 /// CLI arguments for `om token create`.
 #[derive(Debug, Args)]
 pub struct TokenCreateArgs {
-    /// Authoritative `SourceId` bound to the new bearer token (e.g. `"cli:ci-bot"`).
+    /// Authoritative `SourceId` bound to the new bearer token (e.g. `"cli:ci-bot"`; required for
+    /// `full`/`data`/`control` tokens, auto-derived as `ext:<id>` in extension mode).
     #[arg(long)]
-    pub source: String,
-    /// Plane permission preset (`full`, `data`, `control`, or `extension`; defaults to `full`).
-    #[arg(long, value_enum, default_value_t = PlanePreset::Full)]
-    pub planes: PlanePreset,
+    pub source: Option<String>,
+    /// Plane permission preset (`full`, `data`, `control`, or `extension`; defaults to `full`, or `extension` when extension flags are supplied).
+    #[arg(long, value_enum)]
+    pub planes: Option<PlanePreset>,
     /// Optional human-readable label recorded on the token.
     #[arg(long)]
     pub label: Option<String>,
     /// Optional token lifetime in seconds (`>= 1`; omit for non-expiring token).
     #[arg(long)]
     pub ttl_secs: Option<u64>,
+    /// Scoped extension permissions when minting a least-privilege extension, sidecar, or node token.
+    #[command(flatten)]
+    pub extension: ExtensionPermissionArgs,
 }
 
 /// CLI arguments for `om token rotate`.
@@ -86,24 +90,46 @@ pub async fn run_token(
             }
         }
         TokenCommand::Create(args) => {
-            let source_id = SourceId::new(args.source.trim())?;
-            let planes = match args.planes {
-                PlanePreset::Full => PlaneAccess::FULL,
-                PlanePreset::Data => PlaneAccess::DATA_ONLY,
-                PlanePreset::Control => PlaneAccess::CONTROL_ONLY,
-                PlanePreset::Extension => PlaneAccess::EXTENSION_ONLY,
+            let explicit_source = args
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(SourceId::new)
+                .transpose()?;
+            let (preset, ext_perms) = args
+                .extension
+                .resolve_preset_and_permissions(args.planes, explicit_source.as_ref())?;
+            let mut req = match preset {
+                PlanePreset::Extension => {
+                    CreateTokenRequest::extension(ext_perms.ok_or_else(|| {
+                        CliError::InvalidArgument("missing extension permissions".to_owned())
+                    })?)
+                }
+                PlanePreset::Full | PlanePreset::Data | PlanePreset::Control => {
+                    let source_id = explicit_source.ok_or_else(|| {
+                        CliError::InvalidArgument(
+                            "'--source <source_id>' is required unless minting an extension token ('--extension-manifest' or '--extension-id')".to_owned(),
+                        )
+                    })?;
+                    let planes = match preset {
+                        PlanePreset::Full => PlaneAccess::FULL,
+                        PlanePreset::Data => PlaneAccess::DATA_ONLY,
+                        PlanePreset::Control => PlaneAccess::CONTROL_ONLY,
+                        PlanePreset::Extension => unreachable!(),
+                    };
+                    CreateTokenRequest {
+                        source_id,
+                        planes,
+                        label: None,
+                        ttl_secs: None,
+                        extension: None,
+                    }
+                }
             };
-            let created = target
-                .client
-                .tokens()
-                .create(&CreateTokenRequest {
-                    source_id,
-                    planes,
-                    label: args.label,
-                    ttl_secs: args.ttl_secs,
-                    extension: None,
-                })
-                .await?;
+            req.label = args.label;
+            req.ttl_secs = args.ttl_secs;
+            let created = target.client.tokens().create(&req).await?;
             if json_out {
                 print_json(&created)?;
             } else {

@@ -11,15 +11,18 @@
 #   2. Launch OMS + isolated browser sidecar:
 #        docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml up -d
 #   3. Combining with `docker-compose.standard.yml` (workspace + browser):
-#        Add both `--extension-token-file node:workspace=/run/secrets/workspace_token` and
-#        `--extension-token-file node:browser=/run/secrets/browser_token` in a local override
-#        file so neither Compose override replaces the other's `oms.command` list.
+#        Add both `--external-extension /etc/o-machine/manifests/workspace.toml=/run/secrets/workspace_token`
+#        and `--external-extension /etc/o-machine/manifests/browser.toml=/run/secrets/browser_token`
+#        (along with both manifest volume mounts) in a local override file so neither Compose override
+#        replaces the other's `oms.command` list.
 #
 # Security guarantees:
 #   - `browser_token` and `browser_master_key` are mounted strictly as read-only file secrets
 #     under `/run/secrets/`, never exposed in CLI flags, env vars, `ps`, or `docker inspect`.
-#   - `oms` registers `node:browser` strictly with `PlaneAccess::EXTENSION_ONLY`; `oms-browser`
-#     unconditionally blocks browser navigation/downloads targeting the `oms` gateway endpoint.
+#   - `oms` reads `extensions/browser/extension.toml` directly from the trusted host mount and
+#     binds `ext:browser` strictly to `TokenPolicy::extension(ExtensionPermissions)` (locking
+#     Upcalls, HookPoints, Signal transcripts, and BlobStore access identically to local mode);
+#     `oms-browser` unconditionally blocks browser navigation/downloads targeting `oms`.
 #   - `oms-browser` runs non-root (`10001:10001`), `init: true`, `cap_drop: [ALL]`,
 #     `no-new-privileges:true`, and dedicated `shm_size: "1gb"` for stable Chromium tabs.
 
@@ -29,8 +32,10 @@ services:
       - serve
       - --recovery-key-file
       - /run/handoff/recovery.key
-      - --extension-token-file
-      - node:browser=/run/secrets/browser_token
+      - --external-extension
+      - /etc/o-machine/manifests/browser.toml=/run/secrets/browser_token
+    volumes:
+      - ${OMS_BROWSER_MANIFEST_FILE:-../extensions/browser/extension.toml}:/etc/o-machine/manifests/browser.toml:ro
     secrets:
       - source: browser_token
         target: browser_token
@@ -59,7 +64,7 @@ services:
       - /run/secrets/browser_master_key
       - --allow-insecure-http
       - --source
-      - node:browser
+      - ext:browser
       - --data-dir
       - /var/lib/om-browser
     environment:

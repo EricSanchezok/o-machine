@@ -13,13 +13,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::KernelError;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
+use proto::Value;
 use proto::capability::{
     AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, InterruptPolicy,
     decode_capability_name, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame};
-use proto::{SourceId, Value};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -204,12 +204,14 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
     cfg.max_inline_result_bytes = 64;
     let h = Arc::new(TestHarness::with_config(cfg));
 
-    let node_id = SourceId::new("node:lab")?;
-    let node_src = Source::new(node_id.clone(), "node");
-    h.kernel.gateway().set_memory_token(
-        "tok-node",
-        kernel::gateway::TokenPolicy::extension_only(node_id),
-    )?;
+    let ext_id = proto::ExtensionId::new("lab")?;
+    let node_id = ext_id.source_id();
+    let node_src = Source::new(node_id, "extension");
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-node", kernel::gateway::TokenPolicy::extension(perms))?;
 
     let group = CapabilityGroup {
         name: "shell".to_owned(),
@@ -235,14 +237,14 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
             ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
         )
         .await?;
-    // Dropping stale epoch session must NOT unregister `node_lab_shell__exec` owned by `live_sess`.
+    // Dropping stale epoch session must NOT unregister `ext_lab_shell__exec` owned by `live_sess`.
     stale_sess.disconnect();
     assert!(
         h.kernel
             .capabilities()
             .online_capabilities()
             .iter()
-            .any(|s| s.name == "node_lab_shell__exec")
+            .any(|s| s.name == "ext_lab_shell__exec")
     );
 
     let worker = spawn_remote_shell_worker(Arc::clone(h.kernel.gateway()), live_sess, live_rx);
@@ -252,7 +254,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
 
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(call_turn("c1", "node_lab_shell__exec", json!({}))),
+        ScriptedStep::turn(call_turn("c1", "ext_lab_shell__exec", json!({}))),
     );
     // Step 2 inspects the offloaded Blob ID from Step 1's preview notice and calls `read_blob`.
     h.oracle.push_step(
@@ -375,12 +377,14 @@ impl Capability for DataPayloadCap {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResult {
     let h = Arc::new(TestHarness::new());
-    let node_id = SourceId::new("node:ci")?;
-    let node_src = Source::new(node_id.clone(), "node");
-    h.kernel.gateway().set_memory_token(
-        "tok-ci",
-        kernel::gateway::TokenPolicy::extension_only(node_id),
-    )?;
+    let ext_id = proto::ExtensionId::new("ci-runner")?;
+    let node_id = ext_id.source_id();
+    let node_src = Source::new(node_id, "extension");
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-ci", kernel::gateway::TokenPolicy::extension(perms))?;
     let mut detach_spec = simple_spec("deploy");
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
     let group = CapabilityGroup {
@@ -408,7 +412,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     send_text_frame(&h, &session, "d1", "deploy v1").await?;
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(call_turn("r1", "node_ci_build__deploy", json!({}))),
+        ScriptedStep::turn(call_turn("r1", "ext_ci-runner_build__deploy", json!({}))),
     );
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("v1 deployed")));
@@ -446,7 +450,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     send_text_frame(&h, &session, "d2", "deploy v2").await?;
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(call_turn("r2", "node_ci_build__deploy", json!({}))),
+        ScriptedStep::turn(call_turn("r2", "ext_ci-runner_build__deploy", json!({}))),
     );
     h.oracle.push_step(
         "foreground",
@@ -691,16 +695,20 @@ fn register_local_static_group(
 async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwrite() -> TestResult
 {
     let h = TestHarness::new();
-    let long_a = SourceId::new("macbook-pro-m4-max-studio-1")?;
-    let long_b = SourceId::new("macbook-pro-m4-max-studio-2")?;
-    h.kernel.gateway().set_memory_token(
-        "tok-a",
-        kernel::gateway::TokenPolicy::extension_only(long_a.clone()),
-    )?;
-    h.kernel.gateway().set_memory_token(
-        "tok-b",
-        kernel::gateway::TokenPolicy::extension_only(long_b.clone()),
-    )?;
+    let ext_a = proto::ExtensionId::new("macbook-pro-m4-max-studio-1")?;
+    let ext_b = proto::ExtensionId::new("macbook-pro-m4-max-studio-2")?;
+    let long_a = ext_a.source_id();
+    let long_b = ext_b.source_id();
+    let mut perms_a = proto::ExtensionPermissions::minimal(ext_a);
+    perms_a.upcalls.insert(proto::UpcallKind::Capability);
+    let mut perms_b = proto::ExtensionPermissions::minimal(ext_b);
+    perms_b.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-a", kernel::gateway::TokenPolicy::extension(perms_a))?;
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-b", kernel::gateway::TokenPolicy::extension(perms_b))?;
 
     let shell_group = CapabilityGroup {
         name: "shell".to_owned(),
@@ -744,18 +752,21 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     }
 
     // Remote registration colliding with an existing local group name is rejected transactionally.
-    register_local_static_group(&h, "node_lab_shell", &["local_cmd"])?;
-    let lab_id = SourceId::new("node:lab")?;
+    register_local_static_group(&h, "ext_lab_shell", &["local_cmd"])?;
+    let lab_ext = proto::ExtensionId::new("lab")?;
+    let lab_id = lab_ext.source_id();
+    let mut lab_perms = proto::ExtensionPermissions::minimal(lab_ext);
+    lab_perms.upcalls.insert(proto::UpcallKind::Capability);
     h.kernel.gateway().set_memory_token(
         "tok-lab",
-        kernel::gateway::TokenPolicy::extension_only(lab_id.clone()),
+        kernel::gateway::TokenPolicy::extension(lab_perms),
     )?;
     let remote_collision = h
         .kernel
         .gateway()
         .connect_extension(
             "tok-lab",
-            ExtensionRegistration::new(Source::new(lab_id, "node"))
+            ExtensionRegistration::new(Source::new(lab_id, "extension"))
                 .with_capability_groups(vec![shell_group]),
         )
         .await;
@@ -768,7 +779,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
             .capabilities()
             .online_capabilities()
             .iter()
-            .any(|s| s.name == "node_lab_shell__local_cmd")
+            .any(|s| s.name == "ext_lab_shell__local_cmd")
     );
 
     // Local registration colliding with an existing remote group name is rejected.
@@ -964,11 +975,14 @@ async fn read_blob_at_or_past_eof_returns_clean_eof_without_panicking() -> TestR
 #[allow(clippy::too_many_lines)]
 async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease() -> TestResult {
     let h = Arc::new(TestHarness::new());
-    let node_id = SourceId::new("node:lease-race")?;
-    let node_src = Source::new(node_id.clone(), "node");
+    let ext_id = proto::ExtensionId::new("lease-race")?;
+    let node_id = ext_id.source_id();
+    let node_src = Source::new(node_id, "extension");
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
     h.kernel.gateway().set_memory_token(
         "tok-lease-node",
-        kernel::gateway::TokenPolicy::extension_only(node_id),
+        kernel::gateway::TokenPolicy::extension(perms),
     )?;
 
     let mut locked_spec = simple_spec("build");
@@ -1010,7 +1024,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     send_text_frame(&h, &data_sess, "lease-1", "run build").await?;
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(call_turn("inv_e2", "node_lease-race_ci__build", json!({}))),
+        ScriptedStep::turn(call_turn("inv_e2", "ext_lease-race_ci__build", json!({}))),
     );
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("built")));
@@ -1032,7 +1046,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         "bot",
         ScriptedStep::turn(call_turn(
             "competing_bot_call",
-            "node_lease-race_ci__build",
+            "ext_lease-race_ci__build",
             json!({}),
         )),
     );

@@ -292,10 +292,10 @@ impl PlaneAccess {
         extension: false,
     };
 
-    /// Extension Plane access only (local extensions and remote device nodes).
-    pub const EXTENSION_ONLY: Self = Self {
+    /// Scoped Extension + Control Plane mask bound to an explicit [`ExtensionPermissions`] policy.
+    pub const EXTENSION: Self = Self {
         data: false,
-        control: false,
+        control: true,
         extension: true,
     };
 
@@ -714,17 +714,6 @@ impl TokenPolicy {
         }
     }
 
-    /// Grants Extension Plane access only for `source_id`.
-    #[must_use]
-    pub const fn extension_only(source_id: SourceId) -> Self {
-        Self {
-            source_id,
-            planes: PlaneAccess::EXTENSION_ONLY,
-            label: None,
-            extension: None,
-        }
-    }
-
     /// Grants Data, Control, and Extension Plane access for `source_id`.
     #[must_use]
     pub const fn full(source_id: SourceId) -> Self {
@@ -737,17 +726,13 @@ impl TokenPolicy {
     }
 
     /// Creates a least-privilege extension token pinned authoritatively to
-    /// `permissions.extension_id.source_id()` (`"ext:<id>"`).
+    /// `permissions.extension_id.source_id()` (`"ext:<id>"`) over [`PlaneAccess::EXTENSION`].
     #[must_use]
     pub fn extension(permissions: ExtensionPermissions) -> Self {
         let source_id = permissions.extension_id.source_id();
         Self {
             source_id,
-            planes: PlaneAccess {
-                data: false,
-                control: true,
-                extension: true,
-            },
+            planes: PlaneAccess::EXTENSION,
             label: None,
             extension: Some(permissions),
         }
@@ -762,13 +747,54 @@ impl TokenPolicy {
         self
     }
 
-    /// Attaches an explicit [`ExtensionPermissions`] scope to this policy, ensuring `source_id`
-    /// matches `permissions.extension_id.source_id()`.
+    /// Attaches an explicit [`ExtensionPermissions`] scope to this policy, ensuring `planes` is
+    /// [`PlaneAccess::EXTENSION`] and `source_id` matches `permissions.extension_id.source_id()`.
     #[must_use]
     pub fn with_extension_permissions(mut self, permissions: ExtensionPermissions) -> Self {
         self.source_id = permissions.extension_id.source_id();
+        self.planes = PlaneAccess::EXTENSION;
         self.extension = Some(permissions);
         self
+    }
+
+    /// Validates all cross-field authorization invariants of this token policy (single source of
+    /// truth shared across memory tokens, persisted tokens, `token.create`, `token.put`, and
+    /// defense-in-depth Extension Plane authentication):
+    ///
+    /// - At least one plane must be granted.
+    /// - Every scoped extension token (`extension: Some(perms)`) must use [`PlaneAccess::EXTENSION`],
+    ///   bind `source_id` to `perms.extension_id.source_id()`, and satisfy [`ExtensionPermissions::validate`].
+    /// - Any unscoped token (`extension: None`) granted Extension Plane access must be [`PlaneAccess::FULL`]
+    ///   (machine-owner peer); unscoped non-full Extension Plane tokens are strictly forbidden.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.planes.is_empty() {
+            return Err("token policy must grant at least one plane permission".to_owned());
+        }
+        if let Some(perms) = &self.extension {
+            if self.planes != PlaneAccess::EXTENSION {
+                return Err(format!(
+                    "scoped extension token must use planes '{}' (got '{}')",
+                    PlaneAccess::EXTENSION,
+                    self.planes
+                ));
+            }
+            let expected = perms.extension_id.source_id();
+            if self.source_id != expected {
+                return Err(format!(
+                    "extension token source_id '{}' must match canonical '{expected}'",
+                    self.source_id
+                ));
+            }
+            perms.validate()
+        } else {
+            if self.planes.extension && self.planes != PlaneAccess::FULL {
+                return Err(format!(
+                    "non-full extension plane token ('{}') must declare explicit ExtensionPermissions",
+                    self.planes
+                ));
+            }
+            Ok(())
+        }
     }
 
     /// Converts this authenticated token policy into its unforgeable Control Plane [`Actor`].
@@ -830,6 +856,20 @@ pub struct CreateTokenRequest {
     /// Optional least-privilege extension permission scope (`None` = standard device/operator token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<ExtensionPermissions>,
+}
+
+impl CreateTokenRequest {
+    /// Creates a least-privilege scoped extension token request bound to `permissions.extension_id`.
+    #[must_use]
+    pub fn extension(permissions: ExtensionPermissions) -> Self {
+        Self {
+            source_id: permissions.extension_id.source_id(),
+            planes: PlaneAccess::EXTENSION,
+            label: None,
+            ttl_secs: None,
+            extension: Some(permissions),
+        }
+    }
 }
 
 /// Response payload returned once by Control Plane `"token.create"` carrying the freshly minted secret.

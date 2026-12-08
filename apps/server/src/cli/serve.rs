@@ -15,7 +15,7 @@ use crate::cli::ui::{
     print_running_footer, print_serve_dashboard, print_serve_warnings, print_startup_pairing_banner,
 };
 use crate::config::{
-    CliConfigOverrides, DaemonConfig, ExternalExtensionTokenEntry, LogFormat, StorageSection,
+    CliConfigOverrides, DaemonConfig, ExternalExtensionEntry, LogFormat, StorageSection,
 };
 use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, OMACHINE_RECOVERY_KEY_FILE, default_data_dir,
@@ -63,39 +63,31 @@ pub struct ServeArgs {
     /// Optional `0600` file path receiving the first-boot Recovery Key instead of stdout.
     #[arg(long, env = OMACHINE_RECOVERY_KEY_FILE)]
     pub recovery_key_file: Option<PathBuf>,
-    /// Pre-shared least-privilege extension token file (`<source_id>=<path>`, repeatable; e.g. `node:workspace=/run/secrets/workspace_token`).
-    #[arg(long = "extension-token-file", value_name = "SOURCE_ID=PATH")]
-    pub extension_token_files: Vec<String>,
+    /// Pre-shared least-privilege external extension binding (`<manifest_path>=<token_path>`, repeatable; e.g. `/etc/o-machine/manifests/workspace.toml=/run/secrets/workspace_token`).
+    #[arg(long = "external-extension", value_name = "MANIFEST_PATH=TOKEN_PATH")]
+    pub external_extensions: Vec<String>,
 }
 
-/// Parses a `--extension-token-file <source_id>=<path>` CLI flag into [`ExternalExtensionTokenEntry`].
-pub fn parse_extension_token_file_arg(raw: &str) -> Result<ExternalExtensionTokenEntry> {
-    let Some((raw_source, raw_path)) = raw.split_once('=') else {
+/// Parses a `--external-extension <manifest_path>=<token_path>` CLI flag into [`ExternalExtensionEntry`].
+pub fn parse_external_extension_arg(raw: &str) -> Result<ExternalExtensionEntry> {
+    let Some((raw_manifest, raw_token)) = raw.split_once('=') else {
         return Err(ServerError::InvalidArgument(format!(
-            "invalid --extension-token-file '{raw}' (expected '<source_id>=<path>')"
+            "invalid --external-extension '{raw}' (expected '<manifest_path>=<token_path>')"
         )));
     };
-    let source_id = raw_source.trim();
-    let path = raw_path.trim();
-    if source_id.is_empty()
-        || path.is_empty()
-        || source_id
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    let manifest_path = raw_manifest.trim();
+    let token_path = raw_token.trim();
+    if manifest_path.is_empty() || token_path.is_empty() {
         return Err(ServerError::InvalidArgument(format!(
-            "invalid --extension-token-file '{raw}' (source_id must not contain whitespace/control chars and path must be non-empty)"
+            "invalid --external-extension '{raw}' (both manifest_path and token_path must be non-empty)"
         )));
     }
-    let _ = proto::SourceId::new(source_id).map_err(|err| {
-        ServerError::InvalidArgument(format!(
-            "invalid source_id '{source_id}' in --extension-token-file: {err}"
-        ))
-    })?;
-    Ok(ExternalExtensionTokenEntry {
-        source_id: source_id.to_owned(),
-        token_file: PathBuf::from(path),
-        label: Some("cli-extension-token-file".to_owned()),
+    Ok(ExternalExtensionEntry {
+        manifest_file: Some(PathBuf::from(manifest_path)),
+        extension_id: None,
+        permissions: None,
+        token_file: PathBuf::from(token_path),
+        label: Some("cli-external-extension".to_owned()),
     })
 }
 
@@ -120,10 +112,10 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         None
     };
 
-    let external_extension_tokens: Vec<ExternalExtensionTokenEntry> = args
-        .extension_token_files
+    let external_extensions: Vec<ExternalExtensionEntry> = args
+        .external_extensions
         .iter()
-        .map(|raw| parse_extension_token_file_arg(raw))
+        .map(|raw| parse_external_extension_arg(raw))
         .collect::<Result<Vec<_>>>()?;
 
     let default_cfg_path = ServerLayout::new(&args.data_dir).default_config_path();
@@ -136,7 +128,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             workspace_dir: args.workspace,
             log_format,
             log_file_enabled,
-            external_extension_tokens,
+            external_extensions,
         },
     )?;
 

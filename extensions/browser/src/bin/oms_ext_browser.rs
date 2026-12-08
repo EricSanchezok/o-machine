@@ -5,7 +5,7 @@
 //! Standalone browser automation extension daemon (`oms-ext-browser`).
 //!
 //! Supports two launch modes over `ExtensionPlane` (`WS /v1/extension`):
-//! 1. **Cloud Linux Sidecar / Standalone Node**: `oms-ext-browser serve --endpoint ... --token-file ... --source node:browser --data-dir /var/lib/om-browser` (or `OMACHINE_BROWSER_*` env vars).
+//! 1. **Cloud Linux Sidecar / Standalone Node**: `oms-ext-browser serve --endpoint ... --token-file ... --source ext:browser --data-dir /var/lib/om-browser` (or `OMACHINE_BROWSER_*` env vars).
 //! 2. **`oms` `ExtensionHost` Supervised Mode**: launched with no args and host-injected `OMACHINE_EXT_*` env vars (`extension.toml`).
 
 use std::fmt;
@@ -99,7 +99,7 @@ struct ServeArgs {
     /// Permit plaintext `http://` or `ws://` connections to non-loopback endpoints (e.g. Docker bridge).
     #[arg(long, env = OMACHINE_ALLOW_INSECURE_HTTP, default_value_t = false)]
     allow_insecure_http: bool,
-    /// Authoritative `SourceId` bound to the bearer token (e.g. `node:browser`).
+    /// Authoritative `SourceId` bound to the bearer token (e.g. `ext:browser`).
     #[arg(long, env = OMACHINE_BROWSER_SOURCE_ID)]
     source: Option<String>,
     /// Registered capability group name (default `browser`).

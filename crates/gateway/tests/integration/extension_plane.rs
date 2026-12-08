@@ -52,7 +52,7 @@ fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
 #[tokio::test]
 async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let node_source = Source::new(SourceId::new("node:macbook")?, "node");
+    let node_source = Source::new(SourceId::new("ext:macbook")?, "extension");
 
     let node_client = rig.client(TOKEN_EXTENSION)?;
     let mut node_conn = node_client
@@ -74,7 +74,7 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
 
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "c-remote-1",
-        "node_macbook_mac_tools__run_local",
+        "ext_macbook_mac_tools__run_local",
         json!({ "cmd": "uname" }),
     )));
     rig.oracle.push(ScriptedStep::turn(call_turn(
@@ -140,11 +140,11 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
         Ok(caps
             .capabilities
             .iter()
-            .any(|c| c.name == "node_macbook_mac_tools__run_v2")
+            .any(|c| c.name == "ext_macbook_mac_tools__run_v2")
             && !caps
                 .capabilities
                 .iter()
-                .any(|c| c.name == "node_macbook_mac_tools__run_local"))
+                .any(|c| c.name == "ext_macbook_mac_tools__run_local"))
     })
     .await?;
 
@@ -156,7 +156,7 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
 #[tokio::test]
 async fn extension_plane_wrong_plane_rejected_and_epoch_takeover_succeeds() -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let node_source = Source::new(SourceId::new("node:macbook")?, "node");
+    let node_source = Source::new(SourceId::new("ext:macbook")?, "extension");
 
     let data_client = rig.client(TOKEN_DATA)?;
     let forbidden = data_client
@@ -190,7 +190,7 @@ async fn extension_plane_wrong_plane_rejected_and_epoch_takeover_succeeds() -> T
 
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "c-remote-2",
-        "node_macbook_mac_tools__run_local",
+        "ext_macbook_mac_tools__run_local",
         json!({ "cmd": "uptime" }),
     )));
     rig.oracle

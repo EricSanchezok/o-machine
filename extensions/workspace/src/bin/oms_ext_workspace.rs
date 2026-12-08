@@ -152,8 +152,8 @@ struct ServeArgs {
     /// Read-only directory where OMS cloud skills are synced and exposed as `$OMACHINE_SKILLS_DIR`.
     #[arg(long, env = OMACHINE_WORKSPACE_SKILLS_DIR)]
     skills_dir: Option<PathBuf>,
-    /// Expose `install_skill` and `delete_skill` workspace tools (default `true` in `oms`-supervised
-    /// mode, `false` in standalone/remote sidecar mode).
+    /// Expose `install_skill` and `delete_skill` workspace tools (default `true`; pass
+    /// `--allow-skill-write=false` on read-only workspace sidecars whose permissions omit `skills`).
     #[arg(
         long,
         env = OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE,
@@ -445,7 +445,7 @@ fn resolve_connection_and_mounts(
         mounts,
         spool_dir,
         skills_dir,
-        allow_skill_write: args.allow_skill_write.unwrap_or(false),
+        allow_skill_write: args.allow_skill_write.unwrap_or(true),
         register_control_namespace: args.control_namespace,
     })
 }

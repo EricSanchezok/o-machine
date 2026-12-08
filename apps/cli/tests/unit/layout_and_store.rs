@@ -67,6 +67,7 @@ fn synthetic_paired_client(
             control: true,
             extension: false,
         },
+        extension: None,
         identity: IdentitySnapshot {
             machine_id,
             log: generated.log,

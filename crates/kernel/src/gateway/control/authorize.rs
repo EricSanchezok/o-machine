@@ -11,7 +11,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::auth::TokenPolicy;
 
 /// Returns `true` for non-sensitive read-only Control Plane metadata queries accessible to every
-/// authenticated extension and remote `PlaneAccess::EXTENSION_ONLY` node.
+/// authenticated extension (`TokenPolicy::extension(...)`) and Control Plane operator.
 #[inline]
 #[must_use]
 pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {

@@ -72,7 +72,7 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 COPY --from=builder /usr/local/bin/oms-ext-browser /usr/local/bin/oms-ext-browser
 
 ENV OMACHINE_BROWSER_DATA_DIR=/var/lib/om-browser \
-    OMACHINE_BROWSER_SOURCE_ID=node:browser \
+    OMACHINE_BROWSER_SOURCE_ID=ext:browser \
     OMACHINE_BROWSER_PINCHTAB_BIN=/usr/local/bin/pinchtab \
     OMACHINE_BROWSER_CHROME_BIN=/usr/bin/chromium \
     OMACHINE_BROWSER_CHROMIUM_NO_SANDBOX=true

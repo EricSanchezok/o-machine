@@ -316,33 +316,69 @@ impl DaemonConfig {
                 }
             }
         }
-        let mut seen_sources = BTreeSet::new();
-        for entry in &self.extensions.external_tokens {
-            let trimmed_sid = entry.source_id.trim();
-            if trimmed_sid
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err(ServerError::Validation(format!(
-                    "invalid extensions.external_tokens.source_id '{}' (must not contain whitespace/control chars)",
-                    entry.source_id
-                )));
-            }
-            let sid = proto::SourceId::new(trimmed_sid).map_err(|err| {
-                ServerError::Validation(format!(
-                    "invalid extensions.external_tokens.source_id '{}': {err}",
-                    entry.source_id
-                ))
-            })?;
+        let mut seen_inline_ids = BTreeSet::new();
+        let mut seen_manifests = BTreeSet::new();
+        for (idx, entry) in self.extensions.external.iter().enumerate() {
             if entry.token_file.as_os_str().is_empty() {
                 return Err(ServerError::Validation(format!(
-                    "extensions.external_tokens entry for '{sid}' has empty token_file"
+                    "extensions.external[{idx}] has empty token_file"
                 )));
             }
-            if !seen_sources.insert(sid.as_str().to_owned()) {
-                return Err(ServerError::Validation(format!(
-                    "duplicate source_id '{sid}' in extensions.external_tokens"
-                )));
+            match (
+                &entry.manifest_file,
+                &entry.extension_id,
+                &entry.permissions,
+            ) {
+                (Some(manifest_path), None, None) => {
+                    if manifest_path.as_os_str().is_empty() {
+                        return Err(ServerError::Validation(format!(
+                            "extensions.external[{idx}] has empty manifest_file"
+                        )));
+                    }
+                    if !seen_manifests.insert(manifest_path.clone()) {
+                        return Err(ServerError::Validation(format!(
+                            "duplicate manifest_file '{}' in extensions.external",
+                            manifest_path.display()
+                        )));
+                    }
+                }
+                (Some(_), _, _) => {
+                    return Err(ServerError::Validation(format!(
+                        "extensions.external[{idx}] cannot set both 'manifest_file' and inline 'extension_id'/'permissions'"
+                    )));
+                }
+                (None, Some(raw_id), inline_perms) => {
+                    let trimmed = raw_id.trim();
+                    if trimmed != raw_id {
+                        return Err(ServerError::Validation(format!(
+                            "invalid extensions.external[{idx}].extension_id '{raw_id}' (must not have leading/trailing whitespace)"
+                        )));
+                    }
+                    let ext_id = proto::ExtensionId::new(trimmed).map_err(|err| {
+                        ServerError::Validation(format!(
+                            "invalid extensions.external[{idx}].extension_id '{raw_id}': {err}"
+                        ))
+                    })?;
+                    if !seen_inline_ids.insert(ext_id.as_str().to_owned()) {
+                        return Err(ServerError::Validation(format!(
+                            "duplicate extension_id '{ext_id}' in extensions.external"
+                        )));
+                    }
+                    let perms = inline_perms
+                        .clone()
+                        .unwrap_or_default()
+                        .to_permissions(ext_id.clone());
+                    perms.validate().map_err(|err| {
+                        ServerError::Validation(format!(
+                            "invalid permissions for extensions.external '{ext_id}': {err}"
+                        ))
+                    })?;
+                }
+                (None, None, _) => {
+                    return Err(ServerError::Validation(format!(
+                        "extensions.external[{idx}] must specify either 'manifest_file' or 'extension_id'"
+                    )));
+                }
             }
         }
         Ok(())

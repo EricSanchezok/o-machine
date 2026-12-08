@@ -84,3 +84,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0014 — Multimodal media compilation pipeline, 4-protocol tool-result parity, and cache-aware context media lifecycle](0014-multimodal-media-pipeline-and-context-lifecycle.md)
 - [0015 — Tape-native, sleep-time consolidated, dual-tier `extensions/memory` architecture](0015-memory-extension-architecture.md)
 - [0016 — Standalone `extensions/browser` sidecar, `PinchTab` HTTP backend behind `BrowserBackend`, zero-plaintext credential injection, and deferred media plane](0016-browser-extension-architecture.md)
+- [0017 — Symmetric least-privilege extension authorization across supervised, sidecar, token, and pairing paths](0017-symmetric-extension-authorization-and-external-sidecars.md)

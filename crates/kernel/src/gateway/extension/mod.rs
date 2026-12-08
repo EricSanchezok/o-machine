@@ -357,31 +357,17 @@ impl Gateway {
                 policy.source_id
             )));
         }
+        policy.validate().map_err(KernelError::Unauthorized)?;
         if policy.source_id != registration.source.id {
             return Err(KernelError::Unauthorized(format!(
                 "token bound to '{}' cannot register extension as '{}'",
                 policy.source_id, registration.source.id
             )));
         }
-        if let Some(perms) = &policy.extension {
-            let expected = perms.extension_id.source_id();
-            if policy.source_id != expected {
-                return Err(KernelError::Unauthorized(format!(
-                    "extension token source_id '{}' does not match canonical '{expected}'",
-                    policy.source_id
-                )));
-            }
-        }
         if registration.protocol_version != EXTENSION_PROTOCOL_VERSION {
             return Err(KernelError::InvalidArgument(format!(
                 "unsupported extension protocol_version '{}' (expected '{EXTENSION_PROTOCOL_VERSION}')",
                 registration.protocol_version
-            )));
-        }
-        if !registration.signal_specs.is_empty() && !policy.planes.control {
-            return Err(KernelError::Unauthorized(format!(
-                "token for '{}' lacks control-plane permission to emit declared signal_specs",
-                policy.source_id
             )));
         }
         authorize_registration(policy.extension.as_ref(), registration)?;

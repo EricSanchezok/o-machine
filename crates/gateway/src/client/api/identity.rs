@@ -101,6 +101,8 @@ pub struct PairedClient {
     pub label: Option<String>,
     /// Three-plane authorization mask granted to this device's token.
     pub planes: PlaneAccess,
+    /// Optional least-privilege extension permission scope bound to the paired token.
+    pub extension: Option<proto::ExtensionPermissions>,
     /// Cryptographically verified identity snapshot (log + profile + live challenge proof).
     pub identity: IdentitySnapshot,
 }
@@ -114,6 +116,7 @@ impl fmt::Debug for PairedClient {
             .field("source_id", &self.source_id)
             .field("label", &self.label)
             .field("planes", &self.planes)
+            .field("extension", &self.extension)
             .finish_non_exhaustive()
     }
 }
@@ -327,6 +330,7 @@ impl OMachineClient {
             source_id: redeemed.source_id,
             label: redeemed.label,
             planes: redeemed.planes,
+            extension: redeemed.extension,
             identity: redeemed.identity,
         })
     }

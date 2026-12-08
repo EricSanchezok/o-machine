@@ -489,7 +489,7 @@ pub fn execute_doctor(args: &DoctorArgs) -> DoctorReport {
     checks.push(check_vault_key(&layout));
     checks.push(check_sqlite_database(&layout, loaded_cfg.as_ref()));
     checks.push(check_extensions(&layout));
-    checks.push(check_external_tokens(loaded_cfg.as_ref()));
+    checks.push(check_external_extensions(&layout, loaded_cfg.as_ref()));
     checks.push(check_disk_usage(&layout));
 
     let passed = checks
@@ -1408,10 +1408,10 @@ fn check_extensions(layout: &ServerLayout) -> DoctorCheck {
     }
 }
 
-fn check_external_tokens(cfg: Option<&DaemonConfig>) -> DoctorCheck {
-    let Some(entries) = cfg.map(|c| &c.extensions.external_tokens) else {
+fn check_external_extensions(layout: &ServerLayout, cfg: Option<&DaemonConfig>) -> DoctorCheck {
+    let Some(entries) = cfg.map(|c| &c.extensions.external) else {
         return DoctorCheck {
-            name: "external_tokens".to_owned(),
+            name: "external_extensions".to_owned(),
             status: DoctorStatus::Pass,
             summary: "skipped (config not loaded)".to_owned(),
             details: None,
@@ -1419,7 +1419,7 @@ fn check_external_tokens(cfg: Option<&DaemonConfig>) -> DoctorCheck {
     };
     if entries.is_empty() {
         return DoctorCheck {
-            name: "external_tokens".to_owned(),
+            name: "external_extensions".to_owned(),
             status: DoctorStatus::Pass,
             summary: "none configured".to_owned(),
             details: None,
@@ -1427,33 +1427,54 @@ fn check_external_tokens(cfg: Option<&DaemonConfig>) -> DoctorCheck {
     }
     let mut bad = Vec::new();
     let mut group_notes = Vec::new();
-    for entry in entries {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let ext_label = match crate::runtime::resolve_external_extension_permissions(entry) {
+            Ok(perms) => {
+                let id = perms.extension_id;
+                if !seen_ids.insert(id.clone()) {
+                    bad.push(format!(
+                        "ext:{id}: duplicate resolved extension_id in extensions.external"
+                    ));
+                }
+                let local_bundle = layout.extensions_dir().join(id.as_str()).join("bundle");
+                if local_bundle.is_dir() {
+                    bad.push(format!(
+                        "ext:{id}: collides with locally installed extension at '{}'",
+                        local_bundle.display()
+                    ));
+                }
+                id.source_id().to_string()
+            }
+            Err(err) => {
+                bad.push(format!("external[{idx}]: {err}"));
+                format!("external[{idx}]")
+            }
+        };
         match verify_secret_file_not_world_readable(&entry.token_file) {
             Ok(true) => group_notes.push(format!(
-                "{} ({} group-readable)",
-                entry.source_id,
+                "{ext_label} ({} group-readable)",
                 entry.token_file.display()
             )),
             Ok(false) => {}
             Err(err) => bad.push(format!(
-                "{} ({}): {err}",
-                entry.source_id,
+                "{ext_label} ({}): {err}",
                 entry.token_file.display()
             )),
         }
     }
     if bad.is_empty() {
         DoctorCheck {
-            name: "external_tokens".to_owned(),
+            name: "external_extensions".to_owned(),
             status: DoctorStatus::Pass,
             summary: format!("{} configured and verified", entries.len()),
             details: (!group_notes.is_empty()).then(|| group_notes.join("; ")),
         }
     } else {
         DoctorCheck {
-            name: "external_tokens".to_owned(),
+            name: "external_extensions".to_owned(),
             status: DoctorStatus::Fail,
-            summary: format!("{} invalid external extension token file(s)", bad.len()),
+            summary: format!("{} invalid external extension binding(s)", bad.len()),
             details: Some(bad.join("; ")),
         }
     }

@@ -153,13 +153,26 @@ fn plane_access_display_defaults_and_create_pairing_request_round_trip() -> Test
     assert_eq!(PlaneAccess::FULL.to_string(), "data,control,extension");
     assert_eq!(PlaneAccess::DATA_ONLY.to_string(), "data");
     assert_eq!(PlaneAccess::CONTROL_ONLY.to_string(), "control");
-    assert_eq!(PlaneAccess::EXTENSION_ONLY.to_string(), "extension");
+    assert_eq!(PlaneAccess::EXTENSION.to_string(), "control,extension");
 
     // Empty JSON object deserializes into an open full-peer pairing request.
     let open: CreatePairingRequest = serde_json::from_value(json!({}))?;
     assert_eq!(open, CreatePairingRequest::full_peer());
     assert_eq!(open.planes, PlaneAccess::FULL);
     assert!(open.source_id.is_none());
+    assert!(open.extension.is_none());
+
+    // Scoped extension pairing request round-trips with canonical ext:<id> and PlaneAccess::EXTENSION.
+    let perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("robot")?);
+    let scoped = CreatePairingRequest::extension(perms.clone());
+    assert_eq!(
+        scoped.source_id.as_ref().map(proto::SourceId::as_str),
+        Some("ext:robot")
+    );
+    assert_eq!(scoped.planes, PlaneAccess::EXTENSION);
+    assert_eq!(scoped.extension, Some(perms));
+    let roundtrip: CreatePairingRequest = serde_json::from_value(serde_json::to_value(&scoped)?)?;
+    assert_eq!(roundtrip, scoped);
 
     // Unknown fields are rejected strictly (`#[serde(deny_unknown_fields)]`).
     assert!(serde_json::from_value::<PlaneAccess>(json!({ "unknown": true })).is_err());

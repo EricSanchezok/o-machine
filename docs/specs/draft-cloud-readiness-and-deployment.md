@@ -26,7 +26,7 @@ Implemented and verified in [0011 — Public-Internet Hardening, Domain-Migratio
 Implemented and verified in [0012 — Wave 1 Audit Remediation, Single-Host Cloud Ops, Multi-Client Extension Distribution, and Packaging](0012-cloud-ops-extension-distribution-and-packaging.md).
 
 - Note: GUI control-schema self-description (`<namespace>.schema`) is intentionally deferred until Desktop/Mobile GUI development (YAGNI), where it will reuse standard JSON Schema symmetrical with `CapabilitySpec`.
-- Note: Sidecar bootstrap credentials standardized on Docker/Kubernetes/systemd read-only secret file mounts (`[[extensions.external_tokens]]` / `--extension-token-file` + `--token-file`) backed by `Gateway::set_memory_token`, avoiding plaintext secret env-var DSLs.
+- Note: Sidecar bootstrap credentials standardized on Docker/Kubernetes/systemd read-only secret file mounts (`[[extensions.external]]` / `--external-extension` + `--token-file`) backed by `Gateway::set_memory_token(..., TokenPolicy::extension(perms))`, avoiding plaintext secret env-var DSLs.
 
 ### Wave 3 — Cloud-Native Stateless Persistence & Mobile Push Seam (P2 Cloud-Native)
 

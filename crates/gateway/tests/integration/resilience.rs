@@ -165,7 +165,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
 #[tokio::test]
 async fn resilient_extension_client_re_registers_after_server_restart() -> TestResult {
     let mut rig = GatewayTestRig::start().await?;
-    let source = Source::new(SourceId::new("node:macbook")?, "node");
+    let source = Source::new(SourceId::new("ext:macbook")?, "extension");
     let groups = vec![CapabilityGroup {
         name: "edge".to_owned(),
         exposure: AgentExposure::Both,
@@ -220,10 +220,10 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
     }
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Dispatch a Foreground turn calling the re-registered `node_macbook_edge__ping_edge` capability.
+    // Dispatch a Foreground turn calling the re-registered `ext_macbook_edge__ping_edge` capability.
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "c-edge-1",
-        "node_macbook_edge__ping_edge",
+        "ext_macbook_edge__ping_edge",
         json!({}),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("edge-ok")));

@@ -54,7 +54,7 @@ All tools use `InterruptPolicy::Cancel` and wire `ctx.cancel()` into `tokio::sel
 ### 5. Sidecar Packaging
 
 - `deploy/Dockerfile.browser`: Multi-stage Debian slim `amd64`/`arm64` non-root (`UID/GID 10001`) image bundling `oms-ext-browser`, SHA-256-verified pinned `pinchtab` binary (`v0.15.2`+), Chromium, `fonts-noto-cjk`, and `ca-certificates`.
-- `deploy/docker-compose.browser.yml`: Composable Compose override pairing `oms` (`--extension-token-file node:browser=/run/secrets/browser_token`) with `oms-browser` (`cap_drop: ALL`, `no-new-privileges:true`, `shm_size: "1gb"`, persistent `/var/lib/om-browser` volume, and Docker Secret mounts for `browser_token` and `browser_master_key`).
+- `deploy/docker-compose.browser.yml`: Composable Compose override pairing `oms` (`--external-extension /etc/o-machine/manifests/browser.toml=/run/secrets/browser_token` mounting `extensions/browser/extension.toml` read-only) with `oms-browser` (`--source ext:browser`, `cap_drop: ALL`, `no-new-privileges:true`, `shm_size: "1gb"`, persistent `/var/lib/om-browser` volume, and Docker Secret mounts for `browser_token` and `browser_master_key`).
 
 ## Plan
 

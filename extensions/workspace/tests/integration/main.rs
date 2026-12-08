@@ -45,8 +45,7 @@ use proto::signal::{SignalFilter, SignalTopic};
 use proto::skill::{SkillPutFile, SkillPutRequest};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{
-    Actor, BlobId, BotId, ExtensionId, ExtensionPermissions, PlaneAccess, SourceId, SyscallScope,
-    UpcallKind,
+    Actor, BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind,
 };
 use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::{Value, json};
@@ -621,20 +620,20 @@ impl SidecarE2eHarness {
             .gateway()
             .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
 
-        let sidecar_source = SourceId::new("node:cloud")?;
+        let sidecar_ext_id = ExtensionId::new("workspace")?;
+        let sidecar_source = sidecar_ext_id.source_id();
         let sidecar_token = "tok_sidecar_cloud_ws";
+        let mut sidecar_perms = ExtensionPermissions::minimal(sidecar_ext_id);
+        sidecar_perms.upcalls.insert(UpcallKind::Capability);
+        sidecar_perms.upcalls.insert(UpcallKind::Control);
+        sidecar_perms.upcalls.insert(UpcallKind::Signal);
+        sidecar_perms
+            .control_provide
+            .insert(WORKSPACE_CONTROL_NAMESPACE.to_owned());
+        sidecar_perms.syscalls.insert(SyscallScope::Storage);
         kernel.gateway().set_memory_token(
             sidecar_token,
-            TokenPolicy {
-                source_id: sidecar_source.clone(),
-                label: Some("cloud-sidecar".to_owned()),
-                planes: PlaneAccess {
-                    data: false,
-                    control: false,
-                    extension: true,
-                },
-                extension: None,
-            },
+            TokenPolicy::extension(sidecar_perms).with_label("cloud-sidecar"),
         )?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -759,7 +758,7 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         ))
         .await?;
 
-    let sidecar_source = SourceId::new("node:cloud")?;
+    let sidecar_source = SourceId::new("ext:workspace")?;
     let pull_a = encode_remote_capability_name(&sidecar_source, "work_a", "pull_blob");
     let exec_a = encode_remote_capability_name(&sidecar_source, "work_a", "exec");
     let push_a = encode_remote_capability_name(&sidecar_source, "work_a", "push_blob");
@@ -1437,10 +1436,15 @@ fn register_skill_e2e_tokens(kernel: &Kernel) -> Result<(SourceId, SourceId), Bo
         .gateway()
         .set_memory_token("tok_local_ws_skills", TokenPolicy::extension(local_perms))?;
 
-    let remote_source = SourceId::new("node:remote")?;
+    let remote_ext_id = ExtensionId::new("remote-ws")?;
+    let remote_source = remote_ext_id.source_id();
+    let mut remote_perms = ExtensionPermissions::minimal(remote_ext_id);
+    remote_perms.upcalls.insert(UpcallKind::Capability);
+    remote_perms.upcalls.insert(UpcallKind::Signal);
+    remote_perms.syscalls.insert(SyscallScope::Storage);
     kernel.gateway().set_memory_token(
         "tok_remote_readonly_ws",
-        TokenPolicy::extension_only(remote_source.clone()),
+        TokenPolicy::extension(remote_perms),
     )?;
     Ok((local_ext_id.source_id(), remote_source))
 }
@@ -1598,7 +1602,7 @@ async fn verify_workspace_skill_roundtrip(
         .await?;
     assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
 
-    // Remote `EXTENSION_ONLY` node receives `Signal::SkillsChanged` and syncs live.
+    // Scoped remote extension (without `skills` syscall) receives `Signal::SkillsChanged` and syncs live.
     let v1_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v1_root).await?;
     let remote_v1 = bot
@@ -1742,7 +1746,7 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
             "--token-file",
             &tok_file.to_string_lossy(),
             "--source",
-            "node:workspace",
+            "ext:workspace",
             "--workdir",
             &ws_dir.to_string_lossy(),
             "--allow-insecure-http",
@@ -1763,10 +1767,20 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
         SystemClock::shared(),
         bundle.into_kernel_deps(oracle),
     ));
-    let source_id = SourceId::new("node:workspace")?;
+    let ws_ext_id = ExtensionId::new("workspace")?;
+    let source_id = ws_ext_id.source_id();
+    let mut ws_perms = ExtensionPermissions::minimal(ws_ext_id);
+    ws_perms.upcalls.insert(UpcallKind::Capability);
+    ws_perms.upcalls.insert(UpcallKind::Control);
+    ws_perms.upcalls.insert(UpcallKind::Signal);
+    ws_perms
+        .control_provide
+        .insert(WORKSPACE_CONTROL_NAMESPACE.to_owned());
+    ws_perms.syscalls.insert(SyscallScope::Storage);
+    ws_perms.syscalls.insert(SyscallScope::Skills);
     kernel.gateway().set_memory_token(
         "tok_sidecar_file_auth_secret_999",
-        TokenPolicy::extension_only(source_id.clone()),
+        TokenPolicy::extension(ws_perms),
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
@@ -1782,7 +1796,7 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
             "--token-file",
             &tok_file.to_string_lossy(),
             "--source",
-            "node:workspace",
+            "ext:workspace",
             "--workdir",
             &ws_dir.to_string_lossy(),
             "--spool-dir",

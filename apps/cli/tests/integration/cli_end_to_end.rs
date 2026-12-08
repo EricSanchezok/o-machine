@@ -1237,6 +1237,48 @@ async fn wave1_auto_sync_endpoints_and_token_create_rotate_update_local_store() 
     Ok(())
 }
 
+async fn verify_scoped_extension_token_and_pair_cli(cli_dir_str: &str) -> TestResult {
+    run_cli(
+        cli_dir_str,
+        &[
+            "token",
+            "create",
+            "--extension-id",
+            "robot",
+            "--upcall",
+            "capability",
+            "--upcall",
+            "signal",
+            "--syscall",
+            "storage",
+            "--signal-emit",
+            "robot",
+            "--label",
+            "Lab Robot",
+        ],
+    )
+    .await?;
+    run_cli(
+        cli_dir_str,
+        &[
+            "pair",
+            "create",
+            "--extension-id",
+            "cam-node",
+            "--upcall",
+            "capability",
+            "--syscall",
+            "storage",
+            "--label",
+            "Jetson Cam",
+        ],
+    )
+    .await?;
+    run_cli(cli_dir_str, &["token", "list"]).await?;
+    run_cli(cli_dir_str, &["pair", "list"]).await?;
+    Ok(())
+}
+
 async fn verify_wave1_token_lifecycle_and_platform(
     cli_dir: &std::path::Path,
     cli_dir_str: &str,
@@ -1244,7 +1286,8 @@ async fn verify_wave1_token_lifecycle_and_platform(
     base_url: &str,
 ) -> TestResult {
     let synced = store.load_machine(Some("prod"))?;
-    // 2. `om token create` mints a scoped CI token directly.
+    // 2. `om token create` mints both a scoped CI token and a least-privilege extension token,
+    //    and `om pair create` mints a symmetric scoped extension pairing ticket.
     run_cli(
         cli_dir_str,
         &[
@@ -1261,7 +1304,7 @@ async fn verify_wave1_token_lifecycle_and_platform(
         ],
     )
     .await?;
-    run_cli(cli_dir_str, &["token", "list"]).await?;
+    verify_scoped_extension_token_and_pair_cli(cli_dir_str).await?;
 
     // 3. `om token rotate` rotates the active paired profile's own token, updates `0600` token file
     //    + `machines.toml`, immediately revokes the old secret, and keeps `om status` working!

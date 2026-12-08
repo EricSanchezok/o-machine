@@ -119,11 +119,8 @@ impl ServerDaemon {
         let _migration_report =
             crate::migrate::prepare_server_data_dir(&layout, explicit_config_path)?;
 
-        // Validate and read any pre-shared external sidecar token files BEFORE initializing the
-        // identity keystore so a bad/missing secret file on first boot fails cleanly without
-        // creating `identity/signing.key` and dropping an unseen one-time Recovery Key.
-        let loaded_external_tokens =
-            load_external_extension_tokens(&opts.config.extensions.external_tokens)?;
+        let (loaded_external_extensions, reserved_external_ids) =
+            load_external_extensions(&opts.config.extensions.external, layout.extensions_dir())?;
 
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
@@ -172,25 +169,25 @@ impl ServerDaemon {
             .await?;
         let _ = kernel.recover().await?;
 
-        if let Some(host) = oracle_host.as_ref() {
-            host.attach_signals(Arc::downgrade(kernel.signals()));
-            let oracle_ctrl: Arc<dyn ControlNamespace> =
-                Arc::clone(host) as Arc<dyn ControlNamespace>;
-            kernel
-                .gateway()
-                .register_host_control_service(OracleHost::control_service_spec(), oracle_ctrl)?;
-        }
+        mount_oracle_host(&kernel, oracle_host.as_ref())?;
 
-        let extensions =
-            mount_extension_host(&kernel, &storage, &layout, &opts.config, addr, clock)?;
+        let extensions = mount_extension_host(
+            &kernel,
+            &storage,
+            &layout,
+            &opts.config,
+            addr,
+            clock,
+            reserved_external_ids,
+        )?;
 
         let startup_pairing =
             maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
 
-        // Register pre-validated external sidecar secret-file tokens STRICTLY AFTER
+        // Register pre-validated external sidecar extension tokens STRICTLY AFTER
         // `maybe_mint_startup_pairing` so first-boot `AutoIfNoTokens` peer pairing QR is never
         // suppressed by pre-wired sidecars, and BEFORE the TCP listener begins serving requests.
-        register_external_extension_tokens(&kernel, loaded_external_tokens)?;
+        register_external_extensions(&kernel, loaded_external_extensions)?;
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
@@ -510,6 +507,17 @@ async fn maybe_mint_startup_pairing(
     }))
 }
 
+fn mount_oracle_host(kernel: &Arc<Kernel>, oracle_host: Option<&Arc<OracleHost>>) -> Result<()> {
+    if let Some(host) = oracle_host {
+        host.attach_signals(Arc::downgrade(kernel.signals()));
+        let oracle_ctrl: Arc<dyn ControlNamespace> = Arc::clone(host) as Arc<dyn ControlNamespace>;
+        kernel
+            .gateway()
+            .register_host_control_service(OracleHost::control_service_spec(), oracle_ctrl)?;
+    }
+    Ok(())
+}
+
 fn mount_extension_host(
     kernel: &Arc<Kernel>,
     storage: &StorageBundle,
@@ -517,6 +525,7 @@ fn mount_extension_host(
     config: &DaemonConfig,
     addr: SocketAddr,
     clock: Arc<dyn Clock>,
+    reserved_external_ids: std::collections::BTreeSet<proto::ExtensionId>,
 ) -> Result<Arc<ExtensionHost>> {
     let extensions = Arc::new(ExtensionHost::new(
         Arc::downgrade(kernel.gateway()),
@@ -530,6 +539,7 @@ fn mount_extension_host(
             loopback_endpoint: resolve_loopback_endpoint(addr),
             env: crate::env::build_extension_host_env(),
             fetch_policy: config.to_remote_bundle_fetch_policy(),
+            reserved_external_ids,
         },
     )?);
     extensions.attach_signals(Arc::downgrade(kernel.signals()));
@@ -542,64 +552,116 @@ fn mount_extension_host(
 
 const MAX_EXTERNAL_TOKEN_FILE_BYTES: u64 = 4_096;
 
-struct LoadedExternalToken {
-    source_id: proto::SourceId,
+struct LoadedExternalExtension {
+    permissions: proto::ExtensionPermissions,
     token: zeroize::Zeroizing<String>,
     label: Option<String>,
 }
 
-fn load_external_extension_tokens(
-    entries: &[crate::config::ExternalExtensionTokenEntry],
-) -> Result<Vec<LoadedExternalToken>> {
+/// Resolves and validates [`proto::ExtensionPermissions`] for a single [`crate::config::ExternalExtensionEntry`]
+/// from either its referenced `manifest_file` (`extension.toml`) or inline `extension_id` + `[permissions]`.
+pub(crate) fn resolve_external_extension_permissions(
+    entry: &crate::config::ExternalExtensionEntry,
+) -> Result<proto::ExtensionPermissions> {
+    match (&entry.manifest_file, &entry.extension_id, &entry.permissions) {
+        (Some(manifest_path), None, None) => {
+            let manifest =
+                host::extension::load_extension_manifest_from_file(manifest_path).map_err(
+                    |err| {
+                        ServerError::Config(format!(
+                            "failed to load external extension manifest '{}': {err}",
+                            manifest_path.display()
+                        ))
+                    },
+                )?;
+            let perms = manifest.to_permissions();
+            perms.validate().map_err(ServerError::Validation)?;
+            Ok(perms)
+        }
+        (Some(_), _, _) => Err(ServerError::Validation(
+            "external extension entry cannot specify both 'manifest_file' and inline 'extension_id'/'permissions'"
+                .to_owned(),
+        )),
+        (None, Some(raw_id), inline_perms) => {
+            let ext_id = proto::ExtensionId::new(raw_id.trim()).map_err(|err| {
+                ServerError::Validation(format!(
+                    "invalid external extension_id '{raw_id}': {err}"
+                ))
+            })?;
+            let perms = inline_perms
+                .clone()
+                .unwrap_or_default()
+                .to_permissions(ext_id);
+            perms.validate().map_err(ServerError::Validation)?;
+            Ok(perms)
+        }
+        (None, None, _) => Err(ServerError::Validation(
+            "external extension entry must specify either 'manifest_file' or 'extension_id'"
+                .to_owned(),
+        )),
+    }
+}
+
+fn load_external_extensions(
+    entries: &[crate::config::ExternalExtensionEntry],
+    local_extensions_dir: &Path,
+) -> Result<(
+    Vec<LoadedExternalExtension>,
+    std::collections::BTreeSet<proto::ExtensionId>,
+)> {
     let mut loaded = Vec::with_capacity(entries.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
     for entry in entries {
-        let source_id = proto::SourceId::new(entry.source_id.trim()).map_err(|err| {
-            ServerError::Validation(format!(
-                "invalid external extension token source_id '{}': {err}",
-                entry.source_id
-            ))
-        })?;
-        let (token, group_readable) = host::fs::read_secret_token_file(
-            &entry.token_file,
-            MAX_EXTERNAL_TOKEN_FILE_BYTES,
-        )
-        .map_err(|err| {
-            ServerError::Config(format!(
-                "failed to load external extension token file '{}' for '{source_id}': {err}",
-                entry.token_file.display()
-            ))
-        })?;
+        let permissions = resolve_external_extension_permissions(entry)?;
+        let ext_id = &permissions.extension_id;
+        if !seen_ids.insert(ext_id.clone()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate resolved extension_id '{ext_id}' in extensions.external"
+            )));
+        }
+        let local_bundle_dir = local_extensions_dir.join(ext_id.as_str()).join("bundle");
+        if local_bundle_dir.is_dir() {
+            return Err(ServerError::Config(format!(
+                "external extension '{ext_id}' collides with locally installed extension at '{}'; remove the local extension or use a distinct extension_id",
+                local_bundle_dir.display()
+            )));
+        }
+        let (token, group_readable) =
+            host::fs::read_secret_token_file(&entry.token_file, MAX_EXTERNAL_TOKEN_FILE_BYTES)
+                .map_err(|err| {
+                    ServerError::Config(format!(
+                        "failed to load external extension token file '{}' for '{ext_id}': {err}",
+                        entry.token_file.display()
+                    ))
+                })?;
         if group_readable {
             info!(
-                source_id = %source_id,
+                extension_id = %ext_id,
                 path = %entry.token_file.display(),
                 "loading group-readable external extension token file (container/fsGroup mount)"
             );
         }
-        loaded.push(LoadedExternalToken {
-            source_id,
+        loaded.push(LoadedExternalExtension {
+            permissions,
             token,
             label: entry.label.clone(),
         });
     }
-    Ok(loaded)
+    Ok((loaded, seen_ids))
 }
 
-fn register_external_extension_tokens(
+fn register_external_extensions(
     kernel: &Kernel,
-    entries: Vec<LoadedExternalToken>,
+    entries: Vec<LoadedExternalExtension>,
 ) -> Result<()> {
     let count = entries.len();
     for entry in entries {
-        let mut policy = kernel::gateway::TokenPolicy::extension_only(entry.source_id);
+        let mut policy = kernel::gateway::TokenPolicy::extension(entry.permissions);
         policy.label = entry.label.or_else(|| Some("external-sidecar".to_owned()));
         kernel.gateway().set_memory_token(&entry.token, policy)?;
     }
     if count > 0 {
-        info!(
-            count,
-            "loaded external secret-file sidecar extension tokens"
-        );
+        info!(count, "loaded scoped external sidecar extension tokens");
     }
     Ok(())
 }

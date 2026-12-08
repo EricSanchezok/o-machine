@@ -67,7 +67,7 @@ COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-work
 ENV OMACHINE_WORKSPACE_DIR=/workspace \
     OMACHINE_WORKSPACE_SPOOL_DIR=/var/tmp/om-spool \
     OMACHINE_WORKSPACE_SKILLS_DIR=/var/lib/om-workspace/skills \
-    OMACHINE_WORKSPACE_SOURCE_ID=node:workspace \
+    OMACHINE_WORKSPACE_SOURCE_ID=ext:workspace \
     OMACHINE_WORKSPACE_SANDBOX=auto \
     OMACHINE_WORKSPACE_MIRROR=auto
 

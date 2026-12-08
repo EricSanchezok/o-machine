@@ -530,3 +530,65 @@ async fn client_blocks_non_loopback_plaintext_http_by_default_and_auto_syncs_pro
     assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn live_http_scoped_extension_pairing_enforces_exact_permissions() -> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let full = rig.client(crate::harness::TOKEN_FULL)?;
+
+    let mut perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("cam-node")?);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    perms.syscalls.insert(proto::SyscallScope::Storage);
+
+    let created = full
+        .pairing()
+        .create(&CreatePairingRequest::extension(perms.clone()))
+        .await?;
+    assert_eq!(created.summary.planes, PlaneAccess::EXTENSION);
+    assert_eq!(
+        created.summary.source_id.as_ref().map(SourceId::as_str),
+        Some("ext:cam-node")
+    );
+    assert_eq!(created.summary.extension.as_ref(), Some(&perms));
+
+    let paired = OMachineClient::pair_from_uri(
+        &created.uri,
+        PairOptions {
+            device_label: Some("Jetson Cam".to_owned()),
+            device_kind: Some("node".to_owned()),
+            source_id: None,
+            allow_insecure_http: true,
+        },
+    )
+    .await?;
+    assert_eq!(paired.source_id.as_str(), "ext:cam-node");
+    assert_eq!(paired.planes, PlaneAccess::EXTENSION);
+    assert_eq!(paired.extension.as_ref(), Some(&perms));
+
+    let node_client = OMachineClient::new(ClientConfig::new(&rig.base_url, &paired.token))?;
+    // Declared Storage works for blob upload; Data Plane and Signal Plane are forbidden.
+    let receipt = node_client
+        .blobs()
+        .upload(proto::event::BlobData::new(
+            "text/plain",
+            Some("frame.txt".to_owned()),
+            proto::Bytes::from_static(b"ok"),
+        ))
+        .await?;
+    assert!(!receipt.id.as_str().is_empty());
+    assert!(matches!(
+        node_client.connect_data("cli").await,
+        Err(GatewayError::Forbidden(_))
+    ));
+    assert!(matches!(
+        node_client
+            .connect_signals(proto::signal::SignalFilter::default())
+            .await,
+        Err(GatewayError::Forbidden(_))
+    ));
+    assert!(matches!(
+        node_client.tokens().list().await,
+        Err(GatewayError::Unauthorized(_) | GatewayError::Forbidden(_))
+    ));
+    Ok(())
+}

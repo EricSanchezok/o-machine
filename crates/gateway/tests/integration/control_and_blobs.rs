@@ -447,9 +447,9 @@ async fn skills_api_round_trips_put_tree_incremental_diff_etag_and_delete() -> T
     assert_eq!(fetched.description, "Edit PDFs safely v2");
     assert_eq!(fetched.tree_sha256, updated.skill.tree_sha256);
 
-    // Remote `PlaneAccess::EXTENSION_ONLY` node can read skill metadata over live HTTP,
+    // Scoped remote extension without `SyscallScope::Skills` can read skill metadata over live HTTP,
     // while write operations (`skill.put` / `skill.delete`) are strictly rejected.
-    assert_remote_extension_only_readonly_skills(&rig, &updated.skill.tree_sha256).await?;
+    assert_remote_extension_readonly_skills(&rig, &updated.skill.tree_sha256).await?;
 
     assert!(admin.skills().delete("pdf-editor").await?);
     assert!(!admin.skills().delete("pdf-editor").await?);
@@ -457,7 +457,7 @@ async fn skills_api_round_trips_put_tree_incremental_diff_etag_and_delete() -> T
     Ok(())
 }
 
-async fn assert_remote_extension_only_readonly_skills(
+async fn assert_remote_extension_readonly_skills(
     rig: &GatewayTestRig,
     expected_tree_sha256: &str,
 ) -> TestResult {
