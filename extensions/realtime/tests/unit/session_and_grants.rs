@@ -469,7 +469,7 @@ async fn send_data_caps_track_mute_session_update_and_dispatches() -> TestResult
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].delivery, RealtimeDataDelivery::Reliable);
         assert_eq!(sent[0].topic.as_deref(), Some(TOPIC_CONTROL_RELIABLE));
-        assert!(!sent[0].bytes.is_empty());
+        assert_ne!(sent[0].bytes, Vec::<u8>::new());
     }
 
     let _ = h
@@ -724,7 +724,7 @@ async fn closed_sessions_archive_out_of_hot_prefix_and_prune_history_bound() -> 
             )
             .await?,
     )?;
-    assert!(active_list.sessions.is_empty());
+    assert_eq!(active_list.sessions, Vec::new());
 
     // Recent closed session remains readable via `session.get`.
     let got: om_ext_realtime::RealtimeSessionGetResponse = serde_json::from_value(

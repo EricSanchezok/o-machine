@@ -119,7 +119,7 @@ async fn token_revoked_matrix_protects_graceful_rotation_and_evicts_emergency_re
             .handle_token_revoked("tok_old", &device_src, reason, true, &cancel)
             .await?;
         assert!(outcome.ignored_graceful_rotation);
-        assert!(outcome.evicted_identities.is_empty());
+        assert_eq!(outcome.evicted_identities, Vec::<String>::new());
     }
     assert!(
         h.provider
