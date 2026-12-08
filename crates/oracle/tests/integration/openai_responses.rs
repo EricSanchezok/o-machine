@@ -8,13 +8,15 @@ use std::sync::Mutex;
 
 use kernel::CancelToken;
 use kernel::oracle::{Context, FinishReason, InferDelta, InferRequest, Oracle};
+use kernel::store::BlobStore;
 use oracle::{OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
-use proto::event::{AssistantTurn, EventKind, Part, ReasoningBlock};
+use proto::capability::CapabilityCall;
+use proto::event::{AssistantTurn, BlobData, EventKind, Part, ReasoningBlock};
 use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
-use crate::mock_server::{MockResponse, MockServer};
+use crate::mock_server::{MockResponse, MockServer, sample_pdf_bytes, sample_png_bytes};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openai_responses_streams_encrypted_reasoning_tool_calls_and_usage() -> TestResult {
@@ -112,5 +114,131 @@ async fn openai_responses_streams_encrypted_reasoning_tool_calls_and_usage() -> 
     assert_eq!(outcome.usage.cached_read_tokens, 80);
     assert_eq!(outcome.usage.output_tokens, 40);
     assert_eq!(outcome.usage.reasoning_tokens, 20);
+    Ok(())
+}
+
+fn sample_multimodal_responses_context(img_id: proto::BlobId, pdf_id: proto::BlobId) -> Context {
+    let call = |id: &str, name: &str| CapabilityCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        args: json!({}),
+    };
+    Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("inspect artifacts")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![
+                    call("c_media", "read_blob"),
+                    call("c_text", "ping"),
+                    call("c_err_img", "capture"),
+                ],
+            }),
+            EventKind::CapabilityResult {
+                call_id: "c_media".to_owned(),
+                parts: vec![
+                    Part::text("loaded"),
+                    Part::blob(img_id.clone(), "image/png", Some("ui.png".to_owned())),
+                    Part::blob(pdf_id, "application/pdf", Some("report.pdf".to_owned())),
+                ],
+                is_error: false,
+            },
+            EventKind::CapabilityResult {
+                call_id: "c_text".to_owned(),
+                parts: vec![Part::text("pong")],
+                is_error: false,
+            },
+            EventKind::CapabilityResult {
+                call_id: "c_err_img".to_owned(),
+                parts: vec![Part::blob(img_id, "image/png", Some("err.png".to_owned()))],
+                is_error: true,
+            },
+        ],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_responses_encodes_multimodal_function_call_output_arrays_and_text_strings()
+-> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"seen\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiResponses,
+            server.url(),
+            Some("sk-test".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let img_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("ui.png".to_owned()),
+            sample_png_bytes(8, 8),
+        ))
+        .await?;
+    let pdf_id = blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("report.pdf".to_owned()),
+            sample_pdf_bytes(1),
+        ))
+        .await?;
+    let ctx = sample_multimodal_responses_context(img_id, pdf_id);
+    let cancel = CancelToken::new();
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body = server.recorded()[0].json_body()?;
+    let input = body["input"].as_array().ok_or("missing input array")?;
+    let fco_media = &input[4];
+    assert_eq!(fco_media["type"], "function_call_output");
+    assert_eq!(fco_media["call_id"], "c_media");
+    assert_eq!(fco_media["output"][0]["type"], "input_text");
+    assert_eq!(fco_media["output"][0]["text"], "loaded");
+    assert_eq!(fco_media["output"][1]["type"], "input_image");
+    assert!(
+        fco_media["output"][1]["image_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+    );
+    assert_eq!(fco_media["output"][2]["type"], "input_file");
+    assert_eq!(fco_media["output"][2]["filename"], "report.pdf");
+    assert!(
+        fco_media["output"][2]["file_data"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:application/pdf;base64,"))
+    );
+
+    assert_eq!(input[5]["call_id"], "c_text");
+    assert_eq!(input[5]["output"], "pong");
+    assert_eq!(input[6]["call_id"], "c_err_img");
+    assert_eq!(input[6]["output"][0]["text"], "[tool_error]");
+    assert_eq!(input[6]["output"][1]["type"], "input_image");
     Ok(())
 }

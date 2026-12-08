@@ -234,3 +234,114 @@ async fn gemini_preserves_multi_call_signatures_unique_ids_and_deep_merges_extra
     assert_eq!(req2["contents"][1]["parts"][1]["thoughtSignature"], "sig_b");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_nests_multimodal_function_response_parts_with_unique_refs_and_1to1_parity()
+-> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"analyzed\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "google".to_owned(),
+        ProviderConfig::new(WireProtocol::Gemini, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let img_a = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("shot.png".to_owned()),
+            sample_png_bytes(8, 8),
+        ))
+        .await?;
+    let img_b = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("shot.png".to_owned()),
+            sample_png_bytes(10, 10),
+        ))
+        .await?;
+
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("compare two shots")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![
+                    CapabilityCall {
+                        call_id: "g1".to_owned(),
+                        name: "capture".to_owned(),
+                        args: json!({}),
+                    },
+                    CapabilityCall {
+                        call_id: "g2".to_owned(),
+                        name: "ping".to_owned(),
+                        args: json!({}),
+                    },
+                ],
+            }),
+            EventKind::CapabilityResult {
+                call_id: "g1".to_owned(),
+                parts: vec![
+                    Part::text("two images"),
+                    Part::blob(img_a, "image/png", Some("shot.png".to_owned())),
+                    Part::blob(img_b, "image/png", Some("shot.png".to_owned())),
+                ],
+                is_error: false,
+            },
+            EventKind::CapabilityResult {
+                call_id: "g2".to_owned(),
+                parts: vec![Part::text("pong")],
+                is_error: false,
+            },
+        ],
+    };
+    let cancel = CancelToken::new();
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "google/gemini-4-argon",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let req = server.recorded()[0].json_body()?;
+    // Tool turn MUST have strictly 2 parts (1:1 parity with 2 functionCalls, zero sibling inlineData!).
+    let tool_parts = req["contents"][2]["parts"]
+        .as_array()
+        .ok_or("missing tool turn parts")?;
+    assert_eq!(tool_parts.len(), 2);
+
+    let fn1 = &tool_parts[0]["functionResponse"];
+    assert_eq!(fn1["name"], "capture");
+    assert_eq!(fn1["response"]["result"], "two images");
+    assert_eq!(fn1["response"]["attachments"][0]["$ref"], "shot.png");
+    assert_eq!(fn1["response"]["attachments"][1]["$ref"], "2_shot.png");
+    assert_eq!(fn1["parts"][0]["inlineData"]["displayName"], "shot.png");
+    assert_eq!(fn1["parts"][1]["inlineData"]["displayName"], "2_shot.png");
+    assert_eq!(fn1["parts"][0]["inlineData"]["mimeType"], "image/png");
+
+    // Text-only functionResponse omits `parts` and `attachments`.
+    let fn2 = &tool_parts[1]["functionResponse"];
+    assert_eq!(fn2["name"], "ping");
+    assert_eq!(fn2["response"]["result"], "pong");
+    assert!(fn2.get("parts").is_none());
+    assert!(fn2["response"].get("attachments").is_none());
+    Ok(())
+}
