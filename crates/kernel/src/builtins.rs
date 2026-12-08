@@ -15,11 +15,12 @@ use async_trait::async_trait;
 use proto::capability::{
     AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME, is_valid_group_name,
 };
+use proto::control::BotSpawnRequest;
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
 use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
 use proto::skill::is_valid_skill_name;
-use proto::{CapabilityOutput, SourceId, Value};
+use proto::{CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
@@ -137,6 +138,15 @@ impl SpawnCapability {
                             "items": { "type": "string" },
                             "description": "Optional Zone 0B skill names to mount in the 'mount' policy layer (omit to inherit all Skills)"
                         },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional per-Bot model route alias or provider/model override (omit to inherit default Bot model)"
+                        },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "enum": ["off", "low", "medium", "high", "max"],
+                            "description": "Optional per-Bot reasoning effort override (omit to inherit default)"
+                        },
                         "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
                     },
                     "additionalProperties": false
@@ -162,6 +172,23 @@ impl Capability for SpawnCapability {
             .get("instructions")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let model = match args.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'model': expected non-empty string".to_owned(),
+                ));
+            }
+        };
+        let reasoning_effort = match args.get("reasoning_effort") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                    KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+                })?,
+            ),
+        };
         let initial_parts = parse_optional_parts(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
@@ -186,13 +213,26 @@ impl Capability for SpawnCapability {
         let bots = upgrade_bots(&self.bots)?;
         let sender = BotSender::Agent(ctx.caller);
         let record = bots
-            .spawn(&sender, name, role, instructions, initial_parts, policy)
+            .spawn(
+                &sender,
+                BotSpawnRequest {
+                    name,
+                    role,
+                    instructions,
+                    parts: initial_parts,
+                    policy,
+                    model,
+                    reasoning_effort,
+                },
+            )
             .await?;
         Ok(CapabilityOutput::text(
             json!({
                 "bot_id": record.id,
                 "name": record.name,
                 "role": record.role,
+                "model": record.model,
+                "reasoning_effort": record.reasoning_effort,
                 "status": record.status,
                 "policy": record.policy,
             })
@@ -234,6 +274,15 @@ impl PatchBotCapability {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
                             "description": "Replacement Zone 0B skill names for the 'mount' policy layer, or null to clear the skill mount restriction"
+                        },
+                        "model": {
+                            "type": ["string", "null"],
+                            "description": "Replacement per-Bot model route alias or provider/model override, or null to clear back to default"
+                        },
+                        "reasoning_effort": {
+                            "type": ["string", "null"],
+                            "enum": ["off", "low", "medium", "high", "max", null],
+                            "description": "Replacement per-Bot reasoning effort override, or null to clear back to default"
                         }
                     },
                     "additionalProperties": false
@@ -282,6 +331,25 @@ impl Capability for PatchBotCapability {
                 ));
             }
         };
+        let model = match args.get("model") {
+            None => FieldPatch::Unchanged,
+            Some(Value::Null) => FieldPatch::Clear,
+            Some(Value::String(s)) => FieldPatch::Set(s.clone()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'model': expected string or null".to_owned(),
+                ));
+            }
+        };
+        let reasoning_effort = match args.get("reasoning_effort") {
+            None => FieldPatch::Unchanged,
+            Some(Value::Null) => FieldPatch::Clear,
+            Some(val) => FieldPatch::Set(
+                serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                    KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+                })?,
+            ),
+        };
         let groups_patch = parse_mount_field_patch(args.get("groups"), parse_group_name_list)?;
         let skills_patch = parse_mount_field_patch(args.get("skills"), parse_skill_name_list)?;
         let bots = upgrade_bots(&self.bots)?;
@@ -292,6 +360,8 @@ impl Capability for PatchBotCapability {
             role,
             instructions,
             policy,
+            model,
+            reasoning_effort,
         };
         let updated = bots.patch(&bot_id, patch).await?;
         Ok(CapabilityOutput::text(
@@ -300,6 +370,8 @@ impl Capability for PatchBotCapability {
                 "name": updated.name,
                 "role": updated.role,
                 "instructions": updated.instructions,
+                "model": updated.model,
+                "reasoning_effort": updated.reasoning_effort,
                 "status": updated.status,
                 "policy": updated.policy,
             })

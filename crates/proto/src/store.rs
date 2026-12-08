@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::Part;
 use crate::id::{BlobId, BotId, SourceId};
 use crate::identity::FieldPatch;
+use crate::oracle::ReasoningEffort;
 use crate::policy::{BotPolicy, BotPolicyPatch, MAX_POLICY_LAYERS};
 use crate::telemetry::UsageSummary;
 
@@ -82,6 +83,12 @@ pub struct BotPatch {
     /// Optional partial update applied to [`BotRecord::policy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<BotPolicyPatch>,
+    /// Optional replacement or removal (`null` -> [`FieldPatch::Clear`]) of per-Bot model route/ID override.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub model: FieldPatch<String>,
+    /// Optional replacement or removal (`null` -> [`FieldPatch::Clear`]) of per-Bot reasoning effort override.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub reasoning_effort: FieldPatch<ReasoningEffort>,
 }
 
 impl BotPatch {
@@ -93,6 +100,8 @@ impl BotPatch {
             && self.role.is_none()
             && self.instructions.is_unchanged()
             && self.policy.as_ref().is_none_or(BotPolicyPatch::is_empty)
+            && self.model.is_unchanged()
+            && self.reasoning_effort.is_unchanged()
     }
 }
 
@@ -115,6 +124,12 @@ pub struct BotRecord {
     /// Isolation and capability-scoping policy governing this Bot's runtime boundary.
     #[serde(default)]
     pub policy: BotPolicy,
+    /// Optional per-Bot model route/ID override (`None` inherits `bot_model` / `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Current lifecycle state.
     pub status: BotStatus,
     /// Concise 1-2 sentence status note from the Bot's latest run or error (rendered in the 64-slot roster).
@@ -162,6 +177,16 @@ impl BotRecord {
             FieldPatch::Clear => self.instructions = None,
             FieldPatch::Set(val) => self.instructions = Some(val.clone()),
         }
+        match &patch.model {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => self.model = None,
+            FieldPatch::Set(val) => self.model = Some(val.clone()),
+        }
+        match &patch.reasoning_effort {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => self.reasoning_effort = None,
+            FieldPatch::Set(val) => self.reasoning_effort = Some(*val),
+        }
         self.policy = next_policy;
         self.updated_at = self.updated_at.max(updated_at);
         Ok(())
@@ -181,6 +206,12 @@ pub struct BotSummary {
     pub name: String,
     /// One-sentence responsibility summary.
     pub role: String,
+    /// Optional per-Bot model route/ID override (`None` inherits `bot_model` / `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Current lifecycle state.
     pub status: BotStatus,
     /// Concise 1-2 sentence status note from the Bot's latest run or error.
@@ -197,6 +228,8 @@ impl From<&BotRecord> for BotSummary {
             owner: rec.owner.clone(),
             name: rec.name.clone(),
             role: rec.role.clone(),
+            model: rec.model.clone(),
+            reasoning_effort: rec.reasoning_effort,
             status: rec.status,
             status_note: rec.status_note.clone(),
             updated_at: rec.updated_at,

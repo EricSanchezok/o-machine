@@ -34,7 +34,35 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use proto::ReasoningEffort;
+
+/// CLI reasoning-effort selector mapping 1:1 to [`ReasoningEffort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReasoningEffortArg {
+    /// Explicitly disable extended thinking / reasoning tokens.
+    Off,
+    /// Light reasoning effort.
+    Low,
+    /// Balanced reasoning effort.
+    Medium,
+    /// Deep reasoning effort.
+    High,
+    /// Maximum reasoning budget supported by the target model.
+    Max,
+}
+
+impl From<ReasoningEffortArg> for ReasoningEffort {
+    fn from(value: ReasoningEffortArg) -> Self {
+        match value {
+            ReasoningEffortArg::Off => Self::Off,
+            ReasoningEffortArg::Low => Self::Low,
+            ReasoningEffortArg::Medium => Self::Medium,
+            ReasoningEffortArg::High => Self::High,
+            ReasoningEffortArg::Max => Self::Max,
+        }
+    }
+}
 
 use crate::cli::ask::{AskArgs, run_ask};
 use crate::cli::blob::{BlobCommand, run_blob};

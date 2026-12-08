@@ -813,11 +813,11 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-bot-a".to_owned(),
-            "Process CSV and start background server A".to_owned(),
-            None,
-            Some(vec![Part::text("Run the workspace pipeline now.")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "ws-bot-a",
+                "Process CSV and start background server A",
+            )
+            .with_parts(vec![Part::text("Run the workspace pipeline now.")]),
         )
         .await?;
     let events_a = h.wait_bot_idle(&bot_a.id).await?;
@@ -863,11 +863,8 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-bot-b".to_owned(),
-            "Start background server B".to_owned(),
-            None,
-            Some(vec![Part::text("Start server B.")]),
-            None,
+            proto::control::BotSpawnRequest::new("ws-bot-b", "Start background server B")
+                .with_parts(vec![Part::text("Start server B.")]),
         )
         .await?;
     let ws_ctrl = WorkspaceControlClient::default_namespace(&h.admin);
@@ -1274,11 +1271,7 @@ impl BotToolDriver {
             .bots()
             .spawn(
                 &BotSender::Agent(Caller::Foreground),
-                "skill-e2e-bot".to_owned(),
-                "Workspace skill E2E runner".to_owned(),
-                None,
-                None,
-                None,
+                proto::control::BotSpawnRequest::new("skill-e2e-bot", "Workspace skill E2E runner"),
             )
             .await?;
         Ok(Self {
@@ -2011,11 +2004,11 @@ async fn pull_blob_returns_path_violation_before_network_and_maps_missing_blob_t
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-err-bot".to_owned(),
-            "Verify workspace semantic error codes".to_owned(),
-            None,
-            Some(vec![Part::text("check errors")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "ws-err-bot",
+                "Verify workspace semantic error codes",
+            )
+            .with_parts(vec![Part::text("check errors")]),
         )
         .await?;
     let _ = h.wait_bot_idle(&bot.id).await?;

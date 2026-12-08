@@ -93,10 +93,15 @@ pub(crate) fn build_request(
         if let Some(max_tokens) = req.max_tokens {
             obj.insert("max_output_tokens".to_owned(), json!(max_tokens));
         }
-        if let Some(effort) = req.reasoning_effort {
+        if let Some(wire_effort) = match req.reasoning_effort {
+            None | Some(proto::ReasoningEffort::Off) => None,
+            Some(proto::ReasoningEffort::Low) => Some("low"),
+            Some(proto::ReasoningEffort::Medium) => Some("medium"),
+            Some(proto::ReasoningEffort::High | proto::ReasoningEffort::Max) => Some("high"),
+        } {
             obj.insert(
                 "reasoning".to_owned(),
-                json!({ "effort": effort, "summary": "auto" }),
+                json!({ "effort": wire_effort, "summary": "auto" }),
             );
             obj.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
         }

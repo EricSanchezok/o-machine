@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proto::ReasoningEffort;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
 use proto::policy::BotPolicy;
@@ -112,6 +113,7 @@ pub(crate) enum TurnOutcome {
 /// Shared execution dependencies for [`run_turn`].
 pub(crate) struct TurnDeps<'a> {
     pub(crate) model: &'a str,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) capability_specs: &'a [CapabilitySpec],
     pub(crate) bot_policy: Option<&'a BotPolicy>,
     pub(crate) budget: RunBudget,

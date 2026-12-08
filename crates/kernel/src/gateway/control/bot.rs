@@ -69,17 +69,7 @@ async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Res
     let req: BotSpawnRequest = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.spawn payload: {e}")))?;
     let sender = bot_sender_from_policy(policy);
-    let bot = gw
-        .bots
-        .spawn(
-            &sender,
-            req.name,
-            req.role,
-            req.instructions,
-            req.parts,
-            req.policy,
-        )
-        .await?;
+    let bot = gw.bots.spawn(&sender, req).await?;
     Ok(json!({ "bot": bot }))
 }
 

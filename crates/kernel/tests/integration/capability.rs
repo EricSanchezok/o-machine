@@ -1037,11 +1037,8 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "lease-contender".to_owned(),
-            "Checks lock integrity".to_owned(),
-            None,
-            Some(vec![Part::text("try build")]),
-            None,
+            proto::control::BotSpawnRequest::new("lease-contender", "Checks lock integrity")
+                .with_parts(vec![Part::text("try build")]),
         )
         .await?;
 

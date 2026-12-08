@@ -72,7 +72,7 @@ async fn openai_responses_streams_encrypted_reasoning_tool_calls_and_usage() -> 
                 capabilities: &[],
                 temperature: None,
                 max_tokens: Some(1024),
-                reasoning_effort: Some("medium"),
+                reasoning_effort: Some(proto::ReasoningEffort::Medium),
                 extra: None,
             },
             &blobs,
@@ -301,5 +301,56 @@ async fn openai_responses_records_args_parse_error_for_malformed_and_non_object_
             .as_deref()
             .is_some_and(|e| e.contains("expected a JSON object for arguments, got number"))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_responses_reasoning_effort_off_omits_block_and_max_maps_to_high() -> TestResult {
+    let sse = MockResponse::sse(&[
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+    ]);
+    let server = MockServer::start(vec![sse.clone(), sse]).await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiResponses,
+            server.url(),
+            Some("k".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("ping")],
+        }],
+    };
+
+    for effort in [proto::ReasoningEffort::Off, proto::ReasoningEffort::Max] {
+        let _ = router
+            .infer(
+                InferRequest {
+                    model: "openai/gpt-5.6",
+                    context: &ctx,
+                    capabilities: &[],
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: Some(effort),
+                    extra: None,
+                },
+                &blobs,
+                &cancel,
+                &|_| {},
+            )
+            .await?;
+    }
+
+    let recorded = server.recorded();
+    assert!(recorded[0].json_body()?.get("reasoning").is_none());
+    assert_eq!(recorded[1].json_body()?["reasoning"]["effort"], "high");
     Ok(())
 }

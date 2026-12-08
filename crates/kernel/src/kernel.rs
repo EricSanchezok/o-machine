@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use proto::ReasoningEffort;
 use proto::event::Event;
 use proto::runtime::ExtensionInferenceGuardrails;
 use serde_json::json;
@@ -39,9 +40,15 @@ pub struct KernelConfig {
     /// Primary model route/ID used by Foreground inference and Foreground compaction
     /// (also fallback when `bot_model` or `utility_model` is `None`).
     pub default_model: String,
+    /// Optional default reasoning effort for Foreground inference (`None` = provider default;
+    /// never inherited by Bots or background compaction).
+    pub default_reasoning_effort: Option<ReasoningEffort>,
     /// Optional dedicated model route/ID for specialist Bot execution and Bot compaction
     /// (`None` falls back to `default_model`).
     pub bot_model: Option<String>,
+    /// Optional default reasoning effort for specialist Bot inference (`None` = provider default;
+    /// never applied to Bot compaction or `status_note` distillation).
+    pub bot_reasoning_effort: Option<ReasoningEffort>,
     /// Optional low-cost, low-latency auxiliary model route/ID for lightweight non-reasoning chores
     /// (Bot `status_note` distillation and extension chores such as title/tag generation; `None`
     /// falls back to `default_model`).
@@ -104,7 +111,9 @@ impl Default for KernelConfig {
     fn default() -> Self {
         Self {
             default_model: "default".to_owned(),
+            default_reasoning_effort: None,
             bot_model: None,
+            bot_reasoning_effort: None,
             utility_model: None,
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
@@ -150,7 +159,9 @@ impl KernelConfig {
     fn into_live_snapshot(self) -> LiveConfigSnapshot {
         LiveConfigSnapshot {
             default_model: self.default_model,
+            default_reasoning_effort: self.default_reasoning_effort,
             bot_model: self.bot_model,
+            bot_reasoning_effort: self.bot_reasoning_effort,
             utility_model: self.utility_model,
             static_slots: Arc::from(self.static_slots),
             max_static_slot_bytes: self.max_static_slot_bytes,
@@ -370,10 +381,22 @@ impl Kernel {
         self.live_config.snapshot().default_model.clone()
     }
 
+    /// Returns the currently active primary Foreground reasoning effort default.
+    #[inline]
+    pub fn default_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.live_config.snapshot().default_reasoning_effort
+    }
+
     /// Returns the currently active specialist `Bot` model route/ID (falling back to `default_model`).
     #[inline]
     pub fn bot_model(&self) -> String {
         self.live_config.snapshot().resolved_bot_model().to_owned()
+    }
+
+    /// Returns the currently active specialist `Bot` reasoning effort default.
+    #[inline]
+    pub fn bot_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.live_config.snapshot().bot_reasoning_effort
     }
 
     /// Returns the currently active auxiliary utility model route/ID (falling back to `default_model`).

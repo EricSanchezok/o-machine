@@ -56,7 +56,7 @@ pub use extension::{
     is_valid_platform_target, is_valid_sha256_hex,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
-pub use oracle::ORACLE_CONTROL_NAMESPACE;
+pub use oracle::{ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
     MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,

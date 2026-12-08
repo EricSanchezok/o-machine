@@ -154,11 +154,7 @@ async fn spawn_idle_bot(
         .bots()
         .spawn(
             &BotSender::foreground(),
-            name.to_owned(),
-            role.to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new(name, role),
         )
         .await?)
 }
@@ -282,11 +278,7 @@ async fn soft_closing_bot_evicts_from_live_roster_and_recover_converges_stale_ru
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "older-idle".to_owned(),
-            "Archive helper".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("older-idle", "Archive helper"),
         )
         .await?;
     h.clock.advance_ms(1_000);
@@ -302,6 +294,8 @@ async fn soft_closing_bot_evicts_from_live_roster_and_recover_converges_stale_ru
             role: "Long indexer".to_owned(),
             instructions: None,
             policy: kernel::store::BotPolicy::default(),
+            model: None,
+            reasoning_effort: None,
             status: BotStatus::Running,
             status_note: None,
             compacted_through_id: 0,
@@ -402,11 +396,8 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "auditor".to_owned(),
-            "Code auditor".to_owned(),
-            None,
-            Some(vec![Part::text("Audit all modules")]),
-            None,
+            proto::control::BotSpawnRequest::new("auditor", "Code auditor")
+                .with_parts(vec![Part::text("Audit all modules")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -490,11 +481,8 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "fallback-bot".to_owned(),
-            "Fallback test".to_owned(),
-            None,
-            Some(vec![Part::text("Generate long report")]),
-            None,
+            proto::control::BotSpawnRequest::new("fallback-bot", "Fallback test")
+                .with_parts(vec![Part::text("Generate long report")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -546,11 +534,8 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "restart-bot".to_owned(),
-            "Finalize race verifier".to_owned(),
-            None,
-            Some(vec![Part::text("Run 1 task")]),
-            None,
+            proto::control::BotSpawnRequest::new("restart-bot", "Finalize race verifier")
+                .with_parts(vec![Part::text("Run 1 task")]),
         )
         .await?;
 
@@ -619,11 +604,8 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "stop-restart-bot".to_owned(),
-            "Stop race verifier".to_owned(),
-            None,
-            Some(vec![Part::text("Long run 1")]),
-            None,
+            proto::control::BotSpawnRequest::new("stop-restart-bot", "Stop race verifier")
+                .with_parts(vec![Part::text("Long run 1")]),
         )
         .await?;
 
@@ -682,11 +664,8 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "occupier".to_owned(),
-            "Holds sole semaphore permit".to_owned(),
-            None,
-            Some(vec![Part::text("Occupy permit")]),
-            None,
+            proto::control::BotSpawnRequest::new("occupier", "Holds sole semaphore permit")
+                .with_parts(vec![Part::text("Occupy permit")]),
         )
         .await?;
     b1_started.notified().await;
@@ -696,11 +675,8 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "queued-bot".to_owned(),
-            "Queued behind permit".to_owned(),
-            None,
-            Some(vec![Part::text("Queued work to cancel")]),
-            None,
+            proto::control::BotSpawnRequest::new("queued-bot", "Queued behind permit")
+                .with_parts(vec![Part::text("Queued work to cancel")]),
         )
         .await?;
     assert!(h.kernel.bots().stop(&bot2.id).await?);
@@ -828,11 +804,8 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "blank".to_owned(),
-            "Validator".to_owned(),
-            None,
-            Some(vec![Part::text("   ")]),
-            None,
+            proto::control::BotSpawnRequest::new("blank", "Validator")
+                .with_parts(vec![Part::text("   ")]),
         )
         .await
         .err()
@@ -1009,11 +982,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "flaky-act".to_owned(),
-            "Tester".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("flaky-act", "Tester"),
         )
         .await?;
 
@@ -1349,11 +1318,9 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "peer-bob".to_owned(),
-            "External avatar for Bob".to_owned(),
-            None,
-            Some(vec![Part::text("When is Eric free?")]),
-            Some(make_scoped_avatar_policy()?),
+            proto::control::BotSpawnRequest::new("peer-bob", "External avatar for Bob")
+                .with_parts(vec![Part::text("When is Eric free?")])
+                .with_policy(make_scoped_avatar_policy()?),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -1426,14 +1393,12 @@ async fn non_roster_bot_failure_suppresses_foreground_alert() -> TestResult {
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "quiet-peer".to_owned(),
-            "External peer session".to_owned(),
-            None,
-            Some(vec![Part::text("ping")]),
-            Some(BotPolicy {
-                in_roster: false,
-                ..BotPolicy::default()
-            }),
+            proto::control::BotSpawnRequest::new("quiet-peer", "External peer session")
+                .with_parts(vec![Part::text("ping")])
+                .with_policy(BotPolicy {
+                    in_roster: false,
+                    ..BotPolicy::default()
+                }),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -1649,28 +1614,21 @@ async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "visible-worker".to_owned(),
-            "Roster bot".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("visible-worker", "Roster bot"),
         )
         .await?;
-    let hidden_bot = h
-        .kernel
-        .bots()
-        .spawn(
-            &BotSender::foreground(),
-            "hidden-avatar".to_owned(),
-            "Non-roster avatar".to_owned(),
-            None,
-            None,
-            Some(BotPolicy {
-                in_roster: false,
-                ..BotPolicy::default()
-            }),
-        )
-        .await?;
+    let hidden_bot =
+        h.kernel
+            .bots()
+            .spawn(
+                &BotSender::foreground(),
+                proto::control::BotSpawnRequest::new("hidden-avatar", "Non-roster avatar")
+                    .with_policy(BotPolicy {
+                        in_roster: false,
+                        ..BotPolicy::default()
+                    }),
+            )
+            .await?;
 
     let (session, _rx) = h.connect_channel("cli:fg-q", "cli", "tok-fg-q")?;
     send_text_frame(&h, &session, "q-1", "find hidden bots").await?;
@@ -1711,11 +1669,7 @@ async fn bot_talk_idempotency_key_deduplicates_in_flight_and_committed_turns() -
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "idem-worker".to_owned(),
-            "Idempotency verification worker".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("idem-worker", "Idempotency verification worker"),
         )
         .await?;
 
@@ -1813,11 +1767,10 @@ async fn operator_static_slots_take_priority_over_extension_slots() -> TestResul
         .bots()
         .spawn(
             &sender,
-            "slot-priority-bot".to_owned(),
-            "Checks operator slot priority".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new(
+                "slot-priority-bot",
+                "Checks operator slot priority",
+            ),
         )
         .await?;
     h.oracle
@@ -1852,11 +1805,7 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
         .bots()
         .spawn(
             &sender,
-            "closed-idem".to_owned(),
-            "Closed worker".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("closed-idem", "Closed worker"),
         )
         .await?;
     // P0-3: Concurrent same-key callers against a closed Bot must both receive BotClosed errors
@@ -1887,11 +1836,10 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
         .bots()
         .spawn(
             &sender,
-            "concurrent-idem".to_owned(),
-            "Singleflight idempotency worker".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new(
+                "concurrent-idem",
+                "Singleflight idempotency worker",
+            ),
         )
         .await?;
     h.oracle
@@ -1917,5 +1865,216 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
     assert_eq!(results.iter().filter(|&&created| !created).count(), 1);
     h.wait_until_bots_idle().await;
     assert_eq!(h.oracle.recorded_requests().len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_effort_validation_and_foreground_route_aliases_zone0b() -> TestResult {
+    use kernel::oracle::{ModelSpec, ReasoningEffort};
+    use proto::identity::FieldPatch;
+
+    let h = TestHarness::new();
+    h.oracle.set_model_override("missing-model", None);
+    h.oracle.set_model_override(
+        "plain-fast",
+        Some(ModelSpec {
+            id: "plain-fast".to_owned(),
+            vendor: "test-vendor".to_owned(),
+            supported_mimes: vec!["text/*".to_owned()],
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+            supports_reasoning: Some(false),
+        }),
+    );
+
+    // 1. Unknown model and non-Off effort on `supports_reasoning == Some(false)` fail fast.
+    let bad_model = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("bad-m", "r").with_model("missing-model"),
+        )
+        .await
+        .err()
+        .ok_or("expected unknown model rejection")?;
+    assert_eq!(bad_model.code(), "invalid_argument");
+
+    let bad_effort = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("bad-e", "r")
+                .with_model("plain-fast")
+                .with_reasoning_effort(ReasoningEffort::High),
+        )
+        .await
+        .err()
+        .ok_or("expected non-reasoning effort rejection")?;
+    assert_eq!(bad_effort.code(), "invalid_argument");
+
+    // `Off` on `supports_reasoning == Some(false)` and `High` on `None` (passthrough) succeed.
+    let ok_off = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("ok-off", "r")
+                .with_model("plain-fast")
+                .with_reasoning_effort(ReasoningEffort::Off),
+        )
+        .await?;
+    assert_eq!(ok_off.model.as_deref(), Some("plain-fast"));
+    assert_eq!(ok_off.reasoning_effort, Some(ReasoningEffort::Off));
+
+    // `config.patch` sets `default_reasoning_effort` without leaking into `bot_reasoning_effort`.
+    let patch_resp = h
+        .kernel
+        .gateway()
+        .apply_runtime_config_patch(proto::runtime::RuntimeConfigPatch {
+            default_reasoning_effort: FieldPatch::Set(ReasoningEffort::High),
+            ..proto::runtime::RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(
+        patch_resp.default_reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(patch_resp.bot_reasoning_effort, None);
+
+    // 2. Foreground Turn 1 with empty `route_aliases()` omits `# Available Bot Model Routes`.
+    let (session, _rx) = h.connect_channel("cli:k3", "cli", "tok-k3")?;
+    send_text_frame(&h, &session, "k3-1", "hi").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("hello")));
+    h.kernel.step().await?;
+
+    // Turn 2 with configured route aliases renders ONLY aliases in Zone 0B.
+    h.oracle.set_route_aliases(["smart", "fast"]);
+    send_text_frame(&h, &session, "k3-2", "routes?").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("noted")));
+    h.kernel.step().await?;
+
+    let reqs = h.oracle.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].reasoning_effort, Some(ReasoningEffort::High));
+    assert!(!concat_parts_text(&reqs[0].system).contains("# Available Bot Model Routes"));
+    let sys2 = concat_parts_text(&reqs[1].system);
+    assert!(sys2.contains("# Available Bot Model Routes"));
+    assert!(sys2.contains("- fast") && sys2.contains("- smart"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> TestResult {
+    use kernel::oracle::ReasoningEffort;
+    use proto::identity::FieldPatch;
+
+    let mut cfg = TestHarness::default_config();
+    cfg.default_reasoning_effort = Some(ReasoningEffort::High);
+    cfg.bot.compaction_watermark_pct = 50;
+    cfg.bot.min_recent_steps = 1;
+    let h = TestHarness::with_config(cfg);
+    h.oracle.set_max_context_tokens(1_000);
+    h.kernel.capabilities().register_group(
+        kernel::capability::CapabilityGroupMeta {
+            name: "work".to_owned(),
+            exposure: proto::AgentExposure::Bot,
+            claim: Some("Work".to_owned()),
+            instructions: None,
+        },
+        vec![Arc::new(StaticCapability {
+            spec: proto::capability::CapabilitySpec {
+                name: "step".to_owned(),
+                description: "Run one step".to_owned(),
+                params_schema: json!({"type": "object"}),
+                locks: Vec::new(),
+                interrupt_policy: proto::capability::InterruptPolicy::Cancel,
+            },
+            output: "step ok".to_owned(),
+        })],
+    )?;
+
+    // Bot spawned without overrides inherits global `bot` model and does NOT inherit Foreground's High effort.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("default bot ok")));
+    let plain = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("plain-bot", "Default worker")
+                .with_parts(vec![Part::text("check default")]),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    assert_eq!(h.oracle.recorded_requests()[0].model, "bot");
+    assert_eq!(h.oracle.recorded_requests()[0].reasoning_effort, None);
+
+    // Patch Bot to custom model `"bot-smart"` + `ReasoningEffort::Max`, then trigger step compaction:
+    // inference uses `"bot-smart"` + `Some(Max)`, while compaction uses `"bot-smart"` + `None`!
+    let patched = h
+        .kernel
+        .bots()
+        .patch(
+            &plain.id,
+            proto::store::BotPatch {
+                model: FieldPatch::Set("bot-smart".to_owned()),
+                reasoning_effort: FieldPatch::Set(ReasoningEffort::Max),
+                ..proto::store::BotPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(patched.model.as_deref(), Some("bot-smart"));
+    assert_eq!(patched.reasoning_effort, Some(ReasoningEffort::Max));
+
+    h.oracle.push_step(
+        "bot-smart",
+        ScriptedStep::turn(call_turn("s1", "work__step", json!({}))),
+    );
+    h.oracle.push_step(
+        "bot-smart",
+        ScriptedStep::with_input_tokens(call_turn("s2", "work__step", json!({})), 600),
+    );
+    h.oracle.push_step(
+        "generate:bot-smart",
+        ScriptedStep::turn(text_turn("Compacted s1 cleanly.")),
+    );
+    h.oracle.push_step(
+        "bot-smart",
+        ScriptedStep::turn(text_turn("Smart run complete.")),
+    );
+
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &plain.id,
+            vec![Part::text("run smart workflow")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let reqs = h.oracle.recorded_requests();
+    let infer_smart: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.model == "bot-smart" && !r.is_generate)
+        .collect();
+    let compact_smart: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.model == "bot-smart" && r.is_generate)
+        .collect();
+    assert_eq!(infer_smart.len(), 3);
+    assert!(
+        infer_smart
+            .iter()
+            .all(|r| r.reasoning_effort == Some(ReasoningEffort::Max))
+    );
+    assert_eq!(compact_smart.len(), 1);
+    assert_eq!(compact_smart[0].reasoning_effort, None);
     Ok(())
 }

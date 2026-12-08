@@ -7,10 +7,12 @@
 
 use clap::{Args, Subcommand};
 use host::theme::{render_env_table, render_header, success_badge};
+use proto::ReasoningEffort;
 use proto::identity::FieldPatch;
 use proto::runtime::RuntimeConfigPatch;
 use serde_json::json;
 
+use crate::cli::ReasoningEffortArg;
 use crate::cli::ui::{print_json, print_runtime_config_card};
 use crate::env::{EnvVarStatus, detect_color_mode, env_status_snapshot};
 use crate::error::{CliError, Result};
@@ -29,6 +31,7 @@ pub enum ConfigCommand {
 
 /// CLI arguments for `om config patch`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ConfigPatchArgs {
     /// Replace primary Foreground model route/ID (`default_model`).
     #[arg(long)]
@@ -45,6 +48,18 @@ pub struct ConfigPatchArgs {
     /// Clear `utility_model` override so utility tasks inherit `default_model`.
     #[arg(long, conflicts_with = "utility_model")]
     pub clear_utility_model: bool,
+    /// Set default reasoning effort for Foreground turns (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum, conflicts_with = "clear_default_reasoning_effort")]
+    pub default_reasoning_effort: Option<ReasoningEffortArg>,
+    /// Clear `default_reasoning_effort` override so Foreground uses provider default.
+    #[arg(long, conflicts_with = "default_reasoning_effort")]
+    pub clear_default_reasoning_effort: bool,
+    /// Set default reasoning effort for specialist Bot turns (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum, conflicts_with = "clear_bot_reasoning_effort")]
+    pub bot_reasoning_effort: Option<ReasoningEffortArg>,
+    /// Clear `bot_reasoning_effort` override so specialist Bots use provider default.
+    #[arg(long, conflicts_with = "bot_reasoning_effort")]
+    pub clear_bot_reasoning_effort: bool,
     /// Override sliding capability idle watchdog timeout in milliseconds.
     #[arg(long)]
     pub capability_idle_timeout_ms: Option<u64>,
@@ -144,9 +159,26 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         FieldPatch::Unchanged
     };
 
+    let default_reasoning_effort = if args.clear_default_reasoning_effort {
+        FieldPatch::Clear
+    } else if let Some(effort) = args.default_reasoning_effort {
+        FieldPatch::Set(ReasoningEffort::from(effort))
+    } else {
+        FieldPatch::Unchanged
+    };
+    let bot_reasoning_effort = if args.clear_bot_reasoning_effort {
+        FieldPatch::Clear
+    } else if let Some(effort) = args.bot_reasoning_effort {
+        FieldPatch::Set(ReasoningEffort::from(effort))
+    } else {
+        FieldPatch::Unchanged
+    };
+
     let any_set = args.default_model.is_some()
         || !matches!(bot_model, FieldPatch::Unchanged)
         || !matches!(utility_model, FieldPatch::Unchanged)
+        || !matches!(default_reasoning_effort, FieldPatch::Unchanged)
+        || !matches!(bot_reasoning_effort, FieldPatch::Unchanged)
         || args.capability_idle_timeout_ms.is_some()
         || args.foreground_compaction_watermark_pct.is_some()
         || args.bot_compaction_watermark_pct.is_some()
@@ -155,7 +187,7 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         || args.signal_max_emits_per_minute.is_some();
     if !any_set {
         return Err(CliError::InvalidArgument(
-            "config patch requires at least one flag (e.g. --default-model, --bot-model, or --utility-model)"
+            "config patch requires at least one flag (e.g. --default-model, --bot-model, --default-reasoning-effort, or --bot-reasoning-effort)"
                 .to_owned(),
         ));
     }
@@ -164,6 +196,8 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         default_model: args.default_model.clone(),
         bot_model,
         utility_model,
+        default_reasoning_effort,
+        bot_reasoning_effort,
         capability_idle_timeout_ms: args.capability_idle_timeout_ms,
         foreground_compaction_watermark_pct: args.foreground_compaction_watermark_pct,
         bot_compaction_watermark_pct: args.bot_compaction_watermark_pct,

@@ -232,7 +232,24 @@ impl Gateway {
         patch: RuntimeConfigPatch,
     ) -> Result<RuntimeConfigView> {
         let _guard = self.config_op_lock.lock().await;
-        self.live_config.validate_patch(&patch)?;
+        let preview = self.live_config.validate_patch(&patch)?;
+        if patch.default_model.is_some() || !patch.default_reasoning_effort.is_unchanged() {
+            crate::oracle::validate_model_and_effort(
+                self.oracle.as_ref(),
+                &preview.default_model,
+                preview.default_reasoning_effort,
+            )?;
+        }
+        if !patch.bot_model.is_unchanged() || !patch.bot_reasoning_effort.is_unchanged() {
+            crate::oracle::validate_model_and_effort(
+                self.oracle.as_ref(),
+                preview.resolved_bot_model(),
+                preview.bot_reasoning_effort,
+            )?;
+        }
+        if let proto::identity::FieldPatch::Set(ref u) = patch.utility_model {
+            crate::oracle::validate_model_and_effort(self.oracle.as_ref(), u, None)?;
+        }
         let roster_changed = patch.bot_roster_size.is_some();
         let slots_changed = patch.static_slots.is_some();
 

@@ -44,6 +44,8 @@ fn sample_bot(
         role: role.to_owned(),
         instructions: Some("Be concise.".to_owned()),
         policy: BotPolicy::default(),
+        model: None,
+        reasoning_effort: None,
         status,
         status_note: None,
         compacted_through_id: 0,
@@ -235,6 +237,8 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
                     layers,
                     in_roster: Some(true),
                 }),
+                model: FieldPatch::Set("smart".to_owned()),
+                reasoning_effort: FieldPatch::Set(proto::ReasoningEffort::High),
             },
             460,
         )
@@ -243,6 +247,8 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
     assert_eq!(patched.name, "ext-bob-v2");
     assert_eq!(patched.role, "Peer scheduler");
     assert_eq!(patched.instructions, None);
+    assert_eq!(patched.model.as_deref(), Some("smart"));
+    assert_eq!(patched.reasoning_effort, Some(proto::ReasoningEffort::High));
     assert!(patched.policy.in_roster);
     assert!(patched.policy.layers.contains_key("privacy"));
     assert!(patched.policy.layers.contains_key(MOUNT_POLICY_LAYER));

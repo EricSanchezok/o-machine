@@ -89,13 +89,10 @@ async fn signal_plane_multi_window_non_exclusive_filter_hotswap_and_runtime_sign
     //    talk to the Bot, and assert live streaming deltas arrive over WS /v1/signal.
     let spawned = full_client
         .bots()
-        .spawn(&BotSpawnRequest {
-            name: "watcher-target".to_owned(),
-            role: "Specialist watcher test".to_owned(),
-            instructions: Some("Reply concisely.".to_owned()),
-            parts: None,
-            policy: None,
-        })
+        .spawn(
+            &BotSpawnRequest::new("watcher-target", "Specialist watcher test")
+                .with_instructions("Reply concisely."),
+        )
         .await?;
     let bot_id = spawned.id;
 

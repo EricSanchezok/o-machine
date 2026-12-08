@@ -16,13 +16,14 @@ use proto::identity::FieldPatch;
 use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::store::{BotQuery, BotStatus};
 use proto::wire::SignalServerFrame;
-use proto::{BotId, SourceId};
+use proto::{BotId, ReasoningEffort, SourceId};
 use sdk::{
     BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkRequest,
     MOUNT_POLICY_LAYER, OMachineClient, PolicyRule,
 };
 use serde_json::json;
 
+use crate::cli::ReasoningEffortArg;
 use crate::cli::attach::upload_attachment;
 use crate::cli::ui::{print_bot_inspect, print_json, render_bots_table_string};
 use crate::env::detect_color_mode;
@@ -161,10 +162,17 @@ pub struct BotSpawnArgs {
     /// Exclude this bot from Foreground's 64-slot `Zone 3B` live roster (and automatic failure alerts).
     #[arg(long)]
     pub no_roster: bool,
+    /// Optional per-Bot model route alias or `<provider>/<model>` override.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Optional per-Bot reasoning effort override (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum)]
+    pub reasoning_effort: Option<ReasoningEffortArg>,
 }
 
 /// CLI arguments for `om bot patch`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BotPatchArgs {
     /// Target persistent specialist `BotId`.
     pub bot_id: String,
@@ -201,6 +209,18 @@ pub struct BotPatchArgs {
     /// Update `policy.in_roster` (`true` or `false`).
     #[arg(long)]
     pub in_roster: Option<bool>,
+    /// Set per-Bot model route alias or `<provider>/<model>` override.
+    #[arg(long, conflicts_with = "clear_model")]
+    pub model: Option<String>,
+    /// Clear per-Bot `model` override so the Bot inherits global `bot_model`.
+    #[arg(long, conflicts_with = "model")]
+    pub clear_model: bool,
+    /// Set per-Bot reasoning effort override (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum, conflicts_with = "clear_reasoning_effort")]
+    pub reasoning_effort: Option<ReasoningEffortArg>,
+    /// Clear per-Bot `reasoning_effort` override so the Bot inherits global `bot_reasoning_effort`.
+    #[arg(long, conflicts_with = "reasoning_effort")]
+    pub clear_reasoning_effort: bool,
 }
 
 /// CLI arguments for `om bot talk`.
@@ -338,6 +358,8 @@ async fn handle_bot_spawn(
         instructions: args.instructions,
         parts: (!parts.is_empty()).then_some(parts),
         policy,
+        model: args.model,
+        reasoning_effort: args.reasoning_effort.map(ReasoningEffort::from),
     };
     let bot = client.bots().spawn(&req).await?;
     if json_out {
@@ -358,68 +380,23 @@ async fn handle_bot_patch(
     json_out: bool,
 ) -> Result<()> {
     let bot_id = BotId::new(&args.bot_id)?;
-    let instructions = if args.clear_instructions {
-        FieldPatch::Clear
-    } else if let Some(inst) = args.instructions {
-        FieldPatch::Set(inst)
-    } else {
-        FieldPatch::Unchanged
-    };
-    let mut layers: BTreeMap<String, Option<BotPolicyLayer>> = parse_policy_layers(&args.layers)?
-        .into_iter()
-        .map(|(k, v)| (k, Some(v)))
-        .collect();
-    for raw_name in &args.clear_layers {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            return Err(CliError::InvalidArgument(
-                "--clear-layer name must not be empty".to_owned(),
-            ));
-        }
-        if layers.contains_key(name) {
-            return Err(CliError::InvalidArgument(format!(
-                "cannot specify both --layer {name}=... and --clear-layer {name}"
-            )));
-        }
-        layers.insert(name.to_owned(), None);
-    }
-    let touches_mount = args.clear_groups
-        || !args.groups.is_empty()
-        || args.clear_skills
-        || !args.skills.is_empty();
-    if touches_mount {
-        if layers.contains_key(MOUNT_POLICY_LAYER) {
-            return Err(CliError::InvalidArgument(
-                "cannot combine --group/--clear-groups/--skill/--clear-skills with --layer/--clear-layer mount"
-                    .to_owned(),
-            ));
-        }
-        let existing = client.bots().get(&bot_id).await?.ok_or_else(|| {
-            CliError::Gateway(sdk::GatewayError::NotFound(format!(
-                "bot '{bot_id}' not found"
-            )))
-        })?;
-        let mut mount = existing
-            .policy
-            .layers
-            .get(MOUNT_POLICY_LAYER)
-            .cloned()
-            .unwrap_or_default();
-        if args.clear_groups {
-            mount.capabilities = None;
-        } else if !args.groups.is_empty() {
-            mount.capabilities = Some(PolicyRule::allow_groups_with_kernel(args.groups));
-        }
-        if args.clear_skills {
-            mount.skills = None;
-        } else if !args.skills.is_empty() {
-            mount.skills = Some(PolicyRule::allow_skills(args.skills));
-        }
-        layers.insert(
-            MOUNT_POLICY_LAYER.to_owned(),
-            (!mount.is_empty()).then_some(mount),
-        );
-    }
+    let instructions = optional_field_patch(args.clear_instructions, args.instructions);
+    let model = optional_field_patch(args.clear_model, args.model);
+    let reasoning_effort = optional_field_patch(
+        args.clear_reasoning_effort,
+        args.reasoning_effort.map(ReasoningEffort::from),
+    );
+    let layers = build_patched_policy_layers(
+        client,
+        &bot_id,
+        &args.layers,
+        &args.clear_layers,
+        &args.groups,
+        args.clear_groups,
+        &args.skills,
+        args.clear_skills,
+    )
+    .await?;
     let policy_patch = BotPolicyPatch {
         layers,
         in_roster: args.in_roster,
@@ -429,10 +406,12 @@ async fn handle_bot_patch(
         role: args.role,
         instructions,
         policy: (!policy_patch.is_empty()).then_some(policy_patch),
+        model,
+        reasoning_effort,
     };
     if patch.is_empty() {
         return Err(CliError::InvalidArgument(
-            "bot patch requires at least one field flag (--name, --role, --instructions, --group, --layer, etc.)"
+            "bot patch requires at least one field flag (--name, --role, --instructions, --model, --reasoning-effort, --group, --layer, etc.)"
                 .to_owned(),
         ));
     }
@@ -447,6 +426,82 @@ async fn handle_bot_patch(
         );
     }
     Ok(())
+}
+
+fn optional_field_patch<T>(clear: bool, value: Option<T>) -> FieldPatch<T> {
+    if clear {
+        FieldPatch::Clear
+    } else if let Some(val) = value {
+        FieldPatch::Set(val)
+    } else {
+        FieldPatch::Unchanged
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_patched_policy_layers(
+    client: &OMachineClient,
+    bot_id: &BotId,
+    raw_layers: &[String],
+    clear_layers: &[String],
+    groups: &[String],
+    clear_groups: bool,
+    skills: &[String],
+    clear_skills: bool,
+) -> Result<BTreeMap<String, Option<BotPolicyLayer>>> {
+    let mut layers: BTreeMap<String, Option<BotPolicyLayer>> = parse_policy_layers(raw_layers)?
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect();
+    for raw_name in clear_layers {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(CliError::InvalidArgument(
+                "--clear-layer name must not be empty".to_owned(),
+            ));
+        }
+        if layers.contains_key(name) {
+            return Err(CliError::InvalidArgument(format!(
+                "cannot specify both --layer {name}=... and --clear-layer {name}"
+            )));
+        }
+        layers.insert(name.to_owned(), None);
+    }
+    let touches_mount = clear_groups || !groups.is_empty() || clear_skills || !skills.is_empty();
+    if touches_mount {
+        if layers.contains_key(MOUNT_POLICY_LAYER) {
+            return Err(CliError::InvalidArgument(
+                "cannot combine --group/--clear-groups/--skill/--clear-skills with --layer/--clear-layer mount"
+                    .to_owned(),
+            ));
+        }
+        let existing = client.bots().get(bot_id).await?.ok_or_else(|| {
+            CliError::Gateway(sdk::GatewayError::NotFound(format!(
+                "bot '{bot_id}' not found"
+            )))
+        })?;
+        let mut mount = existing
+            .policy
+            .layers
+            .get(MOUNT_POLICY_LAYER)
+            .cloned()
+            .unwrap_or_default();
+        if clear_groups {
+            mount.capabilities = None;
+        } else if !groups.is_empty() {
+            mount.capabilities = Some(PolicyRule::allow_groups_with_kernel(groups.to_vec()));
+        }
+        if clear_skills {
+            mount.skills = None;
+        } else if !skills.is_empty() {
+            mount.skills = Some(PolicyRule::allow_skills(skills.to_vec()));
+        }
+        layers.insert(
+            MOUNT_POLICY_LAYER.to_owned(),
+            (!mount.is_empty()).then_some(mount),
+        );
+    }
+    Ok(layers)
 }
 
 fn parse_policy_layers(raw_specs: &[String]) -> Result<BTreeMap<String, BotPolicyLayer>> {

@@ -494,3 +494,54 @@ async fn post_delta_sse_rate_limit_upgrades_to_stream_interrupted_without_retry_
     assert_eq!(backup.recorded().len(), 0);
     Ok(())
 }
+
+#[test]
+fn router_exposes_sorted_route_aliases_and_supports_reasoning_override() -> TestResult {
+    let mut cfg = OracleConfig::default();
+    let mut provider = ProviderConfig::new(
+        WireProtocol::OpenAiChat,
+        "http://127.0.0.1:9",
+        Some("k".to_owned()),
+    );
+    provider.models.insert(
+        "plain-chat".to_owned(),
+        oracle::ModelOverride {
+            supports_reasoning: Some(false),
+            ..oracle::ModelOverride::default()
+        },
+    );
+    provider.models.insert(
+        "custom-unknown".to_owned(),
+        oracle::ModelOverride::default(),
+    );
+    cfg.providers.insert("local".to_owned(), provider);
+    cfg.routes.insert(
+        "smart".to_owned(),
+        RouteConfig::new(vec![RouteTarget::new("local", "custom-unknown")]),
+    );
+    cfg.routes.insert(
+        "fast".to_owned(),
+        RouteConfig::new(vec![RouteTarget::new("local", "plain-chat")]),
+    );
+
+    let router = OracleRouter::new(cfg)?;
+    let trait_ref: &dyn Oracle = &router;
+    assert_eq!(trait_ref.route_aliases(), vec!["fast", "smart"]);
+    assert_eq!(
+        trait_ref
+            .model("local/plain-chat")
+            .and_then(|s| s.supports_reasoning),
+        Some(false)
+    );
+    assert_eq!(
+        trait_ref.model("fast").and_then(|s| s.supports_reasoning),
+        Some(false)
+    );
+    assert_eq!(
+        trait_ref
+            .model("local/custom-unknown")
+            .and_then(|s| s.supports_reasoning),
+        None
+    );
+    Ok(())
+}

@@ -146,11 +146,11 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "browser-researcher".to_owned(),
-            "Log in and download report".to_owned(),
-            None,
-            Some(vec![Part::text("Run browser workflow.")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "browser-researcher",
+                "Log in and download report",
+            )
+            .with_parts(vec![Part::text("Run browser workflow.")]),
         )
         .await?;
     let events = gw.wait_bot_idle(&bot.id).await?;
@@ -404,11 +404,11 @@ async fn verify_multi_browser_control_and_before_infer(gw: &LiveGateway) -> Test
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "multi-browser-bot".to_owned(),
-            "Browse across cloud and laptop nodes".to_owned(),
-            None,
-            Some(vec![Part::text("Open tabs on both browser nodes.")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "multi-browser-bot",
+                "Browse across cloud and laptop nodes",
+            )
+            .with_parts(vec![Part::text("Open tabs on both browser nodes.")]),
         )
         .await?;
     for ev in gw.wait_bot_idle(&bot.id).await? {

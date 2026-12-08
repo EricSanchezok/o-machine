@@ -21,7 +21,7 @@ use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use proto::signal::Signal;
 
-pub use proto::oracle::{FinishReason, ModelSpec};
+pub use proto::oracle::{FinishReason, ModelSpec, ReasoningEffort};
 
 /// Transient single-step model input projected from `EventStore`, `BotStore`, `StateStore`, and `BeforeInfer` hooks.
 ///
@@ -47,8 +47,8 @@ pub struct InferRequest<'a> {
     pub temperature: Option<f32>,
     /// Optional maximum output token override.
     pub max_tokens: Option<u32>,
-    /// Optional reasoning effort hint (e.g. `"low"`, `"medium"`, `"high"`).
-    pub reasoning_effort: Option<&'a str>,
+    /// Optional normalized reasoning effort level (`Off`, `Low`, `Medium`, `High`, `Max`).
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional vendor-specific extension parameters (e.g. structured JSON output schema).
     pub extra: Option<&'a Map<String, Value>>,
 }
@@ -68,8 +68,8 @@ pub struct GenerateRequest<'a> {
     pub temperature: Option<f32>,
     /// Optional maximum output token override.
     pub max_tokens: Option<u32>,
-    /// Optional reasoning effort hint.
-    pub reasoning_effort: Option<&'a str>,
+    /// Optional normalized reasoning effort level (`Off`, `Low`, `Medium`, `High`, `Max`).
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional vendor-specific extension parameters (e.g. JSON schema `response_format`).
     pub extra: Option<&'a Map<String, Value>>,
 }
@@ -119,10 +119,10 @@ impl<'a> GenerateRequest<'a> {
         self
     }
 
-    /// Sets the reasoning effort hint.
+    /// Sets the normalized reasoning effort level.
     #[inline]
     #[must_use]
-    pub const fn with_reasoning_effort(mut self, effort: &'a str) -> Self {
+    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(effort);
         self
     }
@@ -170,6 +170,40 @@ impl InferOutcome {
     }
 }
 
+/// Validates that `model_name` resolves on `oracle` and, when `effort` requests non-`Off`
+/// reasoning, rejects models explicitly known not to support reasoning (`supports_reasoning == Some(false)`).
+///
+/// Models with `supports_reasoning == None` (e.g. custom/Day-0 self-hosted gateways) pass through.
+pub(crate) fn validate_model_and_effort(
+    oracle: &dyn Oracle,
+    model_name: &str,
+    effort: Option<ReasoningEffort>,
+) -> Result<()> {
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "model route/ID must not be empty".to_owned(),
+        ));
+    }
+    let Some(spec) = oracle.model(trimmed) else {
+        return Err(KernelError::InvalidArgument(format!(
+            "model or route '{trimmed}' is not configured on Oracle"
+        )));
+    };
+    if let Some(level) = effort
+        && level != ReasoningEffort::Off
+        && spec.supports_reasoning == Some(false)
+    {
+        return Err(KernelError::InvalidArgument(format!(
+            "model '{trimmed}' ({}/{}) does not support reasoning_effort '{}' (pass 'off' or omit)",
+            spec.vendor,
+            spec.id,
+            level.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Unified multi-model routing, zero-copy streaming, and deterministic failover boundary.
 #[async_trait]
 pub trait Oracle: Send + Sync {
@@ -178,6 +212,11 @@ pub trait Oracle: Send + Sync {
 
     /// Lists all configured [`ModelSpec`] entries.
     fn models(&self) -> Vec<ModelSpec>;
+
+    /// Lists configured logical failover route aliases in deterministic lexicographical order.
+    fn route_aliases(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Executes a streaming inference step, assembling tool calls internally while invoking
     /// `on_delta` with borrowed text/reasoning slices and preserving `Usage` on `cancel`.

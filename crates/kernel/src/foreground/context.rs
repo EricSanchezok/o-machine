@@ -32,6 +32,7 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) model: &'a ModelSpec,
     pub(crate) bot_claims: &'a [GroupClaim],
     pub(crate) skills: &'a [SkillSummary],
+    pub(crate) model_routes: &'a [(String, Option<ModelSpec>)],
     pub(crate) static_slots: &'a [StaticSlot],
     pub(crate) max_static_bytes: usize,
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
@@ -84,6 +85,7 @@ pub(crate) async fn build_foreground_context(
     let system = build_foreground_system_zone(
         params.bot_claims,
         params.skills,
+        params.model_routes,
         &fg_slots,
         params.max_static_bytes,
     );
@@ -195,6 +197,7 @@ pub(crate) async fn project_foreground_items(
 fn build_foreground_system_zone(
     bot_claims: &[GroupClaim],
     skills: &[SkillSummary],
+    model_routes: &[(String, Option<ModelSpec>)],
     static_slots: &[StaticSlot],
     max_static_bytes: usize,
 ) -> Vec<Part> {
@@ -220,6 +223,29 @@ fn build_foreground_system_zone(
             skills_block.push_str(&item.description);
         }
         system.push(Part::text(skills_block));
+    }
+
+    if !model_routes.is_empty() {
+        let mut routes_block = String::from("# Available Bot Model Routes");
+        for (alias, spec) in model_routes {
+            routes_block.push_str("\n- ");
+            routes_block.push_str(alias);
+            if let Some(s) = spec {
+                let reasoning = match s.supports_reasoning {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                };
+                routes_block.push_str(": ");
+                routes_block.push_str(&s.vendor);
+                routes_block.push('/');
+                routes_block.push_str(&s.id);
+                routes_block.push_str(" (reasoning: ");
+                routes_block.push_str(reasoning);
+                routes_block.push(')');
+            }
+        }
+        system.push(Part::text(routes_block));
     }
 
     append_static_slots(&mut system, static_slots, max_static_bytes);

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::{CapabilityGroupSummary, CapabilitySpec, GroupClaim};
 use crate::event::{Event, Part, Priority, Source};
 use crate::id::{BotId, SourceId};
-use crate::oracle::ModelSpec;
+use crate::oracle::{ModelSpec, ReasoningEffort};
 use crate::policy::BotPolicy;
 use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
@@ -161,9 +161,22 @@ pub struct StatusSnapshot {
     pub bot_claims: Vec<GroupClaim>,
     /// Configured/discovered model specs exposed by the server's `Oracle`.
     pub models: Vec<ModelSpec>,
+    /// Sorted logical failover route aliases configured on the server's `Oracle`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_aliases: Vec<String>,
     /// Sorted list of online host and extension Control Plane services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_services: Vec<ControlServiceSummary>,
+}
+
+/// Typed model and logical route alias inventory returned by Control Plane `"model.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSnapshot {
+    /// Configured/discovered model specs exposed by the server's `Oracle`.
+    pub models: Vec<ModelSpec>,
+    /// Sorted logical failover route aliases configured on the server's `Oracle`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_aliases: Vec<String>,
 }
 
 /// Typed capability inventory returned by Control Plane `"capability.list"`.
@@ -319,6 +332,63 @@ pub struct BotSpawnRequest {
     /// Optional isolation and capability-scoping policy (defaults to unrestricted internal Bot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<BotPolicy>,
+    /// Optional per-Bot model route/ID override (`None` inherits `bot_model` / `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl BotSpawnRequest {
+    /// Constructs a minimal [`BotSpawnRequest`] with `name` and `role`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            role: role.into(),
+            instructions: None,
+            parts: None,
+            policy: None,
+            model: None,
+            reasoning_effort: None,
+        }
+    }
+
+    /// Attaches optional detailed system instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    /// Attaches initial multimodal task parts delivered immediately after spawn.
+    #[must_use]
+    pub fn with_parts(mut self, parts: Vec<Part>) -> Self {
+        self.parts = Some(parts);
+        self
+    }
+
+    /// Attaches a custom [`BotPolicy`].
+    #[must_use]
+    pub fn with_policy(mut self, policy: BotPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Attaches a per-Bot model route/ID override.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Attaches a per-Bot [`ReasoningEffort`] override.
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
 }
 
 /// Request payload for Control Plane `"bot.talk"`.

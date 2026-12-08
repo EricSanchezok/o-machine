@@ -37,8 +37,8 @@ pub use proto::capability::{AgentExposure, CapabilityGroupSummary};
 pub use proto::control::{
     BlobSweepReport, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, CapabilitySnapshot,
     ControlActionSpec, ControlServiceSpec, ControlServiceSummary, EventAppendReceipt,
-    EventAppendRequest, EventAppendRole, EventPage, StateEntry, StateScanPage, StatusSnapshot,
-    TimelineSubmitReceipt, TimelineSubmitRequest,
+    EventAppendRequest, EventAppendRole, EventPage, ModelSnapshot, StateEntry, StateScanPage,
+    StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
 };
 pub use proto::extension::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
@@ -53,8 +53,8 @@ pub use proto::oracle::{
     InferenceGenerateRequest, InferenceGenerateResult, ModelOverride, ModelPricing,
     ORACLE_CONTROL_NAMESPACE, OracleProbeRequest, ProbeReport, ProviderDeleteResult,
     ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
-    ProviderSummary, RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult,
-    RouteSummary, RouteTarget, WireProtocol,
+    ProviderSummary, ReasoningEffort, RouteDeleteResult, RoutePutRequest, RoutePutResult,
+    RouteResetResult, RouteSummary, RouteTarget, WireProtocol,
 };
 pub use proto::pairing::CreatePairingRequest;
 pub use proto::permissions::{CreateTokenRequest, CreatedToken, RotateTokenRequest, RotatedToken};

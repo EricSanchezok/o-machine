@@ -113,7 +113,19 @@ pub fn render_status_string(
                     .join(", ")
             },
         ),
-        ("Models", format!("{} available", snapshot.models.len())),
+        (
+            "Models",
+            if snapshot.route_aliases.is_empty() {
+                format!("{} available", snapshot.models.len())
+            } else {
+                format!(
+                    "{} available · {} routes ({})",
+                    snapshot.models.len(),
+                    snapshot.route_aliases.len(),
+                    snapshot.route_aliases.join(", ")
+                )
+            },
+        ),
         (
             "Inference",
             format!(
@@ -198,6 +210,17 @@ pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
         ("Name", bot.name.clone()),
         ("Status", format_bot_status(bot.status).to_owned()),
         ("Role", bot.role.clone()),
+        (
+            "Model",
+            bot.model
+                .clone()
+                .unwrap_or_else(|| "<bot_model>".to_owned()),
+        ),
+        (
+            "Reasoning Effort",
+            bot.reasoning_effort
+                .map_or_else(|| "<bot_reasoning_effort>".to_owned(), |e| e.to_string()),
+        ),
         ("Policy", policy_summary),
         (
             "Status Note",
@@ -416,9 +439,13 @@ pub fn print_skill_inspect(skill: &SkillRecord, content: Option<(&str, &str)>) {
     }
 }
 
-/// Prints configured models exposed by the server's `Oracle`.
-pub fn print_models_table(models: &[ModelSpec]) {
+/// Prints configured models and logical route aliases exposed by the server's `Oracle`.
+pub fn print_models_table(models: &[ModelSpec], route_aliases: &[String]) {
     let mode = detect_color_mode();
+    if !route_aliases.is_empty() {
+        println!("{}", render_header("Model Route Aliases", mode));
+        println!("  {}\n", route_aliases.join(", "));
+    }
     println!("{}", render_header("Available Models", mode));
     if models.is_empty() {
         println!("{}", muted("No models reported by server.", mode));
@@ -427,20 +454,26 @@ pub fn print_models_table(models: &[ModelSpec]) {
     let rows: Vec<Vec<String>> = models
         .iter()
         .map(|m| {
+            let reasoning = match m.supports_reasoning {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "-",
+            };
             vec![
                 m.id.clone(),
                 m.vendor.clone(),
                 format!("{}k", m.max_context_tokens / 1000),
                 format!("{}k", m.max_output_tokens / 1000),
+                reasoning.to_owned(),
             ]
         })
         .collect();
     println!(
         "{}",
         render_table(
-            &["Model ID", "Vendor", "Context", "Max Out"],
+            &["Model ID", "Vendor", "Context", "Max Out", "Reasoning"],
             &rows,
-            &[2, 3, 1],
+            &[2, 3, 4, 1],
             mode
         )
     );
@@ -843,6 +876,16 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
             cfg.utility_model
                 .clone()
                 .unwrap_or_else(|| "<default_model>".to_owned()),
+        ),
+        (
+            "Default Reasoning",
+            cfg.default_reasoning_effort
+                .map_or_else(|| "<provider default>".to_owned(), |e| e.to_string()),
+        ),
+        (
+            "Bot Reasoning",
+            cfg.bot_reasoning_effort
+                .map_or_else(|| "<provider default>".to_owned(), |e| e.to_string()),
         ),
         ("Static Slots", cfg.static_slots.len().to_string()),
         (
