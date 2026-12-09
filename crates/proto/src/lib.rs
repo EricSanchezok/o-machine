@@ -41,7 +41,7 @@ pub use capability::AgentExposure;
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,
-    MAX_SIGNAL_CONTRACT_FAMILY_LEN, SemVer, SignalContract, compare_semver,
+    MAX_SIGNAL_CONTRACT_FAMILY_LEN, SemVer, SignalContract, SignalContractFilter, compare_semver,
     is_valid_signal_contract_family,
 };
 pub use control::{

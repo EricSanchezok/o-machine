@@ -2249,6 +2249,15 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
 
     // 4. Disconnect retains offline peer metadata in RAM & StateStore.
     sess.disconnect();
+    verify_offline_peer_redaction_and_gc(&h, &created.summary.id, &ws_iface).await
+}
+
+async fn verify_offline_peer_redaction_and_gc(
+    h: &TestHarness,
+    mac_token_id: &str,
+    ws_iface: &proto::InterfaceContract,
+) -> TestResult {
+    let gw = h.kernel.gateway();
     let offline_detail: proto::ExtensionDetail = serde_json::from_value(
         control_on(gw, "tok-op", "ext.get", json!({ "id": "mac-ws" }))
             .await
@@ -2256,14 +2265,9 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
             .clone(),
     )?;
     assert!(!offline_detail.summary.connected && offline_detail.summary.epoch.is_none());
-    assert_eq!(offline_detail.summary.interfaces, vec![ws_iface]);
+    assert_eq!(offline_detail.summary.interfaces, vec![ws_iface.clone()]);
     assert!(offline_detail.manifest.is_none() && offline_detail.installed_at_ms.is_none());
 
-    verify_supervisor_redaction_and_gc(&h, &created.summary.id).await
-}
-
-async fn verify_supervisor_redaction_and_gc(h: &TestHarness, mac_token_id: &str) -> TestResult {
-    let gw = h.kernel.gateway();
     // 5. With supervisor attached: extension caller can read `ext.list`/`ext.get` with `stderr_tail`
     //    redacted, cannot mutate, and supervision ops on External return explicit invalid_argument.
     let stub: Arc<dyn kernel::gateway::ExtensionSupervisor> = Arc::new(StubSupervisor {

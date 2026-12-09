@@ -674,10 +674,24 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
     )
     .await?;
     let cli_dir_str = cli_dir.to_string_lossy().into_owned();
+    run_om_trust_and_registry_install(&cli_dir, &cli_dir_str, &public_key, &registry_url, &daemon)
+        .await?;
+    daemon.shutdown().await?;
+    reg_task.abort();
+    Ok(())
+}
 
+#[cfg(unix)]
+async fn run_om_trust_and_registry_install(
+    cli_dir: &Path,
+    cli_dir_str: &str,
+    public_key: &str,
+    registry_url: &str,
+    daemon: &ServerDaemon,
+) -> TestResult {
     // Register the mock registry/publisher Ed25519 key via `om ext trust add`.
     run_om_json(
-        &cli_dir_str,
+        cli_dir_str,
         &[
             "ext",
             "trust",
@@ -685,7 +699,7 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
             "--key-id",
             "reg-test-v1",
             "--public-key",
-            &public_key,
+            public_key,
             "--publisher",
             "omachine",
             "--role",
@@ -696,27 +710,27 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
 
     // 1. `om ext search` against mock static registry.json succeeds.
     run_om_json(
-        &cli_dir_str,
-        &["ext", "search", "demo", "--registry", &registry_url],
+        cli_dir_str,
+        &["ext", "search", "demo", "--registry", registry_url],
     )
     .await?;
 
     // 2. `om ext install demo --registry <url> --yes` installs on server directly via Url
     //    (zero blob upload from client) and downloads verified standalone companion CLI locally.
     run_om_json(
-        &cli_dir_str,
+        cli_dir_str,
         &[
             "ext",
             "install",
             "demo",
             "--registry",
-            &registry_url,
+            registry_url,
             "--yes",
         ],
     )
     .await?;
 
-    let layout = ClientLayout::new(&cli_dir);
+    let layout = ClientLayout::new(cli_dir);
     let cache = ExtensionCliCache::from_layout(&layout);
     let demo_id = ExtensionId::new("demo")?;
     let scope = binding_scope_key(Some(daemon.machine_id()));
@@ -724,9 +738,6 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
         .resolve(Some(&scope), &demo_id)?
         .ok_or("expected companion CLI installed from registry")?;
     assert!(fs::read_to_string(&cached_cli)?.contains("registry-cli-ok"));
-
-    daemon.shutdown().await?;
-    reg_task.abort();
     Ok(())
 }
 

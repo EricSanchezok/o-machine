@@ -928,6 +928,10 @@ impl PermissionDiff {
         new_perms: &ExtensionPermissions,
         new_pass_env: &[String],
     ) -> Self {
+        fn set_diff<T: Ord + Clone>(lhs: &BTreeSet<T>, rhs: &BTreeSet<T>) -> BTreeSet<T> {
+            lhs.difference(rhs).cloned().collect()
+        }
+
         let old_env: BTreeSet<String> = old_pass_env.iter().cloned().collect();
         let new_env: BTreeSet<String> = new_pass_env.iter().cloned().collect();
 
@@ -963,81 +967,34 @@ impl PermissionDiff {
         };
 
         Self {
-            added_upcalls: new_perms
-                .upcalls
-                .difference(&old_perms.upcalls)
-                .copied()
-                .collect(),
-            removed_upcalls: old_perms
-                .upcalls
-                .difference(&new_perms.upcalls)
-                .copied()
-                .collect(),
-            added_syscalls: new_perms
-                .syscalls
-                .difference(&old_perms.syscalls)
-                .copied()
-                .collect(),
-            removed_syscalls: old_perms
-                .syscalls
-                .difference(&new_perms.syscalls)
-                .copied()
-                .collect(),
-            added_hook_points: new_perms
-                .hook_points
-                .difference(&old_perms.hook_points)
-                .copied()
-                .collect(),
-            removed_hook_points: old_perms
-                .hook_points
-                .difference(&new_perms.hook_points)
-                .copied()
-                .collect(),
-            added_control_provide: new_perms
-                .control_provide
-                .difference(&old_perms.control_provide)
-                .cloned()
-                .collect(),
-            removed_control_provide: old_perms
-                .control_provide
-                .difference(&new_perms.control_provide)
-                .cloned()
-                .collect(),
-            added_control_call: new_perms
-                .control_call
-                .difference(&old_perms.control_call)
-                .cloned()
-                .collect(),
-            removed_control_call: old_perms
-                .control_call
-                .difference(&new_perms.control_call)
-                .cloned()
-                .collect(),
-            added_control_call_interfaces: new_perms
-                .control_call_interfaces
-                .difference(&old_perms.control_call_interfaces)
-                .cloned()
-                .collect(),
-            removed_control_call_interfaces: old_perms
-                .control_call_interfaces
-                .difference(&new_perms.control_call_interfaces)
-                .cloned()
-                .collect(),
-            added_signal_emit: new_perms
-                .signal_emit
-                .difference(&old_perms.signal_emit)
-                .cloned()
-                .collect(),
-            removed_signal_emit: old_perms
-                .signal_emit
-                .difference(&new_perms.signal_emit)
-                .cloned()
-                .collect(),
+            added_upcalls: set_diff(&new_perms.upcalls, &old_perms.upcalls),
+            removed_upcalls: set_diff(&old_perms.upcalls, &new_perms.upcalls),
+            added_syscalls: set_diff(&new_perms.syscalls, &old_perms.syscalls),
+            removed_syscalls: set_diff(&old_perms.syscalls, &new_perms.syscalls),
+            added_hook_points: set_diff(&new_perms.hook_points, &old_perms.hook_points),
+            removed_hook_points: set_diff(&old_perms.hook_points, &new_perms.hook_points),
+            added_control_provide: set_diff(&new_perms.control_provide, &old_perms.control_provide),
+            removed_control_provide: set_diff(
+                &old_perms.control_provide,
+                &new_perms.control_provide,
+            ),
+            added_control_call: set_diff(&new_perms.control_call, &old_perms.control_call),
+            removed_control_call: set_diff(&old_perms.control_call, &new_perms.control_call),
+            added_control_call_interfaces: set_diff(
+                &new_perms.control_call_interfaces,
+                &old_perms.control_call_interfaces,
+            ),
+            removed_control_call_interfaces: set_diff(
+                &old_perms.control_call_interfaces,
+                &new_perms.control_call_interfaces,
+            ),
+            added_signal_emit: set_diff(&new_perms.signal_emit, &old_perms.signal_emit),
+            removed_signal_emit: set_diff(&old_perms.signal_emit, &new_perms.signal_emit),
             added_inference_models,
             removed_inference_models,
             inference_models_unrestricted,
-            added_pass_env: new_env.difference(&old_env).cloned().collect(),
-            removed_pass_env: old_env.difference(&new_env).cloned().collect(),
+            added_pass_env: set_diff(&new_env, &old_env),
+            removed_pass_env: set_diff(&old_env, &new_env),
         }
     }
 

@@ -8,7 +8,7 @@ use proto::permissions::is_valid_signal_name;
 use proto::signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, SignalEmitReceipt, SignalEmitRequest,
 };
-use proto::{SignalContract, Value};
+use proto::{SignalContractFilter, Value};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -25,7 +25,7 @@ const OPERATOR_SIGNAL_LIMIT_MULTIPLIER: u32 = 10;
 #[serde(deny_unknown_fields)]
 struct SignalListFilter {
     #[serde(default)]
-    contract: Option<SignalContract>,
+    contract: Option<String>,
 }
 
 pub(super) fn dispatch(
@@ -52,9 +52,15 @@ fn handle_list(gw: &Gateway, payload: Value) -> Result<Value> {
             KernelError::InvalidArgument(format!("invalid signal.list payload: {err}"))
         })?
     };
+    let contract_filter = filter
+        .contract
+        .as_deref()
+        .map(SignalContractFilter::parse)
+        .transpose()
+        .map_err(KernelError::InvalidArgument)?;
     let mut signals = gw.list_signal_specs();
-    if let Some(req) = &filter.contract {
-        signals.retain(|sig| sig.contract.as_ref().is_some_and(|c| c.satisfies(req)));
+    if let Some(req) = &contract_filter {
+        signals.retain(|sig| sig.contract.as_ref().is_some_and(|c| req.matches(c)));
     }
     Ok(json!({ "signals": signals }))
 }

@@ -193,8 +193,8 @@ impl FromStr for SemVer {
 }
 
 /// Compares two version strings with a strict total order: valid [`SemVer`] versions compare by
-/// SemVer 2.0 precedence and always rank above non-SemVer strings, while two non-SemVer strings
-/// compare lexicographically.
+/// `SemVer` 2.0 precedence and always rank above non-`SemVer` strings, while two non-`SemVer`
+/// strings compare lexicographically.
 #[must_use]
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     match (SemVer::parse(a), SemVer::parse(b)) {
@@ -683,6 +683,74 @@ impl InterfaceFilter {
             Self::AnyVersion(name) => candidate.name() == name,
             Self::Major { name, major } => {
                 candidate.name() == name && candidate.version().major == *major
+            }
+            Self::Minimum(req) => candidate.satisfies(req),
+        }
+    }
+}
+
+/// Flexible discovery filter accepted by `"signal.list"` (`contract`) and CLI `--contract`:
+/// - `"signal:realtime.session"` — matches any version of `"realtime.session"`
+/// - `"signal:realtime.session@1"` — matches any minor version of `"realtime.session"` major `1`
+/// - `"signal:realtime.session@1.2"` — matches `"realtime.session"` satisfying `major == 1 && minor >= 2`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalContractFilter {
+    /// Matches any version of `family`.
+    AnyVersion(String),
+    /// Matches any minor version of `(family, major)`.
+    Major { family: String, major: u32 },
+    /// Matches any signal satisfying `contract` (`major == req.major && minor >= req.minor`).
+    Minimum(SignalContract),
+}
+
+impl SignalContractFilter {
+    /// Parses `"signal:<family>"`, `"signal:<family>@<major>"`, or `"signal:<family>@<major>.<minor>"`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed != raw {
+            return Err("signal contract filter must be non-empty and trimmed".to_owned());
+        }
+        let Some(rest) = trimmed.strip_prefix(SignalContract::PREFIX) else {
+            return Err(format!(
+                "invalid signal contract filter '{raw}' (expected 'signal:<family>[@<major>[.<minor>]]')"
+            ));
+        };
+        match rest.split_once('@') {
+            None => {
+                if !is_valid_signal_contract_family(rest) {
+                    return Err(format!(
+                        "invalid signal contract family '{rest}' in filter '{raw}'"
+                    ));
+                }
+                Ok(Self::AnyVersion(rest.to_owned()))
+            }
+            Some((family, ver)) => {
+                if !is_valid_signal_contract_family(family) {
+                    return Err(format!(
+                        "invalid signal contract family '{family}' in filter '{raw}'"
+                    ));
+                }
+                if ver.contains('.') {
+                    let version = ContractVersion::parse(ver)?;
+                    Ok(Self::Minimum(SignalContract::new(family, version)?))
+                } else {
+                    let major = parse_contract_u32(ver, raw)?;
+                    Ok(Self::Major {
+                        family: family.to_owned(),
+                        major,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `candidate` satisfies this filter.
+    #[must_use]
+    pub fn matches(&self, candidate: &SignalContract) -> bool {
+        match self {
+            Self::AnyVersion(family) => candidate.family() == family,
+            Self::Major { family, major } => {
+                candidate.family() == family && candidate.version().major == *major
             }
             Self::Minimum(req) => candidate.satisfies(req),
         }

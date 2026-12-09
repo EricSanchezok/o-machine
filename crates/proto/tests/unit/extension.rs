@@ -578,6 +578,10 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     bad.runtime.cli_command = Some("/usr/bin/sh".to_owned());
     assert!(bad.validate().is_err());
 
+    verify_manifest_pass_env_and_namespaces(&valid)
+}
+
+fn verify_manifest_pass_env_and_namespaces(valid: &ExtensionManifest) -> TestResult {
     for forbidden in [
         "OMACHINE_TOKEN",
         "OPENAI_API_KEY",
@@ -609,10 +613,7 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
         "OPENAI_BASE_URL",
         "HTTPS_PROXY",
     ] {
-        assert!(
-            !is_forbidden_pass_env_key(allowed),
-            "expected non-secret pass_env '{allowed}' allowed"
-        );
+        assert!(!is_forbidden_pass_env_key(allowed));
         let mut ok = valid.clone();
         ok.runtime.pass_env = vec![allowed.to_owned()];
         ok.validate().map_err(std::io::Error::other)?;
@@ -620,13 +621,12 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
 
     // `ExtensionId::owns_source_id` allows both exact `ext:<id>` and non-empty `ext:<id>:*` sub-channels.
     let mcp_id = ExtensionId::new("mcp")?;
-    assert!(mcp_id.owns_source_id(&SourceId::new("ext:mcp")?));
-    assert!(mcp_id.owns_source_id(&SourceId::new("ext:mcp:chat_42")?));
-    assert!(mcp_id.owns_source_id(&SourceId::new("ext:mcp:a:b")?));
-    assert!(!mcp_id.owns_source_id(&SourceId::new("ext:mcp:")?));
-    assert!(!mcp_id.owns_source_id(&SourceId::new("ext:mcp2")?));
-    assert!(!mcp_id.owns_source_id(&SourceId::new("ext:other:chat_42")?));
-    assert!(!mcp_id.owns_source_id(&SourceId::new("cli:human")?));
+    for ok_src in ["ext:mcp", "ext:mcp:chat_42", "ext:mcp:a:b"] {
+        assert!(mcp_id.owns_source_id(&SourceId::new(ok_src)?));
+    }
+    for bad_src in ["ext:mcp:", "ext:mcp2", "ext:other:chat_42", "cli:human"] {
+        assert!(!mcp_id.owns_source_id(&SourceId::new(bad_src)?));
+    }
 
     let mut bad = valid.clone();
     bad.permissions.upcalls.insert(UpcallKind::Hook);
@@ -650,7 +650,7 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
         bad.permissions.control_provide = BTreeSet::from([bad_ns.to_owned()]);
         assert!(
             bad.validate().is_err(),
-            "expected control_provide '{bad_ns}' rejected in manifest"
+            "expected control_provide '{bad_ns}' rejected"
         );
     }
     let mut sub_ns = valid.clone();
