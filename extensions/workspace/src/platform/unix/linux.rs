@@ -84,6 +84,7 @@ pub fn probe_sandbox(mode: SandboxMode, self_exe_available: bool) -> Result<Sand
         requested_mode: mode,
         effective_level,
         landlock_active,
+        seatbelt_active: false,
         oom_score_adj_active,
         note,
     })

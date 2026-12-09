@@ -4,8 +4,13 @@
 
 //! Capability-confined workspace filesystem boundary powered by Bytecode Alliance `cap-std`.
 //!
-//! Defeats path traversal (`..`), absolute paths, Windows drive/UNC/reserved device names,
-//! TOCTOU symlink escapes, and FIFO/device-file open deadlocks (`fstatat` before `open`).
+//! Provides:
+//! - [`WorkspaceDir`]: single-directory `cap-std` confinement defeating path traversal (`..`),
+//!   Windows drive/UNC/reserved device names, TOCTOU symlink escapes, and FIFO/device-file
+//!   open deadlocks (`fstatat` before `open`).
+//! - [`WorkspaceDirs`]: unified multi-directory confinement (`root + extra_dirs`) powering all 7
+//!   workspace path entry points (`exec.cwd`, `pull_blob`, `push_blob`, `fs.list`, `fs.read`,
+//!   `fs.export_blob`, `install_skill`) with a single longest-prefix resolver.
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -21,10 +26,11 @@ use crate::contract::{
     WorkspaceError, WorkspaceFsEntry, WorkspaceFsEntryKind,
 };
 
-/// Bounded file preview result returned by [`WorkspaceDir::read_file_slice`].
+/// Bounded file preview result returned by [`WorkspaceDir::read_file_slice`] and
+/// [`WorkspaceDirs::read_file_slice`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceFileSlice {
-    /// Normalized workspace-relative POSIX path.
+    /// Normalized path (workspace-relative POSIX path for primary root, or canonical path for `extra_dirs`).
     pub path: String,
     /// Detected MIME type.
     pub mime: String,
@@ -59,7 +65,7 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// Capability-confined handle to a single mounted workspace directory.
+/// Capability-confined handle to a single workspace directory.
 pub struct WorkspaceDir {
     dir: Dir,
     canonical_root: PathBuf,
@@ -76,6 +82,11 @@ impl std::fmt::Debug for WorkspaceDir {
 impl WorkspaceDir {
     /// Opens (creating if missing) and canonicalizes `root` as a `cap-std` capability directory.
     pub fn open(root: &Path) -> Result<Self> {
+        if root.as_os_str().is_empty() {
+            return Err(WorkspaceError::InvalidArgument(
+                "workspace directory path must not be empty".to_owned(),
+            ));
+        }
         std::fs::create_dir_all(root).map_err(|err| {
             WorkspaceError::Io(std::io::Error::new(
                 err.kind(),
@@ -85,6 +96,37 @@ impl WorkspaceDir {
                 ),
             ))
         })?;
+        Self::open_existing(root)
+    }
+
+    /// Opens an existing directory without creating it, returning a clear error if the path is
+    /// missing, not a directory, or inaccessible (used for startup `StateStore` recovery and
+    /// `create_if_missing == false` upserts).
+    pub fn open_existing(root: &Path) -> Result<Self> {
+        if root.as_os_str().is_empty() {
+            return Err(WorkspaceError::InvalidArgument(
+                "workspace directory path must not be empty".to_owned(),
+            ));
+        }
+        let meta = std::fs::metadata(root).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => WorkspaceError::NotFound(format!(
+                "workspace directory '{}' does not exist",
+                root.display()
+            )),
+            _ => WorkspaceError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "cannot access workspace directory '{}': {err}",
+                    root.display()
+                ),
+            )),
+        })?;
+        if !meta.is_dir() {
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "workspace path '{}' is not a directory",
+                root.display()
+            )));
+        }
         let canonical_root = root.canonicalize().map_err(|err| {
             WorkspaceError::Io(std::io::Error::new(
                 err.kind(),
@@ -117,25 +159,29 @@ impl WorkspaceDir {
         })
     }
 
-    /// Returns the canonical absolute host path of this workspace root.
+    /// Returns the canonical absolute host path of this directory root.
     #[inline]
     #[must_use]
     pub fn canonical_root(&self) -> &Path {
         &self.canonical_root
     }
 
-    /// Resolves an optional relative `cwd` strictly inside this workspace, verifying that the
+    /// Resolves an optional relative `cwd` strictly inside this directory, verifying that the
     /// target exists, is a directory, and does not escape via symlinks.
     pub fn resolve_cwd(&self, raw_cwd: Option<&str>) -> Result<PathBuf> {
         let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(self.canonical_root.clone());
         };
         let clean = sanitize_relative_path(raw, true)?;
+        self.resolve_cwd_clean(&clean, raw)
+    }
+
+    pub(crate) fn resolve_cwd_clean(&self, clean: &Path, raw: &str) -> Result<PathBuf> {
         if clean.as_os_str().is_empty() {
             return Ok(self.canonical_root.clone());
         }
 
-        let meta = self.dir.metadata(&clean).map_err(|err| {
+        let meta = self.dir.metadata(clean).map_err(|err| {
             map_cap_err(
                 &err,
                 raw,
@@ -150,7 +196,7 @@ impl WorkspaceDir {
 
         let resolved = self
             .canonical_root
-            .join(&clean)
+            .join(clean)
             .canonicalize()
             .map_err(|err| {
                 WorkspaceError::PathViolation(format!(
@@ -165,17 +211,25 @@ impl WorkspaceDir {
         Ok(resolved)
     }
 
-    /// Reads a confined regular file inside this workspace with FIFO/device/symlink protection
+    /// Reads a confined regular file inside this directory with FIFO/device/symlink protection
     /// and an optional byte ceiling (`0` = unlimited).
     ///
     /// Uses `cap-std` `metadata()` (`fstatat`) **before** `open()` so named pipes (`mkfifo`)
     /// are rejected immediately without blocking the worker task on `open(O_RDONLY)`.
     pub fn read_regular_file(&self, raw_path: &str, max_bytes: u64) -> Result<Vec<u8>> {
         let clean = sanitize_relative_path(raw_path, false)?;
+        self.read_regular_file_clean(&clean, raw_path, max_bytes)
+    }
 
+    pub(crate) fn read_regular_file_clean(
+        &self,
+        clean: &Path,
+        raw_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
         let pre_meta = self
             .dir
-            .metadata(&clean)
+            .metadata(clean)
             .map_err(|err| map_cap_err(&err, raw_path, "cannot access workspace file"))?;
         if !pre_meta.is_file() {
             return Err(WorkspaceError::PathViolation(format!(
@@ -191,7 +245,7 @@ impl WorkspaceDir {
 
         let mut file = self
             .dir
-            .open(&clean)
+            .open(clean)
             .map_err(|err| map_cap_err(&err, raw_path, "cannot open workspace file"))?;
 
         let post_meta = file.metadata()?;
@@ -218,7 +272,7 @@ impl WorkspaceDir {
         Ok(buf)
     }
 
-    /// Atomically writes `bytes` to `raw_path` inside this workspace (`temp -> sync_all -> rename`)
+    /// Atomically writes `bytes` to `raw_path` inside this directory (`temp -> sync_all -> rename`)
     /// through `cap-std`, creating missing parent directories inside the workspace boundary.
     pub fn write_file_atomic(
         &self,
@@ -227,8 +281,18 @@ impl WorkspaceDir {
         overwrite: bool,
     ) -> Result<PathBuf> {
         let clean = sanitize_relative_path(raw_path, false)?;
+        self.write_file_atomic_clean(&clean, raw_path, bytes, overwrite)?;
+        Ok(clean)
+    }
 
-        if let Ok(existing) = self.dir.symlink_metadata(&clean) {
+    pub(crate) fn write_file_atomic_clean(
+        &self,
+        clean: &Path,
+        raw_path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<()> {
+        if let Ok(existing) = self.dir.symlink_metadata(clean) {
             if existing.is_dir() {
                 return Err(WorkspaceError::PathViolation(format!(
                     "destination '{raw_path}' is an existing directory"
@@ -274,7 +338,7 @@ impl WorkspaceDir {
             return Err(WorkspaceError::Io(err));
         }
 
-        if let Err(err) = self.dir.rename(&tmp_rel, &self.dir, &clean) {
+        if let Err(err) = self.dir.rename(&tmp_rel, &self.dir, clean) {
             let _ = self.dir.remove_file(&tmp_rel);
             return Err(map_cap_err(
                 &err,
@@ -283,7 +347,7 @@ impl WorkspaceDir {
             ));
         }
 
-        Ok(clean)
+        Ok(())
     }
 
     /// Walks a confined workspace directory (or single regular file) strictly via `cap-std`
@@ -296,13 +360,23 @@ impl WorkspaceDir {
         max_total_bytes: u64,
     ) -> Result<Vec<CollectedWorkspaceFile>> {
         let clean = sanitize_relative_path(raw_path, true)?;
+        self.collect_skill_tree_clean(&clean, raw_path, max_files, max_total_bytes)
+    }
+
+    pub(crate) fn collect_skill_tree_clean(
+        &self,
+        clean: &Path,
+        raw_path: &str,
+        max_files: usize,
+        max_total_bytes: u64,
+    ) -> Result<Vec<CollectedWorkspaceFile>> {
         let meta = if clean.as_os_str().is_empty() {
             self.dir.dir_metadata().map_err(|err| {
                 map_cap_err(&err, raw_path, "cannot stat workspace root directory")
             })?
         } else {
             self.dir
-                .symlink_metadata(&clean)
+                .symlink_metadata(clean)
                 .map_err(|err| map_cap_err(&err, raw_path, "cannot inspect skill path"))?
         };
         if meta.file_type().is_symlink() {
@@ -311,7 +385,7 @@ impl WorkspaceDir {
             )));
         }
         if meta.is_file() {
-            let bytes = self.read_regular_file(raw_path, max_total_bytes)?;
+            let bytes = self.read_regular_file_clean(clean, raw_path, max_total_bytes)?;
             return Ok(vec![CollectedWorkspaceFile {
                 path: SKILL_ENTRY_FILE.to_owned(),
                 bytes,
@@ -328,7 +402,7 @@ impl WorkspaceDir {
             self.dir.try_clone()?
         } else {
             self.dir
-                .open_dir(&clean)
+                .open_dir(clean)
                 .map_err(|err| map_cap_err(&err, raw_path, "cannot open skill directory"))?
         };
         let mut out = Vec::new();
@@ -345,11 +419,7 @@ impl WorkspaceDir {
         Ok(out)
     }
 
-    /// Lists entries inside a confined workspace directory strictly through `cap-std` handles.
-    ///
-    /// Never follows symlinks outside the workspace (symlinks are reported with `kind = Symlink`
-    /// and never descended into), sorts directories before files at every level, and enforces
-    /// bounded depth (`<= 8`) and entry counts (`<= 1_000`).
+    /// Lists entries inside a confined directory strictly through `cap-std` handles.
     pub fn list_entries(
         &self,
         raw_path: Option<&str>,
@@ -368,13 +438,35 @@ impl WorkspaceDir {
         } else {
             clean.to_string_lossy().replace('\\', "/")
         };
+        let (entries, truncated) = self.list_entries_clean(
+            &clean,
+            raw,
+            &display_path,
+            recursive,
+            max_depth,
+            include_hidden,
+            limit,
+        )?;
+        Ok((display_path, entries, truncated))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_entries_clean(
+        &self,
+        clean: &Path,
+        raw: &str,
+        display_path: &str,
+        recursive: bool,
+        max_depth: Option<usize>,
+        include_hidden: bool,
+        limit: Option<usize>,
+    ) -> Result<(Vec<WorkspaceFsEntry>, bool)> {
         let start_dir = if clean.as_os_str().is_empty() {
             self.dir.try_clone()?
         } else {
             let meta = self
                 .dir
-                .symlink_metadata(&clean)
+                .symlink_metadata(clean)
                 .map_err(|err| map_cap_err(&err, raw, "cannot access workspace directory"))?;
             if meta.file_type().is_symlink() {
                 return Err(WorkspaceError::PathViolation(format!(
@@ -387,7 +479,7 @@ impl WorkspaceDir {
                 )));
             }
             self.dir
-                .open_dir(&clean)
+                .open_dir(clean)
                 .map_err(|err| map_cap_err(&err, raw, "cannot open workspace directory"))?
         };
 
@@ -402,7 +494,7 @@ impl WorkspaceDir {
         let prefix = if display_path == "." {
             ""
         } else {
-            display_path.as_str()
+            display_path
         };
 
         let mut entries = Vec::new();
@@ -417,11 +509,10 @@ impl WorkspaceDir {
             &mut entries,
             &mut truncated,
         )?;
-        Ok((display_path, entries, truncated))
+        Ok((entries, truncated))
     }
 
-    /// Reads a bounded preview slice of a confined regular file (`offset_bytes`, `max_bytes`),
-    /// enforcing `fstatat` FIFO/device protection before `open` and detecting binary content safely.
+    /// Reads a bounded preview slice of a confined regular file (`offset_bytes`, `max_bytes`).
     pub fn read_file_slice(
         &self,
         raw_path: &str,
@@ -430,10 +521,20 @@ impl WorkspaceDir {
     ) -> Result<WorkspaceFileSlice> {
         let clean = sanitize_relative_path(raw_path, false)?;
         let normalized_path = clean.to_string_lossy().replace('\\', "/");
+        self.read_file_slice_clean(&clean, raw_path, normalized_path, offset_bytes, max_bytes)
+    }
 
+    pub(crate) fn read_file_slice_clean(
+        &self,
+        clean: &Path,
+        raw_path: &str,
+        display_path: String,
+        offset_bytes: u64,
+        max_bytes: usize,
+    ) -> Result<WorkspaceFileSlice> {
         let pre_meta = self
             .dir
-            .metadata(&clean)
+            .metadata(clean)
             .map_err(|err| map_cap_err(&err, raw_path, "cannot access workspace file"))?;
         if !pre_meta.is_file() {
             return Err(WorkspaceError::PathViolation(format!(
@@ -445,7 +546,7 @@ impl WorkspaceDir {
 
         let mut file = self
             .dir
-            .open(&clean)
+            .open(clean)
             .map_err(|err| map_cap_err(&err, raw_path, "cannot open workspace file"))?;
         let post_meta = file.metadata()?;
         if !post_meta.is_file() {
@@ -455,9 +556,9 @@ impl WorkspaceDir {
         }
 
         if offset_bytes >= size_bytes {
-            let mime = detect_mime(Path::new(&normalized_path), &[]);
+            let mime = detect_mime(Path::new(&display_path), &[]);
             return Ok(WorkspaceFileSlice {
-                path: normalized_path,
+                path: display_path,
                 mime,
                 size_bytes,
                 offset_bytes,
@@ -488,13 +589,13 @@ impl WorkspaceDir {
         } else {
             &head_probe[..head_len]
         };
-        let mime = detect_mime(Path::new(&normalized_path), mime_sample);
+        let mime = detect_mime(Path::new(&display_path), mime_sample);
 
         let check_window = &raw[..raw.len().min(budget)];
         let is_binary = is_binary_preview(&mime, mime_sample, check_window);
         if is_binary {
             return Ok(WorkspaceFileSlice {
-                path: normalized_path,
+                path: display_path,
                 mime,
                 size_bytes,
                 offset_bytes,
@@ -509,7 +610,7 @@ impl WorkspaceDir {
         let truncated =
             offset_bytes.saturating_add(u64::try_from(consumed).unwrap_or(0)) < size_bytes;
         Ok(WorkspaceFileSlice {
-            path: normalized_path,
+            path: display_path,
             mime,
             size_bytes,
             offset_bytes,
@@ -519,6 +620,341 @@ impl WorkspaceDir {
             content: Some(text),
         })
     }
+}
+
+/// Multi-directory capability-confined container (`root + extra_dirs`) serving as the single
+/// authoritative path boundary for a logical workspace across `exec.cwd`, `pull_blob`,
+/// `push_blob`, `fs.list`, `fs.read`, `fs.export_blob`, and `install_skill`.
+#[derive(Debug)]
+pub struct WorkspaceDirs {
+    root: WorkspaceDir,
+    extra_dirs: Vec<WorkspaceDir>,
+}
+
+impl WorkspaceDirs {
+    /// Opens `root` and every `extra_dirs` path (creating missing directories only when
+    /// `create_if_missing == true`), deduplicating identical canonical directories.
+    pub fn open(root: &Path, extra_dirs: &[PathBuf], create_if_missing: bool) -> Result<Self> {
+        let open_one = |p: &Path| {
+            if create_if_missing {
+                WorkspaceDir::open(p)
+            } else {
+                WorkspaceDir::open_existing(p)
+            }
+        };
+        let primary = open_one(root)?;
+        let mut opened_extras = Vec::with_capacity(extra_dirs.len());
+        for extra in extra_dirs {
+            let dir = open_one(extra)?;
+            let canon = dir.canonical_root();
+            if canon == primary.canonical_root()
+                || opened_extras
+                    .iter()
+                    .any(|existing: &WorkspaceDir| existing.canonical_root() == canon)
+            {
+                continue;
+            }
+            opened_extras.push(dir);
+        }
+        Ok(Self {
+            root: primary,
+            extra_dirs: opened_extras,
+        })
+    }
+
+    /// Opens the built-in `"default"` workspace: creates `root` (`--workdir`) if missing, while
+    /// opening any attached `extra_dirs` with [`WorkspaceDir::open_existing`].
+    pub fn open_default(root: &Path, extra_dirs: &[PathBuf]) -> Result<Self> {
+        let primary = WorkspaceDir::open(root)?;
+        let mut opened_extras = Vec::with_capacity(extra_dirs.len());
+        for extra in extra_dirs {
+            let dir = WorkspaceDir::open_existing(extra)?;
+            let canon = dir.canonical_root();
+            if canon == primary.canonical_root()
+                || opened_extras
+                    .iter()
+                    .any(|existing: &WorkspaceDir| existing.canonical_root() == canon)
+            {
+                continue;
+            }
+            opened_extras.push(dir);
+        }
+        Ok(Self {
+            root: primary,
+            extra_dirs: opened_extras,
+        })
+    }
+
+    /// Opens an existing logical workspace without creating any directories.
+    pub fn open_existing(root: &Path, extra_dirs: &[PathBuf]) -> Result<Self> {
+        Self::open(root, extra_dirs, false)
+    }
+
+    /// Returns the canonical absolute host path of the primary workspace root.
+    #[inline]
+    #[must_use]
+    pub fn canonical_root(&self) -> &Path {
+        self.root.canonical_root()
+    }
+
+    /// Returns the canonical absolute host paths of all attached `extra_dirs`.
+    #[must_use]
+    pub fn extra_canonical_roots(&self) -> Vec<PathBuf> {
+        self.extra_dirs
+            .iter()
+            .map(|d| d.canonical_root().to_path_buf())
+            .collect()
+    }
+
+    /// Resolves `raw_path` into `(target_dir, clean_relative_path, normalized_display_path)`:
+    /// - Empty (when `allow_empty`) or relative paths resolve against `self.root`;
+    /// - Absolute paths reject any `..` traversal component and match the longest canonical root
+    ///   prefix across `[self.root, self.extra_dirs...]` using component-aware `Path::strip_prefix`;
+    /// - Returns relative POSIX display paths for `self.root` and canonical absolute paths for `extra_dirs`.
+    pub fn resolve_target<'a>(
+        &'a self,
+        raw_path: &str,
+        allow_empty: bool,
+    ) -> Result<(&'a WorkspaceDir, PathBuf, String)> {
+        if raw_path.bytes().any(|b| b == 0) {
+            return Err(WorkspaceError::PathViolation(
+                "workspace path must not contain NUL bytes".to_owned(),
+            ));
+        }
+
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            if allow_empty {
+                return Ok((&self.root, PathBuf::new(), ".".to_owned()));
+            }
+            return Err(WorkspaceError::InvalidArgument(
+                "workspace path must not be empty".to_owned(),
+            ));
+        }
+
+        if is_absolute_workspace_input(trimmed) {
+            return self.resolve_absolute_target(trimmed, raw_path, allow_empty);
+        }
+
+        let clean = sanitize_relative_path(trimmed, allow_empty)?;
+        let display = if clean.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            clean.to_string_lossy().replace('\\', "/")
+        };
+        Ok((&self.root, clean, display))
+    }
+
+    fn resolve_absolute_target<'a>(
+        &'a self,
+        trimmed: &str,
+        raw_path: &str,
+        allow_empty: bool,
+    ) -> Result<(&'a WorkspaceDir, PathBuf, String)> {
+        let candidate = Path::new(trimmed);
+        if path_contains_parent_dir(candidate) {
+            return Err(WorkspaceError::PathViolation(format!(
+                "workspace path '{raw_path}' escapes workspace boundary via '..'"
+            )));
+        }
+
+        let matched = self.match_longest_canonical_prefix(candidate).or_else(|| {
+            canonicalize_existing_ancestor(candidate)
+                .and_then(|resolved| self.match_longest_canonical_prefix(&resolved))
+        });
+
+        let Some((target_dir, is_primary, rel_tail)) = matched else {
+            return Err(WorkspaceError::PathViolation(format!(
+                "absolute path '{raw_path}' is outside the workspace directories"
+            )));
+        };
+
+        let clean = if rel_tail.as_os_str().is_empty() {
+            if !allow_empty {
+                return Err(WorkspaceError::InvalidArgument(format!(
+                    "workspace file path '{raw_path}' must reference a file, not a workspace directory"
+                )));
+            }
+            PathBuf::new()
+        } else {
+            let tail_str = rel_tail.to_string_lossy();
+            sanitize_relative_path(&tail_str, allow_empty)?
+        };
+
+        let display = if is_primary {
+            if clean.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                clean.to_string_lossy().replace('\\', "/")
+            }
+        } else {
+            let base = target_dir
+                .canonical_root()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if clean.as_os_str().is_empty() {
+                base
+            } else if base == "/" {
+                format!("/{}", clean.to_string_lossy().replace('\\', "/"))
+            } else {
+                format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    clean.to_string_lossy().replace('\\', "/")
+                )
+            }
+        };
+
+        Ok((target_dir, clean, display))
+    }
+
+    fn match_longest_canonical_prefix<'a>(
+        &'a self,
+        candidate: &Path,
+    ) -> Option<(&'a WorkspaceDir, bool, PathBuf)> {
+        let mut best: Option<(&'a WorkspaceDir, bool, usize, PathBuf)> = None;
+
+        let all_dirs = std::iter::once((&self.root, true))
+            .chain(self.extra_dirs.iter().map(|dir| (dir, false)));
+
+        for (dir, is_primary) in all_dirs {
+            if let Ok(rel) = candidate.strip_prefix(dir.canonical_root()) {
+                let prefix_len = dir.canonical_root().as_os_str().len();
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(_, _, best_len, _)| prefix_len > *best_len);
+                if replace {
+                    best = Some((dir, is_primary, prefix_len, rel.to_path_buf()));
+                }
+            }
+        }
+
+        best.map(|(dir, is_primary, _, rel)| (dir, is_primary, rel))
+    }
+
+    /// Validates a file path prior to starting network I/O (e.g. `pull_blob`), returning its
+    /// normalized display path.
+    pub fn validate_path_before_transfer(&self, raw_path: &str) -> Result<String> {
+        let (_, _, display) = self.resolve_target(raw_path, false)?;
+        Ok(display)
+    }
+
+    /// Resolves an optional `cwd` (relative to primary root or absolute inside `root + extra_dirs`)
+    /// into `(canonical_cwd, normalized_display_cwd)`.
+    pub fn resolve_cwd(&self, raw_cwd: Option<&str>) -> Result<(PathBuf, String)> {
+        let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok((self.root.canonical_root().to_path_buf(), ".".to_owned()));
+        };
+        let (target_dir, clean, display) = self.resolve_target(raw, true)?;
+        let resolved = target_dir.resolve_cwd_clean(&clean, raw)?;
+        Ok((resolved, display))
+    }
+
+    /// Reads a confined regular file from `root` or any `extra_dirs`, returning
+    /// `(normalized_display_path, bytes)`.
+    pub fn read_regular_file(&self, raw_path: &str, max_bytes: u64) -> Result<(String, Vec<u8>)> {
+        let (target_dir, clean, display) = self.resolve_target(raw_path, false)?;
+        let bytes = target_dir.read_regular_file_clean(&clean, raw_path, max_bytes)?;
+        Ok((display, bytes))
+    }
+
+    /// Atomically writes `bytes` into `root` or any `extra_dirs`, returning the normalized display path.
+    pub fn write_file_atomic(
+        &self,
+        raw_path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<String> {
+        let (target_dir, clean, display) = self.resolve_target(raw_path, false)?;
+        target_dir.write_file_atomic_clean(&clean, raw_path, bytes, overwrite)?;
+        Ok(display)
+    }
+
+    /// Walks a confined skill directory or single file inside `root` or any `extra_dirs`.
+    pub fn collect_skill_tree(
+        &self,
+        raw_path: &str,
+        max_files: usize,
+        max_total_bytes: u64,
+    ) -> Result<Vec<CollectedWorkspaceFile>> {
+        let (target_dir, clean, _) = self.resolve_target(raw_path, true)?;
+        target_dir.collect_skill_tree_clean(&clean, raw_path, max_files, max_total_bytes)
+    }
+
+    /// Lists entries inside a confined directory across `root` or any `extra_dirs`.
+    pub fn list_entries(
+        &self,
+        raw_path: Option<&str>,
+        recursive: bool,
+        max_depth: Option<usize>,
+        include_hidden: bool,
+        limit: Option<usize>,
+    ) -> Result<(String, Vec<WorkspaceFsEntry>, bool)> {
+        let raw = raw_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let (target_dir, clean, display_path) = self.resolve_target(raw, true)?;
+        let (entries, truncated) = target_dir.list_entries_clean(
+            &clean,
+            raw,
+            &display_path,
+            recursive,
+            max_depth,
+            include_hidden,
+            limit,
+        )?;
+        Ok((display_path, entries, truncated))
+    }
+
+    /// Reads a bounded preview slice of a confined regular file across `root` or any `extra_dirs`.
+    pub fn read_file_slice(
+        &self,
+        raw_path: &str,
+        offset_bytes: u64,
+        max_bytes: usize,
+    ) -> Result<WorkspaceFileSlice> {
+        let (target_dir, clean, display_path) = self.resolve_target(raw_path, false)?;
+        target_dir.read_file_slice_clean(&clean, raw_path, display_path, offset_bytes, max_bytes)
+    }
+}
+
+fn is_absolute_workspace_input(raw: &str) -> bool {
+    if raw.starts_with('/') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn path_contains_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+}
+
+/// Resolves symlinked ancestor segments (for example `/var` -> `/private/var` on macOS) without
+/// requiring the leaf file or intermediate subdirectories to exist yet.
+fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    let mut cur = path;
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        let name = cur.file_name()?;
+        tail_parts.push(name.to_os_string());
+        if let Ok(mut canon) = parent.canonicalize() {
+            for part in tail_parts.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,8 +998,10 @@ fn walk_list_dir(
         let name_owned = name_str.to_owned();
         let rel = if prefix.is_empty() {
             name_owned.clone()
+        } else if prefix == "/" {
+            format!("/{name_owned}")
         } else {
-            format!("{prefix}/{name_owned}")
+            format!("{}/{name_owned}", prefix.trim_end_matches('/'))
         };
         let modified_ms = cap_modified_ms(&meta);
         children.push((
