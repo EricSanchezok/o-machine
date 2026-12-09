@@ -351,4 +351,3 @@ jobs:
           merge_image o-machine-workspace "" latest
           merge_image o-machine-workspace "-slim" slim
           merge_image o-machine-browser "" latest
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}${{ matrix.tag_suffix }}
