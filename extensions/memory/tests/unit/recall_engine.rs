@@ -399,6 +399,9 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
     // Regression: CJK queries containing ASCII hyphens must NEVER panic on char boundaries.
     assert!(parse_temporal_cue("请帮我看看 O-Machine", now_ms).is_none());
     assert!(parse_temporal_cue("我的-项目 进展如何", now_ms).is_none());
+    // Regression: non-epoch ticket/historical numbers must not trigger a hard TemporalWindow filter.
+    assert!(parse_temporal_cue("status of ticket 1234-05-06", now_ms).is_none());
+    assert!(parse_temporal_cue("Apollo 11 landed on 1969-07-20", now_ms).is_none());
     let cjk_iso =
         parse_temporal_cue("请看下 2026-12-08 的计划", now_ms).ok_or("cjk iso missing")?;
     assert_eq!(format_utc_date(cjk_iso.since_ms), "2026-12-08");
@@ -431,9 +434,9 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
         score: 0.9,
         explain: None,
     };
-    let packed = pack_recalled_memory_xml(&[hit], 180).ok_or("expected packed xml")?;
+    let packed = pack_recalled_memory_xml(&[hit], "self", 180).ok_or("expected packed xml")?;
     assert!(packed.len() <= 180);
-    assert!(packed.starts_with("<recalled_memory>\n"));
+    assert!(packed.starts_with("<recalled_memory scope=\"self\">\n"));
     assert!(packed.ends_with("</recalled_memory>"));
     Ok(())
 }

@@ -350,26 +350,9 @@ fn format_optional_utc_ms(ts_ms: Option<i64>, empty_label: &str) -> String {
     let Some(ms) = ts_ms else {
         return empty_label.to_owned();
     };
-    let secs = ms.div_euclid(1_000);
-    let days = secs.div_euclid(86_400);
-    let sec_of_day = secs.rem_euclid(86_400);
-    let hour = sec_of_day / 3_600;
-    let minute = (sec_of_day % 3_600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}Z")
-}
-
-// Source: Howard Hinnant's proleptic Gregorian civil_from_days algorithm (public domain).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097).cast_unsigned();
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe.cast_signed() + era * 400;
-    let doy = u32::try_from(doe - (365 * yoe + yoe / 4 - yoe / 100)).unwrap_or(0);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m, d)
+    let dt = sdk::proto::time::UtcDateTime::from_unix_ms(ms);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute
+    )
 }

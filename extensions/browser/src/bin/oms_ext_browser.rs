@@ -18,21 +18,21 @@ use om_ext_browser::env::{
     OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_BROWSER_ALLOW_EVAL,
     OMACHINE_BROWSER_ALLOW_INTERNAL_HOSTS, OMACHINE_BROWSER_ALLOW_SCREENCAST,
     OMACHINE_BROWSER_ATTACH_CDP, OMACHINE_BROWSER_CHROME_BIN, OMACHINE_BROWSER_CHROMIUM_NO_SANDBOX,
-    OMACHINE_BROWSER_CLAIM, OMACHINE_BROWSER_DATA_DIR, OMACHINE_BROWSER_ENDPOINT,
-    OMACHINE_BROWSER_GROUP, OMACHINE_BROWSER_MASTER_KEY_FILE, OMACHINE_BROWSER_PINCHTAB_BIN,
-    OMACHINE_BROWSER_POOL_IDLE_SECS, OMACHINE_BROWSER_PROFILE_IDLE_SECS,
-    OMACHINE_BROWSER_SOURCE_ID, OMACHINE_BROWSER_STEALTH_LEVEL, OMACHINE_BROWSER_TOKEN,
-    OMACHINE_BROWSER_TOKEN_FILE, default_data_dir, has_supervised_env, init_daemon_tracing,
-    try_load_supervised_env,
+    OMACHINE_BROWSER_CLAIM, OMACHINE_BROWSER_CONTROL_NAMESPACE, OMACHINE_BROWSER_DATA_DIR,
+    OMACHINE_BROWSER_ENDPOINT, OMACHINE_BROWSER_GROUP, OMACHINE_BROWSER_MASTER_KEY_FILE,
+    OMACHINE_BROWSER_PINCHTAB_BIN, OMACHINE_BROWSER_POOL_IDLE_SECS,
+    OMACHINE_BROWSER_PROFILE_IDLE_SECS, OMACHINE_BROWSER_SOURCE_ID, OMACHINE_BROWSER_STEALTH_LEVEL,
+    OMACHINE_BROWSER_TOKEN, OMACHINE_BROWSER_TOKEN_FILE, default_data_dir, has_supervised_env,
+    init_daemon_tracing, try_load_supervised_env,
 };
 use om_ext_browser::{
-    BrowserConfig, BrowserError, BrowserLimits, BrowserManager, DEFAULT_BROWSER_GROUP, Result,
-    StealthLevel,
+    BrowserConfig, BrowserError, BrowserLimits, BrowserManager, DEFAULT_BROWSER_CONTROL_NAMESPACE,
+    DEFAULT_BROWSER_GROUP, Result, StealthLevel,
 };
 use proto::SourceId;
 use proto::event::Source;
 use proto::signal::{SignalFilter, SignalTopic};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use sdk::daemon::run_extension_daemon;
 use sdk::{ClientConfig, ExtensionClient, ExtensionClientConfig, OMachineClient};
 use tracing::{error, info};
@@ -148,6 +148,13 @@ struct ServeArgs {
     /// Idle timeout before hibernating an idle persistent profile instance (seconds).
     #[arg(long, env = OMACHINE_BROWSER_PROFILE_IDLE_SECS)]
     profile_idle_secs: Option<u64>,
+    /// Explicit Control Plane namespace override (must equal `<id>` or start with `<id>-` for
+    /// `ext:<id>` tokens; when omitted, derives `<id>` from `ext:<id>` or `"browser"`).
+    #[arg(long, env = OMACHINE_BROWSER_CONTROL_NAMESPACE)]
+    control_namespace: Option<String>,
+    /// Disable Control Plane registration (capability-only sidecar without `UpcallKind::Control`).
+    #[arg(long, default_value_t = false, conflicts_with = "control_namespace")]
+    no_control_namespace: bool,
     /// Maximum concurrent Extension Plane Upcall invocations.
     #[arg(long, default_value_t = 32)]
     max_upcall_concurrency: usize,
@@ -164,6 +171,8 @@ impl fmt::Debug for ServeArgs {
             .field("data_dir", &self.data_dir)
             .field("allow_eval", &self.allow_eval)
             .field("allow_screencast", &self.allow_screencast)
+            .field("control_namespace", &self.control_namespace)
+            .field("no_control_namespace", &self.no_control_namespace)
             .finish_non_exhaustive()
     }
 }
@@ -196,6 +205,7 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     let config = BrowserConfig {
         group: args.group.clone(),
+        control_namespace: resolved.control_namespace,
         claim: args.claim.clone(),
         data_dir: resolved.data_dir.clone(),
         master_key_file: args.master_key_file.clone(),
@@ -214,16 +224,14 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     let manager = BrowserManager::start(config, Some(resolved.omachine.clone())).await?;
 
-    let registration = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: resolved.source.clone(),
-        capability_groups: manager.capability_groups(),
-        skills: Vec::new(),
-        hooks: manager.hook_specs(),
-        signal_filter: Some(SignalFilter::topics(vec![SignalTopic::Bots])),
-        signal_specs: Vec::new(),
-        control_services: manager.control_services(),
-    };
+    let registration = ExtensionRegistration::new(resolved.source.clone())
+        .with_name("Browser Automation")
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_platform(proto::current_platform_target())
+        .with_capability_groups(manager.capability_groups())
+        .with_hooks(manager.hook_specs())
+        .with_signal_filter(SignalFilter::topics(vec![SignalTopic::Bots]))
+        .with_control_services(manager.control_services());
 
     let ext_client = ExtensionClient::connect_with_config(
         resolved.omachine,
@@ -236,6 +244,7 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     info!(
         source_id = %resolved.source.id,
+        control_namespace = manager.control_namespace().unwrap_or("<disabled>"),
         group = %args.group,
         data_dir = %resolved.data_dir.display(),
         allow_eval = args.allow_eval,
@@ -254,6 +263,20 @@ struct ResolvedDaemonConfig {
     source: Source,
     data_dir: PathBuf,
     endpoints: Vec<String>,
+    control_namespace: Option<String>,
+}
+
+fn resolve_control_namespace(args: &ServeArgs, source_id: &SourceId) -> Result<Option<String>> {
+    if args.no_control_namespace {
+        return Ok(None);
+    }
+    proto::resolve_extension_control_namespace(
+        source_id,
+        args.control_namespace.as_deref(),
+        DEFAULT_BROWSER_CONTROL_NAMESPACE,
+    )
+    .map(Some)
+    .map_err(BrowserError::InvalidArgument)
 }
 
 fn resolve_connection(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
@@ -272,11 +295,14 @@ fn resolve_connection(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
             .clone()
             .unwrap_or_else(|| supervised.data_dir.clone());
         let endpoints = vec![supervised.endpoint.clone()];
+        let source = supervised.source();
+        let control_namespace = resolve_control_namespace(args, &source.id)?;
         return Ok(ResolvedDaemonConfig {
             omachine,
-            source: supervised.source(),
+            source,
             data_dir,
             endpoints,
+            control_namespace,
         });
     }
 
@@ -306,12 +332,14 @@ fn resolve_connection(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
     let omachine = OMachineClient::new(client_cfg)
         .map_err(|err| BrowserError::Transport(format!("build OMachineClient failed: {err}")))?;
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let control_namespace = resolve_control_namespace(args, &source_id)?;
 
     Ok(ResolvedDaemonConfig {
         omachine,
         source: Source::new(source_id, "extension"),
         data_dir,
         endpoints: args.endpoints.clone(),
+        control_namespace,
     })
 }
 

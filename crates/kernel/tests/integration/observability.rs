@@ -80,6 +80,13 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     // while `ContextHook` injected strictly into Zone 3 (`items` tail), never into `system`!
     let reqs = h.oracle.recorded_requests();
     let sys_txt = concat_parts_text(&reqs[0].system);
+    assert!(sys_txt.contains(
+        "<static_slot id=\"10-persona\" source=\"operator\">\nYou are Emily.\n</static_slot>"
+    ));
+    assert!(sys_txt.contains(
+        "<static_slot id=\"20-style\" source=\"operator\">\nBe concise.\n</static_slot>"
+    ));
+    assert!(sys_txt.contains("<static_slot source=\"operator\">"));
     let pos_10 = sys_txt.find("You are Emily.").ok_or("missing 10-persona")?;
     let pos_20 = sys_txt.find("Be concise.").ok_or("missing 20-style")?;
     assert!(pos_10 < pos_20);
@@ -96,6 +103,8 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
         .join("\n");
     assert!(all_items_txt.contains("fg-memory: user likes Rust"));
     assert!(all_items_txt.contains("<runtime_snapshot>"));
+    assert!(all_items_txt.contains("\"now_utc\":\""));
+    assert!(!all_items_txt.contains("\"now_ms\""));
 
     // 2. Telemetry captured Usage (time-series + summary), periodic Metrics samples, and flushed on shutdown.
     let usage_records = h
@@ -185,7 +194,7 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
             _ => None,
         })
         .ok_or("missing read_blob result")?;
-    assert!(read_result_txt.contains("utf8 bytes 0..300 of 800"));
+    assert!(read_result_txt.contains("bytes=0..300/800 eof=false next_offset=300"));
 
     // 3. Hot-delete persona and clear `bot_model` back to fallback `default_model` (`null` merge patch),
     // then verify a spawned Bot immediately inherits the cleared slot and fallback `fg-v2` model.
@@ -208,11 +217,8 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "hot-bot".to_owned(),
-            "Hot reload checker".to_owned(),
-            None,
-            Some(vec![Part::text("check live config")]),
-            None,
+            proto::control::BotSpawnRequest::new("hot-bot", "Hot reload checker")
+                .with_parts(vec![Part::text("check live config")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -407,11 +413,8 @@ async fn static_slot_exposure_isolates_foreground_bot_and_both_with_bot_policy()
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "slot-default-bot".to_owned(),
-            "tester".to_owned(),
-            None,
-            Some(vec![proto::event::Part::text("run")]),
-            None,
+            proto::control::BotSpawnRequest::new("slot-default-bot", "tester")
+                .with_parts(vec![proto::event::Part::text("run")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -438,11 +441,9 @@ async fn static_slot_exposure_isolates_foreground_bot_and_both_with_bot_policy()
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "slot-scoped-bot".to_owned(),
-            "tester".to_owned(),
-            None,
-            Some(vec![proto::event::Part::text("run")]),
-            Some(restricted_policy),
+            proto::control::BotSpawnRequest::new("slot-scoped-bot", "tester")
+                .with_parts(vec![proto::event::Part::text("run")])
+                .with_policy(restricted_policy),
         )
         .await?;
     h.wait_until_bots_idle().await;

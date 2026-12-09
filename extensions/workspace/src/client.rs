@@ -2,60 +2,87 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Strongly typed `workspace.*` Control Plane extension trait for [`sdk::OMachineClient`],
+//! Strongly typed `<namespace>.*` Control Plane client handle backed by [`sdk::OMachineClient`],
 //! sharing exact [`crate::contract`] request and response DTOs with [`crate::WorkspaceManager`].
 
 use proto::Value;
+use proto::permissions::is_valid_control_namespace;
 use sdk::{GatewayError, OMachineClient};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, WORKSPACE_CONTROL_NAMESPACE, WorkspaceKillReport,
-    WorkspaceKillRequest, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceProcsReport, WorkspaceProcsRequest,
+    WorkspaceStatusReport,
 };
 
-/// Typed `workspace.*` Control Plane operations mounted on [`OMachineClient`].
-#[allow(async_fn_in_trait)]
-pub trait WorkspaceControlClient {
-    /// Fetches live sandbox status, mounts, and process totals (`"workspace.status"`).
-    async fn workspace_status(&self) -> sdk::Result<WorkspaceStatusReport>;
-
-    /// Lists active and retained processes matching `req` (`"workspace.procs"`).
-    async fn workspace_procs(
-        &self,
-        req: &WorkspaceProcsRequest,
-    ) -> sdk::Result<WorkspaceProcsReport>;
-
-    /// Terminates running processes matching `req` (`"workspace.kill"`).
-    async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport>;
+/// Borrowed typed Control Plane client targeting a single workspace extension namespace (e.g.
+/// `"workspace"` or `"workspace-macbook"`).
+#[derive(Debug, Clone)]
+pub struct WorkspaceControlClient<'a> {
+    client: &'a OMachineClient,
+    namespace: String,
 }
 
-impl WorkspaceControlClient for OMachineClient {
-    async fn workspace_status(&self) -> sdk::Result<WorkspaceStatusReport> {
-        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CONTROL_STATUS}");
-        let payload = self.control_ok(&op, json!({})).await?;
+impl<'a> WorkspaceControlClient<'a> {
+    /// Creates a typed client targeting an explicit workspace Control Plane `namespace`,
+    /// validating syntax and non-reservedness before issuing RPCs.
+    pub fn new(client: &'a OMachineClient, namespace: impl Into<String>) -> sdk::Result<Self> {
+        let raw = namespace.into();
+        let trimmed = raw.trim();
+        if !is_valid_control_namespace(trimmed) {
+            return Err(GatewayError::InvalidArgument(format!(
+                "invalid workspace control namespace '{raw}' (must be valid kebab-case and not reserved by the kernel)"
+            )));
+        }
+        Ok(Self {
+            client,
+            namespace: trimmed.to_owned(),
+        })
+    }
+
+    /// Creates a typed client targeting the default [`DEFAULT_WORKSPACE_CONTROL_NAMESPACE`]
+    /// (`"workspace"`).
+    #[must_use]
+    pub fn default_namespace(client: &'a OMachineClient) -> Self {
+        Self {
+            client,
+            namespace: DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned(),
+        }
+    }
+
+    /// Returns the Control Plane namespace targeted by this handle.
+    #[inline]
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Fetches live sandbox status, mounts, and process totals (`"<namespace>.status"`).
+    pub async fn status(&self) -> sdk::Result<WorkspaceStatusReport> {
+        let op = format!("{}.{CONTROL_STATUS}", self.namespace);
+        let payload = self.client.control_ok(&op, json!({})).await?;
         decode_value(&op, payload)
     }
 
-    async fn workspace_procs(
-        &self,
-        req: &WorkspaceProcsRequest,
-    ) -> sdk::Result<WorkspaceProcsReport> {
-        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CONTROL_PROCS}");
+    /// Lists active and retained processes matching `req` (`"<namespace>.procs"`).
+    pub async fn procs(&self, req: &WorkspaceProcsRequest) -> sdk::Result<WorkspaceProcsReport> {
+        let op = format!("{}.{CONTROL_PROCS}", self.namespace);
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
         })?;
-        let payload = self.control_ok(&op, body).await?;
+        let payload = self.client.control_ok(&op, body).await?;
         decode_value(&op, payload)
     }
 
-    async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport> {
-        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CONTROL_KILL}");
+    /// Terminates running processes matching `req` (`"<namespace>.kill"`).
+    pub async fn kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport> {
+        let op = format!("{}.{CONTROL_KILL}", self.namespace);
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
         })?;
-        let payload = self.control_ok(&op, body).await?;
+        let payload = self.client.control_ok(&op, body).await?;
         decode_value(&op, payload)
     }
 }

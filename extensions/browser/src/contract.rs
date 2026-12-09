@@ -15,8 +15,8 @@ use thiserror::Error;
 /// Default capability group name registered by `oms-ext-browser`.
 pub const DEFAULT_BROWSER_GROUP: &str = "browser";
 
-/// Canonical Control Plane namespace exposed by `oms-ext-browser` (`browser.*`).
-pub const BROWSER_CONTROL_NAMESPACE: &str = "browser";
+/// Default Control Plane namespace exposed by a primary `oms-ext-browser` instance (`browser.*`).
+pub const DEFAULT_BROWSER_CONTROL_NAMESPACE: &str = "browser";
 
 /// Canonical `BeforeInfer` hook identifier injecting live owned-tab state into `Zone 3A`.
 pub const HOOK_BEFORE_INFER_TABS: &str = "browser_tabs";
@@ -219,6 +219,10 @@ impl Default for BrowserLimits {
 pub struct BrowserConfig {
     /// Registered capability group name (default `"browser"`).
     pub group: String,
+    /// Optional Control Plane namespace served by this browser node (e.g. `Some("browser")` or
+    /// `Some("browser-macbook")`). `None` runs as a capability-only node without registering any
+    /// Control Plane namespace.
+    pub control_namespace: Option<String>,
     /// Optional Foreground `Zone 0B` claim override.
     pub claim: Option<String>,
     /// Root data directory (`BrowserLayout` root: master key, vault, profiles, pinchtab state).
@@ -253,6 +257,7 @@ impl fmt::Debug for BrowserConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrowserConfig")
             .field("group", &self.group)
+            .field("control_namespace", &self.control_namespace)
             .field("data_dir", &self.data_dir)
             .field("has_master_key_file", &self.master_key_file.is_some())
             .field("pinchtab_bin", &self.pinchtab_bin)
@@ -273,6 +278,7 @@ impl BrowserConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             group: DEFAULT_BROWSER_GROUP.to_owned(),
+            control_namespace: Some(DEFAULT_BROWSER_CONTROL_NAMESPACE.to_owned()),
             claim: None,
             data_dir: data_dir.into(),
             master_key_file: None,

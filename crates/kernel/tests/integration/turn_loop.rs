@@ -92,6 +92,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
                 name: "probe".to_owned(),
                 description: "probe".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -152,6 +153,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
                 name: "scan".to_owned(),
                 description: "scan".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -239,6 +241,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
                 name: "read".to_owned(),
                 description: "read".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -308,7 +311,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
     let reqs = h.oracle.recorded_requests();
     let warned_req = reqs.last().ok_or("missing last req")?;
     assert!(warned_req.items.iter().any(|i| match i {
-        EventKind::User { parts } => concat_parts_text(parts).contains("[kernel guardrail]"),
+        EventKind::User { parts } => concat_parts_text(parts).contains("<system_reminder>"),
         _ => false,
     }));
     Ok(())
@@ -367,6 +370,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
                 name: "forever".to_owned(),
                 description: "heartbeats forever".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -383,11 +387,8 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "budget-bot".to_owned(),
-            "Duration test".to_owned(),
-            None,
-            Some(vec![Part::text("Run until budget expires")]),
-            None,
+            proto::control::BotSpawnRequest::new("budget-bot", "Duration test")
+                .with_parts(vec![Part::text("Run until budget expires")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -430,11 +431,8 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "stop-usage".to_owned(),
-            "Stop usage test".to_owned(),
-            None,
-            Some(vec![Part::text("Start slow inference")]),
-            None,
+            proto::control::BotSpawnRequest::new("stop-usage", "Stop usage test")
+                .with_parts(vec![Part::text("Start slow inference")]),
         )
         .await?;
     started.notified().await;
@@ -481,11 +479,8 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "late-ok".to_owned(),
-            "Late arrival ok".to_owned(),
-            None,
-            Some(vec![Part::text("First task")]),
-            None,
+            proto::control::BotSpawnRequest::new("late-ok", "Late arrival ok")
+                .with_parts(vec![Part::text("First task")]),
         )
         .await?;
     started.notified().await;
@@ -533,11 +528,8 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "late-breach".to_owned(),
-            "Late arrival breach".to_owned(),
-            None,
-            Some(vec![Part::text("Initial task")]),
-            None,
+            proto::control::BotSpawnRequest::new("late-breach", "Late arrival breach")
+                .with_parts(vec![Part::text("Initial task")]),
         )
         .await?;
     started2.notified().await;
@@ -637,5 +629,134 @@ async fn truncated_tool_call_and_exhausted_transient_abort_cleanly_without_doubl
         }
     ));
     assert_eq!(h.oracle.recorded_requests().len(), 2);
+    Ok(())
+}
+
+struct SequenceCapability {
+    spec: CapabilitySpec,
+    outputs: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+#[async_trait]
+impl Capability for SequenceCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
+        let next = self
+            .outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_default();
+        Ok(kernel::capability::CapabilityOutput::ok(vec![Part::text(
+            next,
+        )]))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_polls() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.stuck_warn_threshold = 2;
+    cfg.stuck_abort_threshold = 3;
+    let h = TestHarness::with_config(cfg);
+
+    let streaming_outputs = (1..=5)
+        .map(|i| {
+            let state = if i < 5 { "running" } else { "exited" };
+            format!(
+                "proc_id=p_1 state={state} owner=foreground elapsed_ms={} silent_for_ms=50 stdin_open=false\n--- output ---\nstep-{i}-log",
+                i * 1_000
+            )
+        })
+        .collect();
+    let hung_outputs = (1..=3)
+        .map(|i| {
+            format!(
+                "proc_id=p_2 state=running owner=foreground elapsed_ms={} silent_for_ms={} stdin_open=false",
+                i * 5_000,
+                i * 5_000
+            )
+        })
+        .collect();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "poll".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![
+            Arc::new(SequenceCapability {
+                spec: CapabilitySpec {
+                    name: "stream".to_owned(),
+                    description: "returns incremental build logs".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                },
+                outputs: std::sync::Mutex::new(streaming_outputs),
+            }),
+            Arc::new(SequenceCapability {
+                spec: CapabilitySpec {
+                    name: "hung".to_owned(),
+                    description: "returns silent running status with ticking elapsed_ms".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                },
+                outputs: std::sync::Mutex::new(hung_outputs),
+            }),
+        ],
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:poll", "cli", "tok-poll")?;
+
+    // 1. Five identical calls returning fresh incremental output complete cleanly without warning.
+    send_text_frame(&h, &session, "p1", "wait for build").await?;
+    for i in 1..=5 {
+        h.oracle.push_step(
+            "foreground",
+            ScriptedStep::turn(call_turn(
+                &format!("s{i}"),
+                "poll__stream",
+                json!({"id": "p_1", "wait_ms": 1000}),
+            )),
+        );
+    }
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("build finished")),
+    );
+    let done = h.kernel.step().await?;
+    assert!(done.is_some());
+
+    // 2. Three identical calls to a hung process with only ticking elapsed_ms/silent_for_ms abort.
+    send_text_frame(&h, &session, "p2", "wait for hung proc").await?;
+    for i in 1..=3 {
+        h.oracle.push_step(
+            "foreground",
+            ScriptedStep::turn(call_turn(
+                &format!("h{i}"),
+                "poll__hung",
+                json!({"id": "p_2", "wait_ms": 5000}),
+            )),
+        );
+    }
+    let err = h
+        .kernel
+        .step()
+        .await
+        .err()
+        .ok_or("expected stuck guardrail abort on hung process")?;
+    assert_eq!(err.code(), "guardrail_exceeded");
     Ok(())
 }

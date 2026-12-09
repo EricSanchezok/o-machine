@@ -311,11 +311,11 @@ pub async fn run_model(
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
         ModelCommand::List => {
-            let models = target.client.runtime().models().await?;
+            let snapshot = target.client.runtime().models().await?;
             if json_out {
-                print_json(&json!({ "models": models }))?;
+                print_json(&snapshot)?;
             } else {
-                print_models_table(&models);
+                print_models_table(&snapshot.models, &snapshot.route_aliases);
             }
         }
         ModelCommand::Probe(args) => handle_probe(&target.client, args, json_out).await?,

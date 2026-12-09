@@ -9,7 +9,6 @@ pub mod wizard;
 
 use clap::{Args, Parser, Subcommand};
 use host::theme::{ColorMode, print_json, success_badge};
-use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 use zeroize::Zeroize as _;
 
@@ -21,13 +20,13 @@ use crate::cli::wizard::{
     CredentialCollectOutcome, collect_credential_request, fail_credential_wizard,
     finish_credential_wizard,
 };
-use crate::client::BrowserControlClient as _;
+use crate::client::BrowserControlClient;
 use crate::contract::{
     ActStep, BrowserError, BrowserHandoffControlRequest, BrowserProfileRequest,
     BrowserStateDeleteRequest, BrowserStateRequest, BrowserTabCloseRequest, BrowserTabInputRequest,
-    BrowserTabListRequest, CredentialDeleteRequest, Result,
+    BrowserTabListRequest, CredentialDeleteRequest, DEFAULT_BROWSER_CONTROL_NAMESPACE, Result,
 };
-use crate::env::{detect_cli_color_mode, is_json_env_set};
+use crate::env::{OMACHINE_BROWSER_CONTROL_NAMESPACE, detect_cli_color_mode, is_json_env_set};
 
 /// Top-level `om-browser` companion CLI parser.
 #[derive(Debug, Parser)]
@@ -40,6 +39,14 @@ pub struct BrowserCli {
     /// Server connection & output flags injected by `om browser ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
+    /// Target browser Control Plane namespace (e.g. `browser`, `browser-macbook`).
+    #[arg(
+        long,
+        global = true,
+        env = OMACHINE_BROWSER_CONTROL_NAMESPACE,
+        default_value = DEFAULT_BROWSER_CONTROL_NAMESPACE
+    )]
+    pub namespace: String,
     /// Browser management command to execute.
     #[command(subcommand)]
     pub command: BrowserCommand,
@@ -231,22 +238,28 @@ pub async fn dispatch(cli: BrowserCli) -> Result<()> {
     let json_mode = cli.target.is_json(is_json_env_set());
     let color = detect_cli_color_mode();
     let client = cli.target.build_client().map_err(BrowserError::Transport)?;
+    let browser = BrowserControlClient::new(&client, &cli.namespace)
+        .map_err(|err| BrowserError::InvalidArgument(err.to_string()))?;
 
     match cli.command {
-        BrowserCommand::Status => run_status(&client, json_mode, color).await,
-        BrowserCommand::Profile { action } => run_profile(&client, action, json_mode, color).await,
-        BrowserCommand::Tab { action } => run_tab(&client, action, json_mode, color).await,
-        BrowserCommand::Handoff { action } => run_handoff(&client, action, json_mode, color).await,
-        BrowserCommand::State { action } => run_state(&client, action, json_mode, color).await,
+        BrowserCommand::Status => run_status(&browser, json_mode, color).await,
+        BrowserCommand::Profile { action } => run_profile(&browser, action, json_mode, color).await,
+        BrowserCommand::Tab { action } => run_tab(&browser, action, json_mode, color).await,
+        BrowserCommand::Handoff { action } => run_handoff(&browser, action, json_mode, color).await,
+        BrowserCommand::State { action } => run_state(&browser, action, json_mode, color).await,
         BrowserCommand::Credential { action } => {
-            run_credential(&client, action, json_mode, color).await
+            run_credential(&browser, action, json_mode, color).await
         }
     }
 }
 
-async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let report = client
-        .browser_status()
+async fn run_status(
+    browser: &BrowserControlClient<'_>,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let report = browser
+        .status()
         .await
         .map_err(|err| BrowserError::Transport(err.to_string()))?;
     if json_mode {
@@ -258,26 +271,26 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
 }
 
 async fn run_profile(
-    client: &OMachineClient,
+    browser: &BrowserControlClient<'_>,
     action: ProfileCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
         ProfileCommand::List => {
-            let report = client
-                .browser_profile_list()
+            let report = browser
+                .profile_list()
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()))?;
             if json_mode {
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            print_profiles_view(&report, color);
+            print_profiles_view(&report, browser.namespace(), color);
         }
         ProfileCommand::Create(arg) => {
-            let created = client
-                .browser_profile_create(&BrowserProfileRequest { name: arg.name })
+            let created = browser
+                .profile_create(&BrowserProfileRequest { name: arg.name })
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()))?;
             if json_mode {
@@ -290,8 +303,8 @@ async fn run_profile(
             );
         }
         ProfileCommand::Delete(arg) => {
-            let res = client
-                .browser_profile_delete(&BrowserProfileRequest {
+            let res = browser
+                .profile_delete(&BrowserProfileRequest {
                     name: arg.name.clone(),
                 })
                 .await
@@ -310,15 +323,15 @@ async fn run_profile(
 }
 
 async fn run_tab(
-    client: &OMachineClient,
+    browser: &BrowserControlClient<'_>,
     action: TabCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
         TabCommand::List(args) => {
-            let report = client
-                .browser_tab_list(&BrowserTabListRequest {
+            let report = browser
+                .tab_list(&BrowserTabListRequest {
                     owner: args.owner,
                     profile: args.profile,
                 })
@@ -331,8 +344,8 @@ async fn run_tab(
             print_tabs_view(&report, color);
         }
         TabCommand::Close(args) => {
-            let report = client
-                .browser_tab_close(&BrowserTabCloseRequest {
+            let report = browser
+                .tab_close(&BrowserTabCloseRequest {
                     tab_id: args.tab_id,
                     owner: args.owner,
                     all: args.all,
@@ -355,8 +368,8 @@ async fn run_tab(
                 BrowserError::InvalidArgument(format!("invalid --steps-json: {err}"))
             })?;
             let step_count = steps.len();
-            let res = client
-                .browser_tab_input(&BrowserTabInputRequest {
+            let res = browser
+                .tab_input(&BrowserTabInputRequest {
                     tab_id: args.tab_id.clone(),
                     steps,
                 })
@@ -383,15 +396,15 @@ async fn run_tab(
 }
 
 async fn run_handoff(
-    client: &OMachineClient,
+    browser: &BrowserControlClient<'_>,
     action: HandoffCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
         HandoffCommand::Pause(args) => {
-            let res = client
-                .browser_handoff_pause(&BrowserHandoffControlRequest {
+            let res = browser
+                .handoff_pause(&BrowserHandoffControlRequest {
                     tab_id: args.tab_id.clone(),
                     reason: args.reason.clone(),
                 })
@@ -403,12 +416,17 @@ async fn run_handoff(
             }
             println!(
                 "{}",
-                render_handoff_paused(&args.tab_id, args.reason.as_deref(), color)
+                render_handoff_paused(
+                    &args.tab_id,
+                    args.reason.as_deref(),
+                    browser.namespace(),
+                    color
+                )
             );
         }
         HandoffCommand::Resume(arg) => {
-            let res = client
-                .browser_handoff_resume(&BrowserHandoffControlRequest {
+            let res = browser
+                .handoff_resume(&BrowserHandoffControlRequest {
                     tab_id: arg.tab_id.clone(),
                     reason: None,
                 })
@@ -431,26 +449,26 @@ async fn run_handoff(
 }
 
 async fn run_state(
-    client: &OMachineClient,
+    browser: &BrowserControlClient<'_>,
     action: StateCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
         StateCommand::List => {
-            let report = client
-                .browser_state_list()
+            let report = browser
+                .state_list()
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()))?;
             if json_mode {
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            print_states_view(&report, color);
+            print_states_view(&report, browser.namespace(), color);
         }
         StateCommand::Save(args) => {
-            let res = client
-                .browser_state_save(&BrowserStateRequest {
+            let res = browser
+                .state_save(&BrowserStateRequest {
                     name: args.name.clone(),
                     tab_id: args.tab,
                 })
@@ -466,8 +484,8 @@ async fn run_state(
             );
         }
         StateCommand::Load(args) => {
-            let res = client
-                .browser_state_load(&BrowserStateRequest {
+            let res = browser
+                .state_load(&BrowserStateRequest {
                     name: args.name.clone(),
                     tab_id: args.tab,
                 })
@@ -483,8 +501,8 @@ async fn run_state(
             );
         }
         StateCommand::Delete(arg) => {
-            let res = client
-                .browser_state_delete(&BrowserStateDeleteRequest {
+            let res = browser
+                .state_delete(&BrowserStateDeleteRequest {
                     name: arg.name.clone(),
                 })
                 .await
@@ -503,22 +521,22 @@ async fn run_state(
 }
 
 async fn run_credential(
-    client: &OMachineClient,
+    browser: &BrowserControlClient<'_>,
     action: CredentialCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
         CredentialCommand::List => {
-            let report = client
-                .browser_credential_list()
+            let report = browser
+                .credential_list()
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()))?;
             if json_mode {
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            print_credentials_view(&report, color);
+            print_credentials_view(&report, browser.namespace(), color);
         }
         CredentialCommand::Set(args) => {
             let (mut req, used_wizard) = match collect_credential_request(args, color)? {
@@ -528,8 +546,8 @@ async fn run_credential(
                 } => (request, used_wizard),
                 CredentialCollectOutcome::Cancelled => return Ok(()),
             };
-            let result = client
-                .browser_credential_set(&req)
+            let result = browser
+                .credential_set(&req)
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()));
             req.password.zeroize();
@@ -556,8 +574,8 @@ async fn run_credential(
             }
         }
         CredentialCommand::Delete(arg) => {
-            let res = client
-                .browser_credential_delete(&CredentialDeleteRequest { id: arg.id.clone() })
+            let res = browser
+                .credential_delete(&CredentialDeleteRequest { id: arg.id.clone() })
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()))?;
             if json_mode {

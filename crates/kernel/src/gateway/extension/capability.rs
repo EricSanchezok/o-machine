@@ -71,6 +71,7 @@ impl Capability for RemoteCapability {
             group: self.raw_group.clone(),
             name: self.spec.name.clone(),
             args,
+            bot_labels: (*ctx.bot_labels).clone(),
         };
         match ctx
             .cancel

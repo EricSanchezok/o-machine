@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Deliver O-Machine's first-party, general-purpose real-time session and media control broker (`extensions/realtime`, Cargo package `om-ext-realtime`: `oms-ext-realtime` + `om-realtime` + `extension.toml`) atop the existing `ExtensionPlane` ([ADR 0008](../decisions/0008-extension-plane-and-hot-plug-architecture.md)), symmetric extension authorization ([ADR 0017](../decisions/0017-symmetric-extension-authorization-and-external-sidecars.md)), declarative hot-reload configuration ([ADR 0012](../decisions/0012-declarative-extension-configuration-and-lifecycle.md)), `SignalBus` ([ADR 0011](../decisions/0011-unified-signal-bus-and-inter-extension-pubsub.md)), and `Signal::TokenRevoked` ([ADR 0018](../decisions/0018-passive-event-append-and-token-revocation-signals.md)). See [ADR 0021](../decisions/0021-realtime-extension-architecture.md) for the architectural rationale and [docs/research/realtime/README.md](../research/realtime/README.md) for the 56-item pre-design pitfall survey.
+Deliver O-Machine's first-party, general-purpose real-time session and media control broker (`extensions/realtime`, Cargo package `om-ext-realtime`: `oms-ext-realtime` + `om-realtime` + `extension.toml`) atop the existing `ExtensionPlane` ([ADR 0008](../decisions/0008-extension-plane-and-hot-plug-architecture.md)), symmetric extension authorization ([ADR 0017](../decisions/0017-symmetric-extension-authorization-and-external-sidecars.md)), declarative hot-reload configuration ([ADR 0012](../decisions/0012-declarative-extension-configuration-and-lifecycle.md)), `SignalBus` ([ADR 0011](../decisions/0011-unified-signal-bus-and-inter-extension-pubsub.md)), and `Signal::TokenRevoked` ([ADR 0018](../decisions/0018-passive-event-append-and-token-revocation-signals.md)). See [ADR 0024](../decisions/0024-realtime-extension-architecture.md) for the architectural rationale and [docs/research/realtime/README.md](../research/realtime/README.md) for the 56-item pre-design pitfall survey.
 
 Phase 1 introduces **zero changes** to `crates/proto`, `crates/kernel`, `crates/oracle`, `crates/gateway`, `apps/server`, or `apps/cli`.
 
@@ -85,10 +85,10 @@ Every action registers descriptive metadata and JSON Schema on `control.list`, d
 
 ## Plan
 
-1. Obtain human approval for this spec (promoting it to `0022-realtime-extension.md` with `Status: Approved`) and confirm [ADR 0021](../decisions/0021-realtime-extension-architecture.md).
+1. Obtain human approval for this spec (promoting it to `0024-realtime-extension.md` with `Status: Approved`) and confirm [ADR 0024](../decisions/0024-realtime-extension-architecture.md).
 2. Scaffold `extensions/realtime` (`om-ext-realtime`) pure-Rust domain core (`contract.rs`, `env.rs`, `provider/mod.rs`, `state.rs`, `floor.rs`, `reconciler.rs`, `revocation.rs`) and verify all CAS, Floor Control, `resource_key` idempotency, multi-window identity, `TokenRevoked` routing, and reconciler invariants via `tests/unit/` against an in-memory mock `RealtimeProvider`.
 3. Implement `provider/livekit.rs` (wrapping official `livekit-api 0.12.1` with explicit `rustls` `ring` client, full `VideoGrants`, `revoke_token_ts`, `Room Metadata` sync, and `AgentDispatchClient`), `handler.rs`, `client.rs`, `cli/{mod.rs, ui.rs}`, `bin/{oms_ext_realtime.rs, om_realtime.rs}`, and `extension.toml`, verified by `tests/integration/` against a loopback `GatewayServer` and mock/live LiveKit endpoints.
-4. Add `deploy/docker-compose.livekit.yml` and `deploy/livekit.yaml.example`, wire workspace packaging/release CI, synchronize `docs/architecture.md`, `docs/roadmap.md`, `docs/development.md`, and `deploy/README.md`, run full lint/test/gate verification, and mark ADR 0021 `Accepted` and Spec 0022 `Implemented`.
+4. Add `deploy/docker-compose.livekit.yml` and `deploy/livekit.yaml.example`, wire workspace packaging/release CI, synchronize `docs/architecture.md`, `docs/roadmap.md`, `docs/development.md`, and `deploy/README.md`, run full lint/test/gate verification, and mark ADR 0024 `Accepted` and Spec 0024 `Implemented`.
 
 ## Verification
 

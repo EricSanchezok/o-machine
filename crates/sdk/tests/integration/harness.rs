@@ -63,6 +63,7 @@ impl Oracle for ScriptedOracle {
             supported_mimes: vec!["text/*".to_owned()],
             max_context_tokens: 128_000,
             max_output_tokens: 4_096,
+            supports_reasoning: None,
         }]
     }
 

@@ -106,14 +106,23 @@ pub(crate) fn build_request(
         if let Some(max_tokens) = req.max_tokens {
             gen_cfg.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
-        if let Some(effort) = req.reasoning_effort {
-            gen_cfg.insert(
-                "thinkingConfig".to_owned(),
-                json!({
-                    "includeThoughts": true,
-                    "thinkingBudget": effort_to_gemini_budget(effort),
-                }),
-            );
+        if let Some(thinking_cfg) = match req.reasoning_effort {
+            None => None,
+            Some(proto::ReasoningEffort::Off) => Some(json!({ "thinkingBudget": 0 })),
+            Some(proto::ReasoningEffort::Low) => {
+                Some(json!({ "includeThoughts": true, "thinkingBudget": 2_048 }))
+            }
+            Some(proto::ReasoningEffort::Medium) => {
+                Some(json!({ "includeThoughts": true, "thinkingBudget": 8_192 }))
+            }
+            Some(proto::ReasoningEffort::High) => {
+                Some(json!({ "includeThoughts": true, "thinkingBudget": 16_384 }))
+            }
+            Some(proto::ReasoningEffort::Max) => {
+                Some(json!({ "includeThoughts": true, "thinkingBudget": 32_768 }))
+            }
+        } {
+            gen_cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
         }
         if !gen_cfg.is_empty() {
             obj.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
@@ -253,15 +262,6 @@ fn unique_display_name(raw: Option<&str>, idx: usize, used: &mut HashSet<String>
     let unique = format!("{idx}_{base}");
     used.insert(unique.clone());
     unique
-}
-
-fn effort_to_gemini_budget(effort: &str) -> u32 {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "none" => 0,
-        "low" | "minimal" => 2_048,
-        "high" | "xhigh" | "max" => 16_384,
-        _ => 8_192,
-    }
 }
 
 pub(crate) struct GeminiAccumulator {

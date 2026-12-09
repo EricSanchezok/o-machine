@@ -344,7 +344,7 @@ async fn await_initial_register(
         };
 
         if let ExtensionClientFrame::Register(reg) = frame {
-            return complete_initial_register(state, socket, token, reg, codec, max_frame).await;
+            return complete_initial_register(state, socket, token, *reg, codec, max_frame).await;
         }
         close_ws_with_reason(
             &state.shutdown,

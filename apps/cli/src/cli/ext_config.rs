@@ -343,7 +343,13 @@ pub async fn run_config_wizard(
     }
 
     if result.config.schema.test_action.is_some()
-        && result.extension.state == ExtensionRuntimeState::Running
+        && matches!(
+            result.extension.management,
+            proto::ExtensionManagement::Supervised {
+                state: ExtensionRuntimeState::Running,
+                ..
+            }
+        )
         && let Some(true) = handle_wizard_io(
             cliclack::confirm("Run extension configuration test now?")
                 .initial_value(true)
@@ -720,38 +726,34 @@ fn render_patch_result(result: &ExtensionConfigPatchResult, json_out: bool) -> R
 fn format_apply_summary(result: &ExtensionConfigPatchResult) -> String {
     let ext = &result.extension;
     let rev = result.config.revision;
+    let state_str = match &ext.management {
+        proto::ExtensionManagement::Supervised { state, .. } => state.as_str(),
+        proto::ExtensionManagement::External { .. } => "external",
+    };
     match result.applied {
         ConfigApplyAction::HotNotified => format!(
-            "Updated config for '{}' (rev {rev}) and pushed live reload (state: {}).",
-            ext.id,
-            ext.state.as_str()
+            "Updated config for '{}' (rev {rev}) and pushed live reload (state: {state_str}).",
+            ext.id
         ),
         ConfigApplyAction::Restarted => format!(
-            "Updated config for '{}' (rev {rev}) and restarted extension (state: {}, connected: {}).",
-            ext.id,
-            ext.state.as_str(),
-            ext.connected
+            "Updated config for '{}' (rev {rev}) and restarted extension (state: {state_str}, connected: {}).",
+            ext.id, ext.connected
         ),
         ConfigApplyAction::Started => format!(
-            "Saved config for '{}' (rev {rev}) and started extension (state: {}, connected: {}).",
-            ext.id,
-            ext.state.as_str(),
-            ext.connected
+            "Saved config for '{}' (rev {rev}) and started extension (state: {state_str}, connected: {}).",
+            ext.id, ext.connected
         ),
         ConfigApplyAction::StoppedForConfig => format!(
-            "Updated config for '{}' (rev {rev}); stopped extension until required fields are provided (state: {}).",
-            ext.id,
-            ext.state.as_str()
+            "Updated config for '{}' (rev {rev}); stopped extension until required fields are provided (state: {state_str}).",
+            ext.id
         ),
         ConfigApplyAction::SavedInactive => format!(
-            "Saved config for '{}' (rev {rev}, state: {}).",
-            ext.id,
-            ext.state.as_str()
+            "Saved config for '{}' (rev {rev}, state: {state_str}).",
+            ext.id
         ),
         ConfigApplyAction::NoOp => format!(
-            "Configuration for '{}' unchanged (rev {rev}, state: {}).",
-            ext.id,
-            ext.state.as_str()
+            "Configuration for '{}' unchanged (rev {rev}, state: {state_str}).",
+            ext.id
         ),
     }
 }

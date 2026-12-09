@@ -672,41 +672,93 @@ impl ExtensionRuntimeState {
     }
 }
 
+/// Explicit management posture distinguishing locally supervised extensions from externally
+/// hosted sidecars or remote paired nodes (zero fake default fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensionManagement {
+    /// Installed and supervised locally by a host `ExtensionSupervisor` (`oms`).
+    Supervised {
+        /// Whether this extension is enabled to run.
+        enabled: bool,
+        /// Current supervisor lifecycle state.
+        state: ExtensionRuntimeState,
+        /// Active OS process ID when running.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        /// Cumulative crash restarts observed since host boot.
+        #[serde(default)]
+        restarts: u64,
+        /// Monotonic revision of the host-managed declarative config (`0` when unconfigured).
+        #[serde(default)]
+        config_revision: u64,
+        /// Currently visible required `[config]` field keys missing a value or secret.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing_config: Vec<String>,
+        /// Most recent supervisor or launch failure message, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    },
+    /// Externally hosted sidecar (`[[extensions.external]]`) or remote paired node authenticated
+    /// via `TokenStore` (`TokenPolicy::extension(...)`).
+    External {
+        /// `true` when backed by at least one persisted bearer token (`token.create` / `pair.create`);
+        /// `false` for static in-memory sidecar token files.
+        persisted: bool,
+        /// Active bearer token identifiers bound to this external extension.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        token_ids: Vec<String>,
+    },
+}
+
 /// Concise operational summary returned by Control Plane `"ext.list"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionSummary {
     /// Canonical kebab-case extension identifier (`1..=30` `[a-z0-9-]`).
     pub id: ExtensionId,
-    /// Manifest `SemVer` version string.
-    pub version: String,
     /// Optional human-readable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Whether this extension is enabled to run.
-    pub enabled: bool,
-    /// Current supervisor lifecycle state.
-    pub state: ExtensionRuntimeState,
+    /// Optional `SemVer` version string from the manifest or latest handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional host platform target (`<os>-<arch>`) from the latest handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// `true` when the extension currently holds an active `WS /v1/extension` session.
     pub connected: bool,
-    /// Active OS process ID when running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
     /// Active monotonic `ExtensionSession` epoch when connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
-    /// Cumulative crash restarts observed since host boot.
-    pub restarts: u64,
+    /// Most recent successful `WS /v1/extension` handshake timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+    /// Control Plane namespaces declared by this extension at its latest handshake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_namespaces: Vec<String>,
+    /// Deduplicated, sorted Control Plane service protocol `interface`s declared by this extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<String>,
     /// Effective least-privilege permission boundary granted to this extension.
     pub permissions: ExtensionPermissions,
-    /// Most recent supervisor or launch failure message, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    /// Monotonic revision of the host-managed declarative config (`0` when unconfigured).
-    #[serde(default)]
-    pub config_revision: u64,
-    /// Currently visible required `[config]` field keys missing a value or secret.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing_config: Vec<String>,
+    /// Management posture (`Supervised` local daemon vs `External` sidecar / remote node).
+    pub management: ExtensionManagement,
+}
+
+impl ExtensionSummary {
+    /// Returns `true` when this extension is locally supervised by the server host.
+    #[inline]
+    #[must_use]
+    pub const fn is_supervised(&self) -> bool {
+        matches!(self.management, ExtensionManagement::Supervised { .. })
+    }
+
+    /// Returns `true` when this extension is an external sidecar or remote paired node.
+    #[inline]
+    #[must_use]
+    pub const fn is_external(&self) -> bool {
+        matches!(self.management, ExtensionManagement::External { .. })
+    }
 }
 
 /// Detailed diagnostic view returned by Control Plane `"ext.get"`.
@@ -714,11 +766,13 @@ pub struct ExtensionSummary {
 pub struct ExtensionDetail {
     /// Concise live summary.
     pub summary: ExtensionSummary,
-    /// Full validated `extension.toml` manifest.
-    pub manifest: ExtensionManifest,
-    /// Installation timestamp in Unix epoch milliseconds.
-    pub installed_at_ms: i64,
-    /// Recent bounded `stderr` lines captured from the supervised process.
+    /// Full validated `extension.toml` manifest (`Some` for locally supervised extensions, `None` for external peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ExtensionManifest>,
+    /// Installation timestamp in Unix epoch milliseconds (`Some` for locally supervised extensions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_at_ms: Option<i64>,
+    /// Recent bounded `stderr` lines captured from the supervised process (omitted for extension callers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stderr_tail: Vec<String>,
 }

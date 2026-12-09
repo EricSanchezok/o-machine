@@ -88,6 +88,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
                 parts: vec![Part::text("hi")],
             },
             interrupted: false,
+            idempotency_key: None,
             created_at: 1,
         },
     });
@@ -185,6 +186,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
                 calls: Vec::new(),
             }),
             interrupted: false,
+            idempotency_key: None,
             created_at: 2,
         },
     });
@@ -210,6 +212,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
                 calls: Vec::new(),
             }),
             interrupted: false,
+            idempotency_key: None,
             created_at: 2,
         }],
         has_more: false,
@@ -276,6 +279,7 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
                     parts: vec![Part::text("earlier question")],
                 },
                 interrupted: false,
+                idempotency_key: None,
                 created_at: 1,
             },
             Event {
@@ -288,6 +292,7 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
                     calls: Vec::new(),
                 }),
                 interrupted: false,
+                idempotency_key: None,
                 created_at: 2,
             },
             Event {
@@ -298,6 +303,7 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
                     parts: vec![Part::text("my just-sent prompt")],
                 },
                 interrupted: false,
+                idempotency_key: None,
                 created_at: 5,
             },
         ],

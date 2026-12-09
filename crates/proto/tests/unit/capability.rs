@@ -6,9 +6,11 @@
 
 use proto::CapabilityOutput;
 use proto::capability::{
-    AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, InterruptPolicy,
-    KERNEL_GROUP_NAME, decode_capability_name, encode_capability_name, format_capability_error,
-    is_valid_capability_name, is_valid_encoded_capability_name, is_valid_group_name,
+    AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, GroupInstructions,
+    InterruptPolicy, KERNEL_BUILTIN_CAPABILITIES, KERNEL_CAPABILITY_READ_BLOB,
+    KERNEL_CAPABILITY_SEND, KERNEL_GROUP_NAME, decode_capability_name, encode_capability_name,
+    format_capability_error, is_valid_capability_name, is_valid_encoded_capability_name,
+    is_valid_group_name, link_capability_template, link_schema_descriptions,
     sanitize_group_segment,
 };
 use proto::event::Part;
@@ -161,4 +163,165 @@ fn group_and_tool_name_encoding_is_bijective_and_provider_safe() {
     assert!(is_valid_encoded_capability_name("node_cloud_ws__exec"));
     assert!(!is_valid_encoded_capability_name("kernel__talk"));
     assert!(!is_valid_encoded_capability_name("bad:tool"));
+}
+
+#[test]
+fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templates() -> TestResult
+{
+    assert_eq!(KERNEL_BUILTIN_CAPABILITIES.len(), 9);
+
+    let linked = link_capability_template(
+        "Group {{group}}: call {{tool:exec}} then {{tool:proc}}, notify via {{builtin:send}}, inspect with {{builtin:read_blob}}, keep {{user.name}} and {{ steps.build.id }} intact.",
+        "node_macbook_ws",
+        &["exec", "proc"],
+    );
+    assert_eq!(linked.unresolved, Vec::<String>::new());
+    assert_eq!(
+        linked.text,
+        format!(
+            "Group node_macbook_ws: call node_macbook_ws__exec then node_macbook_ws__proc, notify via {KERNEL_CAPABILITY_SEND}, inspect with {KERNEL_CAPABILITY_READ_BLOB}, keep {{{{user.name}}}} and {{{{ steps.build.id }}}} intact."
+        )
+    );
+
+    // Kernel group omits double-underscore prefix for built-in tools.
+    let kernel_link = link_capability_template(
+        "Use {{tool:send}} in {{group}}",
+        KERNEL_GROUP_NAME,
+        &["send"],
+    );
+    assert_eq!(kernel_link.unresolved, Vec::<String>::new());
+    assert_eq!(kernel_link.text, "Use send in kernel");
+
+    // Unknown tool / builtin targets are flagged in `unresolved` and preserved verbatim;
+    // unbalanced `{{` before a valid token does not swallow the valid token.
+    let diag = link_capability_template(
+        "prefix {{ dangling then {{group}} + {{tool:missing}} + {{builtin:unknown}} + {{tool:}} + {{unclosed",
+        "ext_demo_ops",
+        &["run"],
+    );
+    assert_eq!(
+        diag.unresolved,
+        vec![
+            "{{tool:missing}}".to_owned(),
+            "{{builtin:unknown}}".to_owned(),
+            "{{tool:}}".to_owned(),
+        ]
+    );
+    assert_eq!(
+        diag.text,
+        "prefix {{ dangling then ext_demo_ops + {{tool:missing}} + {{builtin:unknown}} + {{tool:}} + {{unclosed"
+    );
+
+    // JSON Schema description linking updates nested `"description"` strings including inside a
+    // property literally named `"description"`, while never touching `enum`, `const`, `default`,
+    // `examples`, or `pattern`.
+    let mut schema = json!({
+        "type": "object",
+        "description": "Root for {{group}}",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["{{tool:exec}}", "fast"],
+                "const": "{{group}}",
+                "default": { "description": "{{tool:exec}}" },
+                "examples": [{ "description": "{{builtin:send}}" }],
+                "pattern": "^{{group}}$",
+                "description": "Follow up with {{tool:proc}} or {{builtin:read_blob}}"
+            },
+            "description": {
+                "type": "string",
+                "description": "Literal field named description referencing {{tool:exec}}"
+            },
+            "default": {
+                "type": "string",
+                "description": "Literal field named default referencing {{tool:proc}}"
+            }
+        }
+    });
+    let unresolved = link_schema_descriptions(&mut schema, "ext_workspace_ws", &["exec", "proc"]);
+    assert_eq!(unresolved, Vec::<String>::new());
+    assert_eq!(schema["description"], "Root for ext_workspace_ws");
+    assert_eq!(
+        schema["properties"]["mode"]["description"],
+        "Follow up with ext_workspace_ws__proc or read_blob"
+    );
+    assert_eq!(
+        schema["properties"]["description"]["description"],
+        "Literal field named description referencing ext_workspace_ws__exec"
+    );
+    assert_eq!(
+        schema["properties"]["default"]["description"],
+        "Literal field named default referencing ext_workspace_ws__proc"
+    );
+    assert_eq!(schema["properties"]["mode"]["enum"][0], "{{tool:exec}}");
+    assert_eq!(schema["properties"]["mode"]["const"], "{{group}}");
+    assert_eq!(
+        schema["properties"]["mode"]["default"]["description"],
+        "{{tool:exec}}"
+    );
+    assert_eq!(
+        schema["properties"]["mode"]["examples"][0]["description"],
+        "{{builtin:send}}"
+    );
+    assert_eq!(schema["properties"]["mode"]["pattern"], "^{{group}}$");
+
+    // GroupInstructions round-trips with capabilities list.
+    let gi = GroupInstructions {
+        group: "ext_scheduler_jobs".to_owned(),
+        capabilities: vec!["ext_scheduler_jobs__create".to_owned()],
+        instructions: "Use ext_scheduler_jobs__create".to_owned(),
+    };
+    let encoded = serde_json::to_value(&gi)?;
+    assert_eq!(serde_json::from_value::<GroupInstructions>(encoded)?, gi);
+    Ok(())
+}
+
+#[test]
+fn agent_exposure_intersect_and_spec_exposure_wire_round_trip() -> TestResult {
+    assert_eq!(
+        AgentExposure::Both.intersect(AgentExposure::Foreground),
+        Some(AgentExposure::Foreground)
+    );
+    assert_eq!(
+        AgentExposure::Both.intersect(AgentExposure::Bot),
+        Some(AgentExposure::Bot)
+    );
+    assert_eq!(
+        AgentExposure::Foreground.intersect(AgentExposure::Both),
+        Some(AgentExposure::Foreground)
+    );
+    assert_eq!(
+        AgentExposure::Foreground.intersect(AgentExposure::Foreground),
+        Some(AgentExposure::Foreground)
+    );
+    assert_eq!(
+        AgentExposure::Bot.intersect(AgentExposure::Bot),
+        Some(AgentExposure::Bot)
+    );
+    assert_eq!(
+        AgentExposure::Foreground.intersect(AgentExposure::Bot),
+        None
+    );
+    assert_eq!(
+        AgentExposure::Bot.intersect(AgentExposure::Foreground),
+        None
+    );
+
+    let inherited = CapabilitySpec::new("recall", "Search memories", json!({"type": "object"}));
+    let inherited_json = serde_json::to_value(&inherited)?;
+    assert!(inherited_json.get("exposure").is_none());
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(inherited_json)?,
+        inherited
+    );
+
+    let narrowed = CapabilitySpec::new("forget", "Invalidate memory", json!({"type": "object"}))
+        .with_exposure(AgentExposure::Foreground);
+    let narrowed_json = serde_json::to_value(&narrowed)?;
+    assert_eq!(narrowed_json["exposure"], "foreground");
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(narrowed_json)?,
+        narrowed
+    );
+    Ok(())
 }

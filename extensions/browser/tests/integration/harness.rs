@@ -31,7 +31,7 @@ use om_ext_browser::vault::{BrowserCredentialVault, BrowserMasterKey};
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
 use proto::signal::{SignalFilter, SignalTopic};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{BotId, SourceId, Value};
 use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::json;
@@ -193,27 +193,61 @@ impl LiveGateway {
     }
 
     pub(crate) fn build_ext_omachine(&self) -> std::result::Result<OMachineClient, Box<dyn Error>> {
+        self.build_omachine_with_token(&self.ext_token)
+    }
+
+    pub(crate) fn build_omachine_with_token(
+        &self,
+        token: &str,
+    ) -> std::result::Result<OMachineClient, Box<dyn Error>> {
         Ok(OMachineClient::new(ClientConfig::new(
             &self.endpoint,
-            &self.ext_token,
+            token,
         ))?)
     }
 
-    pub(crate) async fn wait_extension_registered(
+    pub(crate) fn register_browser_node_token(
         &self,
+        ext_id: &str,
+        token: &str,
+        control_namespace: Option<&str>,
+    ) -> std::result::Result<SourceId, Box<dyn Error>> {
+        let id = proto::ExtensionId::new(ext_id)?;
+        let source = id.source_id();
+        let mut perms = proto::ExtensionPermissions::minimal(id);
+        perms.upcalls.insert(proto::UpcallKind::Capability);
+        perms.upcalls.insert(proto::UpcallKind::Hook);
+        perms.upcalls.insert(proto::UpcallKind::Signal);
+        perms
+            .hook_points
+            .insert(proto::hook::HookPoint::BeforeInfer);
+        if let Some(ns) = control_namespace {
+            perms.upcalls.insert(proto::UpcallKind::Control);
+            perms.control_provide.insert(ns.to_owned());
+        }
+        perms.syscalls.insert(proto::SyscallScope::Storage);
+        self.kernel
+            .gateway()
+            .set_memory_token(token, TokenPolicy::extension(perms))?;
+        Ok(source)
+    }
+
+    pub(crate) async fn wait_source_registered(
+        &self,
+        source: &SourceId,
     ) -> std::result::Result<(), Box<dyn Error>> {
         for _ in 0..200 {
             if self
                 .kernel
                 .gateway()
-                .extension_session_epoch(&self.ext_source)
+                .extension_session_epoch(source)
                 .is_some()
             {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Err("browser extension did not register on WS /v1/extension in time".into())
+        Err(format!("browser extension '{source}' did not register in time").into())
     }
 
     pub(crate) async fn wait_bot_idle(
@@ -252,24 +286,29 @@ pub(crate) async fn mount_browser_manager(
     gw: &LiveGateway,
     manager: Arc<BrowserManager>,
 ) -> std::result::Result<(CancelToken, tokio::task::JoinHandle<()>), Box<dyn Error>> {
-    let registration = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(gw.ext_source.clone(), "extension"),
-        capability_groups: manager.capability_groups(),
-        skills: Vec::new(),
-        hooks: manager.hook_specs(),
-        signal_filter: Some(SignalFilter::topics(vec![SignalTopic::Bots])),
-        signal_specs: Vec::new(),
-        control_services: manager.control_services(),
-    };
-    let ext_client = ExtensionClient::connect(gw.build_ext_omachine()?, registration);
+    mount_browser_node(gw, gw.ext_source.clone(), &gw.ext_token, manager).await
+}
+
+/// Connects an arbitrary browser extension instance (`source_id`, `token`) to `gw`.
+pub(crate) async fn mount_browser_node(
+    gw: &LiveGateway,
+    source_id: SourceId,
+    token: &str,
+    manager: Arc<BrowserManager>,
+) -> std::result::Result<(CancelToken, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+    let registration = ExtensionRegistration::new(Source::new(source_id.clone(), "extension"))
+        .with_capability_groups(manager.capability_groups())
+        .with_hooks(manager.hook_specs())
+        .with_signal_filter(SignalFilter::topics(vec![SignalTopic::Bots]))
+        .with_control_services(manager.control_services());
+    let ext_client = ExtensionClient::connect(gw.build_omachine_with_token(token)?, registration);
     let shutdown = CancelToken::new();
     let shutdown_bg = shutdown.clone();
     let mgr_for_task = Arc::clone(&manager);
     let handle = tokio::spawn(async move {
         ext_client.run(mgr_for_task, shutdown_bg).await;
     });
-    gw.wait_extension_registered().await?;
+    gw.wait_source_registered(&source_id).await?;
     Ok((shutdown, handle))
 }
 
@@ -629,13 +668,26 @@ pub(crate) fn build_mock_manager(
     root: &std::path::Path,
     backend: Arc<E2eMockBackend>,
 ) -> std::result::Result<Arc<BrowserManager>, Box<dyn Error>> {
+    build_mock_manager_with_namespace(
+        root,
+        backend,
+        Some(om_ext_browser::DEFAULT_BROWSER_CONTROL_NAMESPACE.to_owned()),
+    )
+}
+
+pub(crate) fn build_mock_manager_with_namespace(
+    root: &std::path::Path,
+    backend: Arc<E2eMockBackend>,
+    control_namespace: Option<String>,
+) -> std::result::Result<Arc<BrowserManager>, Box<dyn Error>> {
     let layout = BrowserLayout::ensure(root)?;
     let key = BrowserMasterKey::generate();
     let vault = Arc::new(BrowserCredentialVault::open_with_key(
         layout.credentials_vault_path(),
         key,
     )?);
-    let config = BrowserConfig::new(root);
+    let mut config = BrowserConfig::new(root);
+    config.control_namespace = control_namespace;
     Ok(BrowserManager::new_with_backend(
         config,
         layout,

@@ -5,6 +5,8 @@
 //! Typed boundary runners enforcing timeouts, `Heartbeat` extension, `CancelToken` preemption,
 //! `FailOpen`/`FailClosed` isolation, and `Zone 3A` byte quotas across the four `HookPoint`s.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use proto::event::{Event, EventKind, Part};
@@ -19,8 +21,8 @@ use serde_json::json;
 use crate::cancel::{CancelToken, Heartbeat, run_with_idle_timeout};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
-use crate::hook::HookContext;
 use crate::hook::registry::{HookRegistry, RegisteredHook};
+use crate::hook::{HookContext, empty_bot_labels};
 use crate::store::BotPolicy;
 use crate::telemetry::{Telemetry, TelemetryEntry};
 
@@ -33,6 +35,7 @@ enum SingleHookOutcome {
 async fn invoke_single_hook(
     entry: &RegisteredHook,
     input: HookInput,
+    bot_labels: &Arc<BTreeMap<String, String>>,
     cancel: &CancelToken,
 ) -> SingleHookOutcome {
     if cancel.is_cancelled() {
@@ -43,6 +46,7 @@ async fn invoke_single_hook(
     let ctx = HookContext {
         cancel: child_cancel.clone(),
         heartbeat: heartbeat.clone(),
+        bot_labels: Arc::clone(bot_labels),
     };
     let timeout = Duration::from_millis(entry.meta.timeout_ms);
     let expected_point = entry.meta.point;
@@ -143,7 +147,14 @@ pub(crate) async fn run_before_input(
     }
 
     for entry in entries.iter() {
-        match invoke_single_hook(entry, HookInput::BeforeInput(payload.clone()), cancel).await {
+        match invoke_single_hook(
+            entry,
+            HookInput::BeforeInput(payload.clone()),
+            empty_bot_labels(),
+            cancel,
+        )
+        .await
+        {
             SingleHookOutcome::Output(HookOutput::BeforeInput(BeforeInputVerdict::Rewrite {
                 parts,
                 priority,
@@ -185,6 +196,7 @@ pub(crate) async fn run_before_input(
 pub(crate) struct BeforeInferParams<'a> {
     pub(crate) actor: Actor,
     pub(crate) policy: Option<&'a BotPolicy>,
+    pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) model_id: &'a str,
     pub(crate) initial_events: &'a [Event],
     pub(crate) max_dynamic_bytes: usize,
@@ -241,7 +253,14 @@ pub(crate) async fn run_before_infer(
             now_ms: params.now_ms,
             remaining_bytes: remaining,
         };
-        match invoke_single_hook(entry, HookInput::BeforeInfer(payload), params.cancel).await {
+        match invoke_single_hook(
+            entry,
+            HookInput::BeforeInfer(payload),
+            params.bot_labels,
+            params.cancel,
+        )
+        .await
+        {
             SingleHookOutcome::Output(HookOutput::BeforeInfer(resp)) => {
                 for raw in resp.inject_texts {
                     let trimmed = raw.trim();
@@ -279,6 +298,7 @@ pub(crate) enum BeforeCapabilityOutcome {
 pub(crate) async fn run_before_capability(
     hooks: &HookRegistry,
     mut payload: BeforeCapabilityPayload,
+    bot_labels: &Arc<BTreeMap<String, String>>,
     cancel: &CancelToken,
     telemetry: &dyn Telemetry,
     clock: &dyn Clock,
@@ -289,7 +309,13 @@ pub(crate) async fn run_before_capability(
     }
 
     for entry in entries.iter() {
-        match invoke_single_hook(entry, HookInput::BeforeCapability(payload.clone()), cancel).await
+        match invoke_single_hook(
+            entry,
+            HookInput::BeforeCapability(payload.clone()),
+            bot_labels,
+            cancel,
+        )
+        .await
         {
             SingleHookOutcome::Output(HookOutput::BeforeCapability(
                 BeforeCapabilityVerdict::RewriteArgs { args },
@@ -337,6 +363,7 @@ pub(crate) enum AfterCapabilityOutcome {
 pub(crate) async fn run_after_capability(
     hooks: &HookRegistry,
     mut payload: AfterCapabilityPayload,
+    bot_labels: &Arc<BTreeMap<String, String>>,
     cancel: &CancelToken,
     telemetry: &dyn Telemetry,
     clock: &dyn Clock,
@@ -350,7 +377,14 @@ pub(crate) async fn run_after_capability(
     }
 
     for entry in entries.iter() {
-        match invoke_single_hook(entry, HookInput::AfterCapability(payload.clone()), cancel).await {
+        match invoke_single_hook(
+            entry,
+            HookInput::AfterCapability(payload.clone()),
+            bot_labels,
+            cancel,
+        )
+        .await
+        {
             SingleHookOutcome::Output(HookOutput::AfterCapability(
                 AfterCapabilityOutput::Replace { parts, is_error },
             )) => {

@@ -22,7 +22,7 @@ use proto::hook::{
 use proto::permissions::{
     is_valid_control_call_pattern, is_valid_control_namespace, is_valid_extension_id,
     is_valid_signal_name, is_valid_signal_namespace, is_valid_signal_pattern,
-    signal_pattern_matches,
+    resolve_extension_control_namespace, signal_pattern_matches,
 };
 use proto::runtime::{ExtensionInferenceGuardrails, RuntimeConfigPatch};
 use proto::signal::{
@@ -111,6 +111,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             },
             created_at: 100,
             interrupted: false,
+            idempotency_key: None,
         },
         standalone: false,
     };
@@ -124,6 +125,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             },
             created_at: 101,
             interrupted: false,
+            idempotency_key: None,
         },
         standalone: false,
     };
@@ -203,6 +205,40 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
 
     let perms_rt: ExtensionPermissions = serde_json::from_str(&serde_json::to_string(&perms)?)?;
     assert_eq!(perms_rt, perms);
+    Ok(())
+}
+
+#[test]
+fn source_id_extension_id_and_control_namespace_resolution() -> TestResult {
+    let mem_id = ExtensionId::new("memory")?;
+    assert_eq!(mem_id.source_id().extension_id().as_ref(), Some(&mem_id));
+    assert_eq!(SourceId::new("ext:memory:sub")?.extension_id(), None);
+    assert_eq!(SourceId::new("cli:laptop")?.extension_id(), None);
+    assert_eq!(SourceId::new("ext:kernel")?.extension_id(), None);
+
+    let ws_mac = SourceId::new("ext:workspace-macbook")?;
+    assert_eq!(
+        resolve_extension_control_namespace(&ws_mac, None, "workspace"),
+        Ok("workspace-macbook".to_owned())
+    );
+    assert_eq!(
+        resolve_extension_control_namespace(&ws_mac, Some("workspace-macbook-gpu"), "workspace"),
+        Ok("workspace-macbook-gpu".to_owned())
+    );
+    assert!(resolve_extension_control_namespace(&ws_mac, Some("workspace"), "workspace").is_err());
+    assert!(resolve_extension_control_namespace(&ws_mac, Some("control"), "workspace").is_err());
+    assert!(resolve_extension_control_namespace(&ws_mac, Some(""), "workspace").is_err());
+
+    let peer_node = SourceId::new("node:macbook")?;
+    assert_eq!(
+        resolve_extension_control_namespace(&peer_node, None, "workspace"),
+        Ok("workspace".to_owned())
+    );
+    assert_eq!(
+        resolve_extension_control_namespace(&peer_node, Some("workspace-macbook"), "workspace"),
+        Ok("workspace-macbook".to_owned())
+    );
+    assert!(resolve_extension_control_namespace(&peer_node, Some("status"), "workspace").is_err());
     Ok(())
 }
 
@@ -1258,6 +1294,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
                 parts: vec![Part::text("hi")],
             },
             interrupted: false,
+            idempotency_key: None,
             created_at: 100,
         },
         standalone: false,
@@ -1275,6 +1312,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
                 parts: vec![Part::text("recorded")],
             },
             interrupted: false,
+            idempotency_key: None,
             created_at: 101,
         },
         standalone: true,

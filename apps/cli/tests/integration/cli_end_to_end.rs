@@ -440,13 +440,10 @@ async fn verify_bot_cli_and_bidirectional_events(
     let spawned = target
         .client
         .bots()
-        .spawn(&sdk::BotSpawnRequest {
-            name: "cli-coder".to_owned(),
-            role: "CLI end-to-end bot".to_owned(),
-            instructions: None,
-            parts: Some(vec![Part::text("hello bot")]),
-            policy: None,
-        })
+        .spawn(
+            &sdk::BotSpawnRequest::new("cli-coder", "CLI end-to-end bot")
+                .with_parts(vec![Part::text("hello bot")]),
+        )
         .await?;
     let spawned_id = spawned.id.to_string();
     let bot_timeline = format!("bot:{spawned_id}");
@@ -1404,13 +1401,10 @@ async fn verify_cli_hardening_slots_signal_file_and_idle_watch(
     let idle_bot = target
         .client
         .bots()
-        .spawn(&sdk::BotSpawnRequest {
-            name: "idle-watch-bot".to_owned(),
-            role: "Already idle bot".to_owned(),
-            instructions: None,
-            parts: None,
-            policy: None,
-        })
+        .spawn(&sdk::BotSpawnRequest::new(
+            "idle-watch-bot",
+            "Already idle bot",
+        ))
         .await?;
     tokio::time::timeout(
         Duration::from_secs(3),

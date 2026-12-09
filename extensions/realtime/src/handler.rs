@@ -17,7 +17,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use proto::event::Source;
 use proto::signal::{Signal, SignalFilter, SignalTopic, TokenRevocationReason};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{Actor, ExtensionConfigSnapshot, SourceId, Value};
 use sdk::{
     CancelToken, ExtensionCallContext, ExtensionHandler, ExtensionHandlerError,
@@ -252,16 +252,13 @@ impl RealtimeManager {
     /// the 18-action `realtime` Control Plane namespace.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
-        ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source,
-            capability_groups: Vec::new(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([SignalTopic::Auth])),
-            signal_specs: signal_specs(),
-            control_services: vec![control_service_spec()],
-        }
+        ExtensionRegistration::new(source)
+            .with_name("Realtime SFU")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_signal_filter(SignalFilter::topics([SignalTopic::Auth]))
+            .with_signal_specs(signal_specs())
+            .with_control_services(vec![control_service_spec()])
     }
 
     /// Returns the currently active validated [`RealtimeRuntimeConfig`].

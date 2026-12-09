@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use proto::capability::{CapabilitySpec, InterruptPolicy};
+use proto::capability::{CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
 use proto::event::{BlobData, Part};
 use proto::{BlobId, CapabilityOutput, Value};
 use serde_json::json;
@@ -27,26 +27,24 @@ pub(crate) struct ReadBlobCapability {
 }
 
 impl ReadBlobCapability {
-    /// Canonical capability name.
-    pub(crate) const NAME: &'static str = "read_blob";
-
     /// Constructs a [`ReadBlobCapability`] capping single-read slices via a hot-reloadable atomic ceiling.
     pub(crate) fn new(max_slice_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
-                description: "Read a byte-bounded UTF-8 slice or reload a multimodal media asset (image/PDF/audio/video) from BlobStore"
+                name: KERNEL_CAPABILITY_READ_BLOB.to_owned(),
+                description: "Read a byte-bounded UTF-8 slice or reload a stored media asset (image/PDF/audio/video) by blob ID"
                     .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["id"],
                     "properties": {
-                        "id": { "type": "string", "description": "Target BlobId" },
-                        "offset": { "type": "integer", "minimum": 0 },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "id": { "type": "string", "description": "Target blob ID" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "UTF-8 byte offset to start reading from (ignored for multimodal media assets)" },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes to return in this slice (ignored for multimodal media assets)" }
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -95,7 +93,7 @@ impl Capability for ReadBlobCapability {
         }
         if is_opaque_binary_mime(&meta.mime) {
             return Ok(CapabilityOutput::text(format!(
-                "[binary blob id={id} mime={} total_bytes={}]",
+                "[binary blob id={id} mime={} total_bytes={}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]",
                 meta.mime, meta.size_bytes
             )));
         }
@@ -184,26 +182,47 @@ async fn read_utf8_blob_slice(
                 Ok(prefix) => prefix,
                 Err(_) => {
                     return Ok(vec![Part::text(format!(
-                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]"
                     ))]);
                 }
             }
         }
         Err(_) => {
             return Ok(vec![Part::text(format!(
-                "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+                "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]"
             ))]);
         }
     };
 
-    let slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
+    if valid_str.is_empty() {
+        return Ok(vec![Part::text(format!(
+            "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]"
+        ))]);
+    }
+
+    // Guarantee strict forward progress past `clamped_offset` even when `limit` is smaller than a
+    // single multibyte UTF-8 scalar (1..=3 bytes) or `clamped_offset` landed mid-character.
+    let min_needed = backtrack
+        .saturating_sub(rel_start)
+        .saturating_add(1)
+        .min(valid_str.len());
+    let mut slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
+    if slice_len < min_needed {
+        slice_len = valid_str.ceil_char_boundary(min_needed);
+    }
     let slice = &valid_str[..slice_len];
     let abs_start = fetch_start.saturating_add(u64::try_from(rel_start).unwrap_or(0));
     let abs_end = abs_start.saturating_add(u64::try_from(slice_len).unwrap_or(0));
+    let eof = abs_end >= total_bytes;
+    let header = if eof {
+        format!("[blob id={id} mime={mime} bytes={abs_start}..{abs_end}/{total_bytes} eof=true]")
+    } else {
+        format!(
+            "[blob id={id} mime={mime} bytes={abs_start}..{abs_end}/{total_bytes} eof=false next_offset={abs_end}]"
+        )
+    };
 
-    Ok(vec![Part::text(format!(
-        "[blob {id} utf8 bytes {abs_start}..{abs_end} of {total_bytes}]\n{slice}"
-    ))])
+    Ok(vec![Part::text(format!("{header}\n{slice}"))])
 }
 
 /// Offloads any `Part::Text` or serialized `Part::Data` exceeding `max_inline_bytes` into ephemeral
@@ -284,7 +303,7 @@ async fn offload_utf8_payload(
         .await
     {
         Ok(blob_id) => Part::text(format!(
-            "[oversized output offloaded to ephemeral blob id={blob_id} mime={mime} total_bytes={total_bytes}; call read_blob to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
+            "[oversized output offloaded to ephemeral blob id={blob_id} mime={mime} total_bytes={total_bytes}; call {KERNEL_CAPABILITY_READ_BLOB} to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
         )),
         Err(err) => {
             telemetry.record(TelemetryEntry::Trace {

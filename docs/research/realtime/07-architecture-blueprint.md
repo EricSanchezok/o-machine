@@ -1,6 +1,6 @@
 # 07 — `om-ext-realtime` 系统架构蓝图与核心消息链路（v2 定稿）
 
-> 文档类型：Reference（v2 定稿架构蓝图，已同步采用官方纯 Rust `livekit-api 0.12.1`、5 组 18 个通用 `realtime.*` 接口、LiveKit 原生 Room Metadata 迟到者同步与 `revoke_token_ts` 原子废票；正式契约见 [0022-realtime-extension.md](../../specs/0022-realtime-extension.md) 与 [ADR 0021](../../decisions/0021-realtime-extension-architecture.md)）。
+> 文档类型：Reference（v2 定稿架构蓝图，已同步采用官方纯 Rust `livekit-api 0.12.1`、5 组 18 个通用 `realtime.*` 接口、LiveKit 原生 Room Metadata 迟到者同步与 `revoke_token_ts` 原子废票；正式契约见 [0024-realtime-extension.md](../../specs/0024-realtime-extension.md) 与 [ADR 0024](../../decisions/0024-realtime-extension-architecture.md)）。
 
 ## 1. 全景拓扑：四平面解耦与“信令走内核、媒体走高速”
 

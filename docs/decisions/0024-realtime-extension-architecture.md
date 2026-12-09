@@ -1,4 +1,4 @@
-# 0021 — Standalone `extensions/realtime` Control Broker Over Official Pure-Rust `livekit-api`, Dual-Sync Floor Control, and Zero-Media Microkernel Boundary
+# 0024 — Standalone `extensions/realtime` Control Broker Over Official Pure-Rust `livekit-api`, Dual-Sync Floor Control, and Zero-Media Microkernel Boundary
 
 ## Status
 
@@ -78,7 +78,7 @@ Chosen option: **Option 1** — deliver `extensions/realtime` (`om-ext-realtime`
 
 ## Links
 
-- Governing Spec: [0022-realtime-extension.md](../specs/0022-realtime-extension.md)
+- Governing Spec: [0024-realtime-extension.md](../specs/0024-realtime-extension.md)
 - Deep Pitfall Survey & Architecture Blueprint: [docs/research/realtime/README.md](../research/realtime/README.md) and [07-architecture-blueprint.md](../research/realtime/07-architecture-blueprint.md)
 - Related ADRs: [0008](0008-extension-plane-and-hot-plug-architecture.md), [0011](0011-unified-signal-bus-and-inter-extension-pubsub.md), [0012](0012-declarative-extension-configuration-and-lifecycle.md), [0016](0016-browser-extension-architecture.md), [0017](0017-symmetric-extension-authorization-and-external-sidecars.md), [0018](0018-passive-event-append-and-token-revocation-signals.md)
 - External Upstream References:

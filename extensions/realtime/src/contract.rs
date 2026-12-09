@@ -1467,6 +1467,7 @@ pub fn default_permissions_for_role(
 pub fn control_service_spec() -> ControlServiceSpec {
     ControlServiceSpec {
         namespace: REALTIME_CONTROL_NAMESPACE.to_owned(),
+        interface: Some(REALTIME_CONTROL_NAMESPACE.to_owned()),
         description: Some(
             "Real-time WebRTC SFU session broker, Floor Control lease arbiter, server data injector, and LiveKit AgentDispatch coordinator"
                 .to_owned(),

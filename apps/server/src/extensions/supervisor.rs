@@ -23,8 +23,8 @@ use host::process::{compute_jittered_backoff, spawn_bounded_pipe_drain};
 use kernel::gateway::{Gateway, TokenPolicy};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use proto::{
-    ConfigApplyAction, ConfigReloadMode, ExtensionDetail, ExtensionManifest, ExtensionRuntimeState,
-    ExtensionSummary,
+    ConfigApplyAction, ConfigReloadMode, ExtensionDetail, ExtensionManagement, ExtensionManifest,
+    ExtensionRuntimeState, ExtensionSummary,
 };
 use rand::RngExt as _;
 use tokio::process::Command;
@@ -95,18 +95,24 @@ impl ExtensionSnapshot {
         };
         ExtensionSummary {
             id: self.installed.id.clone(),
-            version: self.installed.manifest.extension.version.clone(),
             name: self.installed.manifest.extension.name.clone(),
-            enabled: self.installed.state.enabled,
-            state: effective_state,
+            version: Some(self.installed.manifest.extension.version.clone()),
+            platform: None,
             connected,
-            pid: self.pid,
             epoch,
-            restarts: self.restarts,
+            last_seen_at: None,
+            control_namespaces: Vec::new(),
+            interfaces: Vec::new(),
             permissions: self.installed.manifest.to_permissions(),
-            last_error: self.last_error.clone(),
-            config_revision: self.config_revision,
-            missing_config: self.missing_config.clone(),
+            management: ExtensionManagement::Supervised {
+                enabled: self.installed.state.enabled,
+                state: effective_state,
+                pid: self.pid,
+                restarts: self.restarts,
+                config_revision: self.config_revision,
+                missing_config: self.missing_config.clone(),
+                last_error: self.last_error.clone(),
+            },
         }
     }
 
@@ -114,8 +120,8 @@ impl ExtensionSnapshot {
         let stderr_tail = self.stderr_tail_snapshot();
         ExtensionDetail {
             summary: self.to_summary(gateway),
-            manifest: self.installed.manifest.clone(),
-            installed_at_ms: self.installed.state.installed_at_ms,
+            manifest: Some(self.installed.manifest.clone()),
+            installed_at_ms: Some(self.installed.state.installed_at_ms),
             stderr_tail,
         }
     }
