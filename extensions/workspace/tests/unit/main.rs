@@ -865,7 +865,7 @@ fn compile_macos_seatbelt_profile_parameterizes_paths_and_blocks_keychains_and_m
     // Normal project workspace (outside host_home) produces zero ancestor move-guards.
     let isolated_ancestors =
         collect_protected_deny_ancestors(&denies, &[PathBuf::from("/Users/tester/code/app")]);
-    assert!(isolated_ancestors.is_empty());
+    assert_eq!(isolated_ancestors, Vec::<PathBuf>::new());
     Ok(())
 }
 
@@ -1677,7 +1677,7 @@ fn assert_agent_native_group_surface(
             .as_deref()
             .ok_or("missing instructions")?;
         let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
-        assert!(linked_inst.unresolved.is_empty());
+        assert_eq!(linked_inst.unresolved, Vec::<String>::new());
         for tool in [
             TOOL_EXEC,
             TOOL_PROC,

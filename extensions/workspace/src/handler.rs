@@ -707,7 +707,7 @@ impl WorkspaceManager {
             spool_dir: self.spool_dir.display().to_string(),
             skills_dir: self.skills_dir.as_ref().map(|p| p.display().to_string()),
             synced_root_sha256: sync_snap.as_ref().and_then(|s| s.root_sha256.clone()),
-            synced_skills: sync_snap.as_ref().map_or(0, |s| s.synced_skills),
+            synced_skills: sync_snap.as_ref().map_or_default(|s| s.synced_skills),
             allow_skill_write: live.allow_skill_write,
             last_skill_sync_error: sync_snap.and_then(|s| s.last_error),
             workspaces,
@@ -1745,6 +1745,14 @@ impl ExtensionHandler for WorkspaceManager {
                 "unhandled control namespace '{namespace}'"
             )));
         }
+        if !matches!(
+            ctx.actor(),
+            Some(Actor::Control { .. } | Actor::Extension { .. })
+        ) {
+            return Err(ExtensionHandlerError::unauthorized(
+                "workspace Control Plane RPCs require an authenticated control or extension actor",
+            ));
+        }
 
         match action {
             CONTROL_STATUS => to_control_json(self.workspace_status()),
@@ -1883,7 +1891,7 @@ fn rebuild_workspaces_from_state(
     now_ms: i64,
 ) -> (BTreeMap<String, Arc<LogicalWorkspace>>, bool) {
     let mut map = BTreeMap::new();
-    let persisted_list = persisted.map(|s| s.workspaces).unwrap_or_default();
+    let persisted_list = persisted.map_or_default(|s| s.workspaces);
 
     let persisted_default = persisted_list
         .iter()
@@ -1891,9 +1899,7 @@ fn rebuild_workspaces_from_state(
     let mut needs_writeback = persisted_default.is_none();
 
     let default_name = persisted_default.and_then(|r| r.name.clone());
-    let default_extra_in = persisted_default
-        .map(|r| r.extra_dirs.clone())
-        .unwrap_or_default();
+    let default_extra_in = persisted_default.map_or_default(|r| r.extra_dirs.clone());
     let default_created_at = persisted_default.map_or(now_ms, |r| r.created_at_ms);
     let default_updated_at = persisted_default.map_or(now_ms, |r| r.updated_at_ms);
     if persisted_default.is_some_and(|r| r.root != default_root) {

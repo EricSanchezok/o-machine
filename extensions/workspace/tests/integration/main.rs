@@ -2493,7 +2493,7 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
             state: Some(ProcessState::Running),
         })
         .await?;
-    assert_eq!(running_list.procs.len(), 0);
+    assert_eq!(running_list.procs, Vec::new());
 
     let started_sig = format!("{DEFAULT_WORKSPACE_CONTROL_NAMESPACE}.{SIGNAL_SUFFIX_PROC_STARTED}");
     let exited_sig = format!("{DEFAULT_WORKSPACE_CONTROL_NAMESPACE}.{SIGNAL_SUFFIX_PROC_EXITED}");
