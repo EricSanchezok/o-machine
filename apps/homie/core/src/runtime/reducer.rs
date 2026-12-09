@@ -1,0 +1,116 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure deterministic reducer translating runtime signals into [`AvatarIntent`].
+
+use crate::contract::{
+    AvatarBotIndicator, AvatarBotStatus, AvatarGaze, AvatarIntent, AvatarMood, AvatarPhase,
+    BotRunState, BotSummary, ConnectionState, PetBubble,
+};
+
+/// Orthogonal Foreground conversational activity state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundActivity {
+    /// No active turn or capture in progress.
+    #[default]
+    Idle,
+    /// Actively listening for user input or voice.
+    Listening,
+    /// Foreground reasoning or step execution in progress.
+    Reasoning,
+    /// Actively delivering a streamed text or voice reply.
+    Speaking,
+}
+
+/// Minimal side-effect-free input snapshot fed into [`reduce_avatar_intent`].
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RuntimeSignals {
+    /// Current `oms` connection posture.
+    pub connection: ConnectionState,
+    /// Whether the user has Do-Not-Disturb enabled.
+    pub dnd: bool,
+    /// Active Foreground conversational phase.
+    pub activity: ForegroundActivity,
+    /// Active specialist Bot summaries.
+    pub bots: Vec<BotSummary>,
+    /// Current normalized pointer gaze vector.
+    pub gaze: AvatarGaze,
+    /// Normalized audio amplitude (`0.0..=1.0`).
+    pub audio_level: f32,
+    /// Count of unread incoming messages.
+    pub unread_count: u32,
+    /// Optional floating speech bubble to display.
+    pub bubble: Option<PetBubble>,
+}
+
+/// Pure deterministic state reducer mapping O-Machine + local signals to [`AvatarIntent`].
+pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
+    let active_bots: Vec<AvatarBotIndicator> = signals
+        .bots
+        .iter()
+        .filter_map(|bot| {
+            let status = match bot.status {
+                BotRunState::Running => AvatarBotStatus::Running,
+                BotRunState::Failed => AvatarBotStatus::Failed,
+                BotRunState::Idle | BotRunState::Cancelled | BotRunState::Closed => return None,
+            };
+            Some(AvatarBotIndicator {
+                id: bot.id.clone(),
+                name: bot.name.clone(),
+                status,
+            })
+        })
+        .collect();
+
+    let has_failed_bot = active_bots
+        .iter()
+        .any(|bot| bot.status == AvatarBotStatus::Failed);
+    let has_running_bot = active_bots
+        .iter()
+        .any(|bot| bot.status == AvatarBotStatus::Running);
+
+    let phase = if signals.dnd {
+        AvatarPhase::Sleepy
+    } else {
+        match signals.activity {
+            ForegroundActivity::Speaking => AvatarPhase::Speaking,
+            ForegroundActivity::Reasoning => AvatarPhase::Thinking,
+            ForegroundActivity::Listening => AvatarPhase::Listening,
+            ForegroundActivity::Idle if signals.bubble.is_some() => AvatarPhase::Proactive,
+            ForegroundActivity::Idle => AvatarPhase::Idle,
+        }
+    };
+
+    let mood = if matches!(
+        signals.connection,
+        ConnectionState::Offline | ConnectionState::Reconnecting
+    ) || has_failed_bot
+    {
+        AvatarMood::Concerned
+    } else if has_running_bot {
+        AvatarMood::Focused
+    } else if signals.gaze.is_near {
+        AvatarMood::Curious
+    } else {
+        AvatarMood::Neutral
+    };
+
+    let bubble = if signals.dnd {
+        None
+    } else {
+        signals.bubble.clone()
+    };
+
+    AvatarIntent {
+        connection: signals.connection,
+        phase,
+        mood,
+        active_bots,
+        gaze: signals.gaze,
+        audio_level: signals.audio_level.clamp(0.0, 1.0),
+        unread_count: signals.unread_count,
+        dnd: signals.dnd,
+        bubble,
+    }
+}
