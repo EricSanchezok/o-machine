@@ -683,6 +683,7 @@ pub fn print_provider_detail(detail: &ProviderDetail) {
         );
     }
     if !detail.models.is_empty() {
+        let inherited = muted("inherited", mode);
         let m_rows: Vec<Vec<String>> = detail
             .models
             .iter()
@@ -690,12 +691,12 @@ pub fn print_provider_detail(detail: &ProviderDetail) {
                 vec![
                     id.clone(),
                     ov.max_context_tokens
-                        .map_or_else(|| "-".to_owned(), |n| format!("{n}")),
+                        .map_or_else(|| inherited.clone(), |n| format!("{n}")),
                     ov.max_output_tokens
-                        .map_or_else(|| "-".to_owned(), |n| format!("{n}")),
+                        .map_or_else(|| inherited.clone(), |n| format!("{n}")),
                     ov.supported_mimes
                         .as_ref()
-                        .map_or_else(|| "-".to_owned(), |m| m.join(", ")),
+                        .map_or_else(|| inherited.clone(), |m| m.join(", ")),
                 ]
             })
             .collect();
@@ -1342,7 +1343,7 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
         ),
     ]);
     if let Some(last_seen_at) = s.last_seen_at {
-        rows.push(("Last Seen (ms)", last_seen_at.to_string()));
+        rows.push(("Last Seen", proto::time::format_utc_rfc3339(last_seen_at)));
     }
     if !s.control_namespaces.is_empty() {
         rows.push(("Control Namespaces", s.control_namespaces.join(", ")));

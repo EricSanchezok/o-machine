@@ -101,14 +101,13 @@ use crate::env::{
 use crate::error::Result;
 use crate::target::TargetOptions;
 
-/// Top-level `om` terminal client parser.
-///
-/// Implements custom [`fmt::Debug`] so `--token` / `OMACHINE_TOKEN` is never printed in logs.
+/// Top-level `om` command-line arguments.
 #[derive(Parser)]
 #[command(
     name = "om",
     version,
-    about = "Cross-platform terminal client and operator console for O-Machine"
+    about = "Cross-platform terminal client and operator console for O-Machine",
+    long_about = None
 )]
 pub struct Cli {
     /// Local client home directory storing `machines.toml`, `0600 tokens/`, and `history.txt`.

@@ -36,6 +36,9 @@ const TABLE_SLATE: Color = Color::Rgb {
     b: 184,
 };
 
+/// Minimum plausible terminal width in columns before treating a detected width (such as `0`
+/// from uninitialized pseudo-TTYs) as unusable and falling back to `$COLUMNS` or natural width.
+const MIN_USABLE_TERMINAL_WIDTH: u16 = 20;
 /// Minimum readable content width reserved per flexible column in horizontal mode before
 /// switching narrow multi-column tables (`>= 3` columns) to stacked rounded key/value cards.
 const MIN_HORIZONTAL_COL_WIDTH: usize = 14;
@@ -110,10 +113,25 @@ pub fn truncate_single_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Returns the detected terminal column width for `stdout`, or `None` when not attached to a TTY.
+/// Pure resolution of usable terminal column width from an OS PTY probe and optional `$COLUMNS`
+/// fallback, rejecting zero/bogus pseudo-TTY widths (`< 20` cols) so tables never crush to 1-char
+/// vertical columns inside `script`, CI PTYs, or newly created Docker PTYs.
+#[must_use]
+pub fn resolve_terminal_width(detected: Option<u16>, columns_env: Option<&str>) -> Option<u16> {
+    detected
+        .filter(|&w| w >= MIN_USABLE_TERMINAL_WIDTH)
+        .or_else(|| {
+            columns_env
+                .and_then(|raw| raw.trim().parse::<u16>().ok())
+                .filter(|&w| w >= MIN_USABLE_TERMINAL_WIDTH)
+        })
+}
+
+/// Returns the detected usable terminal column width for `stdout`, or `None` when unknown or
+/// uninitialized (such as `0` cols inside pseudo-TTYs like `script` or CI containers).
 #[must_use]
 pub fn terminal_width() -> Option<u16> {
-    Table::new().width()
+    resolve_terminal_width(Table::new().width(), None)
 }
 
 /// Renders the minimal geometric O-Machine wordmark header.

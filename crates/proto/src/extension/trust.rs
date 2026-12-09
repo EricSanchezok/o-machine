@@ -18,10 +18,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
 use crate::Value;
-use crate::id::{PackageId, is_valid_publisher_id};
+use crate::id::{OFFICIAL_PUBLISHER, PackageId, is_valid_publisher_id};
 
 /// Current schema version for `<data-dir>/extensions/trust.json`.
 pub const EXTENSION_TRUST_STORE_SCHEMA_VERSION: u32 = 1;
+
+/// Canonical Ed25519 key identifier matching `.github/workflows/release.yml` official releases.
+pub const OFFICIAL_RELEASE_KEY_ID: &str = "omachine-release-v1";
+
+/// Built-in Base64URL-no-pad 32-byte Ed25519 verifying key for official `omachine/*` GitHub
+/// Releases (`v*` signed `registry.json`, extension bundles, and companion CLIs).
+pub const OFFICIAL_RELEASE_PUBLIC_KEY: &str = "FvWsAaJvZYxxZpbFUtt4GlHlbIcRmzTC-D8JyJ54Fhk";
 
 /// Current schema version for detached/embedded `SIGNATURE.json` bundle signatures.
 pub const BUNDLE_SIGNATURE_SCHEMA_VERSION: u32 = 1;
@@ -258,6 +265,24 @@ impl Default for ExtensionTrustStore {
 }
 
 impl ExtensionTrustStore {
+    /// Returns a trust store pre-seeded with O-Machine's built-in official release signing key
+    /// ([`OFFICIAL_RELEASE_KEY_ID`]) authorized for [`OFFICIAL_PUBLISHER`] bundles and registries.
+    #[must_use]
+    pub fn with_official_release_key() -> Self {
+        Self {
+            schema_version: EXTENSION_TRUST_STORE_SCHEMA_VERSION,
+            keys: vec![TrustedKeyRecord {
+                key_id: OFFICIAL_RELEASE_KEY_ID.to_owned(),
+                public_key: OFFICIAL_RELEASE_PUBLIC_KEY.to_owned(),
+                publishers: BTreeSet::from([OFFICIAL_PUBLISHER.to_owned()]),
+                role: TrustedKeyRole::Registry,
+                added_at_ms: 0,
+                label: Some("O-Machine Official Release Signing Key".to_owned()),
+            }],
+            registry_watermarks: BTreeMap::new(),
+        }
+    }
+
     /// Validates schema version, key syntax, and uniqueness of `key_id`.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != EXTENSION_TRUST_STORE_SCHEMA_VERSION {

@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use clap::Args;
 use flate2::Compression;
@@ -27,13 +28,14 @@ use host::theme::{
     error_badge, muted, render_header, render_kv_table, render_table, success_badge, warning_badge,
 };
 use kernel::SystemClock;
+use oracle::OracleRouter;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use storage::{SecretMasterKey, TARGET_SCHEMA_VERSION, backup_sqlite_file, inspect_sqlite_db};
 use tempfile::NamedTempFile;
 
-use crate::assembly::run_preflight;
-use crate::config::{CliConfigOverrides, DaemonConfig, StorageSection};
+use crate::assembly::{preflight_from_active_router, run_preflight};
+use crate::config::{CliConfigOverrides, DaemonConfig, ExternalExtensionEntry, StorageSection};
 use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay,
     current_working_dir, default_data_dir, detect_color_mode, process_var,
@@ -427,11 +429,33 @@ pub fn execute_restore(args: &RestoreArgs) -> Result<RestoreSummary> {
     })
 }
 
+/// Live daemon context optionally injected by [`crate::host_control::HostControlService`] so
+/// `host.doctor` reflects hot-managed `OracleHost` providers/routes and CLI `--external-extension`
+/// bindings alongside on-disk `config.toml` validation.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveDoctorContext {
+    /// Active [`OracleRouter`] reflecting bootstrap + remotely managed providers and routes.
+    pub(crate) router: Option<Arc<OracleRouter>>,
+    /// Effective external sidecar entries from the running daemon (`config.toml` + CLI flags).
+    pub(crate) external_extensions: Vec<ExternalExtensionEntry>,
+}
+
 /// Runs strictly read-only host diagnostics against `<data-dir>` without mutating or creating files.
 #[must_use]
 pub fn execute_doctor(args: &DoctorArgs) -> DoctorReport {
+    execute_doctor_with_live(args, None)
+}
+
+/// Runs strictly read-only host diagnostics, merging optional live daemon state (`OracleRouter`
+/// overlays and CLI `--external-extension` bindings) when invoked via `host.doctor`.
+#[must_use]
+pub(crate) fn execute_doctor_with_live(
+    args: &DoctorArgs,
+    live: Option<&LiveDoctorContext>,
+) -> DoctorReport {
     let mut checks = Vec::new();
-    let (loaded_cfg, config_check) = check_config_readonly(&args.data_dir, args.config.as_deref());
+    let (loaded_cfg, config_check) =
+        check_config_readonly(&args.data_dir, args.config.as_deref(), live);
     let layout = loaded_cfg.as_ref().map_or_else(
         || ServerLayout::new(&args.data_dir),
         |cfg| {
@@ -1045,9 +1069,10 @@ fn check_instance_lock(layout: &ServerLayout) -> DoctorCheck {
 fn check_config_readonly(
     data_dir: &Path,
     explicit_config: Option<&Path>,
+    live: Option<&LiveDoctorContext>,
 ) -> (Option<DaemonConfig>, DoctorCheck) {
     let default_cfg = ServerLayout::new(data_dir).default_config_path();
-    let cfg = match DaemonConfig::load_resolved(
+    let mut cfg = match DaemonConfig::load_resolved(
         explicit_config,
         &default_cfg,
         &CliConfigOverrides::default(),
@@ -1065,6 +1090,13 @@ fn check_config_readonly(
             );
         }
     };
+    if let Some(live_ctx) = live
+        && !live_ctx.external_extensions.is_empty()
+    {
+        cfg.extensions
+            .external
+            .clone_from(&live_ctx.external_extensions);
+    }
     let layout = match ServerLayout::from_config(data_dir, &cfg) {
         Ok(layout) => layout,
         Err(err) => {
@@ -1079,7 +1111,12 @@ fn check_config_readonly(
             );
         }
     };
-    match run_preflight(&cfg, &layout) {
+    let preflight = if let Some(router) = live.and_then(|ctx| ctx.router.as_deref()) {
+        Ok(preflight_from_active_router(&cfg, router))
+    } else {
+        run_preflight(&cfg, &layout)
+    };
+    match preflight {
         Ok(report) if report.warnings.is_empty() => (
             Some(cfg),
             DoctorCheck {

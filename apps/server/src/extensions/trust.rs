@@ -34,7 +34,9 @@ pub(crate) struct ExtensionTrustManager {
 }
 
 impl ExtensionTrustManager {
-    /// Loads `<extensions_dir>/trust.json` (or creates an empty default store in memory if absent).
+    /// Loads `<extensions_dir>/trust.json`, or seeds O-Machine's built-in official release key in
+    /// memory when absent so fresh hosts verify signed official releases out of the box (explicit
+    /// `remove_key` persists `trust.json` so operator removals survive restarts).
     pub(crate) fn load(trust_path: PathBuf, policy: ExtensionTrustPolicy) -> Result<Self> {
         let store = if trust_path.is_file() {
             let raw = fs::read_to_string(&trust_path)?;
@@ -47,7 +49,7 @@ impl ExtensionTrustManager {
             parsed.validate().map_err(ServerError::Config)?;
             parsed
         } else {
-            ExtensionTrustStore::default()
+            ExtensionTrustStore::with_official_release_key()
         };
         Ok(Self {
             trust_path,

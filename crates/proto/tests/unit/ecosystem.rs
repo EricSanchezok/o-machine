@@ -17,8 +17,9 @@ use proto::extension::trust::{
     verify_trusted_registry_envelope,
 };
 use proto::extension::trust::{
-    ExtensionTrustPolicy, ExtensionTrustStore, TrustedKeyRecord, TrustedKeyRole,
-    bundle_signing_payload, canonical_json_bytes, cli_signing_payload, registry_signing_payload,
+    ExtensionTrustPolicy, ExtensionTrustStore, OFFICIAL_RELEASE_KEY_ID,
+    OFFICIAL_RELEASE_PUBLIC_KEY, TrustedKeyRecord, TrustedKeyRole, bundle_signing_payload,
+    canonical_json_bytes, cli_signing_payload, registry_signing_payload,
 };
 use proto::{
     ContractId, ContractVersion, ExtensionDependencyGraph, ExtensionDependencyNode, ExtensionId,
@@ -469,5 +470,19 @@ fn ed25519_registry_envelope_enforces_anti_rollback_expiry_and_role() -> TestRes
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn official_release_trust_store_validates_and_authorizes_official_publisher() -> TestResult {
+    let store = ExtensionTrustStore::with_official_release_key();
+    store.validate()?;
+    let key = store
+        .find_key(OFFICIAL_RELEASE_KEY_ID)
+        .ok_or("missing official release key")?;
+    assert_eq!(key.public_key, OFFICIAL_RELEASE_PUBLIC_KEY);
+    assert_eq!(key.role, TrustedKeyRole::Registry);
+    assert!(key.publishers.contains("omachine"));
+    assert_eq!(key.publishers.len(), 1);
     Ok(())
 }

@@ -209,6 +209,12 @@ impl OracleHost {
         *self.signals.write().unwrap_or_else(PoisonError::into_inner) = Some(signals);
     }
 
+    /// Returns a shared handle to the live [`OracleRouter`] for read-only runtime diagnostics.
+    #[must_use]
+    pub(crate) fn router(&self) -> Arc<OracleRouter> {
+        Arc::clone(&self.router)
+    }
+
     /// Recovers persisted catalog cache, provider/route overlays, and encrypted vault credentials
     /// from disk and atomically applies them onto [`OracleRouter`].
     pub async fn recover(&self) -> Result<()> {

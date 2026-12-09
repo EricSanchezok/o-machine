@@ -13,8 +13,8 @@ use host::{
     ColorMode, EnvVarSpec, EnvVarStatus, TerminalGraphics, detect_terminal_graphics_from,
     env_status_snapshot_from, error_badge, format_ttl_short, muted, render_adaptive_terminal_qr,
     render_env_table, render_env_table_for_width, render_kv_borderless, render_kv_table_for_width,
-    render_pairing_qr_block, render_table_for_width, resolve_home_subdir_from, running_badge,
-    success_badge, warning_badge,
+    render_pairing_qr_block, render_table_for_width, resolve_home_subdir_from,
+    resolve_terminal_width, running_badge, success_badge, warning_badge,
 };
 
 use crate::TestResult;
@@ -426,4 +426,15 @@ fn ansi_styled_cells_preserve_flush_column_alignment() {
             kv_stripped.join("\n")
         );
     }
+}
+
+#[test]
+fn resolve_terminal_width_ignores_zero_and_tiny_pseudo_tty_widths() {
+    assert_eq!(resolve_terminal_width(Some(120), Some("80")), Some(120));
+    assert_eq!(resolve_terminal_width(Some(0), Some("100")), Some(100));
+    assert_eq!(resolve_terminal_width(Some(8), Some("96")), Some(96));
+    assert_eq!(resolve_terminal_width(Some(0), None), None);
+    assert_eq!(resolve_terminal_width(Some(0), Some("0")), None);
+    assert_eq!(resolve_terminal_width(Some(0), Some("not-a-num")), None);
+    assert_eq!(resolve_terminal_width(None, Some("132")), Some(132));
 }

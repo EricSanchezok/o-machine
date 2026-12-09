@@ -33,8 +33,9 @@ pub use lockfile::{
 pub use trust::{
     BUNDLE_SIGNATURE_FILE, BUNDLE_SIGNATURE_SCHEMA_VERSION, BundleSignature, BundleSignatureClaim,
     EXTENSION_TRUST_STORE_SCHEMA_VERSION, ExtensionTrustAddRequest, ExtensionTrustPolicy,
-    ExtensionTrustStore, MAX_TRUST_KEY_ID_LEN, RegistryEnvelopeClaim, TrustedKeyRecord,
-    TrustedKeyRole, bundle_signing_payload, canonical_json_bytes, cli_signing_payload,
+    ExtensionTrustStore, MAX_TRUST_KEY_ID_LEN, OFFICIAL_RELEASE_KEY_ID,
+    OFFICIAL_RELEASE_PUBLIC_KEY, RegistryEnvelopeClaim, TrustedKeyRecord, TrustedKeyRole,
+    bundle_signing_payload, canonical_json_bytes, cli_signing_payload,
     decode_ed25519_public_key_b64, decode_ed25519_signature_b64, is_valid_trust_key_id,
     registry_signing_payload,
 };

@@ -31,7 +31,7 @@ use crate::assembly::{
     PreflightReport, assemble_oracle, assemble_storage, preflight_for_custom_oracle,
     preflight_from_active_router,
 };
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, ExternalExtensionEntry};
 use crate::env::{OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay};
 use crate::error::{Result, ServerError};
 use crate::extensions::{ExtensionHost, ExtensionHostConfig};
@@ -170,7 +170,13 @@ impl ServerDaemon {
         let _ = kernel.recover().await?;
 
         mount_oracle_host(&kernel, oracle_host.as_ref())?;
-        mount_host_control(&kernel, layout.root_dir(), explicit_config_path)?;
+        mount_host_control(
+            &kernel,
+            layout.root_dir(),
+            explicit_config_path,
+            oracle_host.as_ref(),
+            &opts.config.extensions.external,
+        )?;
 
         let extensions = mount_extension_host(
             &kernel,
@@ -509,11 +515,20 @@ fn mount_host_control(
     kernel: &Arc<Kernel>,
     data_dir: &Path,
     explicit_config_path: Option<&Path>,
+    oracle_host: Option<&Arc<OracleHost>>,
+    external_extensions: &[ExternalExtensionEntry],
 ) -> Result<()> {
-    let svc: Arc<dyn ControlNamespace> = Arc::new(HostControlService::new(
-        data_dir.to_path_buf(),
-        explicit_config_path.map(Path::to_path_buf),
-    ));
+    let live = crate::cli::ops::LiveDoctorContext {
+        router: oracle_host.map(|host| host.router()),
+        external_extensions: external_extensions.to_vec(),
+    };
+    let svc: Arc<dyn ControlNamespace> = Arc::new(
+        HostControlService::new(
+            data_dir.to_path_buf(),
+            explicit_config_path.map(Path::to_path_buf),
+        )
+        .with_live_context(live),
+    );
     kernel
         .gateway()
         .register_host_control_service(HostControlService::control_service_spec(), svc)?;

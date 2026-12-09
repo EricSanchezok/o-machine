@@ -569,7 +569,16 @@ async fn trust_ring_enforced_policy_permission_diff_hijack_and_downgrade_gates()
         },
     )?;
 
-    // 1. Enforced policy rejects local unsigned blob even when allow_unsigned=true.
+    // 1. Fresh host automatically seeds O-Machine's built-in official release verifying key,
+    //    and Enforced policy still rejects local unsigned blobs even when allow_unsigned=true.
+    let initial_trust = admin.extensions().trust_list().await?;
+    assert!(
+        initial_trust
+            .keys
+            .iter()
+            .any(|k| k.key_id == proto::OFFICIAL_RELEASE_KEY_ID),
+        "fresh daemon should seed built-in official release key"
+    );
     let b_unsigned = upload_blob(&admin, v1_bytes.clone()).await?;
     assert!(
         admin
@@ -633,7 +642,38 @@ async fn trust_ring_enforced_policy_permission_diff_hijack_and_downgrade_gates()
     )
     .await?;
     assert!(admin.extensions().trust_remove("pub-test").await?);
+    assert_official_release_key_removal_persists(daemon, &admin, &tmp.0.join("daemon")).await?;
+    Ok(())
+}
+
+async fn assert_official_release_key_removal_persists(
+    daemon: ServerDaemon,
+    admin: &OMachineClient,
+    daemon_dir: &Path,
+) -> TestResult {
+    assert!(
+        admin
+            .extensions()
+            .trust_remove(proto::OFFICIAL_RELEASE_KEY_ID)
+            .await?
+    );
     daemon.shutdown().await?;
+
+    let (daemon_reloaded, admin_reloaded) = start_daemon(
+        daemon_dir.to_path_buf(),
+        StorageSection::InMemory {},
+        ExtensionTrustPolicy::Enforced,
+    )
+    .await?;
+    let reloaded_trust = admin_reloaded.extensions().trust_list().await?;
+    assert!(
+        !reloaded_trust
+            .keys
+            .iter()
+            .any(|k| k.key_id == proto::OFFICIAL_RELEASE_KEY_ID),
+        "explicitly removed official release key must not be re-seeded after restart"
+    );
+    daemon_reloaded.shutdown().await?;
     Ok(())
 }
 

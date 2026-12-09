@@ -385,13 +385,33 @@ syscalls = ["storage", "skills"]
         oracle_override: None,
     })
     .await?;
-    assert!(
-        daemon.startup_pairing().is_some(),
-        "first-boot AutoIfNoTokens peer QR must still be minted when extensions.external are configured"
-    );
-
+    assert_live_doctor_reports_external_extensions(&daemon).await?;
     assert_external_sidecar_enforcement(&daemon).await?;
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_live_doctor_reports_external_extensions(daemon: &ServerDaemon) -> TestResult {
+    let pairing = daemon.startup_pairing().ok_or(
+        "first-boot AutoIfNoTokens peer QR must still be minted when extensions.external are configured",
+    )?;
+    let operator = OMachineClient::pair_from_uri(
+        &pairing.uri,
+        PairOptions::for_surface("cli", Some("ext-doctor-op".to_owned())),
+    )
+    .await?;
+    let doctor = operator.client.host().doctor().await?;
+    let ext_check = doctor
+        .checks
+        .iter()
+        .find(|c| c.name == "external_extensions")
+        .ok_or("missing external_extensions check")?;
+    assert_eq!(ext_check.status, DoctorStatus::Pass);
+    assert!(
+        ext_check.summary.contains("2 configured and verified"),
+        "live host.doctor must reflect CLI/runtime external_extensions even without config.toml: {ext_check:?}"
+    );
     Ok(())
 }
 
@@ -609,23 +629,62 @@ async fn host_doctor_control_service_returns_report_and_blocks_extensions() -> T
     assert_eq!(kernel_svcs.len(), 1);
     assert!(kernel_svcs[0].actions.iter().any(|a| a.name == "doctor"));
 
-    // 2. Operator token receives a healthy structured `DoctorReport` via `host.doctor`.
-    let report = paired.client.host().doctor().await?;
+    // 2. Operator token receives a healthy structured `DoctorReport` via `host.doctor`,
+    //    and adding a remote provider via `oracle.provider.upsert` clears the `providers=0`
+    //    warning in live `host.doctor` immediately.
+    let report_before = paired.client.host().doctor().await?;
     assert!(
-        report.overall_ok,
-        "expected healthy live host.doctor report: {report:?}"
+        report_before.overall_ok,
+        "expected healthy live host.doctor report: {report_before:?}"
     );
     assert!(
-        report
+        report_before
             .checks
             .iter()
             .any(|c| c.name == "sqlite_database" && c.status == DoctorStatus::Pass)
     );
     assert!(
-        report
+        report_before
             .checks
             .iter()
             .any(|c| c.name == "instance_lock" && c.summary.contains("running"))
+    );
+    assert!(
+        report_before
+            .checks
+            .iter()
+            .any(|c| c.name == "config" && c.status == DoctorStatus::Warn)
+    );
+
+    let _ = paired
+        .client
+        .oracle()
+        .put_provider(&proto::oracle::ProviderPutRequest {
+            id: "live-doctor-test".to_owned(),
+            protocol: proto::oracle::WireProtocol::OpenAiChat,
+            base_url: "https://api.example.com/v1".to_owned(),
+            api_key: proto::identity::FieldPatch::Set("sk-live-doctor-test".to_owned()),
+            headers: None,
+            secret_headers: None,
+            models: None,
+            enabled: Some(true),
+        })
+        .await?;
+    let report_after = paired.client.host().doctor().await?;
+    let cfg_check = report_after
+        .checks
+        .iter()
+        .find(|c| c.name == "config")
+        .ok_or("missing config check")?;
+    assert_eq!(
+        cfg_check.status,
+        DoctorStatus::Pass,
+        "live host.doctor must reflect hot-added OracleHost providers without stale warning: {cfg_check:?}"
+    );
+    assert!(
+        cfg_check.summary.contains("providers=1"),
+        "expected providers=1 in live doctor summary, got: {}",
+        cfg_check.summary
     );
 
     // 3. Extension token is rejected from calling operator-only `host.doctor`.

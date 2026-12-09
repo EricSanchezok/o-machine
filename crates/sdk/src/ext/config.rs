@@ -178,6 +178,11 @@ async fn run_config_sync_worker<H: ExtensionHandler>(
                     }
                 }
             }
+            Err(GatewayError::NotFound(_)) => {
+                // External/unmanaged sidecar (e.g. Docker Compose `--external-extension`) without
+                // a host-supervised manifest entry.
+                tracing::debug!("host-managed extension config not available for external sidecar");
+            }
             Err(GatewayError::Control { ref code, .. })
                 if code == "invalid_argument" || code == "not_found" =>
             {

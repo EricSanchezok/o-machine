@@ -13,13 +13,14 @@ use proto::control::{ControlActionSpec, ControlServiceSpec};
 use proto::{Actor, ContractVersion, HOST_CONTROL_NAMESPACE, InterfaceContract, Value};
 use serde_json::json;
 
-use crate::cli::ops::{DoctorArgs, execute_doctor};
+use crate::cli::ops::{DoctorArgs, LiveDoctorContext, execute_doctor_with_live};
 
 /// Host-owned Control Plane handler exposing operator-only daemon diagnostics (`"host.doctor"`).
 #[derive(Debug, Clone)]
 pub struct HostControlService {
     data_dir: PathBuf,
     config_path: Option<PathBuf>,
+    live: Option<LiveDoctorContext>,
 }
 
 impl HostControlService {
@@ -29,7 +30,16 @@ impl HostControlService {
         Self {
             data_dir,
             config_path,
+            live: None,
         }
+    }
+
+    /// Attaches live daemon runtime context so `host.doctor` reflects active `OracleRouter`
+    /// overlays and CLI `--external-extension` bindings alongside on-disk `config.toml` checks.
+    #[must_use]
+    pub(crate) fn with_live_context(mut self, live: LiveDoctorContext) -> Self {
+        self.live = Some(live);
+        self
     }
 
     /// Declarative [`ControlServiceSpec`] mounted on `Gateway::register_host_control_service`.
@@ -84,14 +94,17 @@ impl ControlNamespace for HostControlService {
                     config: self.config_path.clone(),
                     json: false,
                 };
-                let report = tokio::task::spawn_blocking(move || execute_doctor(&args))
-                    .await
-                    .map_err(|err| {
-                        KernelError::store(
-                            StoreErrorKind::Internal,
-                            format!("host.doctor worker task failed: {err}"),
-                        )
-                    })?;
+                let live = self.live.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    execute_doctor_with_live(&args, live.as_ref())
+                })
+                .await
+                .map_err(|err| {
+                    KernelError::store(
+                        StoreErrorKind::Internal,
+                        format!("host.doctor worker task failed: {err}"),
+                    )
+                })?;
                 serde_json::to_value(&report).map_err(|err| {
                     KernelError::store(
                         StoreErrorKind::Serialization,

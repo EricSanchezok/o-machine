@@ -74,6 +74,6 @@ pub use theme::{
     ColorMode, accent, detect_color_mode_from, error_badge, format_ttl_short, is_interactive_tty,
     is_stdout_tty, muted, print_json, render_env_table, render_env_table_for_width, render_header,
     render_kv_borderless, render_kv_table, render_kv_table_for_width, render_table,
-    render_table_for_width, running_badge, success_badge, terminal_width, truncate_single_line,
-    warning_badge,
+    render_table_for_width, resolve_terminal_width, running_badge, success_badge, terminal_width,
+    truncate_single_line, warning_badge,
 };

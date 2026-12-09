@@ -68,10 +68,11 @@ pub use extension::{
     ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
     ExtensionRollbackResult, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
     ExtensionTrustAddRequest, ExtensionTrustPolicy, ExtensionTrustStore, LockedExtensionEntry,
-    REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryEnvelopeClaim, RegistryExtensionEntry,
-    SecretFieldStatus, TrustedKeyRecord, TrustedKeyRole, ValidatedConfigPatch,
-    current_platform_target, is_forbidden_pass_env_key, is_valid_config_field_key,
-    is_valid_platform_target, is_valid_sha256_hex,
+    OFFICIAL_RELEASE_KEY_ID, OFFICIAL_RELEASE_PUBLIC_KEY, REGISTRY_SCHEMA_VERSION,
+    RegistryArtifact, RegistryEnvelopeClaim, RegistryExtensionEntry, SecretFieldStatus,
+    TrustedKeyRecord, TrustedKeyRole, ValidatedConfigPatch, current_platform_target,
+    is_forbidden_pass_env_key, is_valid_config_field_key, is_valid_platform_target,
+    is_valid_sha256_hex,
 };
 pub use id::{
     BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MAX_PUBLISHER_ID_LEN, MachineId,

@@ -796,8 +796,9 @@ print_onboarding() {
 
   printf '\n%s\n' '--- Next Steps ---------------------------------------------------------'
   if [[ -n "$pair_uri" ]]; then
-    printf '1. Pair your local workstation om CLI:\n'
-    printf '     om pair join "%s"\n\n' "$pair_uri"
+    printf '1. Pair your local workstation om CLI (single-use ticket expires in 5m):\n'
+    printf '     om pair join "%s"\n' "$pair_uri"
+    printf '   (If expired before pairing, mint a fresh ticket: cd "%s" && docker compose restart oms)\n\n' "$DEPLOY_DIR"
   else
     printf '1. Existing volume detected (already paired). Inspect status with:\n'
     printf '     om host doctor\n\n'
@@ -809,8 +810,9 @@ print_onboarding() {
   fi
 
   cat <<'EOF'
-2. Configure an LLM provider remotely (stored encrypted in oracle.vault):
-     om model provider add
+2. Configure an LLM provider & default route remotely (API key stored encrypted in oracle.vault):
+     printf '%s' '<API_KEY>' | om model provider add <provider> --api-key-stdin --model <model>
+     om model route set default --target <provider>/<model>
 
 3. Install recommended starter runtime extensions (optional):
      for ext in memory scheduler todo mcp; do om ext install "$ext"; done
