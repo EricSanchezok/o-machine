@@ -340,8 +340,7 @@ impl EmbodiedManager {
         let control_services = control_namespace
             .map(str::trim)
             .filter(|ns| !ns.is_empty())
-            .map(|ns| vec![control_service_spec(ns)])
-            .unwrap_or_default();
+            .map_or_default(|ns| vec![control_service_spec(ns)]);
         ExtensionRegistration::new(source)
             .with_name("Embodied Dual-Brain")
             .with_version(env!("CARGO_PKG_VERSION"))
