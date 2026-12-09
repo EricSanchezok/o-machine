@@ -1,0 +1,102 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Trusted host-owned Control Plane service mounted under `"host"` (`host.doctor`).
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use kernel::gateway::{ControlContext, ControlNamespace};
+use kernel::{KernelError, StoreErrorKind};
+use proto::control::{ControlActionSpec, ControlServiceSpec};
+use proto::{Actor, HOST_CONTROL_NAMESPACE, Value};
+use serde_json::json;
+
+use crate::cli::ops::{DoctorArgs, execute_doctor};
+
+/// Host-owned Control Plane handler exposing operator-only daemon diagnostics (`"host.doctor"`).
+#[derive(Debug, Clone)]
+pub struct HostControlService {
+    data_dir: PathBuf,
+    config_path: Option<PathBuf>,
+}
+
+impl HostControlService {
+    /// Creates a [`HostControlService`] inspecting `data_dir` and optional explicit `config_path`.
+    #[must_use]
+    pub const fn new(data_dir: PathBuf, config_path: Option<PathBuf>) -> Self {
+        Self {
+            data_dir,
+            config_path,
+        }
+    }
+
+    /// Declarative [`ControlServiceSpec`] mounted on `Gateway::register_host_control_service`.
+    #[must_use]
+    pub fn control_service_spec() -> ControlServiceSpec {
+        ControlServiceSpec::new(HOST_CONTROL_NAMESPACE)
+            .with_interface(HOST_CONTROL_NAMESPACE)
+            .with_description("Host daemon read-only diagnostics and operational health checks")
+            .with_actions(vec![
+                ControlActionSpec::new(
+                    "doctor",
+                    "Run strictly read-only host diagnostic checks (config, keystore, vault, SQLite, extensions, disk)",
+                )
+                .with_input_schema(json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                })),
+            ])
+    }
+}
+
+#[async_trait]
+impl ControlNamespace for HostControlService {
+    async fn handle(
+        &self,
+        action: &str,
+        payload: Value,
+        ctx: ControlContext,
+    ) -> kernel::Result<Value> {
+        if !matches!(ctx.actor, Actor::Control { .. }) {
+            return Err(KernelError::Unauthorized(format!(
+                "host.{action} is strictly restricted to operator control tokens"
+            )));
+        }
+        match action {
+            "doctor" => {
+                let is_empty =
+                    payload.is_null() || payload.as_object().is_some_and(serde_json::Map::is_empty);
+                if !is_empty {
+                    return Err(KernelError::InvalidArgument(
+                        "host.doctor accepts an empty object '{}' only".to_owned(),
+                    ));
+                }
+                let args = DoctorArgs {
+                    data_dir: self.data_dir.clone(),
+                    config: self.config_path.clone(),
+                    json: false,
+                };
+                let report = tokio::task::spawn_blocking(move || execute_doctor(&args))
+                    .await
+                    .map_err(|err| {
+                        KernelError::store(
+                            StoreErrorKind::Internal,
+                            format!("host.doctor worker task failed: {err}"),
+                        )
+                    })?;
+                serde_json::to_value(&report).map_err(|err| {
+                    KernelError::store(
+                        StoreErrorKind::Serialization,
+                        format!("serialize host.doctor report failed: {err}"),
+                    )
+                })
+            }
+            other => Err(KernelError::InvalidArgument(format!(
+                "unknown host control action '{other}'"
+            ))),
+        }
+    }
+}

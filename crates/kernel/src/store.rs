@@ -146,6 +146,129 @@ impl Timeline<'_> {
     }
 }
 
+/// Filter criteria for [`EventStore::search`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EventSearchFilter {
+    /// Optional case-insensitive substring matched against event text, data, tool names, or sources.
+    pub query: Option<String>,
+    /// Optional event kind filter (`"user"`, `"assistant"`, `"capability_result"`). Empty = all kinds.
+    pub kinds: Vec<String>,
+    /// Optional inclusive lower Unix-ms timestamp bound.
+    pub since_ms: Option<i64>,
+    /// Optional inclusive upper Unix-ms timestamp bound.
+    pub until_ms: Option<i64>,
+    /// Optional backward pagination cursor (`id < before_id`).
+    pub before_id: Option<u64>,
+    /// Maximum number of matching events to return in ascending `Event::id` order.
+    pub limit: usize,
+}
+
+/// Persisted summary row for one `Timeline::Channel` ledger returned by [`EventStore::list_channels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedChannelSummary {
+    /// Authoritative channel [`SourceId`].
+    pub source_id: SourceId,
+    /// Latest persisted `Event::id` on `Timeline::Channel(source_id)`.
+    pub last_event_id: u64,
+    /// Unix-ms timestamp of the latest persisted event.
+    pub last_event_at_ms: i64,
+    /// Total persisted events on `Timeline::Channel(source_id)`.
+    pub event_count: u64,
+}
+
+/// Canonical shared event filter predicate used by all [`EventStore::search`] backends to ensure
+/// exact cross-backend parity across timestamps, event kinds, and case-insensitive substring queries.
+#[must_use]
+pub fn matches_event_search_filter(event: &Event, filter: &EventSearchFilter) -> bool {
+    if let Some(before) = filter.before_id
+        && event.id >= before
+    {
+        return false;
+    }
+    if let Some(since) = filter.since_ms
+        && event.created_at < since
+    {
+        return false;
+    }
+    if let Some(until) = filter.until_ms
+        && event.created_at > until
+    {
+        return false;
+    }
+    if !filter.kinds.is_empty() {
+        let kind_name = match &event.kind {
+            EventKind::User { .. } => "user",
+            EventKind::Assistant(_) => "assistant",
+            EventKind::CapabilityResult { .. } => "capability_result",
+        };
+        if !filter
+            .kinds
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(kind_name))
+        {
+            return false;
+        }
+    }
+    if let Some(raw_query) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let needle = raw_query.to_lowercase();
+        if !event_matches_query(event, &needle) {
+            return false;
+        }
+    }
+    true
+}
+
+fn event_matches_query(event: &Event, needle_lower: &str) -> bool {
+    if let Some(src) = &event.source
+        && (src.id.as_str().to_lowercase().contains(needle_lower)
+            || src.kind.to_lowercase().contains(needle_lower))
+    {
+        return true;
+    }
+    match &event.kind {
+        EventKind::User { parts } => parts_match_query(parts, needle_lower),
+        EventKind::Assistant(turn) => {
+            parts_match_query(&turn.parts, needle_lower)
+                || turn.calls.iter().any(|call| {
+                    call.name.to_lowercase().contains(needle_lower)
+                        || serde_json::to_string(&call.args)
+                            .is_ok_and(|s| s.to_lowercase().contains(needle_lower))
+                })
+                || turn.reasoning.iter().any(|r| {
+                    r.text
+                        .as_deref()
+                        .is_some_and(|t| t.to_lowercase().contains(needle_lower))
+                })
+        }
+        EventKind::CapabilityResult { call_id, parts, .. } => {
+            call_id.to_lowercase().contains(needle_lower) || parts_match_query(parts, needle_lower)
+        }
+    }
+}
+
+fn parts_match_query(parts: &[Part], needle_lower: &str) -> bool {
+    parts.iter().any(|part| match part {
+        Part::Text { text } => text.to_lowercase().contains(needle_lower),
+        Part::Blob { id, mime, name } => {
+            id.as_str().to_lowercase().contains(needle_lower)
+                || mime.to_lowercase().contains(needle_lower)
+                || name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(needle_lower))
+        }
+        Part::Data { kind, payload } => {
+            kind.to_lowercase().contains(needle_lower)
+                || serde_json::to_string(payload)
+                    .is_ok_and(|s| s.to_lowercase().contains(needle_lower))
+        }
+    })
+}
+
 /// Authoritative append-only event tape boundary.
 #[async_trait]
 pub trait EventStore: Send + Sync {
@@ -184,6 +307,17 @@ pub trait EventStore: Send + Sync {
         end_id: u64,
         limit: usize,
     ) -> Result<Vec<Event>>;
+
+    /// Scans `timeline` backward (optionally before `filter.before_id`) matching `filter`,
+    /// returning up to `filter.limit` matching events in ascending `Event::id` order.
+    async fn search(
+        &self,
+        timeline: Timeline<'_>,
+        filter: &EventSearchFilter,
+    ) -> Result<Vec<Event>>;
+
+    /// Lists persisted `Timeline::Channel` ledgers ordered by `last_event_id DESC`, up to `limit`.
+    async fn list_channels(&self, limit: usize) -> Result<Vec<PersistedChannelSummary>>;
 }
 
 /// Persistent specialist `Bot` metadata, compaction cursor, and indexed roster/search store boundary.
@@ -577,4 +711,12 @@ pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> 
         return Ok(());
     }
     blobs.pin(BLOB_PIN_OWNER_EVENTS, &ids).await
+}
+
+/// `StateStore` key prefix persisting unconsumed `Timeline::Channel` receipts until Foreground drains them.
+pub(crate) const PENDING_CHANNEL_PREFIX: &str = "kernel:channel:pending:";
+
+/// Formats the canonical `StateStore` key for a pending `Timeline::Channel` receipt.
+pub(crate) fn pending_channel_key(event_id: u64) -> String {
+    format!("{PENDING_CHANNEL_PREFIX}{event_id:020}")
 }

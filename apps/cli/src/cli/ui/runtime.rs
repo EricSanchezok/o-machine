@@ -17,15 +17,16 @@ use proto::runtime::{RuntimeConfigView, StaticSlot};
 use proto::skill::{SkillRecord, SkillSummary};
 use proto::store::{BlobMeta, BotRecord, BotSummary};
 use proto::telemetry::{UsageRecord, UsageSummary};
+use proto::time::format_utc_rfc3339;
 use proto::{
     ControlServiceSummary, ExtensionConfigSchema, ExtensionConfigTestResult, ExtensionConfigView,
     ExtensionDetail, ExtensionManagement, ExtensionManifest, ExtensionPermissions,
     ExtensionRuntimeState, ExtensionSummary, SignalSummary, SyscallScope, UpcallKind,
 };
 use sdk::{
-    BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot, CatalogModelSummary,
-    CatalogProviderSummary, ProbeReport, ProviderDetail, ProviderSummary, RouteSummary,
-    StatusSnapshot,
+    BlobPresignReceipt, BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot,
+    CatalogModelSummary, CatalogProviderSummary, ProbeReport, ProviderDetail, ProviderSummary,
+    RouteSummary, StatusSnapshot,
 };
 
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
@@ -307,6 +308,67 @@ pub fn print_control_services_table(services: &[ControlServiceSummary]) {
             &rows,
             &[0, 0, 0, 0, 0],
             mode
+        )
+    );
+}
+
+/// Prints detailed action & JSON schema card for one Control Plane service (`om control inspect`).
+pub fn print_control_service_detail(svc: &ControlServiceSummary) {
+    let mode = detect_color_mode();
+    println!(
+        "{}",
+        render_header(&format!("Control Service · {}", svc.namespace), mode)
+    );
+    let rows = vec![
+        ("Namespace", svc.namespace.clone()),
+        (
+            "Interface",
+            svc.interface.clone().unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "Owner",
+            svc.owner
+                .as_ref()
+                .map_or_else(|| "kernel/host".to_owned(), ToString::to_string),
+        ),
+        (
+            "Description",
+            svc.description.clone().unwrap_or_else(|| "-".to_owned()),
+        ),
+    ];
+    println!("{}", render_kv_table(&rows, mode));
+    if svc.actions.is_empty() {
+        println!(
+            "{}",
+            muted(
+                "No sub-actions declared (invoke top-level op directly).",
+                mode
+            )
+        );
+        return;
+    }
+    let action_rows: Vec<Vec<String>> = svc
+        .actions
+        .iter()
+        .map(|a| {
+            let schema_note = a.input_schema.as_ref().map_or_else(
+                || "-".to_owned(),
+                |s| truncate_single_line(&s.to_string(), 60),
+            );
+            vec![
+                format!("{}.{}", svc.namespace, a.name),
+                truncate_single_line(&a.description, 52),
+                schema_note,
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["Operation", "Description", "Input Schema"],
+            &action_rows,
+            &[0, 0, 0],
+            mode,
         )
     );
 }
@@ -1085,6 +1147,23 @@ pub fn print_blob_meta_card(meta: &BlobMeta) {
         ("Pinned", if meta.pinned { "yes" } else { "no" }.to_owned()),
     ];
     println!("{}", render_header("Blob Metadata", mode));
+    println!("{}", render_kv_table(&rows, mode));
+}
+
+/// Prints a short-lived presigned blob download URL card (`om blob presign`).
+pub fn print_blob_presign_card(receipt: &BlobPresignReceipt, full_url: &str) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Presigned Blob Download URL", mode));
+    let rows = vec![
+        ("Blob ID", receipt.id.to_string()),
+        ("URL", full_url.to_owned()),
+        ("Path", receipt.url_path.clone()),
+        (
+            "Disposition",
+            format!("{:?}", receipt.disposition).to_ascii_lowercase(),
+        ),
+        ("Expires", format_utc_rfc3339(receipt.expires_at_ms)),
+    ];
     println!("{}", render_kv_table(&rows, mode));
 }
 

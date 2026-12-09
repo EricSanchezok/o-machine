@@ -2,10 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `timeline.{submit,cancel}` and `event.{list,append}` Control Plane & Syscall handlers with
-//! `BeforeInput` / Foreground-upcall re-entrancy guards and source-scoped (`ext:<id>` / `ext:<id>:*`) isolation.
+//! `timeline.{submit,cancel,context,compact,surface,channels}` and
+//! `event.{list,get,search,append}` Control Plane & Syscall handlers with `BeforeInput` /
+//! Foreground-upcall re-entrancy guards and source-scoped (`ext:<id>` / `ext:<id>:*`) isolation.
 
-use proto::control::{EventAppendReceipt, EventAppendRequest};
+use std::collections::{BTreeMap, HashSet};
+
+use proto::control::{
+    ChannelLedgerSummary, EventAppendReceipt, EventAppendRequest, EventGetRequest,
+    EventGetResponse, EventSearchPage, EventSearchRequest, TimelineCompactRequest,
+};
 use proto::event::{EventStream, Part, Priority, Source};
 use proto::{BotId, Map, SourceId, SyscallScope, Value};
 use serde_json::json;
@@ -13,10 +19,17 @@ use serde_json::json;
 use super::parse_limit;
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
+use crate::foreground::{
+    ForegroundInspectDeps, compact_foreground_locked, inspect_foreground_context,
+    inspect_foreground_surface,
+};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::gateway::data::RESERVED_SOURCE_LABEL_KEY;
-use crate::store::{AppendOutcome, Timeline};
+use crate::store::{AppendOutcome, EventSearchFilter, Timeline};
+
+const MAX_EVENT_GET_AROUND: usize = 50;
+const MAX_COMPACTION_INSTRUCTIONS_BYTES: usize = 2048;
 
 pub(super) async fn dispatch(
     gw: &Gateway,
@@ -29,7 +42,13 @@ pub(super) async fn dispatch(
     match op {
         "timeline.submit" => handle_submit(gw, policy, payload).await,
         "timeline.cancel" => handle_cancel(gw, policy, payload).await,
+        "timeline.context" => handle_context(gw, policy, payload).await,
+        "timeline.compact" => handle_compact(gw, policy, cancel, parent_call_id, payload).await,
+        "timeline.surface" => handle_surface(gw, policy, payload).await,
+        "timeline.channels" => handle_channels(gw, payload).await,
         "event.list" => handle_event_list(gw, policy, payload).await,
+        "event.get" => handle_event_get(gw, policy, payload).await,
+        "event.search" => handle_event_search(gw, policy, payload).await,
         "event.append" => handle_event_append(gw, policy, cancel, parent_call_id, payload).await,
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown timeline op '{op}'"
@@ -117,6 +136,201 @@ async fn handle_cancel(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
     Ok(json!({ "source_id": source_id, "cancelled": true }))
 }
 
+fn foreground_inspect_deps(gw: &Gateway) -> ForegroundInspectDeps<'_> {
+    ForegroundInspectDeps {
+        live_config: gw.live_config.as_ref(),
+        capabilities: gw.capabilities.as_ref(),
+        skills: gw.skills.as_ref(),
+        hooks: gw.hooks.as_ref(),
+        oracle: gw.oracle.as_ref(),
+        events: gw.events.as_ref(),
+        compactor: gw.foreground_compactor.as_ref(),
+    }
+}
+
+async fn handle_context(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+    let kind = payload
+        .get("timeline")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("foreground");
+    let include_summary = optional_bool(payload, "include_summary")?.unwrap_or(false);
+    let stream = parse_timeline_selector(kind)?;
+    authorize_timeline_read(gw, policy, kind, stream_to_timeline(&stream)).await?;
+
+    let snapshot = match stream {
+        EventStream::Foreground => {
+            inspect_foreground_context(&foreground_inspect_deps(gw), include_summary).await?
+        }
+        EventStream::Bot(bot_id) => gw.bots.inspect_context(&bot_id, include_summary).await?,
+        EventStream::Channel(_) => {
+            return Err(KernelError::InvalidArgument(
+                "timeline.context only supports 'foreground' or 'bot:<id>' timelines".to_owned(),
+            ));
+        }
+    };
+    serde_json::to_value(&snapshot)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize timeline.context: {e}")))
+}
+
+async fn handle_compact(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    cancel: &CancelToken,
+    parent_call_id: Option<&str>,
+    payload: &Value,
+) -> Result<Value> {
+    let req: TimelineCompactRequest = serde_json::from_value(payload.clone()).map_err(|e| {
+        KernelError::InvalidArgument(format!("invalid timeline.compact payload: {e}"))
+    })?;
+    if req.keep_recent == Some(0) {
+        return Err(KernelError::InvalidArgument(
+            "'keep_recent' must be >= 1".to_owned(),
+        ));
+    }
+    let instructions = req
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(inst) = instructions
+        && inst.len() > MAX_COMPACTION_INSTRUCTIONS_BYTES
+    {
+        return Err(KernelError::InvalidArgument(format!(
+            "'instructions' exceeds maximum of {MAX_COMPACTION_INSTRUCTIONS_BYTES} bytes"
+        )));
+    }
+
+    let stream = parse_timeline_selector(req.timeline.trim())?;
+    let receipt = match stream {
+        EventStream::Foreground => {
+            if let Some(perms) = &policy.extension
+                && !perms.allows_syscall(SyscallScope::TimelineSubmit)
+            {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{}' lacks 'timeline_submit' syscall permission to compact 'foreground'",
+                    perms.extension_id
+                )));
+            }
+            check_foreground_mutation_reentrancy(
+                gw,
+                &policy.source_id,
+                parent_call_id,
+                "timeline.compact",
+            )?;
+            compact_foreground_locked(
+                &foreground_inspect_deps(gw),
+                gw.foreground_tape_lock.as_ref(),
+                req.keep_recent,
+                instructions,
+                cancel,
+            )
+            .await?
+        }
+        EventStream::Bot(bot_id) => {
+            if let Some(perms) = &policy.extension {
+                if !perms.allows_syscall(SyscallScope::BotControl) {
+                    return Err(KernelError::Unauthorized(format!(
+                        "extension '{}' lacks 'bot_control' syscall permission to compact 'bot:{bot_id}'",
+                        perms.extension_id
+                    )));
+                }
+                let owns_bot = gw
+                    .bots
+                    .get(&bot_id)
+                    .await?
+                    .is_some_and(|bot| bot.owner.as_ref() == Some(&policy.source_id));
+                if !owns_bot {
+                    return Err(KernelError::Unauthorized(format!(
+                        "extension '{}' may only compact bots it owns",
+                        perms.extension_id
+                    )));
+                }
+            }
+            gw.bots
+                .compact_bot(&bot_id, req.keep_recent, instructions, cancel)
+                .await?
+        }
+        EventStream::Channel(_) => {
+            return Err(KernelError::InvalidArgument(
+                "timeline.compact only supports 'foreground' or 'bot:<id>' timelines".to_owned(),
+            ));
+        }
+    };
+    serde_json::to_value(&receipt)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize timeline.compact: {e}")))
+}
+
+async fn handle_surface(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+    let kind = payload
+        .get("timeline")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("foreground");
+    let include_prompt = optional_bool(payload, "include_prompt")?.unwrap_or(false);
+    let stream = parse_timeline_selector(kind)?;
+    authorize_timeline_read(gw, policy, kind, stream_to_timeline(&stream)).await?;
+
+    let snapshot = match stream {
+        EventStream::Foreground => {
+            inspect_foreground_surface(&foreground_inspect_deps(gw), include_prompt)
+        }
+        EventStream::Bot(bot_id) => gw.bots.inspect_surface(&bot_id, include_prompt).await?,
+        EventStream::Channel(_) => {
+            return Err(KernelError::InvalidArgument(
+                "timeline.surface only supports 'foreground' or 'bot:<id>' timelines".to_owned(),
+            ));
+        }
+    };
+    serde_json::to_value(&snapshot)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize timeline.surface: {e}")))
+}
+
+async fn handle_channels(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let limit = parse_limit(payload, 100, 500);
+    let persisted = gw.events.list_channels(limit).await?;
+    let active_sources = gw.active_sources();
+    let online_ids: HashSet<SourceId> = active_sources.iter().map(|s| s.id.clone()).collect();
+
+    let mut by_id: BTreeMap<SourceId, ChannelLedgerSummary> = BTreeMap::new();
+    for row in persisted {
+        let online = online_ids.contains(&row.source_id);
+        by_id.insert(
+            row.source_id.clone(),
+            ChannelLedgerSummary {
+                source_id: row.source_id,
+                online,
+                last_event_id: Some(row.last_event_id),
+                last_event_at_ms: Some(row.last_event_at_ms),
+                event_count: row.event_count,
+            },
+        );
+    }
+    for src in active_sources.iter() {
+        by_id
+            .entry(src.id.clone())
+            .or_insert_with(|| ChannelLedgerSummary {
+                source_id: src.id.clone(),
+                online: true,
+                last_event_id: None,
+                last_event_at_ms: None,
+                event_count: 0,
+            });
+    }
+
+    let mut channels: Vec<ChannelLedgerSummary> = by_id.into_values().collect();
+    channels.sort_by(|a, b| {
+        b.last_event_id
+            .cmp(&a.last_event_id)
+            .then_with(|| b.online.cmp(&a.online))
+            .then_with(|| a.source_id.cmp(&b.source_id))
+    });
+    channels.truncate(limit);
+    Ok(json!({ "channels": channels }))
+}
+
 async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let kind = payload
         .get("timeline")
@@ -133,34 +347,8 @@ async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) 
     let fetch_limit = limit.saturating_add(1);
 
     let stream = parse_timeline_selector(kind)?;
-    let timeline = match &stream {
-        EventStream::Foreground => Timeline::Foreground,
-        EventStream::Bot(bot_id) => Timeline::Bot(bot_id.as_str()),
-        EventStream::Channel(source_id) => Timeline::Channel(source_id.as_str()),
-    };
-
-    if let Some(perms) = &policy.extension
-        && !perms.allows_syscall(SyscallScope::TimelineRead)
-    {
-        let Timeline::Bot(raw_bot_id) = timeline else {
-            return Err(KernelError::Unauthorized(format!(
-                "extension '{}' requires syscall scope 'timeline_read' to read timeline '{kind}'",
-                perms.extension_id
-            )));
-        };
-        let target_id = BotId::new(raw_bot_id)?;
-        let owns_bot = gw
-            .bots
-            .get(&target_id)
-            .await?
-            .is_some_and(|bot| bot.owner.as_ref() == Some(&policy.source_id));
-        if !owns_bot {
-            return Err(KernelError::Unauthorized(format!(
-                "extension '{}' may only read timelines of bots it owns without 'timeline_read'",
-                perms.extension_id
-            )));
-        }
-    }
+    let timeline = stream_to_timeline(&stream);
+    authorize_timeline_read(gw, policy, kind, timeline).await?;
 
     let (events, has_more) = if let Some(since) = since_id {
         let mut rows = gw.events.list_since(timeline, since, fetch_limit).await?;
@@ -180,6 +368,153 @@ async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) 
         (rows, has_more)
     };
     Ok(json!({ "events": events, "has_more": has_more }))
+}
+
+async fn handle_event_get(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+    let req: EventGetRequest = serde_json::from_value(payload.clone())
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid event.get payload: {e}")))?;
+    if req.event_id == 0 {
+        return Err(KernelError::InvalidArgument(
+            "'event_id' must be >= 1".to_owned(),
+        ));
+    }
+    if req.around > MAX_EVENT_GET_AROUND {
+        return Err(KernelError::InvalidArgument(format!(
+            "'around' ({}) must not exceed {MAX_EVENT_GET_AROUND}",
+            req.around
+        )));
+    }
+
+    let kind = req.timeline.trim();
+    let stream = parse_timeline_selector(kind)?;
+    let timeline = stream_to_timeline(&stream);
+    authorize_timeline_read(gw, policy, kind, timeline).await?;
+
+    let event = gw
+        .events
+        .range(timeline, req.event_id, req.event_id, 1)
+        .await?
+        .into_iter()
+        .next();
+    let context = if let Some(ref found) = event
+        && req.around > 0
+    {
+        let before = gw
+            .events
+            .list_before(timeline, Some(req.event_id), req.around)
+            .await?;
+        let after = gw
+            .events
+            .list_since(timeline, req.event_id, req.around)
+            .await?;
+        let mut ctx = Vec::with_capacity(before.len() + 1 + after.len());
+        ctx.extend(before);
+        ctx.push(found.clone());
+        ctx.extend(after);
+        ctx
+    } else {
+        Vec::new()
+    };
+
+    let resp = EventGetResponse { event, context };
+    serde_json::to_value(&resp)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize event.get: {e}")))
+}
+
+async fn handle_event_search(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+    let req: EventSearchRequest = serde_json::from_value(payload.clone())
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid event.search payload: {e}")))?;
+    if let (Some(since), Some(until)) = (req.since_ms, req.until_ms)
+        && since > until
+    {
+        return Err(KernelError::InvalidArgument(format!(
+            "'since_ms' ({since}) must not exceed 'until_ms' ({until})"
+        )));
+    }
+    let mut normalized_kinds = Vec::with_capacity(req.kinds.len());
+    for raw_kind in &req.kinds {
+        let lower = raw_kind.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "user" | "assistant" | "capability_result") {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid event kind '{raw_kind}' (expected 'user', 'assistant', or 'capability_result')"
+            )));
+        }
+        normalized_kinds.push(lower);
+    }
+
+    let kind = req.timeline.trim();
+    let stream = parse_timeline_selector(kind)?;
+    let timeline = stream_to_timeline(&stream);
+    authorize_timeline_read(gw, policy, kind, timeline).await?;
+
+    let limit = req.limit.unwrap_or(50).clamp(1, 200);
+    let filter = EventSearchFilter {
+        query: req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        kinds: normalized_kinds,
+        since_ms: req.since_ms,
+        until_ms: req.until_ms,
+        before_id: req.before_id,
+        limit: limit.saturating_add(1),
+    };
+
+    let mut rows = gw.events.search(timeline, &filter).await?;
+    let has_more = rows.len() > limit;
+    if has_more {
+        let excess = rows.len() - limit;
+        rows.drain(..excess);
+    }
+    let page = EventSearchPage {
+        events: rows,
+        has_more,
+    };
+    serde_json::to_value(&page)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize event.search: {e}")))
+}
+
+fn stream_to_timeline(stream: &EventStream) -> Timeline<'_> {
+    match stream {
+        EventStream::Foreground => Timeline::Foreground,
+        EventStream::Bot(bot_id) => Timeline::Bot(bot_id.as_str()),
+        EventStream::Channel(source_id) => Timeline::Channel(source_id.as_str()),
+    }
+}
+
+async fn authorize_timeline_read(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    raw_timeline: &str,
+    timeline: Timeline<'_>,
+) -> Result<()> {
+    let Some(perms) = &policy.extension else {
+        return Ok(());
+    };
+    if perms.allows_syscall(SyscallScope::TimelineRead) {
+        return Ok(());
+    }
+    let Timeline::Bot(raw_bot_id) = timeline else {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{}' requires syscall scope 'timeline_read' to read timeline '{raw_timeline}'",
+            perms.extension_id
+        )));
+    };
+    let target_id = BotId::new(raw_bot_id)?;
+    let owns_bot = gw
+        .bots
+        .get(&target_id)
+        .await?
+        .is_some_and(|bot| bot.owner.as_ref() == Some(&policy.source_id));
+    if !owns_bot {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{}' may only read timelines of bots it owns without 'timeline_read'",
+            perms.extension_id
+        )));
+    }
+    Ok(())
 }
 
 async fn handle_event_append(
@@ -213,7 +548,12 @@ async fn handle_event_append(
             (format!("channel:{channel_id}"), channel_id.clone())
         }
         EventStream::Foreground => {
-            check_foreground_append_reentrancy(gw, &policy.source_id, parent_call_id)?;
+            check_foreground_mutation_reentrancy(
+                gw,
+                &policy.source_id,
+                parent_call_id,
+                "event.append",
+            )?;
             let sid = resolve_authoritative_source_id_opt(policy, req.source_id.as_ref())?;
             ("foreground".to_owned(), sid)
         }
@@ -275,14 +615,15 @@ fn parse_timeline_selector(raw: &str) -> Result<EventStream> {
     }
 }
 
-fn check_foreground_append_reentrancy(
+fn check_foreground_mutation_reentrancy(
     gw: &Gateway,
     caller_source: &SourceId,
     parent_call_id: Option<&str>,
+    op: &str,
 ) -> Result<()> {
     if gw.is_source_in_foreground_upcall(caller_source) {
         return Err(KernelError::InvalidArgument(format!(
-            "re-entrant event.append onto 'foreground' from '{caller_source}' while executing an active Foreground hook or capability is forbidden"
+            "re-entrant {op} onto 'foreground' from '{caller_source}' while executing an active Foreground hook or capability is forbidden"
         )));
     }
     if let Some(pid) = parent_call_id.map(str::trim).filter(|s| !s.is_empty())
@@ -293,7 +634,7 @@ fn check_foreground_append_reentrancy(
             .any(|src| gw.is_source_in_foreground_upcall(src))
     {
         return Err(KernelError::InvalidArgument(format!(
-            "re-entrant event.append onto 'foreground' via parent_call_id '{pid}' while an ancestor is executing an active Foreground hook or capability is forbidden"
+            "re-entrant {op} onto 'foreground' via parent_call_id '{pid}' while an ancestor is executing an active Foreground hook or capability is forbidden"
         )));
     }
     Ok(())
@@ -327,6 +668,16 @@ fn optional_u64(payload: &Value, field: &str) -> Result<Option<u64>> {
             .as_u64()
             .map(Some)
             .ok_or_else(|| KernelError::InvalidArgument(format!("invalid integer '{field}'"))),
+    }
+}
+
+fn optional_bool(payload: &Value, field: &str) -> Result<Option<bool>> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| KernelError::InvalidArgument(format!("invalid boolean '{field}'"))),
     }
 }
 

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Singleton Foreground mind projection, single-flight async compactor, and turn driver.
+//! Singleton Foreground mind projection, compaction, static prompt composition, and turn driver.
 
 mod compactor;
 mod context;
@@ -12,4 +12,10 @@ mod prompt;
 pub use compactor::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 
 pub(crate) use compactor::{ForegroundCompactor, ForegroundCompactorInit};
-pub(crate) use driver::{ForegroundDriver, ForegroundDriverInit};
+pub(crate) use context::{
+    ForegroundInspectDeps, compact_foreground_locked, inspect_foreground_context,
+    inspect_foreground_surface,
+};
+pub(crate) use driver::{
+    ForegroundDataPlane, ForegroundDriver, ForegroundDriverInit, ForegroundTurnGuard,
+};

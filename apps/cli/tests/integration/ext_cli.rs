@@ -308,23 +308,17 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
     assert!(layout.extension_bindings_path().is_file());
     verify_incompatible_platform_fails_fast(&tmp.0, &cli_dir_str).await?;
 
-    // 3. `om ext list`, `inspect`, `disable`, `enable`, `reload`, `call ext.list`.
-    for argv in [
-        vec!["om", "--cli-dir", &cli_dir_str, "--json", "ext", "list"],
-        vec![
-            "om",
-            "--cli-dir",
-            &cli_dir_str,
-            "--json",
-            "ext",
-            "inspect",
-            "demo",
-        ],
-        vec!["om", "--cli-dir", &cli_dir_str, "ext", "disable", "demo"],
-        vec!["om", "--cli-dir", &cli_dir_str, "ext", "enable", "demo"],
-        vec!["om", "--cli-dir", &cli_dir_str, "ext", "reload", "demo"],
-        vec!["om", "--cli-dir", &cli_dir_str, "ext", "call", "ext.list"],
+    // 3. `om ext list`, `inspect`, `disable`, `enable`, `reload`, and `om control call ext.list`.
+    for tail in [
+        &["--json", "ext", "list"][..],
+        &["--json", "ext", "inspect", "demo"],
+        &["ext", "disable", "demo"],
+        &["ext", "enable", "demo"],
+        &["ext", "reload", "demo"],
+        &["control", "call", "ext.list"],
     ] {
+        let mut argv = vec!["om", "--cli-dir", &cli_dir_str];
+        argv.extend_from_slice(tail);
         dispatch(Cli::try_parse_from(argv)?).await?;
     }
 

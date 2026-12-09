@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `token.{list,create,rotate,revoke}` bearer token management domain sub-client.
+//! `token.{whoami,list,create,rotate,revoke}` bearer token management domain sub-client.
 
+use proto::control::TokenWhoami;
 use proto::permissions::{
     CreateTokenRequest, CreatedToken, RotateTokenRequest, RotatedToken, TokenSummary,
 };
@@ -18,6 +19,13 @@ use crate::error::{GatewayError, Result};
 pub struct TokensApi<'a>(pub(super) &'a OMachineClient);
 
 impl TokensApi<'_> {
+    /// Inspects the calling bearer token's redacted identity, planes, permissions, and `machine_id`
+    /// (`"token.whoami"`).
+    pub async fn whoami(&self) -> Result<TokenWhoami> {
+        let payload = self.0.control_ok("token.whoami", json!({})).await?;
+        decode_value("token.whoami", payload)
+    }
+
     /// Lists non-secret summaries of all active bearer tokens (`"token.list"`).
     pub async fn list(&self) -> Result<Vec<TokenSummary>> {
         let payload = self.0.control_ok("token.list", json!({})).await?;

@@ -575,3 +575,72 @@ async fn backup_preserves_external_parent_mode_and_doctor_accepts_symlinked_root
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn host_doctor_control_service_returns_report_and_blocks_extensions() -> TestResult {
+    use gateway::{ControlListScope, GatewayError};
+    use kernel::gateway::TokenPolicy;
+    use proto::{ExtensionId, ExtensionPermissions};
+
+    let tmp = tempfile::tempdir()?;
+    let data_dir = tmp.path().join("host-doctor-node");
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir,
+        config: local_sqlite_config(),
+        startup_pairing: StartupPairingPolicy::Always,
+        oracle_override: None,
+    })
+    .await?;
+
+    let pairing = daemon.startup_pairing().ok_or("expected startup pairing")?;
+    let paired = OMachineClient::pair_from_uri(
+        &pairing.uri,
+        PairOptions::for_surface("cli", Some("doctor-op".to_owned())),
+    )
+    .await?;
+
+    // 1. `host` service is reflected under `control.list(scope = kernel)`.
+    let kernel_svcs = paired
+        .client
+        .runtime()
+        .controls_filtered(ControlListScope::Kernel, Some("host"))
+        .await?;
+    assert_eq!(kernel_svcs.len(), 1);
+    assert!(kernel_svcs[0].actions.iter().any(|a| a.name == "doctor"));
+
+    // 2. Operator token receives a healthy structured `DoctorReport` via `host.doctor`.
+    let report = paired.client.host().doctor().await?;
+    assert!(
+        report.overall_ok,
+        "expected healthy live host.doctor report: {report:?}"
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "sqlite_database" && c.status == DoctorStatus::Pass)
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "instance_lock" && c.summary.contains("running"))
+    );
+
+    // 3. Extension token is rejected from calling operator-only `host.doctor`.
+    let ext_perms = ExtensionPermissions::minimal(ExtensionId::new("probe")?);
+    daemon
+        .kernel()
+        .gateway()
+        .set_memory_token("tok-ext-probe", TokenPolicy::extension(ext_perms))?;
+    let ext_client =
+        OMachineClient::new(ClientConfig::new(daemon.local_http_url(), "tok-ext-probe"))?;
+    let denied = ext_client.host().doctor().await;
+    assert!(
+        matches!(denied, Err(GatewayError::Unauthorized(_))),
+        "expected Unauthorized for extension host.doctor call, got {denied:?}"
+    );
+
+    daemon.shutdown().await?;
+    Ok(())
+}

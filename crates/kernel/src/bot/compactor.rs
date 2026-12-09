@@ -28,6 +28,7 @@ pub(crate) struct BotCompactionDeps<'a> {
     pub(crate) max_context_tokens: usize,
     pub(crate) watermark_pct: u8,
     pub(crate) min_recent_steps: usize,
+    pub(crate) instructions: Option<&'a str>,
     pub(crate) infer: &'a InferCaller,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) bots: &'a dyn BotStore,
@@ -77,6 +78,7 @@ pub(crate) async fn compact_bot_now(
         record.compacted_summary.as_deref(),
         &history[..cut_len],
         archive_transcript_budget(deps.max_context_tokens),
+        deps.instructions,
     );
     let caller = format!("kernel:bot_compactor:{}", record.id);
     let summary = deps

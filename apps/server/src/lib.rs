@@ -13,6 +13,7 @@ pub mod config;
 pub mod env;
 pub mod error;
 pub mod extensions;
+pub mod host_control;
 pub mod keystore;
 pub mod layout;
 pub mod logging;
@@ -39,6 +40,7 @@ pub use env::{
 };
 pub use error::{Result, ServerError};
 pub use extensions::{ExtensionHost, ExtensionHostConfig, RemoteBundleFetchPolicy};
+pub use host_control::HostControlService;
 pub use keystore::{
     IDENTITY_LOG_FILE, IDENTITY_PROFILE_FILE, Keystore, KeystoreLoadOutcome, LoadedIdentity,
     RotatedKeystore, SIGNING_KEY_FILE,

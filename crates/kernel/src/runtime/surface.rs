@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use proto::capability::{CapabilitySpec, GroupClaim, GroupInstructions, decode_capability_name};
+use proto::control::{SurfaceCapabilitySummary, SurfaceSlotSummary};
 use proto::policy::BotPolicy;
 use proto::runtime::StaticSlot;
 use proto::skill::SkillSummary;
@@ -121,5 +122,31 @@ impl TurnSurface {
         self.capabilities
             .iter()
             .any(|spec| decode_capability_name(&spec.name).0 == group)
+    }
+
+    /// Projects mounted callable capabilities into concise Control Plane reflection summaries.
+    #[must_use]
+    pub(crate) fn summarize_capabilities(&self) -> Vec<SurfaceCapabilitySummary> {
+        self.capabilities
+            .iter()
+            .map(|spec| SurfaceCapabilitySummary {
+                name: spec.name.clone(),
+                group: decode_capability_name(&spec.name).0.to_owned(),
+                description: spec.description.clone(),
+            })
+            .collect()
+    }
+
+    /// Projects active static prompt slots into concise Control Plane reflection summaries.
+    #[must_use]
+    pub(crate) fn summarize_slots(&self) -> Vec<SurfaceSlotSummary> {
+        self.static_slots
+            .iter()
+            .map(|slot| SurfaceSlotSummary {
+                slot_id: slot.slot_id.clone(),
+                exposure: slot.exposure,
+                bytes: slot.content.trim().len(),
+            })
+            .collect()
     }
 }

@@ -11,6 +11,7 @@
 mod auth;
 mod authorize;
 mod bot;
+pub(super) mod catalog;
 pub(super) mod ext;
 mod inference;
 mod inference_limiter;
@@ -129,7 +130,9 @@ pub(super) async fn dispatch_control_op(
     match op {
         "status" | "config.get" | "config.patch" | "model.list" | "capability.list"
         | "control.list" | "hook.list" | "metrics.series" | "usage.list" | "usage.summary"
-        | "trace.list" | "blob.head" | "blob.sweep" => runtime::dispatch(gw, op, payload).await,
+        | "trace.list" | "blob.head" | "blob.presign" | "blob.sweep" => {
+            runtime::dispatch(gw, caller, op, payload).await
+        }
 
         "slot.list" | "slot.put" | "slot.delete" => slot::dispatch(gw, policy, op, &payload).await,
 
@@ -141,7 +144,9 @@ pub(super) async fn dispatch_control_op(
             secret::dispatch(gw, policy, op, &payload).await
         }
 
-        "timeline.submit" | "timeline.cancel" | "event.list" | "event.append" => {
+        "timeline.submit" | "timeline.cancel" | "timeline.context" | "timeline.compact"
+        | "timeline.surface" | "timeline.channels" | "event.list" | "event.get"
+        | "event.search" | "event.append" => {
             timeline::dispatch(gw, policy, cancel, parent_call_id, op, &payload).await
         }
 
@@ -166,7 +171,8 @@ pub(super) async fn dispatch_control_op(
             signal::dispatch(gw, policy, op, payload, inherited_signal.as_deref())
         }
 
-        "token.list"
+        "token.whoami"
+        | "token.list"
         | "token.create"
         | "token.rotate"
         | "token.put"

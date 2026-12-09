@@ -25,6 +25,9 @@ pub const MAX_CONTROL_NAMESPACE_LEN: usize = 30;
 /// Maximum ASCII length of a Control Plane action suffix (`1..=64`).
 pub const MAX_CONTROL_ACTION_LEN: usize = 64;
 
+/// Canonical Control Plane namespace mounted by `apps/server` for read-only host diagnostics.
+pub const HOST_CONTROL_NAMESPACE: &str = "host";
+
 /// Built-in kernel and host Control Plane namespaces that extensions may never claim or shadow.
 pub const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "status",
@@ -51,6 +54,7 @@ pub const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "pair",
     "ext",
     "oracle",
+    "host",
 ];
 
 /// Built-in `om` CLI subcommands and aliases that extensions may never shadow via `om-<id>`.
@@ -74,6 +78,11 @@ pub const RESERVED_CLI_COMMANDS: &[&str] = &[
     "token",
     "usage",
     "events",
+    "timeline",
+    "host",
+    "state",
+    "trace",
+    "hook",
     "ext",
     "extension",
     "extensions",

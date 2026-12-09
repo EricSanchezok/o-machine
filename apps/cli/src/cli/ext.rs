@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `om ext` hot-pluggable extension lifecycle console (`list`, `search`, `inspect`, `install`,
-//! `config`, `remove`, `enable`, `disable`, `reload`, `call`).
+//! `config`, `remove`, `enable`, `disable`, `reload`).
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use proto::{
     ExtensionRuntimeState, ExtensionSummary, MachineId, current_platform_target,
 };
 use sdk::{DEFAULT_REGISTRY_URL, RegistryClient};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
 use crate::cli::ext_config::{ExtConfigArgs, run_config_wizard, run_ext_config};
@@ -125,13 +125,6 @@ pub enum ExtCommand {
         /// Extension identifier.
         id: String,
     },
-    /// Invoke any raw Control Plane extension operation (`<namespace>.<action> [payload_json]`).
-    Call {
-        /// Qualified Control Plane operation (e.g. `mcp.list`).
-        op: String,
-        /// Optional JSON request payload (defaults to `{}`).
-        payload: Option<String>,
-    },
 }
 
 /// Executes `om ext <subcommand>`.
@@ -157,7 +150,6 @@ pub async fn run_ext(
             run_toggle(target_opts, &id, ToggleOp::Disable, json_out).await
         }
         ExtCommand::Reload { id } => run_toggle(target_opts, &id, ToggleOp::Reload, json_out).await,
-        ExtCommand::Call { op, payload } => run_call(target_opts, &op, payload.as_deref()).await,
     }
 }
 
@@ -802,28 +794,6 @@ async fn run_toggle(
         }
         Ok(())
     }
-}
-
-async fn run_call(target_opts: &TargetOptions, op: &str, raw_payload: Option<&str>) -> Result<()> {
-    let trimmed = op.trim();
-    let Some((ns, action)) = trimmed.split_once('.') else {
-        return Err(CliError::InvalidArgument(format!(
-            "operation '{op}' must be formatted as '<namespace>.<action>'"
-        )));
-    };
-    if ns.is_empty() || action.is_empty() {
-        return Err(CliError::InvalidArgument(format!(
-            "operation '{op}' must have non-empty namespace and action"
-        )));
-    }
-    let payload: Value = match raw_payload {
-        Some(raw) => serde_json::from_str(raw)
-            .map_err(|err| CliError::InvalidArgument(format!("invalid JSON payload: {err}")))?,
-        None => json!({}),
-    };
-    let target = ConnectionTarget::resolve(target_opts)?;
-    let response = target.client.control_ok(trimmed, payload).await?;
-    print_json(&response)
 }
 
 async fn load_bundle_archive(path: &Path) -> Result<(ExtensionManifest, String, Vec<u8>)> {

@@ -38,6 +38,18 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
     assert_eq!(parse_slash_command("/bots"), Some(SlashCommand::Bots));
     assert_eq!(parse_slash_command("/status"), Some(SlashCommand::Status));
     assert_eq!(parse_slash_command("/usage"), Some(SlashCommand::Usage));
+    assert_eq!(parse_slash_command("/context"), Some(SlashCommand::Context));
+    assert_eq!(
+        parse_slash_command("/compact"),
+        Some(SlashCommand::Compact(None))
+    );
+    assert_eq!(
+        parse_slash_command("/compact preserve file paths"),
+        Some(SlashCommand::Compact(Some(
+            "preserve file paths".to_owned()
+        )))
+    );
+    assert_eq!(parse_slash_command("/surface"), Some(SlashCommand::Surface));
     assert_eq!(
         parse_slash_command("/think"),
         Some(SlashCommand::Think(None))

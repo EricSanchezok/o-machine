@@ -1315,13 +1315,25 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     let gw = h.kernel.gateway();
     let mut mesh = mount_peer_control_mesh(gw).await?;
 
-    // 1. Public `control.list` exposes all 3 peer services plus built-in `ext` with action metadata & schemas.
+    // 1. Public `control.list` exposes kernel built-ins + all 3 peer services (and `scope: "extensions"` filters cleanly).
     let list_resp = control_on(gw, "tok-a", "control.list", json!({})).await;
     assert!(list_resp.ok, "{:?}", list_resp.payload);
     let services: Vec<ControlServiceSummary> =
         serde_json::from_value(list_resp.payload["services"].clone())?;
-    assert_eq!(services.len(), 4);
     assert!(services.iter().any(|s| s.namespace == "ext"));
+    assert!(services.iter().any(|s| s.namespace == "timeline"));
+    assert!(services.iter().any(|s| s.namespace == "token"));
+    let ext_only_resp = control_on(
+        gw,
+        "tok-a",
+        "control.list",
+        json!({ "scope": "extensions" }),
+    )
+    .await;
+    assert!(ext_only_resp.ok, "{:?}", ext_only_resp.payload);
+    let ext_only: Vec<ControlServiceSummary> =
+        serde_json::from_value(ext_only_resp.payload["services"].clone())?;
+    assert_eq!(ext_only.len(), 3);
     let beta_svc = services
         .iter()
         .find(|s| s.namespace == "beta")
@@ -1388,12 +1400,18 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     let echo_resp = call_echo.await?;
     assert!(echo_resp.ok && echo_resp.payload == json!({ "echoed": 42 }));
 
-    // 4. Disconnecting `gamma` removes it from `control.list` (alpha, beta, and built-in ext remain).
+    // 4. Disconnecting `gamma` removes it from `control.list` (`scope: "extensions"` now leaves alpha and beta).
     mesh.sess_c.disconnect();
-    let after_list = control_on(gw, "tok-a", "control.list", json!({})).await;
+    let after_list = control_on(
+        gw,
+        "tok-a",
+        "control.list",
+        json!({ "scope": "extensions" }),
+    )
+    .await;
     let remaining: Vec<ControlServiceSummary> =
         serde_json::from_value(after_list.payload["services"].clone())?;
-    assert_eq!(remaining.len(), 3);
+    assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().all(|s| s.namespace != "gamma"));
 
     mesh.sess_b.disconnect();

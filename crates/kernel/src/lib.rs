@@ -5,7 +5,7 @@
 //! Pure cloud-authoritative microkernel for O-Machine.
 //!
 //! Subdomains form a strict one-way acyclic dependency graph:
-//! `store` & `telemetry` & `oracle` <- `hook` & `signal` & `skill` <- `capability` <- `runtime` <- `bot` <- `gateway` <- `foreground` <- `kernel`.
+//! `store` & `telemetry` & `oracle` <- `hook` & `signal` & `skill` <- `capability` <- `runtime` <- `bot` <- `foreground` <- `gateway` <- `kernel`.
 
 mod builtins;
 mod cancel;

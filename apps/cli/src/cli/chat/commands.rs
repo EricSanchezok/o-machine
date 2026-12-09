@@ -24,6 +24,12 @@ pub enum SlashCommand {
     Status,
     /// `/usage` — prints cumulative usage & cost summary inline.
     Usage,
+    /// `/context` — prints live Foreground context token occupancy and compaction status inline.
+    Context,
+    /// `/compact [instructions]` — runs synchronous Turn-boundary compaction on Foreground.
+    Compact(Option<String>),
+    /// `/surface` — prints Foreground's active static `TurnSurface` summary inline.
+    Surface,
     /// `/think [on|off]` — toggles or explicitly sets live reasoning/monologue telemetry display.
     Think(Option<bool>),
     /// `/cancel` — sends `DataClientFrame::Cancel` (`AbortTurn`).
@@ -59,6 +65,11 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
         "/bots" => Some(SlashCommand::Bots),
         "/status" => Some(SlashCommand::Status),
         "/usage" => Some(SlashCommand::Usage),
+        "/context" => Some(SlashCommand::Context),
+        "/compact" => Some(SlashCommand::Compact(
+            (!rest.is_empty()).then(|| rest.to_owned()),
+        )),
+        "/surface" => Some(SlashCommand::Surface),
         "/think" => match rest.to_ascii_lowercase().as_str() {
             "" => Some(SlashCommand::Think(None)),
             "on" | "true" | "1" => Some(SlashCommand::Think(Some(true))),
@@ -82,6 +93,9 @@ Commands:
   /bots                  Show active specialist bots
   /status                Show live server status
   /usage                 Show token and cost summary
+  /context               Show Foreground context usage
+  /compact [focus]       Compact Foreground context
+  /surface               Show active Foreground surface
   /think [on|off]        Toggle live thinking stream
   /cancel                Cancel active turn (or Ctrl+C)
   /help                  Show this help

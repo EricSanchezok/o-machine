@@ -10,8 +10,12 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
+use kernel::store::{
+    AppendOutcome, EventSearchFilter, EventStore, NewEvent, PersistedChannelSummary, Timeline,
+    matches_event_search_filter,
+};
 use kernel::{Clock, KernelError, StoreErrorKind, SystemClock};
+use proto::SourceId;
 use proto::event::{Event, EventStream, expose_event_idempotency_key};
 
 use super::{read_lock, write_lock};
@@ -209,5 +213,62 @@ impl EventStore for InMemoryEventStore {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn search(
+        &self,
+        timeline: Timeline<'_>,
+        filter: &EventSearchFilter,
+    ) -> kernel::Result<Vec<Event>> {
+        if filter.limit == 0 || filter.before_id == Some(0) {
+            return Ok(Vec::new());
+        }
+        let state = read_lock(&self.state);
+        let slice = state.timeline_slice(timeline);
+        let end = match filter.before_id {
+            Some(bound) => slice.partition_point(|ev| ev.id < bound),
+            None => slice.len(),
+        };
+        let mut matched: Vec<Event> = slice[..end]
+            .iter()
+            .rev()
+            .filter(|ev| matches_event_search_filter(ev, filter))
+            .take(filter.limit)
+            .cloned()
+            .collect();
+        matched.reverse();
+        Ok(matched)
+    }
+
+    async fn list_channels(&self, limit: usize) -> kernel::Result<Vec<PersistedChannelSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let state = read_lock(&self.state);
+        let mut rows = Vec::with_capacity(state.channels.len());
+        for (raw_key, events) in &state.channels {
+            let Some(last) = events.last() else {
+                continue;
+            };
+            let source_id = SourceId::new(raw_key.as_str()).map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Serialization,
+                    format!("corrupt channel stream_key '{raw_key}': {err}"),
+                )
+            })?;
+            rows.push(PersistedChannelSummary {
+                source_id,
+                last_event_id: last.id,
+                last_event_at_ms: last.created_at,
+                event_count: u64::try_from(events.len()).unwrap_or(u64::MAX),
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.last_event_id
+                .cmp(&a.last_event_id)
+                .then_with(|| a.source_id.cmp(&b.source_id))
+        });
+        rows.truncate(limit);
+        Ok(rows)
     }
 }

@@ -125,7 +125,7 @@ pub fn resolve_companion_binary(
     }
 
     Err(CliError::InvalidArgument(format!(
-        "unknown command '{id}' (companion binary '{bin_name}' not found in '{}', alongside 'om', or on PATH). Run 'om ext list' to inspect installed extensions or 'om ext call <namespace>.<action>' for raw RPC.",
+        "unknown command '{id}' (companion binary '{bin_name}' not found in '{}', alongside 'om', or on PATH). Run 'om ext list' to inspect installed extensions or 'om control call <namespace>.<action>' for raw RPC.",
         layout.extension_cache_dir().display()
     )))
 }

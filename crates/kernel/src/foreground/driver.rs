@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use proto::Actor;
+use proto::SourceId;
 use proto::capability::CapabilityCall;
-use proto::event::{Event, EventKind, Part, StreamFrame};
+use proto::event::{Event, EventKind, Part, Source, StreamFrame};
 use proto::signal::Signal;
 
 use crate::bot::BotPool;
@@ -24,7 +25,6 @@ use crate::foreground::context::{
     ForegroundContextBuild, ForegroundItemsProjection, build_foreground_context,
     project_foreground_items,
 };
-use crate::gateway::{Gateway, pending_channel_key};
 use crate::hook::HookRegistry;
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
@@ -33,7 +33,9 @@ use crate::runtime::{
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
-use crate::store::{BlobStore, EventStore, NewEvent, StateStore, pin_event_blobs};
+use crate::store::{
+    BlobStore, EventStore, NewEvent, StateStore, pending_channel_key, pin_event_blobs,
+};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use serde_json::json;
 
@@ -52,6 +54,44 @@ impl Drop for ForegroundBusyGuard<'_> {
     }
 }
 
+/// RAII guard unregistering an active Foreground turn from [`ForegroundDataPlane`] on drop.
+pub(crate) struct ForegroundTurnGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl ForegroundTurnGuard {
+    pub(crate) fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl Drop for ForegroundTurnGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.on_drop.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Narrow Data Plane port consumed by [`ForegroundDriver`] so `foreground` stays strictly acyclic
+/// below `gateway`.
+pub(crate) trait ForegroundDataPlane: Send + Sync {
+    /// Registers the active Foreground turn's abort token and triggering sources.
+    fn register_foreground_turn(
+        &self,
+        turn_abort: CancelToken,
+        trigger_sources: Vec<Option<SourceId>>,
+    ) -> ForegroundTurnGuard;
+
+    /// Broadcasts one live `StreamFrame` to active Data sessions and `SignalBus`.
+    fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame);
+
+    /// Returns an `O(1)` snapshot of currently connected Data Plane channel sources.
+    fn active_sources(&self) -> Arc<[Source]>;
+}
+
 pub(crate) struct ForegroundDriverInit {
     pub(crate) live_config: Arc<LiveConfig>,
     pub(crate) hooks: Arc<HookRegistry>,
@@ -59,7 +99,7 @@ pub(crate) struct ForegroundDriverInit {
     pub(crate) inbox: Arc<PriorityInbox>,
     pub(crate) tape_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) compactor: Arc<ForegroundCompactor>,
-    pub(crate) gateway: Arc<Gateway>,
+    pub(crate) data_plane: Arc<dyn ForegroundDataPlane>,
     pub(crate) bots: Arc<BotPool>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
     pub(crate) skills: Arc<SkillRegistry>,
@@ -82,7 +122,7 @@ pub(crate) struct ForegroundDriver {
     inbox: Arc<PriorityInbox>,
     tape_lock: Arc<tokio::sync::Mutex<()>>,
     compactor: Arc<ForegroundCompactor>,
-    gateway: Arc<Gateway>,
+    data_plane: Arc<dyn ForegroundDataPlane>,
     bots: Arc<BotPool>,
     capabilities: Arc<CapabilityRegistry>,
     skills: Arc<SkillRegistry>,
@@ -108,7 +148,7 @@ impl ForegroundDriver {
             inbox: init.inbox,
             tape_lock: init.tape_lock,
             compactor: init.compactor,
-            gateway: init.gateway,
+            data_plane: init.data_plane,
             bots: init.bots,
             capabilities: init.capabilities,
             skills: init.skills,
@@ -138,7 +178,7 @@ impl ForegroundDriver {
             .map(|env| env.source.as_ref().map(|s| s.id.clone()))
             .collect();
         let _foreground_abort_guard = self
-            .gateway
+            .data_plane
             .register_foreground_turn(turn_abort.clone(), trigger_sources);
 
         let cfg = self.live_config.snapshot();
@@ -155,7 +195,7 @@ impl ForegroundDriver {
         };
         match turn_result {
             Ok((TurnOutcome::Completed { final_event }, last_used_tokens, max_context_tokens)) => {
-                self.gateway.broadcast_stream(
+                self.data_plane.broadcast_stream(
                     turn_id,
                     &StreamFrame::End {
                         event_id: Some(final_event.id),
@@ -173,7 +213,7 @@ impl ForegroundDriver {
             }
             Ok((TurnOutcome::Aborted { partial_event }, _, _)) => {
                 let final_event_id = partial_event.as_ref().map(|e| e.id);
-                self.gateway.broadcast_stream(
+                self.data_plane.broadcast_stream(
                     turn_id,
                     &StreamFrame::End {
                         event_id: final_event_id,
@@ -188,7 +228,7 @@ impl ForegroundDriver {
                 Ok(partial_event)
             }
             Err(KernelError::Cancelled) => {
-                self.gateway
+                self.data_plane
                     .broadcast_stream(turn_id, &StreamFrame::End { event_id: None });
                 self.signals.publish(Signal::TurnFinished {
                     actor: Actor::Foreground,
@@ -199,7 +239,7 @@ impl ForegroundDriver {
                 Ok(None)
             }
             Err(err) => {
-                self.gateway.broadcast_stream(
+                self.data_plane.broadcast_stream(
                     turn_id,
                     &StreamFrame::Error {
                         code: err.code().to_owned(),
@@ -207,7 +247,7 @@ impl ForegroundDriver {
                         retryable: err.is_retryable(),
                     },
                 );
-                self.gateway
+                self.data_plane
                     .broadcast_stream(turn_id, &StreamFrame::End { event_id: None });
                 Err(err)
             }
@@ -248,7 +288,7 @@ impl ForegroundDriver {
             self.oracle.as_ref(),
             cfg,
         );
-        let active_sources = self.gateway.active_sources();
+        let active_sources = self.data_plane.active_sources();
         let bots_roster = self.bots.roster_snapshot();
         let media_cache_ttl_ms = i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX);
 
@@ -362,12 +402,12 @@ impl TurnHost for ForegroundTurnHost<'_> {
         match delta {
             InferDelta::Text(t) if !t.is_empty() => {
                 self.driver
-                    .gateway
+                    .data_plane
                     .broadcast_stream(self.turn_id, &StreamFrame::Text { text: t.to_owned() });
             }
             InferDelta::Reasoning(r) if !r.is_empty() => {
                 self.driver
-                    .gateway
+                    .data_plane
                     .broadcast_stream(self.turn_id, &StreamFrame::Reasoning { text: r.to_owned() });
             }
             InferDelta::Text(_) | InferDelta::Reasoning(_) => {}
@@ -376,7 +416,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
 
     fn on_capability_calls(&self, calls: &[CapabilityCall]) {
         for call in calls {
-            self.driver.gateway.broadcast_stream(
+            self.driver.data_plane.broadcast_stream(
                 self.turn_id,
                 &StreamFrame::CapabilityCall {
                     call_id: call.call_id.clone(),
@@ -388,7 +428,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
     }
 
     fn on_capability_result(&self, call_id: &str, name: &str, parts: &[Part], is_error: bool) {
-        self.driver.gateway.broadcast_stream(
+        self.driver.data_plane.broadcast_stream(
             self.turn_id,
             &StreamFrame::CapabilityResult {
                 call_id: call_id.to_owned(),
@@ -446,7 +486,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
             .await
         {
             Ok(Some((compaction, remaining))) => {
-                let active_sources = self.driver.gateway.active_sources();
+                let active_sources = self.driver.data_plane.active_sources();
                 let bots_roster = self.driver.bots.roster_snapshot();
                 ctx.items = project_foreground_items(ForegroundItemsProjection {
                     compaction: Some(&compaction),
