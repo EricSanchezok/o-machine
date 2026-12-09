@@ -317,7 +317,11 @@ fn embodied_registration_declares_metadata_and_control_interface()
     // `--no-control-namespace` registers zero control services while preserving `<source-suffix>.*` signals.
     let no_ctrl =
         EmbodiedManager::registration(Source::new(SourceId::new("ext:embodied-lab")?, "ext"), None);
-    assert!(no_ctrl.control_services.is_empty());
+    assert!(
+        no_ctrl.control_services.is_empty(),
+        "expected no control services when --no-control-namespace is set, got {:?}",
+        no_ctrl.control_services
+    );
     assert_eq!(no_ctrl.signal_specs.len(), 7);
     assert!(
         no_ctrl

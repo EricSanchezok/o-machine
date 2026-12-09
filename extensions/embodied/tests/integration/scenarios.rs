@@ -3365,7 +3365,11 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             action_mode: None,
         })
         .await?;
-    assert!(chunk_only.cerebellums.is_empty());
+    assert!(
+        chunk_only.cerebellums.is_empty(),
+        "expected no ActionChunk cerebellums, got {:?}",
+        chunk_only.cerebellums
+    );
 
     // 4. `body.upsert` -> `body.patch` -> `body.sense(include_media=true)` -> Spec 0026 `blob.presign`!
     harness
@@ -3440,7 +3444,11 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             bot_id: None,
         })
         .await?;
-    assert!(offline_bodies.bodies.is_empty());
+    assert!(
+        offline_bodies.bodies.is_empty(),
+        "expected no offline bodies, got {:?}",
+        offline_bodies.bodies
+    );
 
     let sense = harness
         .admin
