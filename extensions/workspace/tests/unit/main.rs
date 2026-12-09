@@ -891,6 +891,9 @@ fn workspace_cli_renders_status_card_mounts_and_sync_warnings() {
             note: "Linux Landlock LSM active".to_owned(),
         },
         mirror_profile: MirrorProfile::Global,
+        config_revision: 3,
+        reap_on_bot_close: true,
+        limits: WorkspaceLimits::default(),
         spool_dir: "/var/tmp/om-spool".to_owned(),
         skills_dir: Some("/var/lib/om-workspace/skills".to_owned()),
         synced_root_sha256: Some("sha256:5be7d7e5d71aeb0095ed9ba1bc59".to_owned()),
@@ -902,6 +905,15 @@ fn workspace_cli_renders_status_card_mounts_and_sync_warnings() {
             root: "/workspace".to_owned(),
             running_procs: 1,
             exited_procs: 3,
+            probe: Some(om_ext_workspace::WorkspaceMountProbe {
+                root_name: "workspace".to_owned(),
+                shell: "/bin/bash".to_owned(),
+                is_git_repo: true,
+                project_tags: vec!["git".to_owned(), "rust".to_owned()],
+                guidance_files: vec!["AGENTS.md".to_owned()],
+                manifests: vec!["Cargo.toml".to_owned()],
+                available_tools: vec!["rg".to_owned(), "git".to_owned(), "cargo".to_owned()],
+            }),
         }],
         running_procs: 1,
         exited_procs: 3,
@@ -911,12 +923,15 @@ fn workspace_cli_renders_status_card_mounts_and_sync_warnings() {
     assert!(styled.contains("linux_landlock"));
     assert!(styled.contains("transient timeout"));
     assert!(styled.contains("/workspace"));
+    assert!(styled.contains("/bin/bash"));
+    assert!(styled.contains("Config Rev"));
 
     let plain = render_workspace_status(&report, ColorMode::Plain, Some(120));
     assert!(!plain.contains("\x1b["));
     assert!(!plain.contains('╭'));
     assert!(plain.contains("transient timeout"));
     assert!(plain.contains("/workspace"));
+    assert!(plain.contains("rg git cargo"));
 }
 
 #[cfg(feature = "client")]
@@ -1006,6 +1021,197 @@ fn workspace_cli_renders_procs_and_kill_across_widths_and_plain_mode() -> TestRe
 }
 
 #[test]
+fn workspace_manifest_declares_valid_permissions_signals_and_hot_config() -> TestResult {
+    let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    assert_eq!(manifest.extension.id.as_str(), "workspace");
+    assert!(manifest.permissions.control_provide.contains("workspace"));
+    assert!(manifest.permissions.signal_emit.contains("workspace"));
+    assert_eq!(manifest.config.reload, proto::ConfigReloadMode::Hot);
+    assert_eq!(
+        manifest.config.test_action.as_deref(),
+        Some("workspace.test_config")
+    );
+    assert_eq!(manifest.config.fields.len(), 9);
+    Ok(())
+}
+
+#[test]
+fn workspace_runtime_config_parses_snapshots_and_rejects_invalid_bounds() -> TestResult {
+    use om_ext_workspace::{
+        CONFIG_KEY_ALLOW_SKILL_WRITE, CONFIG_KEY_DEFAULT_YIELD_MS, CONFIG_KEY_EXITED_TTL_SECS,
+        CONFIG_KEY_MAX_CONCURRENT_PROCS, CONFIG_KEY_MAX_PROC_LIFETIME_SECS, CONFIG_KEY_MIRROR_MODE,
+        CONFIG_KEY_SANDBOX_MODE, MirrorMode, WorkspaceRuntimeConfig,
+    };
+    use proto::ExtensionConfigSnapshot;
+
+    let fallback = WorkspaceRuntimeConfig::default();
+    let empty_snap = ExtensionConfigSnapshot::default();
+    assert_eq!(
+        WorkspaceRuntimeConfig::from_snapshot(&empty_snap, &fallback)?,
+        fallback
+    );
+
+    let mut snap = ExtensionConfigSnapshot::default();
+    snap.revision = 2;
+    snap.values
+        .insert(CONFIG_KEY_MIRROR_MODE.to_owned(), serde_json::json!("cn"));
+    snap.values.insert(
+        CONFIG_KEY_SANDBOX_MODE.to_owned(),
+        serde_json::json!("none"),
+    );
+    snap.values.insert(
+        CONFIG_KEY_ALLOW_SKILL_WRITE.to_owned(),
+        serde_json::json!(false),
+    );
+    snap.values.insert(
+        CONFIG_KEY_DEFAULT_YIELD_MS.to_owned(),
+        serde_json::json!(5000),
+    );
+    snap.values.insert(
+        CONFIG_KEY_MAX_CONCURRENT_PROCS.to_owned(),
+        serde_json::json!(8),
+    );
+    snap.values.insert(
+        CONFIG_KEY_MAX_PROC_LIFETIME_SECS.to_owned(),
+        serde_json::json!(0),
+    );
+    snap.values
+        .insert(CONFIG_KEY_EXITED_TTL_SECS.to_owned(), serde_json::json!(0));
+
+    let parsed = WorkspaceRuntimeConfig::from_snapshot(&snap, &fallback)?;
+    assert_eq!(parsed.mirror_mode, MirrorMode::Cn);
+    assert_eq!(parsed.sandbox_mode, SandboxMode::None);
+    assert!(!parsed.allow_skill_write);
+    assert_eq!(parsed.default_yield_ms, 5000);
+    assert_eq!(parsed.max_concurrent_procs, 8);
+    assert_eq!(parsed.max_proc_lifetime_secs, None);
+    assert_eq!(parsed.exited_ttl_secs, None);
+
+    let mut bad = ExtensionConfigSnapshot::default();
+    bad.revision = 3;
+    bad.values.insert(
+        CONFIG_KEY_DEFAULT_YIELD_MS.to_owned(),
+        serde_json::json!(10),
+    );
+    assert!(WorkspaceRuntimeConfig::from_snapshot(&bad, &fallback).is_err());
+    Ok(())
+}
+
+#[test]
+fn spool_readonly_logs_preserve_bot_cursor_and_fallback_to_disk() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let log_path = tmp.path().join("p1.log");
+    // Tiny 4 KiB RAM ring so earlier lines spill strictly to disk while later lines remain in RAM.
+    let spool = OutputSpool::new(SpoolConfig {
+        ram_ring_bytes: 4 * 1024,
+        head_preview_bytes: 1024,
+        spool_path: Some(log_path.clone()),
+        max_spool_file_bytes: 1024 * 1024,
+    });
+
+    let mut full = Vec::new();
+    for i in 0..200 {
+        let line = format!("line-{i:04}-中文输出-abcdefghijklmnopqrstuvwxyz\n");
+        let cleaned = spool.push_folded(line.as_bytes());
+        full.extend_from_slice(&cleaned);
+    }
+    std::fs::write(&log_path, &full)?;
+
+    // Read tail and offset=0 via non-destructive operator APIs.
+    let tail = spool.read_tail_readonly(512);
+    assert!(tail.text.contains("line-0199-中文输出"));
+    assert_eq!(tail.next_offset, u64::try_from(full.len())?);
+    assert!(!tail.has_more);
+
+    let from_start = spool.read_from_offset_readonly(0, 256);
+    assert_eq!(from_start.start_offset, 0);
+    assert!(from_start.text.starts_with("line-0000-中文输出"));
+    assert!(from_start.has_more);
+    assert_eq!(from_start.skipped_bytes, 0);
+
+    // Crucial invariant: the Bot's own incremental cursor was never advanced by readonly calls.
+    assert!(spool.has_unread());
+    let bot_slice = spool.read_incremental(256);
+    assert!(
+        !bot_slice.text.is_empty(),
+        "Bot incremental cursor must remain untouched by readonly log reads"
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_dir_fs_list_and_read_enforce_confinement_and_binary_detection() -> TestResult {
+    use om_ext_workspace::WorkspaceFsEntryKind;
+
+    let tmp = tempfile::tempdir()?;
+    let ws_root = tmp.path().join("ws");
+    std::fs::create_dir_all(ws_root.join("src/nested"))?;
+    std::fs::write(ws_root.join(".hidden"), "secret-dot")?;
+    std::fs::write(ws_root.join("README.md"), "Hello 世界\nLine 2\n")?;
+    std::fs::write(ws_root.join("src/main.rs"), "fn main() {}\n")?;
+    std::fs::write(ws_root.join("src/nested/deep.txt"), "deep")?;
+    // Valid PNG magic header + NUL bytes.
+    std::fs::write(
+        ws_root.join("chart.png"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01],
+    )?;
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "outside-secret")?;
+        std::os::unix::fs::symlink(&outside, ws_root.join("escape_link"))?;
+    }
+
+    let dir = WorkspaceDir::open(&ws_root)?;
+
+    // Non-recursive default excludes hidden files and lists dirs before files.
+    let (listed_path, entries, truncated) = dir.list_entries(None, false, None, false, None)?;
+    assert_eq!(listed_path, ".");
+    assert!(!truncated);
+    assert_eq!(entries[0].kind, WorkspaceFsEntryKind::Dir);
+    assert_eq!(entries[0].path, "src");
+    assert!(!entries.iter().any(|e| e.name == ".hidden"));
+    #[cfg(unix)]
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "escape_link" && e.kind == WorkspaceFsEntryKind::Symlink)
+    );
+
+    // Recursive with include_hidden sees nested files and dotfile.
+    let (_, rec_entries, _) = dir.list_entries(None, true, Some(3), true, Some(50))?;
+    assert!(rec_entries.iter().any(|e| e.path == ".hidden"));
+    assert!(rec_entries.iter().any(|e| e.path == "src/nested/deep.txt"));
+
+    // Text slice pagination respects UTF-8 boundaries cleanly.
+    let page1 = dir.read_file_slice("README.md", 0, 8)?;
+    assert!(!page1.is_binary);
+    assert!(page1.truncated);
+    let content1 = page1.content.as_deref().unwrap_or("");
+    assert_eq!(content1, "Hello ");
+    let page2 = dir.read_file_slice("README.md", u64::try_from(page1.bytes_read)?, 64)?;
+    assert!(!page2.truncated);
+    assert_eq!(page2.content.as_deref(), Some("世界\nLine 2\n"));
+
+    // Binary file returns is_binary = true and omits content.
+    let bin = dir.read_file_slice("chart.png", 0, 64)?;
+    assert!(bin.is_binary);
+    assert!(bin.content.is_none());
+    assert_eq!(bin.mime, "image/png");
+
+    // Path traversal is strictly rejected.
+    assert!(
+        dir.list_entries(Some("../"), false, None, false, None)
+            .is_err()
+    );
+    assert!(dir.read_file_slice("../outside.txt", 0, 64).is_err());
+    #[cfg(unix)]
+    assert!(dir.read_file_slice("escape_link", 0, 64).is_err());
+    Ok(())
+}
+
+#[test]
 fn workspace_manager_validates_control_namespace_and_supports_capability_only_mode() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let ws = tmp.path().join("ws");
@@ -1045,6 +1251,131 @@ fn workspace_manager_validates_control_namespace_and_supports_capability_only_mo
         );
     }
     Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_cli_renders_proc_detail_and_input_views() {
+    use host::theme::ColorMode;
+    use om_ext_workspace::cli::ui::{render_workspace_proc_detail, render_workspace_proc_input};
+    use om_ext_workspace::{
+        ProcessState, ProcessSummary, WorkspaceProcDetail, WorkspaceProcInputResponse,
+    };
+    use proto::Actor;
+
+    let summary = ProcessSummary {
+        group: "ws".to_owned(),
+        proc_id: "p7".to_owned(),
+        owner: Actor::Foreground,
+        pid: Some(4242),
+        command: "cargo test".to_owned(),
+        cwd: ".".to_owned(),
+        state: ProcessState::Running,
+        exit_code: None,
+        signal: None,
+        oom_killed: false,
+        elapsed_ms: 1_500,
+        silent_for_ms: 200,
+        total_output_bytes: 2048,
+        dropped_bytes: 0,
+        stdin_open: true,
+        spool_path: Some("/var/tmp/om-spool/ws/logs/p7.log".to_owned()),
+    };
+    let detail = WorkspaceProcDetail {
+        summary: summary.clone(),
+        full_command: "cargo test --workspace --all-features".to_owned(),
+        started_at_ms: 1_700_000_000_000,
+        finished_at_ms: None,
+        tail_preview: "running 12 tests\ntest ok\n".to_owned(),
+        tail_start_offset: 1024,
+        tail_truncated_before: 1024,
+    };
+    let rendered_detail = render_workspace_proc_detail(&detail, ColorMode::Plain, Some(100));
+    assert!(rendered_detail.contains("cargo test --workspace --all-features"));
+    assert!(rendered_detail.contains("1.0 KiB earlier"));
+    assert!(rendered_detail.contains("test ok"));
+
+    let input_msg = render_workspace_proc_input(
+        &WorkspaceProcInputResponse {
+            proc: summary,
+            bytes_written: 6,
+            stdin_closed: true,
+        },
+        ColorMode::Plain,
+    );
+    assert!(input_msg.contains("6 B") && input_msg.contains("stdin closed"));
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_cli_renders_fs_list_read_and_export_views() {
+    use host::theme::ColorMode;
+    use om_ext_workspace::cli::ui::{
+        render_workspace_fs_export, render_workspace_fs_list, render_workspace_fs_read,
+    };
+    use om_ext_workspace::{
+        WorkspaceFsEntry, WorkspaceFsEntryKind, WorkspaceFsExportBlobResponse,
+        WorkspaceFsListResponse, WorkspaceFsReadResponse,
+    };
+
+    let ls_out = render_workspace_fs_list(
+        &WorkspaceFsListResponse {
+            group: "ws".to_owned(),
+            path: ".".to_owned(),
+            entries: vec![
+                WorkspaceFsEntry {
+                    path: "src".to_owned(),
+                    name: "src".to_owned(),
+                    kind: WorkspaceFsEntryKind::Dir,
+                    size_bytes: 0,
+                    modified_ms: None,
+                    executable: false,
+                },
+                WorkspaceFsEntry {
+                    path: "run.sh".to_owned(),
+                    name: "run.sh".to_owned(),
+                    kind: WorkspaceFsEntryKind::File,
+                    size_bytes: 128,
+                    modified_ms: None,
+                    executable: true,
+                },
+            ],
+            truncated: true,
+        },
+        ColorMode::Enabled,
+        Some(80),
+    );
+    assert!(ls_out.contains("src/") && ls_out.contains("file*") && ls_out.contains("truncated"));
+
+    let bin_read = render_workspace_fs_read(
+        &WorkspaceFsReadResponse {
+            group: "ws".to_owned(),
+            path: "plot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size_bytes: 4096,
+            offset_bytes: 0,
+            bytes_read: 0,
+            is_binary: true,
+            truncated: false,
+            content: None,
+        },
+        ColorMode::Plain,
+    );
+    assert!(bin_read.contains("Binary file detected") && bin_read.contains("om workspace export"));
+
+    let exp = render_workspace_fs_export(
+        &WorkspaceFsExportBlobResponse {
+            group: "ws".to_owned(),
+            blob_id: "sha256:abcd".to_owned(),
+            path: "plot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            name: Some("plot.png".to_owned()),
+            size_bytes: 4096,
+        },
+        Some("/tmp/plot.png"),
+        ColorMode::Plain,
+    );
+    assert!(exp.contains("sha256:abcd") && exp.contains("/tmp/plot.png"));
 }
 
 #[cfg(feature = "client")]

@@ -12,6 +12,7 @@
 //!   `workspace.*` Control Plane RPCs.
 //! - `om-workspace` (`client` feature): companion CLI automatically dispatched by `om workspace ...`.
 
+pub mod config;
 pub mod contract;
 pub mod env;
 
@@ -48,16 +49,33 @@ pub use blob_bridge::{
 };
 #[cfg(feature = "client")]
 pub use client::WorkspaceControlClient;
+pub use config::{
+    MAX_CONFIG_CONCURRENT_PROCS, MAX_CONFIG_EXITED_RETAINED, MAX_CONFIG_TTL_SECS,
+    MAX_DEFAULT_YIELD_MS, MIN_DEFAULT_YIELD_MS, WorkspaceRuntimeConfig,
+};
 pub use contract::{
-    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_EXITED_TTL_SECS,
-    DEFAULT_INLINE_OUTPUT_BYTES, DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED,
-    DEFAULT_MAX_SPOOL_FILE_BYTES, DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROGRESS_HEARTBEAT_MS,
+    CONFIG_KEY_ALLOW_SKILL_WRITE, CONFIG_KEY_DEFAULT_YIELD_MS, CONFIG_KEY_EXITED_TTL_SECS,
+    CONFIG_KEY_MAX_CONCURRENT_PROCS, CONFIG_KEY_MAX_EXITED_RETAINED,
+    CONFIG_KEY_MAX_PROC_LIFETIME_SECS, CONFIG_KEY_MIRROR_MODE, CONFIG_KEY_REAP_ON_BOT_CLOSE,
+    CONFIG_KEY_SANDBOX_MODE, CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ,
+    CONTROL_KILL, CONTROL_PROC_GET, CONTROL_PROC_INPUT, CONTROL_PROC_LOGS, CONTROL_PROCS,
+    CONTROL_STATUS, CONTROL_TEST_CONFIG, DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_EXITED_TTL_SECS,
+    DEFAULT_FS_LIST_LIMIT, DEFAULT_INLINE_OUTPUT_BYTES, DEFAULT_KILL_GRACE_MS,
+    DEFAULT_MAX_EXITED_RETAINED, DEFAULT_MAX_SPOOL_FILE_BYTES, DEFAULT_PIPE_DRAIN_GRACE_MS,
+    DEFAULT_PROC_DETAIL_TAIL_BYTES, DEFAULT_PROC_LOGS_TAIL_BYTES, DEFAULT_PROGRESS_HEARTBEAT_MS,
     DEFAULT_RAM_RING_BYTES, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP,
-    DEFAULT_YIELD_MS, MirrorMode, MirrorProfile, ProcessCounts, ProcessState, ProcessSummary,
-    Result, SandboxLevel, SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
-    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig, WorkspaceError,
-    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount,
-    WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    DEFAULT_YIELD_MS, MAX_CLIENT_READ_BYTES, MAX_FS_LIST_DEPTH, MAX_FS_LIST_LIMIT,
+    MAX_PROC_LOGS_WAIT_MS, MirrorMode, MirrorProfile, ProcessCounts, ProcessState, ProcessSummary,
+    Result, SIGNAL_PROC_EXITED, SIGNAL_PROC_STARTED, SIGNAL_SKILLS_SYNCED, SandboxLevel,
+    SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC,
+    TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig, WorkspaceConfigTestReport, WorkspaceError,
+    WorkspaceFsEntry, WorkspaceFsEntryKind, WorkspaceFsExportBlobRequest,
+    WorkspaceFsExportBlobResponse, WorkspaceFsListRequest, WorkspaceFsListResponse,
+    WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceHealthCheck, WorkspaceKillReport,
+    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount, WorkspaceMountProbe,
+    WorkspaceMountStatus, WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
+    WorkspaceProcInputResponse, WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 #[cfg(feature = "host")]
 pub use handler::WorkspaceManager;
@@ -66,7 +84,7 @@ pub use network::{
     CHINA_MIRROR_ENV_DEFAULTS, apply_mirror_defaults, resolve_mirror_profile, select_mirror_profile,
 };
 #[cfg(feature = "host")]
-pub use path::{CollectedWorkspaceFile, WorkspaceDir};
+pub use path::{CollectedWorkspaceFile, WorkspaceDir, WorkspaceFileSlice};
 #[cfg(feature = "host")]
 pub use probe::{WorkspaceProbe, probe_workspace};
 #[cfg(feature = "host")]
@@ -81,4 +99,7 @@ pub use skill_tools::{
     delete_skill, install_skill,
 };
 #[cfg(feature = "host")]
-pub use spool::{CrFolder, IncrementalOutputSlice, InlineOutputSnapshot, OutputSpool, SpoolConfig};
+pub use spool::{
+    CrFolder, IncrementalOutputSlice, InlineOutputSnapshot, OutputSpool, ReadonlyLogSlice,
+    SpoolConfig,
+};
