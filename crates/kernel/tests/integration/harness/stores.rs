@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use kernel::store::{
     AppendOutcome, BlobMeta, BlobStore, BlobWriter, BotAnchor, BotCursor, BotPage, BotQuery,
-    BotRecord, BotStatus, BotStore, BotSummary, EventStore, NewEvent, StateStore, Timeline,
+    BotRecord, BotStatus, BotStore, BotSummary, EventSearchFilter, EventStore, NewEvent,
+    PersistedChannelSummary, StateStore, Timeline, matches_event_search_filter,
 };
 use kernel::telemetry::{
     MetricsPoint, Telemetry, TelemetryEntry, TelemetryPruneReport, TraceRecord, Usage, UsageRecord,
@@ -21,7 +22,7 @@ use kernel::telemetry::{
 };
 use kernel::{Clock, KernelError, StoreErrorKind};
 use proto::event::{BlobData, Event, EventKind, EventStream, Part};
-use proto::{BlobId, BotId, Bytes, Value};
+use proto::{BlobId, BotId, Bytes, SourceId, Value};
 
 struct StoredBlob {
     data: BlobData,
@@ -549,6 +550,68 @@ impl EventStore for TestEventStore {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn search(
+        &self,
+        timeline: Timeline<'_>,
+        filter: &EventSearchFilter,
+    ) -> kernel::Result<Vec<Event>> {
+        if filter.limit == 0 || filter.before_id == Some(0) {
+            return Ok(Vec::new());
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matched: Vec<Event> = state
+            .events
+            .iter()
+            .rev()
+            .filter(|ev| timeline.matches(&ev.stream) && matches_event_search_filter(ev, filter))
+            .take(filter.limit)
+            .cloned()
+            .collect();
+        matched.reverse();
+        Ok(matched)
+    }
+
+    async fn list_channels(&self, limit: usize) -> kernel::Result<Vec<PersistedChannelSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut by_channel: BTreeMap<SourceId, PersistedChannelSummary> = BTreeMap::new();
+        for ev in &state.events {
+            if let EventStream::Channel(ref sid) = ev.stream {
+                by_channel
+                    .entry(sid.clone())
+                    .and_modify(|row| {
+                        row.event_count = row.event_count.saturating_add(1);
+                        if ev.id >= row.last_event_id {
+                            row.last_event_id = ev.id;
+                            row.last_event_at_ms = ev.created_at;
+                        }
+                    })
+                    .or_insert_with(|| PersistedChannelSummary {
+                        source_id: sid.clone(),
+                        last_event_id: ev.id,
+                        last_event_at_ms: ev.created_at,
+                        event_count: 1,
+                    });
+            }
+        }
+        let mut rows: Vec<PersistedChannelSummary> = by_channel.into_values().collect();
+        rows.sort_by(|a, b| {
+            b.last_event_id
+                .cmp(&a.last_event_id)
+                .then_with(|| a.source_id.cmp(&b.source_id))
+        });
+        rows.truncate(limit);
+        Ok(rows)
     }
 }
 

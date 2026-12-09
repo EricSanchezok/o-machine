@@ -90,7 +90,7 @@ fn cli_parser_enforces_conflicts_aliases_and_external_dispatch() -> TestResult {
             "Studio",
             "--clear-name",
         ][..],
-        &["om", "events", "--since", "1", "--before", "10"][..],
+        &["om", "events", "list", "--since", "1", "--before", "10"][..],
         &[
             "om",
             "bot",
@@ -299,5 +299,130 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "ident
     assert!(card.contains("HTTPS_PROXY"));
     assert!(card.contains("Risk Notice"));
     assert!(card.contains("HIGH PRIVILEGE"));
+    Ok(())
+}
+
+const CORE_SURFACE_CLI_CASES: &[&[&str]] = &[
+    &["om", "token", "whoami"],
+    &[
+        "om",
+        "control",
+        "list",
+        "--scope",
+        "kernel",
+        "--namespace",
+        "timeline",
+    ],
+    &["om", "control", "inspect", "timeline"],
+    &["om", "control", "call", "status"],
+    &[
+        "om",
+        "control",
+        "call",
+        "timeline.context",
+        r#"{"timeline":"foreground"}"#,
+    ],
+    &[
+        "om",
+        "blob",
+        "upload",
+        "note.txt",
+        "--mime",
+        "text/plain",
+        "--name",
+        "n.txt",
+    ],
+    &[
+        "om",
+        "blob",
+        "presign",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--ttl-secs",
+        "60",
+        "--attachment",
+    ],
+    &[
+        "om",
+        "events",
+        "list",
+        "--timeline",
+        "foreground",
+        "--limit",
+        "10",
+    ],
+    &[
+        "om",
+        "events",
+        "get",
+        "42",
+        "--timeline",
+        "foreground",
+        "--around",
+        "3",
+    ],
+    &[
+        "om",
+        "events",
+        "search",
+        "deploy",
+        "--kind",
+        "user",
+        "--kind",
+        "assistant",
+        "--limit",
+        "20",
+    ],
+    &[
+        "om",
+        "timeline",
+        "context",
+        "--timeline",
+        "foreground",
+        "--summary",
+    ],
+    &[
+        "om",
+        "timeline",
+        "compact",
+        "--timeline",
+        "foreground",
+        "--keep-recent",
+        "2",
+        "--instructions",
+        "keep paths",
+    ],
+    &[
+        "om",
+        "timeline",
+        "surface",
+        "--timeline",
+        "foreground",
+        "--prompt",
+    ],
+    &["om", "timeline", "channels", "--limit", "50"],
+    &["om", "host", "doctor"],
+    &["om", "state", "get", "demo:key"],
+    &["om", "state", "set", "demo:key", r#"{"ok":true}"#],
+    &["om", "state", "delete", "demo:key"],
+    &["om", "state", "scan", "--prefix", "demo:", "--limit", "20"],
+    &["om", "trace", "list", "--kind", "oracle.", "--limit", "15"],
+    &["om", "hook", "list"],
+];
+
+#[test]
+fn cli_parser_covers_client_ready_core_surface_and_rejects_removed_ext_call() -> TestResult {
+    for argv in CORE_SURFACE_CLI_CASES {
+        let parsed = Cli::try_parse_from(*argv)?;
+        assert!(
+            !matches!(parsed.command, Command::External(_)),
+            "expected built-in subcommand, got External for {argv:?}"
+        );
+    }
+
+    // Single-track cleanup: `om ext call` was removed in favor of `om control call`.
+    assert!(
+        Cli::try_parse_from(["om", "ext", "call", "mcp.list"]).is_err(),
+        "removed `om ext call` must be rejected"
+    );
     Ok(())
 }

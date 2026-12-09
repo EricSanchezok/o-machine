@@ -2,10 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `timeline.{submit,cancel}` and `event.{list,append}` domain sub-client.
+//! `timeline.{submit,cancel,context,compact,surface,channels}` and
+//! `event.{list,get,search,append}` domain sub-client.
 
 use proto::control::{
-    EventAppendReceipt, EventAppendRequest, EventPage, TimelineSubmitReceipt, TimelineSubmitRequest,
+    ChannelLedgerSummary, EventAppendReceipt, EventAppendRequest, EventGetRequest,
+    EventGetResponse, EventPage, EventSearchPage, EventSearchRequest, TimelineCompactReceipt,
+    TimelineCompactRequest, TimelineContextSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
+    TimelineSurfaceSnapshot,
 };
 use proto::{SourceId, Value};
 use serde_json::{Map, json};
@@ -80,5 +84,72 @@ impl TimelineApi<'_> {
         }
         let payload = self.0.control_ok("event.list", Value::Object(req)).await?;
         decode_value("event.list", payload)
+    }
+
+    /// Inspects read-only context token occupancy and compaction state (`"timeline.context"`).
+    pub async fn context(
+        &self,
+        timeline: &str,
+        include_summary: bool,
+    ) -> Result<TimelineContextSnapshot> {
+        let payload = self
+            .0
+            .control_ok(
+                "timeline.context",
+                json!({ "timeline": timeline, "include_summary": include_summary }),
+            )
+            .await?;
+        decode_value("timeline.context", payload)
+    }
+
+    /// Runs Turn-boundary manual compaction on `"foreground"` or an idle `"bot:<id>"`
+    /// (`"timeline.compact"`).
+    pub async fn compact(&self, req: &TimelineCompactRequest) -> Result<TimelineCompactReceipt> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize TimelineCompactRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("timeline.compact", body).await?;
+        decode_value("timeline.compact", payload)
+    }
+
+    /// Inspects an actor's assembled static `TurnSurface` (`"timeline.surface"`).
+    pub async fn surface(
+        &self,
+        timeline: &str,
+        include_prompt: bool,
+    ) -> Result<TimelineSurfaceSnapshot> {
+        let payload = self
+            .0
+            .control_ok(
+                "timeline.surface",
+                json!({ "timeline": timeline, "include_prompt": include_prompt }),
+            )
+            .await?;
+        decode_value("timeline.surface", payload)
+    }
+
+    /// Lists merged persisted and online external Channel ledgers (`"timeline.channels"`).
+    pub async fn channels(&self, limit: Option<usize>) -> Result<Vec<ChannelLedgerSummary>> {
+        let body = limit.map_or_else(|| json!({}), |n| json!({ "limit": n }));
+        let payload = self.0.control_ok("timeline.channels", body).await?;
+        decode_field("timeline.channels", payload, "channels")
+    }
+
+    /// Fetches one exact event by ID with an optional symmetric neighborhood (`"event.get"`).
+    pub async fn event_get(&self, req: &EventGetRequest) -> Result<EventGetResponse> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize EventGetRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("event.get", body).await?;
+        decode_value("event.get", payload)
+    }
+
+    /// Searches a timeline by keyword, event kind, timestamp bounds, and cursor (`"event.search"`).
+    pub async fn event_search(&self, req: &EventSearchRequest) -> Result<EventSearchPage> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize EventSearchRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("event.search", body).await?;
+        decode_value("event.search", payload)
     }
 }

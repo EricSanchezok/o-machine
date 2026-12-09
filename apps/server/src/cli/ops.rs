@@ -151,48 +151,7 @@ pub struct RestoreSummary {
     pub manifest: BackupManifest,
 }
 
-/// Health status of one `oms doctor` diagnostic check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DoctorStatus {
-    /// Check passed cleanly.
-    Pass,
-    /// Non-fatal warning or advisory requiring attention.
-    Warn,
-    /// Fatal health or security defect; causes `oms doctor` to exit non-zero.
-    Fail,
-}
-
-/// Single structured check emitted by [`execute_doctor`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorCheck {
-    /// Stable `snake_case` check identifier.
-    pub name: String,
-    /// Outcome severity.
-    pub status: DoctorStatus,
-    /// Concise single-line summary.
-    pub summary: String,
-    /// Optional extended remediation details.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
-}
-
-/// Aggregated strictly read-only diagnostic report returned by [`execute_doctor`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorReport {
-    /// Inspected host data directory.
-    pub data_dir: PathBuf,
-    /// `true` iff `failed == 0`.
-    pub overall_ok: bool,
-    /// Count of `Pass` checks.
-    pub passed: usize,
-    /// Count of `Warn` checks.
-    pub warned: usize,
-    /// Count of `Fail` checks.
-    pub failed: usize,
-    /// Ordered individual diagnostic results.
-    pub checks: Vec<DoctorCheck>,
-}
+pub use proto::control::{DoctorCheck, DoctorReport, DoctorStatus};
 
 /// CLI entrypoint for `oms backup`.
 pub(super) fn run_backup(args: &BackupArgs) -> Result<()> {
@@ -505,7 +464,7 @@ pub fn execute_doctor(args: &DoctorArgs) -> DoctorReport {
         .filter(|c| c.status == DoctorStatus::Fail)
         .count();
     DoctorReport {
-        data_dir: args.data_dir.clone(),
+        data_dir: args.data_dir.display().to_string(),
         overall_ok: failed == 0,
         passed,
         warned,
@@ -1532,10 +1491,7 @@ fn print_doctor_report(report: &DoctorReport) {
         muted(
             &format!(
                 "Summary: {} passed · {} warnings · {} failed (data_dir={})",
-                report.passed,
-                report.warned,
-                report.failed,
-                report.data_dir.display()
+                report.passed, report.warned, report.failed, report.data_dir
             ),
             mode
         )

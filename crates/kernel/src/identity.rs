@@ -9,7 +9,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::{Signature, Signer as _, SigningKey};
 pub use proto::identity::verify::VerifiedIdentity;
 use proto::identity::verify::{
     IdentityVerifyError, canonical_challenge_bytes, canonical_event_hash,
@@ -75,8 +75,16 @@ impl SigningKeySecret {
         URL_SAFE_NO_PAD.encode(self.public_key_bytes())
     }
 
-    fn sign_bytes(&self, payload: &[u8]) -> [u8; 64] {
+    pub(crate) fn sign_bytes(&self, payload: &[u8]) -> [u8; 64] {
         SigningKey::from_bytes(&self.0).sign(payload).to_bytes()
+    }
+
+    pub(crate) fn verify_bytes(&self, payload: &[u8], signature: &[u8; 64]) -> bool {
+        let sig = Signature::from_bytes(signature);
+        SigningKey::from_bytes(&self.0)
+            .verifying_key()
+            .verify_strict(payload, &sig)
+            .is_ok()
     }
 }
 

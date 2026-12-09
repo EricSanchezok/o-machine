@@ -24,19 +24,19 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
+use crate::foreground::{ForegroundDataPlane, ForegroundTurnGuard};
 use crate::gateway::Gateway;
 use crate::hook::run_before_input;
 use crate::runtime::{
     Envelope, format_recorded_source_header, format_source_header, prepend_attribution,
     validate_non_empty_parts,
 };
-use crate::store::{AppendOutcome, NewEvent, Timeline, pin_event_blobs};
+use crate::store::{
+    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, pending_channel_key, pin_event_blobs,
+};
 
 /// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
 const RESERVED_RELIABLE_SLOTS: usize = 32;
-
-/// `StateStore` key prefix persisting unconsumed `Timeline::Channel` receipts until Foreground drains them.
-pub(crate) const PENDING_CHANNEL_PREFIX: &str = "kernel:channel:pending:";
 
 /// Reserved `Source.meta` key owned exclusively by the server's `TokenPolicy.label`.
 pub(super) const RESERVED_SOURCE_LABEL_KEY: &str = "label";
@@ -48,10 +48,6 @@ struct PendingChannelInput {
     parts: Vec<Part>,
     priority: Priority,
     enqueued: bool,
-}
-
-pub(crate) fn pending_channel_key(event_id: u64) -> String {
-    format!("{PENDING_CHANNEL_PREFIX}{event_id:020}")
 }
 
 struct DataSessionEntry {
@@ -178,6 +174,25 @@ impl Drop for ActiveForegroundGuard {
         {
             *guard = None;
         }
+    }
+}
+
+impl ForegroundDataPlane for Gateway {
+    fn register_foreground_turn(
+        &self,
+        turn_abort: CancelToken,
+        trigger_sources: Vec<Option<SourceId>>,
+    ) -> ForegroundTurnGuard {
+        let guard = Self::register_foreground_turn(self, turn_abort, trigger_sources);
+        ForegroundTurnGuard::new(move || drop(guard))
+    }
+
+    fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
+        Self::broadcast_stream(self, turn_id, frame);
+    }
+
+    fn active_sources(&self) -> Arc<[Source]> {
+        Self::active_sources(self)
     }
 }
 

@@ -5,15 +5,22 @@
 //! Runtime status, hot configuration, capability/hook/model introspection, telemetry queries, and
 //! blob inspection/GC Control Plane RPC handlers.
 
+use proto::control::{BlobPresignRequest, ControlListRequest};
 use proto::{BlobId, Value};
 use serde_json::json;
 
 use super::{parse_limit, parse_time_window, required_str};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
+use crate::gateway::auth::AuthenticatedToken;
 use crate::runtime::RuntimeConfigPatch;
 
-pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
+pub(super) async fn dispatch(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    op: &str,
+    payload: Value,
+) -> Result<Value> {
     match op {
         "status" => Ok(json!({
             "metrics": gw.metrics.snapshot(),
@@ -37,7 +44,7 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "groups": gw.capabilities.online_groups().as_ref(),
         })),
-        "control.list" => Ok(json!({ "services": gw.list_control_services() })),
+        "control.list" => handle_control_list(gw, payload),
         "hook.list" => Ok(json!({ "hooks": gw.hooks.list() })),
         "metrics.series" => handle_metrics_series(gw, &payload).await,
         "usage.list" => handle_usage_list(gw, &payload).await,
@@ -48,11 +55,36 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
             let meta = gw.blobs.head(&id).await?;
             Ok(json!({ "blob": meta }))
         }
+        "blob.presign" => handle_blob_presign(gw, caller, payload).await,
         "blob.sweep" => handle_blob_sweep(gw, &payload).await,
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown runtime op '{op}'"
         ))),
     }
+}
+
+fn handle_control_list(gw: &Gateway, payload: Value) -> Result<Value> {
+    let req: ControlListRequest = if payload.is_null() {
+        ControlListRequest::default()
+    } else {
+        serde_json::from_value(payload).map_err(|e| {
+            KernelError::InvalidArgument(format!("invalid control.list payload: {e}"))
+        })?
+    };
+    let services = gw.list_control_services_filtered(req.scope, req.namespace.as_deref());
+    Ok(json!({ "services": services }))
+}
+
+async fn handle_blob_presign(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    payload: Value,
+) -> Result<Value> {
+    let req: BlobPresignRequest = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid blob.presign payload: {e}")))?;
+    let receipt = gw.presign_blob_ticket(caller, &req).await?;
+    serde_json::to_value(&receipt)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize blob.presign failed: {e}")))
 }
 
 async fn handle_config_patch(gw: &Gateway, payload: Value) -> Result<Value> {

@@ -261,6 +261,24 @@ impl HookRegistry {
             .collect()
     }
 
+    /// Returns metadata of hooks active for an actor (`None` = Foreground, `Some(policy)` = Bot).
+    #[must_use]
+    pub(crate) fn list_for_actor(&self, policy: Option<&crate::store::BotPolicy>) -> Vec<HookMeta> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .iter()
+            .filter(|e| match e.meta.point {
+                HookPoint::BeforeInput => policy.is_none(),
+                HookPoint::BeforeInfer => policy
+                    .is_none_or(|p| p.allows_before_infer_hook(e.owner.label(), &e.meta.hook_id)),
+                HookPoint::BeforeCapability | HookPoint::AfterCapability => true,
+            })
+            .map(|e| e.meta.clone())
+            .collect()
+    }
+
     pub(crate) fn snapshot_for(&self, point: HookPoint) -> Arc<[RegisteredHook]> {
         let state = self
             .state

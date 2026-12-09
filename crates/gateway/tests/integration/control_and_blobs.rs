@@ -869,3 +869,194 @@ async fn send_chunked_post(
         .parse()?;
     Ok((status, raw[split + 4..].to_vec()))
 }
+
+#[tokio::test]
+async fn presigned_blob_tickets_stream_range_etag_disposition_and_enforce_live_revocation()
+-> TestResult {
+    use proto::control::BlobDisposition;
+
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/octet-stream",
+            Some("report.bin".to_owned()),
+            Bytes::from_static(payload),
+        ))
+        .await?;
+
+    // Mint a dedicated revocable token and presign an attachment download ticket.
+    let created = admin
+        .tokens()
+        .create(&CreateTokenRequest {
+            source_id: SourceId::new("web:viewer")?,
+            planes: PlaneAccess::CONTROL_ONLY,
+            label: Some("Web Viewer".to_owned()),
+            ttl_secs: Some(600),
+            extension: None,
+        })
+        .await?;
+    let viewer = rig.client(&created.token)?;
+    let presigned = viewer
+        .blobs()
+        .presign(&receipt.id, Some(60), BlobDisposition::Attachment)
+        .await?;
+    let ticket_url = format!("{}{}", rig.base_url, presigned.url_path);
+
+    // 1. Unauthenticated browser-style HEAD + GET + Range 206 + ETag 304 with security headers.
+    verify_presigned_http_streaming(&http, &ticket_url, payload).await?;
+
+    // 2. Tampered ticket, wrong blob_id, and POST /v1/blobs?ticket= are rejected with 401.
+    assert_eq!(
+        http.get(format!("{ticket_url}tamper"))
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        401
+    );
+    let other_blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain",
+            None,
+            Bytes::from_static(b"other"),
+        ))
+        .await?;
+    let wrong_blob_url = format!(
+        "{}/v1/blobs/{}?ticket={}",
+        rig.base_url, other_blob.id, presigned.ticket
+    );
+    assert_eq!(
+        http.get(&wrong_blob_url).send().await?.status().as_u16(),
+        401
+    );
+    let upload_with_ticket = http
+        .post(format!(
+            "{}/v1/blobs?ticket={}",
+            rig.base_url, presigned.ticket
+        ))
+        .body("forbidden upload")
+        .send()
+        .await?;
+    assert_eq!(upload_with_ticket.status().as_u16(), 401);
+
+    // 3. Revoking the issuing token immediately kills active presigned ticket URLs.
+    assert!(admin.tokens().revoke(&created.summary.id).await?);
+    assert_eq!(http.get(&ticket_url).send().await?.status().as_u16(), 401);
+
+    // 4. Typed SDK round-trips for whoami, filtered control.list, timeline.*, event.*, telemetry.*.
+    verify_client_surface_sdk_round_trips(&admin).await?;
+    Ok(())
+}
+
+async fn verify_presigned_http_streaming(
+    http: &reqwest::Client,
+    ticket_url: &str,
+    payload: &[u8],
+) -> TestResult {
+    let head = http.head(ticket_url).send().await?;
+    assert_eq!(head.status().as_u16(), 200);
+    assert_eq!(
+        head.headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let get = http.get(ticket_url).send().await?;
+    assert_eq!(get.status().as_u16(), 200);
+    assert_eq!(
+        get.headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let disp = get
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        disp.contains("attachment") && disp.contains("report.bin"),
+        "expected attachment Content-Disposition, got '{disp}'"
+    );
+    let etag = get
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing ETag on presigned download")?
+        .to_owned();
+    assert_eq!(get.bytes().await?.as_ref(), payload);
+
+    let partial = http
+        .get(ticket_url)
+        .header("range", "bytes=10-19")
+        .send()
+        .await?;
+    assert_eq!(partial.status().as_u16(), 206);
+    assert_eq!(partial.bytes().await?.as_ref(), &payload[10..=19]);
+
+    let cached = http
+        .get(ticket_url)
+        .header("if-none-match", etag)
+        .send()
+        .await?;
+    assert_eq!(cached.status().as_u16(), 304);
+    Ok(())
+}
+
+async fn verify_client_surface_sdk_round_trips(admin: &gateway::OMachineClient) -> TestResult {
+    use proto::control::{ControlListScope, EventGetRequest, EventSearchRequest};
+
+    let who = admin.tokens().whoami().await?;
+    assert_eq!(who.source_id.as_str(), "admin:ctrl");
+    assert!(who.machine_id.is_some());
+
+    let kernel_tl = admin
+        .runtime()
+        .controls_filtered(ControlListScope::Kernel, Some("timeline"))
+        .await?;
+    assert_eq!(kernel_tl.len(), 1);
+    assert_eq!(kernel_tl[0].namespace, "timeline");
+
+    let ctx_snap = admin.timeline().context("foreground", false).await?;
+    assert_eq!(ctx_snap.timeline, "foreground");
+    let surf_snap = admin.timeline().surface("foreground", false).await?;
+    assert_eq!(surf_snap.timeline, "foreground");
+    let _channels = admin.timeline().channels(Some(20)).await?;
+    let missing = admin
+        .timeline()
+        .event_get(&EventGetRequest {
+            timeline: "foreground".to_owned(),
+            event_id: 999_999,
+            around: 0,
+        })
+        .await?;
+    assert!(missing.event.is_none());
+    let search = admin
+        .timeline()
+        .event_search(&EventSearchRequest {
+            timeline: "foreground".to_owned(),
+            query: Some("nonexistent".to_owned()),
+            kinds: Vec::new(),
+            since_ms: None,
+            until_ms: None,
+            before_id: None,
+            limit: Some(10),
+        })
+        .await?;
+    assert_eq!(search.events.len(), 0);
+    let _traces = admin
+        .telemetry()
+        .trace_list(None, None, None, Some(10))
+        .await?;
+    let _metrics = admin
+        .telemetry()
+        .metrics_series(None, None, Some(10))
+        .await?;
+    Ok(())
+}

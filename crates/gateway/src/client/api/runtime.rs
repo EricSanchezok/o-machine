@@ -5,7 +5,9 @@
 //! Hot configuration (`config.*`) and runtime inventory (`model.*`, `capability.*`, `hook.*`)
 //! domain sub-clients.
 
-use proto::control::{CapabilitySnapshot, ControlServiceSummary, ModelSnapshot};
+use proto::control::{
+    CapabilitySnapshot, ControlListRequest, ControlListScope, ControlServiceSummary, ModelSnapshot,
+};
 use proto::hook::HookSummary;
 use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView};
 use serde_json::json;
@@ -52,9 +54,26 @@ impl RuntimeApi<'_> {
         decode_value("capability.list", payload)
     }
 
-    /// Lists mounted Control Plane services and declared action schemas (`"control.list"`).
+    /// Lists all Control Plane services and declared action schemas (`"control.list"`).
     pub async fn controls(&self) -> Result<Vec<ControlServiceSummary>> {
-        let payload = self.0.control_ok("control.list", json!({})).await?;
+        self.controls_filtered(ControlListScope::All, None).await
+    }
+
+    /// Lists Control Plane services filtered by `scope` (`all`/`kernel`/`extensions`) and optional
+    /// `namespace` (`"control.list"`).
+    pub async fn controls_filtered(
+        &self,
+        scope: ControlListScope,
+        namespace: Option<&str>,
+    ) -> Result<Vec<ControlServiceSummary>> {
+        let req = ControlListRequest {
+            scope,
+            namespace: namespace.map(str::to_owned),
+        };
+        let body = serde_json::to_value(&req).map_err(|err| {
+            GatewayError::Codec(format!("serialize ControlListRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("control.list", body).await?;
         decode_field("control.list", payload, "services")
     }
 

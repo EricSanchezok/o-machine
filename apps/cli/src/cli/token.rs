@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Bearer token lifecycle subcommands: `om token { list | create | rotate | revoke }`.
+//! Bearer token lifecycle subcommands: `om token { whoami | list | create | rotate | revoke }`.
 
 use clap::{Args, Subcommand};
 use host::theme::{success_badge, warning_badge};
@@ -12,7 +12,8 @@ use serde_json::json;
 
 use crate::cli::pair::{ExtensionPermissionArgs, PlanePreset};
 use crate::cli::ui::{
-    print_created_token_card, print_json, print_rotated_token_card, print_tokens_table,
+    print_created_token_card, print_json, print_rotated_token_card, print_token_whoami_card,
+    print_tokens_table,
 };
 use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
@@ -21,6 +22,8 @@ use crate::target::{ConnectionTarget, TargetOptions};
 /// Subcommands under `om token`.
 #[derive(Debug, Subcommand)]
 pub enum TokenCommand {
+    /// Inspect the calling bearer token's redacted identity, planes, permissions, and `machine_id`.
+    Whoami,
     /// List active bearer tokens, granted planes, and lifecycle timestamps.
     List,
     /// Mint a new scoped bearer token directly for scripts, CI, or headless clients.
@@ -81,6 +84,14 @@ pub async fn run_token(
 ) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
+        TokenCommand::Whoami => {
+            let whoami = target.client.tokens().whoami().await?;
+            if json_out {
+                print_json(&whoami)?;
+            } else {
+                print_token_whoami_card(&whoami);
+            }
+        }
         TokenCommand::List => {
             let tokens = target.client.tokens().list().await?;
             if json_out {

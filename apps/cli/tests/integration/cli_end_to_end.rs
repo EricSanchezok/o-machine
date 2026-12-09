@@ -407,6 +407,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "--cli-dir",
             &cli_dir_str,
             "events",
+            "list",
             "--timeline",
             "channel",
         ],
@@ -426,10 +427,63 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     assert!(usage.calls >= 2);
     assert!(usage.input_tokens >= 84);
 
-    // 7. Exercise `om bot spawn`, `om bot talk`, `om bot inspect --events`, and `om events --before/--since`.
+    // 7. Exercise `om bot spawn`, `om bot talk`, `om bot inspect --events`, and `om events list --before/--since`.
     verify_bot_cli_and_bidirectional_events(&target, &cli_dir_str).await?;
 
+    // 8. Exercise Client-Ready Core Surface CLI subcommands (`token whoami`, `control`, `blob upload/presign`,
+    //    `events get/search`, `timeline`, `host doctor`, `state`, `trace`, `hook`).
+    verify_client_ready_core_surface_cli(&cli_dir_str, &blob_id_str, &download_out).await?;
+
     daemon.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_client_ready_core_surface_cli(
+    cli_dir_str: &str,
+    blob_id_str: &str,
+    sample_file: &std::path::Path,
+) -> TestResult {
+    let sample_file_str = sample_file.to_string_lossy().to_string();
+    for tail in [
+        &["--json", "token", "whoami"][..],
+        &["control", "list", "--scope", "kernel"],
+        &["control", "inspect", "timeline"],
+        &["--json", "control", "call", "token.whoami"],
+        &["--json", "blob", "upload", &sample_file_str],
+        &["--json", "blob", "presign", blob_id_str, "--attachment"],
+        &[
+            "events",
+            "get",
+            "1",
+            "--timeline",
+            "foreground",
+            "--around",
+            "1",
+        ],
+        &[
+            "events",
+            "search",
+            "hello",
+            "--timeline",
+            "foreground",
+            "--limit",
+            "5",
+        ],
+        &["timeline", "context", "--timeline", "foreground"],
+        &["timeline", "surface", "--timeline", "foreground"],
+        &["timeline", "channels"],
+        &["host", "doctor"],
+        &["state", "set", "cli:e2e:flag", r#"{"ready":true}"#],
+        &["state", "get", "cli:e2e:flag"],
+        &["state", "scan", "--prefix", "cli:e2e:"],
+        &["state", "delete", "cli:e2e:flag"],
+        &["trace", "list", "--limit", "5"],
+        &["hook", "list"],
+    ] {
+        let mut argv = vec!["om", "--cli-dir", cli_dir_str];
+        argv.extend_from_slice(tail);
+        dispatch(Cli::try_parse_from(argv)?).await?;
+    }
     Ok(())
 }
 
@@ -558,6 +612,7 @@ async fn verify_bot_cli_patch_and_close(
             "--cli-dir",
             cli_dir_str,
             "events",
+            "list",
             "--timeline",
             bot_timeline,
             "--before",

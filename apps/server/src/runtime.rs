@@ -35,6 +35,7 @@ use crate::config::DaemonConfig;
 use crate::env::{OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay};
 use crate::error::{Result, ServerError};
 use crate::extensions::{ExtensionHost, ExtensionHostConfig};
+use crate::host_control::HostControlService;
 use crate::keystore::Keystore;
 use crate::layout::{InstanceLock, ServerLayout};
 use crate::oracle_host::OracleHost;
@@ -169,6 +170,7 @@ impl ServerDaemon {
         let _ = kernel.recover().await?;
 
         mount_oracle_host(&kernel, oracle_host.as_ref())?;
+        mount_host_control(&kernel, layout.root_dir(), explicit_config_path)?;
 
         let extensions = mount_extension_host(
             &kernel,
@@ -500,6 +502,21 @@ fn mount_oracle_host(kernel: &Arc<Kernel>, oracle_host: Option<&Arc<OracleHost>>
             .gateway()
             .register_host_control_service(OracleHost::control_service_spec(), oracle_ctrl)?;
     }
+    Ok(())
+}
+
+fn mount_host_control(
+    kernel: &Arc<Kernel>,
+    data_dir: &Path,
+    explicit_config_path: Option<&Path>,
+) -> Result<()> {
+    let svc: Arc<dyn ControlNamespace> = Arc::new(HostControlService::new(
+        data_dir.to_path_buf(),
+        explicit_config_path.map(Path::to_path_buf),
+    ));
+    kernel
+        .gateway()
+        .register_host_control_service(HostControlService::control_service_spec(), svc)?;
     Ok(())
 }
 

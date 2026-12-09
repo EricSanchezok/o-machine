@@ -25,7 +25,8 @@ pub use proto::identity::FieldPatch;
 pub use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView, StaticSlot};
 
 pub(crate) use align::{
-    archive_transcript_budget, archived_summary_event, exceeds_compaction_watermark,
+    archive_transcript_budget, archived_summary_event, compute_usage_pct, estimate_context_tokens,
+    estimate_parts_tokens, exceeds_compaction_watermark, flatten_parts_text,
     format_archive_transcript,
 };
 pub(crate) use config::{LiveConfig, LiveConfigSnapshot};

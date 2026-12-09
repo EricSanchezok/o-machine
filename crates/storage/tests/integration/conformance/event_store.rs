@@ -7,9 +7,11 @@
 use std::sync::Arc;
 
 use kernel::ManualClock;
-use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
-use proto::event::{EventKind, Part, Source};
+use kernel::store::{AppendOutcome, EventSearchFilter, EventStore, NewEvent, Timeline};
+use proto::capability::CapabilityCall;
+use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::{BotId, SourceId};
+use serde_json::json;
 use tokio::task::JoinSet;
 
 use crate::TestResult;
@@ -18,6 +20,7 @@ pub(crate) async fn run(store: Arc<dyn EventStore>, clock: Arc<ManualClock>) -> 
     verify_isolation_and_queries(&store, &clock).await?;
     verify_idempotency_and_concurrency(&store).await?;
     verify_exposed_idempotency_keys(&store).await?;
+    verify_search_and_list_channels(&store, &clock).await?;
     Ok(())
 }
 
@@ -338,4 +341,165 @@ async fn verify_exposed_idempotency_keys(store: &Arc<dyn EventStore>) -> TestRes
     assert_eq!(fg_listed.len(), 1);
     assert_eq!(fg_listed[0].idempotency_key.as_deref(), Some("msg-77"));
     Ok(())
+}
+
+async fn verify_search_and_list_channels(
+    store: &Arc<dyn EventStore>,
+    clock: &Arc<ManualClock>,
+) -> TestResult {
+    let ch_search = SourceId::new("web:search-room")?;
+    let ch_newest = SourceId::new("ios:phone-latest")?;
+    let (e_user, e_assist, e_res, e_newest) =
+        seed_search_events(store, clock, &ch_search, &ch_newest).await?;
+
+    // Case-insensitive query matches across text & tool args in ascending order.
+    let alpha_hits = store
+        .search(
+            Timeline::Channel(ch_search.as_str()),
+            &EventSearchFilter {
+                query: Some("alphaservice".to_owned()),
+                limit: 10,
+                ..EventSearchFilter::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        alpha_hits.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![e_user.id, e_res.id]
+    );
+
+    // Kind + query + before_id cursor pagination.
+    let tool_hits = store
+        .search(
+            Timeline::Channel(ch_search.as_str()),
+            &EventSearchFilter {
+                query: Some("workspace__exec".to_owned()),
+                kinds: vec!["assistant".to_owned()],
+                limit: 10,
+                ..EventSearchFilter::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        tool_hits.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![e_assist.id]
+    );
+
+    let paged_1 = store
+        .search(
+            Timeline::Channel(ch_search.as_str()),
+            &EventSearchFilter {
+                since_ms: Some(e_user.created_at),
+                until_ms: Some(e_assist.created_at),
+                limit: 1,
+                ..EventSearchFilter::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        paged_1.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![e_assist.id]
+    );
+    let paged_2 = store
+        .search(
+            Timeline::Channel(ch_search.as_str()),
+            &EventSearchFilter {
+                since_ms: Some(e_user.created_at),
+                until_ms: Some(e_assist.created_at),
+                before_id: Some(e_assist.id),
+                limit: 1,
+                ..EventSearchFilter::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        paged_2.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![e_user.id]
+    );
+
+    // `list_channels` returns newest channel first with exact counts and obeys limit.
+    let channels = store.list_channels(2).await?;
+    assert_eq!(channels.len(), 2);
+    assert_eq!(channels[0].source_id, ch_newest);
+    assert_eq!(channels[0].last_event_id, e_newest.id);
+    assert_eq!(channels[0].last_event_at_ms, e_newest.created_at);
+    assert_eq!(channels[0].event_count, 1);
+    assert_eq!(channels[1].source_id, ch_search);
+    assert_eq!(channels[1].last_event_id, e_res.id);
+    assert_eq!(channels[1].event_count, 3);
+    Ok(())
+}
+
+async fn seed_search_events(
+    store: &Arc<dyn EventStore>,
+    clock: &Arc<ManualClock>,
+    ch_search: &SourceId,
+    ch_newest: &SourceId,
+) -> Result<
+    (
+        proto::event::Event,
+        proto::event::Event,
+        proto::event::Event,
+        proto::event::Event,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    clock.advance_ms(1_000);
+    let e_user = store
+        .append(NewEvent::channel(
+            ch_search.clone(),
+            Some(Source::new(ch_search.clone(), "web")),
+            user_text("Deploy AlphaService to staging"),
+            None,
+        ))
+        .await?
+        .into_event();
+
+    clock.advance_ms(500);
+    let e_assist = store
+        .append(NewEvent::channel(
+            ch_search.clone(),
+            None,
+            EventKind::Assistant(AssistantTurn {
+                parts: vec![Part::text("Checking deployment status")],
+                reasoning: Vec::new(),
+                calls: vec![CapabilityCall {
+                    call_id: "c-deploy".to_owned(),
+                    name: "ext_workspace__exec".to_owned(),
+                    args: json!({ "cmd": "deploy alpha" }),
+                    args_parse_error: None,
+                }],
+            }),
+            None,
+        ))
+        .await?
+        .into_event();
+
+    clock.advance_ms(500);
+    let e_res = store
+        .append(NewEvent::channel(
+            ch_search.clone(),
+            None,
+            EventKind::CapabilityResult {
+                call_id: "c-deploy".to_owned(),
+                parts: vec![Part::text("AlphaService healthy")],
+                is_error: false,
+            },
+            None,
+        ))
+        .await?
+        .into_event();
+
+    clock.advance_ms(500);
+    let e_newest = store
+        .append(NewEvent::channel(
+            ch_newest.clone(),
+            Some(Source::new(ch_newest.clone(), "ios")),
+            user_text("ping from phone"),
+            None,
+        ))
+        .await?
+        .into_event();
+
+    Ok((e_user, e_assist, e_res, e_newest))
 }

@@ -291,12 +291,14 @@ const MAX_ARCHIVE_PART_PREVIEW_BYTES: usize = 2048;
 const MAX_ARCHIVE_CALL_ARGS_BYTES: usize = 2048;
 const MAX_ARCHIVE_DATA_PREVIEW_BYTES: usize = 512;
 
-/// Renders an archived slice of [`Event`]s (plus an optional `previous_summary`) into a bounded
-/// Markdown transcript shared by both Foreground and `Bot` compactors.
+/// Renders an archived slice of [`Event`]s (plus an optional `previous_summary` and optional
+/// caller `instructions`) into a bounded Markdown transcript shared by both Foreground and `Bot`
+/// compactors.
 pub(crate) fn format_archive_transcript(
     previous_summary: Option<&str>,
     events: &[Event],
     max_total_bytes: usize,
+    instructions: Option<&str>,
 ) -> String {
     let mut prefix = String::new();
     if let Some(prev) = previous_summary.filter(|s| !s.is_empty()) {
@@ -364,13 +366,20 @@ pub(crate) fn format_archive_transcript(
         }
     }
 
+    let mut suffix = String::new();
+    if let Some(focus) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = write!(
+            suffix,
+            "\n\n<caller_focus_instructions>\n{focus}\n</caller_focus_instructions>"
+        );
+    }
+
     let budget = max_total_bytes.max(16 * 1024);
-    let body_budget = budget
-        .saturating_sub(prefix.len().saturating_add(64))
-        .max(4 * 1024);
+    let overhead = prefix.len().saturating_add(suffix.len()).saturating_add(64);
+    let body_budget = budget.saturating_sub(overhead).max(4 * 1024);
     let bounded_body = bound_transcript_body(&body, body_budget);
 
-    format!("{prefix}<events_to_archive>\n{bounded_body}</events_to_archive>")
+    format!("{prefix}<events_to_archive>\n{bounded_body}</events_to_archive>{suffix}")
 }
 
 fn bound_transcript_body(body: &str, max_bytes: usize) -> String {
@@ -426,4 +435,104 @@ fn push_spaced(out: &mut String, segment: &str) {
         out.push(' ');
     }
     out.push_str(segment);
+}
+
+/// Flattens text parts into a single double-newline-delimited string for static prompt inspection.
+#[must_use]
+pub(crate) fn flatten_parts_text(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if let Part::Text { text } = part {
+            if !out.is_empty() && !text.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Conservatively estimates input token footprint for a slice of multimodal [`Part`]s.
+#[must_use]
+pub(crate) fn estimate_parts_tokens(parts: &[Part]) -> u64 {
+    parts.iter().map(estimate_part_tokens).sum()
+}
+
+fn estimate_part_tokens(part: &Part) -> u64 {
+    match part {
+        Part::Text { text } => estimate_utf8_tokens(text.len()),
+        Part::Data { kind, payload } => {
+            let json_len = serde_json::to_string(payload).map_or(0, |s| s.len());
+            estimate_utf8_tokens(kind.len().saturating_add(json_len))
+        }
+        Part::Blob { mime, .. } => {
+            if mime.starts_with("image/") {
+                256
+            } else if mime.starts_with("audio/") || mime.starts_with("video/") {
+                512
+            } else {
+                64
+            }
+        }
+    }
+}
+
+/// Conservatively estimates input token footprint for a single [`EventKind`].
+#[must_use]
+pub(crate) fn estimate_event_kind_tokens(kind: &EventKind) -> u64 {
+    const MESSAGE_OVERHEAD: u64 = 4;
+    match kind {
+        EventKind::User { parts } => MESSAGE_OVERHEAD.saturating_add(estimate_parts_tokens(parts)),
+        EventKind::Assistant(turn) => {
+            let calls_tokens: u64 = turn
+                .calls
+                .iter()
+                .map(|c| {
+                    let args_len = serde_json::to_string(&c.args).map_or(0, |s| s.len());
+                    8_u64
+                        .saturating_add(estimate_utf8_tokens(c.name.len().saturating_add(args_len)))
+                })
+                .sum();
+            MESSAGE_OVERHEAD
+                .saturating_add(estimate_parts_tokens(&turn.parts))
+                .saturating_add(calls_tokens)
+        }
+        EventKind::CapabilityResult { call_id, parts, .. } => MESSAGE_OVERHEAD
+            .saturating_add(estimate_utf8_tokens(call_id.len()))
+            .saturating_add(estimate_parts_tokens(parts)),
+    }
+}
+
+/// Conservatively estimates total context input tokens for `(system, summary, uncompacted_events)`.
+#[must_use]
+pub(crate) fn estimate_context_tokens(
+    system: &[Part],
+    summary: Option<&str>,
+    events: &[Event],
+) -> u64 {
+    let system_tokens = estimate_parts_tokens(system);
+    let summary_tokens = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(0, |s| 12_u64.saturating_add(estimate_utf8_tokens(s.len())));
+    let events_tokens: u64 = events
+        .iter()
+        .map(|ev| estimate_event_kind_tokens(&ev.kind))
+        .sum();
+    system_tokens
+        .saturating_add(summary_tokens)
+        .saturating_add(events_tokens)
+}
+
+/// Computes bounded context window occupancy percentage (`0..=100`), or `None` when unknown.
+#[must_use]
+pub(crate) fn compute_usage_pct(estimated: u64, max_context_tokens: Option<usize>) -> Option<u8> {
+    let max = max_context_tokens.filter(|&m| m > 0)? as u64;
+    let pct = estimated.saturating_mul(100) / max;
+    Some(u8::try_from(pct.min(100)).unwrap_or(100))
+}
+
+#[inline]
+const fn estimate_utf8_tokens(bytes: usize) -> u64 {
+    (bytes as u64).div_ceil(4)
 }

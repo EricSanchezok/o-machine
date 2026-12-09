@@ -13,8 +13,9 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
+    REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +24,7 @@ use kernel::Kernel;
 use kernel::gateway::BlobAccessGrant;
 use kernel::store::BlobMeta;
 use proto::BlobId;
+use proto::control::BlobDisposition;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -39,6 +41,46 @@ const BLOB_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub(super) struct UploadQuery {
     #[serde(default)]
     name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct DownloadQuery {
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+fn authenticate_and_authorize_blob_read(
+    state: &ServerState,
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+    raw_id: &str,
+    ticket: Option<&str>,
+) -> std::result::Result<(BlobId, BlobAccessGrant, Option<BlobDisposition>), Response> {
+    if headers.contains_key(AUTHORIZATION) {
+        let grant = authenticate_and_authorize_blob(state, peer_ip, headers)?;
+        let id = BlobId::new(raw_id)
+            .map_err(|err| error_response(&GatewayError::InvalidArgument(err.to_string())))?;
+        return Ok((id, grant, None));
+    }
+    let client_ip = state.resolve_client_ip(peer_ip, headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return Err(error_response(&err));
+    }
+    let Some(raw_ticket) = ticket.map(str::trim).filter(|s| !s.is_empty()) else {
+        state.record_auth_failure(client_ip);
+        return Err(error_response(&GatewayError::Unauthorized(
+            "missing Authorization bearer token or blob download ticket".to_owned(),
+        )));
+    };
+    let id = BlobId::new(raw_id)
+        .map_err(|err| error_response(&GatewayError::InvalidArgument(err.to_string())))?;
+    match state.kernel.gateway().verify_blob_ticket(raw_ticket, &id) {
+        Ok((grant, disposition)) => Ok((id, grant, Some(disposition))),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            Err(error_response(&map_kernel_error(&err)))
+        }
+    }
 }
 
 fn authenticate_and_authorize_blob(
@@ -170,14 +212,17 @@ pub(super) async fn handle_head(
     MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     Path(raw_id): Path<String>,
+    Query(query): Query<DownloadQuery>,
 ) -> Response {
-    let grant = match authenticate_and_authorize_blob(&state, peer_ip, &headers) {
-        Ok(grant) => grant,
+    let (id, grant, ticket_disposition) = match authenticate_and_authorize_blob_read(
+        &state,
+        peer_ip,
+        &headers,
+        &raw_id,
+        query.ticket.as_deref(),
+    ) {
+        Ok(res) => res,
         Err(resp) => return resp,
-    };
-    let id = match BlobId::new(&raw_id) {
-        Ok(id) => id,
-        Err(err) => return error_response(&GatewayError::InvalidArgument(err.to_string())),
     };
 
     let meta = match state.kernel.gateway().head_blob_granted(&grant, &id).await {
@@ -186,7 +231,12 @@ pub(super) async fn handle_head(
     };
 
     let mut resp = StatusCode::OK.into_response();
-    apply_blob_headers(resp.headers_mut(), &meta, meta.size_bytes);
+    apply_blob_headers(
+        resp.headers_mut(),
+        &meta,
+        meta.size_bytes,
+        ticket_disposition,
+    );
     resp
 }
 
@@ -195,14 +245,17 @@ pub(super) async fn handle_download(
     MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     Path(raw_id): Path<String>,
+    Query(query): Query<DownloadQuery>,
 ) -> Response {
-    let grant = match authenticate_and_authorize_blob(&state, peer_ip, &headers) {
-        Ok(grant) => grant,
+    let (id, grant, ticket_disposition) = match authenticate_and_authorize_blob_read(
+        &state,
+        peer_ip,
+        &headers,
+        &raw_id,
+        query.ticket.as_deref(),
+    ) {
+        Ok(res) => res,
         Err(resp) => return resp,
-    };
-    let id = match BlobId::new(&raw_id) {
-        Ok(id) => id,
-        Err(err) => return error_response(&GatewayError::InvalidArgument(err.to_string())),
     };
 
     let meta = match state.kernel.gateway().head_blob_granted(&grant, &id).await {
@@ -217,7 +270,12 @@ pub(super) async fn handle_download(
         .is_some_and(|val| etag_matches(val, &etag))
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        apply_cache_headers(resp.headers_mut(), &etag, meta.pinned);
+        apply_cache_headers(
+            resp.headers_mut(),
+            &etag,
+            meta.pinned,
+            ticket_disposition.is_some(),
+        );
         return resp;
     }
 
@@ -235,7 +293,7 @@ pub(super) async fn handle_download(
             content_len,
         );
         let mut resp = (StatusCode::PARTIAL_CONTENT, body).into_response();
-        apply_blob_headers(resp.headers_mut(), &meta, content_len);
+        apply_blob_headers(resp.headers_mut(), &meta, content_len, ticket_disposition);
         if let Ok(cr) = HeaderValue::from_str(&format!(
             "bytes {}-{}/{}",
             range.start, range.end, meta.size_bytes
@@ -247,7 +305,12 @@ pub(super) async fn handle_download(
 
     let body = stream_blob_range(Arc::clone(&state.kernel), grant, id, 0, meta.size_bytes);
     let mut resp = (StatusCode::OK, body).into_response();
-    apply_blob_headers(resp.headers_mut(), &meta, meta.size_bytes);
+    apply_blob_headers(
+        resp.headers_mut(),
+        &meta,
+        meta.size_bytes,
+        ticket_disposition,
+    );
     resp
 }
 
@@ -292,7 +355,12 @@ fn stream_blob_range(
     Body::from_stream(s)
 }
 
-fn apply_blob_headers(headers: &mut HeaderMap, meta: &BlobMeta, content_len: u64) {
+fn apply_blob_headers(
+    headers: &mut HeaderMap,
+    meta: &BlobMeta,
+    content_len: u64,
+    ticket_disposition: Option<BlobDisposition>,
+) {
     if let Ok(ct) = HeaderValue::from_str(&meta.mime) {
         headers.insert(CONTENT_TYPE, ct);
     }
@@ -300,16 +368,36 @@ fn apply_blob_headers(headers: &mut HeaderMap, meta: &BlobMeta, content_len: u64
         headers.insert(CONTENT_LENGTH, cl);
     }
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(name) = meta.name.as_deref().and_then(sanitize_header_filename)
-        && let Ok(val) = HeaderValue::from_str(&name)
+    let sanitized_name = meta.name.as_deref().and_then(sanitize_header_filename);
+    if let Some(ref name) = sanitized_name
+        && let Ok(val) = HeaderValue::from_str(name)
     {
         headers.insert(HeaderName::from_static(HEADER_BLOB_NAME), val);
     }
+    if ticket_disposition == Some(BlobDisposition::Attachment) {
+        let cd = match sanitized_name {
+            Some(ref name) => {
+                let safe: String = name
+                    .chars()
+                    .filter(|&c| c != '"' && c != '\\' && c != ';')
+                    .collect();
+                if safe.is_empty() {
+                    "attachment".to_owned()
+                } else {
+                    format!("attachment; filename=\"{safe}\"")
+                }
+            }
+            None => "attachment".to_owned(),
+        };
+        if let Ok(val) = HeaderValue::from_str(&cd) {
+            headers.insert(CONTENT_DISPOSITION, val);
+        }
+    }
     let etag = format!("\"{}\"", meta.id);
-    apply_cache_headers(headers, &etag, meta.pinned);
+    apply_cache_headers(headers, &etag, meta.pinned, ticket_disposition.is_some());
 }
 
-fn apply_cache_headers(headers: &mut HeaderMap, etag: &str, pinned: bool) {
+fn apply_cache_headers(headers: &mut HeaderMap, etag: &str, pinned: bool, is_ticketed: bool) {
     if let Ok(val) = HeaderValue::from_str(etag) {
         headers.insert(ETAG, val);
     }
@@ -323,6 +411,9 @@ fn apply_cache_headers(headers: &mut HeaderMap, etag: &str, pinned: bool) {
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(BLOB_SANDBOX_CSP),
     );
+    if is_ticketed {
+        headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    }
     headers.insert(
         HeaderName::from_static(HEADER_BLOB_PINNED),
         HeaderValue::from_static(if pinned { "true" } else { "false" }),

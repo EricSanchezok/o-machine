@@ -18,6 +18,8 @@ pub mod ext;
 pub mod ext_cache;
 pub mod ext_config;
 pub mod external;
+pub mod hook;
+pub mod host;
 pub mod identity;
 pub mod machine;
 pub mod model;
@@ -25,8 +27,11 @@ pub mod pair;
 pub mod signal;
 pub mod skill;
 pub mod slot;
+pub mod state;
 pub mod status;
+pub mod timeline;
 pub mod token;
+pub mod trace;
 pub mod ui;
 pub mod usage;
 
@@ -71,9 +76,11 @@ use crate::cli::capability::{CapabilityCommand, run_capability};
 use crate::cli::chat::{ChatArgs, run_chat};
 use crate::cli::config::{ConfigCommand, run_config};
 use crate::cli::control::{ControlCommand, run_control};
-use crate::cli::events::{EventsArgs, run_events};
+use crate::cli::events::{EventsCommand, run_events};
 use crate::cli::ext::{ExtCommand, run_ext};
 use crate::cli::external::run_external_subcommand;
+use crate::cli::hook::{HookCommand, run_hook};
+use crate::cli::host::{HostCommand, run_host};
 use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::machine::{MachineCommand, run_machine};
 use crate::cli::model::{ModelCommand, run_model};
@@ -81,8 +88,11 @@ use crate::cli::pair::{PairCommand, run_pair};
 use crate::cli::signal::{SignalCommand, run_signal};
 use crate::cli::skill::{SkillCommand, run_skill};
 use crate::cli::slot::{SlotCommand, run_slot};
+use crate::cli::state::{StateCommand, run_state};
 use crate::cli::status::run_status;
+use crate::cli::timeline::{TimelineCommand, run_timeline};
 use crate::cli::token::{TokenCommand, run_token};
+use crate::cli::trace::{TraceCommand, run_trace};
 use crate::cli::usage::{UsageArgs, run_usage};
 use crate::env::{
     OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_MACHINE,
@@ -192,11 +202,23 @@ pub enum Command {
         #[command(subcommand)]
         command: CapabilityCommand,
     },
-    /// Inspect online Control Plane services and declared actions (`list`).
+    /// Inspect Control Plane services, schemas, or invoke any RPC (`list`, `inspect`, `call`).
     Control {
-        /// Control Plane inspection action to execute.
+        /// Control Plane action to execute.
         #[command(subcommand)]
         command: ControlCommand,
+    },
+    /// Inspect mounted synchronous boundary hooks (`list`).
+    Hook {
+        /// Hook action to execute.
+        #[command(subcommand)]
+        command: HookCommand,
+    },
+    /// Inspect or run diagnostics on the connected host daemon (`doctor`).
+    Host {
+        /// Host action to execute.
+        #[command(subcommand)]
+        command: HostCommand,
     },
     /// Inspect, emit, or watch live signals on the unified `SignalBus` (`list`, `emit`, `watch`).
     Signal {
@@ -209,6 +231,12 @@ pub enum Command {
         /// Slot action to execute.
         #[command(subcommand)]
         command: SlotCommand,
+    },
+    /// Read, write, delete, or scan `StateStore` entries (`get`, `set`, `delete`, `scan`).
+    State {
+        /// State action to execute.
+        #[command(subcommand)]
+        command: StateCommand,
     },
     /// Manage cloud-authoritative skills (`list`, `inspect`, `install`, `delete`).
     Skill {
@@ -234,24 +262,40 @@ pub enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
-    /// Manage active server bearer tokens (`list`, `create`, `rotate`, `revoke`).
+    /// Inspect caller identity or manage server bearer tokens (`whoami`, `list`, `create`, `rotate`, `revoke`).
     Token {
         /// Token action to execute.
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Inspect timeline context, compact history, inspect `TurnSurface`, or list channels (`context`, `compact`, `surface`, `channels`).
+    Timeline {
+        /// Timeline action to execute.
+        #[command(subcommand)]
+        command: TimelineCommand,
+    },
+    /// Query structured diagnostic traces (`list`).
+    Trace {
+        /// Trace action to execute.
+        #[command(subcommand)]
+        command: TraceCommand,
+    },
     /// Query token consumption and estimated USD usage (`--list` for per-call records).
     Usage(UsageArgs),
-    /// Inspect immutable timeline events (`foreground`, `channel`, or `bot:<id>`).
-    Events(EventsArgs),
-    /// Manage hot-pluggable out-of-process extensions (`list`, `search`, `inspect`, `install`, `config`, `remove`, `enable`, `disable`, `reload`, `call`).
+    /// List, fetch, or search immutable timeline events (`list`, `get`, `search`).
+    Events {
+        /// Events action to execute.
+        #[command(subcommand)]
+        command: EventsCommand,
+    },
+    /// Manage hot-pluggable out-of-process extensions (`list`, `search`, `inspect`, `install`, `config`, `remove`, `enable`, `disable`, `reload`).
     #[command(visible_aliases = ["extension", "extensions"])]
     Ext {
         /// Extension lifecycle action to execute.
         #[command(subcommand)]
         command: ExtCommand,
     },
-    /// Inspect, download, or sweep binary blobs (`head`, `download`, `sweep`).
+    /// Inspect, upload, download, presign, or sweep binary blobs (`head`, `upload`, `download`, `presign`, `sweep`).
     Blob {
         /// Blob action to execute.
         #[command(subcommand)]
@@ -285,8 +329,11 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Control { command } => {
             Box::pin(run_control(&target_opts, command, json_out)).await
         }
+        Command::Hook { command } => Box::pin(run_hook(&target_opts, command, json_out)).await,
+        Command::Host { command } => Box::pin(run_host(&target_opts, command, json_out)).await,
         Command::Signal { command } => Box::pin(run_signal(&target_opts, command, json_out)).await,
         Command::Slot { command } => Box::pin(run_slot(&target_opts, command, json_out)).await,
+        Command::State { command } => Box::pin(run_state(&target_opts, command, json_out)).await,
         Command::Skill { command } => Box::pin(run_skill(&target_opts, command, json_out)).await,
         Command::Model { command } => Box::pin(run_model(&target_opts, command, json_out)).await,
         Command::Config { command } => Box::pin(run_config(&target_opts, command, json_out)).await,
@@ -294,8 +341,12 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
             Box::pin(run_identity(&target_opts, command, json_out)).await
         }
         Command::Token { command } => Box::pin(run_token(&target_opts, command, json_out)).await,
+        Command::Timeline { command } => {
+            Box::pin(run_timeline(&target_opts, command, json_out)).await
+        }
+        Command::Trace { command } => Box::pin(run_trace(&target_opts, command, json_out)).await,
         Command::Usage(args) => Box::pin(run_usage(&target_opts, &args, json_out)).await,
-        Command::Events(args) => Box::pin(run_events(&target_opts, &args, json_out)).await,
+        Command::Events { command } => Box::pin(run_events(&target_opts, command, json_out)).await,
         Command::Ext { command } => Box::pin(run_ext(&target_opts, command, json_out)).await,
         Command::Blob { command } => Box::pin(run_blob(&target_opts, command, json_out)).await,
         Command::External(args) => {

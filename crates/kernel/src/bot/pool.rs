@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use async_trait::async_trait;
 use proto::Actor;
 use proto::capability::CapabilityCall;
-use proto::control::BotSpawnRequest;
+use proto::control::{
+    BotSpawnRequest, TimelineCompactReceipt, TimelineContextSnapshot, TimelineSurfaceSnapshot,
+};
 use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::Signal;
@@ -26,23 +28,26 @@ use crate::bot::compactor::{BotCompactionDeps, compact_bot_now, maybe_compact_bo
 use crate::bot::context::{
     BotContextBuild, BotItemsProjection, build_bot_context, project_bot_items,
 };
+use crate::bot::prompt::compose_bot_system;
 use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
-use crate::error::{KernelError, Result};
+use crate::error::{KernelError, Result, StoreErrorKind};
 use crate::hook::HookRegistry;
 use crate::oracle::{
     Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle, validate_model_and_effort,
 };
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    TurnSurface, format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
+    TurnSurface, compute_usage_pct, estimate_context_tokens, estimate_parts_tokens,
+    flatten_parts_text, format_source_header, prepend_attribution, run_turn,
+    validate_non_empty_parts,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{
     AppendOutcome, BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord,
-    BotStatus, BotStore, BotSummary, EventStore, NewEvent, Timeline,
+    BotStatus, BotStore, BotSummary, EventStore, NewEvent, Timeline, load_uncompacted_events,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSummary};
 
@@ -273,6 +278,205 @@ impl BotPool {
     /// Queries Bots with optional status filter, keyword search, and keyset pagination.
     pub async fn query(&self, query: &BotQuery) -> Result<BotPage> {
         self.bots.query(query).await
+    }
+
+    /// Computes a read-only context occupancy snapshot for `bot_id` (`timeline.context`).
+    pub(crate) async fn inspect_context(
+        &self,
+        bot_id: &BotId,
+        include_summary: bool,
+    ) -> Result<TimelineContextSnapshot> {
+        let record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        let cfg = self.live_config.snapshot();
+        let model = record
+            .model
+            .clone()
+            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
+        let reasoning_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+        let max_context_tokens = self
+            .oracle
+            .model(&model)
+            .map(|spec| spec.max_context_tokens)
+            .filter(|&n| n > 0);
+        let surface = TurnSurface::for_bot(&record.policy, &self.capabilities, &self.skills, &cfg);
+        let system = compose_bot_system(&record, &surface);
+        let uncompacted = load_uncompacted_events(
+            self.events.as_ref(),
+            Timeline::Bot(record.id.as_str()),
+            record.compacted_through_id,
+        )
+        .await?;
+        let estimated_tokens =
+            estimate_context_tokens(&system, record.compacted_summary.as_deref(), &uncompacted);
+        let usage_pct = compute_usage_pct(estimated_tokens, max_context_tokens);
+        let summary_bytes = record.compacted_summary.as_ref().map_or(0, String::len);
+        Ok(TimelineContextSnapshot {
+            timeline: format!("bot:{}", record.id),
+            model,
+            reasoning_effort,
+            estimated_tokens,
+            max_context_tokens,
+            usage_pct,
+            uncompacted_events: uncompacted.len(),
+            compacted_through_id: record.compacted_through_id,
+            compacted_summary_bytes: summary_bytes,
+            compacted_summary: if include_summary {
+                record.compacted_summary
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Computes a read-only static `TurnSurface` snapshot for `bot_id` (`timeline.surface`).
+    pub(crate) async fn inspect_surface(
+        &self,
+        bot_id: &BotId,
+        include_prompt: bool,
+    ) -> Result<TimelineSurfaceSnapshot> {
+        let record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        let cfg = self.live_config.snapshot();
+        let model = record
+            .model
+            .clone()
+            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
+        let reasoning_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+        let surface = TurnSurface::for_bot(&record.policy, &self.capabilities, &self.skills, &cfg);
+        let system = compose_bot_system(&record, &surface);
+        let prompt_text = flatten_parts_text(&system);
+        let static_prompt_bytes = prompt_text.len();
+        let estimated_static_tokens = estimate_parts_tokens(&system);
+        let capabilities = surface.summarize_capabilities();
+        let static_slots = surface.summarize_slots();
+        let hooks = self.hooks.list_for_actor(Some(&record.policy));
+        Ok(TimelineSurfaceSnapshot {
+            timeline: format!("bot:{}", record.id),
+            actor: Self::bot_actor(&record),
+            model,
+            reasoning_effort,
+            capabilities,
+            group_instructions_count: surface.group_instructions.len(),
+            bot_claims: Vec::new(),
+            skills: surface.skills,
+            hooks,
+            static_slots,
+            model_routes: Vec::new(),
+            static_prompt_bytes,
+            estimated_static_tokens,
+            static_prompt: include_prompt.then_some(prompt_text),
+        })
+    }
+
+    /// Runs a synchronous manual compaction on an idle specialist `Bot` (`timeline.compact`),
+    /// rejecting `Running` bots with `Conflict` and `Closed` bots with `BotClosed`.
+    pub(crate) async fn compact_bot(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        keep_recent: Option<usize>,
+        instructions: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<TimelineCompactReceipt> {
+        if self.shutdown.is_cancelled() {
+            return Err(KernelError::ShuttingDown);
+        }
+        let _activation_guard = {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.contains_key(bot_id) {
+                return Err(KernelError::store(
+                    StoreErrorKind::Conflict,
+                    format!(
+                        "bot '{bot_id}' is currently running; wait for idle or stop it before compacting"
+                    ),
+                ));
+            }
+            let (done_tx, _done_rx) = watch::channel(false);
+            active.insert(
+                bot_id.clone(),
+                BotSlot::Activating {
+                    done: done_tx,
+                    closing: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            ActivatingBotGuard::new(Arc::clone(self), bot_id.clone())
+        };
+
+        let mut record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        if record.status.is_closed() {
+            return Err(KernelError::BotClosed(bot_id.clone()));
+        }
+        if record.status == BotStatus::Running {
+            return Err(KernelError::store(
+                StoreErrorKind::Conflict,
+                format!(
+                    "bot '{bot_id}' is currently running; wait for idle or stop it before compacting"
+                ),
+            ));
+        }
+
+        let cfg = self.live_config.snapshot();
+        let model = record
+            .model
+            .clone()
+            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
+        let model_spec = self
+            .oracle
+            .model(&model)
+            .unwrap_or_else(|| ModelSpec::fallback(&model));
+        let surface = TurnSurface::for_bot(&record.policy, &self.capabilities, &self.skills, &cfg);
+        let system = compose_bot_system(&record, &surface);
+        let before_events = load_uncompacted_events(
+            self.events.as_ref(),
+            Timeline::Bot(record.id.as_str()),
+            record.compacted_through_id,
+        )
+        .await?;
+        let before_tokens =
+            estimate_context_tokens(&system, record.compacted_summary.as_deref(), &before_events);
+
+        let min_recent_steps = keep_recent.unwrap_or(cfg.bot_min_recent_steps).max(1);
+        let deps = BotCompactionDeps {
+            model: &model,
+            max_context_tokens: model_spec.max_context_tokens,
+            watermark_pct: 100,
+            min_recent_steps,
+            instructions,
+            infer: &self.infer,
+            events: self.events.as_ref(),
+            bots: self.bots.as_ref(),
+            telemetry: self.telemetry.as_ref(),
+            clock: self.clock.as_ref(),
+        };
+        let outcome = compact_bot_now(deps, &mut record, cancel).await?;
+        let (compacted, after_tokens) = match outcome {
+            Some(remaining) => (
+                true,
+                estimate_context_tokens(&system, record.compacted_summary.as_deref(), &remaining),
+            ),
+            None => (false, before_tokens),
+        };
+        Ok(TimelineCompactReceipt {
+            timeline: format!("bot:{}", record.id),
+            compacted,
+            before_tokens,
+            after_tokens,
+            compacted_through_id: record.compacted_through_id,
+            summary_bytes: record.compacted_summary.as_ref().map_or(0, String::len),
+        })
     }
 
     /// Creates a new specialist `Bot` in `BotStore` from a typed [`BotSpawnRequest`] and optionally
@@ -1586,6 +1790,7 @@ impl<'a> BotTurnHost<'a> {
             max_context_tokens,
             watermark_pct,
             min_recent_steps,
+            instructions: None,
             infer: &pool.infer,
             events: pool.events.as_ref(),
             bots: pool.bots.as_ref(),
