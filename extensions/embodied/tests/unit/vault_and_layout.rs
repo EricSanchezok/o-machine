@@ -1,0 +1,67 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::fs;
+
+use om_ext_embodied::{EmbodiedLayout, EmbodiedMasterKey, EmbodiedVault};
+use tempfile::tempdir;
+
+use crate::TestResult;
+
+#[test]
+fn vault_encrypts_secrets_hashes_body_tokens_and_rejects_wrong_key() -> TestResult {
+    let tmp = tempdir()?;
+    let layout = EmbodiedLayout::ensure(tmp.path())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(layout.root())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let vault = EmbodiedVault::open(&layout, None)?;
+    vault.set_cerebellum_secret("deepseek_s1", "sk-super-secret-value-123".to_owned())?;
+    assert!(vault.has_cerebellum_secret("deepseek_s1"));
+    assert_eq!(
+        vault
+            .get_cerebellum_secret("deepseek_s1")
+            .ok_or("missing secret")?
+            .as_str(),
+        "sk-super-secret-value-123"
+    );
+
+    let token = vault.create_body_token("body_alpha")?;
+    assert!(token.starts_with("om-bt-"));
+    assert!(vault.has_body_token("body_alpha"));
+    assert_eq!(
+        vault.authenticate_body_token(token.as_str()).as_deref(),
+        Some("body_alpha")
+    );
+    assert_eq!(vault.authenticate_body_token("om-bt-wrong-token"), None);
+
+    let on_disk = fs::read(layout.vault_path())?;
+    assert!(!on_disk.windows(16).any(|w| w == b"sk-super-secret-"));
+    assert!(!on_disk.windows(token.len()).any(|w| w == token.as_bytes()));
+
+    let reopened = EmbodiedVault::open(&layout, None)?;
+    assert_eq!(
+        reopened
+            .get_cerebellum_secret("deepseek_s1")
+            .ok_or("missing persisted secret")?
+            .as_str(),
+        "sk-super-secret-value-123"
+    );
+    assert_eq!(
+        reopened.authenticate_body_token(token.as_str()).as_deref(),
+        Some("body_alpha")
+    );
+
+    let wrong_key = EmbodiedMasterKey::generate();
+    assert!(EmbodiedVault::open_with_key(layout.vault_path(), wrong_key).is_err());
+
+    assert!(reopened.revoke_body_token("body_alpha")?);
+    assert_eq!(reopened.authenticate_body_token(token.as_str()), None);
+    Ok(())
+}

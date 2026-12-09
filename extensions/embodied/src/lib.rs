@@ -1,0 +1,81 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Universal real-time embodied dual-brain runtime extension (`om-ext-embodied`) for O-Machine.
+//!
+//! Architecture & governance: [ADR 0025](../../docs/decisions/0025-embodied-extension-architecture.md)
+//! and [Spec 0025](../../docs/specs/0025-embodied-extension.md).
+//!
+//! Minimal public API surface:
+//! - [`contract`]: Pure serializable Body Protocol (`om-body/0-alpha`), Cerebellum Policy
+//!   Interface, Control RPC, and Bot tool DTOs + validators.
+//! - [`config::EmbodiedRuntimeConfig`]: Declarative hot-reloadable configuration.
+//! - [`client::EmbodiedControlClient`]: Typed `embodied.*` Control Plane trait for [`sdk::OMachineClient`].
+//! - [`env`]: Sole `OMACHINE_EMBODIED_*` process environment registry (`ENV_SPECS`).
+//! - Under `feature = "host"`: [`EmbodiedManager`], [`EmbodiedLayout`], [`EmbodiedVault`],
+//!   [`EmbodiedMasterKey`], [`BlobBridge`], [`MediaFrameCodec`], [`MediaFrameHeader`],
+//!   [`MediaKindByte`], [`DecodedMediaFrame`].
+//! - Under `feature = "client"`: [`cli`].
+
+#[cfg(feature = "host")]
+pub mod blob_bridge;
+#[cfg(feature = "host")]
+mod body;
+#[cfg(feature = "host")]
+mod cerebellum;
+#[cfg(feature = "client")]
+pub mod cli;
+pub mod client;
+pub mod config;
+pub mod contract;
+pub mod env;
+#[cfg(feature = "host")]
+mod handler;
+#[cfg(feature = "host")]
+mod host_port;
+#[cfg(feature = "host")]
+pub mod layout;
+#[cfg(feature = "host")]
+mod session;
+#[cfg(feature = "host")]
+pub mod vault;
+
+#[cfg(feature = "host")]
+pub use blob_bridge::{BlobBridge, UploadedBlob};
+#[cfg(feature = "host")]
+pub use body::{
+    DecodedMediaFrame, MediaFrameCodec, MediaFrameHeader, MediaKindByte, OMBF_MAGIC, OMBF_VERSION,
+};
+pub use client::EmbodiedControlClient;
+pub use config::EmbodiedRuntimeConfig;
+pub use contract::{
+    ActionChunkPayload, ActionDimensionSpec, ActionMode, ActionSpaceSpec, ActiveExecution,
+    AttachToolArgs, BODY_PROTOCOL_VERSION, BodyBindCerebellumRequest, BodyEvent, BodyExecuteAck,
+    BodyExecuteCommand, BodyExecutePayload, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck,
+    BodyIdRequest, BodyInboundEnvelope, BodyInvokeToolCommand, BodyListResponse,
+    BodyOutboundEnvelope, BodyPerceptionFrame, BodySafetyLockRequest, BodySenseRequest,
+    BodySkillSpec, BodySpec, BodyStopCommand, BodyStopMode, BodySummary, BodyTokenCreateResponse,
+    BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult, BodyTransportSpec,
+    BodyUpsertRequest, CerebellumActionRequest, CerebellumChunkSpec, CerebellumConfidence,
+    CerebellumDecision, CerebellumDirectiveInput, CerebellumEscalation, CerebellumIdRequest,
+    CerebellumListResponse, CerebellumMediaFrame, CerebellumPerceptionInput, CerebellumProtocol,
+    CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse, CerebellumSummary,
+    CerebellumTestReport, CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DecisionAxisSpec,
+    DetachToolArgs, Directive, DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EMBODIED_EXTENSION_ID,
+    EmbodiedConfigTestReport, EmbodiedError, EmbodiedStatusReport, EscalationUrgency,
+    HOOK_EMBODIED_STATE, HysteresisDecisionKind, HysteresisHint, LABEL_EMBODIED_BODY,
+    ListBodiesToolArgs, MediaFrameRef, MediaStreamSpec, NamedTensor, ObserveToolArgs,
+    RemoveResponse, Result, SensoryCue, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
+    SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceRequest,
+    SessionTraceResponse, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
+    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name,
+    sanitize_untrusted_text, validate_body_handshake, validate_cerebellum_spec,
+    validate_identifier, wrap_untrusted_body_telemetry,
+};
+#[cfg(feature = "host")]
+pub use handler::EmbodiedManager;
+#[cfg(feature = "host")]
+pub use layout::EmbodiedLayout;
+#[cfg(feature = "host")]
+pub use vault::{EmbodiedMasterKey, EmbodiedVault};

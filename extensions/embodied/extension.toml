@@ -1,0 +1,150 @@
+schema_version = 1
+
+[extension]
+id = "embodied"
+version = "0.1.0"
+name = "Embodied Dual-Brain Runtime"
+description = "Domain-agnostic System-2/System-1 real-time embodiment orchestrator connecting O-Machine Bots with pluggable remote Cerebellum APIs and external Body Adapters"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-embodied"
+args = []
+cli_command = "bin/om-embodied"
+pass_env = []
+
+[permissions]
+upcalls = ["capability", "hook", "control", "signal", "skill"]
+hook_points = ["before_infer"]
+control_provide = ["embodied"]
+signal_emit = ["embodied"]
+syscalls = ["storage", "secrets", "bot_control"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "embodied.test_config"
+
+[[config.fields]]
+key = "ws_listen_addr"
+type = "string"
+title = "Reverse WebSocket Listen Address"
+description = "Socket address for external Body Adapters connecting via ReverseWsTransport (e.g. '127.0.0.1:9470', '0.0.0.0:9470', '127.0.0.1:0' for ephemeral, or empty to disable listener)"
+suggestions = ["127.0.0.1:9470", "0.0.0.0:9470", "127.0.0.1:0"]
+default = "127.0.0.1:9470"
+max_len = 128
+
+[[config.fields]]
+key = "disconnect_grace_secs"
+type = "integer"
+title = "Body Disconnect Grace Window (Seconds)"
+description = "Duration to retain a disconnected Body's dynamic CapabilityGroup mounted (returning temporarily_unavailable instead of invalidating Prompt KV-Caches)"
+min = 0
+max = 86400
+default = 300
+
+[[config.fields]]
+key = "default_max_rate_hz"
+type = "integer"
+title = "Default Max Perception/Control Rate (Hz)"
+description = "Upper bound on negotiated remote Cerebellum tick frequency per Body"
+min = 1
+max = 60
+default = 10
+
+[[config.fields]]
+key = "default_cerebellum_timeout_ms"
+type = "integer"
+title = "Default Cerebellum Request Timeout (ms)"
+description = "Default per-step HTTP timeout when calling remote Cerebellum inference APIs"
+min = 50
+max = 30000
+default = 400
+
+[[config.fields]]
+key = "default_switch_margin"
+type = "number"
+title = "Default Hysteresis Switch Margin"
+description = "Minimum probability advantage required to preempt an interruptible in-progress discrete action during min_commit_ms (0 disables)"
+min = 0.0
+max = 1.0
+default = 0.15
+
+[[config.fields]]
+key = "default_min_commit_ms"
+type = "integer"
+title = "Default Action Min Commit Window (ms)"
+description = "Minimum milliseconds to hold an interruptible action before allowing non-preempting switch (0 disables)"
+min = 0
+max = 60000
+default = 500
+
+[[config.fields]]
+key = "escalation_confirm_ticks"
+type = "integer"
+title = "Escalation Debounce Confirm Ticks"
+description = "Consecutive ticks required to confirm non-urgent Cerebellum escalation or low-confidence fallback before waking the Bot"
+min = 1
+max = 20
+default = 2
+
+[[config.fields]]
+key = "escalation_cooldown_secs"
+type = "integer"
+title = "Escalation Cooldown (Seconds)"
+description = "Minimum seconds between repeated non-urgent escalations sharing the same (body_id, code)"
+min = 0
+max = 3600
+default = 15
+
+[[config.fields]]
+key = "escalation_min_confidence"
+type = "number"
+title = "Escalation Low-Confidence Floor"
+description = "Top-1 probability threshold below which consecutive uncertain steps trigger Gate-2 escalation (0 disables)"
+min = 0.0
+max = 1.0
+default = 0.35
+
+[[config.fields]]
+key = "escalation_max_entropy"
+type = "number"
+title = "Escalation High-Entropy Ceiling"
+description = "Normalized Shannon entropy threshold above which consecutive uncertain steps trigger Gate-2 escalation (1.0 disables)"
+min = 0.0
+max = 1.0
+default = 0.88
+
+[[config.fields]]
+key = "circuit_breaker_threshold"
+type = "integer"
+title = "Cerebellum Circuit Breaker Threshold"
+description = "Consecutive remote Cerebellum failures before failing over to fallback_id or pausing the session"
+min = 1
+max = 50
+default = 3
+
+[[config.fields]]
+key = "max_tools_per_body"
+type = "integer"
+title = "Maximum Dynamic Domain Tools Per Body"
+description = "Upper cap on domain_tools one Body may dynamically mount into its isolated CapabilityGroup"
+min = 0
+max = 64
+default = 32
+
+[[config.fields]]
+key = "trace_ring_capacity"
+type = "integer"
+title = "Session Trace Ring Capacity"
+description = "Maximum recent control ticks retained per Body session in the in-memory SessionRecorder ring buffer"
+min = 16
+max = 4096
+default = 512
+
+[[config.fields]]
+key = "force_require_safety_unlock"
+type = "boolean"
+title = "Force Require Safety Unlock On All Bodies"
+description = "Operator-level safety override forcing SafetyLocked on attach even when a Body declares require_safety_unlock = false"
+default = false

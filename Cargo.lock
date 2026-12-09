@@ -3137,6 +3137,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-ext-embodied"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chacha20poly1305",
+ "clap",
+ "cliclack",
+ "futures-util",
+ "gateway",
+ "hkdf",
+ "host",
+ "http",
+ "jsonschema",
+ "kernel",
+ "libc",
+ "process-wrap",
+ "proto",
+ "rand 0.10.4",
+ "reqwest 0.13.5",
+ "sdk",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "om-ext-mcp"
 version = "0.1.0"
 dependencies = [

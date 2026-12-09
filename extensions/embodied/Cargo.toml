@@ -1,0 +1,114 @@
+[package]
+name = "om-ext-embodied"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "First-party domain-agnostic real-time dual-brain embodiment extension for O-Machine (oms-ext-embodied runtime + om-embodied companion CLI)"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-embodied"
+path = "src/bin/oms_ext_embodied.rs"
+test = false
+required-features = ["host"]
+
+[[bin]]
+name = "om-embodied"
+path = "src/bin/om_embodied.rs"
+test = false
+required-features = ["client"]
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+required-features = ["host"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host", "client"]
+
+[features]
+default = ["host", "client"]
+client = [
+    "dep:clap",
+    "dep:cliclack",
+    "dep:tokio",
+    "dep:zeroize",
+    "sdk/ext-cli",
+    "host/tui",
+]
+host = [
+    "dep:async-trait",
+    "dep:base64",
+    "dep:bytes",
+    "dep:chacha20poly1305",
+    "dep:clap",
+    "dep:futures-util",
+    "dep:hkdf",
+    "dep:http",
+    "dep:jsonschema",
+    "dep:libc",
+    "dep:process-wrap",
+    "dep:rand",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:tracing",
+    "dep:url",
+    "dep:zeroize",
+    "sdk/ext-daemon",
+    "host/process",
+]
+
+[dependencies]
+proto.workspace = true
+host.workspace = true
+sdk = { workspace = true, default-features = false, features = ["client"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+clap = { workspace = true, optional = true }
+cliclack = { workspace = true, optional = true }
+
+async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+hkdf = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+jsonschema = { workspace = true, optional = true }
+process-wrap = { workspace = true, optional = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+rand = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["json"] }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+gateway = { workspace = true, features = ["server"] }
+host = { workspace = true, features = ["bundle"] }
+kernel.workspace = true
+storage = { workspace = true, features = ["in-memory"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
