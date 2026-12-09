@@ -81,7 +81,9 @@ impl SecretVaultStore for InMemorySecretVaultStore {
 #[test]
 fn extension_manifest_declares_minimal_permissions() -> TestResult {
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
-    assert_eq!(manifest.extension.id.as_str(), "mcp");
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/mcp");
+    assert_eq!(ext_id.as_str(), "mcp");
     assert_eq!(manifest.runtime.command.as_deref(), Some("bin/oms-ext-mcp"));
     assert_eq!(manifest.runtime.cli_command.as_deref(), Some("bin/om-mcp"));
     assert!(
@@ -90,7 +92,7 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
         manifest.runtime.pass_env
     );
 
-    let perms = manifest.to_permissions();
+    let perms = manifest.bind_permissions(&ext_id)?;
     assert_eq!(
         perms.upcalls,
         BTreeSet::from([
@@ -110,7 +112,11 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
     let cfg = &manifest.config;
     assert_eq!(cfg.schema_version, 1);
     assert_eq!(cfg.reload, ConfigReloadMode::Hot);
-    assert_eq!(cfg.test_action.as_deref(), Some("mcp.test_config"));
+    assert_eq!(cfg.test_action.as_deref(), Some("$self.test_config"));
+    assert_eq!(
+        cfg.resolve_test_action(&ext_id)?.as_deref(),
+        Some("mcp.test_config")
+    );
     let keys: BTreeSet<&str> = cfg.fields.iter().map(|f| f.key.as_str()).collect();
     assert_eq!(
         keys,

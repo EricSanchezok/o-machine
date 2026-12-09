@@ -1926,7 +1926,11 @@ pub fn default_permissions_for_role(
 pub fn control_service_spec() -> ControlServiceSpec {
     ControlServiceSpec {
         namespace: REALTIME_CONTROL_NAMESPACE.to_owned(),
-        interface: Some(REALTIME_CONTROL_NAMESPACE.to_owned()),
+        interface: proto::InterfaceContract::new(
+            REALTIME_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok(),
         description: Some(
             "Real-time WebRTC SFU session broker, Floor Control lease arbiter, server data injector, and LiveKit AgentDispatch coordinator"
                 .to_owned(),
@@ -2336,8 +2340,14 @@ fn dispatch_delete_schema() -> Value {
 
 /// Builds the declarative custom [`SignalSpec`] catalog published on `WS /v1/extension` (`signal.list`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn signal_specs() -> Vec<SignalSpec> {
-    vec![
+    let contract = proto::SignalContract::new(
+        REALTIME_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )
+    .ok();
+    let specs = vec![
         SignalSpec::new(SIGNAL_SESSION_OPENED)
             .with_description("Emitted when a real-time SFU session is opened")
             .with_payload_schema(json!({
@@ -2425,5 +2435,12 @@ pub fn signal_specs() -> Vec<SignalSpec> {
                     "reason": { "type": "string", "enum": ["token_revoked", "kicked"], "description": "Structured eviction reason." }
                 }
             })),
-    ]
+    ];
+    specs
+        .into_iter()
+        .map(|mut s| {
+            s.contract.clone_from(&contract);
+            s
+        })
+        .collect()
 }

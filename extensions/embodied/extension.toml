@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "embodied"
+package = "omachine/embodied"
 version = "0.1.0"
 name = "Embodied Dual-Brain Runtime"
 description = "Domain-agnostic System-2/System-1 real-time embodiment orchestrator connecting O-Machine Bots with pluggable remote Cerebellum APIs and external Body Adapters"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["embodied@1.0", "signal:embodied@1.0"]
 
 [runtime]
 command = "bin/oms-ext-embodied"
@@ -16,14 +20,14 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "hook", "control", "signal", "skill"]
 hook_points = ["before_infer"]
-control_provide = ["embodied"]
-signal_emit = ["embodied"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage", "secrets", "bot_control"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "embodied.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "ws_listen_addr"

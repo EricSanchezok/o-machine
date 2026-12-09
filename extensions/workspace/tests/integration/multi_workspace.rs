@@ -330,15 +330,45 @@ async fn verify_unbound_other_node_and_missing_bot_routing(
         labels_other,
     )
     .await?;
-    let pwd_other = bot_other
-        .call_text(exec_cap, json!({ "cmd": "pwd" }))
+    let (other_err, other_msg) = bot_other
+        .call_raw(exec_cap, json!({ "cmd": "pwd" }))
         .await?;
-    assert!(pwd_other.contains(&default_canon));
+    assert!(
+        other_err && other_msg.starts_with("[not_found]") && other_msg.contains("other-mac"),
+        "misrouted workspace.node must fail closed with [not_found], got ({other_err}, {other_msg})"
+    );
     assert!(
         oracle
             .take_captured()
             .iter()
             .all(|c| !c.items_text.contains("<workspace_context"))
+    );
+
+    let _ = oracle.take_captured();
+    let mut labels_partial = BTreeMap::new();
+    labels_partial.insert(LABEL_WORKSPACE_ID.to_owned(), "proj-b".to_owned());
+    let bot_partial = BotToolDriver::spawn_with_labels(
+        Arc::clone(&h.kernel),
+        bundle.clone(),
+        Arc::clone(oracle),
+        "bot-partial-label",
+        labels_partial,
+    )
+    .await?;
+    let (partial_err, partial_msg) = bot_partial
+        .call_raw(exec_cap, json!({ "cmd": "pwd" }))
+        .await?;
+    assert!(
+        partial_err
+            && partial_msg.starts_with("[not_found]")
+            && partial_msg.contains(LABEL_WORKSPACE_NODE),
+        "partial workspace.id without workspace.node must fail closed, got ({partial_err}, {partial_msg})"
+    );
+    assert!(
+        oracle
+            .take_captured()
+            .iter()
+            .any(|c| c.items_text.contains("status=\"not_found\""))
     );
 
     let _ = oracle.take_captured();
@@ -578,6 +608,13 @@ async fn extension_plane_e2e_state_store_restart_recovery_unavailable_degradatio
     assert!(persisted_ids.contains(&DEFAULT_WORKSPACE_ID));
     assert!(persisted_ids.contains(&"proj-ok"));
     assert!(persisted_ids.contains(&"proj-vanish"));
+
+    verify_pre_sync_upsert_preserves_persisted_workspaces(
+        &h.endpoint,
+        &h.sidecar_token,
+        tmp.path(),
+    )
+    .await?;
 
     std::fs::remove_dir_all(&proj_vanish)?;
 
@@ -1179,5 +1216,58 @@ async fn macos_seatbelt_write_boundary_toolchains_and_redline_denies_e2e() -> Te
     assert!(fx.pm.kill_proc(&proc_id, Some("proj-a")).await);
 
     fx.pm.shutdown().await;
+    Ok(())
+}
+
+async fn verify_pre_sync_upsert_preserves_persisted_workspaces(
+    endpoint: &str,
+    sidecar_token: &str,
+    base_dir: &std::path::Path,
+) -> TestResult {
+    let proj_early = base_dir.join("proj-early");
+    std::fs::create_dir_all(&proj_early)?;
+    let ext_omachine = OMachineClient::new(ClientConfig::new(endpoint, sidecar_token))?;
+    let pre_sync_manager = WorkspaceManager::new(WorkspaceConfig {
+        source_id: SourceId::new("ext:workspace")?,
+        default_workdir: base_dir.join("default_ws"),
+        custom_claim: None,
+        spool_dir: base_dir.join("spools"),
+        skills_dir: None,
+        omachine: Some(ext_omachine),
+        allow_skill_write: true,
+        child_env: capture_sanitized_child_env(&[]),
+        mirror_profile: MirrorProfile::Global,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
+        limits: test_limits(),
+    })?;
+    pre_sync_manager
+        .workspace_upsert(&WorkspaceUpsertRequest {
+            workspace_id: "proj-early".to_owned(),
+            name: Some("Early Upsert".to_owned()),
+            root: Some(proj_early),
+            extra_dirs: Vec::new(),
+            create_if_missing: false,
+        })
+        .await?;
+    let listed = pre_sync_manager.workspace_list(&WorkspaceListRequest::default())?;
+    let ids: Vec<&str> = listed
+        .workspaces
+        .iter()
+        .map(|w| w.workspace_id.as_str())
+        .collect();
+    assert!(ids.contains(&DEFAULT_WORKSPACE_ID));
+    assert!(ids.contains(&"proj-ok"));
+    assert!(ids.contains(&"proj-vanish"));
+    assert!(ids.contains(&"proj-early"));
+    pre_sync_manager
+        .workspace_remove(&WorkspaceRemoveRequest {
+            workspace_id: "proj-early".to_owned(),
+            force: false,
+        })
+        .await?;
+    pre_sync_manager.shutdown().await;
     Ok(())
 }

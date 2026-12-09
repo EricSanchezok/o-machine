@@ -1383,24 +1383,39 @@ fn assert_bot_before_infer_routing(
             .render_workspace_context(&bot_actor, &other_node_labels, 4096)
             .is_none()
     );
+
+    let mut partial_labels = BTreeMap::new();
+    partial_labels.insert(LABEL_WORKSPACE_ID.to_owned(), "proj-new".to_owned());
+    let partial_xml = manager
+        .render_workspace_context(&bot_actor, &partial_labels, 4096)
+        .ok_or("expected partial-label Bot not_found workspace_context")?;
+    assert!(partial_xml.contains("status=\"not_found\""));
+    assert!(partial_xml.contains(LABEL_WORKSPACE_NODE));
+    assert!(partial_xml.contains("Do not retry"));
     Ok(())
 }
 
 #[test]
 fn workspace_manifest_declares_valid_permissions_hooks_signals_and_hot_config() -> TestResult {
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
-    assert_eq!(manifest.extension.id.as_str(), "workspace");
-    let perms = manifest.to_permissions();
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/workspace");
+    assert_eq!(ext_id.as_str(), "workspace");
+    let perms = manifest.bind_permissions(&ext_id)?;
     assert!(perms.upcalls.contains(&UpcallKind::Capability));
     assert!(perms.upcalls.contains(&UpcallKind::Hook));
     assert!(perms.upcalls.contains(&UpcallKind::Control));
     assert!(perms.upcalls.contains(&UpcallKind::Signal));
     assert!(perms.hook_points.contains(&HookPoint::BeforeInfer));
-    assert!(manifest.permissions.control_provide.contains("workspace"));
-    assert!(manifest.permissions.signal_emit.contains("workspace"));
+    assert!(manifest.permissions.control_provide.contains("$self"));
+    assert!(manifest.permissions.signal_emit.contains("$self"));
     assert_eq!(manifest.config.reload, proto::ConfigReloadMode::Hot);
     assert_eq!(
         manifest.config.test_action.as_deref(),
+        Some("$self.test_config")
+    );
+    assert_eq!(
+        manifest.config.resolve_test_action(&ext_id)?.as_deref(),
         Some("workspace.test_config")
     );
     assert_eq!(manifest.config.fields.len(), 9);
@@ -2160,5 +2175,135 @@ fn workspace_control_client_validates_namespace() -> TestResult {
             "WorkspaceControlClient must reject invalid namespace '{bad}'"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn workspace_env_specs_are_unique() {
+    let mut seen = std::collections::BTreeSet::new();
+    for spec in om_ext_workspace::env::ENV_SPECS {
+        assert!(
+            seen.insert(spec.name),
+            "duplicate ENV_SPECS entry '{}'",
+            spec.name
+        );
+    }
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn workspace_signals_contracts_and_seatbelt_redline_invariants() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let manager = WorkspaceManager::new(WorkspaceConfig {
+        source_id: SourceId::new("ext:workspace-lab")?,
+        default_workdir: tmp.path().join("default"),
+        custom_claim: None,
+        spool_dir: tmp.path().join("spools"),
+        skills_dir: None,
+        omachine: None,
+        allow_skill_write: true,
+        child_env: build_sanitized_child_env(std::iter::empty::<(String, String)>(), &[]),
+        mirror_profile: MirrorProfile::Global,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        control_namespace: Some("workspace-lab".to_owned()),
+        limits: WorkspaceLimits::default(),
+    })?;
+
+    let services = manager.control_services();
+    assert_eq!(services.len(), 1);
+    assert_eq!(
+        services[0].interface,
+        Some(proto::InterfaceContract::new(
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )?)
+    );
+
+    let signals = manager.signal_specs();
+    assert_eq!(signals.len(), 4);
+    let expected_contract = proto::SignalContract::new(
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )?;
+    for sig in &signals {
+        assert_eq!(
+            sig.contract.as_ref(),
+            Some(&expected_contract),
+            "signal '{}' must declare signal:workspace@1.0 contract",
+            sig.name
+        );
+    }
+
+    // Seatbelt redline must protect trust.json and extensions.lock even under supervised spool
+    // paths rooted inside ~/.o-machine-server/extensions/<id>/data/.
+    let host_home = PathBuf::from("/Users/alice");
+    let supervised_plan = om_ext_workspace::platform::build_macos_sandbox_plan(
+        &om_ext_workspace::platform::LaunchSpec {
+            command: "echo hi".to_owned(),
+            cwd: PathBuf::from("/Users/alice/.o-machine-server/workspace"),
+            workspace_root: PathBuf::from("/Users/alice/.o-machine-server/workspace"),
+            extra_dirs: Vec::new(),
+            home_dir: PathBuf::from(
+                "/Users/alice/.o-machine-server/extensions/workspace/data/spools/default/home",
+            ),
+            temp_dir: PathBuf::from(
+                "/Users/alice/.o-machine-server/extensions/workspace/data/spools/default/tmp/p1",
+            ),
+            skills_dir: None,
+            spool_logs_dir: None,
+            env: BTreeMap::new(),
+            pipe_stdin: false,
+            sandbox_mode: SandboxMode::Auto,
+            self_exe: None,
+            host_home: Some(host_home.clone()),
+            darwin_temp_dirs: Vec::new(),
+        },
+    );
+    assert!(
+        !supervised_plan
+            .deny_paths
+            .contains(&host_home.join(".o-machine-server/extensions")),
+        "Shadow-Guard must not shadow supervised extension data dir"
+    );
+    assert!(
+        supervised_plan
+            .deny_paths
+            .contains(&host_home.join(".o-machine-server/extensions/trust.json"))
+    );
+    assert!(
+        supervised_plan
+            .deny_paths
+            .contains(&host_home.join(".o-machine-server/extensions/extensions.lock"))
+    );
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_cli_auto_resolves_injected_extension_id_namespace() -> TestResult {
+    use clap::Parser as _;
+    use om_ext_workspace::cli::WorkspaceCli;
+
+    let mut cli = WorkspaceCli::try_parse_from(["om-workspace", "status"])?;
+    assert_eq!(cli.namespace, None);
+    cli.target.extension_id = Some("workspace-gpu".to_owned());
+    assert_eq!(
+        cli.target.resolve_control_namespace(
+            cli.namespace.as_deref(),
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+        ),
+        "workspace-gpu"
+    );
+    let cli_explicit =
+        WorkspaceCli::try_parse_from(["om-workspace", "--namespace", "workspace-lab", "status"])?;
+    assert_eq!(
+        cli_explicit.target.resolve_control_namespace(
+            cli_explicit.namespace.as_deref(),
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+        ),
+        "workspace-lab"
+    );
     Ok(())
 }

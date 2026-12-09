@@ -43,14 +43,9 @@ pub struct WorkspaceCli {
     /// Server connection & output flags injected by `om workspace ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
-    /// Target workspace Control Plane namespace (e.g. `workspace`, `workspace-macbook`).
-    #[arg(
-        long,
-        global = true,
-        env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE,
-        default_value = DEFAULT_WORKSPACE_CONTROL_NAMESPACE
-    )]
-    pub namespace: String,
+    /// Target workspace Control Plane namespace (defaults to injected `OMACHINE_EXT_ID` or `"workspace"`).
+    #[arg(long, global = true, env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE)]
+    pub namespace: Option<String>,
     /// Workspace operation to execute.
     #[command(subcommand)]
     pub command: WorkspaceCommand,
@@ -284,7 +279,11 @@ pub async fn dispatch(cli: WorkspaceCli) -> Result<()> {
         .target
         .build_client()
         .map_err(WorkspaceError::Transport)?;
-    let workspace = WorkspaceControlClient::new(&client, &cli.namespace)
+    let namespace = cli.target.resolve_control_namespace(
+        cli.namespace.as_deref(),
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    );
+    let workspace = WorkspaceControlClient::new(&client, namespace)
         .map_err(|err| WorkspaceError::InvalidArgument(err.to_string()))?;
 
     match cli.command {

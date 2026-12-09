@@ -275,6 +275,10 @@ impl WorkspaceManager {
     /// and writing back `"default"` if not yet persisted so offline clients can read the full catalog.
     pub async fn sync_persisted_workspaces(&self) -> Result<()> {
         let _guard = self.mutate_lock.lock().await;
+        self.sync_persisted_workspaces_locked().await
+    }
+
+    async fn sync_persisted_workspaces_locked(&self) -> Result<()> {
         let Some(client) = self.omachine.clone() else {
             self.state_loaded.store(true, Ordering::Release);
             return Ok(());
@@ -410,38 +414,54 @@ impl WorkspaceManager {
         let Some(ns) = self.control_namespace.as_deref() else {
             return Vec::new();
         };
+        let contract = proto::SignalContract::new(
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        let attach = |mut spec: SignalSpec| {
+            spec.contract.clone_from(&contract);
+            spec
+        };
         vec![
-            SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_PROC_STARTED}")).with_description(
-                "Emitted when a managed workspace command spawns inside a logical workspace",
+            attach(
+                SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_PROC_STARTED}")).with_description(
+                    "Emitted when a managed workspace command spawns inside a logical workspace",
+                ),
             ),
-            SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_PROC_EXITED}")).with_description(
-                "Emitted when a managed workspace command exits, is killed, or is OOM-terminated",
+            attach(
+                SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_PROC_EXITED}")).with_description(
+                    "Emitted when a managed workspace command exits, is killed, or is OOM-terminated",
+                ),
             ),
-            SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_SKILLS_SYNCED}")).with_description(
-                "Emitted when $OMACHINE_SKILLS_DIR reconciles a skill catalog update or sync error transition",
+            attach(
+                SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_SKILLS_SYNCED}")).with_description(
+                    "Emitted when $OMACHINE_SKILLS_DIR reconciles a skill catalog update or sync error transition",
+                ),
             ),
-            SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_WORKSPACES_CHANGED}")).with_description(
-                "Emitted when a logical workspace is created, updated, or removed on this node",
+            attach(
+                SignalSpec::new(format!("{ns}.{SIGNAL_SUFFIX_WORKSPACES_CHANGED}"))
+                    .with_description(
+                        "Emitted when a logical workspace is created, updated, or removed on this node",
+                    ),
             ),
         ]
     }
 
     /// Declares the self-described `<ns>.*` Control Plane service (`13` actions with schemas,
-    /// protocol `interface = "workspace"`), or empty when running in capability-only mode.
+    /// protocol `interface = "workspace@1.0"`), or empty when running in capability-only mode.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn control_services(&self) -> Vec<ControlServiceSpec> {
         let Some(ns) = self.control_namespace.as_deref() else {
             return Vec::new();
         };
-        vec![
-            ControlServiceSpec::new(ns)
-                .with_interface(DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
-                .with_description(
-                    "Multi-workspace execution sandbox, dynamic workspace directory management, environment probes, process inspection/logs/stdin, and confined filesystem browsing",
-                )
-                .with_actions(vec![
-                    ControlActionSpec::new(
+        let mut spec = ControlServiceSpec::new(ns)
+            .with_description(
+                "Multi-workspace execution sandbox, dynamic workspace directory management, environment probes, process inspection/logs/stdin, and confined filesystem browsing",
+            )
+            .with_actions(vec![
+                ControlActionSpec::new(
                         CONTROL_STATUS,
                         "Inspect logical workspaces, environment probes, sandbox posture, limits, and process totals",
                     ),
@@ -605,8 +625,13 @@ impl WorkspaceManager {
                         },
                         "additionalProperties": false
                     })),
-                ]),
-        ]
+                ]);
+        spec.interface = proto::InterfaceContract::new(
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        vec![spec]
     }
 
     /// Always returns the single fixed Bot [`CapabilityGroup`] (`"ws"`). Dynamic logical workspace
@@ -662,14 +687,26 @@ impl WorkspaceManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                match label_node {
-                    Some(other) if other != self.node_id => None,
-                    None => {
+                match (label_node, label_ws) {
+                    (Some(other), _) if other != self.node_id => None,
+                    (None, None) => {
                         let default_ws = self.get_workspace(DEFAULT_WORKSPACE_ID)?;
                         render_unbound_bot_workspace_xml(&node_attr, &group_attr, &default_ws, cap)
                     }
-                    Some(_) => {
-                        let target_id = label_ws.unwrap_or(DEFAULT_WORKSPACE_ID);
+                    (None, Some(ws_id)) => {
+                        let ws_attr = escape_xml_attr(ws_id);
+                        let header = format!(
+                            "<workspace_context node=\"{node_attr}\" group=\"{group_attr}\" workspace_id=\"{ws_attr}\" status=\"not_found\">\n"
+                        );
+                        let full = format!(
+                            "{header}Bot sets {LABEL_WORKSPACE_ID}='{}' without {LABEL_WORKSPACE_NODE}. Do not retry workspace commands; ask the user or coordinator to set {LABEL_WORKSPACE_NODE}='{}' or remove {LABEL_WORKSPACE_ID}.\n{WORKSPACE_XML_CLOSE}",
+                            escape_xml_text(ws_id),
+                            escape_xml_text(&self.node_id),
+                        );
+                        clamp_workspace_xml(full, header.len(), cap)
+                    }
+                    (Some(_), maybe_ws) => {
+                        let target_id = maybe_ws.unwrap_or(DEFAULT_WORKSPACE_ID);
                         let target_ws = self.get_workspace(target_id);
                         render_bound_bot_workspace_xml(
                             &node_attr,
@@ -838,6 +875,9 @@ impl WorkspaceManager {
         req: &WorkspaceUpsertRequest,
     ) -> Result<WorkspaceUpsertResponse> {
         let _guard = self.mutate_lock.lock().await;
+        if !self.state_loaded.load(Ordering::Acquire) {
+            self.sync_persisted_workspaces_locked().await?;
+        }
 
         let validated = self.validate_upsert_request(req)?;
         let workspace_id = validated.workspace_id;
@@ -998,6 +1038,9 @@ impl WorkspaceManager {
         req: &WorkspaceRemoveRequest,
     ) -> Result<WorkspaceRemoveResponse> {
         let _guard = self.mutate_lock.lock().await;
+        if !self.state_loaded.load(Ordering::Acquire) {
+            self.sync_persisted_workspaces_locked().await?;
+        }
 
         let workspace_id = req.workspace_id.trim().to_owned();
         if workspace_id.is_empty() {
@@ -1347,10 +1390,23 @@ impl WorkspaceManager {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let target_id = if label_node == Some(self.node_id.as_str()) {
-            label_ws.unwrap_or(DEFAULT_WORKSPACE_ID)
-        } else {
-            DEFAULT_WORKSPACE_ID
+        let target_id = match (label_node, label_ws) {
+            (None, None) => DEFAULT_WORKSPACE_ID,
+            (Some(node), maybe_ws) if node == self.node_id => {
+                maybe_ws.unwrap_or(DEFAULT_WORKSPACE_ID)
+            }
+            (Some(other), _) => {
+                return Err(WorkspaceError::NotFound(format!(
+                    "bot is bound to workspace node '{other}', not node '{}'; do not retry on this node — invoke the workspace tools on node '{other}' or update {LABEL_WORKSPACE_NODE}",
+                    self.node_id
+                )));
+            }
+            (None, Some(ws_id)) => {
+                return Err(WorkspaceError::NotFound(format!(
+                    "bot sets {LABEL_WORKSPACE_ID}='{ws_id}' without {LABEL_WORKSPACE_NODE}; do not retry — ask the user or coordinator to set {LABEL_WORKSPACE_NODE}='{}' or remove {LABEL_WORKSPACE_ID}",
+                    self.node_id
+                )));
+            }
         };
 
         let ws = self.get_workspace(target_id).ok_or_else(|| {
@@ -2136,7 +2192,10 @@ fn render_unbound_bot_workspace_xml(
             )
         }
         WorkspaceRuntime::Unavailable { reason } => {
-            format!("default [unavailable]: {}", escape_xml_text(reason))
+            format!(
+                "default [unavailable]: {} (do not retry until the directory is accessible again)",
+                escape_xml_text(reason)
+            )
         }
     };
     let full = format!("{header}{body}{WORKSPACE_XML_CLOSE}");
@@ -2285,6 +2344,11 @@ fn clamp_workspace_xml(mut text: String, header_len: usize, max_bytes: usize) ->
         && pos >= header_len.saturating_sub(1)
     {
         text.truncate(pos);
+    } else if let Some(amp_pos) = text[header_len..].rfind('&') {
+        let abs_amp = header_len + amp_pos;
+        if !text[abs_amp..].contains(';') {
+            text.truncate(abs_amp);
+        }
     }
     text.push_str(WORKSPACE_XML_TRUNCATED_CLOSE);
     Some(text)

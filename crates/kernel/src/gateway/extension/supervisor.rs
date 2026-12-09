@@ -9,8 +9,10 @@
 use async_trait::async_trait;
 use proto::{
     ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSnapshot,
-    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionId,
-    ExtensionInstallRequest, ExtensionInstallResult, ExtensionRemoveResult, ExtensionSummary,
+    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDependencyGraphView, ExtensionDetail,
+    ExtensionId, ExtensionInstallRequest, ExtensionInstallResult, ExtensionLockfile,
+    ExtensionRemoveResult, ExtensionRollbackResult, ExtensionSummary, ExtensionTrustAddRequest,
+    ExtensionTrustStore, InterfaceContract, SignalContract, TrustedKeyRecord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,11 +41,15 @@ pub(crate) struct StoredExtensionPeer {
     pub(crate) version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) api_level: Option<u32>,
     pub(crate) last_seen_at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) control_namespaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) interfaces: Vec<String>,
+    pub(crate) interfaces: Vec<InterfaceContract>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) signal_contracts: Vec<SignalContract>,
 }
 
 /// Optional host-level extension process & bundle supervision seam mounted onto [`crate::gateway::Gateway`].
@@ -67,13 +73,39 @@ pub trait ExtensionSupervisor: Send + Sync {
     async fn install(&self, req: ExtensionInstallRequest) -> Result<ExtensionInstallResult>;
 
     /// Stops, uninstalls, and wipes local state/slots/secrets/config of a supervised extension.
-    async fn remove(&self, id: &ExtensionId) -> Result<ExtensionRemoveResult>;
+    async fn remove(&self, id: &ExtensionId, force: bool) -> Result<ExtensionRemoveResult>;
 
     /// Enables (`enabled == true`) or disables (`enabled == false`) a locally installed extension.
-    async fn set_enabled(&self, id: &ExtensionId, enabled: bool) -> Result<ExtensionSummary>;
+    async fn set_enabled(
+        &self,
+        id: &ExtensionId,
+        enabled: bool,
+        force: bool,
+    ) -> Result<ExtensionSummary>;
 
     /// Restarts an enabled locally installed extension with a fresh ephemeral token.
     async fn reload(&self, id: &ExtensionId) -> Result<ExtensionSummary>;
+
+    /// Rolls back a supervised extension to its committed `.last-good/` 4-in-1 snapshot.
+    async fn rollback(&self, id: &ExtensionId, force: bool) -> Result<ExtensionRollbackResult>;
+
+    /// Computes the live extension dependency graph over supervised and connected external peers.
+    fn dependency_graph(&self) -> Result<ExtensionDependencyGraphView>;
+
+    /// Generates the current reproducible [`ExtensionLockfile`] snapshot for all supervised extensions.
+    fn lockfile(&self) -> Result<ExtensionLockfile>;
+
+    /// Lists trusted Ed25519 publisher/registry keys and persisted registry sequence watermarks.
+    fn trust_list(&self) -> Result<ExtensionTrustStore>;
+
+    /// Adds or replaces a trusted Ed25519 publisher/registry key in `<data-dir>/extensions/trust.json`.
+    async fn trust_add(&self, req: ExtensionTrustAddRequest) -> Result<TrustedKeyRecord>;
+
+    /// Removes a trusted Ed25519 key by `key_id`, returning `true` when one existed.
+    async fn trust_remove(&self, key_id: &str) -> Result<bool>;
+
+    /// Monotonically records a verified `registry.json` sequence watermark in `trust.json`.
+    async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> Result<u64>;
 
     /// Fetches redacted operator configuration schema, values, secret status, and suggestions.
     async fn config_get(&self, id: &ExtensionId) -> Result<ExtensionConfigView>;

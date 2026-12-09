@@ -12,6 +12,7 @@ mod bot_lifecycle;
 mod capability;
 mod client_surface;
 mod compaction;
+mod extension_ecosystem;
 mod extension_primitives;
 mod gateway;
 pub(crate) mod harness;

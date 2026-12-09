@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "realtime"
+package = "omachine/realtime"
 version = "0.1.0"
 name = "Realtime Session Broker"
 description = "Pure-Rust real-time session control broker for WebRTC SFUs (LiveKit) with Floor Control leases, Room Metadata sync, AgentDispatch, and millisecond-level auth revocation eviction"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["realtime@1.0", "signal:realtime@1.0"]
 
 [runtime]
 command = "bin/oms-ext-realtime"
@@ -15,14 +19,14 @@ pass_env = []
 
 [permissions]
 upcalls = ["control", "signal"]
-control_provide = ["realtime"]
-signal_emit = ["realtime"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "realtime.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "provider"

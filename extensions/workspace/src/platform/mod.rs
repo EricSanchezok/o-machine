@@ -303,7 +303,8 @@ pub const MACOS_SEATBELT_RW_DEFAULTS: &[&str] = &[
 /// and O-Machine daemon/client secrets).
 ///
 /// O-Machine paths target exact sensitive subpaths rather than `~/.o-machine-server` as a whole so
-/// supervised `oms ExtensionHost` workspaces (`~/.o-machine-server/workspaces/...`) are never shadowed.
+/// supervised `oms ExtensionHost` workspaces (`~/.o-machine-server/workspace` and
+/// `~/.o-machine-server/extensions/<id>/data/...`) are never shadowed.
 pub const MACOS_REDLINE_DENY_SUBDIRS: &[&str] = &[
     // Cryptographic keys, cloud/registry/CLI credentials, and password managers
     ".ssh",
@@ -347,7 +348,9 @@ pub const MACOS_REDLINE_DENY_SUBDIRS: &[&str] = &[
     ".o-machine-server/secrets",
     ".o-machine-server/data",
     ".o-machine-server/backups",
-    ".o-machine-server/oms.lock",
+    ".o-machine-server/extensions",
+    ".o-machine-server/extensions/trust.json",
+    ".o-machine-server/extensions/extensions.lock",
     ".o-machine-server/secrets.env",
 ];
 

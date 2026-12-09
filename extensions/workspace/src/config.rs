@@ -40,12 +40,12 @@ pub struct WorkspaceRuntimeConfig {
     pub reap_on_bot_close: bool,
     /// Default synchronous wait window (`ms`) when `exec` omits `yield_ms`.
     pub default_yield_ms: u64,
-    /// Maximum concurrent running processes per mount (`0` = unlimited).
+    /// Maximum concurrent running processes per workspace (`0` = unlimited).
     pub max_concurrent_procs: usize,
     /// Optional wall-clock lifetime ceiling per background process (`None` = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_proc_lifetime_secs: Option<u64>,
-    /// Maximum exited process entries retained per mount (`0` = unlimited).
+    /// Maximum exited process entries retained per workspace (`0` = unlimited).
     pub max_exited_retained: usize,
     /// Optional retention TTL for exited process entries and spool logs (`None` = until shutdown).
     #[serde(default, skip_serializing_if = "Option::is_none")]

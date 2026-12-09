@@ -254,13 +254,14 @@ fn cli_parser_resolves_insecure_http_and_extension_permission_flags() -> TestRes
 fn extension_permission_card_displays_declarative_timeline_submit_and_read() -> TestResult {
     let manifest: proto::ExtensionManifest = toml::from_str(
         r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "channel-feishu"
+package = "omachine/channel-feishu"
 version = "0.2.0"
 name = "Feishu Bridge"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime]
 command = "bin/oms-ext-feishu"
@@ -270,16 +271,18 @@ pass_env = ["HTTPS_PROXY"]
 [permissions]
 upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_input"]
-control_provide = ["channel-feishu"]
+control_provide = ["$self"]
 control_call = ["memory.search", "*"]
-signal_emit = ["channel-feishu"]
+signal_emit = ["$self"]
 syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "identity_sign", "secrets"]
 "#,
     )?;
     manifest.validate()?;
+    let ext_id = manifest.default_extension_id()?;
 
     let card = o_machine_cli::cli::ui::render_extension_permissions_card(
         &manifest,
+        &ext_id,
         host::theme::ColorMode::Plain,
     );
     assert!(card.contains("channel-feishu"));

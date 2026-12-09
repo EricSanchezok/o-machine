@@ -2427,7 +2427,10 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
         .iter()
         .find(|s| s.namespace == "embodied")
         .ok_or("embodied control service missing from control.list")?;
-    assert_eq!(embodied_svc.interface.as_deref(), Some("embodied"));
+    assert_eq!(
+        embodied_svc.interface,
+        Some(proto::InterfaceContract::parse("embodied@1.0")?)
+    );
 
     // Register and connect one Body (`label_arm`).
     harness
@@ -2831,11 +2834,12 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
     let rt_manifest: proto::ExtensionManifest =
         toml::from_str(include_str!("../../../realtime/extension.toml"))?;
     rt_manifest.validate()?;
-    let rt_source = rt_manifest.extension.id.source_id();
+    let rt_id = rt_manifest.default_extension_id()?;
+    let rt_source = rt_id.source_id();
     let rt_token = "tok_ext_realtime_dual_e2e";
     harness.kernel.gateway().set_memory_token(
         rt_token,
-        kernel::gateway::TokenPolicy::extension(rt_manifest.to_permissions()),
+        kernel::gateway::TokenPolicy::extension(rt_manifest.bind_permissions(&rt_id)?),
     )?;
     let rt_omachine =
         sdk::OMachineClient::new(sdk::ClientConfig::new(&harness.endpoint, rt_token))?;

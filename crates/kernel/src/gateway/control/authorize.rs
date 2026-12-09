@@ -8,6 +8,7 @@
 use proto::SyscallScope;
 
 use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 
 /// Returns `true` for non-sensitive read-only Control Plane metadata queries accessible to every
@@ -30,11 +31,12 @@ pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {
             | "skill.get"
             | "ext.list"
             | "ext.get"
+            | "ext.graph"
     )
 }
 
 /// Enforces [`proto::ExtensionPermissions`] on Control Plane RPCs (`extension: None` = full operator access).
-pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()> {
+pub(super) fn authorize_control_op(gw: &Gateway, policy: &TokenPolicy, op: &str) -> Result<()> {
     let Some(perms) = &policy.extension else {
         return Ok(());
     };
@@ -61,6 +63,12 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
     }
 
     if perms.allows_control_call(op) {
+        return Ok(());
+    }
+    if let Some((namespace, action)) = op.split_once('.')
+        && let Some(interface) = gw.control_service_interface(namespace)
+        && perms.allows_control_call_interface(&interface, action)
+    {
         return Ok(());
     }
     Err(KernelError::Unauthorized(format!(

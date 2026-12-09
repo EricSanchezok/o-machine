@@ -541,6 +541,10 @@ fn mount_extension_host(
             loopback_endpoint: resolve_loopback_endpoint(addr),
             env: crate::env::build_extension_host_env(),
             fetch_policy: config.to_remote_bundle_fetch_policy(),
+            trust_policy: config.extensions.trust_policy,
+            max_snapshot_bytes: u64::try_from(config.extensions.max_snapshot_mb)
+                .unwrap_or(1024)
+                .saturating_mul(1024 * 1024),
             reserved_external_ids,
         },
     )?);
@@ -566,35 +570,48 @@ struct LoadedExternalExtension {
 pub(crate) fn resolve_external_extension_permissions(
     entry: &crate::config::ExternalExtensionEntry,
 ) -> Result<proto::ExtensionPermissions> {
-    match (&entry.manifest_file, &entry.extension_id, &entry.permissions) {
-        (Some(manifest_path), None, None) => {
-            let manifest =
-                host::extension::load_extension_manifest_from_file(manifest_path).map_err(
-                    |err| {
-                        ServerError::Config(format!(
-                            "failed to load external extension manifest '{}': {err}",
-                            manifest_path.display()
-                        ))
-                    },
-                )?;
-            let perms = manifest.to_permissions();
+    match (
+        &entry.manifest_file,
+        &entry.extension_id,
+        &entry.permissions,
+    ) {
+        (Some(manifest_path), maybe_id, None) => {
+            let manifest = host::extension::load_extension_manifest_from_file(manifest_path)
+                .map_err(|err| {
+                    ServerError::Config(format!(
+                        "failed to load external extension manifest '{}': {err}",
+                        manifest_path.display()
+                    ))
+                })?;
+            let ext_id = match maybe_id {
+                Some(raw_id) => proto::ExtensionId::new(raw_id.trim()).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "invalid external extension_id '{raw_id}': {err}"
+                    ))
+                })?,
+                None => manifest
+                    .default_extension_id()
+                    .map_err(ServerError::Validation)?,
+            };
+            let perms = manifest
+                .bind_permissions(&ext_id)
+                .map_err(ServerError::Validation)?;
             perms.validate().map_err(ServerError::Validation)?;
             Ok(perms)
         }
-        (Some(_), _, _) => Err(ServerError::Validation(
-            "external extension entry cannot specify both 'manifest_file' and inline 'extension_id'/'permissions'"
+        (Some(_), _, Some(_)) => Err(ServerError::Validation(
+            "external extension entry cannot specify both 'manifest_file' and inline 'permissions'"
                 .to_owned(),
         )),
         (None, Some(raw_id), inline_perms) => {
             let ext_id = proto::ExtensionId::new(raw_id.trim()).map_err(|err| {
-                ServerError::Validation(format!(
-                    "invalid external extension_id '{raw_id}': {err}"
-                ))
+                ServerError::Validation(format!("invalid external extension_id '{raw_id}': {err}"))
             })?;
             let perms = inline_perms
                 .clone()
                 .unwrap_or_default()
-                .to_permissions(ext_id);
+                .bind_permissions(&ext_id)
+                .map_err(ServerError::Validation)?;
             perms.validate().map_err(ServerError::Validation)?;
             Ok(perms)
         }

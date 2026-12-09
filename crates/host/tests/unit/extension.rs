@@ -41,13 +41,14 @@ impl Drop for TempDir {
 }
 
 const VALID_MANIFEST_TOML: &str = r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "demo"
+package = "omachine/demo"
 version = "0.2.0"
 name = "Demo Extension"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime]
 command = "bin/oms-ext-demo"
@@ -55,17 +56,18 @@ cli_command = "bin/om-demo"
 
 [permissions]
 upcalls = ["capability", "control"]
-control_provide = ["demo"]
+control_provide = ["$self"]
 syscalls = ["storage", "secrets"]
 "#;
 
 const ESCALATED_MANIFEST_TOML: &str = r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "demo"
+package = "omachine/demo"
 version = "0.2.0"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime]
 command = "bin/oms-ext-demo"
@@ -73,8 +75,8 @@ command = "bin/oms-ext-demo"
 [permissions]
 upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_capability"]
-control_provide = ["demo"]
-signal_emit = ["demo"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage", "timeline_submit", "timeline_read", "prompt", "inference", "secrets"]
 "#;
 
@@ -87,7 +89,7 @@ fn pack_read_and_extract_extension_bundle_round_trip() -> TestResult {
     fs::write(src.0.join("bin/om-demo"), b"#!/bin/sh\necho cli\n")?;
 
     let (packed_manifest, archive) = pack_extension_bundle_tar_gz(&src.0)?;
-    assert_eq!(packed_manifest.extension.id.as_str(), "demo");
+    assert_eq!(packed_manifest.extension.package.as_str(), "omachine/demo");
 
     let (inspected, inspected_sha) = read_manifest_with_sha256_from_tar_gz(&archive)?;
     assert_eq!(inspected, packed_manifest);
@@ -214,6 +216,35 @@ fn extract_rejects_traversal_symlinks_and_limits() -> TestResult {
         assert!(pack_extension_bundle_tar_gz(&sym_src.0).is_err());
     }
 
+    Ok(())
+}
+
+#[test]
+fn snapshot_dir_cow_or_copy_preserves_nested_tree_and_rejects_symlinks() -> TestResult {
+    let src = TempDir::new("snap-src")?;
+    let dst = TempDir::new("snap-dst")?;
+    fs::create_dir_all(src.0.join("sub"))?;
+    fs::write(src.0.join("state.db"), b"sqlite-payload-v1")?;
+    fs::write(src.0.join("sub/index.bin"), b"0123456789")?;
+
+    let stats = host::extension::snapshot_dir_cow_or_copy(&src.0, &dst.0, 1024 * 1024)?;
+    assert_eq!(stats.files_copied, 2);
+    assert_eq!(stats.total_bytes, 27);
+    assert_eq!(fs::read(dst.0.join("state.db"))?, b"sqlite-payload-v1");
+    assert_eq!(fs::read(dst.0.join("sub/index.bin"))?, b"0123456789");
+
+    // Mutating src after snapshot must NOT mutate dst (true CoW or copy isolation).
+    fs::write(src.0.join("state.db"), b"migrated-v2")?;
+    assert_eq!(fs::read(dst.0.join("state.db"))?, b"sqlite-payload-v1");
+
+    #[cfg(unix)]
+    {
+        let sym_dst = TempDir::new("snap-sym-dst")?;
+        std::os::unix::fs::symlink("/etc/hosts", src.0.join("escape"))?;
+        assert!(
+            host::extension::snapshot_dir_cow_or_copy(&src.0, &sym_dst.0, 1024 * 1024).is_err()
+        );
+    }
     Ok(())
 }
 

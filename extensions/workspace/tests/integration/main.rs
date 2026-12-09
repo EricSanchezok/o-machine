@@ -2064,7 +2064,8 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
         bundle.into_kernel_deps(oracle),
     ));
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
-    let ws_perms = manifest.to_permissions();
+    let ws_id = manifest.default_extension_id()?;
+    let ws_perms = manifest.bind_permissions(&ws_id)?;
     let source_id = ws_perms.extension_id.source_id();
     kernel.gateway().set_memory_token(
         "tok_sidecar_file_auth_secret_999",
@@ -2264,9 +2265,10 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         .gateway()
         .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    let ws_id = manifest.default_extension_id()?;
     kernel.gateway().set_memory_token(
         ext_token,
-        TokenPolicy::extension(manifest.to_permissions()).with_label("ws-client-e2e"),
+        TokenPolicy::extension(manifest.bind_permissions(&ws_id)?).with_label("ws-client-e2e"),
     )?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -2338,8 +2340,11 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         .find(|s| s.namespace == DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
         .ok_or("workspace control service missing")?;
     assert_eq!(
-        ws_svc.interface.as_deref(),
-        Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
+        ws_svc.interface,
+        Some(proto::InterfaceContract::new(
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )?)
     );
     assert_eq!(ws_svc.actions.len(), 13);
     for expected_action in [
@@ -2359,6 +2364,10 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         );
     }
     let signals = admin.signals().list().await?;
+    let expected_sig_contract = proto::SignalContract::new(
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )?;
     for suffix in [
         SIGNAL_SUFFIX_PROC_STARTED,
         SIGNAL_SUFFIX_PROC_EXITED,
@@ -2366,9 +2375,14 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         SIGNAL_SUFFIX_WORKSPACES_CHANGED,
     ] {
         let expected = format!("{DEFAULT_WORKSPACE_CONTROL_NAMESPACE}.{suffix}");
-        assert!(
-            signals.iter().any(|s| s.name == expected),
-            "expected signal '{expected}' in signal.list"
+        let spec = signals
+            .iter()
+            .find(|s| s.name == expected)
+            .ok_or_else(|| format!("expected signal '{expected}' in signal.list"))?;
+        assert_eq!(
+            spec.contract.as_ref(),
+            Some(&expected_sig_contract),
+            "signal '{expected}' must declare signal:workspace@1.0 contract"
         );
     }
 

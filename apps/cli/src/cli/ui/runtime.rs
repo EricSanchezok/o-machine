@@ -20,8 +20,9 @@ use proto::telemetry::{UsageRecord, UsageSummary};
 use proto::time::format_utc_rfc3339;
 use proto::{
     ControlServiceSummary, ExtensionConfigSchema, ExtensionConfigTestResult, ExtensionConfigView,
-    ExtensionDetail, ExtensionManagement, ExtensionManifest, ExtensionPermissions,
-    ExtensionRuntimeState, ExtensionSummary, SignalSummary, SyscallScope, UpcallKind,
+    ExtensionDependencyGraphView, ExtensionDetail, ExtensionId, ExtensionManagement,
+    ExtensionManifest, ExtensionPermissions, ExtensionRuntimeState, ExtensionSummary,
+    ExtensionTrustStore, PermissionDiff, SignalSummary, SyscallScope, UpcallKind,
 };
 use sdk::{
     BlobPresignReceipt, BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot,
@@ -293,7 +294,10 @@ pub fn print_control_services_table(services: &[ControlServiceSummary]) {
                 let names: Vec<&str> = s.actions.iter().map(|a| a.name.as_str()).collect();
                 truncate_single_line(&names.join(", "), 48)
             };
-            let iface = s.interface.as_deref().unwrap_or("-").to_owned();
+            let iface = s
+                .interface
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string);
             let desc = s
                 .description
                 .as_deref()
@@ -323,7 +327,9 @@ pub fn print_control_service_detail(svc: &ControlServiceSummary) {
         ("Namespace", svc.namespace.clone()),
         (
             "Interface",
-            svc.interface.clone().unwrap_or_else(|| "-".to_owned()),
+            svc.interface
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string),
         ),
         (
             "Owner",
@@ -388,17 +394,26 @@ pub fn print_signal_specs_table(signals: &[SignalSummary]) {
                 .owner
                 .as_ref()
                 .map_or_else(|| "host".to_owned(), ToString::to_string);
+            let contract = s
+                .contract
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string);
             let desc = if s.description.is_empty() {
                 "-".to_owned()
             } else {
-                truncate_single_line(&s.description, 64)
+                truncate_single_line(&s.description, 60)
             };
-            vec![s.name.clone(), owner, desc]
+            vec![s.name.clone(), contract, owner, desc]
         })
         .collect();
     println!(
         "{}",
-        render_table(&["Name", "Owner", "Description"], &rows, &[0, 0, 0], mode)
+        render_table(
+            &["Name", "Contract", "Owner", "Description"],
+            &rows,
+            &[0, 0, 0, 0],
+            mode
+        )
     );
 }
 
@@ -1194,6 +1209,7 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
                     state,
                     pid,
                     missing_config,
+                    missing_dependencies,
                     ..
                 } => {
                     let state_str = if *state == ExtensionRuntimeState::NeedsConfig
@@ -1203,6 +1219,19 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
                             "{} ({})",
                             state.as_str(),
                             truncate_single_line(&missing_config.join(","), 24)
+                        )
+                    } else if *state == ExtensionRuntimeState::NeedsDependencies
+                        && !missing_dependencies.is_empty()
+                    {
+                        let missing = missing_dependencies
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(
+                            "{} ({})",
+                            state.as_str(),
+                            truncate_single_line(&missing, 24)
                         )
                     } else {
                         state.as_str().to_owned()
@@ -1222,10 +1251,19 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
             let interfaces = if e.interfaces.is_empty() {
                 "-".to_owned()
             } else {
-                truncate_single_line(&e.interfaces.join(", "), 28)
+                let joined = e
+                    .interfaces
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                truncate_single_line(&joined, 28)
             };
             vec![
                 e.id.to_string(),
+                e.package
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), ToString::to_string),
                 mgmt_mode.to_owned(),
                 state_label,
                 interfaces,
@@ -1244,6 +1282,7 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
         render_table(
             &[
                 "ID",
+                "Package",
                 "Mode",
                 "State",
                 "Interfaces",
@@ -1252,13 +1291,14 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
                 "PID"
             ],
             &rows,
-            &[0, 1, 2, 3, 4, 6],
+            &[0, 0, 1, 2, 3, 4, 6],
             mode,
         )
     );
 }
 
 /// Prints the `om ext inspect <id>` diagnostic card and optional `stderr` tail.
+#[allow(clippy::too_many_lines)]
 pub fn print_extension_detail(detail: &ExtensionDetail) {
     let mode = detect_color_mode();
     let s = &detail.summary;
@@ -1269,6 +1309,12 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
     };
     let mut rows = vec![
         ("ID", s.id.to_string()),
+        (
+            "Package",
+            s.package
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string),
+        ),
         ("Mode", mgmt_mode.to_owned()),
         (
             "Name",
@@ -1279,6 +1325,9 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
             s.version.clone().unwrap_or_else(|| "-".to_owned()),
         ),
     ];
+    if let Some(api_level) = s.api_level {
+        rows.push(("API Level", api_level.to_string()));
+    }
     if let Some(platform) = &s.platform {
         rows.push(("Platform", platform.clone()));
     }
@@ -1299,7 +1348,44 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
         rows.push(("Control Namespaces", s.control_namespaces.join(", ")));
     }
     if !s.interfaces.is_empty() {
-        rows.push(("Interfaces", s.interfaces.join(", ")));
+        rows.push((
+            "Interfaces",
+            s.interfaces
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !s.signal_contracts.is_empty() {
+        rows.push((
+            "Signal Contracts",
+            s.signal_contracts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !s.provides.is_empty() {
+        rows.push((
+            "Provides",
+            s.provides
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !s.requires.is_empty() {
+        rows.push((
+            "Requires",
+            s.requires
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
     }
 
     let (config_revision, last_error) = append_extension_management_rows(&mut rows, &s.management);
@@ -1354,6 +1440,8 @@ fn append_extension_management_rows<'a>(
             restarts,
             config_revision,
             missing_config,
+            missing_dependencies,
+            rollback_available,
             last_error,
         } => {
             rows.extend([
@@ -1361,9 +1449,27 @@ fn append_extension_management_rows<'a>(
                 ("Enabled", enabled.to_string()),
                 ("PID", pid.map_or_else(|| "-".to_owned(), |p| p.to_string())),
                 ("Restarts", restarts.to_string()),
+                (
+                    "Rollback Snapshot",
+                    if *rollback_available {
+                        "available (.last-good)".to_owned()
+                    } else {
+                        "none".to_owned()
+                    },
+                ),
             ]);
             if !missing_config.is_empty() {
                 rows.push(("Missing Config", missing_config.join(", ")));
+            }
+            if !missing_dependencies.is_empty() {
+                rows.push((
+                    "Missing Dependencies",
+                    missing_dependencies
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
             }
             (*config_revision, last_error.as_deref())
         }
@@ -1381,19 +1487,35 @@ fn append_extension_management_rows<'a>(
 }
 
 /// Prints a least-privilege permission audit card for an extension manifest prior to install.
-pub fn print_extension_permissions_card(manifest: &ExtensionManifest) {
+pub fn print_extension_permissions_card(manifest: &ExtensionManifest, instance_id: &ExtensionId) {
     let mode = detect_color_mode();
-    println!("{}", render_extension_permissions_card(manifest, mode));
+    println!(
+        "{}",
+        render_extension_permissions_card(manifest, instance_id, mode)
+    );
 }
 
 /// Renders a least-privilege permission audit card string for `manifest` (pure testable helper).
 #[must_use]
-pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: ColorMode) -> String {
-    let perms = manifest.to_permissions();
+pub fn render_extension_permissions_card(
+    manifest: &ExtensionManifest,
+    instance_id: &ExtensionId,
+    mode: ColorMode,
+) -> String {
+    let perms = manifest
+        .bind_permissions(instance_id)
+        .unwrap_or_else(|_| ExtensionPermissions::minimal(instance_id.clone()));
     let mut rows = vec![
-        ("Extension ID", manifest.extension.id.to_string()),
+        ("Package", manifest.extension.package.to_string()),
+        ("Instance ID", instance_id.to_string()),
         ("Version", manifest.extension.version.clone()),
-        ("Protocol", manifest.extension.protocol.clone()),
+        (
+            "Protocol",
+            format!(
+                "{} (api_level={})",
+                manifest.extension.protocol, manifest.extension.api_level
+            ),
+        ),
         ("Command", format_runtime_command(&manifest.runtime)),
     ];
     if let Some(name) = &manifest.extension.name {
@@ -1401,6 +1523,30 @@ pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: Col
     }
     if let Some(desc) = &manifest.extension.description {
         rows.push(("Description", desc.clone()));
+    }
+    if !manifest.contracts.provides.is_empty() {
+        rows.push((
+            "Provides",
+            manifest
+                .contracts
+                .provides
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !manifest.contracts.requires.is_empty() {
+        rows.push((
+            "Requires",
+            manifest
+                .contracts
+                .requires
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
     }
     if !manifest.runtime.targets.is_empty() {
         let keys: Vec<&str> = manifest
@@ -1413,8 +1559,7 @@ pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: Col
     }
     rows.push((
         "Companion CLI",
-        format_runtime_cli(&manifest.extension.id, &manifest.runtime)
-            .unwrap_or_else(|| "none".to_owned()),
+        format_runtime_cli(instance_id, &manifest.runtime).unwrap_or_else(|| "none".to_owned()),
     ));
     if !manifest.config.fields.is_empty() {
         rows.push((
@@ -1446,10 +1591,25 @@ pub fn print_registry_search_table(entries: &[&proto::RegistryExtensionEntry]) {
         .iter()
         .map(|entry| {
             let platforms: Vec<&str> = entry.bundles.keys().map(String::as_str).collect();
+            let provides = if entry.contracts.provides.is_empty() {
+                "-".to_owned()
+            } else {
+                truncate_single_line(
+                    &entry
+                        .contracts
+                        .provides
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    28,
+                )
+            };
             vec![
-                entry.id.to_string(),
+                entry.package.to_string(),
                 entry.version.clone(),
-                truncate_single_line(entry.description.as_deref().unwrap_or("-"), 48),
+                provides,
+                truncate_single_line(entry.description.as_deref().unwrap_or("-"), 42),
                 platforms.join(", "),
             ]
         })
@@ -1457,9 +1617,9 @@ pub fn print_registry_search_table(entries: &[&proto::RegistryExtensionEntry]) {
     println!(
         "{}",
         render_table(
-            &["ID", "Version", "Description", "Platforms"],
+            &["Package", "Version", "Provides", "Description", "Platforms"],
             &rows,
-            &[2, 3],
+            &[2, 3, 4],
             mode
         )
     );
@@ -1468,23 +1628,53 @@ pub fn print_registry_search_table(entries: &[&proto::RegistryExtensionEntry]) {
 /// Prints the pre-install permission audit card for a static `registry.json` entry.
 pub fn print_registry_permissions_card(
     entry: &proto::RegistryExtensionEntry,
+    instance_id: &ExtensionId,
     server_platform: &str,
     bundle_url: &str,
 ) {
     let mode = detect_color_mode();
-    let perms = entry.permissions.to_permissions(entry.id.clone());
+    let perms = entry
+        .permissions
+        .bind_permissions(instance_id)
+        .unwrap_or_else(|_| ExtensionPermissions::minimal(instance_id.clone()));
     let mut rows = vec![
-        ("Extension ID", entry.id.to_string()),
+        ("Package", entry.package.to_string()),
+        ("Instance ID", instance_id.to_string()),
         ("Version", entry.version.clone()),
+        ("API Level", entry.api_level.to_string()),
         ("Server Platform", server_platform.to_owned()),
         ("Bundle URL", truncate_single_line(bundle_url, 68)),
     ];
     if let Some(desc) = &entry.description {
         rows.push(("Description", truncate_single_line(desc, 68)));
     }
+    if !entry.contracts.provides.is_empty() {
+        rows.push((
+            "Provides",
+            entry
+                .contracts
+                .provides
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !entry.contracts.requires.is_empty() {
+        rows.push((
+            "Requires",
+            entry
+                .contracts
+                .requires
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
     let local_platform = proto::current_platform_target();
     let cli_label = if entry.cli.contains_key(&local_platform) {
-        format!("om-{} ({local_platform})", entry.id)
+        format!("om-{instance_id} ({local_platform})")
     } else {
         "none".to_owned()
     };
@@ -1492,6 +1682,279 @@ pub fn print_registry_permissions_card(
     append_permission_rows(&mut rows, &perms, &[]);
     println!("{}", render_header("Extension Permission Audit", mode));
     println!("{}", render_kv_table(&rows, mode));
+}
+
+/// Prints an explicit permission escalation diff card before upgrading an extension.
+#[allow(clippy::too_many_lines)]
+pub fn print_permission_diff_card(
+    id: &ExtensionId,
+    from_version: &str,
+    to_version: &str,
+    diff: &PermissionDiff,
+    manifest_sha256: &str,
+) {
+    let mode = detect_color_mode();
+    println!(
+        "{}",
+        warning_badge(
+            &format!(
+                "Upgrade of '{id}' (v{from_version} -> v{to_version}) requests elevated permissions!"
+            ),
+            mode
+        )
+    );
+    let mut rows = vec![
+        ("Extension ID", id.to_string()),
+        (
+            "Version Change",
+            format!("v{from_version} -> v{to_version}"),
+        ),
+        ("Manifest SHA-256", manifest_sha256.to_owned()),
+        ("Escalations", diff.escalation_summary().join("; ")),
+    ];
+    if !diff.added_upcalls.is_empty() {
+        rows.push((
+            "+ Upcalls",
+            diff.added_upcalls
+                .iter()
+                .map(|u| u.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_syscalls.is_empty() {
+        rows.push((
+            "+ Syscalls",
+            diff.added_syscalls
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_hook_points.is_empty() {
+        rows.push((
+            "+ Hook Points",
+            diff.added_hook_points
+                .iter()
+                .map(|h| h.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_control_provide.is_empty() {
+        rows.push((
+            "+ Control Provide",
+            diff.added_control_provide
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_control_call.is_empty() {
+        rows.push((
+            "+ Control Call",
+            diff.added_control_call
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_control_call_interfaces.is_empty() {
+        rows.push((
+            "+ Control Interfaces",
+            diff.added_control_call_interfaces
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_signal_emit.is_empty() {
+        rows.push((
+            "+ Signal Emit",
+            diff.added_signal_emit
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if diff.inference_models_unrestricted {
+        rows.push((
+            "+ Inference Models",
+            "UNRESTRICTED (removed model allowlist)".to_owned(),
+        ));
+    } else if !diff.added_inference_models.is_empty() {
+        rows.push((
+            "+ Inference Models",
+            diff.added_inference_models
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !diff.added_pass_env.is_empty() {
+        rows.push((
+            "+ Pass Env",
+            diff.added_pass_env
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    println!("{}", render_header("Permission Escalation Diff", mode));
+    println!("{}", render_kv_table(&rows, mode));
+}
+
+/// Prints the live extension dependency graph & topological boot order (`om ext tree`).
+pub fn print_extension_graph(view: &ExtensionDependencyGraphView) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Extension Dependency Graph", mode));
+    if view.nodes.is_empty() {
+        println!("{}", muted("No extensions registered.", mode));
+        return;
+    }
+    if let Some(cycle) = &view.cycle {
+        let path = cycle
+            .iter()
+            .map(ExtensionId::as_str)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        println!(
+            "{}",
+            warning_badge(&format!("Dependency cycle detected: {path}"), mode)
+        );
+    } else if !view.boot_order.is_empty() {
+        let order = view
+            .boot_order
+            .iter()
+            .map(ExtensionId::as_str)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        println!("  Boot order: {order}\n");
+    }
+
+    let rows: Vec<Vec<String>> = view
+        .nodes
+        .iter()
+        .map(|node| {
+            let status = if !node.enabled {
+                "disabled"
+            } else if node.running {
+                "running"
+            } else {
+                "stopped/waiting"
+            };
+            let provides = if node.provides.is_empty() {
+                "-".to_owned()
+            } else {
+                node.provides
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let deps: Vec<String> = view
+                .edges
+                .iter()
+                .filter(|e| e.from == node.id)
+                .map(|e| {
+                    if e.optional {
+                        format!("{} (opt -> {})", e.contract, e.to)
+                    } else {
+                        format!("{} -> {}", e.contract, e.to)
+                    }
+                })
+                .collect();
+            let missing = view.missing_requires.get(&node.id).map_or_default(|list| {
+                list.iter()
+                    .map(|c| format!("MISSING {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            let requires_col = match (deps.is_empty(), missing.is_empty()) {
+                (true, true) => "-".to_owned(),
+                (false, true) => deps.join(", "),
+                (true, false) => missing,
+                (false, false) => format!("{}; {missing}", deps.join(", ")),
+            };
+            vec![
+                node.id.to_string(),
+                node.package
+                    .as_ref()
+                    .map_or_else(|| "external".to_owned(), ToString::to_string),
+                status.to_owned(),
+                truncate_single_line(&provides, 34),
+                truncate_single_line(&requires_col, 48),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["ID", "Package", "State", "Provides", "Dependencies"],
+            &rows,
+            &[0, 1, 2],
+            mode
+        )
+    );
+}
+
+/// Prints trusted Ed25519 keys and persisted registry sequence watermarks (`om ext trust list`).
+pub fn print_trust_store(store: &ExtensionTrustStore) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Extension Trust Ring", mode));
+    if store.keys.is_empty() {
+        println!(
+            "{}",
+            muted(
+                "No trusted Ed25519 keys configured. Add one via `om ext trust add`.",
+                mode
+            )
+        );
+    } else {
+        let rows: Vec<Vec<String>> = store
+            .keys
+            .iter()
+            .map(|k| {
+                let pubs: Vec<&str> = k.publishers.iter().map(String::as_str).collect();
+                let short_pk = k.public_key.get(..16).unwrap_or(&k.public_key);
+                vec![
+                    k.key_id.clone(),
+                    format!("{:?}", k.role).to_ascii_lowercase(),
+                    pubs.join(", "),
+                    format!("{short_pk}..."),
+                    k.label.clone().unwrap_or_else(|| "-".to_owned()),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            render_table(
+                &["Key ID", "Role", "Publishers", "Public Key", "Label"],
+                &rows,
+                &[0, 1, 2],
+                mode
+            )
+        );
+    }
+    if !store.registry_watermarks.is_empty() {
+        println!("\n{}", render_header("Registry Watermarks", mode));
+        let wm_rows: Vec<Vec<String>> = store
+            .registry_watermarks
+            .iter()
+            .map(|(url, seq)| vec![truncate_single_line(url, 64), seq.to_string()])
+            .collect();
+        println!(
+            "{}",
+            render_table(&["Registry URL", "Min Sequence"], &wm_rows, &[1], mode)
+        );
+    }
 }
 
 fn append_permission_rows(
@@ -1522,6 +1985,14 @@ fn append_permission_rows(
             .collect();
         calls.sort();
         rows.push(("Control Call", calls.join(", ")));
+    }
+    if !perms.control_call_interfaces.is_empty() {
+        let ifaces: Vec<&str> = perms
+            .control_call_interfaces
+            .iter()
+            .map(String::as_str)
+            .collect();
+        rows.push(("Control Interfaces", ifaces.join(", ")));
     }
     if !perms.signal_emit.is_empty() {
         let namespaces: Vec<&str> = perms.signal_emit.iter().map(String::as_str).collect();

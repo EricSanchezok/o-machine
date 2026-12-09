@@ -6,6 +6,7 @@
 //! ([`ResilientExtensionConnection`]) sharing a single [`ExtensionSender`] handle, automatic
 //! re-registration, stale-epoch outbound queue draining on reconnect, and monotonic `epoch` takeover.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
 use proto::Value;
@@ -189,6 +190,8 @@ impl ExtensionSender {
 pub struct ExtensionConnection {
     ws: ClientWsSession<ExtensionClientFrame, ExtensionServerFrame>,
     protocol_version: String,
+    api_level: u32,
+    features: BTreeSet<String>,
     epoch: u64,
 }
 
@@ -210,10 +213,14 @@ impl ExtensionConnection {
         match first {
             Some(Ok(ExtensionServerFrame::Registered {
                 protocol_version,
+                api_level,
+                features,
                 epoch,
             })) => Ok(Self {
                 ws,
                 protocol_version,
+                api_level,
+                features,
                 epoch,
             }),
             Some(Ok(other)) => {
@@ -247,6 +254,18 @@ impl ExtensionConnection {
     #[inline]
     pub fn protocol_version(&self) -> &str {
         &self.protocol_version
+    }
+
+    /// Returns the negotiated Extension Plane `api_level` confirmed by the server.
+    #[inline]
+    pub const fn api_level(&self) -> u32 {
+        self.api_level
+    }
+
+    /// Returns the negotiated optional Extension Plane `features` intersection.
+    #[inline]
+    pub fn features(&self) -> &BTreeSet<String> {
+        &self.features
     }
 
     /// Returns the monotonic `epoch` assigned to this extension session.

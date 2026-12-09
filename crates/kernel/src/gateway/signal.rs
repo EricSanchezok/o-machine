@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use proto::Actor;
+use proto::SignalContract;
 use proto::SourceId;
 use proto::permissions::is_valid_signal_name;
 use proto::signal::{
@@ -81,6 +82,7 @@ impl Drop for SignalSession {
 
 struct SignalSpecEntry {
     owner_node: Option<(SourceId, u64)>,
+    contract: Option<SignalContract>,
     description: String,
     payload_schema: Option<proto::Value>,
 }
@@ -101,6 +103,7 @@ impl SignalCatalog {
             .iter()
             .map(|(name, entry)| SignalSummary {
                 name: name.clone(),
+                contract: entry.contract.clone(),
                 owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
                 description: entry.description.clone(),
                 payload_schema: entry.payload_schema.clone(),
@@ -184,6 +187,7 @@ impl SignalCatalog {
                 spec.name,
                 SignalSpecEntry {
                     owner_node: Some((source_id.clone(), epoch)),
+                    contract: spec.contract,
                     description: spec.description.trim().to_owned(),
                     payload_schema: spec.payload_schema,
                 },

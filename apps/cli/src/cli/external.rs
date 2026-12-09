@@ -18,6 +18,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use host::extension::OMACHINE_EXT_ID;
 use proto::ExtensionId;
 use tokio::process::Command;
 
@@ -63,6 +64,7 @@ pub async fn run_external_subcommand(
     let mut cmd = Command::new(&binary_path);
     cmd.args(tail);
     cmd.env(OMACHINE_CLI_DIR, &target_opts.cli_dir);
+    cmd.env(OMACHINE_EXT_ID, ext_id.as_str());
     if json_out {
         cmd.env(OMACHINE_JSON, "1");
     }

@@ -416,30 +416,37 @@ impl EmbodiedManager {
     /// Declares all 5 custom `embodied.*` `SignalSpec`s.
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
+        let contract = proto::SignalContract::new(
+            EMBODIED_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        let attach = |mut spec: SignalSpec| {
+            spec.contract.clone_from(&contract);
+            spec
+        };
         vec![
-            SignalSpec::new(SIGNAL_BODY_ONLINE)
-                .with_description("Emitted when an external Body Adapter authenticates and completes body.handshake"),
-            SignalSpec::new(SIGNAL_BODY_OFFLINE)
-                .with_description("Emitted when a connected Body Adapter disconnects"),
-            SignalSpec::new(SIGNAL_SESSION_ESCALATED)
-                .with_description("Emitted when EscalationGate dispatches an escalation to a bound specialist Bot"),
-            SignalSpec::new(SIGNAL_SESSION_EMERGENCY)
-                .with_description("Emitted when a Body hazard or operator kill-switch triggers EmergencyHold/PausedByHuman"),
-            SignalSpec::new(SIGNAL_SESSION_SAFETY_LOCK_CHANGED)
-                .with_description("Emitted when a Body's explicit safety lock transitions between locked and unlocked"),
+            attach(SignalSpec::new(SIGNAL_BODY_ONLINE)
+                .with_description("Emitted when an external Body Adapter authenticates and completes body.handshake")),
+            attach(SignalSpec::new(SIGNAL_BODY_OFFLINE)
+                .with_description("Emitted when a connected Body Adapter disconnects")),
+            attach(SignalSpec::new(SIGNAL_SESSION_ESCALATED)
+                .with_description("Emitted when EscalationGate dispatches an escalation to a bound specialist Bot")),
+            attach(SignalSpec::new(SIGNAL_SESSION_EMERGENCY)
+                .with_description("Emitted when a Body hazard or operator kill-switch triggers EmergencyHold/PausedByHuman")),
+            attach(SignalSpec::new(SIGNAL_SESSION_SAFETY_LOCK_CHANGED)
+                .with_description("Emitted when a Body's explicit safety lock transitions between locked and unlocked")),
         ]
     }
 
     /// Declares the 21 symmetrical `embodied.*` Control Plane actions.
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
-        vec![
-            ControlServiceSpec::new(EMBODIED_CONTROL_NAMESPACE)
-                .with_interface(EMBODIED_CONTROL_NAMESPACE)
-                .with_description(
-                    "Universal real-time embodied dual-brain runtime: remote Cerebellum registry, external Body lifecycle & safety lock, and live session telemetry/emergency stop",
-                )
-                .with_actions(vec![
+        let mut spec = ControlServiceSpec::new(EMBODIED_CONTROL_NAMESPACE)
+            .with_description(
+                "Universal real-time embodied dual-brain runtime: remote Cerebellum registry, external Body lifecycle & safety lock, and live session telemetry/emergency stop",
+            )
+            .with_actions(vec![
                     ControlActionSpec::new(CONTROL_STATUS, "Inspect embodied runtime health, listener address, and counts"),
                     ControlActionSpec::new(CONTROL_TEST_CONFIG, "Validate declarative embodied runtime configuration"),
                     ControlActionSpec::new(CONTROL_CEREBELLUM_LIST, "List registered remote Cerebellum endpoints and mode defaults"),
@@ -461,8 +468,13 @@ impl EmbodiedManager {
                     ControlActionSpec::new(CONTROL_SESSION_TRACE, "Export recent black-box ticks from SessionRecorder"),
                     ControlActionSpec::new(CONTROL_SESSION_DETACH, "Forcefully detach a Body session from its bound Bot"),
                     ControlActionSpec::new(CONTROL_SESSION_EMERGENCY_STOP, "Operator kill-switch: EmergencyHold and PausedByHuman on one or all Bodies"),
-                ]),
-        ]
+                ]);
+        spec.interface = proto::InterfaceContract::new(
+            EMBODIED_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        vec![spec]
     }
 
     async fn spawn_background_tasks(

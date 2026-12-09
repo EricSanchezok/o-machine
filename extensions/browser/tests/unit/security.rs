@@ -166,7 +166,9 @@ fn domain_pattern_validation_and_untrusted_boundary_and_utf8_truncation() {
 #[test]
 fn extension_manifest_declares_valid_minimal_permissions() -> TestResult {
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
-    assert_eq!(manifest.extension.id.as_str(), "browser");
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/browser");
+    assert_eq!(ext_id.as_str(), "browser");
     assert_eq!(
         manifest.runtime.command.as_deref(),
         Some("bin/oms-ext-browser")
@@ -175,9 +177,7 @@ fn extension_manifest_declares_valid_minimal_permissions() -> TestResult {
         manifest.runtime.cli_command.as_deref(),
         Some("bin/om-browser")
     );
-    let perms = manifest
-        .permissions
-        .to_permissions(manifest.extension.id.clone());
+    let perms = manifest.bind_permissions(&ext_id)?;
     perms.validate()?;
     assert!(perms.allows_upcall(proto::UpcallKind::Capability));
     assert!(perms.allows_upcall(proto::UpcallKind::Hook));

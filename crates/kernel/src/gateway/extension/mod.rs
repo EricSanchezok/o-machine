@@ -24,9 +24,13 @@ use proto::hook::{HookMeta, HookOutput};
 use proto::signal::{RuntimeChangeKind, SignalSpec};
 use proto::skill::RemoteSkillSpec;
 use proto::wire::{
-    EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
+    EXTENSION_API_LEVEL, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration,
+    ExtensionServerFrame, MIN_SUPPORTED_EXTENSION_API_LEVEL, is_supported_extension_api_level,
 };
-use proto::{CapabilityOutput, ExtensionId, ExtensionPermissions, SourceId, UpcallKind, Value};
+use proto::{
+    CapabilityOutput, ExtensionFeature, ExtensionId, ExtensionPermissions, SourceId, UpcallKind,
+    Value,
+};
 use tokio::sync::{mpsc, watch};
 
 pub use supervisor::ExtensionSupervisor;
@@ -395,8 +399,17 @@ impl Gateway {
 
         // Enqueue the handshake ack as frame #0 BEFORE mounting upcalls or publishing the
         // session so no concurrent Capability/Hook/Control invocation can overtake `Registered`.
+        let negotiated_api_level = registration.api_level.min(EXTENSION_API_LEVEL);
+        let supported_features = ExtensionFeature::supported_wire_names();
+        let negotiated_features: BTreeSet<String> = registration
+            .features
+            .intersection(&supported_features)
+            .cloned()
+            .collect();
         let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            api_level: negotiated_api_level,
+            features: negotiated_features,
             epoch,
         });
 
@@ -488,6 +501,19 @@ impl Gateway {
                 "unsupported extension protocol_version '{}' (expected '{EXTENSION_PROTOCOL_VERSION}')",
                 registration.protocol_version
             )));
+        }
+        if !is_supported_extension_api_level(registration.api_level) {
+            return Err(KernelError::InvalidArgument(format!(
+                "unsupported extension api_level {} (host supported window [{MIN_SUPPORTED_EXTENSION_API_LEVEL}..={EXTENSION_API_LEVEL}])",
+                registration.api_level
+            )));
+        }
+        for feature in &registration.features {
+            if !ExtensionFeature::is_valid_wire_name(feature) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid extension feature name '{feature}' in registration"
+                )));
+            }
         }
         authorize_registration(policy.extension.as_ref(), registration)?;
         Ok(auth)
@@ -656,6 +682,38 @@ impl Gateway {
             .sessions
             .get(source_id)
             .map(|s| s.epoch)
+    }
+
+    /// Returns `(id, running, advertised_contracts)` for all known extension peers so host-side
+    /// dependency graphs can resolve contracts satisfied by connected external sidecars.
+    #[must_use]
+    pub fn extension_peer_contracts(&self) -> Vec<(ExtensionId, bool, Vec<proto::ContractId>)> {
+        let plane = self
+            .extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plane
+            .peers
+            .values()
+            .map(|peer| {
+                let running = plane.sessions.contains_key(&peer.id.source_id());
+                let mut provides =
+                    Vec::with_capacity(peer.interfaces.len() + peer.signal_contracts.len());
+                provides.extend(
+                    peer.interfaces
+                        .iter()
+                        .cloned()
+                        .map(proto::ContractId::Interface),
+                );
+                provides.extend(
+                    peer.signal_contracts
+                        .iter()
+                        .cloned()
+                        .map(proto::ContractId::Signal),
+                );
+                (peer.id.clone(), running, provides)
+            })
+            .collect()
     }
 
     pub(super) fn extension_session_and_peer(
@@ -1179,11 +1237,14 @@ fn build_stored_peer_from_registration(
     let mut interfaces = BTreeSet::new();
     for svc in &reg.control_services {
         namespaces.insert(svc.namespace.clone());
-        if let Some(raw_iface) = svc.interface.as_deref() {
-            let trimmed = raw_iface.trim();
-            if !trimmed.is_empty() {
-                interfaces.insert(trimmed.to_owned());
-            }
+        if let Some(iface) = &svc.interface {
+            interfaces.insert(iface.clone());
+        }
+    }
+    let mut signal_contracts = BTreeSet::new();
+    for sig in &reg.signal_specs {
+        if let Some(contract) = &sig.contract {
+            signal_contracts.insert(contract.clone());
         }
     }
     Ok(Some(StoredExtensionPeer {
@@ -1191,8 +1252,10 @@ fn build_stored_peer_from_registration(
         name,
         version,
         platform,
+        api_level: Some(reg.api_level.min(EXTENSION_API_LEVEL)),
         last_seen_at: now_ms,
         control_namespaces: namespaces.into_iter().collect(),
         interfaces: interfaces.into_iter().collect(),
+        signal_contracts: signal_contracts.into_iter().collect(),
     }))
 }

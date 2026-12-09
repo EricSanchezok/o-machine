@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "workspace"
+package = "omachine/workspace"
 version = "0.1.0"
 name = "Workspace Executor"
 description = "Hot-pluggable multi-workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OMACHINE_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["workspace@1.0", "signal:workspace@1.0"]
 
 [runtime]
 command = "bin/oms-ext-workspace"
@@ -16,14 +20,14 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "hook", "control", "signal"]
 hook_points = ["before_infer"]
-control_provide = ["workspace"]
-signal_emit = ["workspace"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage", "skills"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "workspace.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "mirror_mode"

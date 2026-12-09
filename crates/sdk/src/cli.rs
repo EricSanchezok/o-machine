@@ -13,7 +13,7 @@ use host::env::{EnvVarSpec, NO_COLOR};
 use host::extension::{
     OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP, OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT,
     OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID,
-    OMACHINE_CLI_ENV_TOKEN,
+    OMACHINE_CLI_ENV_TOKEN, OMACHINE_EXT_ID,
 };
 use host::theme::{ColorMode, error_badge};
 use proto::MachineId;
@@ -73,6 +73,13 @@ pub const CLI_ENV_SPECS: &[EnvVarSpec] = &[
         description: "Explicitly permit non-loopback plaintext http:// or ws:// endpoints",
     },
     EnvVarSpec {
+        name: OMACHINE_EXT_ID,
+        scope: "extension.cli",
+        default_hint: "<injected by om>",
+        sensitive: false,
+        description: "Mounted extension instance ID dispatched by 'om <id> ...' (auto-selects <id>.* namespace)",
+    },
+    EnvVarSpec {
         name: NO_COLOR,
         scope: "terminal",
         default_hint: "<unset>",
@@ -102,6 +109,9 @@ pub struct ExtensionCliTarget {
     /// Emit machine-readable JSON output for scripting and automation.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Mounted extension instance ID (injected automatically by `om <id> ...` for `--as` multi-instance routing).
+    #[arg(long = "extension-id", global = true, env = OMACHINE_EXT_ID, hide = true)]
+    pub extension_id: Option<String>,
     /// Explicitly permit transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`.
     #[arg(long, global = true, env = OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP)]
     pub allow_insecure_http: bool,
@@ -113,6 +123,7 @@ impl fmt::Debug for ExtensionCliTarget {
             .field("endpoints", &self.endpoints)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("machine_id", &self.machine_id)
+            .field("extension_id", &self.extension_id)
             .field("json", &self.json)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
@@ -120,6 +131,26 @@ impl fmt::Debug for ExtensionCliTarget {
 }
 
 impl ExtensionCliTarget {
+    /// Resolves the target Control Plane namespace for a companion CLI command:
+    /// explicit `--namespace` flag > injected `OMACHINE_EXT_ID` (`om <instance> ...`) > `default_namespace`.
+    #[must_use]
+    pub fn resolve_control_namespace<'a>(
+        &'a self,
+        explicit: Option<&'a str>,
+        default_namespace: &'a str,
+    ) -> &'a str {
+        explicit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.extension_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(default_namespace)
+    }
+
     /// Returns `true` when either `--json` was passed or `OMACHINE_JSON` env was set.
     #[inline]
     #[must_use]

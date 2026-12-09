@@ -8,7 +8,7 @@ This directory contains production-ready container images, Docker Compose preset
 - **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`. Published in two tags: default `:latest` (standard dev & personal-agent environment with `git`, `rg`, `fd`, `jq`, `sqlite3`, `tmux`, `procps`, `python3` + `uv`/`uvx`, `node` 22 + `npm`/`npx`) and `:slim` (minimal shell + search base). Includes zero-config startup mirror detection (`OMACHINE_WORKSPACE_MIRROR=auto`) that automatically switches `uv`/`pip`/`npm`/`go`/`rustup`/`hf` to Mainland China mirrors when global registries are blocked or severely degraded.
 - **Isolated Browser Sidecar (`deploy/Dockerfile.browser`)**: ships `oms-ext-browser` alongside SHA-256-verified pinned `PinchTab` (`v0.15.2`), Debian `chromium`, and `fonts-noto-cjk` in its own unprivileged container (`UID 10001`, `init: true`, `shm_size: "1gb"`, `cap_drop: [ALL]`, `no-new-privileges: true`). Connects with manifest-scoped `TokenPolicy::extension(ExtensionPermissions)` (`ext:browser`, `/run/secrets/browser_token`, `extensions/browser/extension.toml`) and derives its AEAD credential vault & state-snapshot keys from `/run/secrets/browser_master_key`.
 - **Self-Hosted LiveKit SFU Preset (`deploy/docker-compose.livekit.yml` + `deploy/livekit.yaml.example`)**: single-node zero-Redis `livekit/livekit-server` deployment (`network_mode: host`, `room.auto_create: false`, UDP `50000-60000`, TCP `7881`, `sysctl` socket buffer guidance, and TURN SSRF egress hardening checklist) paired with the pure-Rust `realtime` extension (`om-ext-realtime`, installable directly via `om ext install realtime` with zero media-plane bloat inside `oms`).
-- **Dynamic Extension Distribution**: install or hot-upgrade extensions at runtime from any paired device with `om ext search` and `om ext install <id>` — `oms` downloads and SHA-256-verifies bundles directly over HTTPS (anti-SSRF hardened) and performs transactional stop-before-swap upgrades with automatic rollback.
+- **Dynamic Extension Distribution**: install, pin, hot-upgrade, or roll back extensions at runtime from any paired device with `om ext search`, `om ext install <pkg> [--as <id>]`, `om ext tree`, `om ext rollback <id>`, and `om ext lock {export, sync}` — `oms` verifies Ed25519 signatures and SHA-256 digests over HTTPS (anti-SSRF hardened) against `<data-dir>/extensions/trust.json`, blocks silent permission escalations, cross-package hijacks, and downgrades, and performs quiesced 4-in-1 cold-state (`bundle/` + `data/` + `StateStore["ext:<id>:*"]` + meta) snapshots with automatic and manual rollback.
 
 ---
 
@@ -80,7 +80,7 @@ docker compose \
   up -d
 ```
 
-To run **both** `oms-workspace` and `oms-browser` together, supply a small local override listing both `--external-extension` flags (and both manifest volume mounts) on `oms` (so neither Compose override replaces the other's `oms.command` array), or declare both under `[[extensions.external]]` in `config.toml`.
+To run **both** `oms-workspace` and `oms-browser` together — or multiple isolated sidecar instances of the same package — supply a small local override listing each `--external-extension` flag (and manifest volume mount) on `oms` (so neither Compose override replaces the other's `oms.command` array), or declare each sidecar under `[[extensions.external]]` in `config.toml` using `manifest_file` with an optional `extension_id` mount override (mirroring `--as <id>` for supervised bundles).
 
 ---
 
@@ -164,25 +164,39 @@ If you do not want a public domain or open inbound ports on your cloud VM:
 After pairing your local `om` CLI (`om pair join ...`):
 
 ```bash
-# Search the official static extension registry
+# Inspect or register trusted Ed25519 publisher/registry signing keys (<data-dir>/extensions/trust.json)
+om ext trust list
+om ext trust add --key-id <id> --public-key <b64url> --publisher <pub> --role registry
+
+# Search the signed static extension registry (v2)
 om ext search
 
-# Hot-install an extension directly onto the server (server downloads & SHA-256 verifies directly;
-# client downloads only the local companion CLI binary if available)
+# Hot-install an extension directly onto the server (auto-resolves required contracts in topological order;
+# server verifies Ed25519 signature + SHA-256 directly; client verifies & installs local companion CLI)
 om ext install mcp
 om ext install workspace
+om ext install workspace --as workspace-gpu   # multi-instance mount; `om workspace-gpu ...` routes automatically
 om ext install memory
 om ext install browser
 om ext install realtime
 
-# Hot-upgrade in place (transactional stop-before-swap with automatic rollback on failure)
+# Inspect dependency graph, hot-upgrade (prompts on PermissionDiff escalation), or manually roll back 4-in-1 state
+om ext tree
 om ext install mcp --replace
+om ext rollback mcp
+
+# Reproducible fleet deployments via <data-dir>/extensions/extensions.lock
+om ext lock export -o extensions.lock
+om ext lock sync extensions.lock --prune
 
 # Inspect installed extensions
 om ext list
 ```
 
-For air-gapped or enterprise mirrors, point `OMACHINE_EXT_REGISTRY` (or `--registry`) to your internal mirror URL or local `registry.json` path, and restrict server download hosts via `[extensions].allowed_install_hosts` / `OMACHINE_EXT_ALLOWED_INSTALL_HOSTS`.
+Operator security & snapshot controls:
+- **Trust policy (`OMACHINE_EXT_TRUST_POLICY` / `[extensions].trust_policy`)**: defaults to `strict` (remote registries & URLs require trusted Ed25519 signatures and monotonic non-expired `sequence` watermarks; local unsigned bundles require explicit `--allow-unsigned`). Set `enforced` in production to reject unsigned bundles everywhere, including local uploads.
+- **Cold-state 4-in-1 rollback snapshot ceiling (`OMACHINE_EXT_MAX_SNAPSHOT_MB` / `[extensions].max_snapshot_mb`)**: defaults to `1024` MiB on non-CoW filesystems (APFS `clonefile` and Linux Btrfs/XFS `FICLONE` reflinks are near-instant with negligible extra blocks). Pass `--skip-data-snapshot` only when explicitly opting out of `data/` capture for giant caches.
+- **Self-hosted / air-gapped mirrors & signing**: generate an Ed25519 keypair with `node scripts/build-extension-bundle.mjs keygen`, sign mirrors with `build-extension-bundle.mjs index --key-id <id> --signing-key-env OMACHINE_RELEASE_SIGNING_KEY`, trust the public key via `om ext trust add`, point `OMACHINE_EXT_REGISTRY` (or `--registry`) at your mirror, and restrict download hosts via `[extensions].allowed_install_hosts` / `OMACHINE_EXT_ALLOWED_INSTALL_HOSTS`.
 
 ---
 

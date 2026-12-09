@@ -9,6 +9,7 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
+mod extension_ecosystem;
 mod extension_host;
 mod ops;
 mod oracle_host;

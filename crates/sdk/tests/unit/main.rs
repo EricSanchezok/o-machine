@@ -51,9 +51,18 @@ fn cli_target_redacts_token_and_builds_client() {
         ],
         token: Some("super-secret-cli-token".to_owned()),
         machine_id: None,
+        extension_id: Some("workspace-gpu".to_owned()),
         json: false,
         allow_insecure_http: false,
     };
+    assert_eq!(
+        target.resolve_control_namespace(None, "workspace"),
+        "workspace-gpu"
+    );
+    assert_eq!(
+        target.resolve_control_namespace(Some("custom-ns"), "workspace"),
+        "custom-ns"
+    );
     let dbg = format!("{target:?}");
     assert!(dbg.contains("[REDACTED]"));
     assert!(!dbg.contains("super-secret-cli-token"));
@@ -73,9 +82,14 @@ fn cli_target_redacts_token_and_builds_client() {
         endpoints: vec!["http://127.0.0.1:8081, https://backup.example.com".to_owned()],
         token: Some("tok".to_owned()),
         machine_id: None,
+        extension_id: None,
         json: false,
         allow_insecure_http: false,
     };
+    assert_eq!(
+        comma_target.resolve_control_namespace(None, "workspace"),
+        "workspace"
+    );
     let comma_client = comma_target
         .build_client()
         .unwrap_or_else(|e| panic!("expected comma-separated endpoints parsed: {e}"));
@@ -86,6 +100,7 @@ fn cli_target_redacts_token_and_builds_client() {
         endpoints: vec!["http://203.0.113.10:8080".to_owned()],
         token: Some("tok".to_owned()),
         machine_id: None,
+        extension_id: None,
         json: false,
         allow_insecure_http: false,
     };
@@ -97,6 +112,7 @@ fn cli_target_redacts_token_and_builds_client() {
         endpoints: vec!["http://127.0.0.1:8080".to_owned()],
         token: None,
         machine_id: None,
+        extension_id: None,
         json: false,
         allow_insecure_http: false,
     };
@@ -112,8 +128,8 @@ fn registry_client_enforces_strict_total_semver_order() -> Result<(), Box<dyn st
     use std::collections::BTreeMap;
 
     use proto::{
-        ExtensionId, ExtensionPermissionsSection, ExtensionRegistryIndex, REGISTRY_SCHEMA_VERSION,
-        RegistryArtifact, RegistryExtensionEntry,
+        ExtensionContractsSection, ExtensionPermissionsSection, ExtensionRegistryIndex, PackageId,
+        REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryExtensionEntry,
     };
     use sdk::RegistryClient;
 
@@ -127,15 +143,19 @@ fn registry_client_enforces_strict_total_semver_order() -> Result<(), Box<dyn st
                 sha256: dummy_sha.clone(),
                 size_bytes: Some(128),
                 manifest_sha256: None,
+                key_id: None,
                 signature: None,
             },
         );
         Ok(RegistryExtensionEntry {
-            id: ExtensionId::new("demo")?,
+            package: PackageId::new("omachine/demo")?,
             version: ver.to_owned(),
             name: Some("Demo".to_owned()),
             description: None,
             protocol: proto::wire::EXTENSION_PROTOCOL_VERSION.to_owned(),
+            api_level: proto::wire::EXTENSION_API_LEVEL,
+            required_features: std::collections::BTreeSet::new(),
+            contracts: ExtensionContractsSection::default(),
             permissions: ExtensionPermissionsSection::default(),
             bundles,
             cli: BTreeMap::new(),
@@ -144,6 +164,8 @@ fn registry_client_enforces_strict_total_semver_order() -> Result<(), Box<dyn st
 
     let index = ExtensionRegistryIndex {
         schema_version: REGISTRY_SCHEMA_VERSION,
+        sequence: 1,
+        expires_at_ms: 0,
         updated_at: None,
         extensions: vec![
             make_entry("2.0")?,
@@ -155,6 +177,8 @@ fn registry_client_enforces_strict_total_semver_order() -> Result<(), Box<dyn st
             make_entry("1.0.0")?,
             make_entry("nightly")?,
         ],
+        key_id: None,
+        signature: None,
     };
     let sorted = RegistryClient::search(&index, None);
     let versions: Vec<&str> = sorted.iter().map(|e| e.version.as_str()).collect();
@@ -190,11 +214,13 @@ async fn registry_client_blocks_remote_file_urls_and_http_downgrade_redirects()
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let malicious_json = serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
+        "sequence": 1,
         "extensions": [{
-            "id": "demo",
+            "package": "omachine/demo",
             "version": "0.1.0",
             "protocol": proto::wire::EXTENSION_PROTOCOL_VERSION,
+            "api_level": proto::wire::EXTENSION_API_LEVEL,
             "permissions": {},
             "bundles": {
                 "linux-x86_64": {

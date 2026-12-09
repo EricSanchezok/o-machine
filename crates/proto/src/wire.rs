@@ -4,12 +4,13 @@
 
 //! Orthogonal wire frames for the Data, Control, and Extension planes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
 use crate::capability::CapabilityGroup;
+use crate::contract::ExtensionFeature;
 use crate::control::ControlServiceSpec;
 use crate::event::{Event, Part, Priority, Source, StreamFrame};
 use crate::hook::{HookInput, HookMeta, HookOutput};
@@ -17,8 +18,23 @@ use crate::signal::{Signal, SignalChannel, SignalFilter, SignalSpec};
 use crate::skill::RemoteSkillSpec;
 use crate::{Map, Value};
 
-/// Negotiated Extension Plane protocol version during the `v0.x` stabilization phase.
-pub const EXTENSION_PROTOCOL_VERSION: &str = "om-ext/0-alpha";
+/// Negotiated Extension Plane major framing protocol line (`"om-ext/1"`).
+pub const EXTENSION_PROTOCOL_VERSION: &str = "om-ext/1";
+
+/// Current monotonic integer Extension Plane ABI level advertised by this kernel/SDK generation.
+// Source: Fuchsia FIDL Platform Versioning — https://fuchsia.dev/fuchsia-src/contribute/evolution/fidl-versioning
+// Derived: monotonic integer `api_level` compatibility window eliminates single-string ABI cliffs.
+pub const EXTENSION_API_LEVEL: u32 = 1;
+
+/// Oldest Extension Plane `api_level` still accepted by this host/kernel generation.
+pub const MIN_SUPPORTED_EXTENSION_API_LEVEL: u32 = 1;
+
+/// Returns `true` when `api_level` falls within `[MIN_SUPPORTED_EXTENSION_API_LEVEL, EXTENSION_API_LEVEL]`.
+#[inline]
+#[must_use]
+pub const fn is_supported_extension_api_level(api_level: u32) -> bool {
+    api_level >= MIN_SUPPORTED_EXTENSION_API_LEVEL && api_level <= EXTENSION_API_LEVEL
+}
 
 /// Data Plane client-to-cloud frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,9 +108,15 @@ pub struct ControlResponse {
 /// Initial handshake payload submitted by a local extension or remote device node on `WS /v1/extension`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionRegistration {
-    /// Protocol version requested by the extension (currently [`EXTENSION_PROTOCOL_VERSION`]).
+    /// Protocol framing line requested by the extension (currently [`EXTENSION_PROTOCOL_VERSION`]).
     #[serde(default = "default_extension_protocol_version")]
     pub protocol_version: String,
+    /// Monotonic Extension Plane ABI level targeted by this extension (defaults to [`EXTENSION_API_LEVEL`]).
+    #[serde(default = "default_extension_api_level")]
+    pub api_level: u32,
+    /// Optional additive Extension Plane feature flags supported/requested by this extension.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub features: BTreeSet<String>,
     /// Authoritative [`Source`] identity (must match the bearer token's bound `source_id`).
     pub source: Source,
     /// Optional human-readable display name reported by the connecting extension/node.
@@ -128,11 +150,14 @@ pub struct ExtensionRegistration {
 }
 
 impl ExtensionRegistration {
-    /// Creates an empty [`ExtensionRegistration`] targeting [`EXTENSION_PROTOCOL_VERSION`] for `source`.
+    /// Creates an empty [`ExtensionRegistration`] targeting [`EXTENSION_PROTOCOL_VERSION`] and
+    /// [`EXTENSION_API_LEVEL`] for `source`.
     #[must_use]
     pub fn new(source: Source) -> Self {
         Self {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            api_level: EXTENSION_API_LEVEL,
+            features: ExtensionFeature::supported_wire_names(),
             source,
             name: None,
             version: None,
@@ -144,6 +169,20 @@ impl ExtensionRegistration {
             signal_specs: Vec::new(),
             control_services: Vec::new(),
         }
+    }
+
+    /// Overrides the requested Extension Plane `api_level`.
+    #[must_use]
+    pub const fn with_api_level(mut self, api_level: u32) -> Self {
+        self.api_level = api_level;
+        self
+    }
+
+    /// Overrides the advertised optional Extension Plane `features` set.
+    #[must_use]
+    pub fn with_features(mut self, features: BTreeSet<String>) -> Self {
+        self.features = features;
+        self
     }
 
     /// Declares an optional human-readable display name for this extension/node.
@@ -218,6 +257,10 @@ fn default_extension_protocol_version() -> String {
     EXTENSION_PROTOCOL_VERSION.to_owned()
 }
 
+const fn default_extension_api_level() -> u32 {
+    EXTENSION_API_LEVEL
+}
+
 /// Extension Plane extension-to-server frame (`WS /v1/extension`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -277,9 +320,14 @@ pub enum ExtensionClientFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtensionServerFrame {
-    /// Confirms successful handshake, negotiated protocol version, and monotonic session `epoch`.
+    /// Confirms successful handshake, negotiated protocol version, `api_level`, feature
+    /// intersection, and monotonic session `epoch`.
     Registered {
         protocol_version: String,
+        #[serde(default = "default_extension_api_level")]
+        api_level: u32,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        features: BTreeSet<String>,
         epoch: u64,
     },
     /// Graceful supervisor/server shutdown notice instructing the extension to exit cleanly

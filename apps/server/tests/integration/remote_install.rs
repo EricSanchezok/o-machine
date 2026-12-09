@@ -119,14 +119,33 @@ async fn remote_url_install_enforces_anti_ssrf_redirects_sha256_and_succeeds_end
             .is_err()
     );
 
-    // 4. End-to-end `ext.install(ExtensionInstallSource::Url)` on live ServerDaemon.
+    // 4. End-to-end `ext.install(ExtensionInstallSource::Url)` on live ServerDaemon with Ed25519 trust.
+    verify_remote_daemon_install_with_trust(
+        &tmp.path().join("daemon"),
+        bundle_url,
+        archive_sha,
+        manifest_sha,
+    )
+    .await?;
+
+    mock_task.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_remote_daemon_install_with_trust(
+    daemon_dir: &Path,
+    bundle_url: String,
+    archive_sha: String,
+    manifest_sha: String,
+) -> TestResult {
     let mut cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg.server.bind);
     cfg.storage = StorageSection::InMemory {};
     cfg.extensions.allow_private_registry_hosts = vec!["127.0.0.1".to_owned()];
 
     let daemon = ServerDaemon::start(DaemonStartOptions {
-        data_dir: tmp.path().join("daemon"),
+        data_dir: daemon_dir.to_path_buf(),
         config: cfg,
         startup_pairing: StartupPairingPolicy::Always,
         oracle_override: None,
@@ -141,6 +160,58 @@ async fn remote_url_install_enforces_anti_ssrf_redirects_sha256_and_succeeds_end
         .await?
         .client;
 
+    // Unsigned remote URL MUST be rejected under default `Strict` trust policy even with allow_unsigned=true.
+    let unsigned_remote = admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            source: ExtensionInstallSource::Url {
+                url: bundle_url.clone(),
+                expected_archive_sha256: archive_sha.clone(),
+            },
+            id: None,
+            expected_manifest_sha256: Some(manifest_sha.clone()),
+            approve_permissions: false,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
+            enable: true,
+            replace: false,
+        })
+        .await;
+    assert!(
+        unsigned_remote.is_err(),
+        "unsigned remote URL must be rejected under Strict trust policy"
+    );
+
+    // Trust an ephemeral publisher Ed25519 key and sign the remote bundle payload.
+    let secret_seed = [0x42_u8; 32];
+    let public_key = proto::extension::trust::ed25519_public_key_b64(&secret_seed);
+    let _ = admin
+        .extensions()
+        .trust_add(&proto::ExtensionTrustAddRequest {
+            key_id: "remote-pub-v1".to_owned(),
+            public_key,
+            publishers: std::collections::BTreeSet::from(["omachine".to_owned()]),
+            role: proto::TrustedKeyRole::Publisher,
+            label: Some("remote-install test key".to_owned()),
+        })
+        .await?;
+    let pkg = proto::PackageId::new("omachine/remote-demo")?;
+    let platform = proto::current_platform_target();
+    let payload = proto::extension::trust::bundle_signing_payload(
+        &pkg,
+        "0.1.0",
+        &platform,
+        &archive_sha,
+        &manifest_sha,
+    );
+    let signature = proto::extension::trust::sign_ed25519_payload(&secret_seed, &payload);
+
     let installed = admin
         .extensions()
         .install(&ExtensionInstallRequest {
@@ -148,7 +219,17 @@ async fn remote_url_install_enforces_anti_ssrf_redirects_sha256_and_succeeds_end
                 url: bundle_url,
                 expected_archive_sha256: archive_sha,
             },
+            id: None,
             expected_manifest_sha256: Some(manifest_sha),
+            approve_permissions: false,
+            allow_unsigned: false,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: Some("remote-pub-v1".to_owned()),
+            signature: Some(signature),
             enable: true,
             replace: false,
         })
@@ -161,7 +242,6 @@ async fn remote_url_install_enforces_anti_ssrf_redirects_sha256_and_succeeds_end
     ));
 
     daemon.shutdown().await?;
-    mock_task.abort();
     Ok(())
 }
 
@@ -174,10 +254,12 @@ fn build_sleep_bundle(
 
     fs::create_dir_all(dir.join("bin"))?;
     let manifest = format!(
-        "schema_version = 1\n\
+        "schema_version = 2\n\
          [extension]\n\
-         id = \"{id}\"\n\
+         package = \"omachine/{id}\"\n\
          version = \"0.1.0\"\n\
+         protocol = \"om-ext/1\"\n\
+         api_level = 1\n\
          [runtime]\n\
          command = \"bin/run.sh\"\n"
     );

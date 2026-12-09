@@ -290,6 +290,11 @@ impl DaemonConfig {
                 "extensions.max_remote_bundle_mb must be >= 1".to_owned(),
             ));
         }
+        if self.extensions.max_snapshot_mb == 0 {
+            return Err(ServerError::Validation(
+                "extensions.max_snapshot_mb must be >= 1".to_owned(),
+            ));
+        }
         for (field, hosts) in [
             (
                 "extensions.allowed_install_hosts",
@@ -319,67 +324,12 @@ impl DaemonConfig {
         let mut seen_inline_ids = BTreeSet::new();
         let mut seen_manifests = BTreeSet::new();
         for (idx, entry) in self.extensions.external.iter().enumerate() {
-            if entry.token_file.as_os_str().is_empty() {
-                return Err(ServerError::Validation(format!(
-                    "extensions.external[{idx}] has empty token_file"
-                )));
-            }
-            match (
-                &entry.manifest_file,
-                &entry.extension_id,
-                &entry.permissions,
-            ) {
-                (Some(manifest_path), None, None) => {
-                    if manifest_path.as_os_str().is_empty() {
-                        return Err(ServerError::Validation(format!(
-                            "extensions.external[{idx}] has empty manifest_file"
-                        )));
-                    }
-                    if !seen_manifests.insert(manifest_path.clone()) {
-                        return Err(ServerError::Validation(format!(
-                            "duplicate manifest_file '{}' in extensions.external",
-                            manifest_path.display()
-                        )));
-                    }
-                }
-                (Some(_), _, _) => {
-                    return Err(ServerError::Validation(format!(
-                        "extensions.external[{idx}] cannot set both 'manifest_file' and inline 'extension_id'/'permissions'"
-                    )));
-                }
-                (None, Some(raw_id), inline_perms) => {
-                    let trimmed = raw_id.trim();
-                    if trimmed != raw_id {
-                        return Err(ServerError::Validation(format!(
-                            "invalid extensions.external[{idx}].extension_id '{raw_id}' (must not have leading/trailing whitespace)"
-                        )));
-                    }
-                    let ext_id = proto::ExtensionId::new(trimmed).map_err(|err| {
-                        ServerError::Validation(format!(
-                            "invalid extensions.external[{idx}].extension_id '{raw_id}': {err}"
-                        ))
-                    })?;
-                    if !seen_inline_ids.insert(ext_id.as_str().to_owned()) {
-                        return Err(ServerError::Validation(format!(
-                            "duplicate extension_id '{ext_id}' in extensions.external"
-                        )));
-                    }
-                    let perms = inline_perms
-                        .clone()
-                        .unwrap_or_default()
-                        .to_permissions(ext_id.clone());
-                    perms.validate().map_err(|err| {
-                        ServerError::Validation(format!(
-                            "invalid permissions for extensions.external '{ext_id}': {err}"
-                        ))
-                    })?;
-                }
-                (None, None, _) => {
-                    return Err(ServerError::Validation(format!(
-                        "extensions.external[{idx}] must specify either 'manifest_file' or 'extension_id'"
-                    )));
-                }
-            }
+            validate_external_extension_entry(
+                idx,
+                entry,
+                &mut seen_inline_ids,
+                &mut seen_manifests,
+            )?;
         }
         Ok(())
     }
@@ -577,4 +527,91 @@ fn is_sensitive_config_header(name: &str, raw_value: &str) -> bool {
     ) || lower.contains("secret")
         || lower.contains("token")
         || lower.contains("key")
+}
+
+fn validate_external_extension_entry(
+    idx: usize,
+    entry: &crate::config::ExternalExtensionEntry,
+    seen_inline_ids: &mut BTreeSet<String>,
+    seen_manifests: &mut BTreeSet<std::path::PathBuf>,
+) -> Result<()> {
+    if entry.token_file.as_os_str().is_empty() {
+        return Err(ServerError::Validation(format!(
+            "extensions.external[{idx}] has empty token_file"
+        )));
+    }
+    match (
+        &entry.manifest_file,
+        &entry.extension_id,
+        &entry.permissions,
+    ) {
+        (Some(manifest_path), maybe_id, None) => {
+            if manifest_path.as_os_str().is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "extensions.external[{idx}] has empty manifest_file"
+                )));
+            }
+            if let Some(raw_id) = maybe_id {
+                let ext_id = validate_unique_external_id(idx, raw_id, seen_inline_ids)?;
+                let _ = ext_id;
+            } else if !seen_manifests.insert(manifest_path.clone()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate manifest_file '{}' in extensions.external without distinct extension_id overrides",
+                    manifest_path.display()
+                )));
+            }
+        }
+        (Some(_), _, Some(_)) => {
+            return Err(ServerError::Validation(format!(
+                "extensions.external[{idx}] cannot set both 'manifest_file' and inline 'permissions'"
+            )));
+        }
+        (None, Some(raw_id), inline_perms) => {
+            let ext_id = validate_unique_external_id(idx, raw_id, seen_inline_ids)?;
+            let perms = inline_perms
+                .clone()
+                .unwrap_or_default()
+                .bind_permissions(&ext_id)
+                .map_err(|err| {
+                    ServerError::Validation(format!(
+                        "invalid permissions for extensions.external '{ext_id}': {err}"
+                    ))
+                })?;
+            perms.validate().map_err(|err| {
+                ServerError::Validation(format!(
+                    "invalid permissions for extensions.external '{ext_id}': {err}"
+                ))
+            })?;
+        }
+        (None, None, _) => {
+            return Err(ServerError::Validation(format!(
+                "extensions.external[{idx}] must specify either 'manifest_file' or 'extension_id'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_external_id(
+    idx: usize,
+    raw_id: &str,
+    seen_inline_ids: &mut BTreeSet<String>,
+) -> Result<proto::ExtensionId> {
+    let trimmed = raw_id.trim();
+    if trimmed != raw_id {
+        return Err(ServerError::Validation(format!(
+            "invalid extensions.external[{idx}].extension_id '{raw_id}' (must not have leading/trailing whitespace)"
+        )));
+    }
+    let ext_id = proto::ExtensionId::new(trimmed).map_err(|err| {
+        ServerError::Validation(format!(
+            "invalid extensions.external[{idx}].extension_id '{raw_id}': {err}"
+        ))
+    })?;
+    if !seen_inline_ids.insert(ext_id.as_str().to_owned()) {
+        return Err(ServerError::Validation(format!(
+            "duplicate extension_id '{ext_id}' in extensions.external"
+        )));
+    }
+    Ok(ext_id)
 }

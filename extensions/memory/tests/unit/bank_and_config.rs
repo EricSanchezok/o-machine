@@ -25,9 +25,15 @@ fn extension_manifest_parses_validates_and_starts_without_needs_config() -> Test
     let manifest: ExtensionManifest = toml::from_str(raw)?;
     manifest.validate()?;
 
-    assert_eq!(manifest.extension.id.as_str(), "memory");
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/memory");
+    assert_eq!(ext_id.as_str(), "memory");
     assert_eq!(
         manifest.config.test_action.as_deref(),
+        Some("$self.test_config")
+    );
+    assert_eq!(
+        manifest.config.resolve_test_action(&ext_id)?.as_deref(),
         Some("memory.test_config")
     );
 

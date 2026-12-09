@@ -195,14 +195,15 @@ impl SchedulerHarness {
     ) -> Result<Self, Box<dyn Error>> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
-        let mut ext_perms = manifest.to_permissions();
+        let ext_id = match custom_extension_id {
+            Some(custom_id) => ExtensionId::new(custom_id)?,
+            None => manifest.default_extension_id()?,
+        };
+        let mut ext_perms = manifest.bind_permissions(&ext_id)?;
         let has_control = custom_extension_id.is_none();
-        if let Some(custom_id) = custom_extension_id {
-            ext_perms.extension_id = ExtensionId::new(custom_id)?;
+        if custom_extension_id.is_some() {
             ext_perms.upcalls.remove(&proto::UpcallKind::Control);
             ext_perms.control_provide.clear();
-            ext_perms.signal_emit.clear();
-            ext_perms.signal_emit.insert(custom_id.to_owned());
         }
         let ext_source = ext_perms.extension_id.source_id();
 
