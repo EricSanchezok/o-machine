@@ -11,9 +11,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::read::ZlibDecoder;
 use host::{
     ColorMode, EnvVarSpec, EnvVarStatus, TerminalGraphics, detect_terminal_graphics_from,
-    env_status_snapshot_from, format_ttl_short, render_adaptive_terminal_qr, render_env_table,
-    render_env_table_for_width, render_kv_borderless, render_kv_table_for_width,
+    env_status_snapshot_from, error_badge, format_ttl_short, muted, render_adaptive_terminal_qr,
+    render_env_table, render_env_table_for_width, render_kv_borderless, render_kv_table_for_width,
     render_pairing_qr_block, render_table_for_width, resolve_home_subdir_from, running_badge,
+    success_badge, warning_badge,
 };
 
 use crate::TestResult;
@@ -338,4 +339,91 @@ fn kv_tables_and_borderless_blocks_respect_narrow_width_bounds() {
     assert_lines_fit(&borderless_plain, 56);
     assert!(borderless_plain.contains("Default Model:"));
     assert!(!borderless_plain.contains('\x1b'));
+}
+
+#[test]
+fn ansi_styled_cells_preserve_flush_column_alignment() {
+    let mode = ColorMode::Enabled;
+    let rows = vec![
+        vec![
+            success_badge("PASS", mode),
+            "layout_permissions".to_owned(),
+            "all existing layout directories are real directories with 0700 permissions".to_owned(),
+        ],
+        vec![
+            warning_badge("WARN", mode),
+            "config".to_owned(),
+            "valid with 1 preflight warning(s) (backend=sqlite_fs, providers=0)".to_owned(),
+        ],
+        vec![
+            error_badge("FAIL", mode),
+            "vault_key".to_owned(),
+            muted("missing key file", mode),
+        ],
+    ];
+
+    let rendered = render_table_for_width(
+        &["Status", "Check", "Summary"],
+        &rows,
+        &[0, 1],
+        mode,
+        Some(120),
+    );
+    assert_lines_fit(&rendered, 120);
+
+    let stripped: Vec<String> = rendered.lines().map(strip_ansi).collect();
+    let expected_width = stripped[0].chars().count();
+    for (idx, line) in stripped.iter().enumerate() {
+        assert_eq!(
+            line.chars().count(),
+            expected_width,
+            "line {idx} right border misaligned (ANSI bytes leaked into width?):\n{}",
+            stripped.join("\n")
+        );
+    }
+
+    // Header and every data row must share exact `│` separator column positions, and the
+    // Status column must stay compact (~6 visible cols, never inflated to ~46 raw ANSI bytes).
+    let pipe_cols = |line: &str| -> Vec<usize> {
+        line.chars()
+            .enumerate()
+            .filter_map(|(i, c)| matches!(c, '│' | '┆').then_some(i))
+            .collect()
+    };
+    let header_pipes = pipe_cols(&stripped[1]);
+    assert_eq!(header_pipes.len(), 4, "expected 4 vertical borders");
+    assert!(
+        header_pipes[1] <= 12,
+        "Status column inflated by invisible ANSI codes (second pipe at col {}):\n{}",
+        header_pipes[1],
+        stripped.join("\n")
+    );
+    for line in stripped.iter().filter(|l| l.starts_with('│')) {
+        assert_eq!(
+            pipe_cols(line),
+            header_pipes,
+            "data row pipe positions drifted from header:\n{}",
+            stripped.join("\n")
+        );
+    }
+
+    // Styled values inside KV cards must also keep every line flush.
+    let kv = render_kv_table_for_width(
+        &[
+            ("Health", success_badge("PASS", mode)),
+            ("Providers", warning_badge("0 configured", mode)),
+        ],
+        mode,
+        Some(80),
+    );
+    let kv_stripped: Vec<String> = kv.lines().map(strip_ansi).collect();
+    let kv_width = kv_stripped[0].chars().count();
+    for line in &kv_stripped {
+        assert_eq!(
+            line.chars().count(),
+            kv_width,
+            "KV table line misaligned:\n{}",
+            kv_stripped.join("\n")
+        );
+    }
 }
