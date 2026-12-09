@@ -1,0 +1,53 @@
+schema_version = 1
+
+[extension]
+id = "todo"
+version = "0.1.0"
+name = "Bot Todo List"
+description = "Zero-syscall single-Bot task checklist and working-state extension with per-step notes and artifact refs, post-compaction awareness, honest paused turn-end semantics, and client-ready history APIs"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-todo"
+args = []
+cli_command = "bin/om-todo"
+pass_env = []
+
+[permissions]
+upcalls = ["capability", "hook", "signal", "control"]
+hook_points = ["before_infer"]
+control_provide = ["todo"]
+signal_emit = ["todo"]
+syscalls = []
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "todo.test_config"
+
+[[config.fields]]
+key = "max_items"
+type = "integer"
+title = "Max Items Per List"
+description = "Maximum number of todo items allowed in a single Bot's active list"
+default = 15
+min = 1
+max = 50
+
+[[config.fields]]
+key = "max_inject_bytes"
+type = "integer"
+title = "Max Context Injection Bytes"
+description = "Maximum UTF-8 byte budget for injecting <todo_list> into a Bot's dynamic context"
+default = 4096
+min = 512
+max = 16384
+
+[[config.fields]]
+key = "archive_retention_days"
+type = "integer"
+title = "Archive Retention Days"
+description = "Number of days to keep archived todo lists before automatic pruning"
+default = 30
+min = 1
+max = 365

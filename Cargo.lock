@@ -3298,6 +3298,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-ext-todo"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "deadpool-sqlite",
+ "gateway",
+ "host",
+ "kernel",
+ "proto",
+ "rand 0.10.4",
+ "rusqlite",
+ "rusqlite_migration",
+ "sdk",
+ "serde",
+ "serde_json",
+ "storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rusqlite",
+ "toml",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "om-ext-workspace"
 version = "0.1.0"
 dependencies = [

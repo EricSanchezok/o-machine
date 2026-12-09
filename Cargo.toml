@@ -11,6 +11,7 @@ members = [
     "extensions/mcp",
     "extensions/memory",
     "extensions/scheduler",
+    "extensions/todo",
     "extensions/workspace",
     "extensions/browser",
     "extensions/realtime",
