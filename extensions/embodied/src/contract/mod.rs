@@ -2,9 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure serializable contracts, constants, validators, and untrusted-telemetry sanitizers for
-//! `om-ext-embodied` (`extensions/embodied`), shared identically between `oms-ext-embodied`
-//! (`host`) and `om-embodied` (`client`).
+//! Pure serializable contracts, constants, validators, untrusted-telemetry sanitizers, Control
+//! Plane RPC/Signal DTOs (`rpc`), and declarative JSON Schemas (`schema`) for `om-ext-embodied`,
+//! shared identically across `oms-ext-embodied` (`host`), `om-embodied` (`client`), and
+//! lightweight sibling extensions (`ext-client`).
+
+pub mod rpc;
+pub mod schema;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,6 +18,9 @@ use proto::event::Priority;
 use proto::{BotId, Map, ReasoningEffort, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use rpc::*;
+pub use schema::{control_service_spec, signal_specs};
 
 /// Canonical extension identifier declared in `extension.toml`.
 pub const EMBODIED_EXTENSION_ID: &str = "embodied";
@@ -62,6 +69,8 @@ pub const CONTROL_CEREBELLUM_LIST: &str = "cerebellum.list";
 pub const CONTROL_CEREBELLUM_GET: &str = "cerebellum.get";
 /// Create or update a named remote Cerebellum.
 pub const CONTROL_CEREBELLUM_UPSERT: &str = "cerebellum.upsert";
+/// Partially update a named remote Cerebellum while preserving omitted fields.
+pub const CONTROL_CEREBELLUM_PATCH: &str = "cerebellum.patch";
 /// Remove a named remote Cerebellum.
 pub const CONTROL_CEREBELLUM_REMOVE: &str = "cerebellum.remove";
 /// Probe connectivity to a named remote Cerebellum.
@@ -72,6 +81,8 @@ pub const CONTROL_BODY_LIST: &str = "body.list";
 pub const CONTROL_BODY_GET: &str = "body.get";
 /// Create or update a Body registry entry.
 pub const CONTROL_BODY_UPSERT: &str = "body.upsert";
+/// Partially update a Body registry entry while preserving omitted fields.
+pub const CONTROL_BODY_PATCH: &str = "body.patch";
 /// Remove a Body registry entry (disconnects and unregisters its dynamic tools).
 pub const CONTROL_BODY_REMOVE: &str = "body.remove";
 /// Bind or clear a Body's default remote Cerebellum (`null` = Brain-only `none` mode).
@@ -84,6 +95,8 @@ pub const CONTROL_BODY_TOKEN_REVOKE: &str = "body.token_revoke";
 pub const CONTROL_BODY_UNLOCK: &str = "body.unlock";
 /// Explicitly lock a Body's safety lock (`ReadyIdle/Active -> SafetyLocked`).
 pub const CONTROL_BODY_LOCK: &str = "body.lock";
+/// Pull an atomic perception snapshot (and optional `/v1/blobs` visual frames for `blob.presign`).
+pub const CONTROL_BODY_SENSE: &str = "body.sense";
 /// List all active Body sessions and their state machine phases.
 pub const CONTROL_SESSION_LIST: &str = "session.list";
 /// Inspect one Body session's full live state, active Directive, and recent perception summary.
@@ -95,16 +108,42 @@ pub const CONTROL_SESSION_DETACH: &str = "session.detach";
 /// Trigger operator emergency stop (`PausedByHuman` + `body.stop(EmergencyHold)`).
 pub const CONTROL_SESSION_EMERGENCY_STOP: &str = "session.emergency_stop";
 
-/// Custom `SignalBus` event names emitted under `signal_emit = ["embodied"]`.
+/// Relative `SignalBus` event suffixes combined with the active instance prefix via [`signal_name`].
+pub const SIGNAL_SUFFIX_BODY_ONLINE: &str = "body.online";
+/// Relative suffix emitted when a Body disconnects.
+pub const SIGNAL_SUFFIX_BODY_OFFLINE: &str = "body.offline";
+/// Relative suffix emitted on session lifecycle, directive, lease, or takeover transitions.
+pub const SIGNAL_SUFFIX_SESSION_CHANGED: &str = "session.changed";
+/// Relative suffix emitted when `EscalationGate` dispatches an escalation to a Bot.
+pub const SIGNAL_SUFFIX_SESSION_ESCALATED: &str = "session.escalated";
+/// Relative suffix emitted when a Body, escalation, or operator triggers emergency hold / pause.
+pub const SIGNAL_SUFFIX_SESSION_EMERGENCY: &str = "session.emergency";
+/// Relative suffix emitted when a Body session's safety lock state changes.
+pub const SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED: &str = "session.safety_lock_changed";
+/// Relative suffix emitted when a Cerebellum or Body registry record changes.
+pub const SIGNAL_SUFFIX_REGISTRY_CHANGED: &str = "registry.changed";
+
+/// Default-namespace `SignalBus` event names emitted under `signal_emit = ["embodied"]`.
 pub const SIGNAL_BODY_ONLINE: &str = "embodied.body.online";
-/// Emitted when a Body disconnects.
+/// Default-namespace signal emitted when a Body disconnects.
 pub const SIGNAL_BODY_OFFLINE: &str = "embodied.body.offline";
-/// Emitted when `EscalationGate` dispatches an escalation to a Bot.
+/// Default-namespace signal emitted on session lifecycle, directive, lease, or takeover transitions.
+pub const SIGNAL_SESSION_CHANGED: &str = "embodied.session.changed";
+/// Default-namespace signal emitted when `EscalationGate` dispatches an escalation to a Bot.
 pub const SIGNAL_SESSION_ESCALATED: &str = "embodied.session.escalated";
-/// Emitted when a Body or operator enters `EmergencyHold` or `PausedByHuman`.
+/// Default-namespace signal emitted when a Body, escalation, or operator triggers emergency hold.
 pub const SIGNAL_SESSION_EMERGENCY: &str = "embodied.session.emergency";
-/// Emitted when a Body session's safety lock state changes.
+/// Default-namespace signal emitted when a Body session's safety lock state changes.
 pub const SIGNAL_SESSION_SAFETY_LOCK_CHANGED: &str = "embodied.session.safety_lock_changed";
+/// Default-namespace signal emitted when a Cerebellum or Body registry record changes.
+pub const SIGNAL_REGISTRY_CHANGED: &str = "embodied.registry.changed";
+
+/// Builds the full custom `SignalBus` event name (`"<namespace>.<suffix>"`) for an embodied node.
+#[inline]
+#[must_use]
+pub fn signal_name(namespace: &str, suffix: &str) -> String {
+    format!("{namespace}.{suffix}")
+}
 
 /// Declarative `[config]` keys matching `extensions/embodied/extension.toml`.
 pub const CONFIG_KEY_WS_LISTEN_ADDR: &str = "ws_listen_addr";
@@ -1432,6 +1471,29 @@ pub enum HysteresisDecisionKind {
     StepFailed,
 }
 
+impl HysteresisDecisionKind {
+    /// Canonical `snake_case` label matching serde wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::HeldByCommitWindow => "held_by_commit_window",
+            Self::HeldByNonInterruptible => "held_by_non_interruptible",
+            Self::Preempted => "preempted",
+            Self::SuppressedByBrainTool => "suppressed_by_brain_tool",
+            Self::DroppedStaleRevision => "dropped_stale_revision",
+            Self::StepFailed => "step_failed",
+        }
+    }
+}
+
+impl fmt::Display for HysteresisDecisionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Single bounded black-box tick recorded by `SessionRecorder` (`embodied.session.trace`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTraceEntry {
@@ -1525,227 +1587,6 @@ pub struct SessionSnapshot {
     /// Last emergency or pause reason, if in `EmergencyHold` or `PausedByHuman`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Control Plane RPC DTOs (`embodied.*`)
-// ---------------------------------------------------------------------------
-
-/// Summary entry combining persisted [`BodySpec`] with live online / session status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BodySummary {
-    /// Persisted specification.
-    pub spec: BodySpec,
-    /// Whether a Reverse-WS Bearer token hash is configured for this Body.
-    pub has_token: bool,
-    /// Whether the Body transport is currently connected.
-    pub online: bool,
-    /// Live handshake metadata when connected (or cached during disconnect grace window).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handshake: Option<BodyHandshake>,
-    /// Current mounted dynamic `CapabilityGroup` raw name (`b_<slug>`), if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dynamic_group_name: Option<String>,
-    /// Current session state snapshot.
-    pub session: SessionSnapshot,
-    /// Disconnect grace deadline (Unix ms) when offline but still retaining dynamic group.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grace_expires_at_ms: Option<i64>,
-}
-
-/// Status report returned by `embodied.status`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EmbodiedStatusReport {
-    /// Authoritative `SourceId` of this extension daemon.
-    pub source_id: String,
-    /// Active reverse WebSocket bound listen address (`None` if disabled).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ws_listen_addr: Option<String>,
-    /// Base raw capability group name (`"body"` -> `ext_embodied_body__*`).
-    pub base_group: String,
-    /// Number of registered remote Cerebellums.
-    pub cerebellum_count: usize,
-    /// Number of registered Bodies.
-    pub body_count: usize,
-    /// Number of currently online Bodies.
-    pub online_body_count: usize,
-    /// Number of currently attached Body sessions.
-    pub active_session_count: usize,
-    /// Number of mounted dynamic per-Body capability groups.
-    pub dynamic_group_count: usize,
-    /// Global per-`ActionMode` default Cerebellum bindings.
-    pub mode_defaults: BTreeMap<ActionMode, String>,
-    /// Active runtime configuration summary.
-    pub disconnect_grace_secs: u64,
-    /// Default max cadence (Hz).
-    pub default_max_rate_hz: u32,
-    /// Whether global `force_require_safety_unlock` override is enabled.
-    pub force_require_safety_unlock: bool,
-}
-
-/// Config validation report returned by `embodied.test_config`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmbodiedConfigTestReport {
-    /// Whether runtime configuration is valid and operational.
-    pub ok: bool,
-    /// Bound reverse WebSocket address, if enabled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ws_listen_addr: Option<String>,
-    /// Concise human-readable status message.
-    pub message: String,
-}
-
-/// Response for `embodied.cerebellum.list`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CerebellumListResponse {
-    /// Sorted registered Cerebellums.
-    pub cerebellums: Vec<CerebellumSummary>,
-    /// Mode-level default bindings.
-    pub mode_defaults: BTreeMap<ActionMode, String>,
-}
-
-/// Request for `embodied.cerebellum.get` / `remove` / `test`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CerebellumIdRequest {
-    /// Target Cerebellum identifier.
-    pub id: String,
-}
-
-/// Response for `embodied.cerebellum.remove`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoveResponse {
-    /// Target identifier.
-    pub id: String,
-    /// `true` if existed and removed.
-    pub removed: bool,
-}
-
-/// Response for `embodied.body.list`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BodyListResponse {
-    /// Sorted registered Bodies.
-    pub bodies: Vec<BodySummary>,
-}
-
-/// Request for `embodied.body.get` / `remove` / `token_create` / `token_revoke`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodyIdRequest {
-    /// Target Body identifier.
-    pub body_id: String,
-}
-
-/// Request for `embodied.body.upsert`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BodyUpsertRequest {
-    /// Unique Body identifier.
-    pub body_id: String,
-    /// Optional human-friendly display name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    /// Transport configuration (defaults to `ReverseWs` when omitted).
-    #[serde(default = "default_body_transport")]
-    pub transport: BodyTransportSpec,
-    /// Optional default Cerebellum binding (`None` leaves unchanged or unset on create).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_cerebellum_id: Option<String>,
-    /// Explicitly disable Cerebellum (Brain-only mode).
-    #[serde(default)]
-    pub cerebellum_disabled: bool,
-    /// Operator override forcing safety lock on attach.
-    #[serde(default)]
-    pub force_require_safety_unlock: bool,
-    /// Optional hysteresis override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hysteresis_override: Option<HysteresisHint>,
-    /// Optional cadence cap override (Hz).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rate_hz_override: Option<u32>,
-}
-
-/// Request for `embodied.body.bind_cerebellum`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodyBindCerebellumRequest {
-    /// Target Body identifier.
-    pub body_id: String,
-    /// Target Cerebellum ID (`None` or `"none"` switches Body to explicit Brain-only mode).
-    #[serde(default)]
-    pub cerebellum_id: Option<String>,
-}
-
-/// Response for `embodied.body.token_create` (manual redacted `Debug` for `bearer_token`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodyTokenCreateResponse {
-    /// Target Body identifier.
-    pub body_id: String,
-    /// Plaintext Bearer token shown **once** to the operator (only salted SHA-256 hash is stored).
-    pub bearer_token: String,
-    /// Suggested Reverse-WS endpoint URL if listener is enabled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ws_url: Option<String>,
-}
-
-impl fmt::Debug for BodyTokenCreateResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BodyTokenCreateResponse")
-            .field("body_id", &self.body_id)
-            .field("bearer_token", &"[REDACTED]")
-            .field("ws_url", &self.ws_url)
-            .finish()
-    }
-}
-
-/// Request for `embodied.body.unlock` / `embodied.body.lock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodySafetyLockRequest {
-    /// Target Body identifier.
-    pub body_id: String,
-    /// Optional operator reason recorded in audit logs and signal payload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// Response for `embodied.session.list`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionListResponse {
-    /// Sorted live session snapshots.
-    pub sessions: Vec<SessionSnapshot>,
-}
-
-/// Request for `embodied.session.trace`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionTraceRequest {
-    /// Target Body identifier.
-    pub body_id: String,
-    /// Maximum number of most-recent entries to return (default `50`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-}
-
-/// Response for `embodied.session.trace`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionTraceResponse {
-    /// Target Body identifier.
-    pub body_id: String,
-    /// Chronologically ordered recent trace entries.
-    pub entries: Vec<SessionTraceEntry>,
-}
-
-/// Request for `embodied.session.emergency_stop`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEmergencyStopRequest {
-    /// Target Body identifier (`None` emergency-stops ALL active Bodies).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_id: Option<String>,
-    /// Operator reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// Response for `embodied.session.emergency_stop`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEmergencyStopResponse {
-    /// Body IDs transitioned into `PausedByHuman` / stopped.
-    pub stopped_bodies: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,7 +1692,7 @@ const fn default_body_max_rate_hz() -> u32 {
     10
 }
 
-const fn default_body_transport() -> BodyTransportSpec {
+pub(crate) const fn default_body_transport() -> BodyTransportSpec {
     BodyTransportSpec::ReverseWs
 }
 

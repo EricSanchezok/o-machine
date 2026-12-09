@@ -6,22 +6,36 @@
 
 pub mod ui;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::io::{IsTerminal as _, Write as _};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use host::theme::{ColorMode, print_json};
-use proto::ReasoningEffort;
+use host::theme::{ColorMode, muted, print_json, warning_badge};
+use proto::identity::FieldPatch;
+use proto::signal::{Signal, SignalFilter};
+use proto::wire::SignalServerFrame;
+use proto::{BotId, ReasoningEffort, Value};
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
+use serde::Serialize;
 
-use crate::client::EmbodiedControlClient as _;
+use crate::client::EmbodiedControlHandle;
 use crate::contract::{
-    ActionMode, BodyBindCerebellumRequest, BodySafetyLockRequest, BodyTransportSpec,
-    BodyUpsertRequest, CerebellumProtocol, CerebellumUpsertRequest, EmbodiedError, Result,
-    SessionEmergencyStopRequest, SessionTraceRequest,
+    ActionMode, BodyBindCerebellumRequest, BodyListRequest, BodyPatchRequest,
+    BodySafetyLockRequest, BodySenseRpcRequest, BodyTransportSpec, BodyUpsertRequest,
+    CerebellumListRequest, CerebellumPatchRequest, CerebellumProtocol, CerebellumUpsertRequest,
+    EMBODIED_CONTROL_NAMESPACE, EmbodiedError, Result, SessionDetachRequest,
+    SessionEmergencyStopRequest, SessionListRequest, SessionListResponse, SessionState,
+    SessionTraceRequest,
 };
-use crate::env::{detect_cli_color_mode, is_json_env_set, read_env_secret};
+use crate::env::{
+    OMACHINE_EMBODIED_CONTROL_NAMESPACE, detect_cli_color_mode, is_json_env_set, read_env_secret,
+};
+
+const MAX_WATCH_RECENT_EVENTS: usize = 8;
 
 /// Top-level `om-embodied` companion CLI parser.
 #[derive(Debug, Parser)]
@@ -34,6 +48,14 @@ pub struct EmbodiedCli {
     /// Server connection & output flags injected by `om embodied ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
+    /// Target embodied Control Plane namespace (for multi-instance setups, e.g. `embodied-lab`).
+    #[arg(
+        long,
+        global = true,
+        env = OMACHINE_EMBODIED_CONTROL_NAMESPACE,
+        default_value = EMBODIED_CONTROL_NAMESPACE
+    )]
+    pub namespace: String,
     /// Embodied operation to execute.
     #[command(subcommand)]
     pub command: EmbodiedCommand,
@@ -44,19 +66,25 @@ pub struct EmbodiedCli {
 pub enum EmbodiedCommand {
     /// Show live embodied runtime status, Reverse-WS bind address, and registry counts.
     Status,
+    /// Run structured embodied runtime configuration and readiness diagnostics.
+    Doctor,
+    /// Stream real-time `<namespace>.*` signals over `WS /v1/signal`.
+    Events(EventsArgs),
+    /// Watch live Body sessions reactively via `WS /v1/signal` with fallback refresh.
+    Watch(WatchArgs),
     /// Manage remote API-driven System-1 Cerebellum endpoints.
     Cerebellum {
         /// Cerebellum operation.
         #[command(subcommand)]
         action: CerebellumCommand,
     },
-    /// Register, authenticate, bind, unlock, or lock external Body Adapters.
+    /// Register, patch, sense, authenticate, bind, unlock, or lock external Body Adapters.
     Body {
         /// Body operation.
         #[command(subcommand)]
         action: BodyCommand,
     },
-    /// Inspect live Body sessions, export black-box traces, or trigger operator emergency stop.
+    /// Inspect live Body sessions, export/follow black-box traces, or trigger emergency stop.
     Session {
         /// Session operation.
         #[command(subcommand)]
@@ -64,18 +92,42 @@ pub enum EmbodiedCommand {
     },
 }
 
+/// Arguments for `om embodied events`.
+#[derive(Debug, Args)]
+pub struct EventsArgs {
+    /// Filter signals to a single `body_id`.
+    #[arg(long)]
+    pub body: Option<String>,
+    /// Optional maximum number of matching signals to emit before exiting.
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+/// Arguments for `om embodied watch`.
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Optional single `body_id` to watch.
+    #[arg(long)]
+    pub body: Option<String>,
+    /// Fallback periodic refresh interval in seconds (default `5`).
+    #[arg(long, default_value_t = 5)]
+    pub interval_secs: u64,
+}
+
 /// Subcommands under `om embodied cerebellum`.
 #[derive(Debug, Subcommand)]
 pub enum CerebellumCommand {
     /// List registered remote Cerebellum endpoints.
-    List,
+    List(CerebellumListArgs),
     /// Inspect one registered remote Cerebellum.
     Get {
         /// Cerebellum ID.
         id: String,
     },
-    /// Register or update a remote Cerebellum API endpoint.
+    /// Register or replace a remote Cerebellum API endpoint.
     Add(Box<CerebellumAddArgs>),
+    /// Partially update an existing remote Cerebellum while preserving untouched fields.
+    Patch(Box<CerebellumPatchArgs>),
     /// Remove a registered remote Cerebellum.
     Remove {
         /// Cerebellum ID.
@@ -88,18 +140,33 @@ pub enum CerebellumCommand {
     },
 }
 
+/// Filter arguments for `om embodied cerebellum list`.
+#[derive(Debug, Default, Args)]
+pub struct CerebellumListArgs {
+    /// Filter by wire protocol family.
+    #[arg(long, value_enum)]
+    pub protocol: Option<CliProtocol>,
+    /// Filter by supported `ActionMode`.
+    #[arg(long, value_enum)]
+    pub mode: Option<CliActionMode>,
+}
+
 /// Subcommands under `om embodied body`.
 #[derive(Debug, Subcommand)]
 pub enum BodyCommand {
     /// List registered Bodies with live status and session state.
-    List,
+    List(BodyListArgs),
     /// Inspect one Body by ID.
     Get {
         /// Body ID.
         body_id: String,
     },
-    /// Register or update an external Body Adapter.
+    /// Register or replace an external Body Adapter.
     Add(Box<BodyAddArgs>),
+    /// Partially update an existing Body Adapter while preserving untouched fields.
+    Patch(Box<BodyPatchArgs>),
+    /// Capture an on-demand read-only perception & optional media snapshot (`<ns>.body.sense`).
+    Sense(BodySenseArgs),
     /// Remove a Body, revoke its token, and unmount its dynamic tools.
     Remove {
         /// Body ID.
@@ -141,28 +208,55 @@ pub enum BodyCommand {
     },
 }
 
+/// Filter arguments for `om embodied body list`.
+#[derive(Debug, Default, Args)]
+pub struct BodyListArgs {
+    /// Filter by live connection status (`true` = online, `false` = offline).
+    #[arg(long)]
+    pub online: Option<bool>,
+    /// Filter by session state machine phase.
+    #[arg(long, value_enum)]
+    pub state: Option<CliSessionState>,
+    /// Filter by bound specialist `BotId`.
+    #[arg(long)]
+    pub bot: Option<String>,
+}
+
+/// Arguments for `om embodied body sense`.
+#[derive(Debug, Args)]
+pub struct BodySenseArgs {
+    /// Target online Body ID.
+    pub body_id: String,
+    /// Capture fresh media frames and upload them into `/v1/blobs`.
+    #[arg(long)]
+    pub media: bool,
+    /// Optional subset of Body media stream IDs to capture (repeatable).
+    #[arg(long = "stream")]
+    pub streams: Vec<String>,
+    /// Optional directory to download captured media blobs into (requires `--media`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
 /// Subcommands under `om embodied session`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
-    /// List all Body sessions.
-    List,
+    /// List Body sessions (with optional filters).
+    List(SessionListArgs),
     /// Inspect one Body session in detail.
     Inspect {
         /// Body ID.
         body_id: String,
     },
-    /// Export recent black-box ticks from `SessionRecorder`.
-    Trace {
-        /// Body ID.
-        body_id: String,
-        /// Maximum recent entries to return (default `50`).
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-    },
+    /// Export or follow black-box ticks from `SessionRecorder`.
+    Trace(SessionTraceArgs),
     /// Forcefully detach a Body session from its bound Bot.
     Detach {
         /// Body ID.
         body_id: String,
+        /// Optional detach audit reason.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Operator emergency kill-switch (`PausedByHuman` + `EmergencyHold`) on one Body or `--all`.
     Stop {
@@ -177,8 +271,41 @@ pub enum SessionCommand {
     },
 }
 
-/// Wire protocol choice for `om embodied cerebellum add`.
-#[derive(Debug, Clone, Copy, ValueEnum)]
+/// Filter arguments for `om embodied session list`.
+#[derive(Debug, Default, Args)]
+pub struct SessionListArgs {
+    /// Filter by live connection status (`true` = online, `false` = offline).
+    #[arg(long)]
+    pub online: Option<bool>,
+    /// Filter by session state machine phase.
+    #[arg(long, value_enum)]
+    pub state: Option<CliSessionState>,
+    /// Filter by bound specialist `BotId`.
+    #[arg(long)]
+    pub bot: Option<String>,
+}
+
+/// Arguments for `om embodied session trace`.
+#[derive(Debug, Args)]
+pub struct SessionTraceArgs {
+    /// Body ID.
+    pub body_id: String,
+    /// Maximum entries per fetch (default `50`).
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// Optional exclusive lower bound `step_sequence` cursor.
+    #[arg(long)]
+    pub after: Option<u64>,
+    /// Follow new trace ticks live until Ctrl-C.
+    #[arg(long)]
+    pub follow: bool,
+    /// Polling cadence in milliseconds when `--follow` is active (default `1000`).
+    #[arg(long, default_value_t = 1_000)]
+    pub interval_ms: u64,
+}
+
+/// Wire protocol choice for CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliProtocol {
     /// `NanoJev` / `DJev-serve` `POST /api/evaluate`.
     DjevEvaluate,
@@ -202,7 +329,7 @@ impl From<CliProtocol> for CerebellumProtocol {
 }
 
 /// Action mode choice for CLI flags.
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliActionMode {
     /// Discrete option selection.
     DiscreteChoice,
@@ -222,7 +349,40 @@ impl From<CliActionMode> for ActionMode {
     }
 }
 
-/// Normalized reasoning effort choice for `om embodied cerebellum add --reasoning-effort`.
+/// Session state choice for CLI list filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliSessionState {
+    /// No specialist Bot currently holds a lease.
+    Detached,
+    /// Attached, awaiting explicit operator safety unlock.
+    SafetyLocked,
+    /// Attached and unlocked, no active directive.
+    ReadyIdle,
+    /// System-1 Cerebellum loop actively executing.
+    CerebellumActive,
+    /// System-2 Body domain tool currently running.
+    BrainToolActive,
+    /// Emergency hold engaged.
+    EmergencyHold,
+    /// Human takeover or operator stop active.
+    PausedByHuman,
+}
+
+impl From<CliSessionState> for SessionState {
+    fn from(value: CliSessionState) -> Self {
+        match value {
+            CliSessionState::Detached => Self::Detached,
+            CliSessionState::SafetyLocked => Self::SafetyLocked,
+            CliSessionState::ReadyIdle => Self::ReadyIdle,
+            CliSessionState::CerebellumActive => Self::CerebellumActive,
+            CliSessionState::BrainToolActive => Self::BrainToolActive,
+            CliSessionState::EmergencyHold => Self::EmergencyHold,
+            CliSessionState::PausedByHuman => Self::PausedByHuman,
+        }
+    }
+}
+
+/// Normalized reasoning effort choice for CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliReasoningEffort {
     /// Disable extended reasoning / thinking.
@@ -302,6 +462,9 @@ pub struct CerebellumAddArgs {
     /// Optional custom auth header name (default `Authorization: Bearer`).
     #[arg(long)]
     pub auth_header: Option<String>,
+    /// Repeatable extra provider-specific JSON parameters (`KEY=JSON_VALUE`).
+    #[arg(long = "extra")]
+    pub extra: Vec<String>,
     /// Also set this Cerebellum as global default for the specified `ActionMode`.
     #[arg(long, value_enum)]
     pub default_for_mode: Option<CliActionMode>,
@@ -322,8 +485,120 @@ impl fmt::Debug for CerebellumAddArgs {
     }
 }
 
-/// Transport type choice for `om embodied body add`.
-#[derive(Debug, Clone, Copy, ValueEnum)]
+/// Arguments for `om embodied cerebellum patch` (manual redacted `Debug`).
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CerebellumPatchArgs {
+    /// Existing Cerebellum identifier to patch.
+    pub id: String,
+    /// Replace display name.
+    #[arg(long, conflicts_with = "clear_name")]
+    pub name: Option<String>,
+    /// Clear display name.
+    #[arg(long)]
+    pub clear_name: bool,
+    /// Replace remote HTTP(S) endpoint URL.
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Replace model identifier.
+    #[arg(long, conflicts_with = "clear_model")]
+    pub model: Option<String>,
+    /// Clear model identifier.
+    #[arg(long)]
+    pub clear_model: bool,
+    /// Replace supported action modes (repeatable).
+    #[arg(long = "mode", value_enum)]
+    pub modes: Vec<CliActionMode>,
+    /// Toggle vision support (`true`/`false`).
+    #[arg(long)]
+    pub vision: Option<bool>,
+    /// Replace action space ID.
+    #[arg(long, conflicts_with = "clear_action_space_id")]
+    pub action_space_id: Option<String>,
+    /// Clear action space ID.
+    #[arg(long)]
+    pub clear_action_space_id: bool,
+    /// Replace observation space ID.
+    #[arg(long, conflicts_with = "clear_observation_space_id")]
+    pub observation_space_id: Option<String>,
+    /// Clear observation space ID.
+    #[arg(long)]
+    pub clear_observation_space_id: bool,
+    /// Toggle stateful session tracking (`true`/`false`).
+    #[arg(long)]
+    pub stateful: Option<bool>,
+    /// Replace HTTP timeout (ms).
+    #[arg(long, conflicts_with = "clear_timeout_ms")]
+    pub timeout_ms: Option<u64>,
+    /// Clear custom HTTP timeout.
+    #[arg(long)]
+    pub clear_timeout_ms: bool,
+    /// Replace `max_tokens`.
+    #[arg(long, conflicts_with = "clear_max_tokens")]
+    pub max_tokens: Option<u32>,
+    /// Clear `max_tokens`.
+    #[arg(long)]
+    pub clear_max_tokens: bool,
+    /// Replace normalized `reasoning_effort`.
+    #[arg(long, value_enum, conflicts_with = "clear_reasoning_effort")]
+    pub reasoning_effort: Option<CliReasoningEffort>,
+    /// Clear `reasoning_effort`.
+    #[arg(long)]
+    pub clear_reasoning_effort: bool,
+    /// Replace fallback Cerebellum ID.
+    #[arg(long, conflicts_with = "clear_fallback")]
+    pub fallback: Option<String>,
+    /// Clear fallback Cerebellum ID.
+    #[arg(long)]
+    pub clear_fallback: bool,
+    /// Replace remote API key in `EmbodiedVault`.
+    #[arg(
+        long,
+        hide_env_values = true,
+        conflicts_with = "api_key_env",
+        conflicts_with = "clear_api_key"
+    )]
+    pub api_key: Option<String>,
+    /// Read replacement API key from an environment variable.
+    #[arg(long, conflicts_with = "api_key", conflicts_with = "clear_api_key")]
+    pub api_key_env: Option<String>,
+    /// Delete stored API key from `EmbodiedVault`.
+    #[arg(long)]
+    pub clear_api_key: bool,
+    /// Replace custom auth header name.
+    #[arg(long, conflicts_with = "clear_auth_header")]
+    pub auth_header: Option<String>,
+    /// Clear custom auth header name.
+    #[arg(long)]
+    pub clear_auth_header: bool,
+    /// Repeatable extra JSON parameter upserts (`KEY=JSON_VALUE`).
+    #[arg(long = "extra")]
+    pub extra: Vec<String>,
+    /// Repeatable extra parameter keys to delete (`KEY`).
+    #[arg(long = "clear-extra")]
+    pub clear_extra: Vec<String>,
+    /// Promote this Cerebellum as global default for the specified `ActionMode`.
+    #[arg(long, value_enum)]
+    pub default_for_mode: Option<CliActionMode>,
+}
+
+impl fmt::Debug for CerebellumPatchArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CerebellumPatchArgs")
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field(
+                "has_api_key",
+                &(self.api_key.is_some() || self.api_key_env.is_some()),
+            )
+            .field("clear_api_key", &self.clear_api_key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Transport type choice for `om embodied body add` / `patch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliBodyTransport {
     /// Body connects inbound to `oms-ext-embodied` Reverse-WS listener with a Bearer token (default).
     ReverseWs,
@@ -370,6 +645,52 @@ pub struct BodyAddArgs {
     pub max_rate_hz: Option<u32>,
 }
 
+/// Arguments for `om embodied body patch`.
+#[derive(Debug, Args)]
+pub struct BodyPatchArgs {
+    /// Existing Body identifier to patch.
+    pub body_id: String,
+    /// Replace display name.
+    #[arg(long, conflicts_with = "clear_name")]
+    pub name: Option<String>,
+    /// Clear display name.
+    #[arg(long)]
+    pub clear_name: bool,
+    /// Replace transport driver (`reverse-ws`, `stdio`, `forward-ws`).
+    #[arg(long, value_enum)]
+    pub transport: Option<CliBodyTransport>,
+    /// For `--transport stdio`: executable command path/name.
+    #[arg(long)]
+    pub command: Option<String>,
+    /// For `--transport stdio`: repeatable command arguments.
+    #[arg(long = "arg")]
+    pub args: Vec<String>,
+    /// For `--transport stdio`: optional working directory.
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// For `--transport forward-ws`: target `ws://` or `wss://` URL.
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Replace default remote Cerebellum ID.
+    #[arg(long, conflicts_with = "clear_cerebellum")]
+    pub cerebellum: Option<String>,
+    /// Clear default Cerebellum binding.
+    #[arg(long)]
+    pub clear_cerebellum: bool,
+    /// Toggle explicit Brain-only mode (`true`/`false`).
+    #[arg(long)]
+    pub brain_only: Option<bool>,
+    /// Toggle operator safety-unlock override (`true`/`false`).
+    #[arg(long)]
+    pub force_safety_unlock: Option<bool>,
+    /// Replace max cadence cap (Hz).
+    #[arg(long, conflicts_with = "clear_max_rate_hz")]
+    pub max_rate_hz: Option<u32>,
+    /// Clear max cadence cap override.
+    #[arg(long)]
+    pub clear_max_rate_hz: bool,
+}
+
 /// Executes a parsed [`EmbodiedCli`] command against the connected O-Machine server.
 pub async fn dispatch(cli: EmbodiedCli) -> Result<()> {
     let json_mode = cli.target.is_json(is_json_env_set());
@@ -378,37 +699,223 @@ pub async fn dispatch(cli: EmbodiedCli) -> Result<()> {
         .target
         .build_client()
         .map_err(EmbodiedError::Transport)?;
+    let handle = EmbodiedControlHandle::new(&client, &cli.namespace).map_err(map_gw)?;
 
     match cli.command {
         EmbodiedCommand::Status => {
-            let report = client.embodied_status().await.map_err(map_gw)?;
+            let report = handle.status().await.map_err(map_gw)?;
             print_or_render(&report, json_mode, || ui::render_status(&report, color))
         }
-        EmbodiedCommand::Cerebellum { action } => {
-            dispatch_cerebellum(&client, action, json_mode, color).await
+        EmbodiedCommand::Doctor => {
+            let report = handle.test_config().await.map_err(map_gw)?;
+            print_or_render(&report, json_mode, || ui::render_doctor(&report, color))
         }
-        EmbodiedCommand::Body { action } => dispatch_body(&client, action, json_mode, color).await,
+        EmbodiedCommand::Events(args) => {
+            run_events(&client, handle.namespace(), &args, json_mode, color).await
+        }
+        EmbodiedCommand::Watch(args) => run_watch(&client, &handle, &args, json_mode, color).await,
+        EmbodiedCommand::Cerebellum { action } => {
+            dispatch_cerebellum(&handle, action, json_mode, color).await
+        }
+        EmbodiedCommand::Body { action } => {
+            dispatch_body(&client, &handle, action, json_mode, color).await
+        }
         EmbodiedCommand::Session { action } => {
-            dispatch_session(&client, action, json_mode, color).await
+            dispatch_session(&handle, action, json_mode, color).await
         }
     }
 }
 
-async fn dispatch_cerebellum(
+async fn run_events(
     client: &OMachineClient,
+    namespace: &str,
+    args: &EventsArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let pattern = format!("{namespace}.*");
+    let mut stream = client
+        .connect_signals(SignalFilter::custom([pattern.clone()]))
+        .await
+        .map_err(map_gw)?;
+
+    if !json_mode {
+        println!(
+            "{}",
+            muted(
+                &format!("Subscribed to WS /v1/signal ({pattern}); press Ctrl-C to stop."),
+                color,
+            )
+        );
+    }
+    if args.limit == Some(0) {
+        stream.close().await;
+        return Ok(());
+    }
+
+    let mut seen = 0usize;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                stream.close().await;
+                break;
+            }
+            maybe_frame = stream.recv() => {
+                let Some(frame_res) = maybe_frame else {
+                    break;
+                };
+                match frame_res.map_err(map_gw)? {
+                    SignalServerFrame::Signal { signal: Signal::Custom(custom) } => {
+                        if let Some(ref filter_body) = args.body
+                            && !signal_matches_body(&custom.name, &custom.payload, filter_body)
+                        {
+                            continue;
+                        }
+                        if json_mode {
+                            emit_json_line(&custom)?;
+                        } else {
+                            println!(
+                                "{}",
+                                ui::render_signal_event_line(
+                                    custom.ts_ms,
+                                    &custom.name,
+                                    &custom.payload,
+                                    color,
+                                )
+                            );
+                        }
+                        seen += 1;
+                        if let Some(limit) = args.limit
+                            && seen >= limit
+                        {
+                            stream.close().await;
+                            break;
+                        }
+                    }
+                    SignalServerFrame::Lagged { channel, skipped } if !json_mode => {
+                        eprintln!(
+                            "{} lagged on signal channel '{channel}' (skipped {skipped} events)",
+                            warning_badge("LAGGED", color)
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_watch(
+    client: &OMachineClient,
+    handle: &EmbodiedControlHandle<'_, OMachineClient>,
+    args: &WatchArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let pattern = format!("{}.*", handle.namespace());
+    let mut stream = client
+        .connect_signals(SignalFilter::custom([pattern]))
+        .await
+        .map_err(map_gw)?;
+
+    let mut recent: VecDeque<String> = VecDeque::with_capacity(MAX_WATCH_RECENT_EVENTS);
+    let mut ticker = tokio::time::interval(Duration::from_secs(args.interval_secs.max(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let is_tty = std::io::stdout().is_terminal();
+
+    let render_once = |status: &crate::contract::EmbodiedStatusReport,
+                       sessions: &SessionListResponse,
+                       recent: &VecDeque<String>|
+     -> Result<()> {
+        if json_mode {
+            emit_json_line(&serde_json::json!({
+                "status": status,
+                "sessions": sessions.sessions,
+            }))?;
+        } else {
+            if is_tty {
+                print!("\x1b[2J\x1b[H");
+            }
+            let recent_vec: Vec<String> = recent.iter().cloned().collect();
+            println!(
+                "{}",
+                ui::render_watch_snapshot(status, sessions, &recent_vec, color)
+            );
+            let _ = std::io::stdout().flush();
+        }
+        Ok(())
+    };
+
+    loop {
+        let status = handle.status().await.map_err(map_gw)?;
+        let mut sessions = handle
+            .session_list(&SessionListRequest::default())
+            .await
+            .map_err(map_gw)?;
+        if let Some(ref target_body) = args.body {
+            sessions.sessions.retain(|s| &s.body_id == target_body);
+        }
+        render_once(&status, &sessions, &recent)?;
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                stream.close().await;
+                break;
+            }
+            _ = ticker.tick() => {}
+            maybe_frame = stream.recv() => {
+                let Some(frame_res) = maybe_frame else {
+                    break;
+                };
+                if let SignalServerFrame::Signal { signal: Signal::Custom(custom) } =
+                    frame_res.map_err(map_gw)?
+                {
+                    if let Some(ref filter_body) = args.body
+                        && !signal_matches_body(&custom.name, &custom.payload, filter_body)
+                    {
+                        continue;
+                    }
+                    let line = ui::render_signal_event_line(
+                        custom.ts_ms,
+                        &custom.name,
+                        &custom.payload,
+                        color,
+                    );
+                    if recent.len() == MAX_WATCH_RECENT_EVENTS {
+                        recent.pop_front();
+                    }
+                    recent.push_back(line);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dispatch_cerebellum(
+    handle: &EmbodiedControlHandle<'_, OMachineClient>,
     action: CerebellumCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
-        CerebellumCommand::List => {
-            let list = client.embodied_cerebellum_list().await.map_err(map_gw)?;
+        CerebellumCommand::List(args) => {
+            let list = handle
+                .cerebellum_list(&CerebellumListRequest {
+                    protocol: args.protocol.map(Into::into),
+                    action_mode: args.mode.map(Into::into),
+                })
+                .await
+                .map_err(map_gw)?;
             print_or_render(&list, json_mode, || {
                 ui::render_cerebellum_list(&list, color)
             })
         }
         CerebellumCommand::Get { id } => {
-            let item = client.embodied_cerebellum_get(&id).await.map_err(map_gw)?;
+            let item = handle.cerebellum_get(&id).await.map_err(map_gw)?;
             print_or_render(&item, json_mode, || {
                 ui::render_cerebellum_detail(&item, color)
             })
@@ -419,6 +926,11 @@ async fn dispatch_cerebellum(
             } else {
                 args.api_key
             };
+            let mut extra = serde_json::Map::new();
+            for entry in &args.extra {
+                let (k, v) = parse_extra_kv(entry)?;
+                extra.insert(k, v);
+            }
             let req = CerebellumUpsertRequest {
                 id: args.id,
                 display_name: args.name,
@@ -437,22 +949,70 @@ async fn dispatch_cerebellum(
                 api_key: resolved_api_key,
                 clear_api_key: false,
                 auth_header_name: args.auth_header,
-                extra: serde_json::Map::new(),
+                extra,
                 set_default_for_mode: args.default_for_mode.map(Into::into),
             };
-            let item = client
-                .embodied_cerebellum_upsert(&req)
-                .await
-                .map_err(map_gw)?;
+            let item = handle.cerebellum_upsert(&req).await.map_err(map_gw)?;
+            print_or_render(&item, json_mode, || {
+                ui::render_cerebellum_detail(&item, color)
+            })
+        }
+        CerebellumCommand::Patch(args) => {
+            let resolved_api_key = if let Some(var_name) = args.api_key_env.as_deref() {
+                Some(read_env_secret(var_name)?)
+            } else {
+                args.api_key
+            };
+            let mut extra = BTreeMap::new();
+            for entry in &args.extra {
+                let (k, v) = parse_extra_kv(entry)?;
+                extra.insert(k, Some(v));
+            }
+            for key in args.clear_extra {
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    return Err(EmbodiedError::InvalidArgument(
+                        "--clear-extra key cannot be empty".to_owned(),
+                    ));
+                }
+                extra.insert(trimmed.to_owned(), None);
+            }
+            let modes = args.modes;
+            let supported_action_modes =
+                (!modes.is_empty()).then(|| modes.into_iter().map(Into::into).collect());
+            let req = CerebellumPatchRequest {
+                id: args.id,
+                display_name: field_patch_opt(args.name, args.clear_name),
+                endpoint: args.url,
+                model: field_patch_opt(args.model, args.clear_model),
+                supported_action_modes,
+                supports_vision: args.vision,
+                action_space_id: field_patch_opt(args.action_space_id, args.clear_action_space_id),
+                observation_space_id: field_patch_opt(
+                    args.observation_space_id,
+                    args.clear_observation_space_id,
+                ),
+                stateful_session: args.stateful,
+                timeout_ms: field_patch_opt(args.timeout_ms, args.clear_timeout_ms),
+                max_tokens: field_patch_opt(args.max_tokens, args.clear_max_tokens),
+                reasoning_effort: field_patch_opt(
+                    args.reasoning_effort.map(Into::into),
+                    args.clear_reasoning_effort,
+                ),
+                fallback_id: field_patch_opt(args.fallback, args.clear_fallback),
+                api_key: resolved_api_key,
+                clear_api_key: args.clear_api_key,
+                auth_header_name: field_patch_opt(args.auth_header, args.clear_auth_header),
+                extra,
+                set_default_for_mode: args.default_for_mode.map(Into::into),
+            };
+            let item = handle.cerebellum_patch(&req).await.map_err(map_gw)?;
             print_or_render(&item, json_mode, || {
                 ui::render_cerebellum_detail(&item, color)
             })
         }
         CerebellumCommand::Remove { id } => {
-            let resp = client
-                .embodied_cerebellum_remove(&id)
-                .await
-                .map_err(map_gw)?;
+            let resp = handle.cerebellum_remove(&id).await.map_err(map_gw)?;
             print_or_render(&resp, json_mode, || {
                 if resp.removed {
                     format!("Removed cerebellum '{}'.", resp.id)
@@ -462,7 +1022,7 @@ async fn dispatch_cerebellum(
             })
         }
         CerebellumCommand::Test { id } => {
-            let report = client.embodied_cerebellum_test(&id).await.map_err(map_gw)?;
+            let report = handle.cerebellum_test(&id).await.map_err(map_gw)?;
             print_or_render(&report, json_mode, || {
                 ui::render_cerebellum_test(&report, color)
             })
@@ -473,44 +1033,33 @@ async fn dispatch_cerebellum(
 #[allow(clippy::too_many_lines)]
 async fn dispatch_body(
     client: &OMachineClient,
+    handle: &EmbodiedControlHandle<'_, OMachineClient>,
     action: BodyCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
-        BodyCommand::List => {
-            let list = client.embodied_body_list().await.map_err(map_gw)?;
+        BodyCommand::List(args) => {
+            let bot_id = args.bot.map(BotId::try_from).transpose().map_err(|err| {
+                EmbodiedError::InvalidArgument(format!("invalid --bot id: {err}"))
+            })?;
+            let list = handle
+                .body_list(&BodyListRequest {
+                    online: args.online,
+                    state: args.state.map(Into::into),
+                    bot_id,
+                })
+                .await
+                .map_err(map_gw)?;
             print_or_render(&list, json_mode, || ui::render_body_list(&list, color))
         }
         BodyCommand::Get { body_id } => {
-            let item = client.embodied_body_get(&body_id).await.map_err(map_gw)?;
+            let item = handle.body_get(&body_id).await.map_err(map_gw)?;
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::Add(args) => {
-            let transport = match args.transport {
-                CliBodyTransport::ReverseWs => BodyTransportSpec::ReverseWs,
-                CliBodyTransport::Stdio => {
-                    let command = args.command.ok_or_else(|| {
-                        EmbodiedError::InvalidArgument(
-                            "--command is required when --transport stdio".to_owned(),
-                        )
-                    })?;
-                    BodyTransportSpec::Stdio {
-                        command,
-                        args: args.args,
-                        cwd: args.cwd,
-                        env: BTreeMap::new(),
-                    }
-                }
-                CliBodyTransport::ForwardWs => {
-                    let url = args.url.ok_or_else(|| {
-                        EmbodiedError::InvalidArgument(
-                            "--url is required when --transport forward-ws".to_owned(),
-                        )
-                    })?;
-                    BodyTransportSpec::ForwardWs { url }
-                }
-            };
+            let transport =
+                build_transport(args.transport, args.command, args.args, args.cwd, args.url)?;
             let req = BodyUpsertRequest {
                 body_id: args.body_id,
                 display_name: args.name,
@@ -521,14 +1070,77 @@ async fn dispatch_body(
                 hysteresis_override: None,
                 max_rate_hz_override: args.max_rate_hz,
             };
-            let item = client.embodied_body_upsert(&req).await.map_err(map_gw)?;
+            let item = handle.body_upsert(&req).await.map_err(map_gw)?;
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
-        BodyCommand::Remove { body_id } => {
-            let resp = client
-                .embodied_body_remove(&body_id)
+        BodyCommand::Patch(args) => {
+            let transport = match args.transport {
+                Some(kind) => Some(build_transport(
+                    kind,
+                    args.command,
+                    args.args,
+                    args.cwd,
+                    args.url,
+                )?),
+                None => None,
+            };
+            let req = BodyPatchRequest {
+                body_id: args.body_id,
+                display_name: field_patch_opt(args.name, args.clear_name),
+                transport,
+                default_cerebellum_id: field_patch_opt(args.cerebellum, args.clear_cerebellum),
+                cerebellum_disabled: args.brain_only,
+                force_require_safety_unlock: args.force_safety_unlock,
+                hysteresis_override: FieldPatch::Unchanged,
+                max_rate_hz_override: field_patch_opt(args.max_rate_hz, args.clear_max_rate_hz),
+            };
+            let item = handle.body_patch(&req).await.map_err(map_gw)?;
+            print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
+        }
+        BodyCommand::Sense(args) => {
+            let resp = handle
+                .body_sense(&BodySenseRpcRequest {
+                    body_id: args.body_id,
+                    include_media: args.media,
+                    stream_ids: args.streams,
+                })
                 .await
                 .map_err(map_gw)?;
+            let mut saved_files: Vec<(String, String)> = Vec::new();
+            if let Some(out_dir) = args.out
+                && !resp.frames.is_empty()
+            {
+                tokio::fs::create_dir_all(&out_dir).await.map_err(|err| {
+                    EmbodiedError::Internal(format!(
+                        "create output dir '{}' failed: {err}",
+                        out_dir.display()
+                    ))
+                })?;
+                for frame in &resp.frames {
+                    let blob = client
+                        .blobs()
+                        .download(&frame.blob_id)
+                        .await
+                        .map_err(map_gw)?;
+                    let filename = format!(
+                        "{}_{}.{}",
+                        sanitize_filename_segment(&frame.stream_id),
+                        sanitize_filename_segment(&frame.frame_id),
+                        mime_extension(&frame.mime)
+                    );
+                    let path = out_dir.join(filename);
+                    tokio::fs::write(&path, &blob.bytes).await.map_err(|err| {
+                        EmbodiedError::Internal(format!("write '{}' failed: {err}", path.display()))
+                    })?;
+                    saved_files.push((frame.frame_id.clone(), path.display().to_string()));
+                }
+            }
+            print_or_render(&resp, json_mode, || {
+                ui::render_body_sense(&resp, &saved_files, color)
+            })
+        }
+        BodyCommand::Remove { body_id } => {
+            let resp = handle.body_remove(&body_id).await.map_err(map_gw)?;
             print_or_render(&resp, json_mode, || {
                 if resp.removed {
                     format!("Removed body '{}'.", resp.id)
@@ -542,8 +1154,8 @@ async fn dispatch_body(
             cerebellum,
         } => {
             let cereb = (!cerebellum.eq_ignore_ascii_case("none")).then_some(cerebellum);
-            let item = client
-                .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            let item = handle
+                .body_bind_cerebellum(&BodyBindCerebellumRequest {
                     body_id,
                     cerebellum_id: cereb,
                 })
@@ -552,17 +1164,11 @@ async fn dispatch_body(
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::TokenCreate { body_id } => {
-            let resp = client
-                .embodied_body_token_create(&body_id)
-                .await
-                .map_err(map_gw)?;
+            let resp = handle.body_token_create(&body_id).await.map_err(map_gw)?;
             print_or_render(&resp, json_mode, || ui::render_body_token(&resp, color))
         }
         BodyCommand::TokenRevoke { body_id } => {
-            let resp = client
-                .embodied_body_token_revoke(&body_id)
-                .await
-                .map_err(map_gw)?;
+            let resp = handle.body_token_revoke(&body_id).await.map_err(map_gw)?;
             print_or_render(&resp, json_mode, || {
                 if resp.removed {
                     format!("Revoked Bearer token for body '{}'.", resp.id)
@@ -572,15 +1178,15 @@ async fn dispatch_body(
             })
         }
         BodyCommand::Unlock { body_id, reason } => {
-            let snap = client
-                .embodied_body_unlock(&BodySafetyLockRequest { body_id, reason })
+            let snap = handle
+                .body_unlock(&BodySafetyLockRequest { body_id, reason })
                 .await
                 .map_err(map_gw)?;
             print_or_render(&snap, json_mode, || ui::render_session_detail(&snap, color))
         }
         BodyCommand::Lock { body_id, reason } => {
-            let snap = client
-                .embodied_body_lock(&BodySafetyLockRequest { body_id, reason })
+            let snap = handle
+                .body_lock(&BodySafetyLockRequest { body_id, reason })
                 .await
                 .map_err(map_gw)?;
             print_or_render(&snap, json_mode, || ui::render_session_detail(&snap, color))
@@ -588,39 +1194,91 @@ async fn dispatch_body(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_session(
-    client: &OMachineClient,
+    handle: &EmbodiedControlHandle<'_, OMachineClient>,
     action: SessionCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
-        SessionCommand::List => {
-            let list = client.embodied_session_list().await.map_err(map_gw)?;
-            print_or_render(&list, json_mode, || ui::render_session_list(&list, color))
-        }
-        SessionCommand::Inspect { body_id } => {
-            let snap = client
-                .embodied_session_inspect(&body_id)
-                .await
-                .map_err(map_gw)?;
-            print_or_render(&snap, json_mode, || ui::render_session_detail(&snap, color))
-        }
-        SessionCommand::Trace { body_id, limit } => {
-            let trace = client
-                .embodied_session_trace(&SessionTraceRequest {
-                    body_id,
-                    limit: Some(limit),
+        SessionCommand::List(args) => {
+            let bot_id = args.bot.map(BotId::try_from).transpose().map_err(|err| {
+                EmbodiedError::InvalidArgument(format!("invalid --bot id: {err}"))
+            })?;
+            let list = handle
+                .session_list(&SessionListRequest {
+                    online: args.online,
+                    state: args.state.map(Into::into),
+                    bot_id,
                 })
                 .await
                 .map_err(map_gw)?;
-            print_or_render(&trace, json_mode, || {
-                ui::render_session_trace(&trace, color)
-            })
+            print_or_render(&list, json_mode, || ui::render_session_list(&list, color))
         }
-        SessionCommand::Detach { body_id } => {
-            let snap = client
-                .embodied_session_detach(&body_id)
+        SessionCommand::Inspect { body_id } => {
+            let snap = handle.session_inspect(&body_id).await.map_err(map_gw)?;
+            print_or_render(&snap, json_mode, || ui::render_session_detail(&snap, color))
+        }
+        SessionCommand::Trace(args) => {
+            if !args.follow {
+                let trace = handle
+                    .session_trace(&SessionTraceRequest {
+                        body_id: args.body_id,
+                        limit: Some(args.limit),
+                        after_step_sequence: args.after,
+                    })
+                    .await
+                    .map_err(map_gw)?;
+                return print_or_render(&trace, json_mode, || {
+                    ui::render_session_trace(&trace, color)
+                });
+            }
+
+            let mut cursor = args.after;
+            let poll = Duration::from_millis(args.interval_ms.clamp(100, 10_000));
+            let mut printed_any = false;
+            loop {
+                let trace = handle
+                    .session_trace(&SessionTraceRequest {
+                        body_id: args.body_id.clone(),
+                        limit: Some(args.limit),
+                        after_step_sequence: cursor,
+                    })
+                    .await
+                    .map_err(map_gw)?;
+                if !trace.entries.is_empty() {
+                    if json_mode {
+                        for entry in &trace.entries {
+                            emit_json_line(entry)?;
+                        }
+                    } else {
+                        println!("{}", ui::render_session_trace(&trace, color));
+                    }
+                    printed_any = true;
+                } else if !printed_any && !json_mode {
+                    println!(
+                        "{}",
+                        muted(
+                            &format!("Following trace for '{}' (Ctrl-C to stop)...", args.body_id),
+                            color,
+                        )
+                    );
+                    printed_any = true;
+                }
+                if trace.latest_step_sequence > 0 {
+                    cursor = Some(trace.latest_step_sequence.max(cursor.unwrap_or(0)));
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    () = tokio::time::sleep(poll) => {}
+                }
+            }
+            Ok(())
+        }
+        SessionCommand::Detach { body_id, reason } => {
+            let snap = handle
+                .session_detach(&SessionDetachRequest { body_id, reason })
                 .await
                 .map_err(map_gw)?;
             print_or_render(&snap, json_mode, || ui::render_session_detail(&snap, color))
@@ -639,8 +1297,8 @@ async fn dispatch_session(
                     )
                 })?)
             };
-            let resp = client
-                .embodied_session_emergency_stop(&SessionEmergencyStopRequest {
+            let resp = handle
+                .session_emergency_stop(&SessionEmergencyStopRequest {
                     body_id: target,
                     reason,
                 })
@@ -657,7 +1315,114 @@ async fn dispatch_session(
     }
 }
 
-fn print_or_render<T: serde::Serialize>(
+fn build_transport(
+    kind: CliBodyTransport,
+    command: Option<String>,
+    args: Vec<String>,
+    cwd: Option<String>,
+    url: Option<String>,
+) -> Result<BodyTransportSpec> {
+    match kind {
+        CliBodyTransport::ReverseWs => Ok(BodyTransportSpec::ReverseWs),
+        CliBodyTransport::Stdio => {
+            let command = command.ok_or_else(|| {
+                EmbodiedError::InvalidArgument(
+                    "--command is required when --transport stdio".to_owned(),
+                )
+            })?;
+            Ok(BodyTransportSpec::Stdio {
+                command,
+                args,
+                cwd,
+                env: BTreeMap::new(),
+            })
+        }
+        CliBodyTransport::ForwardWs => {
+            let url = url.ok_or_else(|| {
+                EmbodiedError::InvalidArgument(
+                    "--url is required when --transport forward-ws".to_owned(),
+                )
+            })?;
+            Ok(BodyTransportSpec::ForwardWs { url })
+        }
+    }
+}
+
+fn field_patch_opt<T>(value: Option<T>, clear: bool) -> FieldPatch<T> {
+    if clear {
+        FieldPatch::Clear
+    } else if let Some(v) = value {
+        FieldPatch::Set(v)
+    } else {
+        FieldPatch::Unchanged
+    }
+}
+
+fn parse_extra_kv(raw: &str) -> Result<(String, Value)> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid --extra '{raw}': expected KEY=JSON_VALUE"
+        )));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid --extra '{raw}': key cannot be empty"
+        )));
+    }
+    let val = serde_json::from_str::<Value>(v.trim())
+        .unwrap_or_else(|_| Value::String(v.trim().to_owned()));
+    Ok((key.to_owned(), val))
+}
+
+fn signal_matches_body(name: &str, payload: &Value, body_id: &str) -> bool {
+    if payload.get("body_id").and_then(Value::as_str) == Some(body_id) {
+        return true;
+    }
+    name.ends_with(".registry.changed")
+        && payload.get("entity").and_then(Value::as_str) == Some("body")
+        && payload.get("id").and_then(Value::as_str) == Some(body_id)
+}
+
+fn sanitize_filename_segment(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "frame".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn mime_extension(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "audio/wav" => "wav",
+        "audio/ogg" => "ogg",
+        "application/octet-stream" => "bin",
+        _ => "dat",
+    }
+}
+
+fn emit_json_line<T: Serialize>(value: &T) -> Result<()> {
+    let line = serde_json::to_string(value)
+        .map_err(|err| EmbodiedError::Internal(format!("serialize JSON line failed: {err}")))?;
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+fn print_or_render<T: Serialize>(
     value: &T,
     json_mode: bool,
     render: impl FnOnce() -> String,

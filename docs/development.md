@@ -67,7 +67,7 @@ Prevent "change A, B silently misses it" drift across binaries and crates:
 O-Machine separates first-party extensions into two deployment classes based on where their authoritative state lives:
 
 - **Singleton cloud-hub services** (`memory`, `scheduler`, `todo`, `mcp`) maintain a single cloud-authoritative database or registry per `oms` instance and bind one canonical Control Plane namespace (`memory.*`, `scheduler.*`, `todo.*`, `mcp.*`).
-- **Multi-instance node-bound extensions** (`workspace`, `browser`, and future machine/environment-bound nodes such as `desktop`, `device`, or `robot`) bind to a specific host filesystem, GPU, browser profile, or local peripheral and MUST run concurrently across distinct `ExtensionId`s (`ext:<id>`, e.g. `ext:workspace` + `ext:workspace-macbook` + `ext:workspace-gpu`) against one `oms` without colliding on capabilities, hooks, signals, or Control Plane namespaces.
+- **Multi-instance node-bound extensions** (`workspace`, `browser`, `embodied`, and future machine/environment-bound nodes such as `desktop` or `device`) bind to a specific host filesystem, GPU, browser profile, or local peripheral/body fleet and MUST run concurrently across distinct `ExtensionId`s (`ext:<id>`, e.g. `ext:workspace` + `ext:workspace-macbook` + `ext:embodied-lab`) against one `oms` without colliding on capabilities, hooks, signals, or Control Plane namespaces.
 
 Every multi-instance node-bound extension must uphold five invariants:
 

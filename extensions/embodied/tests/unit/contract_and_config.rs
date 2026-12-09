@@ -299,7 +299,10 @@ fn embodied_registration_declares_metadata_and_control_interface()
     use proto::SourceId;
     use proto::event::Source;
 
-    let reg = EmbodiedManager::registration(Source::new(SourceId::new("ext:embodied")?, "ext"));
+    let reg = EmbodiedManager::registration(
+        Source::new(SourceId::new("ext:embodied")?, "ext"),
+        Some(EMBODIED_CONTROL_NAMESPACE),
+    );
     assert_eq!(reg.name.as_deref(), Some("Embodied Dual-Brain"));
     assert_eq!(reg.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(reg.platform, Some(proto::current_platform_target()));
@@ -307,6 +310,129 @@ fn embodied_registration_declares_metadata_and_control_interface()
     assert_eq!(
         reg.control_services[0].interface.as_deref(),
         Some(EMBODIED_CONTROL_NAMESPACE)
+    );
+    assert_eq!(reg.control_services[0].actions.len(), 24);
+    assert_eq!(reg.signal_specs.len(), 7);
+
+    // `--no-control-namespace` registers zero control services while preserving `<source-suffix>.*` signals.
+    let no_ctrl =
+        EmbodiedManager::registration(Source::new(SourceId::new("ext:embodied-lab")?, "ext"), None);
+    assert!(no_ctrl.control_services.is_empty());
+    assert_eq!(no_ctrl.signal_specs.len(), 7);
+    assert!(
+        no_ctrl
+            .signal_specs
+            .iter()
+            .all(|s| s.name.starts_with("embodied-lab."))
+    );
+    Ok(())
+}
+
+#[test]
+fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
+    use om_ext_embodied::{
+        EMBODIED_CONTROL_NAMESPACE, control_service_spec, signal_name, signal_specs,
+    };
+
+    let svc = control_service_spec("embodied-lab");
+    assert_eq!(svc.namespace, "embodied-lab");
+    assert_eq!(svc.interface.as_deref(), Some(EMBODIED_CONTROL_NAMESPACE));
+    assert_eq!(svc.actions.len(), 24);
+    for action in &svc.actions {
+        let schema = action
+            .input_schema
+            .as_ref()
+            .ok_or_else(|| format!("missing input_schema on '{}'", action.name))?;
+        let serialized = serde_json::to_vec(schema)?;
+        assert!(
+            serialized.len() <= proto::control::MAX_CONTROL_SCHEMA_BYTES,
+            "schema for '{}' exceeds 16 KiB limit: {} bytes",
+            action.name,
+            serialized.len()
+        );
+        let _ = jsonschema::validator_for(schema)
+            .map_err(|e| format!("invalid JSON schema for '{}': {e}", action.name))?;
+    }
+
+    let sigs = signal_specs("embodied-lab");
+    assert_eq!(sigs.len(), 7);
+    assert_eq!(
+        signal_name("embodied-lab", "session.changed"),
+        "embodied-lab.session.changed"
+    );
+    for sig in &sigs {
+        assert!(sig.name.starts_with("embodied-lab."));
+        let schema = sig
+            .payload_schema
+            .as_ref()
+            .ok_or_else(|| format!("missing payload_schema on '{}'", sig.name))?;
+        let _ = jsonschema::validator_for(schema)
+            .map_err(|e| format!("invalid payload_schema for '{}': {e}", sig.name))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn patch_requests_redacted_debug_and_typed_signal_roundtrip() -> TestResult {
+    use om_ext_embodied::{
+        BodyPatchRequest, CerebellumPatchRequest, EmbodiedEmergencySource,
+        EmbodiedSessionEmergencySignal, EscalationUrgency, HysteresisDecisionKind,
+    };
+    use proto::identity::FieldPatch;
+
+    let patch = CerebellumPatchRequest {
+        id: "fast_s1".to_owned(),
+        display_name: FieldPatch::Set("Fast S1".to_owned()),
+        fallback_id: FieldPatch::Clear,
+        api_key: Some("sk-super-secret-value".to_owned()),
+        ..Default::default()
+    };
+    let dbg = format!("{patch:?}");
+    assert!(!dbg.contains("sk-super-secret-value"));
+    assert!(dbg.contains("has_api_key: true"));
+
+    let wire = serde_json::to_value(&patch)?;
+    assert_eq!(wire["display_name"], json!("Fast S1"));
+    assert_eq!(wire["fallback_id"], json!(null));
+    assert!(wire.get("timeout_ms").is_none());
+    let roundtrip: CerebellumPatchRequest = serde_json::from_value(wire)?;
+    assert_eq!(
+        roundtrip.display_name,
+        FieldPatch::Set("Fast S1".to_owned())
+    );
+    assert_eq!(roundtrip.fallback_id, FieldPatch::Clear);
+    assert_eq!(roundtrip.timeout_ms, FieldPatch::Unchanged);
+
+    let bpatch: BodyPatchRequest = serde_json::from_value(json!({
+        "body_id": "arm_01",
+        "display_name": null,
+        "max_rate_hz_override": 20
+    }))?;
+    assert_eq!(bpatch.display_name, FieldPatch::Clear);
+    assert_eq!(bpatch.max_rate_hz_override, FieldPatch::Set(20));
+    assert_eq!(bpatch.default_cerebellum_id, FieldPatch::Unchanged);
+
+    let emerg = EmbodiedSessionEmergencySignal {
+        body_id: "arm_01".to_owned(),
+        source: EmbodiedEmergencySource::Operator,
+        code: "operator_emergency_stop".to_owned(),
+        urgency: EscalationUrgency::Urgent,
+        halt_cerebellum: true,
+        reason: "manual stop".to_owned(),
+        directive_revision: 4,
+        triggered_at_ms: 1_796_738_000_000,
+    };
+    let emerg_rt: EmbodiedSessionEmergencySignal =
+        serde_json::from_value(serde_json::to_value(&emerg)?)?;
+    assert_eq!(emerg_rt, emerg);
+
+    assert_eq!(
+        HysteresisDecisionKind::HeldByCommitWindow.as_str(),
+        "held_by_commit_window"
+    );
+    assert_eq!(
+        HysteresisDecisionKind::DroppedStaleRevision.to_string(),
+        "dropped_stale_revision"
     );
     Ok(())
 }

@@ -186,6 +186,7 @@ Rules:\n\
         } {
             body["reasoning_effort"] = Value::String(wire_effort.to_owned());
         }
+        deep_merge_extra(&mut body, &spec.extra);
 
         let builder = apply_auth_header(self.http.post(&url).json(&body), spec, api_key);
         let resp =
@@ -385,6 +386,32 @@ Rules:\n\
                 latency_ms: elapsed_ms(started),
                 message: err.to_string(),
             }),
+        }
+    }
+}
+
+fn deep_merge_extra(body: &mut Value, extra: &Map<String, Value>) {
+    if extra.is_empty() {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    deep_merge_map(obj, extra, true);
+}
+
+fn deep_merge_map(target: &mut Map<String, Value>, extra: &Map<String, Value>, top_level: bool) {
+    for (key, val) in extra {
+        if top_level && matches!(key.as_str(), "model" | "messages") {
+            continue;
+        }
+        if let (Some(existing_obj), Some(extra_obj)) = (
+            target.get_mut(key).and_then(Value::as_object_mut),
+            val.as_object(),
+        ) {
+            deep_merge_map(existing_obj, extra_obj, false);
+        } else {
+            target.insert(key.clone(), val.clone());
         }
     }
 }

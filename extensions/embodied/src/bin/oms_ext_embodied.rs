@@ -16,13 +16,15 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use om_ext_embodied::env::{
-    OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_EMBODIED_DATA_DIR, OMACHINE_EMBODIED_ENDPOINT,
-    OMACHINE_EMBODIED_MASTER_KEY_FILE, OMACHINE_EMBODIED_SOURCE_ID, OMACHINE_EMBODIED_TOKEN,
-    OMACHINE_EMBODIED_TOKEN_FILE, OMACHINE_EMBODIED_WS_LISTEN, default_data_dir,
-    has_supervised_env, init_daemon_tracing, load_fallback_config, try_load_supervised_env,
+    OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_EMBODIED_CONTROL_NAMESPACE, OMACHINE_EMBODIED_DATA_DIR,
+    OMACHINE_EMBODIED_ENDPOINT, OMACHINE_EMBODIED_MASTER_KEY_FILE, OMACHINE_EMBODIED_SOURCE_ID,
+    OMACHINE_EMBODIED_TOKEN, OMACHINE_EMBODIED_TOKEN_FILE, OMACHINE_EMBODIED_WS_LISTEN,
+    default_data_dir, has_supervised_env, init_daemon_tracing, load_fallback_config,
+    try_load_supervised_env,
 };
 use om_ext_embodied::{
-    EMBODIED_EXTENSION_ID, EmbodiedError, EmbodiedLayout, EmbodiedManager, Result,
+    EMBODIED_CONTROL_NAMESPACE, EMBODIED_EXTENSION_ID, EmbodiedError, EmbodiedLayout,
+    EmbodiedManager, Result,
 };
 use proto::SourceId;
 use proto::event::Source;
@@ -82,6 +84,16 @@ struct ServeArgs {
     /// Optional Reverse-WS bind address override (e.g. `127.0.0.1:9470`, `127.0.0.1:0`, or `""`).
     #[arg(long, env = OMACHINE_EMBODIED_WS_LISTEN)]
     ws_listen: Option<String>,
+    /// Optional Control Plane namespace override for multi-instance nodes (defaults from `--source`).
+    #[arg(
+        long,
+        env = OMACHINE_EMBODIED_CONTROL_NAMESPACE,
+        conflicts_with = "no_control_namespace"
+    )]
+    control_namespace: Option<String>,
+    /// Run in capability-only mode without registering a `<namespace>.*` Control Plane service.
+    #[arg(long, conflicts_with = "control_namespace", default_value_t = false)]
+    no_control_namespace: bool,
 }
 
 impl fmt::Debug for ServeArgs {
@@ -95,6 +107,8 @@ impl fmt::Debug for ServeArgs {
             .field("data_dir", &self.data_dir)
             .field("master_key_file", &self.master_key_file)
             .field("ws_listen", &self.ws_listen)
+            .field("control_namespace", &self.control_namespace)
+            .field("no_control_namespace", &self.no_control_namespace)
             .finish()
     }
 }
@@ -128,7 +142,21 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let layout = EmbodiedLayout::ensure(&launch.data_dir)?;
     let fallback_config = load_fallback_config(args.ws_listen.as_deref())?;
 
-    let registration = EmbodiedManager::registration(launch.source.clone());
+    let control_namespace = if args.no_control_namespace {
+        None
+    } else {
+        Some(
+            proto::resolve_extension_control_namespace(
+                &launch.source.id,
+                args.control_namespace.as_deref(),
+                EMBODIED_CONTROL_NAMESPACE,
+            )
+            .map_err(EmbodiedError::InvalidArgument)?,
+        )
+    };
+
+    let registration =
+        EmbodiedManager::registration(launch.source.clone(), control_namespace.as_deref());
     let ext_client = ExtensionClient::connect_with_config(
         launch.omachine.clone(),
         registration,
@@ -139,6 +167,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let manager = EmbodiedManager::start(
         launch.omachine,
         launch.source.id.clone(),
+        control_namespace.clone(),
         layout,
         args.master_key_file.as_deref(),
         fallback_config,
@@ -149,6 +178,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let ws_addr = manager.ws_bound_addr().await;
     info!(
         source_id = %launch.source.id,
+        control_namespace = ?control_namespace,
         supervised = launch.supervised,
         ws_listen = ?ws_addr,
         "oms-ext-embodied initialized"

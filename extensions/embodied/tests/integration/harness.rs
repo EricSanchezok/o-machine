@@ -32,8 +32,9 @@ use om_ext_embodied::{
     ActionMode, BODY_PROTOCOL_VERSION, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
     BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope, BodyInvokeToolCommand,
     BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyStopCommand,
-    BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult, EmbodiedLayout,
-    EmbodiedManager, EmbodiedRuntimeConfig, MediaFrameCodec, MediaFrameHeader, MediaKindByte,
+    BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
+    EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager, EmbodiedRuntimeConfig,
+    MediaFrameCodec, MediaFrameHeader, MediaKindByte,
 };
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
@@ -226,14 +227,17 @@ impl EmbodiedHarness {
 
         fallback_config.ws_listen_addr = Some("127.0.0.1:0".to_owned());
         let layout = EmbodiedLayout::ensure(data_dir)?;
-        let registration =
-            EmbodiedManager::registration(Source::new(ext_source.clone(), "extension"));
+        let registration = EmbodiedManager::registration(
+            Source::new(ext_source.clone(), "extension"),
+            Some(EMBODIED_CONTROL_NAMESPACE),
+        );
         let ext_client = ExtensionClient::connect(ext_omachine.clone(), registration);
         let sender = ext_client.sender();
 
         let manager = EmbodiedManager::start(
             ext_omachine,
             ext_source.clone(),
+            Some(EMBODIED_CONTROL_NAMESPACE.to_owned()),
             layout,
             None,
             fallback_config,

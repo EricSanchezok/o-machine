@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use proto::BlobId;
 use proto::event::{BlobData, Part};
 use sdk::{CancelToken, OMachineClient};
 
@@ -15,8 +16,8 @@ use crate::contract::{EmbodiedError, Result};
 /// Metadata receipt returned after uploading media bytes into `oms` `BlobStore`.
 #[derive(Debug, Clone)]
 pub struct UploadedBlob {
-    /// Content-addressed `BlobId`.
-    pub blob_id: String,
+    /// Content-addressed [`BlobId`].
+    pub blob_id: BlobId,
     /// MIME type.
     pub mime: String,
     /// Optional filename recorded with the blob.
@@ -61,7 +62,7 @@ impl BlobBridge for OMachineClient {
             .map_err(|err| EmbodiedError::Transport(format!("blob upload failed: {err}")))?;
         let part = Part::blob(receipt.id.clone(), mime.clone(), name.clone());
         Ok(UploadedBlob {
-            blob_id: receipt.id.to_string(),
+            blob_id: receipt.id,
             mime,
             name,
             size_bytes,

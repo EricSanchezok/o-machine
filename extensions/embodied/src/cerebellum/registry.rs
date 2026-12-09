@@ -11,19 +11,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use proto::identity::FieldPatch;
 use sdk::CancelToken;
 use serde_json::Value;
 use tracing::warn;
 
 use crate::cerebellum::driver::build_driver;
 use crate::contract::{
-    ActionMode, BodyHandshake, BodySpec, CerebellumListResponse, CerebellumSpec,
-    CerebellumStepRequest, CerebellumStepResponse, CerebellumSummary, CerebellumTestReport,
-    CerebellumUpsertRequest, Directive, EmbodiedError, Result, STATE_PREFIX_CEREBELLUM,
-    STATE_PREFIX_MODE_DEFAULT, default_modes_for_protocol, resolve_compatible_action_mode,
-    validate_cerebellum_spec, validate_identifier,
+    ActionMode, BodyHandshake, BodySpec, CerebellumListRequest, CerebellumListResponse,
+    CerebellumPatchRequest, CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse,
+    CerebellumSummary, CerebellumTestReport, CerebellumUpsertRequest, Directive, EmbodiedError,
+    EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, Result,
+    SIGNAL_SUFFIX_REGISTRY_CHANGED, STATE_PREFIX_CEREBELLUM, STATE_PREFIX_MODE_DEFAULT,
+    default_modes_for_protocol, resolve_compatible_action_mode, validate_cerebellum_spec,
+    validate_identifier,
 };
-use crate::host_port::EmbodiedHostPort;
+use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
 
 #[derive(Debug, Default, Clone)]
@@ -143,9 +146,9 @@ impl CerebellumRegistry {
             .clone()
     }
 
-    /// Lists all registered Cerebellums with live redacted health summaries.
+    /// Lists registered Cerebellums matching optional filters with live redacted health summaries.
     #[must_use]
-    pub(crate) fn list(&self) -> CerebellumListResponse {
+    pub(crate) fn list(&self, req: &CerebellumListRequest) -> CerebellumListResponse {
         let specs = self
             .specs
             .read()
@@ -156,6 +159,11 @@ impl CerebellumRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cerebellums = specs
             .values()
+            .filter(|spec| req.protocol.is_none_or(|p| spec.protocol == p))
+            .filter(|spec| {
+                req.action_mode
+                    .is_none_or(|m| spec.supported_action_modes.contains(&m))
+            })
             .map(|spec| self.to_summary(spec, health.get(&spec.id)))
             .collect();
         CerebellumListResponse {
@@ -285,6 +293,175 @@ impl CerebellumRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(spec.id.clone(), CerebellumHealth::default());
 
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Cerebellum,
+                id: spec.id.clone(),
+                action: EmbodiedRegistryAction::Upserted,
+                changed_at_ms: now_ms,
+            },
+        )
+        .await;
+        Ok(self.to_summary(&spec, None))
+    }
+
+    /// Partially updates an existing Cerebellum specification while preserving omitted fields.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn patch(&self, req: CerebellumPatchRequest) -> Result<CerebellumSummary> {
+        validate_identifier(&req.id, "cerebellum")?;
+        let mut spec = self
+            .get_spec(&req.id)
+            .ok_or_else(|| EmbodiedError::NotFound(format!("unknown cerebellum '{}'", req.id)))?;
+
+        match req.display_name {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.display_name = None,
+            FieldPatch::Set(v) => {
+                let trimmed = v.trim().to_owned();
+                spec.display_name = (!trimmed.is_empty()).then_some(trimmed);
+            }
+        }
+        if let Some(ep) = req.endpoint {
+            ep.trim().clone_into(&mut spec.endpoint);
+        }
+        match req.model {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.model = None,
+            FieldPatch::Set(v) => {
+                let trimmed = v.trim().to_owned();
+                spec.model = (!trimmed.is_empty()).then_some(trimmed);
+            }
+        }
+        if let Some(modes) = req.supported_action_modes {
+            spec.supported_action_modes = if modes.is_empty() {
+                default_modes_for_protocol(spec.protocol)
+            } else {
+                modes
+            };
+        }
+        if let Some(v) = req.supports_vision {
+            spec.supports_vision = v;
+        }
+        match req.action_space_id {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.action_space_id = None,
+            FieldPatch::Set(v) => spec.action_space_id = Some(v),
+        }
+        match req.observation_space_id {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.observation_space_id = None,
+            FieldPatch::Set(v) => spec.observation_space_id = Some(v),
+        }
+        if let Some(s) = req.stateful_session {
+            spec.stateful_session = s;
+        }
+        match req.timeout_ms {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.timeout_ms = None,
+            FieldPatch::Set(ms) => spec.timeout_ms = Some(ms),
+        }
+        match req.max_tokens {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.max_tokens = None,
+            FieldPatch::Set(toks) => spec.max_tokens = Some(toks),
+        }
+        match req.reasoning_effort {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.reasoning_effort = None,
+            FieldPatch::Set(effort) => spec.reasoning_effort = Some(effort),
+        }
+        match req.fallback_id {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.fallback_id = None,
+            FieldPatch::Set(fb) => {
+                if fb != spec.id
+                    && !self
+                        .specs
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(&fb)
+                {
+                    return Err(EmbodiedError::NotFound(format!(
+                        "fallback_id '{fb}' does not reference a registered cerebellum"
+                    )));
+                }
+                spec.fallback_id = Some(fb);
+            }
+        }
+        match req.auth_header_name {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.auth_header_name = None,
+            FieldPatch::Set(h) => spec.auth_header_name = Some(h),
+        }
+        for (k, maybe_v) in req.extra {
+            if let Some(v) = maybe_v {
+                spec.extra.insert(k, v);
+            } else {
+                spec.extra.remove(&k);
+            }
+        }
+
+        if req.clear_api_key {
+            let _ = self.vault.delete_cerebellum_secret(&spec.id)?;
+        } else if let Some(api_key) = req.api_key {
+            self.vault.set_cerebellum_secret(&spec.id, api_key)?;
+        }
+        let has_secret = self.vault.has_cerebellum_secret(&spec.id);
+        spec.auth_secret_ref = has_secret.then(|| format!("cerebellum:{}", spec.id));
+        let now_ms = self.host.now_ms();
+        spec.updated_at_ms = now_ms;
+        validate_cerebellum_spec(&spec)?;
+
+        if let Some(mode) = req.set_default_for_mode
+            && !spec.supported_action_modes.contains(&mode)
+        {
+            return Err(EmbodiedError::Incompatible(format!(
+                "cerebellum '{}' does not support mode '{mode}'",
+                spec.id
+            )));
+        }
+
+        let serialized = serde_json::to_value(&spec)
+            .map_err(|err| EmbodiedError::Internal(format!("serialize CerebellumSpec: {err}")))?;
+        self.host
+            .state_set(&format!("{STATE_PREFIX_CEREBELLUM}{}", spec.id), serialized)
+            .await?;
+
+        if let Some(mode) = req.set_default_for_mode {
+            self.host
+                .state_set(
+                    &format!("{STATE_PREFIX_MODE_DEFAULT}{}", mode.as_str()),
+                    Value::String(spec.id.clone()),
+                )
+                .await?;
+            self.mode_defaults
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(mode, spec.id.clone());
+        }
+
+        self.specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.id.clone(), spec.clone());
+        self.health
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.id.clone(), CerebellumHealth::default());
+
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Cerebellum,
+                id: spec.id.clone(),
+                action: EmbodiedRegistryAction::Patched,
+                changed_at_ms: now_ms,
+            },
+        )
+        .await;
         Ok(self.to_summary(&spec, None))
     }
 
@@ -330,6 +507,17 @@ impl CerebellumRegistry {
                 .state_delete(&format!("{STATE_PREFIX_MODE_DEFAULT}{}", mode.as_str()))
                 .await;
         }
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Cerebellum,
+                id: id.to_owned(),
+                action: EmbodiedRegistryAction::Removed,
+                changed_at_ms: self.host.now_ms(),
+            },
+        )
+        .await;
         Ok(true)
     }
 

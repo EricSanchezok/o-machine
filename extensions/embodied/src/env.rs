@@ -41,6 +41,8 @@ pub const OMACHINE_ALLOW_INSECURE_HTTP: &str =
     host::extension::OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
 /// Standalone / Sidecar authoritative `SourceId` bound to the bearer token (default `"ext:embodied"`).
 pub const OMACHINE_EMBODIED_SOURCE_ID: &str = "OMACHINE_EMBODIED_SOURCE_ID";
+/// Optional Control Plane namespace override for multi-instance nodes & `om-embodied --namespace` (default `"embodied"`).
+pub const OMACHINE_EMBODIED_CONTROL_NAMESPACE: &str = "OMACHINE_EMBODIED_CONTROL_NAMESPACE";
 /// Root `0700` persistent data directory (`EmbodiedLayout` root holding `master.key` & `embodied.vault`).
 pub const OMACHINE_EMBODIED_DATA_DIR: &str = "OMACHINE_EMBODIED_DATA_DIR";
 /// Optional explicit path to a `0400`/`0600` 32-byte master encryption key file.
@@ -88,6 +90,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "ext:embodied",
         sensitive: false,
         description: "Authoritative SourceId bound to the extension token",
+    },
+    EnvVarSpec {
+        name: OMACHINE_EMBODIED_CONTROL_NAMESPACE,
+        scope: "embodied",
+        default_hint: "embodied",
+        sensitive: false,
+        description: "Control Plane namespace override for multi-instance embodied nodes and om-embodied CLI",
     },
     EnvVarSpec {
         name: OMACHINE_EMBODIED_DATA_DIR,

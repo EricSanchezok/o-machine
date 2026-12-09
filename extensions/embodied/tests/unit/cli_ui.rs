@@ -9,15 +9,18 @@ mod client_ui_tests {
     use clap::{CommandFactory as _, Parser as _};
     use host::theme::ColorMode;
     use om_ext_embodied::cli::{
-        CerebellumCommand, CliReasoningEffort, EmbodiedCli, EmbodiedCommand, ui,
+        BodyCommand, CerebellumCommand, CliReasoningEffort, EmbodiedCli, EmbodiedCommand,
+        SessionCommand, ui,
     };
     use om_ext_embodied::{
-        ActionMode, BodyListResponse, BodyTokenCreateResponse, CerebellumListResponse,
-        CerebellumProtocol, CerebellumTestReport, EmbodiedStatusReport, HysteresisDecisionKind,
-        SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry,
-        SessionTraceResponse,
+        ActionMode, BodyListResponse, BodySenseRpcResponse, BodyTokenCreateResponse,
+        CerebellumListResponse, CerebellumProtocol, CerebellumTestReport, EmbodiedConfigTestReport,
+        EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind, SessionListResponse,
+        SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceResponse,
     };
-    use proto::ReasoningEffort;
+    use proto::control::{DoctorCheck, DoctorStatus};
+    use proto::{BlobId, ReasoningEffort};
+    use serde_json::json;
 
     #[test]
     fn clap_cli_command_tree_has_no_flag_conflicts() {
@@ -82,9 +85,140 @@ mod client_ui_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn cli_parses_namespace_doctor_events_watch_sense_patch_and_trace_follow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let doc =
+            EmbodiedCli::try_parse_from(["om-embodied", "--namespace", "embodied-lab", "doctor"])?;
+        assert_eq!(doc.namespace, "embodied-lab");
+        assert!(matches!(doc.command, EmbodiedCommand::Doctor));
+
+        let ev = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "events",
+            "--body",
+            "arm_1",
+            "--limit",
+            "5",
+        ])?;
+        match ev.command {
+            EmbodiedCommand::Events(args) => {
+                assert_eq!(args.body.as_deref(), Some("arm_1"));
+                assert_eq!(args.limit, Some(5));
+            }
+            other => return Err(format!("unexpected events parse: {other:?}").into()),
+        }
+
+        let watch = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "watch",
+            "--body",
+            "arm_1",
+            "--interval-secs",
+            "2",
+        ])?;
+        match watch.command {
+            EmbodiedCommand::Watch(args) => {
+                assert_eq!(args.body.as_deref(), Some("arm_1"));
+                assert_eq!(args.interval_secs, 2);
+            }
+            other => return Err(format!("unexpected watch parse: {other:?}").into()),
+        }
+
+        let sense = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "sense",
+            "arm_1",
+            "--media",
+            "--stream",
+            "primary_rgb",
+            "--out",
+            "/tmp/frames",
+        ])?;
+        match sense.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Sense(args),
+            } => {
+                assert_eq!(args.body_id, "arm_1");
+                assert!(args.media);
+                assert_eq!(args.streams, vec!["primary_rgb".to_owned()]);
+                assert!(args.out.is_some());
+            }
+            other => return Err(format!("unexpected body sense parse: {other:?}").into()),
+        }
+
+        let bpatch = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "patch",
+            "arm_1",
+            "--clear-name",
+            "--max-rate-hz",
+            "15",
+        ])?;
+        match bpatch.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Patch(args),
+            } => {
+                assert_eq!(args.body_id, "arm_1");
+                assert!(args.clear_name);
+                assert_eq!(args.max_rate_hz, Some(15));
+            }
+            other => return Err(format!("unexpected body patch parse: {other:?}").into()),
+        }
+
+        let cpatch = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "cerebellum",
+            "patch",
+            "s1",
+            "--extra",
+            "temperature=0.2",
+            "--clear-extra",
+            "legacy_flag",
+            "--clear-fallback",
+        ])?;
+        match cpatch.command {
+            EmbodiedCommand::Cerebellum {
+                action: CerebellumCommand::Patch(args),
+            } => {
+                assert_eq!(args.id, "s1");
+                assert_eq!(args.extra, vec!["temperature=0.2".to_owned()]);
+                assert_eq!(args.clear_extra, vec!["legacy_flag".to_owned()]);
+                assert!(args.clear_fallback);
+            }
+            other => return Err(format!("unexpected cerebellum patch parse: {other:?}").into()),
+        }
+
+        let trace = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "session",
+            "trace",
+            "arm_1",
+            "--after",
+            "42",
+            "--follow",
+        ])?;
+        match trace.command {
+            EmbodiedCommand::Session {
+                action: SessionCommand::Trace(args),
+            } => {
+                assert_eq!(args.body_id, "arm_1");
+                assert_eq!(args.after, Some(42));
+                assert!(args.follow);
+            }
+            other => return Err(format!("unexpected session trace parse: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn cli_ui_renderers_produce_clean_tables_without_panicking() {
         let status = EmbodiedStatusReport {
             source_id: "ext:embodied".to_owned(),
+            control_namespace: Some("embodied".to_owned()),
+            config_revision: 3,
             ws_listen_addr: Some("127.0.0.1:9470".to_owned()),
             base_group: "body".to_owned(),
             cerebellum_count: 2,
@@ -100,6 +234,69 @@ mod client_ui_tests {
         let rendered = ui::render_status(&status, ColorMode::Plain);
         assert!(rendered.contains("127.0.0.1:9470"));
         assert!(rendered.contains("djev_a"));
+        assert!(rendered.contains("embodied"));
+
+        let doctor = ui::render_doctor(
+            &EmbodiedConfigTestReport {
+                ok: true,
+                ws_listen_addr: Some("127.0.0.1:9470".to_owned()),
+                message: "all good".to_owned(),
+                checks: vec![DoctorCheck {
+                    name: "runtime_config".to_owned(),
+                    status: DoctorStatus::Pass,
+                    summary: "valid".to_owned(),
+                    details: None,
+                }],
+            },
+            ColorMode::Plain,
+        );
+        assert!(doctor.contains("PASS"));
+        assert!(doctor.contains("runtime_config"));
+
+        let sense = ui::render_body_sense(
+            &BodySenseRpcResponse {
+                body_id: "b1".to_owned(),
+                sequence: 42,
+                timestamp_ms: 1_796_738_000_000,
+                summary_text: "arm idle at home pose".to_owned(),
+                state: json!({ "gripper": "open" }),
+                tensors: Vec::new(),
+                frames: vec![EmbodiedSenseFrame {
+                    stream_id: "primary_rgb".to_owned(),
+                    frame_id: "frm_1".to_owned(),
+                    blob_id: BlobId::new(format!("sha256:{}", "a".repeat(64)))
+                        .unwrap_or_else(|_| unreachable!()),
+                    mime: "image/jpeg".to_owned(),
+                    width: Some(640),
+                    height: Some(480),
+                    size_bytes: 1234,
+                    timestamp_ms: 1_796_738_000_000,
+                }],
+                missing_frames: Vec::new(),
+                cues: Vec::new(),
+                active_execution: None,
+                options: Vec::new(),
+            },
+            &[("frm_1".to_owned(), "/tmp/primary_rgb_frm_1.jpg".to_owned())],
+            ColorMode::Plain,
+        );
+        assert!(sense.contains("primary_rgb"));
+        assert!(sense.contains("640x480"));
+        assert!(sense.contains("/tmp/primary_rgb_frm_1.jpg"));
+
+        let sig_line = ui::render_signal_event_line(
+            1_796_738_000_000,
+            "embodied.session.changed",
+            &json!({
+                "body_id": "b1",
+                "change": "attached",
+                "state": "ready_idle",
+                "directive_revision": 1
+            }),
+            ColorMode::Plain,
+        );
+        assert!(sig_line.contains("embodied.session.changed"));
+        assert!(sig_line.contains("change=attached"));
 
         assert!(
             ui::render_cerebellum_list(
@@ -175,7 +372,7 @@ mod client_ui_tests {
             &SessionTraceResponse {
                 body_id: "b1".to_owned(),
                 entries: vec![SessionTraceEntry {
-                    timestamp_ms: 1000,
+                    timestamp_ms: 1_796_738_000_000,
                     body_id: "b1".to_owned(),
                     directive_revision: 3,
                     step_sequence: 1,
@@ -186,15 +383,30 @@ mod client_ui_tests {
                     selected_option_id: Some("opt_1".to_owned()),
                     top1_probability: Some(0.92),
                     normalized_entropy: Some(0.11),
-                    disposition: HysteresisDecisionKind::Executed,
+                    disposition: HysteresisDecisionKind::HeldByCommitWindow,
                     execute_sequence: Some(1),
                     escalation_code: None,
-                    note: None,
+                    note: Some("commit window active".to_owned()),
                 }],
+                latest_step_sequence: 1,
+                has_more: false,
             },
             ColorMode::Plain,
         );
         assert!(trace.contains("opt_1"));
         assert!(trace.contains("0.92"));
+        assert!(trace.contains("held_by_commit_window"));
+        assert!(trace.contains("commit window active"));
+
+        let watch = ui::render_watch_snapshot(
+            &status,
+            &SessionListResponse {
+                sessions: vec![snap],
+            },
+            &[sig_line],
+            ColorMode::Plain,
+        );
+        assert!(watch.contains("Embodied Watch"));
+        assert!(watch.contains("Recent Signals"));
     }
 }

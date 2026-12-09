@@ -24,6 +24,7 @@ use proto::capability::{
     AgentExposure, CapabilityGroup, encode_remote_capability_name, namespace_remote_group,
 };
 use proto::event::Part;
+use proto::identity::FieldPatch;
 use proto::skill::{RemoteSkillSpec, SKILL_ENTRY_FILE, SkillPutFile};
 use proto::{CapabilityOutput, SourceId, Value};
 use sdk::CancelToken;
@@ -31,6 +32,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+use crate::blob_bridge::UploadedBlob;
 use crate::body::transport::frame::DecodedMediaFrame;
 use crate::body::transport::stdio::{StdioLaunchSpec, StdioTransport};
 use crate::body::transport::ws_client::ForwardWsTransport;
@@ -38,14 +40,16 @@ use crate::body::transport::{BodyConnectionHandle, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyHandshake, BodyInvokeToolCommand, BodyPerceptionFrame, BodySenseRequest, BodySpec,
-    BodyStopCommand, BodyStopMode, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
+    BodyHandshake, BodyInvokeToolCommand, BodyPatchRequest, BodyPerceptionFrame, BodySenseRequest,
+    BodySpec, BodyStopCommand, BodyStopMode, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
     BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame,
-    DEFAULT_EMBODIED_GROUP, EmbodiedError, MediaFrameRef, Result, SIGNAL_BODY_OFFLINE,
-    SIGNAL_BODY_ONLINE, STATE_PREFIX_BODY, TOOL_ATTACH, body_dynamic_group_name,
-    sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
+    DEFAULT_EMBODIED_GROUP, EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal, EmbodiedError,
+    EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, MediaFrameRef,
+    Result, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
+    STATE_PREFIX_BODY, TOOL_ATTACH, body_dynamic_group_name, sanitize_untrusted_text,
+    validate_identifier, wrap_untrusted_body_telemetry,
 };
-use crate::host_port::EmbodiedHostPort;
+use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
 
 const MAX_CACHED_MEDIA_FRAMES_PER_BODY: usize = 32;
@@ -384,6 +388,118 @@ impl BodyRegistry {
             .insert(spec.id.clone(), spec.clone());
 
         self.reconcile_connector(&spec).await;
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Body,
+                id: spec.id.clone(),
+                action: EmbodiedRegistryAction::Upserted,
+                changed_at_ms: now_ms,
+            },
+        )
+        .await;
+        Ok(spec)
+    }
+
+    /// Partially updates an existing Body registry entry while preserving omitted fields.
+    pub(crate) async fn patch(&self, req: BodyPatchRequest) -> Result<BodySpec> {
+        validate_identifier(&req.body_id, "body")?;
+        let mut spec = self
+            .get_spec(&req.body_id)
+            .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{}'", req.body_id)))?;
+
+        match req.display_name {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.display_name = None,
+            FieldPatch::Set(name) => {
+                let trimmed = name.trim().to_owned();
+                spec.display_name = (!trimmed.is_empty()).then_some(trimmed);
+            }
+        }
+        let transport_changed = if let Some(transport) = req.transport {
+            validate_transport_spec(&transport)?;
+            let changed = spec.transport != transport;
+            spec.transport = transport;
+            changed
+        } else {
+            false
+        };
+        if let Some(disabled) = req.cerebellum_disabled {
+            spec.cerebellum_disabled = disabled;
+            if disabled {
+                spec.default_cerebellum_id = None;
+            }
+        }
+        match req.default_cerebellum_id {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.default_cerebellum_id = None,
+            FieldPatch::Set(cid) => {
+                let trimmed = cid.trim().to_owned();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    spec.default_cerebellum_id = None;
+                    spec.cerebellum_disabled = true;
+                } else {
+                    validate_identifier(&trimmed, "cerebellum")?;
+                    if self.cerebellums.get_spec(&trimmed).is_none() {
+                        return Err(EmbodiedError::NotFound(format!(
+                            "default_cerebellum_id '{trimmed}' is not registered"
+                        )));
+                    }
+                    if let Some(hs) = self.handshake(&req.body_id) {
+                        let _ = self.cerebellums.validate_binding(&hs, &trimmed)?;
+                    }
+                    spec.default_cerebellum_id = Some(trimmed);
+                    spec.cerebellum_disabled = false;
+                }
+            }
+        }
+        if let Some(force) = req.force_require_safety_unlock {
+            spec.force_require_safety_unlock = force;
+        }
+        match req.hysteresis_override {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.hysteresis_override = None,
+            FieldPatch::Set(hint) => spec.hysteresis_override = Some(hint),
+        }
+        match req.max_rate_hz_override {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.max_rate_hz_override = None,
+            FieldPatch::Set(hz) => {
+                if hz == 0 {
+                    return Err(EmbodiedError::InvalidArgument(
+                        "max_rate_hz_override must be >= 1".to_owned(),
+                    ));
+                }
+                spec.max_rate_hz_override = Some(hz);
+            }
+        }
+
+        let now_ms = self.host.now_ms();
+        spec.updated_at_ms = now_ms;
+        let val = serde_json::to_value(&spec)
+            .map_err(|err| EmbodiedError::Internal(format!("serialize BodySpec: {err}")))?;
+        self.host
+            .state_set(&format!("{STATE_PREFIX_BODY}{}", spec.id), val)
+            .await?;
+        self.specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.id.clone(), spec.clone());
+        if transport_changed {
+            self.reconcile_connector(&spec).await;
+        }
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Body,
+                id: spec.id.clone(),
+                action: EmbodiedRegistryAction::Patched,
+                changed_at_ms: now_ms,
+            },
+        )
+        .await;
         Ok(spec)
     }
 
@@ -430,6 +546,17 @@ impl BodyRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(spec.id.clone(), spec.clone());
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Body,
+                id: spec.id.clone(),
+                action: EmbodiedRegistryAction::Bound,
+                changed_at_ms: spec.updated_at_ms,
+            },
+        )
+        .await;
         Ok(spec)
     }
 
@@ -473,19 +600,42 @@ impl BodyRegistry {
             self.host
                 .state_delete(&format!("{STATE_PREFIX_BODY}{body_id}"))
                 .await?;
+            emit_typed_signal(
+                &*self.host,
+                SIGNAL_SUFFIX_REGISTRY_CHANGED,
+                &EmbodiedRegistryChangedSignal {
+                    entity: EmbodiedRegistryEntity::Body,
+                    id: body_id.to_owned(),
+                    action: EmbodiedRegistryAction::Removed,
+                    changed_at_ms: self.host.now_ms(),
+                },
+            )
+            .await;
         }
         Ok((existed, group_removed))
     }
 
     /// Mints a fresh Reverse-WS Bearer token for a registered Body.
-    pub(crate) fn create_token(&self, body_id: &str) -> Result<Zeroizing<String>> {
+    pub(crate) async fn create_token(&self, body_id: &str) -> Result<Zeroizing<String>> {
         validate_identifier(body_id, "body")?;
         if self.get_spec(body_id).is_none() {
             return Err(EmbodiedError::NotFound(format!(
-                "body '{body_id}' must be registered via embodied.body.upsert before creating a token"
+                "body '{body_id}' must be registered via body.upsert before creating a token"
             )));
         }
-        self.vault.create_body_token(body_id)
+        let token = self.vault.create_body_token(body_id)?;
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Body,
+                id: body_id.to_owned(),
+                action: EmbodiedRegistryAction::TokenCreated,
+                changed_at_ms: self.host.now_ms(),
+            },
+        )
+        .await;
+        Ok(token)
     }
 
     /// Revokes a Body's Bearer token and immediately closes any live connection.
@@ -507,6 +657,19 @@ impl BodyRegistry {
                 })
                 .await;
             slot.close();
+        }
+        if revoked {
+            emit_typed_signal(
+                &*self.host,
+                SIGNAL_SUFFIX_REGISTRY_CHANGED,
+                &EmbodiedRegistryChangedSignal {
+                    entity: EmbodiedRegistryEntity::Body,
+                    id: body_id.to_owned(),
+                    action: EmbodiedRegistryAction::TokenRevoked,
+                    changed_at_ms: self.host.now_ms(),
+                },
+            )
+            .await;
         }
         Ok(revoked)
     }
@@ -578,20 +741,25 @@ impl BodyRegistry {
         // Upload and mount Body-declared remote skills via UpcallKind::Skill.
         let skills_changed = self.refresh_body_skills(body_id, &handshake).await;
 
-        let _ = self
-            .host
-            .emit_signal(
-                SIGNAL_BODY_ONLINE,
-                serde_json::json!({
-                    "body_id": body_id,
-                    "display_name": handshake.display_name,
-                    "kind_label": handshake.kind_label,
-                    "require_safety_unlock": handshake.require_safety_unlock,
-                    "domain_tool_count": handshake.domain_tools.len(),
-                    "connected_at_ms": now_ms,
-                }),
-            )
-            .await;
+        let media_stream_ids: Vec<String> = handshake
+            .media_streams
+            .iter()
+            .map(|m| m.stream_id.clone())
+            .collect();
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_BODY_ONLINE,
+            &EmbodiedBodyOnlineSignal {
+                body_id: body_id.to_owned(),
+                display_name: handshake.display_name,
+                kind_label: handshake.kind_label,
+                require_safety_unlock: handshake.require_safety_unlock,
+                domain_tool_count: handshake.domain_tools.len(),
+                media_stream_ids,
+                connected_at_ms: now_ms,
+            },
+        )
+        .await;
 
         (caps_changed, skills_changed)
     }
@@ -654,17 +822,17 @@ impl BodyRegistry {
             reason = %reason,
             "Body disconnected"
         );
-        let _ = self
-            .host
-            .emit_signal(
-                SIGNAL_BODY_OFFLINE,
-                serde_json::json!({
-                    "body_id": body_id,
-                    "reason": reason,
-                    "grace_secs": grace_secs,
-                }),
-            )
-            .await;
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_BODY_OFFLINE,
+            &EmbodiedBodyOfflineSignal {
+                body_id: body_id.to_owned(),
+                reason: reason.to_owned(),
+                grace_secs,
+                disconnected_at_ms: now_ms,
+            },
+        )
+        .await;
 
         (true, caps_changed, skills_changed)
     }
@@ -761,16 +929,21 @@ impl BodyRegistry {
     }
 
     /// Uploads a referenced `MediaFrameRef` (binary `OMBF` cache or inline base64) to `/v1/blobs`
-    /// and returns a multimodal [`Part::Blob`].
+    /// and returns `(UploadedBlob, width, height)` for shared use by Bot `observe` and client `body.sense`.
     pub(crate) async fn upload_media_ref_to_blob(
         &self,
         body_id: &str,
         fref: &MediaFrameRef,
         cancel: &CancelToken,
-    ) -> Result<Part> {
-        let (bytes, mime) =
+    ) -> Result<(UploadedBlob, Option<u32>, Option<u32>)> {
+        let (bytes, mime, width, height) =
             if let Some(decoded) = self.take_or_get_media_frame(body_id, &fref.frame_id) {
-                (decoded.payload, decoded.header.mime)
+                (
+                    decoded.payload,
+                    decoded.header.mime,
+                    decoded.header.width.or(fref.width),
+                    decoded.header.height.or(fref.height),
+                )
             } else if let Some(ref b64) = fref.data_base64 {
                 let raw = BASE64_STANDARD.decode(b64).map_err(|err| {
                     EmbodiedError::InvalidArgument(format!(
@@ -778,7 +951,7 @@ impl BodyRegistry {
                         fref.frame_id
                     ))
                 })?;
-                (Bytes::from(raw), fref.mime.clone())
+                (Bytes::from(raw), fref.mime.clone(), fref.width, fref.height)
             } else {
                 return Err(EmbodiedError::NotFound(format!(
                     "media frame '{}' not found in Body '{}' binary buffer",
@@ -789,7 +962,7 @@ impl BodyRegistry {
         let ext = mime_extension(&mime);
         let name = Some(format!("{}_{}.{ext}", fref.stream_id, fref.frame_id));
         let uploaded = self.host.upload_blob(bytes, mime, name, cancel).await?;
-        Ok(uploaded.part)
+        Ok((uploaded, width, height))
     }
 
     /// Uploads a raw `frame_id` (e.g. attached to a `BodyEvent::Emergency`) to `/v1/blobs` if present.
@@ -951,7 +1124,7 @@ impl BodyRegistry {
                 }
                 BodyToolPart::Media { frame } => {
                     match self.upload_media_ref_to_blob(body_id, &frame, cancel).await {
-                        Ok(blob_part) => parts.push(blob_part),
+                        Ok((uploaded, _, _)) => parts.push(uploaded.part),
                         Err(err) => {
                             parts.push(Part::text(format!(
                                 "[media frame '{}' unavailable: {err}]",
