@@ -243,3 +243,230 @@ fn token_lifecycle_dtos_round_trip_and_redact_secrets_in_debug() -> TestResult {
     assert_eq!(legacy.expires_at, None);
     Ok(())
 }
+
+#[test]
+fn client_surface_control_dtos_and_reserved_names_round_trip() -> TestResult {
+    use proto::control::{
+        BlobDisposition, BlobPresignReceipt, BlobPresignRequest, ControlListRequest,
+        ControlListScope, TokenWhoami,
+    };
+    use proto::{BlobId, ExtensionId, HOST_CONTROL_NAMESPACE, PlaneAccess, SourceId};
+
+    assert_eq!(HOST_CONTROL_NAMESPACE, "host");
+    assert!(proto::permissions::RESERVED_CONTROL_NAMESPACES.contains(&"host"));
+    assert!(!proto::permissions::is_valid_control_namespace("host"));
+    for reserved in ["timeline", "host", "state", "trace", "hook"] {
+        assert!(
+            ExtensionId::new(reserved).is_err(),
+            "reserved CLI command '{reserved}' must not be a valid ExtensionId"
+        );
+    }
+
+    let whoami = TokenWhoami {
+        token_id: "tok_123".to_owned(),
+        source_id: SourceId::new("cli:mac")?,
+        label: Some("Mac".to_owned()),
+        planes: PlaneAccess::FULL,
+        extension: None,
+        created_at: Some(1_700_000_000_000),
+        expires_at: None,
+        machine_id: None,
+    };
+    assert_eq!(
+        serde_json::from_value::<TokenWhoami>(serde_json::to_value(&whoami)?)?,
+        whoami
+    );
+
+    let default_list: ControlListRequest = serde_json::from_value(json!({}))?;
+    assert_eq!(default_list.scope, ControlListScope::All);
+    assert_eq!(default_list.namespace, None);
+    assert!(serde_json::from_value::<ControlListRequest>(json!({ "extra": 1 })).is_err());
+
+    let blob_id =
+        BlobId::new("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?;
+    let presign_req = BlobPresignRequest {
+        id: blob_id.clone(),
+        ttl_secs: Some(45),
+        disposition: BlobDisposition::Attachment,
+    };
+    assert_eq!(
+        serde_json::from_value::<BlobPresignRequest>(serde_json::to_value(&presign_req)?)?,
+        presign_req
+    );
+    let presign_receipt = BlobPresignReceipt {
+        id: blob_id,
+        url_path: "/v1/blobs/sha256:bbb?ticket=t1".to_owned(),
+        ticket: "t1".to_owned(),
+        expires_at_ms: 1_700_000_045_000,
+        disposition: BlobDisposition::Attachment,
+    };
+    assert_eq!(
+        serde_json::from_value::<BlobPresignReceipt>(serde_json::to_value(&presign_receipt)?)?,
+        presign_receipt
+    );
+    verify_timeline_event_and_doctor_dtos()?;
+    Ok(())
+}
+
+fn verify_timeline_event_and_doctor_dtos() -> TestResult {
+    use proto::control::{
+        ChannelLedgerSummary, SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt,
+        TimelineCompactRequest, TimelineContextSnapshot, TimelineSurfaceSnapshot,
+    };
+    use proto::{Actor, ReasoningEffort, SourceId};
+
+    let ctx_snap = TimelineContextSnapshot {
+        timeline: "foreground".to_owned(),
+        model: "smart".to_owned(),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        estimated_tokens: 1_234,
+        max_context_tokens: Some(128_000),
+        usage_pct: Some(1),
+        uncompacted_events: 8,
+        compacted_through_id: 12,
+        compacted_summary_bytes: 64,
+        compacted_summary: Some("rolling summary".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<TimelineContextSnapshot>(serde_json::to_value(&ctx_snap)?)?,
+        ctx_snap
+    );
+
+    let compact_req = TimelineCompactRequest {
+        timeline: "foreground".to_owned(),
+        keep_recent: Some(2),
+        instructions: Some("keep file paths".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<TimelineCompactRequest>(serde_json::to_value(&compact_req)?)?,
+        compact_req
+    );
+    let compact_receipt = TimelineCompactReceipt {
+        timeline: "foreground".to_owned(),
+        compacted: true,
+        before_tokens: 4_000,
+        after_tokens: 1_200,
+        compacted_through_id: 20,
+        summary_bytes: 180,
+    };
+    assert_eq!(
+        serde_json::from_value::<TimelineCompactReceipt>(serde_json::to_value(&compact_receipt)?)?,
+        compact_receipt
+    );
+
+    let surface_snap = TimelineSurfaceSnapshot {
+        timeline: "foreground".to_owned(),
+        actor: Actor::Foreground,
+        model: "smart".to_owned(),
+        reasoning_effort: None,
+        capabilities: vec![SurfaceCapabilitySummary {
+            name: "send".to_owned(),
+            group: "kernel".to_owned(),
+            description: "Send a reply".to_owned(),
+        }],
+        group_instructions_count: 1,
+        bot_claims: Vec::new(),
+        skills: Vec::new(),
+        hooks: Vec::new(),
+        static_slots: vec![SurfaceSlotSummary {
+            slot_id: "persona".to_owned(),
+            exposure: proto::capability::AgentExposure::Both,
+            bytes: 32,
+        }],
+        model_routes: vec!["smart".to_owned()],
+        static_prompt_bytes: 512,
+        estimated_static_tokens: 128,
+        static_prompt: Some("# Protocol".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<TimelineSurfaceSnapshot>(serde_json::to_value(&surface_snap)?)?,
+        surface_snap
+    );
+
+    let channel = ChannelLedgerSummary {
+        source_id: SourceId::new("cli:mac")?,
+        online: true,
+        last_event_id: Some(7),
+        last_event_at_ms: Some(1_700_000_000_000),
+        event_count: 4,
+    };
+    assert_eq!(
+        serde_json::from_value::<ChannelLedgerSummary>(serde_json::to_value(&channel)?)?,
+        channel
+    );
+    verify_event_and_doctor_dtos()
+}
+
+fn verify_event_and_doctor_dtos() -> TestResult {
+    use proto::control::{
+        DoctorCheck, DoctorReport, DoctorStatus, EventGetRequest, EventGetResponse,
+        EventSearchPage, EventSearchRequest,
+    };
+
+    let get_req = EventGetRequest {
+        timeline: "foreground".to_owned(),
+        event_id: 5,
+        around: 2,
+    };
+    assert_eq!(
+        serde_json::from_value::<EventGetRequest>(serde_json::to_value(&get_req)?)?,
+        get_req
+    );
+    let get_resp = EventGetResponse {
+        event: None,
+        context: Vec::new(),
+    };
+    assert_eq!(
+        serde_json::from_value::<EventGetResponse>(serde_json::to_value(&get_resp)?)?,
+        get_resp
+    );
+
+    let search_req = EventSearchRequest {
+        timeline: "foreground".to_owned(),
+        query: Some("deploy".to_owned()),
+        kinds: vec!["user".to_owned()],
+        since_ms: Some(100),
+        until_ms: Some(200),
+        before_id: Some(99),
+        limit: Some(25),
+    };
+    assert_eq!(
+        serde_json::from_value::<EventSearchRequest>(serde_json::to_value(&search_req)?)?,
+        search_req
+    );
+    let search_page = EventSearchPage {
+        events: Vec::new(),
+        has_more: false,
+    };
+    assert_eq!(
+        serde_json::from_value::<EventSearchPage>(serde_json::to_value(&search_page)?)?,
+        search_page
+    );
+
+    let report = DoctorReport {
+        data_dir: "/var/lib/oms".to_owned(),
+        overall_ok: true,
+        passed: 2,
+        warned: 1,
+        failed: 0,
+        checks: vec![
+            DoctorCheck {
+                name: "sqlite_database".to_owned(),
+                status: DoctorStatus::Pass,
+                summary: "ok".to_owned(),
+                details: None,
+            },
+            DoctorCheck {
+                name: "tls".to_owned(),
+                status: DoctorStatus::Warn,
+                summary: "loopback only".to_owned(),
+                details: Some("behind reverse proxy".to_owned()),
+            },
+        ],
+    };
+    assert_eq!(
+        serde_json::from_value::<DoctorReport>(serde_json::to_value(&report)?)?,
+        report
+    );
+    Ok(())
+}

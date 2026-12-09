@@ -5,20 +5,25 @@
 //! Foreground 4-zone physical `Context` projection (`Zone 0` static protocol & `claim`s,
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
+use proto::Actor;
+use proto::control::{TimelineCompactReceipt, TimelineContextSnapshot, TimelineSurfaceSnapshot};
 use proto::event::{Event, EventKind, Part, Source};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
+use crate::capability::CapabilityRegistry;
 use crate::clock::Clock;
-use crate::error::Result;
-use crate::foreground::compactor::ForegroundCompaction;
+use crate::error::{KernelError, Result};
+use crate::foreground::compactor::{ForegroundCompaction, ForegroundCompactor};
 use crate::foreground::prompt::compose_foreground_system;
-use crate::hook::{Actor, BeforeInferParams, HookRegistry, empty_bot_labels, run_before_infer};
-use crate::oracle::{Context, ModelSpec};
+use crate::hook::{BeforeInferParams, HookRegistry, empty_bot_labels, run_before_infer};
+use crate::oracle::{Context, ModelSpec, Oracle};
 use crate::runtime::{
-    TurnSurface, advance_cold_media_watermark, align_context_items, archived_summary_event,
-    prune_event_media,
+    LiveConfig, TurnSurface, advance_cold_media_watermark, align_context_items,
+    archived_summary_event, compute_usage_pct, estimate_context_tokens, estimate_parts_tokens,
+    flatten_parts_text, prune_event_media,
 };
+use crate::skill::SkillRegistry;
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
 
@@ -218,5 +223,167 @@ fn project_foreground_event(ev: Event, media_pruned_through_id: u64) -> EventKin
         prune_event_media(kind)
     } else {
         kind
+    }
+}
+
+/// Borrowed kernel subsystem references required to inspect or manually compact Foreground.
+pub(crate) struct ForegroundInspectDeps<'a> {
+    pub(crate) live_config: &'a LiveConfig,
+    pub(crate) capabilities: &'a CapabilityRegistry,
+    pub(crate) skills: &'a SkillRegistry,
+    pub(crate) hooks: &'a HookRegistry,
+    pub(crate) oracle: &'a dyn Oracle,
+    pub(crate) events: &'a dyn EventStore,
+    pub(crate) compactor: &'a ForegroundCompactor,
+}
+
+/// Computes a read-only context occupancy snapshot for `Timeline::Foreground` (`timeline.context`).
+pub(crate) async fn inspect_foreground_context(
+    deps: &ForegroundInspectDeps<'_>,
+    include_summary: bool,
+) -> Result<TimelineContextSnapshot> {
+    let cfg = deps.live_config.snapshot();
+    let model = cfg.default_model.clone();
+    let max_context_tokens = deps
+        .oracle
+        .model(&model)
+        .map(|spec| spec.max_context_tokens)
+        .filter(|&n| n > 0);
+    let surface = TurnSurface::for_foreground(deps.capabilities, deps.skills, deps.oracle, &cfg);
+    let system = compose_foreground_system(&surface);
+    let comp = deps.compactor.load().await?;
+    let compacted_through_id = comp.as_ref().map_or(0, |c| c.compacted_through_id);
+    let summary_ref = comp
+        .as_ref()
+        .filter(|c| c.compacted_through_id > 0)
+        .map(|c| c.summary.as_str());
+    let uncompacted =
+        load_uncompacted_events(deps.events, Timeline::Foreground, compacted_through_id).await?;
+    let estimated_tokens = estimate_context_tokens(&system, summary_ref, &uncompacted);
+    let usage_pct = compute_usage_pct(estimated_tokens, max_context_tokens);
+    let summary_bytes = summary_ref.map_or(0, str::len);
+    Ok(TimelineContextSnapshot {
+        timeline: "foreground".to_owned(),
+        model,
+        reasoning_effort: cfg.default_reasoning_effort,
+        estimated_tokens,
+        max_context_tokens,
+        usage_pct,
+        uncompacted_events: uncompacted.len(),
+        compacted_through_id,
+        compacted_summary_bytes: summary_bytes,
+        compacted_summary: if include_summary {
+            summary_ref.map(str::to_owned)
+        } else {
+            None
+        },
+    })
+}
+
+/// Computes a read-only static `TurnSurface` snapshot for `Timeline::Foreground` (`timeline.surface`).
+pub(crate) fn inspect_foreground_surface(
+    deps: &ForegroundInspectDeps<'_>,
+    include_prompt: bool,
+) -> TimelineSurfaceSnapshot {
+    let cfg = deps.live_config.snapshot();
+    let surface = TurnSurface::for_foreground(deps.capabilities, deps.skills, deps.oracle, &cfg);
+    let system = compose_foreground_system(&surface);
+    let prompt_text = flatten_parts_text(&system);
+    let static_prompt_bytes = prompt_text.len();
+    let estimated_static_tokens = estimate_parts_tokens(&system);
+    let capabilities = surface.summarize_capabilities();
+    let static_slots = surface.summarize_slots();
+    let model_routes = surface
+        .model_routes
+        .iter()
+        .map(|(alias, _)| alias.clone())
+        .collect();
+    let hooks = deps.hooks.list_for_actor(None);
+    TimelineSurfaceSnapshot {
+        timeline: "foreground".to_owned(),
+        actor: Actor::Foreground,
+        model: cfg.default_model.clone(),
+        reasoning_effort: cfg.default_reasoning_effort,
+        capabilities,
+        group_instructions_count: surface.group_instructions.len(),
+        bot_claims: surface.bot_claims.to_vec(),
+        skills: surface.skills,
+        hooks,
+        static_slots,
+        model_routes,
+        static_prompt_bytes,
+        estimated_static_tokens,
+        static_prompt: include_prompt.then_some(prompt_text),
+    }
+}
+
+/// Executes Turn-boundary manual compaction for `Timeline::Foreground` under `tape_lock`
+/// (`timeline.compact`).
+pub(crate) async fn compact_foreground_locked(
+    deps: &ForegroundInspectDeps<'_>,
+    tape_lock: &tokio::sync::Mutex<()>,
+    keep_recent: Option<usize>,
+    instructions: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<TimelineCompactReceipt> {
+    let _tape_guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(KernelError::Cancelled),
+        guard = tape_lock.lock() => guard,
+    };
+    let cfg = deps.live_config.snapshot();
+    let model = cfg.default_model.clone();
+    let model_spec = deps
+        .oracle
+        .model(&model)
+        .unwrap_or_else(|| ModelSpec::fallback(&model));
+    let surface = TurnSurface::for_foreground(deps.capabilities, deps.skills, deps.oracle, &cfg);
+    let system = compose_foreground_system(&surface);
+
+    let before_comp = deps.compactor.load().await?;
+    let prev_cursor = before_comp.as_ref().map_or(0, |c| c.compacted_through_id);
+    let prev_summary = before_comp
+        .as_ref()
+        .filter(|c| c.compacted_through_id > 0)
+        .map(|c| c.summary.as_str());
+    let before_events =
+        load_uncompacted_events(deps.events, Timeline::Foreground, prev_cursor).await?;
+    let before_tokens = estimate_context_tokens(&system, prev_summary, &before_events);
+
+    let min_recent_groups = keep_recent
+        .unwrap_or(cfg.foreground_min_recent_groups)
+        .max(1);
+    let outcome = deps
+        .compactor
+        .compact_manual(
+            &model,
+            model_spec.max_context_tokens,
+            min_recent_groups,
+            instructions,
+            cancel,
+        )
+        .await?;
+
+    match outcome {
+        Some((next, remaining)) => {
+            let after_tokens =
+                estimate_context_tokens(&system, Some(next.summary.as_str()), &remaining);
+            Ok(TimelineCompactReceipt {
+                timeline: "foreground".to_owned(),
+                compacted: true,
+                before_tokens,
+                after_tokens,
+                compacted_through_id: next.compacted_through_id,
+                summary_bytes: next.summary.len(),
+            })
+        }
+        None => Ok(TimelineCompactReceipt {
+            timeline: "foreground".to_owned(),
+            compacted: false,
+            before_tokens,
+            after_tokens: before_tokens,
+            compacted_through_id: prev_cursor,
+            summary_bytes: prev_summary.map_or(0, str::len),
+        }),
     }
 }

@@ -10,25 +10,44 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use proto::control::{
+    BlobDisposition, BlobPresignReceipt, BlobPresignRequest, DEFAULT_BLOB_PRESIGN_TTL_SECS,
+    MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS, TokenWhoami,
+};
 use proto::permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
     MAX_TOKEN_TTL_SECS, RotateTokenRequest, RotatedToken,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
 use proto::signal::{RuntimeChangeKind, Signal, TokenRevocationReason};
-use proto::{ExtensionId, SourceId};
+use proto::{BlobId, ExtensionId, SourceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::identity::generate_random_secret;
+use crate::identity::{SigningKeySecret, generate_random_secret};
 use crate::store::StateStore;
 
 /// `StateStore` key prefix storing hashed [`PersistedTokenRecord`] entries (`kernel:auth:token:<id>`).
 pub(super) const TOKEN_STATE_PREFIX: &str = "kernel:auth:token:";
 const UNSET_TIMESTAMP: i64 = i64::MIN;
+const BLOB_PRESIGN_DOMAIN: &[u8] = b"o-machine:blob-presign-v1\0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlobTicketPayload {
+    /// Target content-addressed `BlobId`.
+    b: String,
+    /// Issuing token ID (verified live against `TokenStore` on every access).
+    t: String,
+    /// Unix-ms expiration timestamp of this ticket.
+    e: i64,
+    /// Bound HTTP download disposition (`inline` or `attachment`).
+    d: BlobDisposition,
+}
 
 /// Verified bearer token credentials returned by [`Gateway::authenticate_with_revocation`].
 #[derive(Clone)]
@@ -39,6 +58,8 @@ pub struct AuthenticatedToken {
     pub policy: TokenPolicy,
     /// Live cancellation handle fired immediately upon revocation, replacement, or expiry purge.
     pub revoked: CancelToken,
+    /// Optional Unix-ms creation timestamp (`None` for legacy records created before tracking).
+    pub created_at: Option<i64>,
     /// Optional Unix-ms expiration timestamp (`None` = non-expiring).
     pub expires_at: Option<i64>,
 }
@@ -49,6 +70,7 @@ impl std::fmt::Debug for AuthenticatedToken {
             .field("id", &self.id)
             .field("source_id", &self.policy.source_id)
             .field("planes", &self.policy.planes)
+            .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("revoked", &self.revoked.is_cancelled())
             .finish()
@@ -292,6 +314,7 @@ impl TokenStore {
                         id: rec.id.clone(),
                         policy: rec.policy.clone(),
                         revoked: rec.revoked.clone(),
+                        created_at: rec.created_at,
                         expires_at: rec.expires_at,
                     },
                     rec.is_expired(now_ms),
@@ -327,6 +350,33 @@ impl TokenStore {
     pub(super) fn authenticate(&self, raw_token: &str, now_ms: i64) -> Result<TokenPolicy> {
         self.authenticate_with_id(raw_token, now_ms)
             .map(|(_, policy)| policy)
+    }
+
+    /// Looks up a live, unrevoked, unexpired bearer token by its stable `id` (used for live
+    /// revocation verification of stateless Ed25519-signed blob download tickets).
+    pub(super) fn lookup_active_by_id(&self, id: &str, now_ms: i64) -> Result<AuthenticatedToken> {
+        let records = self
+            .records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = records.iter().find(|rec| rec.id == id) else {
+            return Err(KernelError::Unauthorized(
+                "issuing bearer token is no longer active".to_owned(),
+            ));
+        };
+        if rec.revoked.is_cancelled() || rec.is_expired(now_ms) {
+            return Err(KernelError::Unauthorized(
+                "issuing bearer token has been revoked or expired".to_owned(),
+            ));
+        }
+        rec.last_used_at.fetch_max(now_ms, Ordering::Relaxed);
+        Ok(AuthenticatedToken {
+            id: rec.id.clone(),
+            policy: rec.policy.clone(),
+            revoked: rec.revoked.clone(),
+            created_at: rec.created_at,
+            expires_at: rec.expires_at,
+        })
     }
 
     pub(super) async fn put_persisted_token(
@@ -1307,6 +1357,154 @@ impl Gateway {
         self.tokens
             .authenticate_with_revocation(token, self.clock.now_ms())
     }
+
+    /// Builds a redacted self-introspection [`TokenWhoami`] for an authenticated Control Plane caller.
+    #[must_use]
+    pub fn whoami(&self, caller: &AuthenticatedToken) -> TokenWhoami {
+        TokenWhoami {
+            token_id: caller.id.clone(),
+            source_id: caller.policy.source_id.clone(),
+            label: caller.policy.label.clone(),
+            planes: caller.policy.planes,
+            extension: caller.policy.extension.clone(),
+            created_at: caller.created_at,
+            expires_at: caller.expires_at,
+            machine_id: self.machine_id(),
+        }
+    }
+
+    /// Mints a stateless, short-lived Ed25519-signed download ticket for `req.id` bound strictly
+    /// to `(blob_id, caller.id, expires_at_ms, req.disposition)`.
+    pub async fn presign_blob_ticket(
+        &self,
+        caller: &AuthenticatedToken,
+        req: &BlobPresignRequest,
+    ) -> Result<BlobPresignReceipt> {
+        let _grant = self.authorize_blob(caller)?;
+        let ttl_secs = req.ttl_secs.unwrap_or(DEFAULT_BLOB_PRESIGN_TTL_SECS);
+        if !(MIN_BLOB_PRESIGN_TTL_SECS..=MAX_BLOB_PRESIGN_TTL_SECS).contains(&ttl_secs) {
+            return Err(KernelError::InvalidArgument(format!(
+                "ttl_secs ({ttl_secs}) must be within {MIN_BLOB_PRESIGN_TTL_SECS}..={MAX_BLOB_PRESIGN_TTL_SECS}"
+            )));
+        }
+        let _meta = self.blobs.head(&req.id).await?;
+
+        let now_ms = self.clock.now_ms();
+        let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let requested_exp = now_ms.saturating_add(ttl_ms);
+        let expires_at_ms = caller
+            .expires_at
+            .map_or(requested_exp, |cap| cap.min(requested_exp));
+        if expires_at_ms <= now_ms {
+            return Err(KernelError::Unauthorized(
+                "bearer token has expired".to_owned(),
+            ));
+        }
+
+        let payload = BlobTicketPayload {
+            b: req.id.to_string(),
+            t: caller.id.clone(),
+            e: expires_at_ms,
+            d: req.disposition,
+        };
+        let payload_json = serde_json::to_vec(&payload).map_err(|err| {
+            KernelError::InvalidArgument(format!("encode blob ticket payload: {err}"))
+        })?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_msg = build_blob_ticket_signing_bytes(&payload_b64);
+        let sig = self.with_ticket_signing_key(|key| key.sign_bytes(&signing_msg));
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
+        let ticket = format!("{payload_b64}.{sig_b64}");
+        let url_path = format!("/v1/blobs/{}?ticket={ticket}", req.id);
+
+        Ok(BlobPresignReceipt {
+            id: req.id.clone(),
+            url_path,
+            ticket,
+            expires_at_ms,
+            disposition: req.disposition,
+        })
+    }
+
+    /// Verifies a stateless Ed25519-signed `?ticket=` query parameter against `expected_blob_id`,
+    /// ticket expiration, and **live `TokenStore` revocation** of the issuing bearer token.
+    pub fn verify_blob_ticket(
+        &self,
+        raw_ticket: &str,
+        expected_blob_id: &BlobId,
+    ) -> Result<(BlobAccessGrant, BlobDisposition)> {
+        let trimmed = raw_ticket.trim();
+        let Some((payload_b64, sig_b64)) = trimmed.split_once('.') else {
+            return Err(KernelError::Unauthorized(
+                "malformed blob download ticket".to_owned(),
+            ));
+        };
+        if payload_b64.is_empty() || sig_b64.is_empty() || sig_b64.contains('.') {
+            return Err(KernelError::Unauthorized(
+                "malformed blob download ticket".to_owned(),
+            ));
+        }
+        let sig_vec = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|_| {
+            KernelError::Unauthorized("invalid blob download ticket signature encoding".to_owned())
+        })?;
+        let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|_| {
+            KernelError::Unauthorized("invalid blob download ticket signature length".to_owned())
+        })?;
+
+        let signing_msg = build_blob_ticket_signing_bytes(payload_b64);
+        let valid_sig =
+            self.with_ticket_signing_key(|key| key.verify_bytes(&signing_msg, &sig_bytes));
+        if !valid_sig {
+            return Err(KernelError::Unauthorized(
+                "invalid blob download ticket signature".to_owned(),
+            ));
+        }
+
+        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| {
+            KernelError::Unauthorized("invalid blob download ticket payload encoding".to_owned())
+        })?;
+        let payload: BlobTicketPayload = serde_json::from_slice(&payload_bytes).map_err(|_| {
+            KernelError::Unauthorized("invalid blob download ticket payload".to_owned())
+        })?;
+
+        if payload.b != expected_blob_id.as_str() {
+            return Err(KernelError::Unauthorized(
+                "blob download ticket is not valid for this blob".to_owned(),
+            ));
+        }
+        let now_ms = self.clock.now_ms();
+        if now_ms >= payload.e {
+            return Err(KernelError::Unauthorized(
+                "blob download ticket has expired".to_owned(),
+            ));
+        }
+
+        let auth = self.tokens.lookup_active_by_id(&payload.t, now_ms)?;
+        let _ = self.authorize_blob(&auth)?;
+        let effective_exp = auth.expires_at.map_or(payload.e, |cap| cap.min(payload.e));
+        Ok((
+            BlobAccessGrant::new(auth.revoked, Some(effective_exp)),
+            payload.d,
+        ))
+    }
+
+    fn with_ticket_signing_key<R>(&self, f: impl FnOnce(&SigningKeySecret) -> R) -> R {
+        let guard = self
+            .identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(live) => f(&live.signing_key),
+            None => f(&self.fallback_ticket_key),
+        }
+    }
+}
+
+fn build_blob_ticket_signing_bytes(payload_b64: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(BLOB_PRESIGN_DOMAIN.len() + payload_b64.len());
+    msg.extend_from_slice(BLOB_PRESIGN_DOMAIN);
+    msg.extend_from_slice(payload_b64.as_bytes());
+    msg
 }
 
 fn validate_token_policy(policy: &TokenPolicy) -> Result<()> {

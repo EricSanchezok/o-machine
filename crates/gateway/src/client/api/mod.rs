@@ -8,6 +8,7 @@
 mod blobs;
 mod bots;
 mod extensions;
+mod host;
 mod identity;
 mod inference;
 mod oracle;
@@ -30,15 +31,21 @@ use crate::error::{GatewayError, Result};
 pub use blobs::BlobsApi;
 pub use bots::BotsApi;
 pub use extensions::ExtensionsApi;
+pub use host::HostApi;
 pub use identity::{CreatedPairingTicket, IdentityApi, PairOptions, PairedClient, PairingApi};
 pub use inference::InferenceApi;
 pub use oracle::OracleApi;
+pub use proto::HOST_CONTROL_NAMESPACE;
 pub use proto::capability::{AgentExposure, CapabilityGroupSummary};
 pub use proto::control::{
-    BlobSweepReport, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, CapabilitySnapshot,
-    ControlActionSpec, ControlServiceSpec, ControlServiceSummary, EventAppendReceipt,
-    EventAppendRequest, EventAppendRole, EventPage, ModelSnapshot, StateEntry, StateScanPage,
-    StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
+    BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport, BotSpawnRequest,
+    BotTalkReceipt, BotTalkRequest, CapabilitySnapshot, ChannelLedgerSummary, ControlActionSpec,
+    ControlListRequest, ControlListScope, ControlServiceSpec, ControlServiceSummary, DoctorCheck,
+    DoctorReport, DoctorStatus, EventAppendReceipt, EventAppendRequest, EventAppendRole,
+    EventGetRequest, EventGetResponse, EventPage, EventSearchPage, EventSearchRequest,
+    ModelSnapshot, StateEntry, StateScanPage, StatusSnapshot, SurfaceCapabilitySummary,
+    SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest, TimelineContextSnapshot,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TimelineSurfaceSnapshot, TokenWhoami,
 };
 pub use proto::extension::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
@@ -212,6 +219,12 @@ impl OMachineClient {
     #[inline]
     pub const fn extensions(&self) -> ExtensionsApi<'_> {
         ExtensionsApi(self)
+    }
+
+    /// Returns the host-owned daemon diagnostics sub-client (`host.*`).
+    #[inline]
+    pub const fn host(&self) -> HostApi<'_> {
+        HostApi(self)
     }
 
     /// Returns the runtime inventory introspection sub-client (`model.*`, `capability.*`, `hook.*`).

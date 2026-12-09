@@ -35,7 +35,7 @@ pub(crate) mod revocation;
 #[cfg(feature = "host")]
 pub mod state;
 
-pub use client::RealtimeControlClient;
+pub use client::{RealtimeControlClient, RealtimeControlHandle, RealtimeControlTransport};
 #[cfg(feature = "host")]
 pub use config::RealtimeRuntimeConfig;
 pub use contract::*;

@@ -185,7 +185,7 @@ pub(crate) struct RecordedParticipantUpdate {
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedRemoval {
     pub(crate) identity: String,
-    pub(crate) revoke_token_ts_ms: i64,
+    pub(crate) revoke_token_ts_ms: Option<i64>,
 }
 
 /// Recorded `send_data` invocation on [`MockRealtimeProvider`].
@@ -419,7 +419,7 @@ impl RealtimeProvider for MockRealtimeProvider {
         &self,
         _room: &str,
         identity: &str,
-        revoke_token_ts_ms: i64,
+        revoke_token_ts_ms: Option<i64>,
         _cancel: &CancelToken,
     ) -> Result<()> {
         let remaining_failures = self.fail_remove_attempts.load(Ordering::SeqCst);
@@ -571,6 +571,7 @@ pub(crate) fn configured_runtime_config(server_url: &str, api_key: &str) -> Real
 pub(crate) struct UnitHarness {
     pub(crate) manager: Arc<RealtimeManager>,
     pub(crate) provider: Arc<MockRealtimeProvider>,
+    pub(crate) state: Arc<MockStateBackend>,
     pub(crate) clock: Arc<MockClock>,
     pub(crate) signals: Arc<RecordingSignalSink>,
 }
@@ -613,6 +614,7 @@ impl UnitHarness {
         Self {
             manager,
             provider: primary,
+            state,
             clock,
             signals,
         }

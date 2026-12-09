@@ -285,35 +285,8 @@ impl ChatSession {
                 }
             }
             SlashCommand::Attach { path, caption } => {
-                if path.as_os_str().is_empty() {
-                    println!(
-                        "{}",
-                        warning_badge("Usage: /attach <path> [caption]", self.mode)
-                    );
-                } else {
-                    match upload_attachment(&self.target.client, &path).await {
-                        Ok((blob_part, receipt)) => {
-                            println!(
-                                "{}",
-                                muted(
-                                    &format!(
-                                        "Uploaded {} ({}, {})",
-                                        receipt.name.as_deref().unwrap_or("file"),
-                                        receipt.mime,
-                                        format_bytes(receipt.size_bytes)
-                                    ),
-                                    self.mode,
-                                )
-                            );
-                            let mut parts = vec![blob_part];
-                            if let Some(text) = caption {
-                                parts.push(Part::text(text));
-                            }
-                            self.send_parts(parts, Priority::High).await;
-                            return true;
-                        }
-                        Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
-                    }
+                if self.handle_attach_slash(&path, caption).await {
+                    return true;
                 }
             }
             SlashCommand::Bots => match self.target.client.bots().roster().await {
@@ -342,6 +315,9 @@ impl ChatSession {
                 Ok(summary) => println!("{}", render_usage_summary_string(&summary, self.mode)),
                 Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
             },
+            SlashCommand::Context => self.handle_context_slash().await,
+            SlashCommand::Compact(instructions) => self.handle_compact_slash(instructions).await,
+            SlashCommand::Surface => self.handle_surface_slash().await,
             SlashCommand::Unknown(token) => {
                 println!(
                     "{}",
@@ -354,6 +330,94 @@ impl ChatSession {
         }
         self.io.request_next_prompt().await;
         true
+    }
+
+    async fn handle_attach_slash(
+        &mut self,
+        path: &std::path::Path,
+        caption: Option<String>,
+    ) -> bool {
+        if path.as_os_str().is_empty() {
+            println!(
+                "{}",
+                warning_badge("Usage: /attach <path> [caption]", self.mode)
+            );
+            return false;
+        }
+        match upload_attachment(&self.target.client, path).await {
+            Ok((blob_part, receipt)) => {
+                println!(
+                    "{}",
+                    muted(
+                        &format!(
+                            "Uploaded {} ({}, {})",
+                            receipt.name.as_deref().unwrap_or("file"),
+                            receipt.mime,
+                            format_bytes(receipt.size_bytes)
+                        ),
+                        self.mode,
+                    )
+                );
+                let mut parts = vec![blob_part];
+                if let Some(text) = caption {
+                    parts.push(Part::text(text));
+                }
+                self.send_parts(parts, Priority::High).await;
+                true
+            }
+            Err(err) => {
+                println!("{}", error_badge(&err.to_string(), self.mode));
+                false
+            }
+        }
+    }
+
+    async fn handle_context_slash(&self) {
+        match self
+            .target
+            .client
+            .timeline()
+            .context("foreground", false)
+            .await
+        {
+            Ok(snap) => println!(
+                "{}",
+                crate::cli::ui::render_timeline_context_string(&snap, self.mode)
+            ),
+            Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+        }
+    }
+
+    async fn handle_compact_slash(&self, instructions: Option<String>) {
+        println!("{}", muted("Compacting Foreground context...", self.mode));
+        let req = sdk::TimelineCompactRequest {
+            timeline: "foreground".to_owned(),
+            keep_recent: None,
+            instructions,
+        };
+        match self.target.client.timeline().compact(&req).await {
+            Ok(receipt) => println!(
+                "{}",
+                crate::cli::ui::render_timeline_compact_string(&receipt, self.mode)
+            ),
+            Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+        }
+    }
+
+    async fn handle_surface_slash(&self) {
+        match self
+            .target
+            .client
+            .timeline()
+            .surface("foreground", false)
+            .await
+        {
+            Ok(snap) => println!(
+                "{}",
+                crate::cli::ui::render_timeline_surface_string(&snap, self.mode)
+            ),
+            Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+        }
     }
 
     async fn send_parts(&mut self, parts: Vec<Part>, priority: Priority) {

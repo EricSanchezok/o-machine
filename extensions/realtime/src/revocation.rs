@@ -25,9 +25,8 @@ use tracing::{debug, info, warn};
 
 use crate::config::MAX_TOKEN_TTL_SECS;
 use crate::contract::{
-    RealtimeError, RealtimeEvictionReason, RealtimeFloorChangedSignal,
-    RealtimeParticipantEvictedSignal, RealtimeSessionStatus, Result, SIGNAL_FLOOR_CHANGED,
-    SIGNAL_PARTICIPANT_EVICTED,
+    RealtimeError, RealtimeEvictionReason, RealtimeParticipantEvictedSignal, RealtimeSessionRecord,
+    RealtimeSessionStatus, Result, SIGNAL_FLOOR_CHANGED, SIGNAL_PARTICIPANT_EVICTED,
 };
 use crate::floor::FloorController;
 use crate::provider::RealtimeProvider;
@@ -212,12 +211,7 @@ impl RevocationCoordinator {
             .release_if_held_by(provider.as_ref(), session_id, &identities, cancel)
             .await
         {
-            let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
-                session_id: transition.session_id,
-                room: transition.room,
-                floor: transition.floor,
-            })
-            .unwrap_or_default();
+            let payload = serde_json::to_value(transition.to_signal()).unwrap_or_default();
             if let Err(err) = self.signals.emit(SIGNAL_FLOOR_CHANGED, payload).await {
                 warn!(
                     session_id = %session_id,
@@ -258,8 +252,7 @@ impl RevocationCoordinator {
             let retried = self
                 .evict_one_identity(
                     &provider,
-                    session_id,
-                    &session.room,
+                    &session,
                     source_id,
                     &identity,
                     revoke_token_ts_ms,
@@ -274,12 +267,10 @@ impl RevocationCoordinator {
         Ok((evicted, scheduled_retries))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn evict_one_identity(
         &self,
         provider: &Arc<dyn RealtimeProvider>,
-        session_id: &str,
-        room: &str,
+        session: &RealtimeSessionRecord,
         source_id: &SourceId,
         identity: &str,
         revoke_token_ts_ms: i64,
@@ -287,7 +278,7 @@ impl RevocationCoordinator {
     ) -> Result<bool> {
         let mut retried = false;
         match provider
-            .remove_participant(room, identity, revoke_token_ts_ms, cancel)
+            .remove_participant(&session.room, identity, Some(revoke_token_ts_ms), cancel)
             .await
         {
             Ok(()) => {}
@@ -298,15 +289,15 @@ impl RevocationCoordinator {
             }
             Err(err) => {
                 warn!(
-                    session_id = %session_id,
-                    room = %room,
+                    session_id = %session.session_id,
+                    room = %session.room,
                     participant = %identity,
                     error = %err,
                     "initial SFU remove_participant failed; scheduling bounded retry"
                 );
                 self.spawn_retry(
                     Arc::clone(provider),
-                    room.to_owned(),
+                    session.room.clone(),
                     identity.to_owned(),
                     revoke_token_ts_ms,
                 )
@@ -316,8 +307,11 @@ impl RevocationCoordinator {
         }
 
         let payload = serde_json::to_value(&RealtimeParticipantEvictedSignal {
-            session_id: session_id.to_owned(),
-            room: room.to_owned(),
+            session_id: session.session_id.clone(),
+            room: session.room.clone(),
+            kind: session.kind,
+            resource_key: session.resource_key.clone(),
+            metadata: session.metadata.clone(),
             source_id: source_id.clone(),
             participant_identity: identity.to_owned(),
             reason: RealtimeEvictionReason::TokenRevoked,
@@ -325,7 +319,7 @@ impl RevocationCoordinator {
         .unwrap_or_default();
         if let Err(err) = self.signals.emit(SIGNAL_PARTICIPANT_EVICTED, payload).await {
             warn!(
-                session_id = %session_id,
+                session_id = %session.session_id,
                 error = %err,
                 "failed to emit realtime.participant.evicted signal"
             );
@@ -352,7 +346,7 @@ impl RevocationCoordinator {
                     return;
                 }
                 match provider
-                    .remove_participant(&room, &identity, revoke_token_ts_ms, &shutdown)
+                    .remove_participant(&room, &identity, Some(revoke_token_ts_ms), &shutdown)
                     .await
                 {
                     Ok(()) => {

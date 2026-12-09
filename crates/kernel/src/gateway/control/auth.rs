@@ -25,6 +25,12 @@ pub(super) async fn dispatch(
     payload: Value,
 ) -> Result<Value> {
     match op {
+        "token.whoami" => {
+            let whoami = gw.whoami(caller);
+            serde_json::to_value(&whoami).map_err(|e| {
+                KernelError::InvalidArgument(format!("serialize token.whoami failed: {e}"))
+            })
+        }
         "token.list" => Ok(json!({ "tokens": gw.list_token_summaries() })),
         "token.create" => handle_token_create(gw, caller, payload).await,
         "token.rotate" => handle_token_rotate(gw, caller, payload).await,

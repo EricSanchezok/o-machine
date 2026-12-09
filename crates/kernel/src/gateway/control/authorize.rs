@@ -18,6 +18,7 @@ pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {
     matches!(
         op,
         "status"
+            | "token.whoami"
             | "model.list"
             | "capability.list"
             | "control.list"
@@ -39,106 +40,63 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
     };
     let ext_id = &perms.extension_id;
 
-    if is_public_readonly_control_op(op) {
+    if is_public_readonly_control_op(op) || op == "ext.config.self" {
         return Ok(());
     }
 
-    match op {
-        "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" | "blob.head" => {
-            require_syscall(
-                perms.allows_syscall(SyscallScope::Storage),
-                ext_id,
-                SyscallScope::Storage,
-                op,
-            )
-        }
-        "timeline.submit" | "timeline.cancel" => require_syscall(
-            perms.allows_syscall(SyscallScope::TimelineSubmit),
-            ext_id,
-            SyscallScope::TimelineSubmit,
-            op,
-        ),
-        // `event.list` is allowed with `TimelineRead` (all timelines) OR `BotControl` (enforced
-        // in `timeline::handle_event_list` strictly for extension-owned `bot:<own_id>` timelines).
-        "event.list" => require_syscall(
-            perms.allows_syscall(SyscallScope::TimelineRead)
-                || perms.allows_syscall(SyscallScope::BotControl),
-            ext_id,
-            SyscallScope::TimelineRead,
-            op,
-        ),
-        "event.append" => require_syscall(
-            perms.allows_syscall(SyscallScope::TimelineAppend),
-            ext_id,
-            SyscallScope::TimelineAppend,
-            op,
-        ),
-        "bot.roster" | "bot.get" | "bot.query" => require_syscall(
-            perms.allows_syscall(SyscallScope::BotControl)
-                || perms.allows_syscall(SyscallScope::TimelineRead),
-            ext_id,
-            SyscallScope::BotControl,
-            op,
-        ),
-        "bot.spawn" | "bot.patch" | "bot.talk" | "bot.stop" | "bot.close" => require_syscall(
-            perms.allows_syscall(SyscallScope::BotControl),
-            ext_id,
-            SyscallScope::BotControl,
-            op,
-        ),
-        "slot.list" | "slot.put" | "slot.delete" => require_syscall(
-            perms.allows_syscall(SyscallScope::Prompt),
-            ext_id,
-            SyscallScope::Prompt,
-            op,
-        ),
-        "inference.generate" => require_syscall(
-            perms.allows_syscall(SyscallScope::Inference),
-            ext_id,
-            SyscallScope::Inference,
-            op,
-        ),
-        "secret.get" | "secret.set" | "secret.cas" | "secret.delete" | "secret.list_keys" => {
-            require_syscall(
-                perms.allows_syscall(SyscallScope::Secrets),
-                ext_id,
-                SyscallScope::Secrets,
-                op,
-            )
-        }
-        "identity.sign" => require_syscall(
-            perms.allows_syscall(SyscallScope::IdentitySign),
-            ext_id,
-            SyscallScope::IdentitySign,
-            op,
-        ),
-        "skill.put" | "skill.delete" => require_syscall(
-            perms.allows_syscall(SyscallScope::Skills),
-            ext_id,
-            SyscallScope::Skills,
-            op,
-        ),
-        "signal.emit" => {
-            if perms.signal_emit.is_empty() {
-                Err(KernelError::Unauthorized(format!(
-                    "extension '{ext_id}' lacks 'signal_emit' permission for 'signal.emit'"
-                )))
-            } else {
-                Ok(())
-            }
-        }
-        // Any authenticated extension may read its own host-managed declarative config (`ext.config.self`);
-        // `ExtensionHost` derives the target extension strictly from `Actor::Extension { id }`.
-        "ext.config.self" => Ok(()),
-        other => {
-            if perms.allows_control_call(other) {
-                return Ok(());
-            }
-            Err(KernelError::Unauthorized(format!(
-                "extension '{ext_id}' is not authorized to invoke control operation '{other}'"
-            )))
-        }
+    if let Some((primary, fallback)) = required_syscall_for_op(op) {
+        let allowed = perms.allows_syscall(primary)
+            || fallback.is_some_and(|scope| perms.allows_syscall(scope));
+        return require_syscall(allowed, ext_id, primary, op);
     }
+
+    if op == "signal.emit" {
+        return if perms.signal_emit.is_empty() {
+            Err(KernelError::Unauthorized(format!(
+                "extension '{ext_id}' lacks 'signal_emit' permission for 'signal.emit'"
+            )))
+        } else {
+            Ok(())
+        };
+    }
+
+    if perms.allows_control_call(op) {
+        return Ok(());
+    }
+    Err(KernelError::Unauthorized(format!(
+        "extension '{ext_id}' is not authorized to invoke control operation '{op}'"
+    )))
+}
+
+fn required_syscall_for_op(op: &str) -> Option<(SyscallScope, Option<SyscallScope>)> {
+    let pair = match op {
+        "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" | "blob.head"
+        | "blob.presign" => (SyscallScope::Storage, None),
+        "timeline.submit" | "timeline.cancel" => (SyscallScope::TimelineSubmit, None),
+        // `timeline.compact`: `TimelineSubmit` for Foreground OR `BotControl` for own `bot:<id>`.
+        "timeline.compact" => (SyscallScope::TimelineSubmit, Some(SyscallScope::BotControl)),
+        "timeline.channels" => (SyscallScope::TimelineRead, None),
+        // Timeline read ops: `TimelineRead` (all) OR `BotControl` (enforced strictly for own `bot:<id>`).
+        "timeline.context" | "timeline.surface" | "event.list" | "event.get" | "event.search" => {
+            (SyscallScope::TimelineRead, Some(SyscallScope::BotControl))
+        }
+        "event.append" => (SyscallScope::TimelineAppend, None),
+        "bot.roster" | "bot.get" | "bot.query" => {
+            (SyscallScope::BotControl, Some(SyscallScope::TimelineRead))
+        }
+        "bot.spawn" | "bot.patch" | "bot.talk" | "bot.stop" | "bot.close" => {
+            (SyscallScope::BotControl, None)
+        }
+        "slot.list" | "slot.put" | "slot.delete" => (SyscallScope::Prompt, None),
+        "inference.generate" => (SyscallScope::Inference, None),
+        "secret.get" | "secret.set" | "secret.cas" | "secret.delete" | "secret.list_keys" => {
+            (SyscallScope::Secrets, None)
+        }
+        "identity.sign" => (SyscallScope::IdentitySign, None),
+        "skill.put" | "skill.delete" => (SyscallScope::Skills, None),
+        _ => return None,
+    };
+    Some(pair)
 }
 
 /// Validates and transparently namespaces a `StateStore` or `StaticSlot` identifier.

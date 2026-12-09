@@ -91,7 +91,7 @@ flowchart TB
 o-machine/
 ├── crates/                 # Pure Rust core libraries & feature-gated backend adapters
 │   ├── proto/              # Zero-dependency serializable contracts (id, permissions, identity, pairing, capability, policy, skill, event, hook, signal, extension, oracle, control, wire)
-│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/signal/skill <- capability <- runtime <- bot <- gateway <- foreground)
+│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/signal/skill <- capability <- runtime <- bot <- foreground <- gateway)
 │   ├── storage/            # Feature-gated persistence backends (in_memory, sqlite, fs, sqlite-fs) & AEAD FsSecretStore
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming, models.dev catalog & deterministic failover
 │   ├── gateway/            # Pure symmetric HTTP/WS transport server & low-level zero-kernel client (`WireCodec`, Data / Control / Signal / Extension)

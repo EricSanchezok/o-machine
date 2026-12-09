@@ -382,6 +382,21 @@ impl EventStore for SaturateOnceEventStore {
     ) -> kernel::Result<Vec<Event>> {
         self.inner.range(timeline, start_id, end_id, limit).await
     }
+
+    async fn search(
+        &self,
+        timeline: Timeline<'_>,
+        filter: &kernel::store::EventSearchFilter,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.search(timeline, filter).await
+    }
+
+    async fn list_channels(
+        &self,
+        limit: usize,
+    ) -> kernel::Result<Vec<kernel::store::PersistedChannelSummary>> {
+        self.inner.list_channels(limit).await
+    }
 }
 
 #[tokio::test]
@@ -623,6 +638,21 @@ impl EventStore for FailForegroundAppendStore {
         limit: usize,
     ) -> kernel::Result<Vec<Event>> {
         self.inner.range(timeline, start_id, end_id, limit).await
+    }
+
+    async fn search(
+        &self,
+        timeline: Timeline<'_>,
+        filter: &kernel::store::EventSearchFilter,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.search(timeline, filter).await
+    }
+
+    async fn list_channels(
+        &self,
+        limit: usize,
+    ) -> kernel::Result<Vec<kernel::store::PersistedChannelSummary>> {
+        self.inner.list_channels(limit).await
     }
 }
 

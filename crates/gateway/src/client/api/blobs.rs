@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Binary blob transfer (`/v1/blobs`) and garbage collection (`blob.sweep`) domain sub-client.
+//! Binary blob transfer (`/v1/blobs`), presigned tickets (`blob.presign`), and garbage collection
+//! (`blob.sweep`) domain sub-client.
 
 use bytes::Bytes;
 use proto::BlobId;
-use proto::control::BlobSweepReport;
+use proto::control::{BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport};
 use proto::event::BlobData;
 use proto::store::BlobMeta;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -168,6 +169,25 @@ impl BlobsApi<'_> {
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         Ok(result)
+    }
+
+    /// Mints a short-lived Ed25519-signed `?ticket=` download URL for `id` (`"blob.presign"`).
+    pub async fn presign(
+        &self,
+        id: &BlobId,
+        ttl_secs: Option<u64>,
+        disposition: BlobDisposition,
+    ) -> Result<BlobPresignReceipt> {
+        let req = BlobPresignRequest {
+            id: id.clone(),
+            ttl_secs,
+            disposition,
+        };
+        let body = serde_json::to_value(&req).map_err(|err| {
+            GatewayError::Codec(format!("serialize BlobPresignRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("blob.presign", body).await?;
+        decode_value("blob.presign", payload)
     }
 
     /// Sweeps expired unpinned ephemeral blobs (`"blob.sweep"`).

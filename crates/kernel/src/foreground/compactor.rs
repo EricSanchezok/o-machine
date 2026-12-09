@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Post-turn single-flight asynchronous Foreground compactor persisting cursor & summary
-//! atomically at `StateStore["kernel:foreground:compaction"]` via `compare_and_set_typed`.
+//! Single-flight Foreground compactor persisting cursor & summary atomically at
+//! `StateStore["kernel:foreground:compaction"]` via `compare_and_set_typed`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,7 @@ pub(crate) struct ForegroundCompactorInit {
     pub(crate) shutdown: CancelToken,
 }
 
-/// Non-blocking single-flight background compactor for `Timeline::Foreground`.
+/// Non-blocking single-flight background and Turn-boundary manual compactor for `Timeline::Foreground`.
 pub(crate) struct ForegroundCompactor {
     live_config: Arc<LiveConfig>,
     infer: InferCaller,
@@ -122,6 +122,7 @@ impl ForegroundCompactor {
                     &model,
                     min_recent_groups,
                     max_context_tokens,
+                    None,
                     &compactor.shutdown,
                 )
                 .await
@@ -147,8 +148,30 @@ impl ForegroundCompactor {
         max_context_tokens: usize,
         cancel: &CancelToken,
     ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
+        self.compact_manual(model, max_context_tokens, 1, None, cancel)
+            .await
+    }
+
+    /// Runs a synchronous compaction (retaining at least `min_recent_groups` recent `User` groups
+    /// and honoring optional caller focus `instructions`) after draining any in-flight background
+    /// compaction task.
+    pub(crate) async fn compact_manual(
+        &self,
+        model: &str,
+        max_context_tokens: usize,
+        min_recent_groups: usize,
+        instructions: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
         self.drain().await;
-        self.run_once(model, 1, max_context_tokens, cancel).await
+        self.run_once(
+            model,
+            min_recent_groups.max(1),
+            max_context_tokens,
+            instructions,
+            cancel,
+        )
+        .await
     }
 
     /// Awaits any in-flight background compaction task before shutdown.
@@ -168,6 +191,7 @@ impl ForegroundCompactor {
         model: &str,
         min_recent_groups: usize,
         max_context_tokens: usize,
+        instructions: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
         let current = self.load().await?;
@@ -187,6 +211,7 @@ impl ForegroundCompactor {
             prev_summary,
             &events[..cut_len],
             archive_transcript_budget(max_context_tokens),
+            instructions,
         );
         let raw_summary = self
             .infer

@@ -39,8 +39,13 @@ pub use cancel::{CancelGuard, CancelToken};
 pub use capability::AgentExposure;
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use control::{
-    BotTalkReceipt, ControlActionSpec, ControlServiceSpec, ControlServiceSummary,
-    EventAppendReceipt, EventAppendRequest, EventAppendRole,
+    BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BotTalkReceipt, ChannelLedgerSummary,
+    ControlActionSpec, ControlListRequest, ControlListScope, ControlServiceSpec,
+    ControlServiceSummary, DEFAULT_BLOB_PRESIGN_TTL_SECS, DoctorCheck, DoctorReport, DoctorStatus,
+    EventAppendReceipt, EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse,
+    EventSearchPage, EventSearchRequest, MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS,
+    SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest,
+    TimelineContextSnapshot, TimelineSurfaceSnapshot, TokenWhoami,
 };
 pub use event::{CapabilityOutput, Priority, StreamFrame};
 pub use extension::{
@@ -59,9 +64,10 @@ pub use extension::{
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use oracle::{ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
 pub use permissions::{
-    CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
-    MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,
-    TokenSummary, UpcallKind, is_valid_control_interface, resolve_extension_control_namespace,
+    CreateTokenRequest, CreatedToken, ExtensionPermissions, HOST_CONTROL_NAMESPACE,
+    MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken,
+    SyscallScope, TokenPolicy, TokenSummary, UpcallKind, is_valid_control_interface,
+    resolve_extension_control_namespace,
 };
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,

@@ -256,17 +256,36 @@ impl SessionStore {
         self.scan_sessions_with_prefix(HISTORY_KEY_PREFIX).await
     }
 
-    /// Lists active/draining sessions and, when `include_closed` is `true`, merges `history:`.
+    /// Lists active/draining sessions and, when `include_closed` is `true`, merges `history:`
+    /// while deduplicating by `session_id` (preferring closed/newer copies if a session is
+    /// archived concurrently mid-scan).
     pub(crate) async fn list_sessions(
         &self,
         include_closed: bool,
     ) -> Result<Vec<RealtimeSessionRecord>> {
-        let mut sessions = self.list_active_sessions().await?;
-        if include_closed {
-            let mut closed = self.list_closed_sessions().await?;
-            sessions.append(&mut closed);
-            sort_sessions_newest_first(&mut sessions);
+        let active = self.list_active_sessions().await?;
+        if !include_closed {
+            return Ok(active);
         }
+        let closed = self.list_closed_sessions().await?;
+        let mut merged: BTreeMap<String, RealtimeSessionRecord> = BTreeMap::new();
+        for rec in active {
+            merged.insert(rec.session_id.clone(), rec);
+        }
+        for rec in closed {
+            merged
+                .entry(rec.session_id.clone())
+                .and_modify(|existing| {
+                    if rec.status == RealtimeSessionStatus::Closed
+                        || rec.updated_at_ms >= existing.updated_at_ms
+                    {
+                        *existing = rec.clone();
+                    }
+                })
+                .or_insert(rec);
+        }
+        let mut sessions: Vec<RealtimeSessionRecord> = merged.into_values().collect();
+        sort_sessions_newest_first(&mut sessions);
         Ok(sessions)
     }
 

@@ -20,7 +20,8 @@ use crate::capability::CapabilityRegistry;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{KernelError, Result};
 use crate::foreground::{
-    ForegroundCompactor, ForegroundCompactorInit, ForegroundDriver, ForegroundDriverInit,
+    ForegroundCompactor, ForegroundCompactorInit, ForegroundDataPlane, ForegroundDriver,
+    ForegroundDriverInit,
 };
 use crate::gateway::{Gateway, GatewayInit};
 use crate::hook::HookRegistry;
@@ -263,6 +264,15 @@ impl Kernel {
         let core = CoreRegistries::new(&config, &deps, &clock);
         let live_config = Arc::new(LiveConfig::new(config.into_live_snapshot()));
         let shutdown = CancelToken::new();
+        let foreground_compactor = Arc::new(ForegroundCompactor::new(ForegroundCompactorInit {
+            live_config: Arc::clone(&live_config),
+            infer: core.infer.clone(),
+            events: Arc::clone(&deps.events),
+            state: Arc::clone(&deps.state),
+            telemetry: Arc::clone(&deps.telemetry),
+            clock: Arc::clone(&clock),
+            shutdown: shutdown.clone(),
+        }));
 
         let (bots, gateway) = assemble_bots_and_gateway(BotsGatewayAssembly {
             max_concurrent_bots,
@@ -270,6 +280,7 @@ impl Kernel {
             max_sync_batch,
             live_config: &live_config,
             core: &core,
+            foreground_compactor: &foreground_compactor,
             clock: &clock,
             events: &deps.events,
             state: &deps.state,
@@ -293,6 +304,7 @@ impl Kernel {
         let foreground = assemble_foreground_driver(ForegroundAssembly {
             live_config: &live_config,
             core: &core,
+            compactor: foreground_compactor,
             gateway: &gateway,
             bots: &bots,
             events: deps.events,
@@ -743,6 +755,7 @@ struct BotsGatewayAssembly<'a> {
     max_sync_batch: usize,
     live_config: &'a Arc<LiveConfig>,
     core: &'a CoreRegistries,
+    foreground_compactor: &'a Arc<ForegroundCompactor>,
     clock: &'a Arc<dyn Clock>,
     events: &'a Arc<dyn EventStore>,
     state: &'a Arc<dyn StateStore>,
@@ -791,6 +804,7 @@ fn assemble_bots_and_gateway(params: BotsGatewayAssembly<'_>) -> (Arc<BotPool>, 
         bots: Arc::clone(&bots),
         foreground_inbox: Arc::clone(&params.core.foreground_inbox),
         foreground_tape_lock: Arc::clone(&params.core.foreground_tape_lock),
+        foreground_compactor: Arc::clone(params.foreground_compactor),
         session_stream_capacity: params.session_stream_capacity,
         max_sync_batch: params.max_sync_batch,
         live_config: Arc::clone(params.live_config),
@@ -801,6 +815,7 @@ fn assemble_bots_and_gateway(params: BotsGatewayAssembly<'_>) -> (Arc<BotPool>, 
 struct ForegroundAssembly<'a> {
     live_config: &'a Arc<LiveConfig>,
     core: &'a CoreRegistries,
+    compactor: Arc<ForegroundCompactor>,
     gateway: &'a Arc<Gateway>,
     bots: &'a Arc<BotPool>,
     events: Arc<dyn EventStore>,
@@ -813,24 +828,14 @@ struct ForegroundAssembly<'a> {
 }
 
 fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDriver {
-    let compactor = Arc::new(ForegroundCompactor::new(ForegroundCompactorInit {
-        live_config: Arc::clone(params.live_config),
-        infer: params.core.infer.clone(),
-        events: Arc::clone(&params.events),
-        state: Arc::clone(&params.state),
-        telemetry: Arc::clone(params.telemetry),
-        clock: Arc::clone(params.clock),
-        shutdown: params.shutdown.clone(),
-    }));
-
     ForegroundDriver::new(ForegroundDriverInit {
         live_config: Arc::clone(params.live_config),
         hooks: Arc::clone(&params.core.hooks),
         signals: Arc::clone(&params.core.signals),
         inbox: Arc::clone(&params.core.foreground_inbox),
         tape_lock: Arc::clone(&params.core.foreground_tape_lock),
-        compactor,
-        gateway: Arc::clone(params.gateway),
+        compactor: params.compactor,
+        data_plane: Arc::clone(params.gateway) as Arc<dyn ForegroundDataPlane>,
         bots: Arc::clone(params.bots),
         capabilities: Arc::clone(&params.core.capabilities),
         skills: Arc::clone(&params.core.skills),

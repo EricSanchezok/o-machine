@@ -13,7 +13,8 @@ use host::theme::{
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 use proto::pairing::PairingTicketSummary;
 use proto::permissions::{ExtensionPermissions, TokenSummary};
-use sdk::{CreatedPairingTicket, CreatedToken, RotatedToken};
+use proto::time::format_utc_rfc3339;
+use sdk::{CreatedPairingTicket, CreatedToken, RotatedToken, TokenWhoami};
 
 use crate::env::{detect_color_mode, detect_terminal_graphics};
 use crate::store::{MachineProfile, MachinesConfig};
@@ -319,6 +320,53 @@ pub fn print_rotated_token_card(rotated: &RotatedToken, local_profile_updated: O
         );
         println!("  {}", accent(&rotated.token, mode));
     }
+}
+
+/// Prints redacted caller identity and permission card (`om token whoami`).
+pub fn print_token_whoami_card(whoami: &TokenWhoami) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Token Identity (whoami)", mode));
+    let mut rows = vec![
+        ("Token ID", whoami.token_id.clone()),
+        ("Source ID", whoami.source_id.to_string()),
+        (
+            "Label",
+            whoami.label.clone().unwrap_or_else(|| "-".to_owned()),
+        ),
+        ("Planes", whoami.planes.to_string()),
+        (
+            "Machine ID",
+            whoami
+                .machine_id
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string),
+        ),
+        (
+            "Created",
+            whoami
+                .created_at
+                .map_or_else(|| "-".to_owned(), format_utc_rfc3339),
+        ),
+        (
+            "Expires",
+            whoami
+                .expires_at
+                .map_or_else(|| "never".to_owned(), format_utc_rfc3339),
+        ),
+    ];
+    if let Some(ext) = &whoami.extension {
+        let syscalls: Vec<&str> = ext.syscalls.iter().map(|s| s.as_str()).collect();
+        rows.push(("Extension ID", ext.extension_id.to_string()));
+        rows.push((
+            "Syscalls",
+            if syscalls.is_empty() {
+                "-".to_owned()
+            } else {
+                syscalls.join(", ")
+            },
+        ));
+    }
+    println!("{}", render_kv_table(&rows, mode));
 }
 
 fn format_extension_scope(perms: &ExtensionPermissions) -> String {

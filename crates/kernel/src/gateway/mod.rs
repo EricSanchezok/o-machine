@@ -18,8 +18,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use proto::control::{
-    ControlActionSpec, ControlServiceSpec, ControlServiceSummary, MAX_CONTROL_ACTIONS_PER_SERVICE,
-    MAX_CONTROL_DESCRIPTION_BYTES, MAX_CONTROL_SCHEMA_BYTES, MAX_CONTROL_SERVICES_PER_EXTENSION,
+    ControlActionSpec, ControlListScope, ControlServiceSpec, ControlServiceSummary,
+    MAX_CONTROL_ACTIONS_PER_SERVICE, MAX_CONTROL_DESCRIPTION_BYTES, MAX_CONTROL_SCHEMA_BYTES,
+    MAX_CONTROL_SERVICES_PER_EXTENSION,
 };
 use proto::event::BlobData;
 use proto::permissions::{is_valid_control_action, is_valid_control_interface};
@@ -33,6 +34,7 @@ use crate::cancel::CancelToken;
 use crate::capability::CapabilityRegistry;
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
+use crate::foreground::ForegroundCompactor;
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
 use crate::gateway::control::{
     ExtensionInferenceLimiter, SignalCausalTracker, SignalEmitLimiter, dispatch_control_op,
@@ -44,6 +46,7 @@ use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KE
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
 use crate::gateway::signal::SignalCatalog;
 use crate::hook::HookRegistry;
+use crate::identity::SigningKeySecret;
 use crate::oracle::{InferCaller, Oracle};
 use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
@@ -62,8 +65,6 @@ pub use extension::{ExtensionFrameAction, ExtensionSession, ExtensionSupervisor}
 pub use identity::IdentitySink;
 pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
 pub use signal::SignalSession;
-
-pub(crate) use data::pending_channel_key;
 
 /// Canonical `StateStore` key persisting runtime configuration & static slot overrides layered on
 /// top of boot defaults across daemon restarts.
@@ -86,6 +87,7 @@ pub(crate) struct GatewayInit {
     pub(crate) bots: Arc<BotPool>,
     pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) foreground_tape_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) foreground_compactor: Arc<ForegroundCompactor>,
     pub(crate) session_stream_capacity: usize,
     pub(crate) max_sync_batch: usize,
     pub(crate) live_config: Arc<LiveConfig>,
@@ -94,6 +96,7 @@ pub(crate) struct GatewayInit {
 struct ControlServiceEntry {
     handler: Arc<dyn ControlNamespace>,
     owner_node: Option<(SourceId, u64)>,
+    is_host: bool,
     interface: Option<String>,
     description: Option<String>,
     actions: Vec<ControlActionSpec>,
@@ -117,9 +120,11 @@ pub struct Gateway {
     bots: Arc<BotPool>,
     foreground_inbox: Arc<PriorityInbox>,
     foreground_tape_lock: Arc<tokio::sync::Mutex<()>>,
+    foreground_compactor: Arc<ForegroundCompactor>,
     tokens: TokenStore,
     pairings: PairingStore,
     identity: RwLock<Option<LiveIdentity>>,
+    fallback_ticket_key: SigningKeySecret,
     identity_sink: RwLock<Option<Arc<dyn IdentitySink>>>,
     control_services: RwLock<HashMap<String, ControlServiceEntry>>,
     signal_catalog: SignalCatalog,
@@ -178,9 +183,11 @@ impl Gateway {
             bots: init.bots,
             foreground_inbox: init.foreground_inbox,
             foreground_tape_lock: init.foreground_tape_lock,
+            foreground_compactor: init.foreground_compactor,
             tokens: TokenStore::new(),
             pairings: PairingStore::new(),
             identity: RwLock::new(None),
+            fallback_ticket_key: SigningKeySecret::generate(),
             identity_sink: RwLock::new(None),
             control_services: RwLock::new(HashMap::new()),
             signal_catalog: SignalCatalog::default(),
@@ -642,6 +649,7 @@ impl Gateway {
                 ControlServiceEntry {
                     handler,
                     owner_node,
+                    is_host: allow_reserved,
                     interface: normalize_opt_desc(spec.interface),
                     description: normalize_opt_desc(spec.description),
                     actions: spec.actions,
@@ -666,8 +674,11 @@ impl Gateway {
         removed
     }
 
-    /// Lists all online Control Plane services with declared actions and JSON Schemas
-    /// (`"status"` and `"control.list"`), sorted deterministically by namespace.
+    /// Lists all mounted runtime Control Plane services (`"status"` payload), sorted by namespace.
+    ///
+    /// Keeps high-frequency `status` polling lean (host services + live extensions + `ext`);
+    /// use [`Self::list_control_services_filtered`] (wired to `"control.list"`) for full reflection
+    /// including built-in kernel Control Plane namespaces and JSON `input_schema`s.
     #[must_use]
     pub fn list_control_services(&self) -> Vec<ControlServiceSummary> {
         let mut out: Vec<ControlServiceSummary> = self
@@ -684,6 +695,49 @@ impl Gateway {
             })
             .collect();
         out.push(control::ext::ext_control_service_summary());
+        out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        out
+    }
+
+    /// Lists self-describing Control Plane services filtered by `scope` and optional `namespace`
+    /// (`"control.list"`), sorted deterministically by namespace.
+    #[must_use]
+    pub fn list_control_services_filtered(
+        &self,
+        scope: ControlListScope,
+        namespace: Option<&str>,
+    ) -> Vec<ControlServiceSummary> {
+        let target_ns = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let mut out: Vec<ControlServiceSummary> = Vec::new();
+        if matches!(scope, ControlListScope::All | ControlListScope::Kernel) {
+            out.extend(control::catalog::builtin_kernel_control_services());
+            out.push(control::ext::ext_control_service_summary());
+        }
+        {
+            let map = self
+                .control_services
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (ns, entry) in map.iter() {
+                let include = match scope {
+                    ControlListScope::All => true,
+                    ControlListScope::Kernel => entry.is_host,
+                    ControlListScope::Extensions => !entry.is_host,
+                };
+                if include {
+                    out.push(ControlServiceSummary {
+                        namespace: ns.clone(),
+                        interface: entry.interface.clone(),
+                        owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
+                        description: entry.description.clone(),
+                        actions: entry.actions.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(ns) = target_ns {
+            out.retain(|svc| svc.namespace == ns);
+        }
         out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
         out
     }
@@ -851,6 +905,7 @@ impl Gateway {
                     ControlServiceEntry {
                         handler,
                         owner_node: Some((source_id.clone(), epoch)),
+                        is_host: false,
                         interface: normalize_opt_desc(spec.interface),
                         description: normalize_opt_desc(spec.description),
                         actions: spec.actions,

@@ -8,11 +8,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{CapabilityGroupSummary, CapabilitySpec, GroupClaim};
+use crate::actor::Actor;
+use crate::capability::{AgentExposure, CapabilityGroupSummary, CapabilitySpec, GroupClaim};
 use crate::event::{Event, Part, Priority, Source};
-use crate::id::{BotId, SourceId};
+use crate::hook::HookMeta;
+use crate::id::{BlobId, BotId, MachineId, SourceId};
 use crate::oracle::{ModelSpec, ReasoningEffort};
+use crate::permissions::{ExtensionPermissions, PlaneAccess};
 use crate::policy::BotPolicy;
+use crate::skill::SkillSummary;
 use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
 use crate::{Map, Value};
@@ -315,6 +319,348 @@ pub struct EventAppendReceipt {
     pub source_id: SourceId,
     /// `true` when newly created, `false` when deduplicated via `idempotency_key`.
     pub created: bool,
+}
+
+/// Redacted self-introspection metadata returned by Control Plane `"token.whoami"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenWhoami {
+    /// Stable token identifier (`tok_*`, `dev_*`, or `mem:*`).
+    pub token_id: String,
+    /// Authoritative [`SourceId`] bound to this bearer token.
+    pub source_id: SourceId,
+    /// Optional human-readable device or service label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Granted plane access mask (`data`, `control`, `extension`).
+    pub planes: PlaneAccess,
+    /// Optional least-privilege extension permission set (`None` = operator Control token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
+    /// Optional Unix-ms creation timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    /// Optional Unix-ms expiration timestamp (`None` = non-expiring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Connected server's immutable cryptographic [`MachineId`], if installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<MachineId>,
+}
+
+/// Filter scope accepted by Control Plane `"control.list"`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlListScope {
+    /// Every callable Control Plane service (kernel built-ins, host services, and extensions).
+    #[default]
+    All,
+    /// Built-in kernel and host daemon namespaces (including native `ext`, `oracle`, and `host`).
+    Kernel,
+    /// Mounted extension Control Plane services only (excluding kernel built-ins and host services).
+    Extensions,
+}
+
+/// Optional filter payload accepted by Control Plane `"control.list"`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlListRequest {
+    /// Optional service visibility scope (defaults to [`ControlListScope::All`]).
+    #[serde(default)]
+    pub scope: ControlListScope,
+    /// Optional exact Control Plane namespace filter (e.g. `"bot"`, `"workspace"`, `"oracle"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// Default TTL in seconds for stateless presigned blob URL tickets (`60s`).
+pub const DEFAULT_BLOB_PRESIGN_TTL_SECS: u64 = 60;
+
+/// Minimum permitted TTL in seconds for stateless presigned blob URL tickets (`1s`).
+pub const MIN_BLOB_PRESIGN_TTL_SECS: u64 = 1;
+
+/// Maximum permitted TTL in seconds for stateless presigned blob URL tickets (`300s`).
+pub const MAX_BLOB_PRESIGN_TTL_SECS: u64 = 300;
+
+/// Browser response disposition requested for a presigned blob download ticket.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobDisposition {
+    /// Serve inline (default for `<img>`, `<video>`, `<audio>`, PDF preview).
+    #[default]
+    Inline,
+    /// Instruct browsers to trigger a file save dialog (`Content-Disposition: attachment`).
+    Attachment,
+}
+
+/// Request payload for Control Plane `"blob.presign"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobPresignRequest {
+    /// Target content-addressed [`BlobId`].
+    pub id: BlobId,
+    /// Optional ticket lifetime in seconds (`1..=300`, defaults to `60`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional download disposition (`inline` or `attachment`, defaults to `inline`).
+    #[serde(default)]
+    pub disposition: BlobDisposition,
+}
+
+/// Signed short-lived download ticket receipt returned by Control Plane `"blob.presign"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobPresignReceipt {
+    /// Target content-addressed [`BlobId`].
+    pub id: BlobId,
+    /// Relative HTTP path including `?ticket=...` ready to append to the server origin.
+    pub url_path: String,
+    /// Opaque signed query ticket value (verifiable solely for `id` while issuing token stays active).
+    pub ticket: String,
+    /// Unix-ms expiration timestamp of this ticket.
+    pub expires_at_ms: i64,
+    /// Bound download disposition (`inline` or `attachment`).
+    pub disposition: BlobDisposition,
+}
+
+/// Read-only context window occupancy and compaction state returned by `"timeline.context"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineContextSnapshot {
+    /// Canonical target timeline (`"foreground"` or `"bot:<id>"`).
+    pub timeline: String,
+    /// Effective model route/ID serving this timeline.
+    pub model: String,
+    /// Effective default reasoning effort for this timeline, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Estimated total input tokens currently assembled for the next inference turn.
+    pub estimated_tokens: u64,
+    /// Resolved model context window ceiling in tokens (`None` when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<usize>,
+    /// Rounded context window occupancy percentage (`0..=100`, `None` when `max_context_tokens` unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_pct: Option<u8>,
+    /// Number of active uncompacted events currently loaded after `compacted_through_id`.
+    pub uncompacted_events: usize,
+    /// Highest event ID already folded into `compacted_summary` (`0` = never compacted).
+    pub compacted_through_id: u64,
+    /// UTF-8 byte length of the persisted rolling compaction summary (`0` = none).
+    pub compacted_summary_bytes: usize,
+    /// Rolling compaction summary text (populated when `include_summary == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_summary: Option<String>,
+}
+
+/// Request payload for Control Plane `"timeline.compact"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineCompactRequest {
+    /// Target timeline selector (`"foreground"` or `"bot:<id>"`).
+    pub timeline: String,
+    /// Optional trailing recent turn/step groups to retain uncompressed (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_recent: Option<usize>,
+    /// Optional caller focus guidance appended to the compactor prompt (e.g. preserve decisions/paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+/// Result receipt returned by Control Plane `"timeline.compact"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineCompactReceipt {
+    /// Canonical target timeline (`"foreground"` or `"bot:<id>"`).
+    pub timeline: String,
+    /// `true` when compaction folded at least one new event; `false` when nothing eligible remained.
+    pub compacted: bool,
+    /// Estimated context tokens immediately prior to compaction.
+    pub before_tokens: u64,
+    /// Estimated context tokens immediately after compaction.
+    pub after_tokens: u64,
+    /// Updated highest compacted `Event::id`.
+    pub compacted_through_id: u64,
+    /// UTF-8 byte length of the resulting rolling compaction summary.
+    pub summary_bytes: usize,
+}
+
+/// Concise capability entry returned inside [`TimelineSurfaceSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceCapabilitySummary {
+    /// Encoded callable tool name (e.g. `"send"`, `"ext_workspace_ws__exec"`).
+    pub name: String,
+    /// Capability group name (e.g. `"kernel"`, `"ext_workspace_ws"`).
+    pub group: String,
+    /// Concise model-facing description.
+    pub description: String,
+}
+
+/// Concise static slot entry returned inside [`TimelineSurfaceSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceSlotSummary {
+    /// Stable slot identifier (e.g. `"persona"` or `"ext:memory:model"`).
+    pub slot_id: String,
+    /// Actor tier exposure (`foreground`, `bot`, or `both`).
+    pub exposure: AgentExposure,
+    /// UTF-8 byte length of slot content.
+    pub bytes: usize,
+}
+
+/// Read-only snapshot of an actor's assembled static `TurnSurface` returned by `"timeline.surface"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineSurfaceSnapshot {
+    /// Canonical target timeline (`"foreground"` or `"bot:<id>"`).
+    pub timeline: String,
+    /// Resolved kernel actor identity (`Foreground` or `Bot`).
+    pub actor: Actor,
+    /// Effective model route/ID serving this actor.
+    pub model: String,
+    /// Effective reasoning effort default, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Mounted callable capabilities visible to this actor.
+    pub capabilities: Vec<SurfaceCapabilitySummary>,
+    /// Number of mounted group instruction blocks rendered in the static system prompt.
+    pub group_instructions_count: usize,
+    /// Foreground-only delegatable Bot group claims (empty for Bots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_claims: Vec<GroupClaim>,
+    /// Skills visible to this actor after policy filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillSummary>,
+    /// Boundary hooks active for this actor after policy filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookMeta>,
+    /// Static prompt slots active for this actor after exposure and policy filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_slots: Vec<SurfaceSlotSummary>,
+    /// Foreground-only configured failover model route aliases (empty for Bots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_routes: Vec<String>,
+    /// Total UTF-8 bytes of the composed static system prompt (`Context.system`).
+    pub static_prompt_bytes: usize,
+    /// Estimated token footprint of the static system prompt (`Context.system`).
+    pub estimated_static_tokens: u64,
+    /// Optional composed static system prompt text (populated when `include_prompt == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_prompt: Option<String>,
+}
+
+/// Merged online + persisted channel ledger summary returned by Control Plane `"timeline.channels"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelLedgerSummary {
+    /// Authoritative channel [`SourceId`].
+    pub source_id: SourceId,
+    /// `true` when at least one active `WS /v1/data` session is currently connected for `source_id`.
+    pub online: bool,
+    /// Latest persisted `Event::id` on `Timeline::Channel(source_id)` (`None` if online with 0 events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_id: Option<u64>,
+    /// Unix-ms timestamp of the latest persisted event, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at_ms: Option<i64>,
+    /// Total persisted events on `Timeline::Channel(source_id)`.
+    pub event_count: u64,
+}
+
+/// Request payload for Control Plane `"event.get"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventGetRequest {
+    /// Target timeline selector (`"foreground"`, `"bot:<id>"`, or `"channel:<source_id>"`).
+    pub timeline: String,
+    /// Exact monotonic `Event::id` to fetch.
+    pub event_id: u64,
+    /// Optional symmetric neighborhood size (`0..=50`, default `0`) returning surrounding events.
+    #[serde(default)]
+    pub around: usize,
+}
+
+/// Response returned by Control Plane `"event.get"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventGetResponse {
+    /// Matching event on the requested timeline, or `None` if not present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+    /// Ascending events in `[event_id - around, event_id + around]` when `around > 0`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<Event>,
+}
+
+/// Request payload for Control Plane `"event.search"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventSearchRequest {
+    /// Target timeline selector (`"foreground"`, `"bot:<id>"`, or `"channel:<source_id>"`).
+    pub timeline: String,
+    /// Optional case-insensitive substring filter over event text, tool names, or sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Optional event kind filter (`"user"`, `"assistant"`, `"capability_result"`, `"system"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
+    /// Optional inclusive lower Unix-ms timestamp bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// Optional inclusive upper Unix-ms timestamp bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// Optional backward pagination cursor (`id < before_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<u64>,
+    /// Maximum matching events to return (`1..=200`, defaults to `50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Paginated response returned by Control Plane `"event.search"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSearchPage {
+    /// Matching immutable events in strictly ascending `Event::id` order.
+    pub events: Vec<Event>,
+    /// `true` when additional older matching events exist before `events[0].id`.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Outcome severity of a single host diagnostic check returned by `oms doctor` and `"host.doctor"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorStatus {
+    /// Check satisfied with zero warnings.
+    Pass,
+    /// Non-fatal operational or security warning.
+    Warn,
+    /// Critical integrity, permission, or configuration failure.
+    Fail,
+}
+
+/// Single diagnostic check line inside [`DoctorReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// Stable machine-readable check name (e.g. `"sqlite_database"`, `"disk_usage"`).
+    pub name: String,
+    /// Severity outcome.
+    pub status: DoctorStatus,
+    /// One-line human-readable check summary.
+    pub summary: String,
+    /// Optional extended remediation details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+/// Aggregated strictly read-only host diagnostic report returned by `oms doctor` and `"host.doctor"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// Inspected host data directory path string.
+    pub data_dir: String,
+    /// `true` iff `failed == 0`.
+    pub overall_ok: bool,
+    /// Count of `Pass` checks.
+    pub passed: usize,
+    /// Count of `Warn` checks.
+    pub warned: usize,
+    /// Count of `Fail` checks.
+    pub failed: usize,
+    /// Ordered individual diagnostic results.
+    pub checks: Vec<DoctorCheck>,
 }
 
 /// Request payload for Control Plane `"bot.spawn"`.

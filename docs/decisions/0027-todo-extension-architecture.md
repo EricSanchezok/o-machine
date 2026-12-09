@@ -1,4 +1,4 @@
-# 0026 — Standalone `extensions/todo` Architecture: Zero-Syscall Single-Bot Todo List, `set` + `update` Surface, Per-Step Notes/Refs, and Honest `Paused` Turn-End Semantics
+# 0027 — Standalone `extensions/todo` Architecture: Zero-Syscall Single-Bot Todo List, `set` + `update` Surface, Per-Step Notes/Refs, and Honest `Paused` Turn-End Semantics
 
 ## Status
 
@@ -55,6 +55,7 @@ Chosen option: **Option 1** — build `extensions/todo` (`om-ext-todo`) as a sta
 ### Negative Consequences
 
 - Does not force-intercept a Bot that forgets to call `update` on its final step (mitigated by parallel `{{tool:update}}` + `{{builtin:talk}}` guidance and honest `Paused` UI status).
+- Because `syscalls = []` intentionally omits `SyscallScope::BotControl`, `oms-ext-todo` cannot reconcile `todo_lists` against `bot.list` after a missed `SignalTopic::{Bots, Turns}` event during an extension disconnect or signal lag burst; operators can clear any orphaned row explicitly via `todo.clear` (`om todo clear <bot_id>`).
 - Multi-Bot shared task boards remain intentionally out of scope for `extensions/todo`, keeping the single-Bot UX fast and minimal.
 
 ## Pros and Cons of the Options
@@ -81,7 +82,7 @@ Chosen option: **Option 1** — build `extensions/todo` (`om-ext-todo`) as a sta
 
 ## Links
 
-- Governing spec: [0026 — First-Party Single-Bot Todo Extension (`extensions/todo`)](../specs/0026-todo-extension.md)
+- Governing spec: [0027 — First-Party Single-Bot Todo Extension (`extensions/todo`)](../specs/0027-todo-extension.md)
 - Related ADRs: [0005](0005-unified-runtime-and-bot-architecture.md), [0008](0008-extension-plane-and-hot-plug-architecture.md), [0011](0011-unified-signal-bus-and-inter-extension-pubsub.md), [0012](0012-declarative-extension-configuration-and-lifecycle.md), [0017](0017-symmetric-extension-authorization-and-external-sidecars.md), [0019](0019-semantic-capability-error-architecture.md), [0021](0021-core-primitives-labels-ext-directory-and-reasoning.md), [0022](0022-dynamic-capability-linking-and-surface-driven-prompts.md), [0023](0023-agent-native-tool-surface-and-output-projections.md)
 - External design references:
   - Anthropic, *Effective context engineering for AI agents* — https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents

@@ -104,6 +104,7 @@ axum.workspace = true
 gateway = { workspace = true, features = ["server"] }
 host = { workspace = true, features = ["bundle"] }
 kernel.workspace = true
+om-ext-realtime = { path = "../realtime", default-features = false, features = ["host", "client"] }
 storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }

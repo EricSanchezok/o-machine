@@ -4,7 +4,7 @@
 
 //! Top-level [`RealtimeManager`] implementing [`sdk::ExtensionHandler`] across:
 //! - Upcall #4 (`Signal`): least-privilege `SignalTopic::Auth` (`Signal::TokenRevoked` eviction)
-//! - Upcall #5 (`Control`): 18 live `realtime.*` Control Plane RPCs
+//! - Upcall #5 (`Control`): 19 live `realtime.*` Control Plane RPCs
 //! - Declarative `[config]` hot reload via `on_config_changed` (atomic provider swap + cluster drain)
 //! - Startup and periodic `machine_id`-scoped `ListRooms` reconciliation.
 
@@ -36,30 +36,35 @@ use crate::contract::{
     ATTR_ACTOR_KIND, ATTR_ROLE, ATTR_SESSION_ID, ATTR_SOURCE_ID, CLOCK_SKEW_WARN_THRESHOLD_MS,
     CONTROL_DISPATCH_CREATE, CONTROL_DISPATCH_DELETE, CONTROL_DISPATCH_LIST, CONTROL_FLOOR_ACQUIRE,
     CONTROL_FLOOR_RELEASE, CONTROL_FLOOR_RENEW, CONTROL_PARTICIPANT_KICK, CONTROL_SESSION_CLOSE,
-    CONTROL_SESSION_GET, CONTROL_SESSION_JOIN, CONTROL_SESSION_LIST, CONTROL_SESSION_OPEN,
-    CONTROL_SESSION_REFRESH_TOKEN, CONTROL_SESSION_SEND_DATA, CONTROL_SESSION_UPDATE,
-    CONTROL_STATUS, CONTROL_TEST_CONFIG, CONTROL_TRACK_MUTE, MAX_APP_METADATA_BYTES,
-    MAX_LOSSY_DATA_BYTES, MAX_RELIABLE_DATA_BYTES, MAX_TITLE_BYTES, REALTIME_CONTROL_NAMESPACE,
+    CONTROL_SESSION_GET, CONTROL_SESSION_JOIN, CONTROL_SESSION_LEAVE, CONTROL_SESSION_LIST,
+    CONTROL_SESSION_OPEN, CONTROL_SESSION_REFRESH_TOKEN, CONTROL_SESSION_SEND_DATA,
+    CONTROL_SESSION_UPDATE, CONTROL_STATUS, CONTROL_TEST_CONFIG, CONTROL_TRACK_MUTE,
+    DEFAULT_SESSION_LIST_LIMIT, MAX_APP_METADATA_BYTES, MAX_LOSSY_DATA_BYTES,
+    MAX_RELIABLE_DATA_BYTES, MAX_SESSION_LIST_LIMIT, MAX_TITLE_BYTES, REALTIME_CONTROL_NAMESPACE,
     ROOM_NAME_PREFIX, RealtimeCloseReason, RealtimeConfigTestReport, RealtimeDataChannelHints,
     RealtimeDataDelivery, RealtimeDispatchCreateRequest, RealtimeDispatchCreateResponse,
     RealtimeDispatchDeleteRequest, RealtimeDispatchDeleteResponse, RealtimeDispatchListRequest,
     RealtimeDispatchListResponse, RealtimeError, RealtimeEvictionReason,
-    RealtimeFloorAcquireRequest, RealtimeFloorChangedSignal, RealtimeFloorLease,
-    RealtimeFloorReleaseRequest, RealtimeFloorRenewRequest, RealtimeFloorResponse,
-    RealtimeFloorState, RealtimeIfExistsPolicy, RealtimeJoinOffer, RealtimeJoinRole,
-    RealtimeParticipantEvictedSignal, RealtimeParticipantKickRequest,
-    RealtimeParticipantKickResponse, RealtimeSessionCloseRequest, RealtimeSessionCloseResponse,
-    RealtimeSessionClosedSignal, RealtimeSessionGetRequest, RealtimeSessionGetResponse,
-    RealtimeSessionJoinRequest, RealtimeSessionListRequest, RealtimeSessionListResponse,
+    RealtimeFloorAcquireRequest, RealtimeFloorLease, RealtimeFloorReleaseRequest,
+    RealtimeFloorRenewRequest, RealtimeFloorResponse, RealtimeFloorState, RealtimeIfExistsPolicy,
+    RealtimeJoinOffer, RealtimeJoinRole, RealtimeParticipantEvictedSignal,
+    RealtimeParticipantKickRequest, RealtimeParticipantKickResponse, RealtimeSessionCloseRequest,
+    RealtimeSessionCloseResponse, RealtimeSessionClosedSignal, RealtimeSessionGetRequest,
+    RealtimeSessionGetResponse, RealtimeSessionJoinRequest, RealtimeSessionLeaveRequest,
+    RealtimeSessionLeaveResponse, RealtimeSessionListRequest, RealtimeSessionListResponse,
     RealtimeSessionOpenRequest, RealtimeSessionOpenResponse, RealtimeSessionOpenedSignal,
     RealtimeSessionRecord, RealtimeSessionRefreshTokenRequest, RealtimeSessionSendDataRequest,
     RealtimeSessionSendDataResponse, RealtimeSessionStatus, RealtimeSessionUpdateRequest,
-    RealtimeSessionUpdateResponse, RealtimeStatusReport, RealtimeTrackMuteRequest,
-    RealtimeTrackMuteResponse, RealtimeTrackedJoin, Result, SIGNAL_FLOOR_CHANGED,
-    SIGNAL_PARTICIPANT_EVICTED, SIGNAL_SESSION_CLOSED, SIGNAL_SESSION_OPENED, control_service_spec,
-    default_permissions_for_role, signal_specs, validate_custom_attributes, validate_resource_key,
+    RealtimeSessionUpdateResponse, RealtimeSessionUpdatedSignal, RealtimeStatusReport,
+    RealtimeTrackMuteRequest, RealtimeTrackMuteResponse, RealtimeTrackedJoin, Result,
+    SIGNAL_FLOOR_CHANGED, SIGNAL_PARTICIPANT_EVICTED, SIGNAL_SESSION_CLOSED, SIGNAL_SESSION_OPENED,
+    SIGNAL_SESSION_UPDATED, control_service_spec, default_permissions_for_role, signal_specs,
+    validate_custom_attributes, validate_resource_key,
 };
-use crate::floor::{CallerIdentity, FloorAcquireInput, FloorController, is_lease_expired};
+use crate::floor::{
+    CallerIdentity, FloorAcquireInput, FloorController, FloorTransition, is_lease_expired,
+    reset_floor_to_default, sync_floor_to_sfu,
+};
 use crate::provider::{
     CreateRoomSpec, MintTokenSpec, ProviderFactory, RealtimeProvider, default_provider_factory,
 };
@@ -248,8 +253,8 @@ impl RealtimeManager {
     /// Builds the least-privilege [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     ///
     /// Declares zero LLM tools (`capability_groups = []`), zero hooks, zero skills, strictly
-    /// `SignalTopic::Auth` subscription (zero `TimelineRead`), 4 custom `realtime.*` signals, and
-    /// the 18-action `realtime` Control Plane namespace.
+    /// `SignalTopic::Auth` subscription (zero `TimelineRead`), 5 custom `realtime.*` signals, and
+    /// the 19-action `realtime` Control Plane namespace.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
         ExtensionRegistration::new(source)
@@ -485,6 +490,12 @@ impl RealtimeManager {
                 let resp = self.handle_session_join(req, &caller).await?;
                 encode_json(&resp)
             }
+            CONTROL_SESSION_LEAVE => {
+                let caller = CallerIdentity::from_actor(actor)?;
+                let req: RealtimeSessionLeaveRequest = decode_args(CONTROL_SESSION_LEAVE, payload)?;
+                let resp = self.handle_session_leave(req, &caller, cancel, ctx).await?;
+                encode_json(&resp)
+            }
             CONTROL_SESSION_REFRESH_TOKEN => {
                 let caller = CallerIdentity::from_actor(actor)?;
                 let req: RealtimeSessionRefreshTokenRequest =
@@ -508,7 +519,9 @@ impl RealtimeManager {
                 let caller = CallerIdentity::from_actor(actor)?;
                 let req: RealtimeSessionUpdateRequest =
                     decode_args(CONTROL_SESSION_UPDATE, payload)?;
-                let resp = self.handle_session_update(req, &caller, cancel).await?;
+                let resp = self
+                    .handle_session_update(req, &caller, cancel, ctx)
+                    .await?;
                 encode_json(&resp)
             }
             CONTROL_SESSION_CLOSE => {
@@ -778,18 +791,7 @@ impl RealtimeManager {
             }
         };
 
-        let signal_payload = serde_json::to_value(&RealtimeSessionOpenedSignal {
-            session_id: record.session_id.clone(),
-            room: record.room.clone(),
-            kind: record.kind,
-            owner_source_id: record.owner_source_id.clone(),
-            title: validated.title,
-            resource_key: validated.resource_key,
-            tracks: req.tracks,
-        })
-        .unwrap_or_default();
-        self.emit_signal(SIGNAL_SESSION_OPENED, signal_payload, ctx)
-            .await;
+        self.emit_session_opened_signal(&record, ctx).await;
 
         Ok(RealtimeSessionOpenResponse {
             session: record,
@@ -797,6 +799,31 @@ impl RealtimeManager {
             join_offer,
             dispatches,
         })
+    }
+
+    async fn emit_session_opened_signal(
+        &self,
+        record: &RealtimeSessionRecord,
+        ctx: Option<&ExtensionCallContext>,
+    ) {
+        let signal_payload = serde_json::to_value(&RealtimeSessionOpenedSignal {
+            session_id: record.session_id.clone(),
+            room: record.room.clone(),
+            kind: record.kind,
+            owner_source_id: record.owner_source_id.clone(),
+            title: record.title.clone(),
+            resource_key: record.resource_key.clone(),
+            tracks: record.tracks.clone(),
+            metadata: record.metadata.clone(),
+            floor: record.floor.clone(),
+            server_url: record.server_url.clone(),
+            max_duration_secs: record.max_duration_secs,
+            close_when_owner_leaves: record.close_when_owner_leaves,
+            created_at_ms: record.created_at_ms,
+        })
+        .unwrap_or_default();
+        self.emit_signal(SIGNAL_SESSION_OPENED, signal_payload, ctx)
+            .await;
     }
 
     async fn claim_or_await_resource_key(
@@ -1050,6 +1077,20 @@ impl RealtimeManager {
                         session.status, session.session_id
                     )));
                 }
+                if !caller.is_operator && session.owner_source_id != caller.source_id {
+                    if req.hidden {
+                        return Err(RealtimeError::Unauthorized(format!(
+                            "non-owner extension '{}' cannot join session '{}' as hidden",
+                            caller.source_id, session.session_id
+                        )));
+                    }
+                    if req.role != RealtimeJoinRole::Viewer {
+                        return Err(RealtimeError::Unauthorized(format!(
+                            "non-owner extension '{}' cannot join session '{}' with role '{}' (only 'viewer' allowed)",
+                            caller.source_id, session.session_id, req.role
+                        )));
+                    }
+                }
                 let mut join_entry = tracked.clone();
                 // If the session creator opens with `join = false` and joins subsequently as a
                 // publisher/participant, mark that join as an owner producer for
@@ -1085,6 +1126,181 @@ impl RealtimeManager {
             ttl_secs,
             now_ms,
         )
+    }
+
+    async fn handle_session_leave(
+        &self,
+        req: RealtimeSessionLeaveRequest,
+        caller: &CallerIdentity,
+        cancel: &CancelToken,
+        ctx: Option<&ExtensionCallContext>,
+    ) -> Result<RealtimeSessionLeaveResponse> {
+        let participant_identity = req.participant_identity.trim();
+        if participant_identity.is_empty() {
+            return Err(RealtimeError::InvalidArgument(
+                "participant_identity must be non-empty".to_owned(),
+            ));
+        }
+        let now_ms = self.clock.now_ms();
+
+        let (updated_session, outcome) = self
+            .store
+            .update_session_cas(&req.session_id, |session| {
+                apply_session_leave_cas(session, participant_identity, caller, now_ms)
+            })
+            .await?;
+
+        match outcome {
+            LeaveCasOutcome::AlreadyGone => Ok(RealtimeSessionLeaveResponse {
+                session_id: updated_session.session_id,
+                participant_identity: participant_identity.to_owned(),
+                left_now: false,
+                floor_released: false,
+                session_closed: false,
+                floor: updated_session.floor,
+            }),
+            LeaveCasOutcome::Left {
+                removed_owner,
+                floor_syncs,
+                floor_released,
+                session_closed,
+            } => {
+                let removed_ids = vec![participant_identity.to_owned()];
+                let _ = self
+                    .store
+                    .index_remove_identities(
+                        &removed_owner,
+                        &updated_session.session_id,
+                        &removed_ids,
+                    )
+                    .await;
+
+                if session_closed {
+                    self.finalize_leave_closed(
+                        &updated_session,
+                        floor_released,
+                        now_ms,
+                        cancel,
+                        ctx,
+                    )
+                    .await;
+                } else {
+                    self.finalize_leave_active(
+                        &updated_session,
+                        participant_identity,
+                        &floor_syncs,
+                        floor_released,
+                        now_ms,
+                        cancel,
+                        ctx,
+                    )
+                    .await;
+                }
+
+                Ok(RealtimeSessionLeaveResponse {
+                    session_id: updated_session.session_id,
+                    participant_identity: participant_identity.to_owned(),
+                    left_now: true,
+                    floor_released,
+                    session_closed,
+                    floor: updated_session.floor,
+                })
+            }
+        }
+    }
+
+    async fn finalize_leave_closed(
+        &self,
+        session: &RealtimeSessionRecord,
+        floor_released: bool,
+        now_ms: i64,
+        cancel: &CancelToken,
+        ctx: Option<&ExtensionCallContext>,
+    ) {
+        if let Some(ref rk) = session.resource_key {
+            let _ = self
+                .store
+                .release_resource_key(&session.owner_source_id, rk, &session.session_id)
+                .await;
+        }
+        let _ = self.store.index_remove_session(session).await;
+        if let Some(provider) = self
+            .registry
+            .provider_for_cluster(&session.cluster_fingerprint)
+            && let Err(err) = provider.delete_room(&session.room, cancel).await
+        {
+            warn!(
+                session_id = %session.session_id,
+                room = %session.room,
+                error = %err,
+                "delete_room failed during owner session.leave"
+            );
+        }
+        if floor_released {
+            let payload =
+                serde_json::to_value(FloorTransition::from_session(session, true).to_signal())
+                    .unwrap_or_default();
+            self.emit_signal(SIGNAL_FLOOR_CHANGED, payload, ctx).await;
+        }
+        let close_payload = serde_json::to_value(&RealtimeSessionClosedSignal {
+            session_id: session.session_id.clone(),
+            room: session.room.clone(),
+            kind: session.kind,
+            owner_source_id: session.owner_source_id.clone(),
+            resource_key: session.resource_key.clone(),
+            metadata: session.metadata.clone(),
+            reason: RealtimeCloseReason::OwnerLeft,
+            closed_at_ms: now_ms,
+        })
+        .unwrap_or_default();
+        self.emit_signal(SIGNAL_SESSION_CLOSED, close_payload, ctx)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_leave_active(
+        &self,
+        session: &RealtimeSessionRecord,
+        participant_identity: &str,
+        floor_syncs: &[crate::floor::PendingParticipantSync],
+        floor_released: bool,
+        now_ms: i64,
+        cancel: &CancelToken,
+        ctx: Option<&ExtensionCallContext>,
+    ) {
+        if let Some(provider) = self
+            .registry
+            .provider_for_cluster(&session.cluster_fingerprint)
+        {
+            if let Err(err) = provider
+                .remove_participant(&session.room, participant_identity, Some(now_ms), cancel)
+                .await
+            {
+                warn!(
+                    session_id = %session.session_id,
+                    participant = %participant_identity,
+                    error = %err,
+                    "SFU disconnect/revocation during session.leave failed; relying on revoked_joins fast-guard"
+                );
+            }
+            if floor_released
+                && let Err(err) =
+                    sync_floor_to_sfu(provider.as_ref(), session, floor_syncs, cancel).await
+            {
+                warn!(
+                    session_id = %session.session_id,
+                    error = %err,
+                    "failed to sync floor release during session.leave"
+                );
+            }
+        }
+        self.reconciler.activate_revocation_guard();
+        if floor_released {
+            let payload =
+                serde_json::to_value(FloorTransition::from_session(session, true).to_signal())
+                    .unwrap_or_default();
+            self.emit_signal(SIGNAL_FLOOR_CHANGED, payload, ctx).await;
+        }
     }
 
     async fn handle_session_refresh_token(
@@ -1144,12 +1360,27 @@ impl RealtimeManager {
         &self,
         req: RealtimeSessionListRequest,
     ) -> Result<RealtimeSessionListResponse> {
+        let limit = match req.limit {
+            Some(0) => {
+                return Err(RealtimeError::InvalidArgument(
+                    "limit must be at least 1".to_owned(),
+                ));
+            }
+            Some(n) => n.min(MAX_SESSION_LIST_LIMIT),
+            None => DEFAULT_SESSION_LIST_LIMIT,
+        };
+        let cursor = req
+            .cursor
+            .as_deref()
+            .map(parse_session_list_cursor)
+            .transpose()?;
+
         let all = match req.status {
             Some(RealtimeSessionStatus::Closed) => self.store.list_closed_sessions().await?,
             Some(_) => self.store.list_active_sessions().await?,
             None => self.store.list_sessions(req.include_closed).await?,
         };
-        let sessions = all
+        let filtered: Vec<RealtimeSessionRecord> = all
             .into_iter()
             .filter(|s| {
                 if let Some(kind) = req.kind
@@ -1177,7 +1408,34 @@ impl RealtimeManager {
                 true
             })
             .collect();
-        Ok(RealtimeSessionListResponse { sessions })
+        let total = filtered.len();
+
+        let mut after_cursor = filtered.into_iter().filter(|s| {
+            let Some((cursor_ts, ref cursor_id)) = cursor else {
+                return true;
+            };
+            s.created_at_ms < cursor_ts
+                || (s.created_at_ms == cursor_ts && s.session_id.as_str() > cursor_id.as_str())
+        });
+
+        let mut page: Vec<RealtimeSessionRecord> = after_cursor.by_ref().take(limit + 1).collect();
+        let has_more = page.len() > limit;
+        if has_more {
+            page.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            page.last()
+                .map(|last| encode_session_list_cursor(last.created_at_ms, &last.session_id))
+        } else {
+            None
+        };
+
+        Ok(RealtimeSessionListResponse {
+            sessions: page,
+            total,
+            has_more,
+            next_cursor,
+        })
     }
 
     async fn handle_session_get(
@@ -1213,12 +1471,13 @@ impl RealtimeManager {
         req: RealtimeSessionUpdateRequest,
         caller: &CallerIdentity,
         cancel: &CancelToken,
+        ctx: Option<&ExtensionCallContext>,
     ) -> Result<RealtimeSessionUpdateResponse> {
         let title = validate_optional_title(req.title)?;
         validate_optional_app_metadata(req.metadata.as_ref())?;
         let now_ms = self.clock.now_ms();
 
-        let (updated, ()) = self
+        let (updated, changed) = self
             .store
             .update_session_cas(&req.session_id, |session| {
                 if !caller.is_operator && session.owner_source_id != caller.source_id {
@@ -1233,21 +1492,52 @@ impl RealtimeManager {
                         session.session_id
                     )));
                 }
-                if let Some(ref t) = title {
+                let mut mutated = false;
+                if let Some(ref t) = title
+                    && session.title.as_deref() != Some(t.as_str())
+                {
                     session.title = Some(t.clone());
+                    mutated = true;
                 }
-                if let Some(ref tracks) = req.tracks {
+                if let Some(ref tracks) = req.tracks
+                    && &session.tracks != tracks
+                {
                     session.tracks.clone_from(tracks);
+                    mutated = true;
                 }
-                if let Some(ref meta) = req.metadata {
+                if let Some(ref meta) = req.metadata
+                    && session.metadata.as_ref() != Some(meta)
+                {
                     session.metadata = Some(meta.clone());
+                    mutated = true;
                 }
-                session.updated_at_ms = now_ms;
-                Ok(())
+                if mutated {
+                    session.updated_at_ms = now_ms;
+                }
+                Ok(mutated)
             })
             .await?;
 
-        if let Ok(provider) = self.require_session_provider(&updated) {
+        if changed {
+            let signal_payload = serde_json::to_value(&RealtimeSessionUpdatedSignal {
+                session_id: updated.session_id.clone(),
+                room: updated.room.clone(),
+                kind: updated.kind,
+                owner_source_id: updated.owner_source_id.clone(),
+                title: updated.title.clone(),
+                resource_key: updated.resource_key.clone(),
+                tracks: updated.tracks.clone(),
+                metadata: updated.metadata.clone(),
+                updated_at_ms: updated.updated_at_ms,
+            })
+            .unwrap_or_default();
+            self.emit_signal(SIGNAL_SESSION_UPDATED, signal_payload, ctx)
+                .await;
+        }
+
+        if (changed || req.metadata.is_some())
+            && let Ok(provider) = self.require_session_provider(&updated)
+        {
             let meta_json = build_room_metadata_json(&updated)?;
             match provider
                 .update_room_metadata(&updated.room, &meta_json, cancel)
@@ -1338,7 +1628,10 @@ impl RealtimeManager {
                 room: closed_session.room.clone(),
                 kind: closed_session.kind,
                 owner_source_id: closed_session.owner_source_id.clone(),
+                resource_key: closed_session.resource_key.clone(),
+                metadata: closed_session.metadata.clone(),
                 reason: close_reason,
+                closed_at_ms: now_ms,
             })
             .unwrap_or_default();
             self.emit_signal(SIGNAL_SESSION_CLOSED, signal_payload, ctx)
@@ -1373,7 +1666,7 @@ impl RealtimeManager {
         };
         if bytes.len() > max_bytes {
             return Err(RealtimeError::InvalidArgument(format!(
-                "{:?} send_data payload {} bytes exceeds {} byte cap",
+                "{} send_data payload {} bytes exceeds {} byte cap",
                 req.delivery,
                 bytes.len(),
                 max_bytes
@@ -1526,12 +1819,7 @@ impl RealtimeManager {
             .release_if_held_by(provider.as_ref(), &session.session_id, &target_ids, cancel)
             .await?
         {
-            let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
-                session_id: transition.session_id,
-                room: transition.room,
-                floor: transition.floor,
-            })
-            .unwrap_or_default();
+            let payload = serde_json::to_value(transition.to_signal()).unwrap_or_default();
             self.emit_signal(SIGNAL_FLOOR_CHANGED, payload, ctx).await;
         }
 
@@ -1548,7 +1836,7 @@ impl RealtimeManager {
         // 3. Evict on SFU with `revoke_token_ts` and emit `SIGNAL_PARTICIPANT_EVICTED`.
         for identity in &target_ids {
             provider
-                .remove_participant(&session.room, identity, revoke_token_ts_ms, cancel)
+                .remove_participant(&session.room, identity, Some(revoke_token_ts_ms), cancel)
                 .await?;
             let evicted_source = target_owners
                 .get(identity)
@@ -1557,6 +1845,9 @@ impl RealtimeManager {
             let payload = serde_json::to_value(&RealtimeParticipantEvictedSignal {
                 session_id: session.session_id.clone(),
                 room: session.room.clone(),
+                kind: session.kind,
+                resource_key: session.resource_key.clone(),
+                metadata: session.metadata.clone(),
                 source_id: evicted_source,
                 participant_identity: identity.clone(),
                 reason: RealtimeEvictionReason::Kicked,
@@ -1661,12 +1952,7 @@ impl RealtimeManager {
             self.reconciler.schedule_floor_expiry(exp);
         }
         if transition.changed {
-            let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
-                session_id: transition.session_id.clone(),
-                room: transition.room.clone(),
-                floor: transition.floor.clone(),
-            })
-            .unwrap_or_default();
+            let payload = serde_json::to_value(transition.to_signal()).unwrap_or_default();
             self.emit_signal(SIGNAL_FLOOR_CHANGED, payload, ctx).await;
         }
 
@@ -1745,12 +2031,7 @@ impl RealtimeManager {
             self.reconciler.schedule_floor_expiry(exp);
         }
         if transition.changed {
-            let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
-                session_id: transition.session_id.clone(),
-                room: transition.room.clone(),
-                floor: transition.floor.clone(),
-            })
-            .unwrap_or_default();
+            let payload = serde_json::to_value(transition.to_signal()).unwrap_or_default();
             self.emit_signal(SIGNAL_FLOOR_CHANGED, payload, ctx).await;
         }
 
@@ -1954,6 +2235,81 @@ impl ExtensionHandler for RealtimeManager {
     }
 }
 
+enum LeaveCasOutcome {
+    AlreadyGone,
+    Left {
+        removed_owner: SourceId,
+        floor_syncs: Vec<crate::floor::PendingParticipantSync>,
+        floor_released: bool,
+        session_closed: bool,
+    },
+}
+
+fn apply_session_leave_cas(
+    session: &mut RealtimeSessionRecord,
+    participant_identity: &str,
+    caller: &CallerIdentity,
+    now_ms: i64,
+) -> Result<LeaveCasOutcome> {
+    if let Some(existing) = session.joins.get(participant_identity) {
+        let authorized = caller.is_operator
+            || session.owner_source_id == caller.source_id
+            || existing.owner_source_id == caller.source_id;
+        if !authorized {
+            return Err(RealtimeError::Unauthorized(format!(
+                "caller '{}' is not authorized to remove participant '{}'",
+                caller.source_id, participant_identity
+            )));
+        }
+        if session.status == RealtimeSessionStatus::Closed {
+            return Ok(LeaveCasOutcome::AlreadyGone);
+        }
+        let Some(removed) = session.joins.remove(participant_identity) else {
+            return Ok(LeaveCasOutcome::AlreadyGone);
+        };
+        let guard_until_ms = now_ms.saturating_add(
+            i64::try_from(MAX_TOKEN_TTL_SECS.saturating_mul(1_000)).unwrap_or(i64::MAX),
+        );
+        session.revoked_joins.retain(|_, exp| *exp > now_ms);
+        session
+            .revoked_joins
+            .insert(participant_identity.to_owned(), guard_until_ms);
+        let (floor_syncs, floor_released) =
+            if session.floor.holder_participant_identity.as_deref() == Some(participant_identity) {
+                reset_floor_to_default(session, now_ms)
+            } else {
+                (Vec::new(), false)
+            };
+        let session_closed = removed.is_owner_producer
+            && session.close_when_owner_leaves
+            && !session.joins.values().any(|j| j.is_owner_producer);
+        if session_closed {
+            session.status = RealtimeSessionStatus::Closed;
+            session.closed_at_ms = Some(now_ms);
+            session.close_reason = Some(RealtimeCloseReason::OwnerLeft);
+        }
+        session.updated_at_ms = now_ms;
+        Ok(LeaveCasOutcome::Left {
+            removed_owner: removed.owner_source_id,
+            floor_syncs,
+            floor_released,
+            session_closed,
+        })
+    } else {
+        let owns_prefix = parse_source_from_composite_identity(participant_identity)
+            .is_some_and(|src| src == caller.source_id);
+        let authorized =
+            caller.is_operator || session.owner_source_id == caller.source_id || owns_prefix;
+        if !authorized {
+            return Err(RealtimeError::Unauthorized(format!(
+                "caller '{}' is not authorized to leave participant '{}'",
+                caller.source_id, participant_identity
+            )));
+        }
+        Ok(LeaveCasOutcome::AlreadyGone)
+    }
+}
+
 struct ValidatedSessionOpen {
     title: Option<String>,
     resource_key: Option<String>,
@@ -2017,6 +2373,11 @@ fn validate_session_open_request(
         None => cfg.default_session_max_secs,
     };
 
+    if req.max_participants == Some(0) {
+        return Err(RealtimeError::InvalidArgument(
+            "max_participants must be at least 1 (omit for unlimited)".to_owned(),
+        ));
+    }
     if let (Some(min_ms), Some(max_ms)) = (req.min_playout_delay_ms, req.max_playout_delay_ms)
         && min_ms > max_ms
     {
@@ -2191,13 +2552,40 @@ fn mint_join_offer(
         url: provider.server_url().to_owned(),
         room: session.room.clone(),
         session_id: session.session_id.clone(),
+        kind: session.kind,
+        title: session.title.clone(),
+        resource_key: session.resource_key.clone(),
         participant_identity: join.participant_identity.clone(),
         token: minted.token,
         expires_at_ms: minted.expires_at_ms,
         role: join.role,
+        permissions: join.permissions.clone(),
+        attributes: join.attributes.clone(),
         floor: session.floor.clone(),
         data_channels: RealtimeDataChannelHints::default(),
     })
+}
+
+fn encode_session_list_cursor(created_at_ms: i64, session_id: &str) -> String {
+    format!("{created_at_ms}:{session_id}")
+}
+
+fn parse_session_list_cursor(raw: &str) -> Result<(i64, String)> {
+    let trimmed = raw.trim();
+    let Some((ts_str, id_str)) = trimmed.split_once(':') else {
+        return Err(RealtimeError::InvalidArgument(format!(
+            "invalid session list cursor '{raw}'"
+        )));
+    };
+    let ts: i64 = ts_str.parse().map_err(|_| {
+        RealtimeError::InvalidArgument(format!("invalid session list cursor '{raw}'"))
+    })?;
+    if id_str.is_empty() || id_str.chars().any(char::is_control) {
+        return Err(RealtimeError::InvalidArgument(format!(
+            "invalid session list cursor '{raw}'"
+        )));
+    }
+    Ok((ts, id_str.to_owned()))
 }
 
 fn make_session_id(now_ms: i64) -> String {

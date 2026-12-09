@@ -10,13 +10,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kernel::Clock;
 use kernel::Result;
-use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
+use kernel::store::{
+    AppendOutcome, EventSearchFilter, EventStore, NewEvent, PersistedChannelSummary, Timeline,
+    matches_event_search_filter,
+};
+use kernel::{KernelError, StoreErrorKind};
+use proto::SourceId;
 use proto::event::{Event, EventKind, Source, expose_event_idempotency_key};
 use rusqlite::{OptionalExtension as _, Row, params};
 
 use crate::sqlite::codec::{
-    decode_stream, encode_stream, encode_timeline, i64_to_u64_sat, map_json_err, map_sqlite_err,
-    u64_to_i64_sat, usize_to_i64_sat,
+    STREAM_CHANNEL, decode_stream, encode_stream, encode_timeline, i64_to_u64_sat, map_json_err,
+    map_sqlite_err, u64_to_i64_sat, usize_to_i64_sat,
 };
 use crate::sqlite::db::SqliteDb;
 
@@ -240,6 +245,158 @@ impl EventStore for SqliteEventStore {
                     )
                     .map_err(|err| map_sqlite_err("prepare range", &err))?;
                 collect_events(&mut stmt, params![stream_kind, stream_key, start, end, lim])
+            })
+            .await
+    }
+
+    async fn search(
+        &self,
+        timeline: Timeline<'_>,
+        filter: &EventSearchFilter,
+    ) -> Result<Vec<Event>> {
+        const SEARCH_BATCH_SIZE: i64 = 256;
+
+        if filter.limit == 0 || filter.before_id == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let (Some(since), Some(until)) = (filter.since_ms, filter.until_ms)
+            && since > until
+        {
+            return Ok(Vec::new());
+        }
+        let (stream_kind, stream_key) = encode_timeline(timeline);
+        let stream_key = stream_key.to_owned();
+        let filter_owned = filter.clone();
+        let since_ms = filter.since_ms.unwrap_or(i64::MIN);
+        let until_ms = filter.until_ms.unwrap_or(i64::MAX);
+        let initial_before = filter
+            .before_id
+            .filter(|&id| id <= i64::MAX.cast_unsigned())
+            .map(u64_to_i64_sat);
+
+        self.db
+            .read(move |conn| {
+                let mut cursor_before = initial_before;
+                let mut matched = Vec::with_capacity(filter_owned.limit.min(256));
+                loop {
+                    let batch = if let Some(bound) = cursor_before {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
+                                 FROM events
+                                 WHERE stream_kind = ?1 AND stream_key = ?2 AND id < ?3 AND created_at >= ?4 AND created_at <= ?5
+                                 ORDER BY id DESC
+                                 LIMIT ?6",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare search bounded", &err))?;
+                        collect_events(
+                            &mut stmt,
+                            params![
+                                stream_kind,
+                                stream_key,
+                                bound,
+                                since_ms,
+                                until_ms,
+                                SEARCH_BATCH_SIZE
+                            ],
+                        )?
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
+                                 FROM events
+                                 WHERE stream_kind = ?1 AND stream_key = ?2 AND created_at >= ?3 AND created_at <= ?4
+                                 ORDER BY id DESC
+                                 LIMIT ?5",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare search latest", &err))?;
+                        collect_events(
+                            &mut stmt,
+                            params![
+                                stream_kind,
+                                stream_key,
+                                since_ms,
+                                until_ms,
+                                SEARCH_BATCH_SIZE
+                            ],
+                        )?
+                    };
+
+                    let batch_len = batch.len();
+                    let oldest_id = batch.last().map(|ev| ev.id);
+                    for ev in batch {
+                        if matches_event_search_filter(&ev, &filter_owned) {
+                            matched.push(ev);
+                            if matched.len() >= filter_owned.limit {
+                                break;
+                            }
+                        }
+                    }
+                    if matched.len() >= filter_owned.limit
+                        || i64::try_from(batch_len).unwrap_or(0) < SEARCH_BATCH_SIZE
+                    {
+                        break;
+                    }
+                    let Some(next_bound) = oldest_id.filter(|&id| id > 0) else {
+                        break;
+                    };
+                    cursor_before = Some(u64_to_i64_sat(next_bound));
+                }
+                matched.reverse();
+                Ok(matched)
+            })
+            .await
+    }
+
+    async fn list_channels(&self, limit: usize) -> Result<Vec<PersistedChannelSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = usize_to_i64_sat(limit);
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT agg.stream_key, e.id, e.created_at, agg.cnt
+                         FROM (
+                             SELECT stream_key, MAX(id) AS last_id, COUNT(*) AS cnt
+                             FROM events
+                             WHERE stream_kind = ?1
+                             GROUP BY stream_key
+                         ) agg
+                         JOIN events e ON e.id = agg.last_id
+                         ORDER BY agg.last_id DESC, agg.stream_key ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(|err| map_sqlite_err("prepare list_channels", &err))?;
+                let rows = stmt
+                    .query_map(params![STREAM_CHANNEL, lim], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(|err| map_sqlite_err("query list_channels", &err))?;
+                let mut out = Vec::new();
+                for item in rows {
+                    let (raw_key, last_id, last_at, count) =
+                        item.map_err(|err| map_sqlite_err("read list_channels row", &err))?;
+                    let source_id = SourceId::new(raw_key.as_str()).map_err(|err| {
+                        KernelError::store(
+                            StoreErrorKind::Serialization,
+                            format!("corrupt channel stream_key '{raw_key}': {err}"),
+                        )
+                    })?;
+                    out.push(PersistedChannelSummary {
+                        source_id,
+                        last_event_id: i64_to_u64_sat(last_id),
+                        last_event_at_ms: last_at,
+                        event_count: i64_to_u64_sat(count),
+                    });
+                }
+                Ok(out)
             })
             .await
     }

@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Deliver O-Machine's first-party hot-pluggable single-Bot working-state todo extension (`extensions/todo`, package `om-ext-todo`: `extension.toml` + `oms-ext-todo` + `om-todo`) on top of `crates/sdk`, `crates/host`, and `crates/proto` ([ADR 0026](../decisions/0026-todo-extension-architecture.md), [ADR 0021](../decisions/0021-core-primitives-labels-ext-directory-and-reasoning.md), [ADR 0022](../decisions/0022-dynamic-capability-linking-and-surface-driven-prompts.md), [ADR 0023](../decisions/0023-agent-native-tool-surface-and-output-projections.md)) with zero changes to `crates/*` or `apps/*`.
+Deliver O-Machine's first-party hot-pluggable single-Bot working-state todo extension (`extensions/todo`, package `om-ext-todo`: `extension.toml` + `oms-ext-todo` + `om-todo`) on top of `crates/sdk`, `crates/host`, and `crates/proto` ([ADR 0027](../decisions/0027-todo-extension-architecture.md), [ADR 0021](../decisions/0021-core-primitives-labels-ext-directory-and-reasoning.md), [ADR 0022](../decisions/0022-dynamic-capability-linking-and-surface-driven-prompts.md), [ADR 0023](../decisions/0023-agent-native-tool-surface-and-output-projections.md)) with zero changes to `crates/*` or `apps/*`.
 
 Non-goals:
 - Adding any Foreground LLM tool or injecting Foreground `BeforeInfer` context (strictly single-Bot working state; operator/UI visibility lives on Control Plane, `SignalBus`, and `om-todo`).
@@ -31,7 +31,7 @@ Non-goals:
 - `TodoItem`: `{ id: u32, title: String (1..=160 chars, single-line), status, note?: String (<= 400 chars), refs: Vec<String> (<= 5 unique, 1..=256 chars each), updated_at_ms: i64 }`.
 - `TodoList`: `{ bot_id: BotId, goal?: String (<= 200 chars, single-line), revision: u64, state: TodoListState, updated_by: String, next_item_id: u32, items: Vec<TodoItem>, created_at_ms: i64, updated_at_ms: i64 }`.
 - `TodoArchiveRecord`: `{ archive_id: String, bot_id: BotId, reason: ArchiveReason, updated_by: String, goal?: String, revision: u64, items: Vec<TodoItem>, created_at_ms: i64, archived_at_ms: i64 }`.
-- Tables in `todo.db` (`rusqlite` bundled + `rusqlite_migration`, `tokio-rusqlite` single writer + `deadpool-sqlite` reader pool): `todo_meta`, `bot_revisions`, `todo_lists` (with indexed `has_blocked` and `updated_by`), and `todo_history`, enforcing atomic `expected_revision` CAS inside SQLite `BEGIN IMMEDIATE` transactions and automatic retention pruning beyond `archive_retention_days`.
+- Tables in `todo.db` (`rusqlite` bundled + `rusqlite_migration`, `tokio-rusqlite` single writer + `deadpool-sqlite` reader pool): `bot_revisions`, `todo_lists` (with indexed `has_blocked` and `updated_by`), and `todo_history`, enforcing atomic `expected_revision` CAS inside SQLite `BEGIN IMMEDIATE` transactions and automatic retention pruning beyond `archive_retention_days`.
 
 ### 3. Bot Capability Surface (`AgentExposure::Bot`, Group `"todo"`) & Agent-Native Projection
 
@@ -52,7 +52,7 @@ Non-goals:
 
 ### 5. Control Plane (`todo.*`, `interface = "todo"`), Typed Signals, & Companion CLI (`om-todo`)
 
-- Self-described Control service `todo` (`ControlServiceSpec::new("todo", ...).with_interface("todo")`) with 10 lossless RPCs, all carrying explicit JSON `input_schema` and rejecting direct `Actor::Bot` callers:
+- Self-described Control service `todo` (`ControlServiceSpec::new("todo", ...).with_interface("todo")`) with 10 lossless RPCs, all carrying explicit JSON `input_schema` and restricted via explicit allowlist to `Actor::Control` and `Actor::Extension` callers (rejecting `Actor::Bot`, `Actor::Foreground`, and unauthenticated calls):
   - Read & diagnostics: `todo.status`, `todo.test_config`, `todo.list` (supports `state`, `bot_id`, batch `bot_ids` up to 100, `has_blocked`, `include_items`, cursor pagination), `todo.get` (supports `include_last_archive = true` fallback so UIs smoothly display just-completed runs after turn-end archival), `todo.history.list`, `todo.history.get` (point lookup by `archive_id`), and `todo.export` (multi-page pagination with explicit `truncated: bool`).
   - Bidirectional writes with optimistic CAS (`expected_revision` → `TodoError::Conflict` / `"conflict"`) and `ctx.actor().label()` attribution (`updated_by`): `todo.set`, `todo.update`, `todo.clear`.
 - Strongly typed custom `SignalSpec`s emitted strictly after releasing per-Bot mutex locks:
@@ -65,7 +65,7 @@ Non-goals:
 1. Scaffold `extensions/todo` (`Cargo.toml`, `extension.toml`, `contract/{mod,rpc}.rs`, `config.rs`, `env.rs`, `render.rs`, `store/{mod,migrations,sqlite}.rs`).
 2. Implement `service/{mod,mutations,queries}.rs`, `handler/{mod,schema}.rs`, `client.rs`, `cli/{mod,ui}.rs`, `lib.rs`, and `bin/{oms_ext_todo,om_todo}.rs`.
 3. Add modular unit tests (`tests/unit/`) and loopback `GatewayServer` integration tests (`tests/integration/main.rs`) covering post-compaction `BeforeInfer` re-projection, zero-syscall permissions, Control Plane writes with CAS, `last_archive`, batch `list`, typed signals, and full lifecycle transitions.
-4. Wire workspace `Cargo.toml`, `.github/workflows/release.yml`, and repository docs (`architecture.md`, `roadmap.md`, `development.md`, `testing.md`, `decisions/README.md`), run all gates, and promote ADR 0026 + Spec 0026.
+4. Wire workspace `Cargo.toml`, `.github/workflows/release.yml`, and repository docs (`architecture.md`, `roadmap.md`, `development.md`, `testing.md`, `decisions/README.md`), run all gates, and promote ADR 0027 + Spec 0027.
 
 ## Verification
 
