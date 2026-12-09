@@ -204,6 +204,7 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
             name: "ping_edge".to_owned(),
             description: "Ping edge device".to_owned(),
             params_schema: json!({ "type": "object" }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         }],
@@ -268,9 +269,8 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
         let Some(evt) = timeout_op("edge invoke", node.recv()).await? else {
             return Err("node closed before invoke".into());
         };
-        if let ExtensionEvent::Frame(ExtensionServerFrame::CapabilityInvoke {
-            call_id, name, ..
-        }) = evt
+        if let ExtensionEvent::Frame(frame) = evt
+            && let ExtensionServerFrame::CapabilityInvoke { call_id, name, .. } = *frame
         {
             assert_eq!(name, "ping_edge");
             break call_id;
@@ -395,6 +395,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
                     name: "ping".to_owned(),
                     description: "ping".to_owned(),
                     params_schema: json!({ "type": "object" }),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                 }],

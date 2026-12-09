@@ -9,13 +9,15 @@ pub mod ui;
 use clap::{Args, Parser, Subcommand};
 use host::theme::{ColorMode, print_json, terminal_width};
 use proto::BotId;
-use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 
 use crate::cli::ui::{render_workspace_kill, render_workspace_procs, render_workspace_status};
-use crate::client::WorkspaceControlClient as _;
-use crate::contract::{Result, WorkspaceError, WorkspaceKillRequest, WorkspaceProcsRequest};
-use crate::env::{detect_color_mode, is_json_env_set};
+use crate::client::WorkspaceControlClient;
+use crate::contract::{
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, Result, WorkspaceError, WorkspaceKillRequest,
+    WorkspaceProcsRequest,
+};
+use crate::env::{OMACHINE_WORKSPACE_CONTROL_NAMESPACE, detect_color_mode, is_json_env_set};
 
 /// Top-level `om-workspace` companion CLI parser.
 #[derive(Debug, Parser)]
@@ -28,6 +30,14 @@ pub struct WorkspaceCli {
     /// Server connection & output flags injected by `om workspace ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
+    /// Target workspace Control Plane namespace (e.g. `workspace`, `workspace-macbook`).
+    #[arg(
+        long,
+        global = true,
+        env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE,
+        default_value = DEFAULT_WORKSPACE_CONTROL_NAMESPACE
+    )]
+    pub namespace: String,
     /// Workspace operation to execute.
     #[command(subcommand)]
     pub command: WorkspaceCommand,
@@ -79,17 +89,23 @@ pub async fn dispatch(cli: WorkspaceCli) -> Result<()> {
         .target
         .build_client()
         .map_err(WorkspaceError::Transport)?;
+    let workspace = WorkspaceControlClient::new(&client, &cli.namespace)
+        .map_err(|err| WorkspaceError::InvalidArgument(err.to_string()))?;
 
     match cli.command {
-        WorkspaceCommand::Status => run_status(&client, json_mode, color).await,
-        WorkspaceCommand::Procs(args) => run_procs(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Kill(args) => run_kill(&client, &args, json_mode, color).await,
+        WorkspaceCommand::Status => run_status(&workspace, json_mode, color).await,
+        WorkspaceCommand::Procs(args) => run_procs(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Kill(args) => run_kill(&workspace, &args, json_mode, color).await,
     }
 }
 
-async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let report = client
-        .workspace_status()
+async fn run_status(
+    workspace: &WorkspaceControlClient<'_>,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let report = workspace
+        .status()
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -104,7 +120,7 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
 }
 
 async fn run_procs(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &ProcsArgs,
     json_mode: bool,
     color: ColorMode,
@@ -114,8 +130,8 @@ async fn run_procs(
         group: args.group.clone(),
         bot_id,
     };
-    let report = client
-        .workspace_procs(&req)
+    let report = workspace
+        .procs(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -130,7 +146,7 @@ async fn run_procs(
 }
 
 async fn run_kill(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &KillArgs,
     json_mode: bool,
     color: ColorMode,
@@ -147,8 +163,8 @@ async fn run_kill(
         bot_id,
         all: args.all,
     };
-    let report = client
-        .workspace_kill(&req)
+    let report = workspace
+        .kill(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {

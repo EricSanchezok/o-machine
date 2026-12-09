@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use om_ext_mcp::env::{init_daemon_tracing, load_extension_runtime_env};
 use om_ext_mcp::{GatewayMcpHostPort, McpError, McpManager, McpManagerConfig};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use sdk::ExtensionClient;
 use sdk::daemon::run_extension_daemon;
 use tracing::{error, info};
@@ -32,16 +32,12 @@ async fn run() -> om_ext_mcp::Result<()> {
         .build_client()
         .map_err(|err| McpError::Transport(format!("build OMachineClient failed: {err}")))?;
 
-    let registration = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: env.runtime.source(),
-        capability_groups: Vec::new(),
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        signal_filter: None,
-        signal_specs: McpManager::signal_specs(),
-        control_services: McpManager::control_services(),
-    };
+    let registration = ExtensionRegistration::new(env.runtime.source())
+        .with_name("MCP Bridge")
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_platform(proto::current_platform_target())
+        .with_signal_specs(McpManager::signal_specs())
+        .with_control_services(McpManager::control_services());
     let ext_client = ExtensionClient::connect(omachine.clone(), registration);
     let host_port = Arc::new(GatewayMcpHostPort::new(
         env.runtime.source_id.clone(),

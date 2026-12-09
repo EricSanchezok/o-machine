@@ -27,8 +27,7 @@ use proto::event::{BlobData, EventKind, Part};
 use proto::hook::{HookInput, HookOutput};
 use proto::signal::{RuntimeChangeKind, Signal, SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{
-    ControlRequest, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration,
-    ExtensionServerFrame,
+    ControlRequest, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind, Value};
 use serde_json::json;
@@ -50,6 +49,7 @@ impl EchoTool {
                 name: name.to_owned(),
                 description: "Echo tool".to_owned(),
                 params_schema: json!({ "type": "object" }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -849,16 +849,10 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
     // Mount remote BeforeInput hook on `ext:demo`. When triggered, attempt re-entrant
     // `timeline.submit` from `ext:demo` -> immediately rejected with `invalid_argument`!
     let ext_src = SourceId::new("ext:demo")?;
-    let reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: proto::event::Source::new(ext_src, "extension"),
-        capability_groups: Vec::new(),
-        skills: Vec::new(),
-        hooks: vec![HookMeta::new("reenter", HookPoint::BeforeInput).with_timeout_ms(2_000)],
-        control_services: Vec::new(),
-        signal_filter: None,
-        signal_specs: Vec::new(),
-    };
+    let reg = ExtensionRegistration::new(proto::event::Source::new(ext_src, "extension"))
+        .with_hooks(vec![
+            HookMeta::new("reenter", HookPoint::BeforeInput).with_timeout_ms(2_000),
+        ]);
     let (session, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
     let _ = out_rx.recv().await;
 
@@ -1027,30 +1021,28 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
         "remote hook colliding with a local hook must be rejected transactionally"
     );
 
-    let make_reg = |namespaces: Vec<String>| ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: proto::event::Source::new(ext_src.clone(), "extension"),
-        capability_groups: vec![proto::capability::CapabilityGroup {
-            name: "tools".to_owned(),
-            exposure: AgentExposure::Foreground,
-            claim: None,
-            instructions: None,
-            entries: vec![CapabilitySpec {
-                name: "ping".to_owned(),
-                description: "ping".to_owned(),
-                params_schema: json!({ "type": "object" }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            }],
-        }],
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        control_services: namespaces
-            .into_iter()
-            .map(proto::ControlServiceSpec::new)
-            .collect(),
-        signal_filter: None,
-        signal_specs: Vec::new(),
+    let make_reg = |namespaces: Vec<String>| {
+        ExtensionRegistration::new(proto::event::Source::new(ext_src.clone(), "extension"))
+            .with_capability_groups(vec![proto::capability::CapabilityGroup {
+                name: "tools".to_owned(),
+                exposure: AgentExposure::Foreground,
+                claim: None,
+                instructions: None,
+                entries: vec![CapabilitySpec {
+                    name: "ping".to_owned(),
+                    description: "ping".to_owned(),
+                    params_schema: json!({ "type": "object" }),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                }],
+            }])
+            .with_control_services(
+                namespaces
+                    .into_iter()
+                    .map(proto::ControlServiceSpec::new)
+                    .collect::<Vec<_>>(),
+            )
     };
 
     // Connect epoch 1 cleanly.
@@ -1156,16 +1148,8 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
     )?;
 
     let ext_src = SourceId::new("ext:demo")?;
-    let reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: proto::event::Source::new(ext_src, "extension"),
-        capability_groups: Vec::new(),
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        control_services: vec![proto::ControlServiceSpec::new("demo")],
-        signal_filter: None,
-        signal_specs: Vec::new(),
-    };
+    let reg = ExtensionRegistration::new(proto::event::Source::new(ext_src, "extension"))
+        .with_control_services([proto::ControlServiceSpec::new("demo")]);
     let (sess, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
     let _ = out_rx.recv().await;
 
@@ -1331,12 +1315,13 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     let gw = h.kernel.gateway();
     let mut mesh = mount_peer_control_mesh(gw).await?;
 
-    // 1. Public `control.list` exposes all 3 services with action metadata & schemas.
+    // 1. Public `control.list` exposes all 3 peer services plus built-in `ext` with action metadata & schemas.
     let list_resp = control_on(gw, "tok-a", "control.list", json!({})).await;
     assert!(list_resp.ok, "{:?}", list_resp.payload);
     let services: Vec<ControlServiceSummary> =
         serde_json::from_value(list_resp.payload["services"].clone())?;
-    assert_eq!(services.len(), 3);
+    assert_eq!(services.len(), 4);
+    assert!(services.iter().any(|s| s.namespace == "ext"));
     let beta_svc = services
         .iter()
         .find(|s| s.namespace == "beta")
@@ -1403,12 +1388,12 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     let echo_resp = call_echo.await?;
     assert!(echo_resp.ok && echo_resp.payload == json!({ "echoed": 42 }));
 
-    // 4. Disconnecting `gamma` removes it from `control.list`.
+    // 4. Disconnecting `gamma` removes it from `control.list` (alpha, beta, and built-in ext remain).
     mesh.sess_c.disconnect();
     let after_list = control_on(gw, "tok-a", "control.list", json!({})).await;
     let remaining: Vec<ControlServiceSummary> =
         serde_json::from_value(after_list.payload["services"].clone())?;
-    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining.len(), 3);
     assert!(remaining.iter().all(|s| s.namespace != "gamma"));
 
     mesh.sess_b.disconnect();
@@ -1993,5 +1978,274 @@ async fn hardening_multihop_control_cancel_cascade() -> TestResult {
     assert!(!inner_res.ok && inner_res.payload["code"] == "cancelled");
     sess_b.disconnect();
     sess_a.disconnect();
+    Ok(())
+}
+
+struct StubSupervisor {
+    supervised_id: ExtensionId,
+}
+
+#[async_trait::async_trait]
+impl kernel::gateway::ExtensionSupervisor for StubSupervisor {
+    fn list_supervised(&self) -> Vec<proto::ExtensionSummary> {
+        vec![self.sample_summary()]
+    }
+
+    fn get_supervised(&self, id: &ExtensionId) -> Option<proto::ExtensionDetail> {
+        (id == &self.supervised_id).then(|| proto::ExtensionDetail {
+            summary: self.sample_summary(),
+            manifest: None,
+            installed_at_ms: Some(1_700_000_000_000),
+            stderr_tail: vec!["sensitive-daemon-line".to_owned()],
+        })
+    }
+
+    fn is_supervised(&self, id: &ExtensionId) -> bool {
+        id == &self.supervised_id
+    }
+
+    async fn install(
+        &self,
+        _: proto::ExtensionInstallRequest,
+    ) -> kernel::Result<proto::ExtensionInstallResult> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    async fn remove(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    async fn set_enabled(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionSummary> {
+        Ok(self.sample_summary())
+    }
+
+    async fn reload(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
+        Ok(self.sample_summary())
+    }
+
+    async fn config_get(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionConfigView> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    async fn config_patch(
+        &self,
+        _: proto::ExtensionConfigPatchRequest,
+    ) -> kernel::Result<proto::ExtensionConfigPatchResult> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    async fn config_self(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionConfigSnapshot> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    async fn config_test(
+        &self,
+        _: &ExtensionId,
+        _: kernel::gateway::ControlContext,
+    ) -> kernel::Result<proto::ExtensionConfigTestResult> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+}
+
+impl StubSupervisor {
+    fn sample_summary(&self) -> proto::ExtensionSummary {
+        proto::ExtensionSummary {
+            id: self.supervised_id.clone(),
+            name: Some("Local Supervised".to_owned()),
+            version: Some("0.1.0".to_owned()),
+            platform: None,
+            connected: false,
+            epoch: None,
+            last_seen_at: None,
+            control_namespaces: Vec::new(),
+            interfaces: Vec::new(),
+            permissions: ExtensionPermissions::minimal(self.supervised_id.clone()),
+            management: proto::ExtensionManagement::Supervised {
+                enabled: true,
+                state: proto::ExtensionRuntimeState::Running,
+                pid: Some(4242),
+                restarts: 0,
+                config_revision: 0,
+                missing_config: Vec::new(),
+                last_error: None,
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+
+    // 1. Even with NO ExtensionSupervisor attached, `control.list` advertises `ext`.
+    let services = gw.list_control_services();
+    let ext_svc = services
+        .iter()
+        .find(|s| s.namespace == proto::EXT_CONTROL_NAMESPACE)
+        .ok_or("expected native ext service in control.list")?;
+    assert_eq!(ext_svc.interface.as_deref(), Some("ext"));
+
+    // 2. Minting a persisted external extension token surfaces it immediately BEFORE first connect.
+    let mut mac_perms = ExtensionPermissions::minimal(ExtensionId::new("mac-ws")?);
+    mac_perms.upcalls.insert(UpcallKind::Control);
+    mac_perms.control_provide.insert("mac-ws-exec".to_owned());
+    let created = gw
+        .create_token(proto::permissions::CreateTokenRequest {
+            source_id: SourceId::new("ext:mac-ws")?,
+            planes: proto::permissions::PlaneAccess {
+                data: false,
+                control: true,
+                extension: true,
+            },
+            label: Some("Eric MacBook".to_owned()),
+            ttl_secs: None,
+            extension: Some(mac_perms),
+        })
+        .await?;
+
+    let pre = control_on(gw, "tok-op", "ext.list", json!({})).await;
+    assert!(
+        pre.ok,
+        "ext.list should succeed without supervisor: {pre:?}"
+    );
+    let pre_list: Vec<proto::ExtensionSummary> =
+        serde_json::from_value(pre.payload["extensions"].clone())?;
+    assert_eq!(pre_list.len(), 1);
+    assert_eq!(pre_list[0].id.as_str(), "mac-ws");
+    assert_eq!(pre_list[0].name.as_deref(), Some("Eric MacBook"));
+    assert!(!pre_list[0].connected && pre_list[0].last_seen_at.is_none());
+    assert!(matches!(
+        &pre_list[0].management,
+        proto::ExtensionManagement::External { persisted: true, token_ids }
+            if token_ids == &vec![created.summary.id.clone()]
+    ));
+
+    // 3. Handshake persists self-description + interface; filters and `control.list` reflect it.
+    let reg = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:mac-ws")?,
+        "extension",
+    ))
+    .with_name("MacBook Workspace")
+    .with_version("0.2.0")
+    .with_platform("macos-aarch64")
+    .with_control_services([proto::ControlServiceSpec::new("mac-ws-exec")
+        .with_interface("workspace")
+        .with_description("Remote Mac workspace")]);
+    let (sess, mut rx, _) = gw.connect_extension(&created.token, reg).await?;
+    let _ = rx.recv().await;
+
+    let work_svc = gw
+        .list_control_services()
+        .into_iter()
+        .find(|s| s.namespace == "mac-ws-exec")
+        .ok_or("expected mac-ws-exec control service")?;
+    assert_eq!(work_svc.interface.as_deref(), Some("workspace"));
+
+    let filtered = control_on(
+        gw,
+        "tok-op",
+        "ext.list",
+        json!({ "interface": "workspace", "connected": true }),
+    )
+    .await;
+    assert!(filtered.ok, "filtered ext.list failed: {filtered:?}");
+    let ws_list: Vec<proto::ExtensionSummary> =
+        serde_json::from_value(filtered.payload["extensions"].clone())?;
+    assert_eq!(ws_list.len(), 1);
+    assert_eq!(ws_list[0].name.as_deref(), Some("MacBook Workspace"));
+    assert_eq!(ws_list[0].version.as_deref(), Some("0.2.0"));
+    assert_eq!(ws_list[0].platform.as_deref(), Some("macos-aarch64"));
+    assert_eq!(ws_list[0].control_namespaces, vec!["mac-ws-exec"]);
+    assert_eq!(ws_list[0].interfaces, vec!["workspace"]);
+    assert!(ws_list[0].connected && ws_list[0].last_seen_at.is_some());
+
+    let no_match = control_on(gw, "tok-op", "ext.list", json!({ "interface": "browser" })).await;
+    assert_eq!(no_match.payload["extensions"], json!([]));
+    let bad_filter = control_on(
+        gw,
+        "tok-op",
+        "ext.list",
+        json!({ "interface": "BAD_IFACE" }),
+    )
+    .await;
+    assert!(!bad_filter.ok && bad_filter.payload["code"] == "invalid_argument");
+
+    // 4. Disconnect retains offline peer metadata in RAM & StateStore.
+    sess.disconnect();
+    let offline_detail: proto::ExtensionDetail = serde_json::from_value(
+        control_on(gw, "tok-op", "ext.get", json!({ "id": "mac-ws" }))
+            .await
+            .payload["extension"]
+            .clone(),
+    )?;
+    assert!(!offline_detail.summary.connected && offline_detail.summary.epoch.is_none());
+    assert_eq!(offline_detail.summary.interfaces, vec!["workspace"]);
+    assert!(offline_detail.manifest.is_none() && offline_detail.installed_at_ms.is_none());
+
+    verify_supervisor_redaction_and_gc(&h, &created.summary.id).await
+}
+
+async fn verify_supervisor_redaction_and_gc(h: &TestHarness, mac_token_id: &str) -> TestResult {
+    let gw = h.kernel.gateway();
+    // 5. With supervisor attached: extension caller can read `ext.list`/`ext.get` with `stderr_tail`
+    //    redacted, cannot mutate, and supervision ops on External return explicit invalid_argument.
+    let stub: Arc<dyn kernel::gateway::ExtensionSupervisor> = Arc::new(StubSupervisor {
+        supervised_id: ExtensionId::new("local-mem")?,
+    });
+    gw.attach_extension_supervisor(Arc::downgrade(&stub));
+
+    let obs_perms = ExtensionPermissions::minimal(ExtensionId::new("observer")?);
+    gw.set_memory_token("tok-obs", TokenPolicy::extension(obs_perms))?;
+
+    let op_local: proto::ExtensionDetail = serde_json::from_value(
+        control_on(gw, "tok-op", "ext.get", json!({ "id": "local-mem" }))
+            .await
+            .payload["extension"]
+            .clone(),
+    )?;
+    assert_eq!(op_local.stderr_tail, vec!["sensitive-daemon-line"]);
+
+    let ext_local: proto::ExtensionDetail = serde_json::from_value(
+        control_on(gw, "tok-obs", "ext.get", json!({ "id": "local-mem" }))
+            .await
+            .payload["extension"]
+            .clone(),
+    )?;
+    assert!(
+        ext_local.stderr_tail.is_empty(),
+        "extension caller must receive redacted stderr_tail"
+    );
+    let ext_disable = control_on(gw, "tok-obs", "ext.disable", json!({ "id": "local-mem" })).await;
+    assert!(!ext_disable.ok && ext_disable.payload["code"] == "unauthorized");
+
+    let op_disable_ext = control_on(gw, "tok-op", "ext.disable", json!({ "id": "mac-ws" })).await;
+    assert!(
+        !op_disable_ext.ok
+            && op_disable_ext.payload["code"] == "invalid_argument"
+            && op_disable_ext.payload["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("externally managed")),
+        "expected external-only rejection, got {op_disable_ext:?}"
+    );
+
+    // 6. Revoking mac-ws's last token GCs both directory visibility and StateStore peer record.
+    assert!(
+        h.state.get("kernel:ext:peer:mac-ws").await?.is_some(),
+        "expected persisted peer metadata prior to token revocation"
+    );
+    assert!(gw.revoke_token(mac_token_id).await?);
+    assert!(
+        h.state.get("kernel:ext:peer:mac-ws").await?.is_none(),
+        "revoking last external token must GC kernel:ext:peer:<id>"
+    );
+    let gone = control_on(gw, "tok-op", "ext.get", json!({ "id": "mac-ws" })).await;
+    assert!(!gone.ok && gone.payload["code"] == "not_found");
+    drop(stub);
     Ok(())
 }

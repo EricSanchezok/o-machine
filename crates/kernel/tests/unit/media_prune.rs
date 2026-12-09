@@ -29,6 +29,7 @@ fn fg_event(id: u64, created_at: i64, kind: EventKind) -> Event {
         source: None,
         kind,
         interrupted: false,
+        idempotency_key: None,
         created_at,
     }
 }
@@ -40,6 +41,7 @@ fn bot_event(bot: &BotId, id: u64, created_at: i64, kind: EventKind) -> Event {
         source: None,
         kind,
         interrupted: false,
+        idempotency_key: None,
         created_at,
     }
 }

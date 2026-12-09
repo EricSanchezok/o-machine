@@ -141,6 +141,7 @@ fn open_spec(name: &str) -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -329,11 +330,9 @@ async fn not_found_fuzzy_suggestions_respect_prefix_priority_and_caller_visibili
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "scoped-bot".to_owned(),
-            "Test policy visibility".to_owned(),
-            None,
-            Some(vec![Part::text("try tools")]),
-            Some(policy),
+            proto::control::BotSpawnRequest::new("scoped-bot", "Test policy visibility")
+                .with_parts(vec![Part::text("try tools")])
+                .with_policy(policy),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -444,11 +443,9 @@ async fn exposure_and_policy_denials_provide_actionable_remediation_hints() -> T
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "policy-bot".to_owned(),
-            "Check hints".to_owned(),
-            None,
-            Some(vec![Part::text("go")]),
-            Some(policy),
+            proto::control::BotSpawnRequest::new("policy-bot", "Check hints")
+                .with_parts(vec![Part::text("go")])
+                .with_policy(policy),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -510,6 +507,7 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: vec!["job:{cmd}".to_owned()],
         interrupt_policy: InterruptPolicy::Cancel,
     };
@@ -687,6 +685,7 @@ async fn uncompilable_third_party_schema_registers_gracefully_and_executes() -> 
                 name: "broken_schema".to_owned(),
                 description: "has invalid json schema".to_owned(),
                 params_schema: json!({ "type": 12345 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -731,6 +730,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
                     "properties": { "mode": { "type": "string" } },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },

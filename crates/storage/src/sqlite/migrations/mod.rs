@@ -26,7 +26,10 @@ use rusqlite_migration::{M, Migrations};
 
 use crate::sqlite::db::backup_connection_sync;
 
-const MIGRATION_LIST: &[M<'static>] = &[M::up(include_str!("sql/0001_initial.sql"))];
+const MIGRATION_LIST: &[M<'static>] = &[
+    M::up(include_str!("sql/0001_initial.sql")),
+    M::up(include_str!("sql/0002_bot_labels_and_model.sql")),
+];
 
 /// Target SQLite `PRAGMA user_version` expected by this binary.
 pub const TARGET_SCHEMA_VERSION: usize = MIGRATION_LIST.len();

@@ -444,8 +444,14 @@ async fn convert_server_result(
         ServerResult::CallToolResult(res) => res,
         ServerResult::EmptyResult(_) => CallToolResult::default(),
         other => {
+            tracing::debug!(
+                server = %server_name,
+                tool = %tool_name,
+                response = ?other,
+                "MCP tool returned unexpected response variant"
+            );
             return Err(ExtensionHandlerError::internal(format!(
-                "MCP tool '{server_name}.{tool_name}' returned unexpected response variant: {other:?}"
+                "MCP tool '{server_name}.{tool_name}' returned an unexpected response type"
             )));
         }
     };
@@ -510,7 +516,10 @@ async fn convert_content_block(
                 );
                 store_base64_blob(&blob, &mime, Some(uri), host).await
             }
-            other => Ok(Part::text(format!("{other:?}"))),
+            other => {
+                tracing::debug!(variant = ?other, "ignoring unsupported MCP embedded resource variant");
+                Ok(Part::text("[unsupported MCP resource content]"))
+            }
         },
         ContentBlock::ResourceLink(res) => {
             let mut line = format!("[resource_link: {} ({})]", res.name, res.uri);
@@ -524,7 +533,10 @@ async fn convert_content_block(
             }
             Ok(Part::text(line))
         }
-        other => Ok(Part::text(format!("{other:?}"))),
+        other => {
+            tracing::debug!(variant = ?other, "ignoring unsupported MCP content block variant");
+            Ok(Part::text("[unsupported MCP content block]"))
+        }
     }
 }
 

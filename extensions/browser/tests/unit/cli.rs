@@ -5,10 +5,17 @@
 //! Pure unit tests for `om-browser` CLI formatters (`ui.rs`) and wizard validators (`wizard.rs`).
 
 use host::theme::ColorMode;
-use om_ext_browser::cli::ui::{format_bytes, render_tabs_view};
+use om_ext_browser::cli::ui::{
+    cli_command_prefix, format_bytes, render_credentials_view, render_handoff_paused,
+    render_profiles_view, render_states_view, render_tabs_view,
+};
 use om_ext_browser::cli::wizard::parse_domain_list;
 use om_ext_browser::contract::validate_totp_base32;
-use om_ext_browser::{BrowserTabListReport, TabStatus, TabSummary};
+use om_ext_browser::{
+    BrowserControlClient, BrowserProfileListReport, BrowserStateListReport, BrowserTabListReport,
+    CredentialListReport, DEFAULT_BROWSER_CONTROL_NAMESPACE, TabStatus, TabSummary,
+};
+use sdk::{ClientConfig, OMachineClient};
 
 #[test]
 fn format_bytes_renders_human_readable_units() {
@@ -78,5 +85,80 @@ fn wizard_validators_normalize_domains_and_validate_totp_base32()
     assert!(validate_totp_base32("JBSWY3DPEHPK3PXP====").is_ok());
     assert!(validate_totp_base32("not-base32-0189!").is_err());
     assert!(validate_totp_base32("A").is_err());
+    Ok(())
+}
+
+#[test]
+fn namespace_hints_and_control_client_validation() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        cli_command_prefix(DEFAULT_BROWSER_CONTROL_NAMESPACE),
+        "om browser"
+    );
+    assert_eq!(
+        cli_command_prefix("browser-macbook"),
+        "om browser --namespace browser-macbook"
+    );
+
+    let default_profiles = render_profiles_view(
+        &BrowserProfileListReport {
+            profiles: Vec::new(),
+        },
+        DEFAULT_BROWSER_CONTROL_NAMESPACE,
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(default_profiles.contains("om browser profile create <name>"));
+    assert!(!default_profiles.contains("--namespace"));
+
+    let mac_profiles = render_profiles_view(
+        &BrowserProfileListReport {
+            profiles: Vec::new(),
+        },
+        "browser-macbook",
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(mac_profiles.contains("om browser --namespace browser-macbook profile create <name>"));
+
+    let mac_states = render_states_view(
+        &BrowserStateListReport { states: Vec::new() },
+        "browser-macbook",
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(
+        mac_states
+            .contains("om browser --namespace browser-macbook state save <name> --tab <tab_id>")
+    );
+
+    let mac_creds = render_credentials_view(
+        &CredentialListReport {
+            credentials: Vec::new(),
+        },
+        "browser-macbook",
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(mac_creds.contains("om browser --namespace browser-macbook credential set"));
+
+    let mac_handoff =
+        render_handoff_paused("tab_42", Some("2fa"), "browser-macbook", ColorMode::Plain);
+    assert!(mac_handoff.contains("om browser --namespace browser-macbook handoff resume tab_42"));
+
+    let client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:18789", "tok_test"))?;
+    assert_eq!(
+        BrowserControlClient::default_namespace(&client).namespace(),
+        DEFAULT_BROWSER_CONTROL_NAMESPACE
+    );
+    assert_eq!(
+        BrowserControlClient::new(&client, "browser-macbook")?.namespace(),
+        "browser-macbook"
+    );
+    for bad in ["", "status", "Bad_NS"] {
+        assert!(
+            BrowserControlClient::new(&client, bad).is_err(),
+            "BrowserControlClient must reject invalid namespace '{bad}'"
+        );
+    }
     Ok(())
 }

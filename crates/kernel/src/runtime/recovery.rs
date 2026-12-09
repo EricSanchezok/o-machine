@@ -159,7 +159,7 @@ async fn run_single_infer_attempt<H: TurnHost>(
         capabilities: deps.capability_specs,
         temperature: None,
         max_tokens: None,
-        reasoning_effort: None,
+        reasoning_effort: deps.reasoning_effort,
         extra: None,
     };
 

@@ -27,6 +27,8 @@ pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {
             | "identity.get"
             | "skill.list"
             | "skill.get"
+            | "ext.list"
+            | "ext.get"
     )
 }
 

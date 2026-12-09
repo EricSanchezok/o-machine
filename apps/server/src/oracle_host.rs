@@ -1227,6 +1227,7 @@ impl OracleHost {
     pub fn control_service_spec() -> proto::ControlServiceSpec {
         use proto::ControlActionSpec;
         proto::ControlServiceSpec::new(ORACLE_CONTROL_NAMESPACE)
+            .with_interface(ORACLE_CONTROL_NAMESPACE)
             .with_description("Host LLM provider, failover route, catalog, and probe control")
             .with_actions(vec![
                 ControlActionSpec::new(

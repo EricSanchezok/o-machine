@@ -5,32 +5,38 @@
 //! Stateful `BotPool` orchestrating `spawn`, `talk`, `stop`, `close`, `query`, `recover`,
 //! 64-slot `Running`-first roster caching, semaphore queuing, and `BotTurnHost`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use proto::Actor;
 use proto::capability::CapabilityCall;
+use proto::control::BotSpawnRequest;
 use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::Signal;
+use proto::store::{normalize_bot_label_patch, normalize_bot_labels};
 use proto::{BotId, SourceId};
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::bot::compactor::{BotCompactionDeps, compact_bot_now, maybe_compact_bot};
-use crate::bot::context::{BotContextBuild, build_bot_context};
+use crate::bot::context::{
+    BotContextBuild, BotItemsProjection, build_bot_context, project_bot_items,
+};
 use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::hook::HookRegistry;
-use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
+use crate::oracle::{
+    Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle, validate_model_and_effort,
+};
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
+    TurnSurface, format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
@@ -269,39 +275,57 @@ impl BotPool {
         self.bots.query(query).await
     }
 
-    /// Creates a new specialist `Bot` in `BotStore` with optional [`BotPolicy`] and optionally
-    /// delivers `initial_parts` attributed to `sender`.
+    /// Creates a new specialist `Bot` in `BotStore` from a typed [`BotSpawnRequest`] and optionally
+    /// delivers initial `parts` attributed to `sender`.
     pub async fn spawn(
         self: &Arc<Self>,
         sender: &BotSender,
-        name: String,
-        role: String,
-        instructions: Option<String>,
-        initial_parts: Option<Vec<Part>>,
-        policy: Option<BotPolicy>,
+        req: BotSpawnRequest,
     ) -> Result<BotRecord> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
         }
-        let name = name.trim().to_owned();
-        let role = role.trim().to_owned();
+        let name = req.name.trim().to_owned();
+        let role = req.role.trim().to_owned();
         if name.is_empty() || role.is_empty() {
             return Err(KernelError::InvalidArgument(
                 "bot 'name' and 'role' must not be empty".to_owned(),
             ));
         }
-        if let Some(parts) = initial_parts.as_deref() {
+        if let Some(parts) = req.parts.as_deref() {
             validate_non_empty_parts(parts)?;
         }
-        let policy = match policy {
+        let policy = match req.policy {
             Some(raw) => raw.normalize().map_err(KernelError::InvalidArgument)?,
             None => BotPolicy::default(),
         };
+        let model = match req.model {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(KernelError::InvalidArgument(
+                        "bot 'model' must not be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let labels = normalize_bot_labels(req.labels).map_err(KernelError::InvalidArgument)?;
+        validate_bot_label_write_access(sender, labels.keys().map(String::as_str))?;
+        let reasoning_effort = req.reasoning_effort;
+        if model.is_some() || reasoning_effort.is_some() {
+            let cfg = self.live_config.snapshot();
+            let effective_model = model.as_deref().unwrap_or_else(|| cfg.resolved_bot_model());
+            let effective_effort = reasoning_effort.or(cfg.bot_reasoning_effort);
+            validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
+        }
 
         let now = self.clock.now_ms();
         let seq = self.next_id_seq.fetch_add(1, Ordering::Relaxed);
         let id = BotId::new(format!("bot_{now}_{seq}"))?;
-        let clean_inst = instructions
+        let clean_inst = req
+            .instructions
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
@@ -312,6 +336,9 @@ impl BotPool {
             role,
             instructions: clean_inst,
             policy,
+            model,
+            reasoning_effort,
+            labels,
             status: BotStatus::Idle,
             status_note: None,
             compacted_through_id: 0,
@@ -323,14 +350,18 @@ impl BotPool {
         };
         self.bots.create(&record).await?;
         self.refresh_roster().await?;
+        self.publish_bot_updated(&record);
         tracing::info!(
             bot_id = %id,
             name = %record.name,
             in_roster = record.policy.in_roster,
+            model = ?record.model,
+            reasoning_effort = ?record.reasoning_effort,
+            labels_count = record.labels.len(),
             "bot spawned"
         );
 
-        if let Some(parts) = initial_parts {
+        if let Some(parts) = req.parts {
             let _ = self
                 .talk(sender, &id, parts, Priority::Normal, None)
                 .await?;
@@ -343,72 +374,57 @@ impl BotPool {
         Ok(record)
     }
 
-    /// Partially updates a non-`Closed` Bot's profile (`name`, `role`, `instructions`) and/or
-    /// [`BotPolicy`] (persists and refreshes the live roster immediately; changes to prompt/policy
-    /// apply cleanly on the Bot's next run).
-    pub async fn patch(&self, bot_id: &BotId, patch: BotPatch) -> Result<BotRecord> {
+    /// Partially updates a non-`Closed` Bot's profile (`name`, `role`, `instructions`, `model`,
+    /// `reasoning_effort`, `labels`) and/or [`BotPolicy`] attributed to `sender` (persists,
+    /// refreshes the live roster, and emits [`Signal::BotUpdated`] immediately; changes to
+    /// prompt/model/policy/labels apply cleanly on the Bot's next run).
+    pub async fn patch(
+        &self,
+        sender: &BotSender,
+        bot_id: &BotId,
+        patch: BotPatch,
+    ) -> Result<BotRecord> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
         }
-        if patch.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "bot patch must specify at least one field to update".to_owned(),
-            ));
+        let normalized = normalize_bot_patch(patch)?;
+        validate_bot_label_write_access(sender, normalized.labels.keys().map(String::as_str))?;
+        if !normalized.model.is_unchanged() || !normalized.reasoning_effort.is_unchanged() {
+            let existing = self
+                .bots
+                .get(bot_id)
+                .await?
+                .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+            if existing.status.is_closed() {
+                return Err(KernelError::BotClosed(bot_id.clone()));
+            }
+            let next_model = match &normalized.model {
+                FieldPatch::Unchanged => existing.model.as_deref(),
+                FieldPatch::Clear => None,
+                FieldPatch::Set(m) => Some(m.as_str()),
+            };
+            let next_effort = match normalized.reasoning_effort {
+                FieldPatch::Unchanged => existing.reasoning_effort,
+                FieldPatch::Clear => None,
+                FieldPatch::Set(e) => Some(e),
+            };
+            let cfg = self.live_config.snapshot();
+            let effective_model = next_model.unwrap_or_else(|| cfg.resolved_bot_model());
+            let effective_effort = next_effort.or(cfg.bot_reasoning_effort);
+            validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
         }
-        let name = match patch.name {
-            Some(raw) => {
-                let trimmed = raw.trim().to_owned();
-                if trimmed.is_empty() {
-                    return Err(KernelError::InvalidArgument(
-                        "bot 'name' must not be empty".to_owned(),
-                    ));
-                }
-                Some(trimmed)
-            }
-            None => None,
-        };
-        let role = match patch.role {
-            Some(raw) => {
-                let trimmed = raw.trim().to_owned();
-                if trimmed.is_empty() {
-                    return Err(KernelError::InvalidArgument(
-                        "bot 'role' must not be empty".to_owned(),
-                    ));
-                }
-                Some(trimmed)
-            }
-            None => None,
-        };
-        let instructions = match patch.instructions {
-            FieldPatch::Unchanged => FieldPatch::Unchanged,
-            FieldPatch::Clear => FieldPatch::Clear,
-            FieldPatch::Set(raw) => {
-                let trimmed = raw.trim().to_owned();
-                if trimmed.is_empty() {
-                    FieldPatch::Clear
-                } else {
-                    FieldPatch::Set(trimmed)
-                }
-            }
-        };
-        let policy = patch
-            .policy
-            .map(|pp| pp.normalize().map_err(KernelError::InvalidArgument))
-            .transpose()?;
 
-        let normalized = BotPatch {
-            name,
-            role,
-            instructions,
-            policy,
-        };
         let now = self.clock.now_ms();
         let updated = self.bots.patch(bot_id, &normalized, now).await?;
         self.refresh_roster().await?;
+        self.publish_bot_updated(&updated);
         tracing::info!(
             bot_id = %bot_id,
             name = %updated.name,
             in_roster = updated.policy.in_roster,
+            model = ?updated.model,
+            reasoning_effort = ?updated.reasoning_effort,
+            labels_count = updated.labels.len(),
             "bot patched"
         );
         Ok(updated)
@@ -795,11 +811,9 @@ impl BotPool {
                 .bots
                 .query(&BotQuery {
                     status: Some(BotStatus::Running),
-                    owner: None,
-                    in_roster: None,
-                    keyword: None,
                     cursor,
                     limit: 512,
+                    ..BotQuery::default()
                 })
                 .await?;
             for summary in stale_page.items {
@@ -1004,22 +1018,24 @@ impl BotPool {
         }
 
         let cfg = self.live_config.snapshot();
-        let bot_model = cfg.resolved_bot_model();
+        let effective_model = record
+            .model
+            .clone()
+            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
+        let effective_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
         let model_spec = self
             .oracle
-            .model(bot_model)
-            .unwrap_or_else(|| ModelSpec::fallback(bot_model));
-        let mut host = BotTurnHost {
-            pool: self,
-            cfg: Arc::clone(&cfg),
-            actor_id: format!("bot:{bot_id}"),
+            .model(&effective_model)
+            .unwrap_or_else(|| ModelSpec::fallback(&effective_model));
+        let mut host = BotTurnHost::new(
+            self,
+            Arc::clone(&cfg),
             turn_id,
             record,
-            current_hop: 0,
-            max_context_tokens: model_spec.max_context_tokens,
-            media_pruned_through_id: 0,
-            turn_abort: turn_abort.clone(),
-        };
+            effective_model.clone(),
+            model_spec.max_context_tokens,
+            turn_abort.clone(),
+        );
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
         if initial_events.is_empty() {
@@ -1027,43 +1043,22 @@ impl BotPool {
                 partial_event: None,
             });
         }
-        let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
-        let group_instructions = self
-            .capabilities
-            .bot_group_instructions_for(&host.record.policy);
-        let skills = self.skills.summaries_for_policy(Some(&host.record.policy));
+        host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        host.turn_user_events = initial_events;
+        let surface =
+            TurnSurface::for_bot(&host.record.policy, &self.capabilities, &self.skills, &cfg);
+        let mut ctx = self
+            .prepare_bot_context(bot_id, &mut host, &cfg, &model_spec, &surface, turn_abort)
+            .await?;
 
-        let (mut ctx, next_media_watermark) = build_bot_context(BotContextBuild {
-            record: &host.record,
-            model: &model_spec,
-            group_instructions: &group_instructions,
-            skills: &skills,
-            static_slots: &cfg.static_slots,
-            max_static_bytes: cfg.max_static_slot_bytes,
-            hooks: self.hooks.as_ref(),
-            max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
-            media_pruned_through_id: self.media_watermark(bot_id),
-            media_cache_ttl_ms: i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX),
-            media_keep_recent_turns: cfg.media_keep_recent_turns,
-            turn_start_id,
-            initial_events: &initial_events,
-            now_ms: self.clock.now_ms(),
-            cancel: turn_abort,
-            events: self.events.as_ref(),
-            blobs: self.blobs.as_ref(),
-            telemetry: self.telemetry.as_ref(),
-            clock: self.clock.as_ref(),
-        })
-        .await?;
-        self.record_media_watermark(bot_id, next_media_watermark);
-        host.media_pruned_through_id = next_media_watermark;
-
-        let bot_specs = self.capabilities.bot_capabilities_for(&host.record.policy);
         let bot_policy = host.record.policy.clone();
+        let bot_labels = Arc::clone(&host.bot_labels);
         let deps = TurnDeps {
-            model: bot_model,
-            capability_specs: &bot_specs,
+            model: &effective_model,
+            reasoning_effort: effective_effort,
+            capability_specs: &surface.capabilities,
             bot_policy: Some(&bot_policy),
+            bot_labels: Some(&bot_labels),
             budget: cfg.bot_default_budget.clone(),
             capability_idle_timeout: cfg.capability_idle_timeout,
             stuck_warn_threshold: cfg.stuck_warn_threshold,
@@ -1080,6 +1075,41 @@ impl BotPool {
 
         self.publish_bot_status(&host.record, BotStatus::Running, None);
         run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
+    }
+
+    async fn prepare_bot_context(
+        &self,
+        bot_id: &BotId,
+        host: &mut BotTurnHost<'_>,
+        cfg: &LiveConfigSnapshot,
+        model_spec: &ModelSpec,
+        surface: &TurnSurface,
+        turn_abort: &CancelToken,
+    ) -> Result<crate::oracle::Context> {
+        let (ctx, next_media_watermark) = build_bot_context(BotContextBuild {
+            record: &host.record,
+            bot_labels: &host.bot_labels,
+            actor: host.actor(),
+            model: model_spec,
+            surface,
+            hooks: self.hooks.as_ref(),
+            max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
+            media_pruned_through_id: self.media_watermark(bot_id),
+            media_cache_ttl_ms: i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX),
+            media_keep_recent_turns: cfg.media_keep_recent_turns,
+            turn_start_id: host.turn_start_id,
+            initial_events: &host.turn_user_events,
+            now_ms: self.clock.now_ms(),
+            cancel: turn_abort,
+            events: self.events.as_ref(),
+            blobs: self.blobs.as_ref(),
+            telemetry: self.telemetry.as_ref(),
+            clock: self.clock.as_ref(),
+        })
+        .await?;
+        self.record_media_watermark(bot_id, next_media_watermark);
+        host.media_pruned_through_id = next_media_watermark;
+        Ok(ctx)
     }
 
     fn media_watermark(&self, bot_id: &BotId) -> u64 {
@@ -1204,6 +1234,12 @@ impl BotPool {
                 "message": message,
             }),
             created_at: self.clock.now_ms(),
+        });
+    }
+
+    fn publish_bot_updated(&self, record: &BotRecord) {
+        self.signals.publish_fact_with(|| Signal::BotUpdated {
+            bot: Box::new(BotSummary::from(record)),
         });
     }
 
@@ -1490,13 +1526,45 @@ struct BotTurnHost<'a> {
     actor_id: String,
     turn_id: u64,
     record: BotRecord,
+    bot_labels: Arc<BTreeMap<String, String>>,
+    effective_model: String,
     current_hop: u8,
     max_context_tokens: usize,
     media_pruned_through_id: u64,
+    turn_start_id: u64,
+    turn_user_events: Vec<Event>,
     turn_abort: CancelToken,
 }
 
-impl BotTurnHost<'_> {
+impl<'a> BotTurnHost<'a> {
+    fn new(
+        pool: &'a BotPool,
+        cfg: Arc<LiveConfigSnapshot>,
+        turn_id: u64,
+        record: BotRecord,
+        effective_model: String,
+        max_context_tokens: usize,
+        turn_abort: CancelToken,
+    ) -> Self {
+        let actor_id = format!("bot:{}", record.id);
+        let bot_labels = Arc::new(record.labels.clone());
+        Self {
+            pool,
+            cfg,
+            actor_id,
+            turn_id,
+            record,
+            bot_labels,
+            effective_model,
+            current_hop: 0,
+            max_context_tokens,
+            media_pruned_through_id: 0,
+            turn_start_id: u64::MAX,
+            turn_user_events: Vec::new(),
+            turn_abort,
+        }
+    }
+
     fn actor(&self) -> Actor {
         Actor::Bot {
             id: self.record.id.clone(),
@@ -1504,6 +1572,51 @@ impl BotTurnHost<'_> {
             role: Some(self.record.role.clone()),
             hop: self.current_hop,
         }
+    }
+
+    fn build_compaction_deps<'b>(
+        pool: &'b BotPool,
+        model: &'b str,
+        max_context_tokens: usize,
+        watermark_pct: u8,
+        min_recent_steps: usize,
+    ) -> BotCompactionDeps<'b> {
+        BotCompactionDeps {
+            model,
+            max_context_tokens,
+            watermark_pct,
+            min_recent_steps,
+            infer: &pool.infer,
+            events: pool.events.as_ref(),
+            bots: pool.bots.as_ref(),
+            telemetry: pool.telemetry.as_ref(),
+            clock: pool.clock.as_ref(),
+        }
+    }
+
+    async fn project_items(
+        &self,
+        uncompacted_events: &[Event],
+        cancel: &CancelToken,
+    ) -> Vec<EventKind> {
+        project_bot_items(BotItemsProjection {
+            record: &self.record,
+            bot_labels: &self.bot_labels,
+            actor: self.actor(),
+            model_id: &self.effective_model,
+            turn_start_id: self.turn_start_id,
+            trigger_events: &self.turn_user_events,
+            uncompacted_events,
+            media_pruned_through_id: self.media_pruned_through_id,
+            max_dynamic_bytes: self.cfg.max_dynamic_hook_bytes,
+            now_ms: self.pool.clock.now_ms(),
+            cancel,
+            hooks: self.pool.hooks.as_ref(),
+            blobs: self.pool.blobs.as_ref(),
+            telemetry: self.pool.telemetry.as_ref(),
+            clock: self.pool.clock.as_ref(),
+        })
+        .await
     }
 
     fn publish_stream(&self, build: impl FnOnce() -> StreamFrame) {
@@ -1629,7 +1742,8 @@ impl TurnHost for BotTurnHost<'_> {
     ) -> Result<()> {
         let events = self.persist_envelopes(envelopes).await?;
         for ev in events {
-            ctx.items.push(ev.kind);
+            ctx.items.push(ev.kind.clone());
+            self.turn_user_events.push(ev);
         }
         Ok(())
     }
@@ -1645,59 +1759,50 @@ impl TurnHost for BotTurnHost<'_> {
         Ok(())
     }
 
-    async fn maybe_compact_after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
-        if let Err(err) = maybe_compact_bot(
-            BotCompactionDeps {
-                model: self.cfg.resolved_bot_model(),
-                max_context_tokens: self.max_context_tokens,
-                watermark_pct: self.cfg.bot_compaction_watermark_pct,
-                min_recent_steps: self.cfg.bot_min_recent_steps,
-                media_pruned_through_id: self.media_pruned_through_id,
-                infer: &self.pool.infer,
-                events: self.pool.events.as_ref(),
-                bots: self.pool.bots.as_ref(),
-                blobs: self.pool.blobs.as_ref(),
-                telemetry: self.pool.telemetry.as_ref(),
-                clock: self.pool.clock.as_ref(),
-            },
-            &mut self.record,
-            usage,
-            ctx,
-            &self.turn_abort,
-        )
-        .await
-        {
-            tracing::warn!(
-                bot_id = %self.record.id,
-                error = %err,
-                "post-step bot compaction failed; keeping committed turn intact"
-            );
+    async fn maybe_compact_after_step(
+        &mut self,
+        usage: &Usage,
+        ctx: Option<&mut Context>,
+    ) -> Result<()> {
+        let deps = Self::build_compaction_deps(
+            self.pool,
+            &self.effective_model,
+            self.max_context_tokens,
+            self.cfg.bot_compaction_watermark_pct,
+            self.cfg.bot_min_recent_steps,
+        );
+        match maybe_compact_bot(deps, &mut self.record, usage, &self.turn_abort).await {
+            Ok(Some(remaining)) => {
+                if let Some(ctx) = ctx {
+                    ctx.items = self.project_items(&remaining, &self.turn_abort).await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %self.record.id,
+                    error = %err,
+                    "post-step bot compaction failed; keeping committed turn intact"
+                );
+            }
         }
         Ok(())
     }
 
     async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
-        match compact_bot_now(
-            BotCompactionDeps {
-                model: self.cfg.resolved_bot_model(),
-                max_context_tokens: self.max_context_tokens,
-                watermark_pct: 100,
-                min_recent_steps: 1,
-                media_pruned_through_id: self.media_pruned_through_id,
-                infer: &self.pool.infer,
-                events: self.pool.events.as_ref(),
-                bots: self.pool.bots.as_ref(),
-                blobs: self.pool.blobs.as_ref(),
-                telemetry: self.pool.telemetry.as_ref(),
-                clock: self.pool.clock.as_ref(),
-            },
-            &mut self.record,
-            ctx,
-            cancel,
-        )
-        .await
-        {
-            Ok(applied) => Ok(applied),
+        let deps = Self::build_compaction_deps(
+            self.pool,
+            &self.effective_model,
+            self.max_context_tokens,
+            100,
+            1,
+        );
+        match compact_bot_now(deps, &mut self.record, cancel).await {
+            Ok(Some(remaining)) => {
+                ctx.items = self.project_items(&remaining, cancel).await;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
             Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
             Err(err) => {
                 self.pool.telemetry.record(TelemetryEntry::Trace {
@@ -1856,4 +1961,103 @@ fn normalize_bot_idempotency_key(raw: Option<String>) -> Result<Option<String>> 
         )));
     }
     Ok(Some(raw))
+}
+
+fn normalize_bot_patch(patch: BotPatch) -> Result<BotPatch> {
+    if patch.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "bot patch must specify at least one field to update".to_owned(),
+        ));
+    }
+    let name = match patch.name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(KernelError::InvalidArgument(
+                    "bot 'name' must not be empty".to_owned(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let role = match patch.role {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(KernelError::InvalidArgument(
+                    "bot 'role' must not be empty".to_owned(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let instructions = match patch.instructions {
+        FieldPatch::Unchanged => FieldPatch::Unchanged,
+        FieldPatch::Clear => FieldPatch::Clear,
+        FieldPatch::Set(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                FieldPatch::Clear
+            } else {
+                FieldPatch::Set(trimmed)
+            }
+        }
+    };
+    let policy = patch
+        .policy
+        .map(|pp| pp.normalize().map_err(KernelError::InvalidArgument))
+        .transpose()?;
+    let model = match patch.model {
+        FieldPatch::Unchanged => FieldPatch::Unchanged,
+        FieldPatch::Clear => FieldPatch::Clear,
+        FieldPatch::Set(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(KernelError::InvalidArgument(
+                    "bot 'model' must not be empty (pass null to clear)".to_owned(),
+                ));
+            }
+            FieldPatch::Set(trimmed)
+        }
+    };
+    let labels = normalize_bot_label_patch(patch.labels).map_err(KernelError::InvalidArgument)?;
+    Ok(BotPatch {
+        name,
+        role,
+        instructions,
+        policy,
+        model,
+        reasoning_effort: patch.reasoning_effort,
+        labels,
+    })
+}
+
+fn validate_bot_label_write_access<'a>(
+    sender: &BotSender,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for key in keys {
+        if key.starts_with("kernel:") {
+            return Err(KernelError::Unauthorized(format!(
+                "bot label key '{key}' uses reserved 'kernel:' namespace"
+            )));
+        }
+        if let BotSender::Extension(source) = sender
+            && key.starts_with("ext:")
+        {
+            let allowed = source
+                .id
+                .extension_id()
+                .is_some_and(|ext_id| key.starts_with(&ext_id.label_prefix()));
+            if !allowed {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{}' may not modify foreign extension label '{key}'",
+                    source.id
+                )));
+            }
+        }
+    }
+    Ok(())
 }

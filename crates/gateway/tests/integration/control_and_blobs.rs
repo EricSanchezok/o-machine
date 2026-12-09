@@ -193,8 +193,9 @@ async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and
     let status = admin.status().await?;
     assert!(!status.models.is_empty(), "expected non-empty models list");
 
-    let models = admin.runtime().models().await?;
-    assert_eq!(models, status.models);
+    let model_snapshot = admin.runtime().models().await?;
+    assert_eq!(model_snapshot.models, status.models);
+    assert_eq!(model_snapshot.route_aliases, status.route_aliases);
 
     let caps = admin.runtime().capabilities().await?;
     assert_eq!(caps.capabilities, status.capabilities);

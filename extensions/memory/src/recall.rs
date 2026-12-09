@@ -777,18 +777,22 @@ impl RecallEngine {
     }
 }
 
-/// Packs admitted memory hits into a `<recalled_memory>` `Zone 3A` block strictly bounded to
-/// `byte_budget` UTF-8 bytes without splitting multi-byte characters.
+/// Packs admitted memory hits into a `<recalled_memory scope="...">` `Zone 3A` block strictly
+/// bounded to `byte_budget` UTF-8 bytes without splitting multi-byte characters.
 #[must_use]
-pub fn pack_recalled_memory_xml(hits: &[MemoryHit], byte_budget: usize) -> Option<String> {
-    const HEADER: &str = "<recalled_memory>\n";
+pub fn pack_recalled_memory_xml(
+    hits: &[MemoryHit],
+    scope: &str,
+    byte_budget: usize,
+) -> Option<String> {
     const FOOTER: &str = "</recalled_memory>";
+    let header = format!("<recalled_memory scope=\"{scope}\">\n");
 
-    if hits.is_empty() || byte_budget <= HEADER.len() + FOOTER.len() + 16 {
+    if hits.is_empty() || byte_budget <= header.len() + FOOTER.len() + 16 {
         return None;
     }
 
-    let max_body = byte_budget - HEADER.len() - FOOTER.len();
+    let max_body = byte_budget - header.len() - FOOTER.len();
     let mut body = String::new();
 
     for hit in hits {
@@ -827,8 +831,8 @@ pub fn pack_recalled_memory_xml(hits: &[MemoryHit], byte_budget: usize) -> Optio
         return None;
     }
 
-    let mut out = String::with_capacity(HEADER.len() + body.len() + FOOTER.len());
-    out.push_str(HEADER);
+    let mut out = String::with_capacity(header.len() + body.len() + FOOTER.len());
+    out.push_str(&header);
     out.push_str(&body);
     out.push_str(FOOTER);
     debug_assert!(out.len() <= byte_budget);
@@ -930,6 +934,7 @@ fn parse_iso_date_cue(query: &str) -> Option<TemporalWindow> {
                 query[i + 5..i + 7].parse::<u32>(),
                 query[i + 8..i + 10].parse::<u32>(),
             )
+            && (1970..=2100).contains(&y)
             && is_valid_civil_date(y, m, d)
         {
             let start = days_from_civil(y, m, d) * MS_PER_DAY;

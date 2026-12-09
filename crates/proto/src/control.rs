@@ -4,12 +4,14 @@
 
 //! Shared typed Control Plane & host Syscall request/response DTOs bridging `kernel` and `gateway`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{CapabilityGroupSummary, CapabilitySpec, GroupClaim};
 use crate::event::{Event, Part, Priority, Source};
 use crate::id::{BotId, SourceId};
-use crate::oracle::ModelSpec;
+use crate::oracle::{ModelSpec, ReasoningEffort};
 use crate::policy::BotPolicy;
 use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
@@ -64,8 +66,12 @@ impl ControlActionSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlServiceSpec {
-    /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`).
+    /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`, `"my-mac"`).
     pub namespace: String,
+    /// Optional protocol interface family orthogonal to instance routing `namespace`
+    /// (e.g. `"workspace"`, `"browser"`, `"mcp"`, `"memory"`, `"scheduler"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     /// Optional concise service summary shown in `status` and `control.list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -80,9 +86,17 @@ impl ControlServiceSpec {
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
             namespace: namespace.into(),
+            interface: None,
             description: None,
             actions: Vec::new(),
         }
+    }
+
+    /// Declares the orthogonal protocol interface family served under `namespace`.
+    #[must_use]
+    pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
+        self.interface = Some(interface.into());
+        self
     }
 
     /// Attaches a concise human-readable service description.
@@ -117,6 +131,9 @@ impl From<String> for ControlServiceSpec {
 pub struct ControlServiceSummary {
     /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
     pub namespace: String,
+    /// Optional protocol interface family orthogonal to instance routing `namespace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,
@@ -146,9 +163,22 @@ pub struct StatusSnapshot {
     pub bot_claims: Vec<GroupClaim>,
     /// Configured/discovered model specs exposed by the server's `Oracle`.
     pub models: Vec<ModelSpec>,
+    /// Sorted logical failover route aliases configured on the server's `Oracle`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_aliases: Vec<String>,
     /// Sorted list of online host and extension Control Plane services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_services: Vec<ControlServiceSummary>,
+}
+
+/// Typed model and logical route alias inventory returned by Control Plane `"model.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSnapshot {
+    /// Configured/discovered model specs exposed by the server's `Oracle`.
+    pub models: Vec<ModelSpec>,
+    /// Sorted logical failover route aliases configured on the server's `Oracle`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_aliases: Vec<String>,
 }
 
 /// Typed capability inventory returned by Control Plane `"capability.list"`.
@@ -304,6 +334,81 @@ pub struct BotSpawnRequest {
     /// Optional isolation and capability-scoping policy (defaults to unrestricted internal Bot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<BotPolicy>,
+    /// Optional per-Bot model route/ID override (`None` inherits `bot_model` / `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional initial semantic-free coordinate labels (`<= MAX_BOT_LABELS`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+impl BotSpawnRequest {
+    /// Constructs a minimal [`BotSpawnRequest`] with `name` and `role`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            role: role.into(),
+            instructions: None,
+            parts: None,
+            policy: None,
+            model: None,
+            reasoning_effort: None,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    /// Attaches optional detailed system instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    /// Attaches initial multimodal task parts delivered immediately after spawn.
+    #[must_use]
+    pub fn with_parts(mut self, parts: Vec<Part>) -> Self {
+        self.parts = Some(parts);
+        self
+    }
+
+    /// Attaches a custom [`BotPolicy`].
+    #[must_use]
+    pub fn with_policy(mut self, policy: BotPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Attaches a per-Bot model route/ID override.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Attaches a per-Bot [`ReasoningEffort`] override.
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Replaces the initial semantic-free coordinate label map.
+    #[must_use]
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// Inserts a single initial semantic-free coordinate label.
+    #[must_use]
+    pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.labels.insert(key.into(), value.into());
+        self
+    }
 }
 
 /// Request payload for Control Plane `"bot.talk"`.

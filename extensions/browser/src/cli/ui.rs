@@ -18,10 +18,22 @@ use host::theme::{
 
 use crate::contract::{
     BrowserProfileListReport, BrowserStateListReport, BrowserStatusReport, BrowserTabListReport,
-    CredentialListReport, CredentialSummary, TabStatus,
+    CredentialListReport, CredentialSummary, DEFAULT_BROWSER_CONTROL_NAMESPACE, TabStatus,
 };
 
 const MAX_URL_DISPLAY_CHARS: usize = 64;
+
+/// Returns the copy-pasteable `om browser` CLI prefix for `namespace` (`"om browser"` for the
+/// default `"browser"` namespace, or `"om browser --namespace <ns>"` otherwise).
+#[must_use]
+pub fn cli_command_prefix(namespace: &str) -> String {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_BROWSER_CONTROL_NAMESPACE {
+        "om browser".to_owned()
+    } else {
+        format!("om browser --namespace {trimmed}")
+    }
+}
 
 /// Formats a byte count into a concise human-readable unit (`0 B`, `369 B`, `14.2 KiB`, `1.25 MiB`).
 #[must_use]
@@ -154,15 +166,19 @@ pub fn render_status_view(
 #[must_use]
 pub fn render_profiles_view(
     report: &BrowserProfileListReport,
+    namespace: &str,
     mode: ColorMode,
     max_width: Option<u16>,
 ) -> String {
     let header = render_header("Browser Profiles", mode);
     if report.profiles.is_empty() {
+        let prefix = cli_command_prefix(namespace);
         return format!(
             "{header}\n{}",
             muted(
-                "No persistent profiles yet. Create one with `om browser profile create <name>`.",
+                &format!(
+                    "No persistent profiles yet. Create one with `{prefix} profile create <name>`."
+                ),
                 mode,
             )
         );
@@ -227,15 +243,19 @@ pub fn render_tabs_view(
 #[must_use]
 pub fn render_states_view(
     report: &BrowserStateListReport,
+    namespace: &str,
     mode: ColorMode,
     max_width: Option<u16>,
 ) -> String {
     let header = render_header("Saved Browser States", mode);
     if report.states.is_empty() {
+        let prefix = cli_command_prefix(namespace);
         return format!(
             "{header}\n{}",
             muted(
-                "No saved browser states yet. Save one with `om browser state save <name> --tab <tab_id>`.",
+                &format!(
+                    "No saved browser states yet. Save one with `{prefix} state save <name> --tab <tab_id>`."
+                ),
                 mode,
             )
         );
@@ -264,15 +284,17 @@ pub fn render_states_view(
 #[must_use]
 pub fn render_credentials_view(
     report: &CredentialListReport,
+    namespace: &str,
     mode: ColorMode,
     max_width: Option<u16>,
 ) -> String {
     let header = render_header("Browser Credential Vault", mode);
     if report.credentials.is_empty() {
+        let prefix = cli_command_prefix(namespace);
         return format!(
             "{header}\n{}",
             muted(
-                "No stored credentials yet. Add one with `om browser credential set`.",
+                &format!("No stored credentials yet. Add one with `{prefix} credential set`."),
                 mode,
             )
         );
@@ -316,11 +338,17 @@ pub fn render_credential_saved_line(summary: &CredentialSummary, mode: ColorMode
 
 /// Renders a crisp confirmation for pausing a tab for human takeover, including a resume hint.
 #[must_use]
-pub fn render_handoff_paused(tab_id: &str, reason: Option<&str>, mode: ColorMode) -> String {
+pub fn render_handoff_paused(
+    tab_id: &str,
+    reason: Option<&str>,
+    namespace: &str,
+    mode: ColorMode,
+) -> String {
     let reason_part = reason
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .map_or_else(String::new, |r| format!(" (reason: {r})"));
+    let prefix = cli_command_prefix(namespace);
     format!(
         "{}\n{}",
         warning_badge(
@@ -328,7 +356,7 @@ pub fn render_handoff_paused(tab_id: &str, reason: Option<&str>, mode: ColorMode
             mode,
         ),
         muted(
-            &format!("Resume when done: om browser handoff resume {tab_id}"),
+            &format!("Resume when done: {prefix} handoff resume {tab_id}"),
             mode
         )
     )
@@ -340,8 +368,11 @@ pub fn print_status_view(report: &BrowserStatusReport, mode: ColorMode) {
 }
 
 /// Prints `render_profiles_view` using the current terminal width.
-pub fn print_profiles_view(report: &BrowserProfileListReport, mode: ColorMode) {
-    println!("{}", render_profiles_view(report, mode, terminal_width()));
+pub fn print_profiles_view(report: &BrowserProfileListReport, namespace: &str, mode: ColorMode) {
+    println!(
+        "{}",
+        render_profiles_view(report, namespace, mode, terminal_width())
+    );
 }
 
 /// Prints `render_tabs_view` using the current terminal width.
@@ -350,15 +381,18 @@ pub fn print_tabs_view(report: &BrowserTabListReport, mode: ColorMode) {
 }
 
 /// Prints `render_states_view` using the current terminal width.
-pub fn print_states_view(report: &BrowserStateListReport, mode: ColorMode) {
-    println!("{}", render_states_view(report, mode, terminal_width()));
+pub fn print_states_view(report: &BrowserStateListReport, namespace: &str, mode: ColorMode) {
+    println!(
+        "{}",
+        render_states_view(report, namespace, mode, terminal_width())
+    );
 }
 
 /// Prints `render_credentials_view` using the current terminal width.
-pub fn print_credentials_view(report: &CredentialListReport, mode: ColorMode) {
+pub fn print_credentials_view(report: &CredentialListReport, namespace: &str, mode: ColorMode) {
     println!(
         "{}",
-        render_credentials_view(report, mode, terminal_width())
+        render_credentials_view(report, namespace, mode, terminal_width())
     );
 }
 

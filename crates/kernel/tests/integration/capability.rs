@@ -34,6 +34,7 @@ fn simple_spec(name: &str) -> CapabilitySpec {
         name: name.to_owned(),
         description: format!("{name} tool"),
         params_schema: json!({"type": "object"}),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -1037,11 +1038,8 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "lease-contender".to_owned(),
-            "Checks lock integrity".to_owned(),
-            None,
-            Some(vec![Part::text("try build")]),
-            None,
+            proto::control::BotSpawnRequest::new("lease-contender", "Checks lock integrity")
+                .with_parts(vec![Part::text("try build")]),
         )
         .await?;
 
@@ -1372,5 +1370,582 @@ async fn context_overflow_triggers_stage0_media_pruning_before_compaction() -> T
             .any(|entry| entry.payload["stage"] == "prune_historical_media"),
         "expected runtime.recovery trace with stage=prune_historical_media, got {traces:?}"
     );
+    Ok(())
+}
+
+fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "sched-jobs".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: Some("Foreground-only scheduler".to_owned()),
+            instructions: Some(
+                "Use `{{tool:create}}` in `{{group}}` and call `{{builtin:send}}` when firing."
+                    .to_owned(),
+            ),
+        },
+        vec![Arc::new(StaticCapability {
+            spec: CapabilitySpec {
+                name: "create".to_owned(),
+                description: "Create a job in {{group}} via {{tool:create}}".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Job title for {{tool:create}}" }
+                    }
+                }),
+                exposure: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            output: "created".to_owned(),
+        })],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "shared-mem".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some("Shared memory for {{group}}".to_owned()),
+            instructions: Some(
+                "Recall with `{{tool:recall}}`; keep foreign `{{user.name}}` intact.".to_owned(),
+            ),
+        },
+        vec![Arc::new(StaticCapability {
+            spec: simple_spec("recall"),
+            output: "recalled".to_owned(),
+        })],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "empty-pack".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR".to_owned()),
+            instructions: Some("EMPTY_PACK_INST_SHOULD_NOT_APPEAR".to_owned()),
+        },
+        Vec::new(),
+    )?;
+    let large_entries: Vec<Arc<dyn Capability>> = (0..13)
+        .map(|i| {
+            Arc::new(StaticCapability {
+                spec: simple_spec(&format!("op_{i:02}")),
+                output: "ok".to_owned(),
+            }) as Arc<dyn Capability>
+        })
+        .collect();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "large-mcp".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: None,
+            instructions: Some("Large group manual for `{{group}}`.".to_owned()),
+        },
+        large_entries,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreground_receives_linked_group_instructions_and_empty_groups_are_suppressed()
+-> TestResult {
+    let h = TestHarness::new();
+    register_linked_foreground_test_groups(&h)?;
+
+    let fg_instructions = h.kernel.capabilities().foreground_group_instructions();
+    assert_eq!(fg_instructions.len(), 3);
+    assert_eq!(fg_instructions[0].group, "large-mcp");
+    assert_eq!(fg_instructions[0].capabilities.len(), 13);
+    assert_eq!(fg_instructions[1].group, "sched-jobs");
+    assert_eq!(fg_instructions[1].capabilities, vec!["sched-jobs__create"]);
+    assert_eq!(
+        fg_instructions[1].instructions,
+        "Use `sched-jobs__create` in `sched-jobs` and call `send` when firing."
+    );
+
+    let (session, _rx) = h.connect_channel("cli:fg-inst", "cli", "tok-fg-inst")?;
+    send_text_frame(&h, &session, "fg-1", "check tools").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok 1")));
+    h.kernel.step().await?;
+
+    // Second turn must yield a byte-identical static `ctx.system` prefix (KV-Cache invariant).
+    send_text_frame(&h, &session, "fg-2", "check again").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok 2")));
+    h.kernel.step().await?;
+
+    let reqs = h.oracle.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "Foreground static system prompt must remain byte-identical across turns"
+    );
+
+    let fg_sys = concat_parts_text(&reqs[0].system);
+    assert!(fg_sys.contains("# Capability Group Instructions"));
+    assert!(fg_sys.contains("## Group: large-mcp (prefix: large-mcp__*, 13 capabilities)"));
+    assert!(fg_sys.contains("Large group manual for `large-mcp`."));
+    assert!(fg_sys.contains("## Group: sched-jobs (capabilities: sched-jobs__create)"));
+    assert!(fg_sys.contains("Use `sched-jobs__create` in `sched-jobs` and call `send`"));
+    assert!(fg_sys.contains("## Group: shared-mem (capabilities: shared-mem__recall)"));
+    assert!(fg_sys.contains("Recall with `shared-mem__recall`; keep foreign `{{user.name}}`"));
+    assert!(fg_sys.contains("- shared-mem [also mounted directly]: Shared memory for shared-mem"));
+    assert!(!fg_sys.contains("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR"));
+    assert!(!fg_sys.contains("EMPTY_PACK_INST_SHOULD_NOT_APPEAR"));
+    assert!(!fg_sys.contains("Zone 0B"));
+    assert!(!fg_sys.contains("Timeline::Foreground"));
+
+    // Linked description & params_schema are visible in the registry snapshot as well.
+    let create_spec = h
+        .kernel
+        .capabilities()
+        .foreground_capabilities()
+        .iter()
+        .find(|s| s.name == "sched-jobs__create")
+        .cloned()
+        .ok_or("missing sched-jobs__create")?;
+    assert_eq!(
+        create_spec.description,
+        "Create a job in sched-jobs via sched-jobs__create"
+    );
+    assert_eq!(
+        create_spec.params_schema["properties"]["title"]["description"],
+        "Job title for sched-jobs__create"
+    );
+    Ok(())
+}
+
+fn sample_remote_ws_group() -> CapabilityGroup {
+    CapabilityGroup {
+        name: "ws".to_owned(),
+        exposure: AgentExposure::Bot,
+        claim: Some("Workspace {{group}}".to_owned()),
+        instructions: Some(
+            "Mount `{{group}}`: run `{{tool:exec}}` then follow up with `{{tool:proc}}`."
+                .to_owned(),
+        ),
+        entries: vec![
+            CapabilitySpec {
+                name: "exec".to_owned(),
+                description: "Run command; poll via {{tool:proc}}".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string", "description": "Command for {{group}}" }
+                    }
+                }),
+                exposure: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            simple_spec("proc"),
+        ],
+    }
+}
+
+async fn connect_remote_ws_instance(
+    h: &TestHarness,
+    ext_slug: &str,
+    token: &str,
+) -> std::result::Result<
+    (
+        kernel::gateway::ExtensionSession,
+        tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let ext_id = proto::ExtensionId::new(ext_slug)?;
+    let src_id = ext_id.source_id();
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel
+        .gateway()
+        .set_memory_token(token, kernel::gateway::TokenPolicy::extension(perms))?;
+    let (sess, rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            token,
+            ExtensionRegistration::new(Source::new(src_id, "extension"))
+                .with_capability_groups(vec![sample_remote_ws_group()]),
+        )
+        .await?;
+    Ok((sess, rx))
+}
+
+fn spawn_single_reply_remote_worker(
+    gw: Arc<kernel::gateway::Gateway>,
+    sess: kernel::gateway::ExtensionSession,
+    mut rx: tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+    tag: &'static str,
+) -> tokio::task::JoinHandle<kernel::gateway::ExtensionSession> {
+    tokio::spawn(async move {
+        let _ = rx.recv().await;
+        if let Some(ExtensionServerFrame::CapabilityInvoke {
+            call_id,
+            group,
+            name,
+            ..
+        }) = rx.recv().await
+        {
+            let reply = format!("{tag}:{group}:{name}");
+            let _ = gw
+                .handle_extension_frame(
+                    &sess,
+                    ExtensionClientFrame::CapabilityResult {
+                        call_id,
+                        parts: vec![Part::text(reply)],
+                        is_error: false,
+                    },
+                )
+                .await;
+        }
+        sess
+    })
+}
+
+#[tokio::test]
+async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves_raw_wire_names()
+-> TestResult {
+    use std::collections::BTreeMap;
+
+    use kernel::bot::BotSender;
+    use proto::policy::{BotPolicy, BotPolicyLayer, CapabilitySelector, PolicyRule};
+
+    let h = TestHarness::new();
+    let (cloud_sess, _cloud_rx) =
+        connect_remote_ws_instance(&h, "ws-cloud", "tok-ws-cloud").await?;
+    let (mac_sess, mac_rx) = connect_remote_ws_instance(&h, "ws-mac", "tok-ws-mac").await?;
+    let mac_worker = spawn_single_reply_remote_worker(
+        Arc::clone(h.kernel.gateway()),
+        mac_sess,
+        mac_rx,
+        "from-mac",
+    );
+
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        "restrict".to_owned(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![
+                    CapabilitySelector::Tool("query_bots".to_owned()),
+                    CapabilitySelector::Tool("read_skill".to_owned()),
+                    CapabilitySelector::Tool("ext_ws-mac_ws__proc".to_owned()),
+                ],
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let policy = BotPolicy {
+        layers,
+        ..BotPolicy::default()
+    };
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "c_mac",
+            "ext_ws-mac_ws__exec",
+            json!({ "cmd": "uname" }),
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("multi-ws", "Runs commands")
+                .with_parts(vec![Part::text("check mac")])
+                .with_policy(policy),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let reqs = h.oracle.recorded_requests();
+    let bot_req = reqs
+        .iter()
+        .find(|r| r.model == "bot")
+        .ok_or("missing bot request")?;
+    let bot_sys = concat_parts_text(&bot_req.system);
+    assert!(!bot_req.capability_names.iter().any(|n| n == "query_bots"));
+    assert!(!bot_req.capability_names.iter().any(|n| n == "read_skill"));
+    assert!(!bot_sys.contains("query_bots"));
+    assert!(!bot_sys.contains("read_skill"));
+    assert!(!bot_sys.contains("Timeline::Bot"));
+    assert!(bot_sys.contains(
+        "## Group: ext_ws-cloud_ws (capabilities: ext_ws-cloud_ws__exec, ext_ws-cloud_ws__proc)"
+    ));
+    assert!(bot_sys.contains(
+        "Mount `ext_ws-cloud_ws`: run `ext_ws-cloud_ws__exec` then follow up with `ext_ws-cloud_ws__proc`."
+    ));
+    assert!(bot_sys.contains("## Group: ext_ws-mac_ws (capabilities: ext_ws-mac_ws__exec)"));
+    assert!(bot_sys.contains(
+        "Mount `ext_ws-mac_ws`: run `ext_ws-mac_ws__exec` then follow up with `ext_ws-mac_ws__proc`."
+    ));
+
+    let bot_step2 = reqs
+        .iter()
+        .filter(|r| r.model == "bot")
+        .nth(1)
+        .ok_or("missing bot step 2")?;
+    let tool_out = bot_step2
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "c_mac" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing c_mac result")?;
+    assert_eq!(tool_out, "from-mac:ws:exec");
+
+    cloud_sess.disconnect();
+    if let Ok(sess) = mac_worker.await {
+        sess.disconnect();
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_rejects_disjoint()
+-> TestResult {
+    let h = TestHarness::new();
+    let registry = h.kernel.capabilities();
+
+    let shared_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("recall", "Search memories", json!({ "type": "object" })),
+        output: "ok".to_owned(),
+    });
+    let fg_only_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("forget", "Invalidate memory", json!({ "type": "object" }))
+            .with_exposure(AgentExposure::Foreground),
+        output: "forgotten".to_owned(),
+    });
+
+    registry.register_group(
+        CapabilityGroupMeta {
+            name: "mem".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some("Memory access".to_owned()),
+            instructions: Some("Use {{tool:recall}} to search.".to_owned()),
+        },
+        vec![shared_tool, fg_only_tool],
+    )?;
+
+    let fg_caps = registry.foreground_capabilities();
+    let bot_caps = registry.bot_capabilities();
+    assert!(fg_caps.iter().any(|s| s.name == "mem__recall"));
+    assert!(fg_caps.iter().any(|s| s.name == "mem__forget"));
+    assert!(bot_caps.iter().any(|s| s.name == "mem__recall"));
+    assert!(!bot_caps.iter().any(|s| s.name == "mem__forget"));
+
+    let fg_inst = registry
+        .foreground_group_instructions()
+        .iter()
+        .find(|g| g.group == "mem")
+        .cloned()
+        .ok_or("missing fg mem instructions")?;
+    assert_eq!(fg_inst.capabilities, vec!["mem__forget", "mem__recall"]);
+    let bot_inst = registry
+        .bot_group_instructions()
+        .iter()
+        .find(|g| g.group == "mem")
+        .cloned()
+        .ok_or("missing bot mem instructions")?;
+    assert_eq!(bot_inst.capabilities, vec!["mem__recall"]);
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("c_deny", "mem__forget", json!({}))),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("narrow-bot", "Checks memory")
+                .with_parts(vec![Part::text("try forget")]),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let bot_reqs: Vec<_> = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "bot")
+        .collect();
+    assert!(
+        !bot_reqs[0]
+            .capability_names
+            .iter()
+            .any(|n| n == "mem__forget")
+    );
+    let denied = bot_reqs[1]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+            } if call_id == "c_deny" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("expected Stage-1 rejection for mem__forget")?;
+    assert!(denied.contains("[unauthorized]") && denied.contains("mem__forget"));
+
+    // Verify `online_groups()` reflects exact narrowed per-entry exposure for both kernel
+    // built-ins and custom groups rather than falsely reporting inherited `Both`.
+    let groups = h.kernel.capabilities().online_groups();
+    let kernel_group = groups
+        .iter()
+        .find(|g| g.name == "kernel")
+        .ok_or("missing kernel group in online_groups")?;
+    let find_exp = |group: &proto::capability::CapabilityGroupSummary, name: &str| {
+        group
+            .entries
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.exposure)
+    };
+    assert_eq!(
+        find_exp(kernel_group, "spawn"),
+        Some(Some(AgentExposure::Foreground))
+    );
+    assert_eq!(
+        find_exp(kernel_group, "send"),
+        Some(Some(AgentExposure::Foreground))
+    );
+    assert_eq!(
+        find_exp(kernel_group, "read_skill"),
+        Some(Some(AgentExposure::Bot))
+    );
+    assert_eq!(find_exp(kernel_group, "talk"), Some(None));
+
+    let mem_group = groups
+        .iter()
+        .find(|g| g.name == "mem")
+        .ok_or("missing mem group in online_groups")?;
+    assert_eq!(
+        find_exp(mem_group, "mem__forget"),
+        Some(Some(AgentExposure::Foreground))
+    );
+    assert_eq!(find_exp(mem_group, "mem__recall"), Some(None));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_blob_multibyte_small_limit_makes_strict_forward_progress() -> TestResult {
+    use kernel::store::BlobStore as _;
+    use proto::event::BlobData;
+
+    let h = TestHarness::new();
+    let payload = "😀中文".as_bytes(); // 4 + 3 + 3 = 10 bytes
+    let blob_id = h
+        .blobs
+        .put(BlobData::new(
+            "text/plain",
+            Some("mb.txt".to_owned()),
+            payload,
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:mb", "cli", "tok-mb")?;
+    send_text_frame(&h, &session, "mb-1", "read multibyte with small limits").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "lim1",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": 0, "limit": 1 }),
+                ),
+                CapabilityCall::new(
+                    "mid3",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": 3, "limit": 2 }),
+                ),
+                CapabilityCall::new(
+                    "cjk2",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": 4, "limit": 2 }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final request")?;
+    let get_result = |cid: &str| {
+        req.items.iter().find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == cid => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+    };
+
+    let r_lim1 = get_result("lim1").ok_or("missing lim1")?;
+    assert!(
+        r_lim1.contains("bytes=0..4/10 eof=false next_offset=4]\n😀"),
+        "expected full 4-byte emoji forward progress: {r_lim1}"
+    );
+    let r_mid3 = get_result("mid3").ok_or("missing mid3")?;
+    assert!(
+        r_mid3.contains("bytes=0..4/10 eof=false next_offset=4]\n😀"),
+        "mid-char offset=3 must advance past 3 to next_offset=4, never go backwards: {r_mid3}"
+    );
+    let r_cjk2 = get_result("cjk2").ok_or("missing cjk2")?;
+    assert!(
+        r_cjk2.contains("bytes=4..7/10 eof=false next_offset=7]\n中"),
+        "expected full 3-byte CJK forward progress: {r_cjk2}"
+    );
+    Ok(())
+}
+
+#[test]
+fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
+    let h = TestHarness::new();
+    let bad_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("admin", "Admin action", json!({ "type": "object" }))
+            .with_exposure(AgentExposure::Foreground),
+        output: "never".to_owned(),
+    });
+    let err = h
+        .kernel
+        .capabilities()
+        .register_group(
+            CapabilityGroupMeta {
+                name: "botonly".to_owned(),
+                exposure: AgentExposure::Bot,
+                claim: None,
+                instructions: None,
+            },
+            vec![bad_tool],
+        )
+        .err()
+        .ok_or("disjoint group/entry exposure must fail registration")?;
+    assert!(matches!(err, KernelError::InvalidArgument(_)));
     Ok(())
 }

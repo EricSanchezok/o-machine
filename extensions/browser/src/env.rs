@@ -38,6 +38,8 @@ pub const OMACHINE_ALLOW_INSECURE_HTTP: &str =
 pub const OMACHINE_BROWSER_SOURCE_ID: &str = "OMACHINE_BROWSER_SOURCE_ID";
 /// Capability group name registered by `oms-ext-browser` (default `"browser"`).
 pub const OMACHINE_BROWSER_GROUP: &str = "OMACHINE_BROWSER_GROUP";
+/// Optional Control Plane namespace override for `oms-ext-browser` or target namespace for `om-browser`.
+pub const OMACHINE_BROWSER_CONTROL_NAMESPACE: &str = "OMACHINE_BROWSER_CONTROL_NAMESPACE";
 /// Optional Foreground `Zone 0B` claim override.
 pub const OMACHINE_BROWSER_CLAIM: &str = "OMACHINE_BROWSER_CLAIM";
 /// Root persistent data directory (`BrowserLayout` root; default `"/var/lib/om-browser"`).
@@ -108,6 +110,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "browser",
         sensitive: false,
         description: "Capability group name registered on Extension Plane",
+    },
+    EnvVarSpec {
+        name: OMACHINE_BROWSER_CONTROL_NAMESPACE,
+        scope: "browser.control",
+        default_hint: "<derived from ext:<id>, or 'browser'>",
+        sensitive: false,
+        description: "Control Plane namespace registered by oms-ext-browser or targeted by om-browser",
     },
     EnvVarSpec {
         name: OMACHINE_BROWSER_CLAIM,

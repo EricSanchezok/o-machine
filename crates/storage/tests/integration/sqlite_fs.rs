@@ -125,6 +125,9 @@ async fn seed_durable_fixture(
             skills: Some(proto::policy::PolicyRule::allow_skills(["durable-skill"])),
         },
     );
+    let labels = [("project", "helios"), ("env", "prod")]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
     bundle
         .bots
         .create(&BotRecord {
@@ -134,6 +137,9 @@ async fn seed_durable_fixture(
             role: "Handles durable storage".to_owned(),
             instructions: None,
             policy: durable_policy,
+            model: Some("fast".to_owned()),
+            reasoning_effort: Some(proto::ReasoningEffort::Low),
+            labels,
             status: BotStatus::Idle,
             status_note: Some("ready".to_owned()),
             compacted_through_id: 0,
@@ -158,14 +164,12 @@ async fn seed_durable_fixture(
             b"durable-blob-payload".as_slice(),
         ))
         .await?;
-    bundle
-        .blobs
-        .pin("kernel:skill:alpha", std::slice::from_ref(&bid))
-        .await?;
-    bundle
-        .blobs
-        .pin("kernel:skill:beta", std::slice::from_ref(&bid))
-        .await?;
+    for pin_owner in ["kernel:skill:alpha", "kernel:skill:beta"] {
+        bundle
+            .blobs
+            .pin(pin_owner, std::slice::from_ref(&bid))
+            .await?;
+    }
 
     bundle.telemetry.record(TelemetryEntry::Usage {
         caller: "foreground".to_owned(),
@@ -260,6 +264,19 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
     assert!(reloaded_bot.policy.allows_skill("durable-skill", None));
     assert!(!reloaded_bot.policy.allows_skill("other-skill", None));
     assert!(reloaded_bot.policy.in_roster);
+    assert_eq!(reloaded_bot.model.as_deref(), Some("fast"));
+    assert_eq!(
+        reloaded_bot.reasoning_effort,
+        Some(proto::ReasoningEffort::Low)
+    );
+    assert_eq!(
+        reloaded_bot.labels.get("project").map(String::as_str),
+        Some("helios")
+    );
+    assert_eq!(
+        reloaded_bot.labels.get("env").map(String::as_str),
+        Some("prod")
+    );
 
     // JSON structural CAS ignores object key ordering (`{"b":2,"a":1}` == `{"a":1,"b":2}`).
     let reordered: serde_json::Value = serde_json::from_str(r#"{"b":2,"a":1}"#)?;
@@ -445,8 +462,9 @@ async fn sqlite_downgrade_guard_rejects_newer_schema_version() -> TestResult {
         return Err("expected SqliteDb::open to refuse schema version 99".into());
     };
     let msg = err.to_string();
+    let expected_ver = format!("v{}", storage::sqlite::TARGET_SCHEMA_VERSION);
     assert!(
-        msg.contains("v99") && msg.contains("v1") && msg.contains("upgrade oms"),
+        msg.contains("v99") && msg.contains(&expected_ver) && msg.contains("upgrade oms"),
         "expected actionable downgrade refusal error, got: {msg}"
     );
     Ok(())
@@ -738,5 +756,77 @@ async fn sqlite_fs_hardening_atomic_backup_and_telemetry_drain() -> TestResult {
         .await?;
     assert_eq!(traces.len(), 8);
     reopened.bundle().shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_v1_to_v2_migration_backs_up_and_preserves_bots() -> TestResult {
+    let dir = tempdir()?;
+    let mut cfg = SqliteFsConfig::in_data_dir(dir.path());
+    cfg.backup_dir = Some(dir.path().join("backups"));
+    if let Some(parent) = cfg.db_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    // Seed a real v1 database using the exact v1 schema DDL and insert a legacy Bot row.
+    {
+        let conn = rusqlite::Connection::open(&cfg.db_path)?;
+        conn.execute_batch(include_str!(
+            "../../src/sqlite/migrations/sql/0001_initial.sql"
+        ))?;
+        conn.execute(
+            "INSERT INTO bots (
+                id, owner, name, role, instructions, policy_json, in_roster, status, status_note,
+                compacted_through_id, compacted_summary, anchor_event_id, anchor_json,
+                created_at, updated_at
+             ) VALUES (?1, NULL, ?2, ?3, NULL, '{}', 1, 'idle', NULL, 0, NULL, NULL, NULL, 100, 100)",
+            rusqlite::params!["bot_legacy_v1", "legacy", "Migrated bot"],
+        )?;
+        conn.pragma_update(None, "user_version", 1_u32)?;
+    }
+
+    let clock = Arc::new(ManualClock::new(30_000));
+    let storage =
+        SqliteFsStorage::open_with_clock(cfg.clone(), Arc::clone(&clock) as Arc<dyn kernel::Clock>)
+            .await?;
+
+    // Verify pre-migration backup was created and schema upgraded to TARGET_SCHEMA_VERSION (v2).
+    let backup_dir = cfg.backup_dir.as_ref().ok_or("missing backup_dir")?;
+    let backups: Vec<_> = fs::read_dir(backup_dir)?.collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        !backups.is_empty(),
+        "expected v1 -> v2 pre-migration backup under {}",
+        backup_dir.display()
+    );
+    let legacy = storage
+        .bundle()
+        .bots
+        .get(&BotId::new("bot_legacy_v1")?)
+        .await?
+        .ok_or("legacy v1 bot missing after v2 migration")?;
+    assert_eq!(legacy.name, "legacy");
+    assert_eq!(legacy.model, None);
+    assert_eq!(legacy.reasoning_effort, None);
+
+    // Confirm upgraded database accepts model & reasoning_effort patches cleanly.
+    let patched = storage
+        .bundle()
+        .bots
+        .patch(
+            &legacy.id,
+            &proto::store::BotPatch {
+                model: proto::identity::FieldPatch::Set("smart".to_owned()),
+                reasoning_effort: proto::identity::FieldPatch::Set(proto::ReasoningEffort::Medium),
+                ..proto::store::BotPatch::default()
+            },
+            30_100,
+        )
+        .await?;
+    assert_eq!(patched.model.as_deref(), Some("smart"));
+    assert_eq!(
+        patched.reasoning_effort,
+        Some(proto::ReasoningEffort::Medium)
+    );
+    storage.bundle().shutdown().await?;
     Ok(())
 }

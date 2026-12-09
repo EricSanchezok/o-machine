@@ -55,13 +55,15 @@ pub const OMACHINE_WORKSPACE_SKILLS_DIR: &str = "OMACHINE_WORKSPACE_SKILLS_DIR";
 /// Optional boolean toggle exposing `install_skill` / `delete_skill` tools (default `true`).
 pub const OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE: &str = "OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE";
 /// Child process environment variable pointing to the synced read-only skills directory.
-pub const OMACHINE_SKILLS_DIR: &str = "OMACHINE_SKILLS_DIR";
+pub use proto::skill::OMACHINE_SKILLS_DIR;
 /// Optional OS sandbox mode (`auto`, `strict`, `none`; default `auto`).
 pub const OMACHINE_WORKSPACE_SANDBOX: &str = "OMACHINE_WORKSPACE_SANDBOX";
 /// Optional package-registry mirror policy (`auto`, `global`, `cn`; default `auto`).
 pub const OMACHINE_WORKSPACE_MIRROR: &str = "OMACHINE_WORKSPACE_MIRROR";
 /// Optional comma-separated non-secret environment variable names passed through to child commands.
 pub const OMACHINE_WORKSPACE_PASS_ENV: &str = "OMACHINE_WORKSPACE_PASS_ENV";
+/// Optional Control Plane namespace override for `oms-ext-workspace` or target namespace for `om-workspace`.
+pub const OMACHINE_WORKSPACE_CONTROL_NAMESPACE: &str = "OMACHINE_WORKSPACE_CONTROL_NAMESPACE";
 
 /// Non-secret package registry and mirror environment variables forwarded automatically to child
 /// workspace commands alongside [`SAFE_CHILD_BASELINE_ENV_KEYS`] (subject to the same secret and
@@ -82,6 +84,14 @@ pub const SAFE_WORKSPACE_PACKAGE_ENV_KEYS: &[&str] = &[
     "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
     "HF_ENDPOINT",
 ];
+
+const WORKSPACE_CONTROL_NAMESPACE_ENV_SPEC: EnvVarSpec = EnvVarSpec {
+    name: OMACHINE_WORKSPACE_CONTROL_NAMESPACE,
+    scope: "workspace.control",
+    default_hint: "<derived from ext:<id>, or 'workspace'>",
+    sensitive: false,
+    description: "Control Plane namespace registered by oms-ext-workspace or targeted by om-workspace",
+};
 
 /// Standalone workspace sidecar environment variable descriptors.
 pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
@@ -190,6 +200,7 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
         sensitive: false,
         description: "Comma-separated non-secret env var names forwarded to child commands",
     },
+    WORKSPACE_CONTROL_NAMESPACE_ENV_SPEC,
 ];
 
 #[cfg(all(feature = "host", feature = "client"))]
@@ -235,6 +246,17 @@ const HOST_ONLY_ENV_SPECS: [EnvVarSpec; WORKSPACE_ENV_SPECS.len() + DAEMON_ENV_S
     out
 };
 
+#[cfg(all(feature = "client", not(feature = "host")))]
+const CLIENT_ONLY_ENV_SPECS: [EnvVarSpec; 1 + CLI_ENV_SPECS.len()] = {
+    let mut out = [WORKSPACE_CONTROL_NAMESPACE_ENV_SPEC; 1 + CLI_ENV_SPECS.len()];
+    let mut i = 0;
+    while i < CLI_ENV_SPECS.len() {
+        out[1 + i] = CLI_ENV_SPECS[i];
+        i += 1;
+    }
+    out
+};
+
 /// Authoritative registry of every environment variable read by `om-ext-workspace` binaries.
 #[cfg(all(feature = "host", feature = "client"))]
 pub const ENV_SPECS: &[EnvVarSpec] = &COMBINED_ENV_SPECS;
@@ -243,7 +265,7 @@ pub const ENV_SPECS: &[EnvVarSpec] = &COMBINED_ENV_SPECS;
 pub const ENV_SPECS: &[EnvVarSpec] = &HOST_ONLY_ENV_SPECS;
 /// Authoritative registry of every environment variable read by `om-workspace`.
 #[cfg(all(feature = "client", not(feature = "host")))]
-pub const ENV_SPECS: &[EnvVarSpec] = CLI_ENV_SPECS;
+pub const ENV_SPECS: &[EnvVarSpec] = &CLIENT_ONLY_ENV_SPECS;
 /// Empty fallback registry when compiled without binary features.
 #[cfg(not(any(feature = "host", feature = "client")))]
 pub const ENV_SPECS: &[EnvVarSpec] = &[];

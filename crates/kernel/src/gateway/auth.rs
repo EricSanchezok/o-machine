@@ -5,17 +5,18 @@
 //! SHA-256 bearer-token hashing, constant-time digest verification,
 //! and `StateStore`-backed hot-reloadable `TokenStore`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use proto::SourceId;
 use proto::permissions::{
-    CreateTokenRequest, CreatedToken, MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS,
-    RotateTokenRequest, RotatedToken,
+    CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
+    MAX_TOKEN_TTL_SECS, RotateTokenRequest, RotatedToken,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
-use proto::signal::{Signal, TokenRevocationReason};
+use proto::signal::{RuntimeChangeKind, Signal, TokenRevocationReason};
+use proto::{ExtensionId, SourceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -162,6 +163,19 @@ impl std::fmt::Debug for TokenStore {
 pub(super) struct RevokedTokenInfo {
     token_id: String,
     source_id: SourceId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ExternalExtensionTokenEntry {
+    pub(super) persisted: bool,
+    pub(super) token_ids: Vec<String>,
+    pub(super) label: Option<String>,
+    pub(super) permissions: ExtensionPermissions,
+}
+
+struct RevocationCleanup {
+    pin_owners: Vec<String>,
+    pruned_ext_peers: Vec<ExtensionId>,
 }
 
 impl TokenStore {
@@ -801,11 +815,12 @@ impl TokenStore {
         &self,
         state: &dyn StateStore,
         now_ms: i64,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<ExtensionId>)> {
         let _op = self.op_lock.lock().await;
         let rows = state.scan_all(TOKEN_STATE_PREFIX).await?;
         let mut loaded = Vec::with_capacity(rows.len());
         let mut expired_keys = Vec::new();
+        let mut expired_ext_ids = Vec::new();
         for (key, val) in rows {
             let parsed: PersistedTokenRecord =
                 serde_json::from_value(val).map_err(|err| KernelError::Store {
@@ -817,6 +832,9 @@ impl TokenStore {
                 message: format!("invalid persisted token policy for '{}': {err}", parsed.id),
             })?;
             if parsed.expires_at.is_some_and(|exp| now_ms >= exp) {
+                if let Some(ext_id) = parsed.policy.source_id.extension_id() {
+                    expired_ext_ids.push(ext_id);
+                }
                 expired_keys.push(key);
                 continue;
             }
@@ -848,7 +866,7 @@ impl TokenStore {
             records.retain(|rec| !ct_eq_32(&rec.digest, &item.digest));
             records.push(item);
         }
-        Ok(count)
+        Ok((count, expired_ext_ids))
     }
 
     pub(super) fn len(&self, now_ms: i64) -> usize {
@@ -880,20 +898,62 @@ impl TokenStore {
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list.into_iter().map(|rec| rec.summary()).collect()
     }
+
+    /// Aggregates active unexpired extension-scoped tokens grouped by [`ExtensionId`] for
+    /// kernel-owned `ext.list` / `ext.get` directory projection.
+    pub(super) fn list_extension_tokens(
+        &self,
+        now_ms: i64,
+    ) -> BTreeMap<ExtensionId, ExternalExtensionTokenEntry> {
+        let mut active: Vec<TokenRecord> = self
+            .records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|rec| !rec.is_expired(now_ms) && rec.policy.extension.is_some())
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut out: BTreeMap<ExtensionId, ExternalExtensionTokenEntry> = BTreeMap::new();
+        for rec in active {
+            let Some(perms) = rec.policy.extension else {
+                continue;
+            };
+            let ext_id = perms.extension_id.clone();
+            out.entry(ext_id)
+                .and_modify(|entry| {
+                    entry.persisted |= rec.persisted;
+                    entry.token_ids.push(rec.id.clone());
+                    if entry.label.is_none() {
+                        entry.label.clone_from(&rec.policy.label);
+                    }
+                })
+                .or_insert_with(|| ExternalExtensionTokenEntry {
+                    persisted: rec.persisted,
+                    token_ids: vec![rec.id],
+                    label: rec.policy.label,
+                    permissions: perms,
+                });
+        }
+        out
+    }
 }
 
 impl Gateway {
     /// Installs or updates an in-memory bearer token hashed via SHA-256 (handy for embedders and tests).
     pub fn set_memory_token(&self, token: impl AsRef<str>, policy: TokenPolicy) -> Result<()> {
+        let is_ext = policy.extension.is_some();
         if let Some(replaced) =
             self.tokens
                 .set_memory_token(token.as_ref(), policy, self.clock.now_ms())?
         {
-            for owner in
-                self.finalize_revoked_tokens_sync(&[replaced], TokenRevocationReason::Replaced)
-            {
-                self.spawn_clear_remote_skill_pins(owner);
-            }
+            self.run_revocation_cleanup_sync(
+                self.finalize_revoked_tokens_sync(&[replaced], TokenRevocationReason::Replaced),
+            );
+        }
+        if is_ext {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
         }
         Ok(())
     }
@@ -904,9 +964,9 @@ impl Gateway {
         let Some(revoked) = self.tokens.revoke_memory_token(token) else {
             return false;
         };
-        for owner in self.finalize_revoked_tokens_sync(&[revoked], TokenRevocationReason::Revoked) {
-            self.spawn_clear_remote_skill_pins(owner);
-        }
+        self.run_revocation_cleanup_sync(
+            self.finalize_revoked_tokens_sync(&[revoked], TokenRevocationReason::Revoked),
+        );
         true
     }
 
@@ -921,6 +981,7 @@ impl Gateway {
                 "bearer 'token' must not be empty".to_owned(),
             ));
         }
+        let is_ext = policy.extension.is_some();
         let digest = sha256_digest(token.as_bytes());
         let (_, replaced) = self
             .tokens
@@ -933,8 +994,12 @@ impl Gateway {
                 None,
             )
             .await?;
-        for owner in self.finalize_revoked_tokens_sync(&replaced, TokenRevocationReason::Replaced) {
-            self.skills.clear_remote_skill_pins(&owner).await;
+        self.run_revocation_cleanup_async(
+            self.finalize_revoked_tokens_sync(&replaced, TokenRevocationReason::Replaced),
+        )
+        .await;
+        if is_ext {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
         }
         Ok(())
     }
@@ -946,6 +1011,7 @@ impl Gateway {
         digest: [u8; 32],
         policy: TokenPolicy,
     ) -> Result<()> {
+        let is_ext = policy.extension.is_some();
         let (_, replaced) = self
             .tokens
             .put_persisted_token_checked(
@@ -957,8 +1023,12 @@ impl Gateway {
                 self.clock.now_ms(),
             )
             .await?;
-        for owner in self.finalize_revoked_tokens_sync(&replaced, TokenRevocationReason::Replaced) {
-            self.skills.clear_remote_skill_pins(&owner).await;
+        self.run_revocation_cleanup_async(
+            self.finalize_revoked_tokens_sync(&replaced, TokenRevocationReason::Replaced),
+        )
+        .await;
+        if is_ext {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
         }
         Ok(())
     }
@@ -1021,6 +1091,7 @@ impl Gateway {
             .tokens
             .put_persisted_token(self.state.as_ref(), &id, digest, policy, now_ms, expires_at)
             .await?;
+        let is_ext = summary.policy.extension.is_some();
         tracing::info!(
             token_id = %summary.id,
             source_id = %summary.policy.source_id,
@@ -1028,6 +1099,9 @@ impl Gateway {
             expires_at = ?summary.expires_at,
             "persisted bearer token created"
         );
+        if is_ext {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
+        }
         Ok(CreatedToken {
             token: secret,
             summary,
@@ -1073,11 +1147,10 @@ impl Gateway {
                 now_ms,
             )
             .await?;
-        for owner in
-            self.finalize_revoked_tokens_sync(&revoked_prev, TokenRevocationReason::Rotated)
-        {
-            self.skills.clear_remote_skill_pins(&owner).await;
-        }
+        self.run_revocation_cleanup_async(
+            self.finalize_revoked_tokens_sync(&revoked_prev, TokenRevocationReason::Rotated),
+        )
+        .await;
         tracing::info!(
             previous_id = %rotated.previous_id,
             new_id = %rotated.summary.id,
@@ -1110,9 +1183,10 @@ impl Gateway {
             .purge_expired(self.state.as_ref(), self.clock.now_ms())
             .await?;
         let count = expired.len();
-        for owner in self.finalize_revoked_tokens_sync(&expired, TokenRevocationReason::Expired) {
-            self.skills.clear_remote_skill_pins(&owner).await;
-        }
+        self.run_revocation_cleanup_async(
+            self.finalize_revoked_tokens_sync(&expired, TokenRevocationReason::Expired),
+        )
+        .await;
         Ok(count)
     }
 
@@ -1140,9 +1214,10 @@ impl Gateway {
             .tokens
             .revoke_persisted_token(self.state.as_ref(), id, caller_check)
             .await?;
-        for owner in self.finalize_revoked_tokens_sync(&revoked, TokenRevocationReason::Revoked) {
-            self.skills.clear_remote_skill_pins(&owner).await;
-        }
+        self.run_revocation_cleanup_async(
+            self.finalize_revoked_tokens_sync(&revoked, TokenRevocationReason::Revoked),
+        )
+        .await;
         Ok(!revoked.is_empty())
     }
 
@@ -1150,9 +1225,12 @@ impl Gateway {
         &self,
         revoked: &[RevokedTokenInfo],
         reason: TokenRevocationReason,
-    ) -> Vec<String> {
+    ) -> RevocationCleanup {
         let now_ms = self.clock.now_ms();
+        let sup = self.extension_supervisor();
         let mut pin_owners = Vec::new();
+        let mut pruned_ext_peers = Vec::new();
+        let mut notify_extensions = false;
         for info in revoked {
             pin_owners.extend(self.evict_sessions_for_token_sync(&info.token_id));
             let has_other_active_tokens = self.tokens.has_source_id(&info.source_id, now_ms);
@@ -1162,8 +1240,40 @@ impl Gateway {
                 reason,
                 has_other_active_tokens,
             });
+            if !has_other_active_tokens && let Some(ext_id) = info.source_id.extension_id() {
+                let is_supervised = sup.as_ref().is_some_and(|s| s.is_supervised(&ext_id));
+                if !is_supervised {
+                    let _ = self.remove_extension_peer_from_memory(&ext_id);
+                    pruned_ext_peers.push(ext_id);
+                    notify_extensions = true;
+                }
+            }
         }
-        pin_owners
+        if notify_extensions {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
+        }
+        RevocationCleanup {
+            pin_owners,
+            pruned_ext_peers,
+        }
+    }
+
+    fn run_revocation_cleanup_sync(&self, cleanup: RevocationCleanup) {
+        for owner in cleanup.pin_owners {
+            self.spawn_clear_remote_skill_pins(owner);
+        }
+        for ext_id in cleanup.pruned_ext_peers {
+            self.spawn_clear_extension_peer_state(ext_id);
+        }
+    }
+
+    async fn run_revocation_cleanup_async(&self, cleanup: RevocationCleanup) {
+        for owner in cleanup.pin_owners {
+            self.skills.clear_remote_skill_pins(&owner).await;
+        }
+        for ext_id in cleanup.pruned_ext_peers {
+            self.clear_extension_peer_state(&ext_id).await;
+        }
     }
 
     fn evict_sessions_for_token_sync(&self, token_id: &str) -> Vec<String> {

@@ -15,13 +15,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use proto::actor::Actor;
-use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{
+    AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_SEND,
+    KERNEL_CAPABILITY_TALK, encode_remote_capability_name, namespace_remote_group,
+};
 use proto::event::{Priority, Source};
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::signal::{
+    RuntimeChangeKind, Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic,
+};
+use proto::wire::ExtensionRegistration;
 use proto::{
     CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Map,
     SourceId, Value,
@@ -42,13 +47,13 @@ use crate::contract::{
     CONTROL_JOB_TRIGGER, CONTROL_JOB_UPDATE, CONTROL_RUN_GET, CONTROL_RUN_LIST, CONTROL_STATS,
     CONTROL_STATUS, CONTROL_TEST_CONFIG, CalendarRequest, DEFAULT_WAKE_KEY,
     HOOK_SCHEDULER_AWARENESS, JobCancelBatchRequest, JobCancelRequest, JobCreateRequest,
-    JobGetRequest, JobListRequest, JobPreviewRequest, JobStatusFilter, JobTriggerRequest,
-    JobUpdateRequest, MisfirePolicy, OnBotClose, OverlapPolicy, Result, RunGetRequest,
-    RunListRequest, SCHEDULER_CONTROL_NAMESPACE, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP,
-    SIGNAL_JOB_CHANGED, SIGNAL_RUN_FAILED, SIGNAL_RUN_FIRED, SIGNAL_RUN_SKIPPED, SchedulerError,
-    SchedulerExportRequest, SchedulerStatsRequest, TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE,
-    TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_CANCEL, TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec,
-    TriggerInput,
+    JobGetRequest, JobListRequest, JobPreviewRequest, JobRecord, JobStatusFilter,
+    JobTriggerRequest, JobUpdateRequest, MisfirePolicy, OnBotClose, OverlapPolicy, Result,
+    RunGetRequest, RunListRequest, SCHEDULER_CONTROL_NAMESPACE, SCHEDULER_JOBS_GROUP,
+    SCHEDULER_WAKE_GROUP, SIGNAL_JOB_CHANGED, SIGNAL_RUN_FAILED, SIGNAL_RUN_FIRED,
+    SIGNAL_RUN_SKIPPED, SchedulerError, SchedulerExportRequest, SchedulerStatsRequest,
+    TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_CANCEL,
+    TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec, TriggerInput, TriggerSpec,
 };
 use crate::engine::SchedulerEngine;
 use crate::store::SchedulerStore;
@@ -104,19 +109,23 @@ impl SchedulerManager {
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
-        ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source,
-            capability_groups: Self::capability_groups(),
-            skills: Vec::new(),
-            hooks: Self::hooks(),
-            signal_filter: Some(
-                SignalFilter::topics([SignalTopic::Bots, SignalTopic::Turns, SignalTopic::Custom])
-                    .with_exclude_self(true),
-            ),
-            signal_specs: Self::signal_specs(),
-            control_services: Self::control_services(),
-        }
+        ExtensionRegistration::new(source)
+            .with_name("Persistent Scheduler")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_capability_groups(Self::capability_groups())
+            .with_hooks(Self::hooks())
+            .with_signal_filter(
+                SignalFilter::topics([
+                    SignalTopic::Bots,
+                    SignalTopic::Turns,
+                    SignalTopic::Runtime,
+                    SignalTopic::Custom,
+                ])
+                .with_exclude_self(true),
+            )
+            .with_signal_specs(Self::signal_specs())
+            .with_control_services(Self::control_services())
     }
 
     /// Declares the two exposure-split, stutter-free capability groups:
@@ -129,16 +138,16 @@ impl SchedulerManager {
             "type": "object",
             "description": "Trigger definition. Set kind to 'at', 'cron', 'every', 'idle', or 'signal'.",
             "properties": {
-                "kind": { "type": "string", "enum": ["at", "cron", "every", "idle", "signal"] },
+                "kind": { "type": "string", "enum": ["at", "cron", "every", "idle", "signal"], "description": "Trigger type: 'at' (one-shot), 'cron' (calendar), 'every' (interval), 'idle' (inactivity), or 'signal' (custom event)." },
                 "at": { "type": "string", "description": "For kind='at': RFC 3339 timestamp (e.g. '2026-12-16T09:00:00+08:00'). Mutually exclusive with after_secs." },
                 "after_secs": { "type": "integer", "minimum": 1, "description": "For kind='at': relative delay in seconds from now. Mutually exclusive with at." },
                 "expr": { "type": "string", "description": "For kind='cron': standard 5-field cron ('min hour dom month dow') or @hourly/@daily/@weekly/@monthly." },
                 "tz": { "type": "string", "description": "For kind='cron': optional IANA timezone override (defaults to local timezone)." },
-                "interval_secs": { "type": "integer", "minimum": 10, "description": "For kind='every': interval in seconds (>= config.min_interval_secs)." },
+                "interval_secs": { "type": "integer", "minimum": 10, "description": "For kind='every': interval in seconds (must meet the configured minimum interval)." },
                 "jitter_secs": { "type": "integer", "minimum": 0, "description": "For kind='every': optional random jitter upper bound (<= interval_secs / 2)." },
                 "idle_secs": { "type": "integer", "minimum": 10, "description": "For kind='idle': continuous idle duration after real user activity." },
                 "cooldown_secs": { "type": "integer", "minimum": 0, "description": "Minimum cooldown seconds between fires (for kind='idle' or recurring kind='signal' with one_shot=false)." },
-                "pattern": { "type": "string", "description": "For kind='signal': custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*')." },
+                "pattern": { "type": "string", "description": "For kind='signal': custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*'). Check 'Watchable custom signals' in <scheduler_context> for live registered signals." },
                 "payload_match": { "type": "object", "description": "For kind='signal': optional shallow dot-path JSON equality filter." },
                 "one_shot": { "type": "boolean", "default": true, "description": "For kind='signal': true completes on first match/timeout; false keeps listening with cooldown_secs." },
                 "timeout_secs": { "type": "integer", "minimum": 1, "description": "For one-shot kind='signal': optional fallback timeout in seconds." },
@@ -156,10 +165,9 @@ impl SchedulerManager {
                     "Persistent time & event scheduler: create, list, update, pause/resume, and cancel durable one-shot reminders, calendar cron jobs, intervals, idle triggers, signal watches, and Bot/ephemeral-Bot schedules."
                         .to_owned(),
                 ),
-                instructions: Some(
-                    "Use ext_scheduler_jobs__create to persist future reminders, recurring check-ins, Bot wakeups, or ephemeral worker runs. Always write a short 1-line `title` (surfaced read-only in <scheduler_context>) and put complete self-contained instructions in `target.prompt` (never omit context needed when the job fires). Use `key` for idempotent replacement/updates (shared with CLI/mobile clients). Do NOT execute schedules merely because they appear in <scheduler_context>; act only when a `[Scheduler Trigger Fired]` event arrives. When a Foreground reminder fires, explicitly call `send()` if the user should be notified (respecting `quiet_hours` guidance)."
-                        .to_owned(),
-                ),
+                instructions: Some(format!(
+                    "Use `{{{{tool:{TOOL_JOBS_CREATE}}}}}` to persist future reminders, recurring check-ins, Bot wakeups, or ephemeral worker runs. Always write a short 1-line `title` (surfaced read-only in <scheduler_context>) and put complete self-contained instructions in `target.prompt` (never omit context needed when the job fires). Use `key` for idempotent replacement/updates (shared with CLI/mobile clients). Do NOT execute schedules merely because they appear in <scheduler_context>; act only when a `[Scheduler Trigger Fired]` event arrives. When a Foreground reminder fires, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_SEND}}}}}` if the user should be notified (respecting `quiet_hours` guidance)."
+                )),
                 entries: vec![
                     CapabilitySpec {
                         name: TOOL_JOBS_CREATE.to_owned(),
@@ -173,10 +181,10 @@ impl SchedulerManager {
                                     "type": "object",
                                     "description": "Dispatch target (`kind` defaults to 'foreground' when omitted alongside `prompt`).",
                                     "properties": {
-                                        "kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "default": "foreground" },
+                                        "kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "default": "foreground", "description": "Dispatch target: 'foreground', 'bot' (persistent Bot), 'ephemeral_bot' (one-shot isolated Bot), or 'signal' (custom event)." },
                                         "prompt": { "type": "string", "description": "Full self-contained instructions delivered inside <scheduled_task> when triggered." },
-                                        "bot_id": { "type": "string", "description": "For kind='bot': target persistent BotId." },
-                                        "on_bot_close": { "type": "string", "enum": ["cancel", "pause"], "default": "cancel" },
+                                        "bot_id": { "type": "string", "description": "For kind='bot': target persistent Bot ID." },
+                                        "on_bot_close": { "type": "string", "enum": ["cancel", "pause"], "default": "cancel", "description": "For kind='bot': whether closing the target Bot cancels or pauses this schedule (default 'cancel')." },
                                         "name": { "type": "string", "description": "For kind='ephemeral_bot': short handle prefix." },
                                         "role": { "type": "string", "description": "For kind='ephemeral_bot': one-sentence responsibility summary." },
                                         "instructions": { "type": "string", "description": "For kind='ephemeral_bot': optional domain system prompt." },
@@ -188,62 +196,65 @@ impl SchedulerManager {
                                     "additionalProperties": false
                                 },
                                 "key": { "type": "string", "description": "Optional caller-scoped upsert key (1..=128 chars [a-zA-Z0-9:._-]; 'system:' reserved)." },
-                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal" },
+                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal", "description": "Inbox priority when triggered ('urgent' preempts an active step—reserve for true alarms)." },
                                 "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Quiet-hours disposition (valid strictly for target.kind='foreground'; default 'defer')." },
-                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"] },
-                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"] },
-                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
-                                "metadata": { "type": "object" },
-                                "max_runs": { "type": "integer", "minimum": 1 },
+                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"], "description": "Behavior if previous run is still active: 'skip' drops overlap, 'coalesce' runs once when idle, 'queue' delivers anyway." },
+                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"], "description": "Downtime recovery: 'skip_stale' skips past grace window, 'run_once' fires one catch-up, 'skip_all' drops missed runs." },
+                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional short lowercase labels for filtering (up to 8)." },
+                                "metadata": { "type": "object", "description": "Optional pass-through JSON metadata attached to the schedule." },
+                                "max_runs": { "type": "integer", "minimum": 1, "description": "Optional maximum successful fires before auto-completing." },
                                 "expires_at": { "type": "string", "description": "Optional RFC 3339 absolute expiration timestamp." }
                             },
                             "required": ["title", "trigger", "target"],
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_LIST.to_owned(),
-                        description: "List scheduled jobs with local-timezone next_fire_at timestamps and optional status/target/bot/tag filters.".to_owned(),
+                        description: "List scheduled jobs as compact summaries with local-timezone next_fire_at timestamps and optional status/target/bot/tag filters.".to_owned(),
                         params_schema: json!({
                             "type": "object",
                             "properties": {
-                                "status": { "type": "string", "enum": ["active", "paused", "active_or_paused", "completed", "cancelled", "all"], "default": "active_or_paused" },
-                                "target_kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"] },
-                                "bot_id": { "type": "string" },
-                                "tag": { "type": "string" },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                                "status": { "type": "string", "enum": ["active", "paused", "active_or_paused", "completed", "cancelled", "all"], "default": "active_or_paused", "description": "Lifecycle status filter (default 'active_or_paused')." },
+                                "target_kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "description": "Optional filter by dispatch target kind." },
+                                "bot_id": { "type": "string", "description": "Optional filter by target persistent Bot ID." },
+                                "tag": { "type": "string", "description": "Optional exact tag filter." },
+                                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum jobs to return (default 20, max 100)." }
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_UPDATE.to_owned(),
-                        description: "Partially update a live scheduled job's title, trigger, prompt/data, policies, tags, metadata, or pause/resume state (unpausing resets circuit-breaker failures).".to_owned(),
+                        description: "Partially update a live scheduled job's title, trigger, prompt/data, policies, tags, metadata, or pause/resume state (setting paused=false also resets circuit-breaker failures).".to_owned(),
                         params_schema: json!({
                             "type": "object",
                             "properties": {
-                                "job_id": { "type": "string" },
-                                "key": { "type": "string" },
-                                "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+                                "job_id": { "type": "string", "description": "Exact job ID to update (specify either job_id or key)." },
+                                "key": { "type": "string", "description": "Caller-scoped live job key to update (specify either job_id or key)." },
+                                "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Replacement 1-line human label." },
                                 "trigger": trigger_schema,
-                                "prompt": { "type": "string" },
-                                "data": {},
-                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
-                                "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"] },
-                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"] },
-                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"] },
-                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
-                                "metadata": { "type": "object" },
-                                "paused": { "type": "boolean" },
-                                "max_runs": { "type": ["integer", "null"], "minimum": 1 },
-                                "expires_at": { "type": ["string", "null"] }
+                                "prompt": { "type": "string", "description": "Replacement self-contained task prompt (for foreground/bot/ephemeral_bot targets)." },
+                                "data": { "description": "Replacement JSON payload (for signal targets only)." },
+                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "description": "Replacement inbox dispatch priority." },
+                                "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Replacement quiet-hours policy (Foreground targets only)." },
+                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"], "description": "Replacement overlap disposition ('skip', 'coalesce', or 'queue')." },
+                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"], "description": "Replacement downtime misfire policy." },
+                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Replacement tag list (up to 8)." },
+                                "metadata": { "type": "object", "description": "Replacement pass-through metadata object." },
+                                "paused": { "type": "boolean", "description": "Set true to pause firing, or false to resume and clear circuit-breaker failures." },
+                                "max_runs": { "type": ["integer", "null"], "minimum": 1, "description": "Replacement max fire count, or null to remove cap." },
+                                "expires_at": { "type": ["string", "null"], "description": "Replacement RFC 3339 expiry timestamp, or null to remove expiry." }
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -253,11 +264,12 @@ impl SchedulerManager {
                         params_schema: json!({
                             "type": "object",
                             "properties": {
-                                "job_id": { "type": "string" },
-                                "key": { "type": "string" }
+                                "job_id": { "type": "string", "description": "Exact job ID to cancel (specify either job_id or key)." },
+                                "key": { "type": "string", "description": "Caller-scoped live job key to cancel (specify either job_id or key)." }
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -267,13 +279,12 @@ impl SchedulerManager {
                 name: SCHEDULER_WAKE_GROUP.to_owned(),
                 exposure: AgentExposure::Bot,
                 claim: Some(
-                    "Bot self-wakeup scheduler: schedule durable one-shot timer or signal-race wakeups (`after_secs`, `at`, `until_signal`) so long-running Bots can sleep Idle at zero cost and resume automatically."
+                    "Bot self-wakeup scheduler: schedule durable one-shot timer or signal-race wakeups (`after_secs`, `at`, `until_signal`) so long-running Bots can pause at zero cost and resume automatically."
                         .to_owned(),
                 ),
-                instructions: Some(
-                    "Use ext_scheduler_wake__set whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to sleep Idle at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: `[source: ext:scheduler]` is a stateless automated alarm and does NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `talk(to: \"foreground\", parts: [...])`."
-                        .to_owned(),
-                ),
+                instructions: Some(format!(
+                    "Use `{{{{tool:{TOOL_WAKE_SET}}}}}` whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to pause at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: automated scheduler alarms do NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}(to: \"foreground\", parts: [...])`."
+                )),
                 entries: vec![
                     CapabilitySpec {
                         name: TOOL_WAKE_SET.to_owned(),
@@ -288,7 +299,7 @@ impl SchedulerManager {
                                     "type": "object",
                                     "description": "Optional custom signal race watch; when combined with `after_secs`/`at`, whichever arrives first wakes you and cancels the other.",
                                     "properties": {
-                                        "pattern": { "type": "string", "description": "Signal pattern (e.g. 'workspace.proc.exited'; forbids 'scheduler.*')." },
+                                        "pattern": { "type": "string", "description": "Custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*'). Check 'Watchable custom signals' in <scheduler_context>; if none match, use 'after_secs' or 'at' instead." },
                                         "payload_match": { "type": "object", "description": "Optional shallow dot-path JSON equality filter." }
                                     },
                                     "required": ["pattern"],
@@ -296,11 +307,12 @@ impl SchedulerManager {
                                 },
                                 "prompt": { "type": "string", "description": "Detailed self-reminder instructions delivered on wakeup (defaults to `title`)." },
                                 "key": { "type": "string", "default": "default", "description": "Upsert key within your Bot scope (default 'default' replaces any existing default wake)." },
-                                "priority": { "type": "string", "enum": ["low", "normal", "high"], "default": "normal" }
+                                "priority": { "type": "string", "enum": ["low", "normal", "high"], "default": "normal", "description": "Wakeup priority when triggered ('urgent' is disallowed for self-wakeups)." }
                             },
                             "required": ["title"],
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -312,6 +324,7 @@ impl SchedulerManager {
                             "properties": {},
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
                     },
@@ -326,6 +339,7 @@ impl SchedulerManager {
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -369,6 +383,7 @@ impl SchedulerManager {
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
             ControlServiceSpec::new(SCHEDULER_CONTROL_NAMESPACE)
+                .with_interface(SCHEDULER_CONTROL_NAMESPACE)
                 .with_description(
                     "Persistent time & event scheduling, calendar projection, dry-run preview, proactive Heartbeat management, and execution audit logs",
                 )
@@ -503,13 +518,21 @@ impl SchedulerManager {
             ..JobListRequest::default()
         };
         let resp = self.engine.list_jobs(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        let jobs: Vec<Value> = resp.jobs.iter().map(project_job_summary).collect();
+        let summary = json!({
+            "timezone": resp.timezone,
+            "jobs": jobs,
+            "has_more": resp.has_more,
+        });
+        Ok(CapabilityOutput::text(pretty_json(&summary)?))
     }
 
     async fn handle_jobs_update(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let req: JobUpdateRequest = decode_args(TOOL_JOBS_UPDATE, args)?;
         let resp = self.engine.update_job(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        Ok(CapabilityOutput::text(pretty_json(&project_job_summary(
+            &resp.job,
+        ))?))
     }
 
     async fn handle_jobs_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -519,10 +542,15 @@ impl SchedulerManager {
     }
 
     async fn handle_wake_set(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
+        let wake_set_cap = encode_remote_capability_name(
+            self.engine.own_source_id(),
+            SCHEDULER_WAKE_GROUP,
+            TOOL_WAKE_SET,
+        );
         let Actor::Bot { id: bot_id, .. } = actor else {
-            return Err(SchedulerError::Unauthorized(
-                "ext_scheduler_wake__set is restricted strictly to specialist Bots".to_owned(),
-            ));
+            return Err(SchedulerError::Unauthorized(format!(
+                "{wake_set_cap} is restricted strictly to specialist Bots"
+            )));
         };
         let req: CapWakeSetArgs = decode_args(TOOL_WAKE_SET, args)?;
 
@@ -532,15 +560,14 @@ impl SchedulerManager {
             ));
         }
         if req.after_secs.is_none() && req.at.is_none() && req.until_signal.is_none() {
-            return Err(SchedulerError::InvalidArgument(
-                "wake__set requires at least one of 'after_secs', 'at', or 'until_signal'"
-                    .to_owned(),
-            ));
+            return Err(SchedulerError::InvalidArgument(format!(
+                "{wake_set_cap} requires at least one of 'after_secs', 'at', or 'until_signal'"
+            )));
         }
         if req.priority == Some(Priority::Urgent) {
-            return Err(SchedulerError::InvalidArgument(
-                "wake__set priority must be 'low', 'normal', or 'high' (not 'urgent')".to_owned(),
-            ));
+            return Err(SchedulerError::InvalidArgument(format!(
+                "{wake_set_cap} priority must be 'low', 'normal', or 'high' (not 'urgent')"
+            )));
         }
 
         let trigger = if let Some(sig) = req.until_signal {
@@ -597,6 +624,7 @@ impl SchedulerManager {
             "action": resp.action,
             "status": resp.job.status,
             "title": resp.job.title,
+            "trigger": summarize_trigger(&resp.job.trigger),
             "next_fire_at": resp.job.next_fire_at,
             "next_fire_in_secs": resp.job.next_fire_in_secs,
         });
@@ -606,9 +634,14 @@ impl SchedulerManager {
     async fn handle_wake_list(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let _: EmptyArgs = decode_args(TOOL_WAKE_LIST, args)?;
         let Actor::Bot { id: bot_id, .. } = actor else {
-            return Err(SchedulerError::Unauthorized(
-                "ext_scheduler_wake__list is restricted strictly to specialist Bots".to_owned(),
-            ));
+            let cap = encode_remote_capability_name(
+                self.engine.own_source_id(),
+                SCHEDULER_WAKE_GROUP,
+                TOOL_WAKE_LIST,
+            );
+            return Err(SchedulerError::Unauthorized(format!(
+                "{cap} is restricted strictly to specialist Bots"
+            )));
         };
         let req = JobListRequest {
             status: JobStatusFilter::Active,
@@ -618,14 +651,25 @@ impl SchedulerManager {
             ..JobListRequest::default()
         };
         let resp = self.engine.list_jobs(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        let jobs: Vec<Value> = resp.jobs.iter().map(project_job_summary).collect();
+        let summary = json!({
+            "timezone": resp.timezone,
+            "jobs": jobs,
+            "has_more": resp.has_more,
+        });
+        Ok(CapabilityOutput::text(pretty_json(&summary)?))
     }
 
     async fn handle_wake_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let Actor::Bot { .. } = actor else {
-            return Err(SchedulerError::Unauthorized(
-                "ext_scheduler_wake__cancel is restricted strictly to specialist Bots".to_owned(),
-            ));
+            let cap = encode_remote_capability_name(
+                self.engine.own_source_id(),
+                SCHEDULER_WAKE_GROUP,
+                TOOL_WAKE_CANCEL,
+            );
+            return Err(SchedulerError::Unauthorized(format!(
+                "{cap} is restricted strictly to specialist Bots"
+            )));
         };
         let cap_args: CapWakeCancelArgs = decode_args(TOOL_WAKE_CANCEL, args)?;
         let (job_id, key) = match (cap_args.job_id, cap_args.key) {
@@ -695,10 +739,11 @@ impl ExtensionHandler for SchedulerManager {
         let res = match group {
             SCHEDULER_JOBS_GROUP => {
                 if !matches!(actor, Actor::Foreground) {
-                    return Err(SchedulerError::Unauthorized(
-                        "ext_scheduler_jobs__* tools are restricted strictly to Foreground"
-                            .to_owned(),
-                    )
+                    let ns =
+                        namespace_remote_group(self.engine.own_source_id(), SCHEDULER_JOBS_GROUP);
+                    return Err(SchedulerError::Unauthorized(format!(
+                        "{ns}__* capabilities are restricted strictly to Foreground"
+                    ))
                     .into_handler_error());
                 }
                 match name {
@@ -715,10 +760,11 @@ impl ExtensionHandler for SchedulerManager {
             }
             SCHEDULER_WAKE_GROUP => {
                 if !matches!(actor, Actor::Bot { .. }) {
-                    return Err(SchedulerError::Unauthorized(
-                        "ext_scheduler_wake__* tools are restricted strictly to specialist Bots"
-                            .to_owned(),
-                    )
+                    let ns =
+                        namespace_remote_group(self.engine.own_source_id(), SCHEDULER_WAKE_GROUP);
+                    return Err(SchedulerError::Unauthorized(format!(
+                        "{ns}__* capabilities are restricted strictly to specialist Bots"
+                    ))
                     .into_handler_error());
                 }
                 match name {
@@ -749,6 +795,11 @@ impl ExtensionHandler for SchedulerManager {
             Signal::BotStatusChanged { bot_id, status, .. } => {
                 self.engine.on_bot_status_changed(&bot_id, status).await;
             }
+            Signal::RuntimeChanged {
+                kind: RuntimeChangeKind::Signals,
+            } => {
+                self.engine.refresh_watchable_signals().await;
+            }
             Signal::Custom(custom) => {
                 self.engine
                     .on_custom_signal(&custom, ctx.parent_signal_id())
@@ -762,9 +813,10 @@ impl ExtensionHandler for SchedulerManager {
         if channel == SignalChannel::Fact {
             warn!(
                 skipped,
-                "Fact SignalChannel lagged; reconciling Bot statuses and ephemeral locks"
+                "Fact SignalChannel lagged; reconciling Bot statuses, signal catalog, and ephemeral locks"
             );
             self.engine.reconcile_bots_after_lag().await;
+            self.engine.refresh_watchable_signals().await;
         }
     }
 
@@ -984,4 +1036,65 @@ fn require_actor(ctx: &ExtensionCallContext) -> Result<&Actor> {
     ctx.actor().ok_or_else(|| {
         SchedulerError::Unauthorized("missing kernel-injected actor identity".to_owned())
     })
+}
+
+fn project_job_summary(job: &JobRecord) -> Value {
+    let mut obj = Map::new();
+    obj.insert("job_id".to_owned(), json!(job.id));
+    if let Some(ref key) = job.key {
+        obj.insert("key".to_owned(), json!(key));
+    }
+    obj.insert("title".to_owned(), json!(job.title));
+    obj.insert("status".to_owned(), json!(job.status));
+    if let Some(ref reason) = job.pause_reason {
+        obj.insert("pause_reason".to_owned(), json!(reason));
+    }
+    if let Some(ref managed_by) = job.managed_by {
+        obj.insert("managed_by".to_owned(), json!(managed_by));
+    }
+    obj.insert("trigger".to_owned(), json!(summarize_trigger(&job.trigger)));
+    obj.insert("target_kind".to_owned(), json!(job.target.kind_str()));
+    if let TargetSpec::Bot { ref bot_id, .. } = job.target {
+        obj.insert("target_bot_id".to_owned(), json!(bot_id));
+    }
+    if let Some(ref next_at) = job.next_fire_at {
+        obj.insert("next_fire_at".to_owned(), json!(next_at));
+    }
+    if let Some(in_secs) = job.next_fire_in_secs {
+        obj.insert("next_fire_in_secs".to_owned(), json!(in_secs));
+    }
+    obj.insert("priority".to_owned(), json!(job.priority));
+    if !job.tags.is_empty() {
+        obj.insert("tags".to_owned(), json!(job.tags));
+    }
+    if job.run_count > 0 {
+        obj.insert("run_count".to_owned(), json!(job.run_count));
+    }
+    if job.consecutive_failures > 0 {
+        obj.insert(
+            "consecutive_failures".to_owned(),
+            json!(job.consecutive_failures),
+        );
+    }
+    Value::Object(obj)
+}
+
+fn summarize_trigger(trigger: &TriggerSpec) -> String {
+    match trigger {
+        TriggerSpec::At { at_ms } => {
+            format!("at: {}", sdk::proto::time::format_utc_rfc3339(*at_ms))
+        }
+        TriggerSpec::Cron { expr, tz } => format!("cron: {expr} ({tz})"),
+        TriggerSpec::Every { interval_secs, .. } => format!("every: {interval_secs}s"),
+        TriggerSpec::Idle { idle_secs, .. } => format!("idle: {idle_secs}s"),
+        TriggerSpec::Signal {
+            pattern, one_shot, ..
+        } => {
+            if *one_shot {
+                format!("signal(once): {pattern}")
+            } else {
+                format!("signal: {pattern}")
+            }
+        }
+    }
 }

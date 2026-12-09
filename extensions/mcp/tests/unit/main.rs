@@ -105,7 +105,7 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
         perms.syscalls,
         BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets])
     );
-    assert!(perms.hook_points.is_empty());
+    assert_eq!(perms.hook_points.len(), 0);
 
     let cfg = &manifest.config;
     assert_eq!(cfg.schema_version, 1);

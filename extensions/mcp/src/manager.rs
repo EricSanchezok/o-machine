@@ -114,6 +114,7 @@ impl McpManager {
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
             ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
+                .with_interface(MCP_CONTROL_NAMESPACE)
                 .with_description(
                     "MCP server lifecycle, partial patching, redacted export, tool-pinning, and headless OAuth 2.1 management",
                 )

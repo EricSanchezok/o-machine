@@ -400,6 +400,10 @@ impl Oracle for OracleRouter {
         specs
     }
 
+    fn route_aliases(&self) -> Vec<String> {
+        Self::route_aliases(self)
+    }
+
     async fn infer(
         &self,
         req: InferRequest<'_>,
@@ -526,6 +530,9 @@ fn apply_model_override(
     }
     if let Some(field) = ov.interleaved_reasoning_field.as_ref() {
         *interleaved = Some(field.clone());
+    }
+    if let Some(supports) = ov.supports_reasoning {
+        spec.supports_reasoning = Some(supports);
     }
 }
 

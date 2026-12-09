@@ -5,7 +5,7 @@
 //! Pure serializable domain and three-plane wire contracts for O-Machine.
 //!
 //! Module dependency order inside `proto` is strictly acyclic:
-//! `id` / `permissions` <- `actor` <- `capability` <- `event` <- `hook` <- `skill` <- `policy`
+//! `id` / `permissions` / `time` <- `actor` <- `capability` <- `event` <- `hook` <- `skill` <- `policy`
 //! <- `identity` <- `pairing` <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `control`
 //! <- `signal` <- `wire` <- `extension` <- `compat`.
 
@@ -29,6 +29,7 @@ pub mod signal;
 pub mod skill;
 pub mod store;
 pub mod telemetry;
+pub mod time;
 pub mod wire;
 
 pub use actor::Actor;
@@ -48,18 +49,19 @@ pub use extension::{
     EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
     ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
     ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionInstallRequest,
-    ExtensionInstallResult, ExtensionInstallSource, ExtensionManifest, ExtensionPermissionsSection,
-    ExtensionRegistryIndex, ExtensionRemoveResult, ExtensionRuntimeState, ExtensionRuntimeTarget,
-    ExtensionSummary, REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryExtensionEntry,
-    SecretFieldStatus, ValidatedConfigPatch, current_platform_target, is_forbidden_pass_env_key,
-    is_valid_config_field_key, is_valid_platform_target, is_valid_sha256_hex,
+    ExtensionInstallResult, ExtensionInstallSource, ExtensionManagement, ExtensionManifest,
+    ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
+    ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary, REGISTRY_SCHEMA_VERSION,
+    RegistryArtifact, RegistryExtensionEntry, SecretFieldStatus, ValidatedConfigPatch,
+    current_platform_target, is_forbidden_pass_env_key, is_valid_config_field_key,
+    is_valid_platform_target, is_valid_sha256_hex,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
-pub use oracle::ORACLE_CONTROL_NAMESPACE;
+pub use oracle::{ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
     MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,
-    TokenSummary, UpcallKind,
+    TokenSummary, UpcallKind, is_valid_control_interface, resolve_extension_control_namespace,
 };
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,

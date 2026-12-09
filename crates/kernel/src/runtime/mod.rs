@@ -2,14 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unified agent runtime core: `PriorityInbox`, `run_turn` loop, context alignment, and `StaticSlot`.
+//! Unified agent runtime core: `PriorityInbox`, `run_turn` loop, context alignment,
+//! `TurnSurface`, and shared static prompt renderers.
 
 mod align;
 mod config;
 mod inbox;
 mod media_prune;
+mod prompt;
 mod recovery;
-mod slot;
+mod surface;
 mod turn;
 
 pub use align::{
@@ -27,7 +29,11 @@ pub(crate) use align::{
     format_archive_transcript,
 };
 pub(crate) use config::{LiveConfig, LiveConfigSnapshot};
-pub(crate) use slot::append_static_slots;
+pub(crate) use prompt::{
+    append_static_slots, has_rendered_static_slots, render_capability_group_instructions,
+    render_delegatable_capability_groups, render_model_routes_section, render_skills_section,
+};
+pub(crate) use surface::TurnSurface;
 pub(crate) use turn::{
     TurnDeps, TurnHost, TurnOutcome, format_recorded_source_header, format_source_header,
     prepend_attribution, run_turn, validate_non_empty_parts,

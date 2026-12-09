@@ -1,0 +1,124 @@
+schema_version = 1
+
+[extension]
+id = "realtime"
+version = "0.1.0"
+name = "Realtime Session Broker"
+description = "Pure-Rust real-time session control broker for WebRTC SFUs (LiveKit) with Floor Control leases, Room Metadata sync, AgentDispatch, and millisecond-level auth revocation eviction"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-realtime"
+args = []
+cli_command = "bin/om-realtime"
+pass_env = []
+
+[permissions]
+upcalls = ["control", "signal"]
+control_provide = ["realtime"]
+signal_emit = ["realtime"]
+syscalls = ["storage"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "realtime.test_config"
+
+[[config.fields]]
+key = "provider"
+type = "enum"
+title = "SFU Provider"
+description = "Real-time SFU transport backend (self-hosted livekit-server and LiveKit Cloud share the same livekit provider)"
+options = ["livekit"]
+default = "livekit"
+
+[[config.fields]]
+key = "server_url"
+type = "string"
+title = "Public SFU WebSocket URL"
+description = "Public wss:// (or loopback ws://) URL advertised to clients in JoinOffer payloads (e.g. wss://lk.example.com or wss://my-project.livekit.cloud)"
+required = true
+max_len = 512
+visible_when = { field = "provider", equals = "livekit" }
+
+[[config.fields]]
+key = "api_url"
+type = "string"
+title = "Internal RoomService HTTP URL"
+description = "Optional internal HTTP(S) base URL for server-to-server Twirp calls (e.g. http://127.0.0.1:7880); defaults to server_url when empty"
+default = ""
+max_len = 512
+visible_when = { field = "provider", equals = "livekit" }
+
+[[config.fields]]
+key = "api_key"
+type = "string"
+title = "LiveKit API Key"
+description = "LiveKit API key paired with api_secret for signing short-lived room tokens and invoking RoomService"
+required = true
+max_len = 256
+visible_when = { field = "provider", equals = "livekit" }
+
+[[config.fields]]
+key = "api_secret"
+type = "string"
+title = "LiveKit API Secret"
+description = "LiveKit API secret stored encrypted in ext.vault (never echoed in config reads or logs)"
+required = true
+secret = true
+max_len = 512
+visible_when = { field = "provider", equals = "livekit" }
+
+[[config.fields]]
+key = "token_ttl_secs"
+type = "integer"
+title = "Join Token TTL (Seconds)"
+description = "Default lifetime for initial participant JoinOffer JWTs"
+min = 30
+max = 600
+default = 120
+
+[[config.fields]]
+key = "default_empty_timeout_secs"
+type = "integer"
+title = "Empty Room Timeout (Seconds)"
+description = "Seconds before the SFU closes a newly created room that nobody joins"
+min = 10
+max = 3600
+default = 60
+
+[[config.fields]]
+key = "default_departure_timeout_secs"
+type = "integer"
+title = "Departure Timeout (Seconds)"
+description = "Seconds before the SFU closes a room after the last non-agent participant departs"
+min = 5
+max = 600
+default = 15
+
+[[config.fields]]
+key = "default_session_max_secs"
+type = "integer"
+title = "Maximum Session Duration (Seconds)"
+description = "Hard server-side cap enforced by the periodic reconciler"
+min = 60
+max = 86400
+default = 3600
+
+[[config.fields]]
+key = "default_floor_lease_secs"
+type = "integer"
+title = "Floor Control Lease TTL (Seconds)"
+description = "Default renewable lease duration for exclusive HumanOwned/AgentOwned floor control"
+min = 10
+max = 3600
+default = 120
+
+[[config.fields]]
+key = "reconcile_interval_secs"
+type = "integer"
+title = "Reconciler Interval (Seconds)"
+description = "Interval between periodic ListRooms reconciliation sweeps"
+min = 10
+max = 600
+default = 30

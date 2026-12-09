@@ -12,7 +12,7 @@ mod offload;
 mod registry;
 mod validate;
 
-pub use guard::{Heartbeat, RunBudget, StuckDetector, StuckVerdict};
+pub use guard::{Heartbeat, ObservedCall, RunBudget, StuckDetector, StuckVerdict};
 pub use lease::{Resource, ResourceLease};
 pub use proto::CapabilityOutput;
 pub use registry::{
