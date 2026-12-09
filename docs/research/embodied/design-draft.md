@@ -70,7 +70,7 @@ flowchart TB
 
     subgraph REMOTE_POLICY["远程小脑 API（外部独立部署，任意位置）"]
         P1["djev_evaluate\n(DiscreteChoice)"]
-        P2["openai_structured\n(StructuredCommand)"]
+        P2["open_ai_chat\n(StructuredCommand)"]
         P3["action_chunk\n(ActionChunk + RTC)"]
         P4["http_custom\n(规范信封直通)"]
     end
@@ -204,7 +204,7 @@ stateDiagram-v2
 | 协议驱动（`protocol`） | 模块与类型 | 支持模式（`ActionMode`） | 典型外部服务与特性 |
 | --- | --- | --- | --- |
 | **`djev_evaluate`** | `driver/djev.rs` (`DjevDriver`) | `discrete_choice` | `DJev-serve` (`POST /api/evaluate`)、NanoJev、TypeSafe Jev API；**数据驱动动态拼题**（按 Body 传入的 `options` + 任意 `decision_axes[]` + 可选 `escalate` 单次前向并行打分，零写死问题名），支持 Prefix Cache、多模态图像与完整概率分布。 |
-| **`openai_structured`** | `driver/openai.rs` (`OpenAiStructuredDriver`) | `structured_command`、`discrete_choice` | Groq / Cerebras / vLLM / SGLang / Gemini Flash-Lite 等 OpenAI-compat 极速端点；关推理 + Strict JSON Schema，极短输出（<= 64 tokens）。 |
+| **`open_ai_chat`** | `driver/openai.rs` (`OpenAiChatDriver`) | `structured_command`、`discrete_choice` | Groq / Cerebras / vLLM / SGLang / Gemini Flash-Lite 等 OpenAI-compat 极速端点；关推理 + Strict JSON Schema，极短输出（<= 64 tokens）。 |
 | **`action_chunk`** | `driver/action_chunk.rs` (`ActionChunkDriver`) | `action_chunk` | 远程 LeRobot / SmolVLA / π0.5 / GR00T / GameDojo / NitroGen / 商业 VLA API；传多视角媒体帧 + 命名数值 `tensors` + `intent` + 可选 `rtc_frozen_prefix`，返回 `horizon` 步动作块 + 可选 `stop_probability`。 |
 | **`http_custom`** | `driver/custom.rs` (`CustomHttpDriver`) | 任意声明模式 | 第三方或自研自定义远程策略服务；直接透传规范 JSON/WS `CerebellumStepRequest` / `CerebellumStepResponse`。 |
 
@@ -389,7 +389,7 @@ extensions/embodied/
 │   │   └── driver/
 │   │       ├── mod.rs          # pub(crate) trait CerebellumDriver
 │   │       ├── djev.rs         # pub(crate) DjevDriver
-│   │       ├── openai.rs       # pub(crate) OpenAiStructuredDriver
+│   │       ├── openai.rs       # pub(crate) OpenAiChatDriver
 │   │       ├── action_chunk.rs # pub(crate) ActionChunkDriver
 │   │       └── custom.rs       # pub(crate) CustomHttpDriver
 │   ├── body/                   # 子系统 B：外部本体（对称：registry + transport/）

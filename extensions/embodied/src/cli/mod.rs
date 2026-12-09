@@ -302,10 +302,10 @@ pub struct SessionTraceArgs {
 /// Wire protocol choice for CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliProtocol {
-    /// `NanoJev` / `DJev-serve` `POST /api/evaluate`.
+    /// `TypeSafe` AI `SystemOne` (`/v1/systemone`), `OpenRouter` Decisions, or `DJev-serve`/`NanoJev` (`/api/evaluate`).
     DjevEvaluate,
     /// OpenAI-compatible `/chat/completions` structured JSON.
-    OpenaiStructured,
+    OpenaiChat,
     /// Remote VLA continuous action-chunk endpoint.
     ActionChunk,
     /// Canonical `CerebellumStepRequest` / `CerebellumStepResponse` pass-through.
@@ -316,7 +316,7 @@ impl From<CliProtocol> for CerebellumProtocol {
     fn from(value: CliProtocol) -> Self {
         match value {
             CliProtocol::DjevEvaluate => Self::DjevEvaluate,
-            CliProtocol::OpenaiStructured => Self::OpenAiStructured,
+            CliProtocol::OpenaiChat => Self::OpenAiChat,
             CliProtocol::ActionChunk => Self::ActionChunk,
             CliProtocol::HttpCustom => Self::HttpCustom,
         }
@@ -418,7 +418,7 @@ pub struct CerebellumAddArgs {
     /// Optional human display name.
     #[arg(long)]
     pub name: Option<String>,
-    /// Optional model identifier (required for `openai-structured`).
+    /// Optional model identifier (required for `openai-chat`; optional for `djev-evaluate` e.g. `jev-latest`).
     #[arg(long)]
     pub model: Option<String>,
     /// Supported action modes (repeatable; defaults from protocol when omitted).
@@ -439,7 +439,7 @@ pub struct CerebellumAddArgs {
     /// Optional per-request HTTP timeout (ms).
     #[arg(long)]
     pub timeout_ms: Option<u64>,
-    /// Optional `max_tokens` for `openai-structured`.
+    /// Optional `max_tokens` for `openai-chat`.
     #[arg(long)]
     pub max_tokens: Option<u32>,
     /// Optional normalized `reasoning_effort` hint (`off`, `low`, `medium`, `high`, `max`).

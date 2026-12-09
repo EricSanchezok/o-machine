@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `OpenAiStructuredDriver` targeting OpenAI-compatible `/chat/completions` fast endpoints
+//! `OpenAiChatDriver` targeting OpenAI-compatible `/chat/completions` fast endpoints
 //! (`DeepSeek`, Groq, Cerebras, vLLM, `SGLang`, Gemini Flash-Lite) with strict JSON output.
 
 use std::collections::BTreeMap;
@@ -23,11 +23,11 @@ use crate::contract::{
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
 /// Remote driver for OpenAI-compatible structured JSON endpoints (`POST /chat/completions`).
-pub(crate) struct OpenAiStructuredDriver {
+pub(crate) struct OpenAiChatDriver {
     http: reqwest::Client,
 }
 
-impl OpenAiStructuredDriver {
+impl OpenAiChatDriver {
     #[must_use]
     pub(crate) const fn new(http: reqwest::Client) -> Self {
         Self { http }
@@ -89,7 +89,7 @@ struct StructuredEscalationOutput {
 }
 
 #[async_trait]
-impl CerebellumDriver for OpenAiStructuredDriver {
+impl CerebellumDriver for OpenAiChatDriver {
     #[allow(clippy::too_many_lines)]
     async fn step(
         &self,
@@ -106,7 +106,7 @@ impl CerebellumDriver for OpenAiStructuredDriver {
             .filter(|m| !m.is_empty())
             .ok_or_else(|| {
                 EmbodiedError::InvalidArgument(format!(
-                    "cerebellum '{}' missing required model for openai_structured",
+                    "cerebellum '{}' missing required model for open_ai_chat",
                     spec.id
                 ))
             })?;
@@ -189,20 +189,19 @@ Rules:\n\
         deep_merge_extra(&mut body, &spec.extra);
 
         let builder = apply_auth_header(self.http.post(&url).json(&body), spec, api_key);
-        let resp =
-            run_bounded(builder.send(), timeout, cancel, "openai_structured request").await?;
+        let resp = run_bounded(builder.send(), timeout, cancel, "open_ai_chat request").await?;
         let status = resp.status();
-        let body_text = run_bounded(resp.text(), timeout, cancel, "openai_structured body").await?;
+        let body_text = run_bounded(resp.text(), timeout, cancel, "open_ai_chat body").await?;
         if !status.is_success() {
             return Err(EmbodiedError::Transport(format!(
-                "openai_structured HTTP {status}: {}",
+                "open_ai_chat HTTP {status}: {}",
                 truncate_diag(&body_text)
             )));
         }
 
         let completion: ChatCompletionsResponse =
             serde_json::from_str(&body_text).map_err(|err| {
-                EmbodiedError::Transport(format!("invalid openai_structured response JSON: {err}"))
+                EmbodiedError::Transport(format!("invalid open_ai_chat response JSON: {err}"))
             })?;
         let raw_content = completion
             .choices
@@ -210,7 +209,7 @@ Rules:\n\
             .and_then(|c| c.message.content.as_deref())
             .ok_or_else(|| {
                 EmbodiedError::Transport(
-                    "openai_structured response contained no message content".to_owned(),
+                    "open_ai_chat response contained no message content".to_owned(),
                 )
             })?;
 
@@ -218,7 +217,7 @@ Rules:\n\
         let output: StructuredDecisionOutput =
             serde_json::from_str(cleaned_json).map_err(|err| {
                 EmbodiedError::Transport(format!(
-                    "openai_structured content was not valid decision JSON ({err}): {}",
+                    "open_ai_chat content was not valid decision JSON ({err}): {}",
                     truncate_diag(cleaned_json)
                 ))
             })?;
@@ -230,7 +229,7 @@ Rules:\n\
                     Some(id)
                 } else {
                     return Err(EmbodiedError::Transport(format!(
-                        "openai_structured selected unknown option_id '{id}'"
+                        "open_ai_chat selected unknown option_id '{id}'"
                     )));
                 }
             }
@@ -246,8 +245,7 @@ Rules:\n\
                 .is_none()
         {
             return Err(EmbodiedError::Transport(
-                "openai_structured returned neither selected_option_id nor escalation.code"
-                    .to_owned(),
+                "open_ai_chat returned neither selected_option_id nor escalation.code".to_owned(),
             ));
         }
 
@@ -370,18 +368,18 @@ Rules:\n\
         match self.step(spec, api_key, &synthetic, timeout, &cancel).await {
             Ok(resp) => Ok(CerebellumTestReport {
                 cerebellum_id: spec.id.clone(),
-                protocol: CerebellumProtocol::OpenAiStructured,
+                protocol: CerebellumProtocol::OpenAiChat,
                 ok: true,
                 latency_ms: elapsed_ms(started),
                 message: format!(
-                    "openai_structured probe succeeded (model={}, selected={:?})",
+                    "open_ai_chat probe succeeded (model={}, selected={:?})",
                     spec.model.as_deref().unwrap_or(""),
                     resp.decision.selected_option_id
                 ),
             }),
             Err(err) => Ok(CerebellumTestReport {
                 cerebellum_id: spec.id.clone(),
-                protocol: CerebellumProtocol::OpenAiStructured,
+                protocol: CerebellumProtocol::OpenAiChat,
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: err.to_string(),

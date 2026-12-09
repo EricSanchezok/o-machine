@@ -279,9 +279,23 @@ fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
     let empty_attach: AttachToolArgs = serde_json::from_value(serde_json::json!({}))?;
     assert_eq!(empty_attach, AttachToolArgs::default());
 
+    // Regression: every CerebellumProtocol::as_str() must exactly match its serde wire value.
+    for proto_variant in [
+        CerebellumProtocol::DjevEvaluate,
+        CerebellumProtocol::OpenAiChat,
+        CerebellumProtocol::ActionChunk,
+        CerebellumProtocol::HttpCustom,
+    ] {
+        assert_eq!(
+            serde_json::to_value(proto_variant)?,
+            json!(proto_variant.as_str()),
+            "CerebellumProtocol::as_str() diverged from serde wire label"
+        );
+    }
+
     let upsert: CerebellumUpsertRequest = serde_json::from_value(serde_json::json!({
         "id": "fast_s1",
-        "protocol": "open_ai_structured",
+        "protocol": "open_ai_chat",
         "endpoint": "http://127.0.0.1:8000",
         "model": "deepseek-chat",
         "reasoning_effort": "low"
@@ -290,7 +304,7 @@ fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
     assert!(
         serde_json::from_value::<CerebellumUpsertRequest>(serde_json::json!({
             "id": "fast_s1",
-            "protocol": "open_ai_structured",
+            "protocol": "open_ai_chat",
             "endpoint": "http://127.0.0.1:8000",
             "model": "deepseek-chat",
             "reasoning_effort": "turbo"

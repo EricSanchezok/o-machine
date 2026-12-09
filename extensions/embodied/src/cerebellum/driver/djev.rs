@@ -2,9 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `DjevDriver` targeting `DJev-serve` / `NanoJev` single-forward parallel option evaluation
-//! (`POST /api/evaluate`), dynamically constructing questions from Body-declared `options`,
-//! `decision_axes[]`, and `escalation_codes[]` with zero hardcoded domain priors.
+//! `DjevDriver` targeting parallel choice-evaluation System-1 endpoints across three wire dialects:
+//! - Official `TypeSafe` AI `SystemOne` (`POST https://api.typesafe.ai/v1/systemone`, `jev-latest`)
+//! - `OpenRouter` Decisions (`POST https://openrouter.ai/api/alpha/decisions`, `~typesafe/jev-latest`)
+//! - Self-hosted `DJev-serve` / `NanoJev` (`POST /api/evaluate`)
+//!
+//! All questions are constructed purely from Body-declared `options`, `decision_axes[]`, and
+//! `escalation_codes[]` with zero hardcoded domain priors.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -27,8 +31,81 @@ use crate::contract::{
 const QUESTION_ACTION: &str = "action";
 const QUESTION_ESCALATION: &str = "escalation";
 const AXIS_PREFIX: &str = "axis:";
+const DEFAULT_TYPESAFE_MODEL: &str = "jev-latest";
+const DEFAULT_OPENROUTER_MODEL: &str = "~typesafe/jev-latest";
 
-/// Remote driver for `djev_evaluate` endpoints (`POST /api/evaluate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DjevDialect {
+    /// Official `TypeSafe` AI `SystemOne` API (`POST /v1/systemone`).
+    TypeSafeSystemOne,
+    /// `OpenRouter` Decisions API (`POST /api/alpha/decisions`).
+    OpenRouterDecisions,
+    /// Self-hosted `DJev-serve` / `NanoJev` (`POST /api/evaluate`).
+    LocalEvaluate,
+}
+
+impl DjevDialect {
+    fn detect(spec: &CerebellumSpec) -> Self {
+        if let Some(explicit) = spec.extra.get("dialect").and_then(Value::as_str) {
+            match explicit.trim().to_ascii_lowercase().as_str() {
+                "typesafe_systemone" | "systemone" | "typesafe" => return Self::TypeSafeSystemOne,
+                "openrouter_decisions" | "openrouter" | "decisions" => {
+                    return Self::OpenRouterDecisions;
+                }
+                "local_evaluate" | "djev_evaluate" | "local" => return Self::LocalEvaluate,
+                _ => {}
+            }
+        }
+        let lower = spec
+            .endpoint
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if lower.contains("typesafe.ai")
+            || lower.ends_with("/v1/systemone")
+            || lower.ends_with("/systemone")
+        {
+            Self::TypeSafeSystemOne
+        } else if lower.contains("openrouter.ai")
+            || lower.ends_with("/api/alpha/decisions")
+            || lower.ends_with("/decisions")
+        {
+            Self::OpenRouterDecisions
+        } else {
+            Self::LocalEvaluate
+        }
+    }
+
+    fn target_url(self, endpoint: &str) -> String {
+        let trimmed = endpoint.trim().trim_end_matches('/');
+        match self {
+            Self::TypeSafeSystemOne => {
+                if trimmed.ends_with("/v1/systemone") || trimmed.ends_with("/systemone") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}/v1/systemone")
+                }
+            }
+            Self::OpenRouterDecisions => {
+                if trimmed.ends_with("/decisions") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}/api/alpha/decisions")
+                }
+            }
+            Self::LocalEvaluate => {
+                if trimmed.ends_with("/api/evaluate") || trimmed.ends_with("/evaluate") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}/api/evaluate")
+                }
+            }
+        }
+    }
+}
+
+/// Remote driver for `djev_evaluate` endpoints (`TypeSafe` `SystemOne`, `OpenRouter` Decisions,
+/// and local `DJev-serve` / `NanoJev`).
 pub(crate) struct DjevDriver {
     http: reqwest::Client,
 }
@@ -38,21 +115,14 @@ impl DjevDriver {
     pub(crate) const fn new(http: reqwest::Client) -> Self {
         Self { http }
     }
-
-    fn evaluate_url(endpoint: &str) -> String {
-        let trimmed = endpoint.trim_end_matches('/');
-        if trimmed.ends_with("/api/evaluate") || trimmed.ends_with("/evaluate") {
-            trimmed.to_owned()
-        } else {
-            format!("{trimmed}/api/evaluate")
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
 struct DjevEvaluateResponse {
     #[serde(default)]
     answers: BTreeMap<String, DjevAnswer>,
+    #[serde(default)]
+    choices: BTreeMap<String, DjevAnswer>,
     #[serde(default)]
     results: BTreeMap<String, DjevAnswer>,
 }
@@ -69,6 +139,206 @@ struct DjevAnswer {
     candidate_mass: Option<f32>,
     #[serde(default)]
     confidence: Option<f32>,
+}
+
+struct PreparedQuestion {
+    name: String,
+    instructions: String,
+    choices: Map<String, Value>,
+}
+
+fn build_prompt_sections(req: &CerebellumStepRequest) -> (String, String, Vec<PreparedQuestion>) {
+    // Prefix: stable across constant `directive_revision` for remote KV prefix caching.
+    let mut prefix = format!("Directive Intent: {}\n", req.directive.intent);
+    if !req.directive.rules.is_empty() {
+        prefix.push_str("Rules:\n");
+        for rule in &req.directive.rules {
+            let _ = writeln!(prefix, "- {rule}");
+        }
+    }
+    if !req.directive.params.is_empty()
+        && let Ok(params_json) = serde_json::to_string(&req.directive.params)
+    {
+        let _ = writeln!(prefix, "Directive Params: {params_json}");
+    }
+
+    // Suffix: live atomic perception + cues + active execution + discrete option table.
+    let mut suffix = format!(
+        "Perception seq={} ts={}:\n{}\n",
+        req.perception.sequence, req.perception.timestamp_ms, req.perception.summary_text
+    );
+    if !req.perception.state.is_null()
+        && let Ok(state_json) = serde_json::to_string(&req.perception.state)
+    {
+        let _ = writeln!(suffix, "State: {state_json}");
+    }
+    if !req.perception.cues.is_empty() {
+        suffix.push_str("Ambient Cues (read-only):\n");
+        for cue in &req.perception.cues {
+            let _ = writeln!(
+                suffix,
+                "- [{} age={}ms] {}",
+                cue.source, cue.age_ms, cue.text
+            );
+        }
+    }
+    if let Some(ref active) = req.perception.active_execution {
+        let _ = writeln!(
+            suffix,
+            "Active Execution: action_id={} elapsed_ms={} interruptible={} stalled={}",
+            active.action_id, active.elapsed_ms, active.interruptible, active.stalled
+        );
+    }
+    suffix.push_str("Valid Options:\n");
+    let mut action_choices = Map::new();
+    for opt in &req.action_request.options {
+        let _ = writeln!(suffix, "- {}: {}", opt.id, opt.label);
+        action_choices.insert(opt.id.clone(), Value::String(opt.label.clone()));
+    }
+
+    let mut questions = Vec::new();
+    questions.push(PreparedQuestion {
+        name: QUESTION_ACTION.to_owned(),
+        instructions: "Select the single best valid option ID to execute next.".to_owned(),
+        choices: action_choices,
+    });
+
+    for axis in &req.action_request.decision_axes {
+        if axis.choices.is_empty() {
+            continue;
+        }
+        let mut map = Map::new();
+        for (k, v) in &axis.choices {
+            map.insert(k.clone(), Value::String(v.clone()));
+        }
+        questions.push(PreparedQuestion {
+            name: format!("{AXIS_PREFIX}{}", axis.name),
+            instructions: axis.instructions.clone(),
+            choices: map,
+        });
+    }
+
+    if !req.action_request.escalation_codes.is_empty() {
+        let mut esc_choices = Map::new();
+        esc_choices.insert(
+            "none".to_owned(),
+            Value::String("Continue autonomous execution without waking Brain".to_owned()),
+        );
+        for code in &req.action_request.escalation_codes {
+            esc_choices.insert(code.clone(), Value::String(format!("Escalate: {code}")));
+        }
+        questions.push(PreparedQuestion {
+            name: QUESTION_ESCALATION.to_owned(),
+            instructions: "Decide whether to escalate to the Brain now, or choose 'none'."
+                .to_owned(),
+            choices: esc_choices,
+        });
+    }
+
+    (prefix, suffix, questions)
+}
+
+fn build_dialect_payload(
+    dialect: DjevDialect,
+    spec: &CerebellumSpec,
+    req: &CerebellumStepRequest,
+    prefix: &str,
+    suffix: &str,
+    questions: &[PreparedQuestion],
+) -> (Value, bool) {
+    let has_images = spec.supports_vision && !req.perception.frames.is_empty();
+    match dialect {
+        DjevDialect::TypeSafeSystemOne => {
+            let mut q_map = Map::new();
+            for q in questions {
+                q_map.insert(
+                    q.name.clone(),
+                    json!({
+                        "type": "choice",
+                        "instructions": q.instructions,
+                        "criteria": q.choices,
+                    }),
+                );
+            }
+            let model = spec
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(DEFAULT_TYPESAFE_MODEL);
+            let mut payload = json!({
+                "model": model,
+                "state": format!("{prefix}\n{suffix}"),
+                "questions": q_map,
+            });
+            if has_images {
+                let data_urls: Vec<String> = req
+                    .perception
+                    .frames
+                    .iter()
+                    .map(|f| format!("data:{};base64,{}", f.mime, f.data_base64))
+                    .collect();
+                payload["images"] = json!(data_urls);
+            }
+            (payload, has_images)
+        }
+        DjevDialect::OpenRouterDecisions => {
+            let mut q_map = Map::new();
+            for q in questions {
+                let option_ids: Vec<&String> = q.choices.keys().collect();
+                q_map.insert(
+                    q.name.clone(),
+                    json!({
+                        "type": "choice",
+                        "instructions": q.instructions,
+                        "options": option_ids,
+                        "criteria": q.choices,
+                    }),
+                );
+            }
+            let model = spec
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(DEFAULT_OPENROUTER_MODEL);
+            let payload = json!({
+                "model": model,
+                "state": format!("{prefix}\n{suffix}"),
+                "questions": q_map,
+            });
+            (payload, false)
+        }
+        DjevDialect::LocalEvaluate => {
+            let q_array: Vec<Value> = questions
+                .iter()
+                .map(|q| {
+                    json!({
+                        "name": q.name,
+                        "type": "choice",
+                        "instructions": q.instructions,
+                        "choices": q.choices,
+                    })
+                })
+                .collect();
+            let mut payload = json!({
+                "request_id": req.request_id,
+                "session_id": req.session_id,
+                "prefix_cache_key": req.prefix_cache_key,
+                "prefix": prefix,
+                "suffix": suffix,
+                "questions": q_array,
+            });
+            if let Some(ref model) = spec.model {
+                payload["model"] = Value::String(model.clone());
+            }
+            if has_images {
+                payload["images"] =
+                    serde_json::to_value(&req.perception.frames).unwrap_or(Value::Null);
+            }
+            (payload, false)
+        }
+    }
 }
 
 #[async_trait]
@@ -89,110 +359,16 @@ impl CerebellumDriver for DjevDriver {
         }
 
         let started = Instant::now();
-        let url = Self::evaluate_url(&spec.endpoint);
+        let dialect = DjevDialect::detect(spec);
+        let url = dialect.target_url(&spec.endpoint);
+        let (prefix, suffix, questions) = build_prompt_sections(req);
+        let (payload, needs_typesafe_images_hdr) =
+            build_dialect_payload(dialect, spec, req, &prefix, &suffix, &questions);
 
-        // Prefix: stable across constant `directive_revision` for remote KV prefix caching.
-        let mut prefix = format!("Directive Intent: {}\n", req.directive.intent);
-        if !req.directive.rules.is_empty() {
-            prefix.push_str("Rules:\n");
-            for rule in &req.directive.rules {
-                let _ = writeln!(prefix, "- {rule}");
-            }
+        let mut builder = apply_auth_header(self.http.post(&url).json(&payload), spec, api_key);
+        if needs_typesafe_images_hdr {
+            builder = builder.header("TypeSafe-Danger-Zone-Images", "true");
         }
-        if !req.directive.params.is_empty()
-            && let Ok(params_json) = serde_json::to_string(&req.directive.params)
-        {
-            let _ = writeln!(prefix, "Directive Params: {params_json}");
-        }
-
-        // Suffix: live atomic perception + cues + active execution + discrete option table.
-        let mut suffix = format!(
-            "Perception seq={} ts={}:\n{}\n",
-            req.perception.sequence, req.perception.timestamp_ms, req.perception.summary_text
-        );
-        if !req.perception.state.is_null()
-            && let Ok(state_json) = serde_json::to_string(&req.perception.state)
-        {
-            let _ = writeln!(suffix, "State: {state_json}");
-        }
-        if !req.perception.cues.is_empty() {
-            suffix.push_str("Ambient Cues (read-only):\n");
-            for cue in &req.perception.cues {
-                let _ = writeln!(
-                    suffix,
-                    "- [{} age={}ms] {}",
-                    cue.source, cue.age_ms, cue.text
-                );
-            }
-        }
-        if let Some(ref active) = req.perception.active_execution {
-            let _ = writeln!(
-                suffix,
-                "Active Execution: action_id={} elapsed_ms={} interruptible={} stalled={}",
-                active.action_id, active.elapsed_ms, active.interruptible, active.stalled
-            );
-        }
-        suffix.push_str("Valid Options:\n");
-        let mut action_choices = Map::new();
-        for opt in &req.action_request.options {
-            let _ = writeln!(suffix, "- {}: {}", opt.id, opt.label);
-            action_choices.insert(opt.id.clone(), Value::String(opt.label.clone()));
-        }
-
-        // Build data-driven parallel questions (action + Body decision_axes + escalation_codes).
-        let mut questions = Vec::new();
-        questions.push(json!({
-            "name": QUESTION_ACTION,
-            "type": "choice",
-            "instructions": "Select the single best valid option ID to execute next.",
-            "choices": action_choices,
-        }));
-
-        for axis in &req.action_request.decision_axes {
-            if axis.choices.is_empty() {
-                continue;
-            }
-            questions.push(json!({
-                "name": format!("{AXIS_PREFIX}{}", axis.name),
-                "type": "choice",
-                "instructions": axis.instructions,
-                "choices": axis.choices,
-            }));
-        }
-
-        if !req.action_request.escalation_codes.is_empty() {
-            let mut esc_choices = Map::new();
-            esc_choices.insert(
-                "none".to_owned(),
-                Value::String("Continue autonomous execution without waking Brain".to_owned()),
-            );
-            for code in &req.action_request.escalation_codes {
-                esc_choices.insert(code.clone(), Value::String(format!("Escalate: {code}")));
-            }
-            questions.push(json!({
-                "name": QUESTION_ESCALATION,
-                "type": "choice",
-                "instructions": "Decide whether to escalate to the Brain now, or choose 'none'.",
-                "choices": esc_choices,
-            }));
-        }
-
-        let mut payload = json!({
-            "request_id": req.request_id,
-            "session_id": req.session_id,
-            "prefix_cache_key": req.prefix_cache_key,
-            "prefix": prefix,
-            "suffix": suffix,
-            "questions": questions,
-        });
-        if let Some(ref model) = spec.model {
-            payload["model"] = Value::String(model.clone());
-        }
-        if spec.supports_vision && !req.perception.frames.is_empty() {
-            payload["images"] = serde_json::to_value(&req.perception.frames).unwrap_or(Value::Null);
-        }
-
-        let builder = apply_auth_header(self.http.post(&url).json(&payload), spec, api_key);
         let resp = run_bounded(builder.send(), timeout, cancel, "djev_evaluate request").await?;
         let status = resp.status();
         let body_text = run_bounded(resp.text(), timeout, cancel, "djev_evaluate body").await?;
@@ -206,10 +382,12 @@ impl CerebellumDriver for DjevDriver {
         let parsed: DjevEvaluateResponse = serde_json::from_str(&body_text).map_err(|err| {
             EmbodiedError::Transport(format!("invalid djev_evaluate JSON response: {err}"))
         })?;
-        let answers = if parsed.answers.is_empty() {
-            parsed.results
-        } else {
+        let answers = if !parsed.answers.is_empty() {
             parsed.answers
+        } else if !parsed.choices.is_empty() {
+            parsed.choices
+        } else {
+            parsed.results
         };
 
         let action_answer = answers.get(QUESTION_ACTION).ok_or_else(|| {
@@ -234,7 +412,13 @@ impl CerebellumDriver for DjevDriver {
             let chosen = pick_choice(esc_ans);
             match chosen.as_deref() {
                 Some("none") | None => CerebellumEscalation::default(),
-                Some(code) => {
+                Some(code)
+                    if req
+                        .action_request
+                        .escalation_codes
+                        .iter()
+                        .any(|allowed| allowed == code) =>
+                {
                     let conf = esc_ans
                         .probabilities
                         .get(code)
@@ -253,6 +437,7 @@ impl CerebellumDriver for DjevDriver {
                         reason: Some(format!("djev_evaluate selected escalation '{code}'")),
                     }
                 }
+                Some(_) => CerebellumEscalation::default(),
             }
         } else {
             CerebellumEscalation::default()
