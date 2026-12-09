@@ -97,43 +97,171 @@ pub const TODO_ENV_SPECS: &[EnvVarSpec] = &[
     },
     EnvVarSpec {
         name: OMACHINE_TODO_MAX_ITEMS,
-        scope: "todo.config",
+        scope: "todo.fallback",
         default_hint: "15",
         sensitive: false,
         description: "Fallback maximum todo items per Bot list (1..=50)",
     },
     EnvVarSpec {
         name: OMACHINE_TODO_MAX_INJECT_BYTES,
-        scope: "todo.config",
+        scope: "todo.fallback",
         default_hint: "4096",
         sensitive: false,
         description: "Fallback maximum UTF-8 bytes injected into <todo_list> (512..=16384)",
     },
     EnvVarSpec {
         name: OMACHINE_TODO_ARCHIVE_RETENTION_DAYS,
-        scope: "todo.config",
+        scope: "todo.fallback",
         default_hint: "30",
         sensitive: false,
         description: "Fallback archive retention window in days (1..=365)",
     },
 ];
 
-/// Canonical env specification registry required by `scripts/verify-rust-hygiene.mjs`.
-pub const ENV_SPECS: &[EnvVarSpec] = TODO_ENV_SPECS;
+#[cfg(all(feature = "host", feature = "client"))]
+const COMBINED_ENV_SPECS: [EnvVarSpec;
+    DAEMON_ENV_SPECS.len() + TODO_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1] = {
+    const fn str_eq(a: &str, b: &str) -> bool {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < ab.len() {
+            if ab[i] != bb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut out = [EnvVarSpec {
+        name: "",
+        scope: "",
+        default_hint: "",
+        sensitive: false,
+        description: "",
+    }; DAEMON_ENV_SPECS.len() + TODO_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1];
+    let mut idx = 0;
+    let mut i = 0;
+    while i < DAEMON_ENV_SPECS.len() {
+        out[idx] = DAEMON_ENV_SPECS[i];
+        idx += 1;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < TODO_ENV_SPECS.len() {
+        out[idx] = TODO_ENV_SPECS[j];
+        idx += 1;
+        j += 1;
+    }
+    let mut k = 0;
+    while k < CLI_ENV_SPECS.len() {
+        if !str_eq(CLI_ENV_SPECS[k].name, OMACHINE_ALLOW_INSECURE_HTTP) {
+            out[idx] = CLI_ENV_SPECS[k];
+            idx += 1;
+        }
+        k += 1;
+    }
+    out
+};
+
+#[cfg(all(feature = "host", not(feature = "client")))]
+const HOST_ONLY_ENV_SPECS: [EnvVarSpec; DAEMON_ENV_SPECS.len() + TODO_ENV_SPECS.len()] = {
+    let mut out = [EnvVarSpec {
+        name: "",
+        scope: "",
+        default_hint: "",
+        sensitive: false,
+        description: "",
+    }; DAEMON_ENV_SPECS.len() + TODO_ENV_SPECS.len()];
+    let mut idx = 0;
+    let mut i = 0;
+    while i < DAEMON_ENV_SPECS.len() {
+        out[idx] = DAEMON_ENV_SPECS[i];
+        idx += 1;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < TODO_ENV_SPECS.len() {
+        out[idx] = TODO_ENV_SPECS[j];
+        idx += 1;
+        j += 1;
+    }
+    out
+};
+
+/// Authoritative registry of every environment variable read by `om-ext-todo`.
+#[cfg(all(feature = "host", feature = "client"))]
+pub const ENV_SPECS: &[EnvVarSpec] = &COMBINED_ENV_SPECS;
+/// Authoritative registry of every environment variable read by `oms-ext-todo`.
+#[cfg(all(feature = "host", not(feature = "client")))]
+pub const ENV_SPECS: &[EnvVarSpec] = &HOST_ONLY_ENV_SPECS;
+/// Authoritative registry of every environment variable read by `om-todo`.
+#[cfg(all(feature = "client", not(feature = "host")))]
+pub const ENV_SPECS: &[EnvVarSpec] = CLI_ENV_SPECS;
+/// Empty fallback registry when compiled without binary features.
+#[cfg(not(any(feature = "host", feature = "client")))]
+pub const ENV_SPECS: &[EnvVarSpec] = &[];
+
+/// Pure parser building a fallback [`TodoRuntimeConfig`] from an injectable lookup closure.
+pub fn load_fallback_config_from<F>(mut lookup: F) -> Result<TodoRuntimeConfig>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut cfg = TodoRuntimeConfig::default();
+
+    if let Some(raw) = non_empty(&mut lookup, OMACHINE_TODO_MAX_ITEMS) {
+        cfg.max_items = raw.parse::<usize>().map_err(|_| {
+            TodoError::InvalidArgument(format!(
+                "{OMACHINE_TODO_MAX_ITEMS} must be an integer (got '{raw}')"
+            ))
+        })?;
+    }
+    if let Some(raw) = non_empty(&mut lookup, OMACHINE_TODO_MAX_INJECT_BYTES) {
+        cfg.max_inject_bytes = raw.parse::<usize>().map_err(|_| {
+            TodoError::InvalidArgument(format!(
+                "{OMACHINE_TODO_MAX_INJECT_BYTES} must be an integer (got '{raw}')"
+            ))
+        })?;
+    }
+    if let Some(raw) = non_empty(&mut lookup, OMACHINE_TODO_ARCHIVE_RETENTION_DAYS) {
+        cfg.archive_retention_days = raw.parse::<u32>().map_err(|_| {
+            TodoError::InvalidArgument(format!(
+                "{OMACHINE_TODO_ARCHIVE_RETENTION_DAYS} must be an integer (got '{raw}')"
+            ))
+        })?;
+    }
+
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// Parses optional `OMACHINE_TODO_*` fallback configuration overrides from the OS environment.
+#[cfg(feature = "host")]
+pub fn load_fallback_config() -> Result<TodoRuntimeConfig> {
+    load_fallback_config_from(|key| std::env::var(key).ok())
+}
 
 /// Initializes `RUST_LOG`-aware stderr tracing for `oms-ext-todo`.
 #[cfg(feature = "host")]
 pub fn init_daemon_tracing() {
-    sdk::daemon::init_extension_tracing_from(|key| std::env::var(key).ok());
+    sdk::daemon::init_extension_tracing_from(|key| {
+        std::env::var(key)
+            .ok()
+            .filter(|val| !val.trim().is_empty())
+            .or_else(|| (key == "RUST_LOG").then(|| "info".to_owned()))
+    });
 }
 
 /// Returns `true` when `OMACHINE_EXT_ENDPOINT` and `OMACHINE_EXT_TOKEN` are present in the process
-/// environment (indicating `oms` supervised extension execution).
+/// environment (indicating `oms`-supervised extension execution).
 #[cfg(feature = "host")]
 #[must_use]
 pub fn has_supervised_env() -> bool {
-    std::env::var_os(host::extension::OMACHINE_EXT_ENDPOINT).is_some()
-        && std::env::var_os(host::extension::OMACHINE_EXT_TOKEN).is_some()
+    std::env::var(host::extension::OMACHINE_EXT_ENDPOINT).is_ok_and(|v| !v.trim().is_empty())
+        && std::env::var(host::extension::OMACHINE_EXT_TOKEN).is_ok_and(|v| !v.trim().is_empty())
 }
 
 /// Loads the `oms`-supervised runtime environment contract (`OMACHINE_EXT_*`).
@@ -155,54 +283,25 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(".o-machine-todo")
 }
 
-/// Parses optional `OMACHINE_TODO_*` fallback configuration overrides for standalone mode.
-pub fn load_fallback_config() -> Result<TodoRuntimeConfig> {
-    let mut cfg = TodoRuntimeConfig::default();
-
-    if let Some(raw) = non_empty_env(OMACHINE_TODO_MAX_ITEMS) {
-        cfg.max_items = raw.parse::<usize>().map_err(|_| {
-            TodoError::InvalidArgument(format!(
-                "{OMACHINE_TODO_MAX_ITEMS} must be an integer (got '{raw}')"
-            ))
-        })?;
-    }
-    if let Some(raw) = non_empty_env(OMACHINE_TODO_MAX_INJECT_BYTES) {
-        cfg.max_inject_bytes = raw.parse::<usize>().map_err(|_| {
-            TodoError::InvalidArgument(format!(
-                "{OMACHINE_TODO_MAX_INJECT_BYTES} must be an integer (got '{raw}')"
-            ))
-        })?;
-    }
-    if let Some(raw) = non_empty_env(OMACHINE_TODO_ARCHIVE_RETENTION_DAYS) {
-        cfg.archive_retention_days = raw.parse::<u32>().map_err(|_| {
-            TodoError::InvalidArgument(format!(
-                "{OMACHINE_TODO_ARCHIVE_RETENTION_DAYS} must be an integer (got '{raw}')"
-            ))
-        })?;
-    }
-
-    cfg.validate()?;
-    Ok(cfg)
-}
-
 /// Detects ANSI color mode for `om-todo` from standard terminal env flags.
 #[cfg(feature = "client")]
 #[must_use]
 pub fn detect_color_mode() -> ColorMode {
-    detect_color_mode_from(std::env::var_os("NO_COLOR").is_some())
+    detect_color_mode_from(std::env::var_os(host::env::NO_COLOR).is_some())
 }
 
 /// Returns `true` when `OMACHINE_JSON` is truthy (`1`, `true`, `yes`).
 #[cfg(feature = "client")]
 #[must_use]
 pub fn is_json_env_set() -> bool {
-    non_empty_env(OMACHINE_CLI_ENV_JSON)
-        .is_some_and(|val| matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    sdk::cli::ExtensionCliTarget::is_json_env_set_from(|key| std::env::var(key).ok())
 }
 
-fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
+fn non_empty<F>(lookup: &mut F, key: &str) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    lookup(key)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }

@@ -17,12 +17,13 @@ use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, par
 use tokio_rusqlite::Connection as AsyncWriterConnection;
 
 use crate::contract::{
-    ArchiveReason, Result, TodoArchiveRecord, TodoCounts, TodoError, TodoHistoryRequest, TodoItem,
-    TodoList, TodoListRequest, TodoListState, clamp_list_limit,
+    ArchiveReason, MAX_BATCH_BOT_IDS, Result, TodoArchiveRecord, TodoCounts, TodoError,
+    TodoHistoryListRequest, TodoItem, TodoList, TodoListRequest, TodoListState, clamp_list_limit,
 };
 use crate::store::migrations::apply_migrations;
 use crate::store::{
-    ArchiveOutcome, SaveListOutcome, StoreDiagnostics, TodoHistoryPage, TodoListPage, TodoStore,
+    ArchiveLiveOutcome, ReplaceLiveOutcome, StoreDiagnostics, TodoHistoryPage, TodoListPage,
+    TodoStore,
 };
 
 const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -127,7 +128,7 @@ impl TodoStore for SqliteTodoStore {
         self.read(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT bot_id, goal, revision, state, next_item_id, items_json, created_at_ms, updated_at_ms
+                    "SELECT bot_id, goal, revision, state, updated_by, next_item_id, items_json, created_at_ms, updated_at_ms
                      FROM todo_lists
                      ORDER BY updated_at_ms DESC, bot_id DESC",
                 )
@@ -148,17 +149,33 @@ impl TodoStore for SqliteTodoStore {
             .await
     }
 
-    async fn replace_live(&self, mut list: TodoList, now_ms: i64) -> Result<SaveListOutcome> {
+    async fn replace_live(
+        &self,
+        mut list: TodoList,
+        expected_revision: Option<u64>,
+        now_ms: i64,
+    ) -> Result<ReplaceLiveOutcome> {
         self.writer
-            .call(move |conn| -> Result<SaveListOutcome> {
+            .call(move |conn| -> Result<ReplaceLiveOutcome> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
                 let bot_id_str = list.bot_id.as_str().to_owned();
 
                 let existing = load_live_row(&tx, &bot_id_str)?;
+                verify_expected_revision(
+                    &list.bot_id,
+                    existing.as_ref().map(|l| l.revision),
+                    expected_revision,
+                )?;
+
                 let archived_previous = if let Some(prev) = existing {
-                    let archive = build_archive_record(&prev, ArchiveReason::Replaced, now_ms);
+                    let archive = build_archive_record(
+                        &prev,
+                        ArchiveReason::Replaced,
+                        &list.updated_by,
+                        now_ms,
+                    );
                     insert_archive_row(&tx, &archive)?;
                     Some(archive)
                 } else {
@@ -170,7 +187,7 @@ impl TodoStore for SqliteTodoStore {
                 upsert_live_row(&tx, &list)?;
 
                 tx.commit().map_err(map_sql_err)?;
-                Ok(SaveListOutcome {
+                Ok(ReplaceLiveOutcome {
                     list,
                     archived_previous,
                 })
@@ -179,7 +196,11 @@ impl TodoStore for SqliteTodoStore {
             .map_err(map_writer_err)
     }
 
-    async fn update_live(&self, mut list: TodoList) -> Result<TodoList> {
+    async fn update_live(
+        &self,
+        mut list: TodoList,
+        expected_revision: Option<u64>,
+    ) -> Result<TodoList> {
         self.writer
             .call(move |conn| -> Result<TodoList> {
                 let tx = conn
@@ -187,20 +208,22 @@ impl TodoStore for SqliteTodoStore {
                     .map_err(map_sql_err)?;
                 let bot_id_str = list.bot_id.as_str().to_owned();
 
-                let exists: Option<i64> = tx
+                let current_rev: Option<i64> = tx
                     .query_row(
-                        "SELECT 1 FROM todo_lists WHERE bot_id = ?1",
+                        "SELECT revision FROM todo_lists WHERE bot_id = ?1",
                         params![bot_id_str],
                         |row| row.get(0),
                     )
                     .optional()
                     .map_err(map_sql_err)?;
-                if exists.is_none() {
+                let Some(rev_raw) = current_rev else {
                     return Err(TodoError::NotFound(format!(
                         "no active todo list for bot '{}'",
                         list.bot_id
                     )));
-                }
+                };
+                let current_u64 = u64::try_from(rev_raw).unwrap_or(0);
+                verify_expected_revision(&list.bot_id, Some(current_u64), expected_revision)?;
 
                 let next_rev = bump_bot_revision(&tx, &bot_id_str)?;
                 list.revision = next_rev;
@@ -218,9 +241,11 @@ impl TodoStore for SqliteTodoStore {
         bot_id: &BotId,
         expected: TodoListState,
         next: TodoListState,
+        updated_by: &str,
         now_ms: i64,
     ) -> Result<Option<TodoList>> {
         let bot_id_str = bot_id.as_str().to_owned();
+        let updated_by = updated_by.to_owned();
         self.writer
             .call(move |conn| -> Result<Option<TodoList>> {
                 let tx = conn
@@ -228,9 +253,15 @@ impl TodoStore for SqliteTodoStore {
                     .map_err(map_sql_err)?;
                 let changed = tx
                     .execute(
-                        "UPDATE todo_lists SET state = ?1, updated_at_ms = ?2
-                         WHERE bot_id = ?3 AND state = ?4",
-                        params![next.as_str(), now_ms, bot_id_str, expected.as_str()],
+                        "UPDATE todo_lists SET state = ?1, updated_by = ?2, updated_at_ms = ?3
+                         WHERE bot_id = ?4 AND state = ?5",
+                        params![
+                            next.as_str(),
+                            updated_by,
+                            now_ms,
+                            bot_id_str,
+                            expected.as_str()
+                        ],
                     )
                     .map_err(map_sql_err)?;
                 let updated = if changed > 0 {
@@ -249,17 +280,26 @@ impl TodoStore for SqliteTodoStore {
         &self,
         bot_id: &BotId,
         reason: ArchiveReason,
+        updated_by: &str,
+        expected_revision: Option<u64>,
         now_ms: i64,
-    ) -> Result<ArchiveOutcome> {
+    ) -> Result<ArchiveLiveOutcome> {
+        let bot_id_clone = bot_id.clone();
         let bot_id_str = bot_id.as_str().to_owned();
+        let updated_by = updated_by.to_owned();
         self.writer
-            .call(move |conn| -> Result<ArchiveOutcome> {
+            .call(move |conn| -> Result<ArchiveLiveOutcome> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
                 let existing = load_live_row(&tx, &bot_id_str)?;
+                verify_expected_revision(
+                    &bot_id_clone,
+                    existing.as_ref().map(|l| l.revision),
+                    expected_revision,
+                )?;
                 let archived = if let Some(prev) = existing {
-                    let archive = build_archive_record(&prev, reason, now_ms);
+                    let archive = build_archive_record(&prev, reason, &updated_by, now_ms);
                     insert_archive_row(&tx, &archive)?;
                     tx.execute(
                         "DELETE FROM todo_lists WHERE bot_id = ?1",
@@ -271,15 +311,22 @@ impl TodoStore for SqliteTodoStore {
                     None
                 };
                 tx.commit().map_err(map_sql_err)?;
-                Ok(ArchiveOutcome { archived })
+                Ok(ArchiveLiveOutcome { archived })
             })
             .await
             .map_err(map_writer_err)
     }
 
     async fn list_live(&self, req: &TodoListRequest) -> Result<TodoListPage> {
+        if req.bot_ids.len() > MAX_BATCH_BOT_IDS {
+            return Err(TodoError::InvalidArgument(format!(
+                "bot_ids cannot exceed {MAX_BATCH_BOT_IDS} entries"
+            )));
+        }
         let state = req.state;
         let bot_id = req.bot_id.as_ref().map(|b| b.as_str().to_owned());
+        let bot_ids: Vec<String> = req.bot_ids.iter().map(|b| b.as_str().to_owned()).collect();
+        let has_blocked = req.has_blocked;
         let limit = clamp_list_limit(req.limit);
         let cursor = match req.cursor.as_deref() {
             Some(raw) => Some(decode_cursor(raw)?),
@@ -288,7 +335,7 @@ impl TodoStore for SqliteTodoStore {
 
         self.read(move |conn| {
             let mut sql = String::from(
-                "SELECT bot_id, goal, revision, state, next_item_id, items_json, created_at_ms, updated_at_ms
+                "SELECT bot_id, goal, revision, state, updated_by, next_item_id, items_json, created_at_ms, updated_at_ms
                  FROM todo_lists WHERE 1=1",
             );
             let mut bind: Vec<rusqlite::types::Value> = Vec::new();
@@ -299,6 +346,21 @@ impl TodoStore for SqliteTodoStore {
             if let Some(bid) = bot_id {
                 sql.push_str(" AND bot_id = ?");
                 bind.push(rusqlite::types::Value::Text(bid));
+            }
+            if !bot_ids.is_empty() {
+                sql.push_str(" AND bot_id IN (");
+                for (idx, bid) in bot_ids.into_iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push('?');
+                    bind.push(rusqlite::types::Value::Text(bid));
+                }
+                sql.push(')');
+            }
+            if let Some(blocked) = has_blocked {
+                sql.push_str(" AND has_blocked = ?");
+                bind.push(rusqlite::types::Value::Integer(i64::from(blocked)));
             }
             if let Some((cursor_ts, cursor_id)) = cursor {
                 sql.push_str(
@@ -337,7 +399,7 @@ impl TodoStore for SqliteTodoStore {
         .await
     }
 
-    async fn list_history(&self, req: &TodoHistoryRequest) -> Result<TodoHistoryPage> {
+    async fn list_history(&self, req: &TodoHistoryListRequest) -> Result<TodoHistoryPage> {
         let bot_id = req.bot_id.as_ref().map(|b| b.as_str().to_owned());
         let reason = req.reason;
         let limit = clamp_list_limit(req.limit);
@@ -348,7 +410,7 @@ impl TodoStore for SqliteTodoStore {
 
         self.read(move |conn| {
             let mut sql = String::from(
-                "SELECT archive_id, bot_id, reason, goal, revision, items_json, created_at_ms, archived_at_ms
+                "SELECT archive_id, bot_id, reason, updated_by, goal, revision, items_json, created_at_ms, archived_at_ms
                  FROM todo_history WHERE 1=1",
             );
             let mut bind: Vec<rusqlite::types::Value> = Vec::new();
@@ -393,6 +455,43 @@ impl TodoStore for SqliteTodoStore {
                 items: rows,
                 next_cursor,
             })
+        })
+        .await
+    }
+
+    async fn get_history(&self, archive_id: &str) -> Result<Option<TodoArchiveRecord>> {
+        let id = archive_id.to_owned();
+        self.read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT archive_id, bot_id, reason, updated_by, goal, revision, items_json, created_at_ms, archived_at_ms
+                     FROM todo_history WHERE archive_id = ?1",
+                    params![id],
+                    row_to_archive_record,
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            row.transpose()
+        })
+        .await
+    }
+
+    async fn get_latest_history(&self, bot_id: &BotId) -> Result<Option<TodoArchiveRecord>> {
+        let bot_id_str = bot_id.as_str().to_owned();
+        self.read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT archive_id, bot_id, reason, updated_by, goal, revision, items_json, created_at_ms, archived_at_ms
+                     FROM todo_history
+                     WHERE bot_id = ?1
+                     ORDER BY archived_at_ms DESC, archive_id DESC
+                     LIMIT 1",
+                    params![bot_id_str],
+                    row_to_archive_record,
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            row.transpose()
         })
         .await
     }
@@ -461,6 +560,23 @@ impl TodoStore for SqliteTodoStore {
     }
 }
 
+fn verify_expected_revision(
+    bot_id: &BotId,
+    actual: Option<u64>,
+    expected: Option<u64>,
+) -> Result<()> {
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    let current = actual.unwrap_or(0);
+    if current != exp {
+        return Err(TodoError::Conflict(format!(
+            "revision conflict for bot '{bot_id}': expected rev {exp}, current rev is {current}"
+        )));
+    }
+    Ok(())
+}
+
 fn bump_bot_revision(conn: &Connection, bot_id: &str) -> Result<u64> {
     let current: Option<i64> = conn
         .query_row(
@@ -488,15 +604,18 @@ fn upsert_live_row(conn: &Connection, list: &TodoList) -> Result<()> {
     let items_json = serde_json::to_string(&list.items)
         .map_err(|err| TodoError::Storage(format!("serialize todo items: {err}")))?;
     let rev_i64 = i64::try_from(list.revision).unwrap_or(i64::MAX);
+    let has_blocked_i64 = i64::from(list.progress().has_blocked());
     let next_id_i64 = i64::from(list.next_item_id);
     conn.execute(
         "INSERT INTO todo_lists (
-            bot_id, goal, revision, state, next_item_id, items_json, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            bot_id, goal, revision, state, updated_by, has_blocked, next_item_id, items_json, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(bot_id) DO UPDATE SET
             goal = excluded.goal,
             revision = excluded.revision,
             state = excluded.state,
+            updated_by = excluded.updated_by,
+            has_blocked = excluded.has_blocked,
             next_item_id = excluded.next_item_id,
             items_json = excluded.items_json,
             created_at_ms = excluded.created_at_ms,
@@ -506,6 +625,8 @@ fn upsert_live_row(conn: &Connection, list: &TodoList) -> Result<()> {
             list.goal.as_deref(),
             rev_i64,
             list.state.as_str(),
+            &list.updated_by,
+            has_blocked_i64,
             next_id_i64,
             items_json,
             list.created_at_ms,
@@ -522,12 +643,13 @@ fn insert_archive_row(conn: &Connection, record: &TodoArchiveRecord) -> Result<(
     let rev_i64 = i64::try_from(record.revision).unwrap_or(i64::MAX);
     conn.execute(
         "INSERT INTO todo_history (
-            archive_id, bot_id, reason, goal, revision, items_json, created_at_ms, archived_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            archive_id, bot_id, reason, updated_by, goal, revision, items_json, created_at_ms, archived_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             &record.archive_id,
             record.bot_id.as_str(),
             record.reason.as_str(),
+            &record.updated_by,
             record.goal.as_deref(),
             rev_i64,
             items_json,
@@ -542,7 +664,7 @@ fn insert_archive_row(conn: &Connection, record: &TodoArchiveRecord) -> Result<(
 fn load_live_row(conn: &Connection, bot_id: &str) -> Result<Option<TodoList>> {
     let row = conn
         .query_row(
-            "SELECT bot_id, goal, revision, state, next_item_id, items_json, created_at_ms, updated_at_ms
+            "SELECT bot_id, goal, revision, state, updated_by, next_item_id, items_json, created_at_ms, updated_at_ms
              FROM todo_lists WHERE bot_id = ?1",
             params![bot_id],
             row_to_todo_list,
@@ -557,10 +679,11 @@ fn row_to_todo_list(row: &Row<'_>) -> rusqlite::Result<Result<TodoList>> {
     let goal: Option<String> = row.get(1)?;
     let revision_raw: i64 = row.get(2)?;
     let state_raw: String = row.get(3)?;
-    let next_item_id_raw: i64 = row.get(4)?;
-    let items_json: String = row.get(5)?;
-    let created_at_ms: i64 = row.get(6)?;
-    let updated_at_ms: i64 = row.get(7)?;
+    let updated_by: String = row.get(4)?;
+    let next_item_id_raw: i64 = row.get(5)?;
+    let items_json: String = row.get(6)?;
+    let created_at_ms: i64 = row.get(7)?;
+    let updated_at_ms: i64 = row.get(8)?;
 
     Ok((|| {
         let bot_id = BotId::new(bot_id_raw)
@@ -575,6 +698,7 @@ fn row_to_todo_list(row: &Row<'_>) -> rusqlite::Result<Result<TodoList>> {
             goal,
             revision,
             state,
+            updated_by,
             next_item_id,
             items,
             created_at_ms,
@@ -587,11 +711,12 @@ fn row_to_archive_record(row: &Row<'_>) -> rusqlite::Result<Result<TodoArchiveRe
     let archive_id: String = row.get(0)?;
     let bot_id_raw: String = row.get(1)?;
     let reason_raw: String = row.get(2)?;
-    let goal: Option<String> = row.get(3)?;
-    let revision_raw: i64 = row.get(4)?;
-    let items_json: String = row.get(5)?;
-    let created_at_ms: i64 = row.get(6)?;
-    let archived_at_ms: i64 = row.get(7)?;
+    let updated_by: String = row.get(3)?;
+    let goal: Option<String> = row.get(4)?;
+    let revision_raw: i64 = row.get(5)?;
+    let items_json: String = row.get(6)?;
+    let created_at_ms: i64 = row.get(7)?;
+    let archived_at_ms: i64 = row.get(8)?;
 
     Ok((|| {
         let bot_id = BotId::new(bot_id_raw)
@@ -604,6 +729,7 @@ fn row_to_archive_record(row: &Row<'_>) -> rusqlite::Result<Result<TodoArchiveRe
             archive_id,
             bot_id,
             reason,
+            updated_by,
             goal,
             revision,
             items,
@@ -616,12 +742,14 @@ fn row_to_archive_record(row: &Row<'_>) -> rusqlite::Result<Result<TodoArchiveRe
 fn build_archive_record(
     list: &TodoList,
     reason: ArchiveReason,
+    updated_by: &str,
     archived_at_ms: i64,
 ) -> TodoArchiveRecord {
     TodoArchiveRecord {
         archive_id: generate_archive_id(),
         bot_id: list.bot_id.clone(),
         reason,
+        updated_by: updated_by.to_owned(),
         goal: list.goal.clone(),
         revision: list.revision,
         items: list.items.clone(),

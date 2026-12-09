@@ -2,16 +2,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 
+use om_ext_todo::env::{
+    CLI_ENV_SPECS, DAEMON_ENV_SPECS, ENV_SPECS, OMACHINE_TODO_ARCHIVE_RETENTION_DAYS,
+    OMACHINE_TODO_MAX_INJECT_BYTES, OMACHINE_TODO_MAX_ITEMS, TODO_ENV_SPECS,
+    load_fallback_config_from,
+};
 use om_ext_todo::{
     ArchiveReason, CONFIG_KEY_ARCHIVE_RETENTION_DAYS, CONFIG_KEY_MAX_INJECT_BYTES,
-    CONFIG_KEY_MAX_ITEMS, DEFAULT_ARCHIVE_RETENTION_DAYS, DEFAULT_MAX_INJECT_BYTES,
-    DEFAULT_MAX_ITEMS, MAX_GOAL_CHARS, MAX_NOTE_CHARS, MAX_REF_CHARS, MAX_REFS_PER_ITEM,
-    MAX_TITLE_CHARS, TODO_CONTROL_INTERFACE, TODO_CONTROL_NAMESPACE, TODO_EXTENSION_ID, TODO_GROUP,
-    TOOL_SET, TOOL_UPDATE, TodoItemStatus, TodoListState, TodoManager, TodoRuntimeConfig,
-    clamp_list_limit, normalize_goal, normalize_note, normalize_refs, normalize_title,
+    CONFIG_KEY_MAX_ITEMS, CONTROL_CLEAR, CONTROL_EXPORT, CONTROL_GET, CONTROL_HISTORY_GET,
+    CONTROL_HISTORY_LIST, CONTROL_LIST, CONTROL_SET, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    CONTROL_UPDATE, DEFAULT_ARCHIVE_RETENTION_DAYS, DEFAULT_MAX_INJECT_BYTES, DEFAULT_MAX_ITEMS,
+    MAX_GOAL_CHARS, MAX_NOTE_CHARS, MAX_REF_CHARS, MAX_REFS_PER_ITEM, MAX_TITLE_CHARS,
+    SIGNAL_LIST_ARCHIVED, SIGNAL_LIST_CHANGED, TODO_CONTROL_INTERFACE, TODO_CONTROL_NAMESPACE,
+    TODO_EXTENSION_ID, TODO_GROUP, TOOL_SET, TOOL_UPDATE, TodoItemStatus, TodoListState,
+    TodoManager, TodoRuntimeConfig, clamp_list_limit, normalize_goal, normalize_note,
+    normalize_refs, normalize_title,
 };
 use proto::hook::HookPoint;
 use proto::{ExtensionConfigSnapshot, ExtensionManifest, UpcallKind};
@@ -64,7 +72,7 @@ fn manifest_declares_zero_syscalls_and_valid_hot_config() -> TestResult {
 }
 
 #[test]
-fn capability_group_and_control_service_follow_agent_native_laws() -> TestResult {
+fn capability_group_control_service_and_signals_follow_agent_native_laws() -> TestResult {
     let groups = TodoManager::capability_groups();
     assert_eq!(groups.len(), 1);
     let group = &groups[0];
@@ -97,7 +105,76 @@ fn capability_group_and_control_service_follow_agent_native_laws() -> TestResult
         services[0].interface.as_deref(),
         Some(TODO_CONTROL_INTERFACE)
     );
-    assert_eq!(services[0].actions.len(), 7);
+    let action_names: Vec<&str> = services[0]
+        .actions
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(
+        action_names,
+        vec![
+            CONTROL_STATUS,
+            CONTROL_TEST_CONFIG,
+            CONTROL_LIST,
+            CONTROL_GET,
+            CONTROL_SET,
+            CONTROL_UPDATE,
+            CONTROL_CLEAR,
+            CONTROL_HISTORY_LIST,
+            CONTROL_HISTORY_GET,
+            CONTROL_EXPORT,
+        ]
+    );
+    assert!(
+        services[0].actions.iter().all(|a| a.input_schema.is_some()),
+        "every control action must expose an explicit JSON input_schema"
+    );
+
+    let signals = TodoManager::signal_specs();
+    let sig_names: Vec<&str> = signals.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(sig_names, vec![SIGNAL_LIST_CHANGED, SIGNAL_LIST_ARCHIVED]);
+    assert!(signals.iter().all(|s| s.payload_schema.is_some()));
+    Ok(())
+}
+
+#[test]
+fn env_specs_compose_without_duplicates_and_fallback_parser_works() -> TestResult {
+    let mut seen = HashSet::new();
+    for spec in ENV_SPECS {
+        assert!(
+            seen.insert(spec.name),
+            "duplicate ENV_SPECS entry '{}'",
+            spec.name
+        );
+    }
+    for spec in DAEMON_ENV_SPECS
+        .iter()
+        .chain(TODO_ENV_SPECS.iter())
+        .chain(CLI_ENV_SPECS.iter())
+    {
+        assert!(
+            seen.contains(spec.name),
+            "ENV_SPECS missing '{}'",
+            spec.name
+        );
+    }
+
+    let map = HashMap::from([
+        (OMACHINE_TODO_MAX_ITEMS, "20".to_owned()),
+        (OMACHINE_TODO_MAX_INJECT_BYTES, "8192".to_owned()),
+        (OMACHINE_TODO_ARCHIVE_RETENTION_DAYS, "45".to_owned()),
+    ]);
+    let cfg = load_fallback_config_from(|k| map.get(k).cloned())?;
+    assert_eq!(cfg.max_items, 20);
+    assert_eq!(cfg.max_inject_bytes, 8192);
+    assert_eq!(cfg.archive_retention_days, 45);
+
+    assert!(
+        load_fallback_config_from(|k| {
+            (k == OMACHINE_TODO_MAX_ITEMS).then(|| "not-an-int".to_owned())
+        })
+        .is_err()
+    );
     Ok(())
 }
 

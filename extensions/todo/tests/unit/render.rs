@@ -20,6 +20,7 @@ fn sample_list(state: TodoListState) -> Result<TodoList, Box<dyn Error>> {
         goal: Some("Compare 5 competitor pricing pages".to_owned()),
         revision: 4,
         state,
+        updated_by: "bot:bot-alpha".to_owned(),
         next_item_id: 5,
         items: vec![
             TodoItem {
@@ -135,6 +136,7 @@ fn markdown_export_renders_live_and_archived_sections() -> TestResult {
         archive_id: "tda_0123456789abcdef".to_owned(),
         bot_id: live.bot_id.clone(),
         reason: ArchiveReason::Completed,
+        updated_by: "system:lifecycle".to_owned(),
         goal: live.goal.clone(),
         revision: 3,
         items: live.items.clone(),

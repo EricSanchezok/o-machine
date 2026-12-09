@@ -14,8 +14,9 @@ use host::theme::{
 use proto::time::format_utc_rfc3339;
 
 use crate::contract::{
-    TodoArchiveRecord, TodoClearResponse, TodoHistoryResponse, TodoItem, TodoItemStatus, TodoList,
-    TodoListResponse, TodoListState, TodoStatusReport,
+    TodoArchiveRecord, TodoChangeKind, TodoClearResponse, TodoHistoryListResponse, TodoItem,
+    TodoItemStatus, TodoList, TodoListArchivedSignal, TodoListChangedSignal, TodoListResponse,
+    TodoListState, TodoProgress, TodoSetResponse, TodoStatusReport, TodoUpdateResponse,
 };
 
 /// Formats a byte count into concise IEC units (`512 B`, `12.4 KiB`, `1.28 MiB`).
@@ -70,7 +71,7 @@ pub fn render_status(report: &TodoStatusReport, mode: ColorMode, max_width: Opti
     out
 }
 
-/// Renders `om todo list`.
+/// Renders `om todo list` (including optional inline checklists when `--items` was passed).
 #[must_use]
 pub fn render_list(resp: &TodoListResponse, mode: ColorMode, max_width: Option<u16>) -> String {
     let mut out = render_header(&format!("Live Bot Todo Lists ({})", resp.lists.len()), mode);
@@ -92,9 +93,13 @@ pub fn render_list(resp: &TodoListResponse, mode: ColorMode, max_width: Option<u
         .lists
         .iter()
         .map(|entry| {
-            let state_badge = format_list_state(entry.state, mode);
+            let blocked_suffix = if entry.progress.has_blocked() {
+                format!(", {} blocked", entry.progress.blocked)
+            } else {
+                String::new()
+            };
             let progress = format!(
-                "{}/{} ({} done)",
+                "{}/{} ({} done{blocked_suffix})",
                 entry.progress.finished(),
                 entry.progress.total,
                 entry.progress.done
@@ -106,7 +111,7 @@ pub fn render_list(resp: &TodoListResponse, mode: ColorMode, max_width: Option<u
                 .map_or_else(|| "-".to_owned(), |s| truncate_single_line(s, 48));
             vec![
                 entry.bot_id.as_str().to_owned(),
-                state_badge,
+                format_list_state(entry.state, mode),
                 format!("r{}", entry.revision),
                 progress,
                 focus,
@@ -122,61 +127,104 @@ pub fn render_list(resp: &TodoListResponse, mode: ColorMode, max_width: Option<u
         mode,
         max_width,
     ));
+
+    for entry in &resp.lists {
+        if let Some(ref items) = entry.items {
+            let _ = writeln!(out, "\n{}", accent(entry.bot_id.as_str(), mode));
+            for item in items {
+                append_item_display(&mut out, item, mode);
+            }
+        }
+    }
+
     if let Some(ref cursor) = resp.next_cursor {
         let _ = write!(out, "\n{}", muted(&format!("Next cursor: {cursor}"), mode));
     }
     out
 }
 
-/// Renders `om todo show <bot_id>`.
+/// Renders `om todo show <bot_id>`, falling back cleanly to `last_archive` when no live list exists.
 #[must_use]
 pub fn render_show(
     bot_id: &str,
     list: Option<&TodoList>,
+    last_archive: Option<&TodoArchiveRecord>,
     mode: ColorMode,
     max_width: Option<u16>,
 ) -> String {
     let mut out = render_header(&format!("Bot Todo: {bot_id}"), mode);
     out.push('\n');
-    let Some(list) = list else {
-        out.push_str(&muted("No live todo list for this Bot.", mode));
-        return out;
-    };
 
-    let progress = list.progress();
-    let mut meta = vec![
-        ("State", format_list_state(list.state, mode)),
-        ("Revision", format!("rev {}", list.revision)),
-        (
-            "Progress",
-            format!(
-                "{}/{} finished ({} done, {} skipped, {} in_progress, {} blocked, {} pending)",
-                progress.finished(),
-                progress.total,
-                progress.done,
-                progress.skipped,
-                progress.in_progress,
-                progress.blocked,
-                progress.pending,
-            ),
-        ),
-        ("Updated", format_utc_rfc3339(list.updated_at_ms)),
-    ];
-    if let Some(ref goal) = list.goal {
-        meta.insert(0, ("Goal", goal.clone()));
+    if let Some(list) = list {
+        append_live_details(&mut out, list, mode, max_width);
+        return out;
     }
-    out.push_str(&render_kv_table_for_width(&meta, mode, max_width));
+
+    if let Some(archive) = last_archive {
+        out.push_str(&muted(
+            "No live todo list — showing most recent archived run:",
+            mode,
+        ));
+        out.push('\n');
+        append_archive_details(&mut out, archive, mode, max_width);
+        return out;
+    }
+
+    out.push_str(&muted("No live or archived todo list for this Bot.", mode));
+    out
+}
+
+/// Renders `om todo set` response.
+#[must_use]
+pub fn render_set_result(
+    bot_id: &str,
+    resp: &TodoSetResponse,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    if resp.cleared {
+        return match resp.archived_previous_id.as_deref() {
+            Some(archive_id) => format!(
+                "{} Cleared live todo list for bot '{bot_id}' (archived as {}).",
+                success_badge("OK", mode),
+                accent(archive_id, mode),
+            ),
+            None => muted(&format!("Bot '{bot_id}' had no live todo list."), mode),
+        };
+    }
+
+    let mut out = render_header(&format!("Updated Bot Todo: {bot_id}"), mode);
     out.push('\n');
-    for item in &list.items {
-        append_item_display(&mut out, item, mode);
+    if let Some(ref archive_id) = resp.archived_previous_id {
+        let _ = writeln!(
+            out,
+            "{}",
+            muted(&format!("Previous list archived as {archive_id}."), mode)
+        );
+    }
+    if let Some(ref list) = resp.list {
+        append_live_details(&mut out, list, mode, max_width);
     }
     out
 }
 
-/// Renders `om todo history`.
+/// Renders `om todo add` and `om todo mark` responses.
 #[must_use]
-pub fn render_history(
-    resp: &TodoHistoryResponse,
+pub fn render_update_result(
+    resp: &TodoUpdateResponse,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let mut out = render_header(&format!("Updated Bot Todo: {}", resp.list.bot_id), mode);
+    out.push('\n');
+    append_live_details(&mut out, &resp.list, mode, max_width);
+    out
+}
+
+/// Renders `om todo history list`.
+#[must_use]
+pub fn render_history_list(
+    resp: &TodoHistoryListResponse,
     mode: ColorMode,
     max_width: Option<u16>,
 ) -> String {
@@ -213,6 +261,24 @@ pub fn render_history(
     out
 }
 
+/// Renders `om todo history show <archive_id>`.
+#[must_use]
+pub fn render_history_show(
+    archive_id: &str,
+    archive: Option<&TodoArchiveRecord>,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let mut out = render_header(&format!("Archived Todo: {archive_id}"), mode);
+    out.push('\n');
+    let Some(archive) = archive else {
+        out.push_str(&muted("Archived todo snapshot not found.", mode));
+        return out;
+    };
+    append_archive_details(&mut out, archive, mode, max_width);
+    out
+}
+
 /// Renders `om todo clear <bot_id>`.
 #[must_use]
 pub fn render_clear(resp: &TodoClearResponse, mode: ColorMode) -> String {
@@ -230,6 +296,119 @@ pub fn render_clear(resp: &TodoClearResponse, mode: ColorMode) -> String {
             mode,
         )
     }
+}
+
+/// Renders a single live `todo.list.changed` signal line for `om todo watch`.
+#[must_use]
+pub fn render_watch_changed(sig: &TodoListChangedSignal, ts_ms: i64, mode: ColorMode) -> String {
+    let ts = muted(&format_utc_rfc3339(ts_ms), mode);
+    let kind_badge = match sig.change_kind {
+        TodoChangeKind::Created | TodoChangeKind::Replaced | TodoChangeKind::Updated => {
+            accent(sig.change_kind.as_str(), mode)
+        }
+        TodoChangeKind::Paused => warning_badge(sig.change_kind.as_str(), mode),
+        TodoChangeKind::Completed => success_badge(sig.change_kind.as_str(), mode),
+    };
+    let blocked_part = if sig.has_blocked {
+        format!(
+            " {}",
+            error_badge(&format!("{} blocked", sig.blocked_count), mode)
+        )
+    } else {
+        String::new()
+    };
+    let focus = sig
+        .current_item
+        .as_deref()
+        .or(sig.goal.as_deref())
+        .map_or_else(String::new, |s| {
+            format!(" · {}", truncate_single_line(s, 64))
+        });
+    format!(
+        "{ts} {} {} r{} ({}/{}{blocked_part}) by {}{focus}",
+        sig.bot_id,
+        kind_badge,
+        sig.revision,
+        sig.finished_count,
+        sig.total_count,
+        muted(&sig.updated_by, mode),
+    )
+}
+
+/// Renders a single live `todo.list.archived` signal line for `om todo watch`.
+#[must_use]
+pub fn render_watch_archived(sig: &TodoListArchivedSignal, ts_ms: i64, mode: ColorMode) -> String {
+    let ts = muted(&format_utc_rfc3339(ts_ms), mode);
+    let badge = success_badge(&format!("archived:{}", sig.reason), mode);
+    let goal = sig.goal.as_deref().map_or_else(String::new, |g| {
+        format!(" · {}", truncate_single_line(g, 64))
+    });
+    format!(
+        "{ts} {} {} {} r{} ({}/{}) by {}{goal}",
+        sig.bot_id,
+        badge,
+        accent(&sig.archive_id, mode),
+        sig.revision,
+        sig.finished_count,
+        sig.total_count,
+        muted(&sig.updated_by, mode),
+    )
+}
+
+fn append_live_details(out: &mut String, list: &TodoList, mode: ColorMode, max_width: Option<u16>) {
+    let mut meta = vec![
+        ("State", format_list_state(list.state, mode)),
+        ("Revision", format!("rev {}", list.revision)),
+        ("Updated By", list.updated_by.clone()),
+        ("Progress", format_progress_summary(list.progress())),
+        ("Updated", format_utc_rfc3339(list.updated_at_ms)),
+    ];
+    if let Some(ref goal) = list.goal {
+        meta.insert(0, ("Goal", goal.clone()));
+    }
+    out.push_str(&render_kv_table_for_width(&meta, mode, max_width));
+    out.push('\n');
+    for item in &list.items {
+        append_item_display(out, item, mode);
+    }
+}
+
+fn append_archive_details(
+    out: &mut String,
+    archive: &TodoArchiveRecord,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) {
+    let mut meta = vec![
+        ("Archive ID", archive.archive_id.clone()),
+        ("Bot", archive.bot_id.as_str().to_owned()),
+        ("Reason", archive.reason.to_string()),
+        ("Revision", format!("rev {}", archive.revision)),
+        ("Updated By", archive.updated_by.clone()),
+        ("Progress", format_progress_summary(archive.progress())),
+        ("Archived", format_utc_rfc3339(archive.archived_at_ms)),
+    ];
+    if let Some(ref goal) = archive.goal {
+        meta.insert(0, ("Goal", goal.clone()));
+    }
+    out.push_str(&render_kv_table_for_width(&meta, mode, max_width));
+    out.push('\n');
+    for item in &archive.items {
+        append_item_display(out, item, mode);
+    }
+}
+
+fn format_progress_summary(progress: TodoProgress) -> String {
+    format!(
+        "{}/{} finished ({} done, {} skipped, {} in_progress, {} blocked, {} pending)",
+        progress.finished(),
+        progress.total,
+        progress.done,
+        progress.skipped,
+        progress.in_progress,
+        progress.blocked,
+        progress.pending,
+    )
 }
 
 fn format_archive_row(rec: &TodoArchiveRecord) -> Vec<String> {

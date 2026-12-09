@@ -6,9 +6,12 @@ use std::error::Error;
 use std::sync::Arc;
 
 use om_ext_todo::{
-    ArchiveReason, ExportFormat, SetListOutcome, SetTodoInput, SqliteTodoStore, TodoClearRequest,
-    TodoExportRequest, TodoHistoryRequest, TodoItemAdd, TodoItemDraft, TodoItemPatch,
-    TodoItemStatus, TodoListState, TodoRuntimeConfig, TodoService, TodoStore, UpdateTodoInput,
+    ArchiveReason, ExportFormat, MAX_SIGNAL_EMBEDDED_LIST_BYTES, SqliteTodoStore, TodoChangeKind,
+    TodoClearRequest, TodoExportRequest, TodoGetRequest, TodoHistoryGetRequest,
+    TodoHistoryListRequest, TodoItem, TodoItemDraft, TodoItemInsertion, TodoItemPatch,
+    TodoItemStatus, TodoList, TodoListRequest, TodoListState, TodoRuntimeConfig, TodoService,
+    TodoSetInput, TodoSetOutcome, TodoSetRequest, TodoStore, TodoUpdateInput, TodoUpdateRequest,
+    build_changed_signal,
 };
 use proto::store::BotStatus;
 use proto::{BotId, ExtensionConfigSnapshot, SourceId};
@@ -37,11 +40,12 @@ async fn build_service() -> Result<(Arc<TodoService>, tempfile::TempDir), Box<dy
 async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> TestResult {
     let (service, _dir) = build_service().await?;
     let bot = BotId::new("bot-worker")?;
+    let actor = "bot:bot-worker";
 
     let saved = service
         .set_list(
             &bot,
-            SetTodoInput {
+            TodoSetInput {
                 goal: Some("Audit API".to_owned()),
                 items: vec![
                     TodoItemDraft {
@@ -58,15 +62,17 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
                     },
                 ],
             },
+            actor,
+            None,
         )
         .await?;
-    assert!(matches!(saved, SetListOutcome::Saved(ref l) if l.revision == 1));
+    assert!(matches!(saved, TodoSetOutcome::Saved { ref list, .. } if list.revision == 1));
 
     // Step 1 finishes with note + refs, Step 2 starts, and Step 3 is inserted after #1.
     let updated = service
         .update_list(
             &bot,
-            UpdateTodoInput {
+            TodoUpdateInput {
                 goal: None,
                 updates: vec![
                     TodoItemPatch {
@@ -87,7 +93,7 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
                         refs: None,
                     },
                 ],
-                add: vec![TodoItemAdd {
+                add: vec![TodoItemInsertion {
                     title: "Verify auth middleware".to_owned(),
                     after_id: Some(1),
                     status: TodoItemStatus::Pending,
@@ -95,6 +101,8 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
                     refs: Vec::new(),
                 }],
             },
+            actor,
+            Some(1),
         )
         .await?;
 
@@ -108,7 +116,7 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
     let updated2 = service
         .update_list(
             &bot,
-            UpdateTodoInput {
+            TodoUpdateInput {
                 goal: None,
                 updates: vec![
                     TodoItemPatch {
@@ -128,6 +136,8 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
                 ],
                 add: Vec::new(),
             },
+            actor,
+            Some(2),
         )
         .await?;
 
@@ -145,7 +155,7 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
     let updated3 = service
         .update_list(
             &bot,
-            UpdateTodoInput {
+            TodoUpdateInput {
                 goal: Some(String::new()),
                 updates: vec![TodoItemPatch {
                     id: 1,
@@ -156,6 +166,8 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
                 }],
                 add: Vec::new(),
             },
+            actor,
+            None,
         )
         .await?;
     assert!(updated3.goal.is_none());
@@ -167,14 +179,16 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
 }
 
 #[tokio::test]
-async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() -> TestResult {
+#[allow(clippy::too_many_lines)]
+async fn lifecycle_pauses_unfinished_archives_completed_and_exposes_last_archive() -> TestResult {
     let (service, _dir) = build_service().await?;
     let bot = BotId::new("bot-lifecycle")?;
+    let actor = "bot:bot-lifecycle";
 
     service
         .set_list(
             &bot,
-            SetTodoInput {
+            TodoSetInput {
                 goal: Some("Long task".to_owned()),
                 items: vec![
                     TodoItemDraft {
@@ -191,6 +205,8 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() 
                     },
                 ],
             },
+            actor,
+            None,
         )
         .await?;
 
@@ -210,7 +226,7 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() 
     let finished = service
         .update_list(
             &bot,
-            UpdateTodoInput {
+            TodoUpdateInput {
                 goal: None,
                 updates: vec![
                     TodoItemPatch {
@@ -230,6 +246,8 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() 
                 ],
                 add: Vec::new(),
             },
+            actor,
+            None,
         )
         .await?;
     assert_eq!(finished.state, TodoListState::Completed);
@@ -239,22 +257,37 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() 
     service.on_bot_turn_ended(&bot).await;
     assert!(service.render_bot_awareness(&bot, 4_096).is_none());
 
-    let hist = service
-        .list_history(&TodoHistoryRequest {
-            bot_id: Some(bot.clone()),
-            reason: Some(ArchiveReason::Completed),
-            limit: Some(10),
-            cursor: None,
+    // `todo.get` with `include_last_archive = true` (default) surfaces the just-archived run.
+    let get_with_fallback = service.get_live(&TodoGetRequest::new(bot.clone())).await?;
+    assert!(get_with_fallback.list.is_none());
+    let last_archive = get_with_fallback
+        .last_archive
+        .ok_or("expected last_archive fallback")?;
+    assert_eq!(last_archive.reason, ArchiveReason::Completed);
+    assert_eq!(last_archive.items.len(), 2);
+
+    // `todo.get` with `include_last_archive = false` omits `last_archive`.
+    let get_without = service
+        .get_live(&TodoGetRequest {
+            bot_id: bot.clone(),
+            include_last_archive: false,
         })
         .await?;
-    assert_eq!(hist.archives.len(), 1);
-    assert_eq!(hist.archives[0].items.len(), 2);
+    assert!(get_without.last_archive.is_none());
+
+    // `todo.history.get` fetches the exact snapshot by ID.
+    let by_id = service
+        .get_history(&TodoHistoryGetRequest {
+            archive_id: last_archive.archive_id.clone(),
+        })
+        .await?;
+    assert_eq!(by_id.archive, Some(last_archive));
 
     // Create another list and close the Bot -> reaped with BotClosed.
     service
         .set_list(
             &bot,
-            SetTodoInput {
+            TodoSetInput {
                 goal: Some("Second task".to_owned()),
                 items: vec![TodoItemDraft {
                     title: "Halfway".to_owned(),
@@ -263,13 +296,15 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() 
                     refs: Vec::new(),
                 }],
             },
+            actor,
+            None,
         )
         .await?;
     service.on_bot_status_changed(&bot, BotStatus::Closed).await;
     assert!(service.render_bot_awareness(&bot, 4_096).is_none());
 
     let closed_hist = service
-        .list_history(&TodoHistoryRequest {
+        .list_history(&TodoHistoryListRequest {
             bot_id: Some(bot.clone()),
             reason: Some(ArchiveReason::BotClosed),
             limit: Some(10),
@@ -284,7 +319,7 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_reaps_closed_bots() 
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestResult {
+async fn control_writes_cas_errors_hot_config_and_export_work() -> TestResult {
     let (service, _dir) = build_service().await?;
     let bot = BotId::new("bot-err")?;
 
@@ -292,11 +327,13 @@ async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestRes
     let missing_err = service
         .update_list(
             &bot,
-            UpdateTodoInput {
+            TodoUpdateInput {
                 goal: Some("x".to_owned()),
                 updates: Vec::new(),
                 add: Vec::new(),
             },
+            "bot:bot-err",
+            None,
         )
         .await
         .err()
@@ -316,9 +353,10 @@ async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestRes
     });
 
     let too_many = service
-        .set_list(
-            &bot,
-            SetTodoInput {
+        .control_set(
+            TodoSetRequest {
+                bot_id: bot.clone(),
+                expected_revision: Some(0),
                 goal: None,
                 items: vec![
                     TodoItemDraft {
@@ -341,14 +379,16 @@ async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestRes
                     },
                 ],
             },
+            "control:cli:admin",
         )
         .await;
     assert!(too_many.is_err());
 
-    service
-        .set_list(
-            &bot,
-            SetTodoInput {
+    let set_resp = service
+        .control_set(
+            TodoSetRequest {
+                bot_id: bot.clone(),
+                expected_revision: Some(0),
                 goal: Some("Small".to_owned()),
                 items: vec![TodoItemDraft {
                     title: "Only".to_owned(),
@@ -357,14 +397,36 @@ async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestRes
                     refs: Vec::new(),
                 }],
             },
+            "control:cli:admin",
         )
         .await?;
+    let list = set_resp.list.ok_or("expected saved list")?;
+    assert_eq!(list.revision, 1);
+    assert_eq!(list.updated_by, "control:cli:admin");
+
+    // Stale expected_revision fails with conflict.
+    let conflict = service
+        .control_update(
+            TodoUpdateRequest {
+                bot_id: bot.clone(),
+                expected_revision: Some(99),
+                goal: Some("Stale".to_owned()),
+                updates: Vec::new(),
+                add: Vec::new(),
+            },
+            "control:cli:admin",
+        )
+        .await
+        .err()
+        .ok_or("expected conflict")?;
+    assert_eq!(conflict.code(), "conflict");
 
     // Unknown ID error lists valid IDs.
     let bad_id = service
-        .update_list(
-            &bot,
-            UpdateTodoInput {
+        .control_update(
+            TodoUpdateRequest {
+                bot_id: bot.clone(),
+                expected_revision: Some(1),
                 goal: None,
                 updates: vec![TodoItemPatch {
                     id: 99,
@@ -375,13 +437,24 @@ async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestRes
                 }],
                 add: Vec::new(),
             },
+            "control:cli:admin",
         )
         .await
         .err()
         .ok_or("expected unknown id error")?;
     assert!(bad_id.to_string().contains("#1"));
 
-    // Export + operator clear.
+    // List with `include_items: true` embeds items directly.
+    let listed = service
+        .list_live(&TodoListRequest {
+            include_items: true,
+            ..TodoListRequest::default()
+        })
+        .await?;
+    assert_eq!(listed.lists.len(), 1);
+    assert_eq!(listed.lists[0].items.as_ref().map(Vec::len), Some(1));
+
+    // Export + operator clear with CAS.
     let exported = service
         .export(&TodoExportRequest {
             bot_id: Some(bot.clone()),
@@ -390,21 +463,82 @@ async fn actionable_errors_hot_config_and_control_clear_export_work() -> TestRes
         })
         .await?;
     assert_eq!(exported.live_count, 1);
+    assert!(!exported.truncated);
     assert!(exported.content.contains("Only"));
 
     let cleared = service
-        .clear_live(&TodoClearRequest {
-            bot_id: bot.clone(),
-        })
+        .clear_live(
+            &TodoClearRequest {
+                bot_id: bot.clone(),
+                expected_revision: Some(1),
+            },
+            "control:cli:admin",
+        )
         .await?;
     assert!(cleared.cleared);
     assert!(cleared.archive_id.is_some());
 
     let cleared_again = service
-        .clear_live(&TodoClearRequest { bot_id: bot })
+        .clear_live(
+            &TodoClearRequest {
+                bot_id: bot,
+                expected_revision: None,
+            },
+            "control:cli:admin",
+        )
         .await?;
     assert!(!cleared_again.cleared);
 
     service.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn changed_signal_embeds_normal_list_and_drops_oversized_list_under_budget() -> TestResult {
+    let bot_id = BotId::new("bot-sig")?;
+    let small = TodoList {
+        bot_id: bot_id.clone(),
+        goal: Some("Signal test".to_owned()),
+        revision: 2,
+        state: TodoListState::Active,
+        updated_by: "bot:bot-sig".to_owned(),
+        next_item_id: 3,
+        items: vec![TodoItem {
+            id: 1,
+            title: "Blocked step".to_owned(),
+            status: TodoItemStatus::Blocked,
+            note: Some("Need OAuth approval".to_owned()),
+            refs: Vec::new(),
+            updated_at_ms: 1000,
+        }],
+        created_at_ms: 1000,
+        updated_at_ms: 1000,
+    };
+
+    let sig = build_changed_signal(&small, TodoChangeKind::Updated, vec![1]);
+    assert!(sig.has_blocked);
+    assert_eq!(sig.blocked_count, 1);
+    assert_eq!(sig.change_kind, TodoChangeKind::Updated);
+    assert_eq!(sig.changed_item_ids, vec![1]);
+    assert_eq!(sig.list.as_ref(), Some(&small));
+
+    // Construct a synthetic oversized list exceeding 48 KiB: `list` must be omitted cleanly.
+    let mut big = small;
+    let big_note = "x".repeat(400);
+    big.items = (1..=150)
+        .map(|id| TodoItem {
+            id,
+            title: format!("Oversized item #{id}"),
+            status: TodoItemStatus::Pending,
+            note: Some(big_note.clone()),
+            refs: Vec::new(),
+            updated_at_ms: 1000,
+        })
+        .collect();
+    assert!(serde_json::to_vec(&big)?.len() > MAX_SIGNAL_EMBEDDED_LIST_BYTES);
+
+    let big_sig = build_changed_signal(&big, TodoChangeKind::Replaced, vec![1]);
+    assert!(big_sig.list.is_none());
+    assert_eq!(big_sig.total_count, 150);
     Ok(())
 }

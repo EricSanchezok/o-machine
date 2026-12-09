@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS todo_lists (
     goal          TEXT,
     revision      INTEGER NOT NULL,
     state         TEXT NOT NULL,
+    updated_by    TEXT NOT NULL,
+    has_blocked   INTEGER NOT NULL DEFAULT 0,
     next_item_id  INTEGER NOT NULL,
     items_json    TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -38,10 +40,14 @@ CREATE TABLE IF NOT EXISTS todo_lists (
 CREATE INDEX IF NOT EXISTS idx_todo_lists_state_updated
     ON todo_lists (state, updated_at_ms DESC, bot_id DESC);
 
+CREATE INDEX IF NOT EXISTS idx_todo_lists_blocked_updated
+    ON todo_lists (has_blocked, updated_at_ms DESC, bot_id DESC);
+
 CREATE TABLE IF NOT EXISTS todo_history (
     archive_id     TEXT PRIMARY KEY NOT NULL,
     bot_id         TEXT NOT NULL,
     reason         TEXT NOT NULL,
+    updated_by     TEXT NOT NULL,
     goal           TEXT,
     revision       INTEGER NOT NULL,
     items_json     TEXT NOT NULL,

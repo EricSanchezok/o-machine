@@ -12,10 +12,13 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CONTROL_CLEAR, CONTROL_EXPORT, CONTROL_GET, CONTROL_HISTORY, CONTROL_LIST, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, TODO_CONTROL_NAMESPACE, TodoClearRequest, TodoClearResponse,
-    TodoConfigTestReport, TodoExportRequest, TodoExportResponse, TodoGetRequest, TodoGetResponse,
-    TodoHistoryRequest, TodoHistoryResponse, TodoListRequest, TodoListResponse, TodoStatusReport,
+    CONTROL_CLEAR, CONTROL_EXPORT, CONTROL_GET, CONTROL_HISTORY_GET, CONTROL_HISTORY_LIST,
+    CONTROL_LIST, CONTROL_SET, CONTROL_STATUS, CONTROL_TEST_CONFIG, CONTROL_UPDATE,
+    TODO_CONTROL_NAMESPACE, TodoClearRequest, TodoClearResponse, TodoConfigTestReport,
+    TodoExportRequest, TodoExportResponse, TodoGetRequest, TodoGetResponse, TodoHistoryGetRequest,
+    TodoHistoryGetResponse, TodoHistoryListRequest, TodoHistoryListResponse, TodoListRequest,
+    TodoListResponse, TodoSetRequest, TodoSetResponse, TodoStatusReport, TodoUpdateRequest,
+    TodoUpdateResponse,
 };
 
 /// Typed `todo.*` Control Plane operations mounted on [`OMachineClient`].
@@ -27,17 +30,32 @@ pub trait TodoControlClient {
     /// Invokes the configuration and SQLite health probe (`"todo.test_config"`).
     async fn todo_test_config(&self) -> sdk::Result<TodoConfigTestReport>;
 
-    /// Lists live Bot todo lists with optional filters and cursor pagination (`"todo.list"`).
+    /// Lists live Bot todo lists with optional filters, inline items, and cursor pagination (`"todo.list"`).
     async fn todo_list(&self, req: &TodoListRequest) -> sdk::Result<TodoListResponse>;
 
-    /// Fetches the full live todo list (including notes and refs) for one Bot (`"todo.get"`).
+    /// Fetches one Bot's live todo list and optional most recent archived snapshot (`"todo.get"`).
     async fn todo_get(&self, req: &TodoGetRequest) -> sdk::Result<TodoGetResponse>;
 
-    /// Lists immutable archived todo snapshots newest-first (`"todo.history"`).
-    async fn todo_history(&self, req: &TodoHistoryRequest) -> sdk::Result<TodoHistoryResponse>;
+    /// Creates, replaces, or clears one Bot's live todo list with optional CAS revision (`"todo.set"`).
+    async fn todo_set(&self, req: &TodoSetRequest) -> sdk::Result<TodoSetResponse>;
+
+    /// Partially patches or inserts items in one Bot's live todo list with optional CAS revision (`"todo.update"`).
+    async fn todo_update(&self, req: &TodoUpdateRequest) -> sdk::Result<TodoUpdateResponse>;
 
     /// Administratively archives and clears one Bot's live todo list (`"todo.clear"`).
     async fn todo_clear(&self, req: &TodoClearRequest) -> sdk::Result<TodoClearResponse>;
+
+    /// Lists immutable archived todo snapshots newest-first (`"todo.history.list"`).
+    async fn todo_history_list(
+        &self,
+        req: &TodoHistoryListRequest,
+    ) -> sdk::Result<TodoHistoryListResponse>;
+
+    /// Fetches one immutable archived snapshot by `archive_id` (`"todo.history.get"`).
+    async fn todo_history_get(
+        &self,
+        req: &TodoHistoryGetRequest,
+    ) -> sdk::Result<TodoHistoryGetResponse>;
 
     /// Exports live and optionally archived todo lists as JSON or Markdown (`"todo.export"`).
     async fn todo_export(&self, req: &TodoExportRequest) -> sdk::Result<TodoExportResponse>;
@@ -60,12 +78,30 @@ impl TodoControlClient for OMachineClient {
         call_typed(self, CONTROL_GET, req).await
     }
 
-    async fn todo_history(&self, req: &TodoHistoryRequest) -> sdk::Result<TodoHistoryResponse> {
-        call_typed(self, CONTROL_HISTORY, req).await
+    async fn todo_set(&self, req: &TodoSetRequest) -> sdk::Result<TodoSetResponse> {
+        call_typed(self, CONTROL_SET, req).await
+    }
+
+    async fn todo_update(&self, req: &TodoUpdateRequest) -> sdk::Result<TodoUpdateResponse> {
+        call_typed(self, CONTROL_UPDATE, req).await
     }
 
     async fn todo_clear(&self, req: &TodoClearRequest) -> sdk::Result<TodoClearResponse> {
         call_typed(self, CONTROL_CLEAR, req).await
+    }
+
+    async fn todo_history_list(
+        &self,
+        req: &TodoHistoryListRequest,
+    ) -> sdk::Result<TodoHistoryListResponse> {
+        call_typed(self, CONTROL_HISTORY_LIST, req).await
+    }
+
+    async fn todo_history_get(
+        &self,
+        req: &TodoHistoryGetRequest,
+    ) -> sdk::Result<TodoHistoryGetResponse> {
+        call_typed(self, CONTROL_HISTORY_GET, req).await
     }
 
     async fn todo_export(&self, req: &TodoExportRequest) -> sdk::Result<TodoExportResponse> {

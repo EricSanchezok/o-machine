@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure serializable domain contracts, constants, validators, Control Plane DTOs, and error types
-//! shared symmetrically between `oms-ext-todo` (`host`), `om-todo` (`client`), and external SDK
-//! consumers.
+//! Pure serializable domain contracts, constants, validators, and error types shared symmetrically
+//! between `oms-ext-todo` (`host`), `om-todo` (`client`), and external SDK consumers.
+
+pub mod rpc;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,40 +14,55 @@ use proto::BotId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use rpc::{
+    ExportFormat, TodoChangeKind, TodoClearRequest, TodoClearResponse, TodoConfigTestReport,
+    TodoCounts, TodoExportRequest, TodoExportResponse, TodoGetRequest, TodoGetResponse,
+    TodoHistoryGetRequest, TodoHistoryGetResponse, TodoHistoryListRequest, TodoHistoryListResponse,
+    TodoListArchivedSignal, TodoListChangedSignal, TodoListRequest, TodoListResponse,
+    TodoListSummary, TodoSetRequest, TodoSetResponse, TodoStatusReport, TodoUpdateRequest,
+    TodoUpdateResponse,
+};
+
 /// Canonical extension identifier (`extensions/todo/extension.toml`).
 pub const TODO_EXTENSION_ID: &str = "todo";
 /// Canonical Bot-only capability group name (`ext_todo_todo__*` under default `ext:todo` source).
 pub const TODO_GROUP: &str = "todo";
-/// Raw capability name for replacing or clearing a Bot's todo list.
+/// Raw capability name for creating, replacing, or clearing a Bot's todo list.
 pub const TOOL_SET: &str = "set";
-/// Raw capability name for updating existing items and optionally adding new items.
+/// Raw capability name for updating existing items and optionally inserting new items.
 pub const TOOL_UPDATE: &str = "update";
 /// Canonical `BeforeInfer` hook identifier.
 pub const HOOK_TODO_AWARENESS: &str = "todo_awareness";
 
-/// Control Plane namespace and protocol interface name (`todo.*`).
+/// Control Plane namespace (`todo.*`).
 pub const TODO_CONTROL_NAMESPACE: &str = "todo";
 /// Control Plane protocol interface identifier (`ControlServiceSpec.interface`).
 pub const TODO_CONTROL_INTERFACE: &str = "todo";
 
-/// Control action: daemon status, active/paused/archived counts, and SQLite diagnostics.
+/// Control action: daemon status, live/archived counts, active config, and `todo.db` diagnostics.
 pub const CONTROL_STATUS: &str = "status";
-/// Control action: configuration and SQLite health probe (`om ext config todo test`).
+/// Control action: configuration validation and SQLite health probe (`om ext config todo test`).
 pub const CONTROL_TEST_CONFIG: &str = "test_config";
-/// Control action: list active/paused todo lists across Bots.
+/// Control action: list live Bot todo lists with optional filters and cursor pagination.
 pub const CONTROL_LIST: &str = "list";
-/// Control action: fetch a single Bot's active/paused/completed todo list.
+/// Control action: fetch one Bot's live todo list and optional most recent archived snapshot.
 pub const CONTROL_GET: &str = "get";
-/// Control action: list archived todo lists newest-first with cursor pagination.
-pub const CONTROL_HISTORY: &str = "history";
-/// Control action: operator-initiated clear and archival of one Bot's active list.
+/// Control action: create, replace, or clear one Bot's todo list with optional CAS revision.
+pub const CONTROL_SET: &str = "set";
+/// Control action: update existing items or insert new items for one Bot with optional CAS revision.
+pub const CONTROL_UPDATE: &str = "update";
+/// Control action: administratively archive and clear one Bot's live todo list.
 pub const CONTROL_CLEAR: &str = "clear";
-/// Control action: export active and optionally archived lists as JSON or Markdown.
+/// Control action: list immutable archived todo snapshots newest-first with cursor pagination.
+pub const CONTROL_HISTORY_LIST: &str = "history.list";
+/// Control action: fetch one archived todo snapshot by `archive_id`.
+pub const CONTROL_HISTORY_GET: &str = "history.get";
+/// Control action: export live and optionally archived lists as JSON or Markdown.
 pub const CONTROL_EXPORT: &str = "export";
 
-/// Custom signal emitted whenever a Bot's active todo list is created, updated, or paused.
+/// Custom signal emitted whenever a Bot's live todo list is created, replaced, updated, paused, or completed.
 pub const SIGNAL_LIST_CHANGED: &str = "todo.list.changed";
-/// Custom signal emitted whenever a Bot's todo list is archived (completed, replaced, cleared, or reaped).
+/// Custom signal emitted whenever a Bot's todo list is archived.
 pub const SIGNAL_LIST_ARCHIVED: &str = "todo.list.archived";
 
 /// Declarative `[config]` key: maximum items allowed per Bot list (`1..=50`, default `15`).
@@ -70,6 +86,13 @@ pub const MAX_REF_CHARS: usize = 256;
 pub const DEFAULT_LIST_LIMIT: usize = 20;
 /// Maximum page size for Control Plane listing queries.
 pub const MAX_LIST_LIMIT: usize = 100;
+/// Maximum Bot IDs accepted in a single `todo.list` batch filter.
+pub const MAX_BATCH_BOT_IDS: usize = 100;
+/// Maximum records exported per section (`live` and `history`) before marking `truncated = true`.
+pub const MAX_EXPORT_RECORDS: usize = 1_000;
+/// Maximum UTF-8 bytes permitted for an embedded `list` inside `todo.list.changed` signals
+/// (leaves ample headroom under the kernel's `64 KiB` custom signal limit).
+pub const MAX_SIGNAL_EMBEDDED_LIST_BYTES: usize = 48 * 1024;
 
 /// Typed result alias for `om-ext-todo`.
 pub type Result<T> = std::result::Result<T, TodoError>;
@@ -80,9 +103,12 @@ pub enum TodoError {
     /// Caller supplied an invalid parameter, bound violation, or malformed payload.
     #[error("{0}")]
     InvalidArgument(String),
-    /// Requested Bot list or item ID does not exist.
+    /// Requested Bot list, archive snapshot, or item ID does not exist.
     #[error("{0}")]
     NotFound(String),
+    /// Optimistic concurrency check (`expected_revision`) did not match the current revision.
+    #[error("{0}")]
+    Conflict(String),
     /// Caller tier is not authorized to invoke this operation.
     #[error("{0}")]
     Unauthorized(String),
@@ -105,6 +131,7 @@ impl TodoError {
         match self {
             Self::InvalidArgument(_) => "invalid_argument",
             Self::NotFound(_) => "not_found",
+            Self::Conflict(_) => "conflict",
             Self::Unauthorized(_) => "unauthorized",
             Self::Storage(_) => "storage_error",
             Self::Transport(_) => "transport_error",
@@ -234,13 +261,13 @@ impl fmt::Display for TodoListState {
 pub enum ArchiveReason {
     /// Every item finished (`done`/`skipped`) and the Bot's turn completed.
     Completed,
-    /// Bot replaced the list with a fresh list via `set`.
+    /// List was replaced with a fresh list via `set`.
     Replaced,
-    /// Bot explicitly cleared the list via `set(items: [])`.
+    /// List was explicitly cleared via `set(items: [])`.
     Cleared,
     /// Owning Bot transitioned to `BotStatus::Closed`.
     BotClosed,
-    /// Operator or Control Plane client cleared the list via `todo.clear`.
+    /// Operator or external extension cleared the list via `todo.clear`.
     OperatorCleared,
 }
 
@@ -349,6 +376,13 @@ impl TodoProgress {
         self.pending + self.in_progress + self.blocked
     }
 
+    /// Returns `true` when at least one item is currently [`TodoItemStatus::Blocked`].
+    #[inline]
+    #[must_use]
+    pub const fn has_blocked(self) -> bool {
+        self.blocked > 0
+    }
+
     /// Returns `true` when the list is non-empty and every item is `done` or `skipped`.
     #[inline]
     #[must_use]
@@ -369,7 +403,9 @@ pub struct TodoList {
     pub revision: u64,
     /// Current lifecycle state (`active`, `paused`, or `completed`).
     pub state: TodoListState,
-    /// Next positive integer item ID to assign on `add`.
+    /// Canonical actor label that performed the latest mutation (`"bot:<id>"`, `"control:<src>"`, `"ext:<id>"`).
+    pub updated_by: String,
+    /// Next positive integer item ID to assign on insertion.
     pub next_item_id: u32,
     /// Ordered checklist items.
     pub items: Vec<TodoItem>,
@@ -415,6 +451,8 @@ pub struct TodoArchiveRecord {
     pub bot_id: BotId,
     /// Why this snapshot was archived.
     pub reason: ArchiveReason,
+    /// Canonical actor label that triggered the archival or latest mutation.
+    pub updated_by: String,
     /// Optional overarching task goal preserved from the archived list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
@@ -456,7 +494,7 @@ pub struct TodoItemDraft {
 /// Input payload for the Bot `set` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SetTodoInput {
+pub struct TodoSetInput {
     /// Optional one-line overarching task goal (`<= 200` chars).
     #[serde(default)]
     pub goal: Option<String>,
@@ -490,7 +528,7 @@ pub struct TodoItemPatch {
 /// Input specification for one newly appended or inserted item inside `update`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TodoItemAdd {
+pub struct TodoItemInsertion {
     /// Concise single-line task title (`1..=160` chars).
     pub title: String,
     /// Optional existing item ID to insert immediately after (omit to append at the end).
@@ -510,7 +548,7 @@ pub struct TodoItemAdd {
 /// Input payload for the Bot `update` tool.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct UpdateTodoInput {
+pub struct TodoUpdateInput {
     /// Optional updated one-line goal (`""` clears the goal; omit to preserve).
     #[serde(default)]
     pub goal: Option<String>,
@@ -519,229 +557,7 @@ pub struct UpdateTodoInput {
     pub updates: Vec<TodoItemPatch>,
     /// Optional new items to append or insert after an existing item ID.
     #[serde(default)]
-    pub add: Vec<TodoItemAdd>,
-}
-
-// ============================================================================
-// Control Plane DTOs (`todo.*`)
-// ============================================================================
-
-/// Export serialization format supported by `todo.export`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportFormat {
-    /// Structured JSON document.
-    #[default]
-    Json,
-    /// Human-readable Markdown report.
-    Markdown,
-}
-
-/// Aggregate live and archived counts returned by `todo.status`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoCounts {
-    /// Live lists in [`TodoListState::Active`].
-    pub active: u64,
-    /// Live lists in [`TodoListState::Paused`].
-    pub paused: u64,
-    /// Live lists in [`TodoListState::Completed`] (awaiting turn-end archival).
-    pub completed: u64,
-    /// Total archived snapshots stored in `todo_history`.
-    pub archived: u64,
-}
-
-/// Response payload for `todo.status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoStatusReport {
-    /// Current live and archived list counts.
-    pub counts: TodoCounts,
-    /// Effective hot-reloaded `max_items` ceiling.
-    pub max_items: usize,
-    /// Effective hot-reloaded `max_inject_bytes` ceiling.
-    pub max_inject_bytes: usize,
-    /// Effective hot-reloaded `archive_retention_days` window.
-    pub archive_retention_days: u32,
-    /// Active host declarative configuration revision (`0` when running on standalone fallback).
-    pub config_revision: u64,
-    /// SQLite schema version of `todo.db`.
-    pub schema_version: u32,
-    /// Current on-disk size of `todo.db` in bytes.
-    pub db_size_bytes: u64,
-}
-
-/// Response payload for `todo.test_config`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoConfigTestReport {
-    /// Whether configuration and SQLite storage passed all checks.
-    pub ok: bool,
-    /// Concise summary suitable for `om ext config todo test`.
-    pub summary: String,
-    /// Validated `max_items` value.
-    pub max_items: usize,
-    /// Validated `max_inject_bytes` value.
-    pub max_inject_bytes: usize,
-    /// Validated `archive_retention_days` value.
-    pub archive_retention_days: u32,
-    /// Active SQLite schema version.
-    pub schema_version: u32,
-}
-
-/// Request payload for `todo.list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TodoListRequest {
-    /// Optional lifecycle state filter (`active`, `paused`, or `completed`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<TodoListState>,
-    /// Optional exact `BotId` filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<BotId>,
-    /// Maximum number of lists to return (`1..=100`, default `20`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-    /// Opaque pagination cursor from a previous response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-}
-
-/// Summary view of one live todo list returned by `todo.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoListSummary {
-    /// Owning `BotId`.
-    pub bot_id: BotId,
-    /// Optional one-line goal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
-    /// Current monotonic revision.
-    pub revision: u64,
-    /// Current lifecycle state.
-    pub state: TodoListState,
-    /// Aggregate item counts.
-    pub progress: TodoProgress,
-    /// Title of the active/next unfinished item, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_item: Option<String>,
-    /// Creation timestamp in UTC epoch milliseconds.
-    pub created_at_ms: i64,
-    /// Last modification timestamp in UTC epoch milliseconds.
-    pub updated_at_ms: i64,
-}
-
-impl From<&TodoList> for TodoListSummary {
-    fn from(list: &TodoList) -> Self {
-        Self {
-            bot_id: list.bot_id.clone(),
-            goal: list.goal.clone(),
-            revision: list.revision,
-            state: list.state,
-            progress: list.progress(),
-            current_item: list.current_item_title().map(str::to_owned),
-            created_at_ms: list.created_at_ms,
-            updated_at_ms: list.updated_at_ms,
-        }
-    }
-}
-
-/// Response payload for `todo.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoListResponse {
-    /// Matching live todo lists ordered by `(updated_at_ms DESC, bot_id DESC)`.
-    pub lists: Vec<TodoListSummary>,
-    /// Opaque cursor for the next page, if more lists exist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-}
-
-/// Request payload for `todo.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TodoGetRequest {
-    /// Target `BotId`.
-    pub bot_id: BotId,
-}
-
-/// Response payload for `todo.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoGetResponse {
-    /// Live todo list for `bot_id`, or `None` when the Bot currently has no live list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub list: Option<TodoList>,
-}
-
-/// Request payload for `todo.history`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TodoHistoryRequest {
-    /// Optional exact `BotId` filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<BotId>,
-    /// Optional archival reason filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<ArchiveReason>,
-    /// Maximum archived snapshots to return (`1..=100`, default `20`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-    /// Opaque pagination cursor from a previous response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-}
-
-/// Response payload for `todo.history`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoHistoryResponse {
-    /// Archived snapshots ordered by `(archived_at_ms DESC, archive_id DESC)`.
-    pub archives: Vec<TodoArchiveRecord>,
-    /// Opaque cursor for the next page, if more snapshots exist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-}
-
-/// Request payload for `todo.clear`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TodoClearRequest {
-    /// Target `BotId` whose live list should be archived and cleared.
-    pub bot_id: BotId,
-}
-
-/// Response payload for `todo.clear`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoClearResponse {
-    /// Target `BotId`.
-    pub bot_id: BotId,
-    /// `true` when a live list existed and was archived; `false` when already empty.
-    pub cleared: bool,
-    /// Archive identifier when `cleared == true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_id: Option<String>,
-}
-
-/// Request payload for `todo.export`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TodoExportRequest {
-    /// Optional exact `BotId` filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<BotId>,
-    /// Include archived history snapshots in addition to live lists (default `false`).
-    #[serde(default)]
-    pub include_history: bool,
-    /// Output format (`json` or `markdown`).
-    #[serde(default)]
-    pub format: ExportFormat,
-}
-
-/// Response payload for `todo.export`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoExportResponse {
-    /// Format used to encode `content`.
-    pub format: ExportFormat,
-    /// Number of live lists included.
-    pub live_count: usize,
-    /// Number of archived lists included.
-    pub history_count: usize,
-    /// Rendered JSON or Markdown document.
-    pub content: String,
+    pub add: Vec<TodoItemInsertion>,
 }
 
 // ============================================================================

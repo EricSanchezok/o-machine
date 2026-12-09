@@ -43,8 +43,8 @@ Chosen option: **Option 1** — build `extensions/todo` (`om-ext-todo`) as a sta
 3. **Honest zero-LLM lifecycle transitions (`SignalTopic::{Bots, Turns}`)**:
    - On `TurnFinished` / `BotStatus::Idle`: if unfinished items remain, transition list state to `Paused` (preserving individual item statuses so UIs stop spinning honestly and waking Bots know their active step without blocking legitimate sleep). If all items are terminal (`Done` / `Skipped`), auto-archive to `todo_history` (`ArchiveReason::Completed`) so the next task starts at `0` bytes while still keeping completed notes visible throughout the finishing turn before `TurnFinished`.
    - On `BotStatus::Closed`: archive any remaining list (`ArchiveReason::BotClosed`) and evict from the in-memory cache.
-4. **Private SWMR WAL SQLite (`todo.db`), hot-reload `[config]`, Control Plane (`todo.*`, `interface = "todo"`), signals (`todo.list.{changed,archived}`), and `om-todo` CLI**:
-   - Exposes `todo.{status,test_config,list,get,history,clear,export}` with lossless typed DTOs, declarative `[config]` (`max_items`, `max_inject_bytes`, `archive_retention_days`), and `om todo {status|list|show|history|clear|export}` with `--json`.
+4. **Private SWMR WAL SQLite (`todo.db`), hot-reload `[config]`, full bidirectional Control Plane (`todo.*`, `interface = "todo"`, 10 RPCs with CAS), zero-N+1 typed signals (`todo.list.{changed,archived}`), and `om-todo` CLI**:
+   - Exposes `todo.{status,test_config,list,get,set,update,clear,history.list,history.get,export}` with lossless typed DTOs, actor attribution (`updated_by`), optional `expected_revision` optimistic CAS, `last_archive` fallback on `todo.get`, batch `bot_ids`/`has_blocked`/`include_items` queries on `todo.list`, typed `TodoListChangedSignal` (with `has_blocked`, `change_kind`, `changed_item_ids`, and embedded `list` under `48 KiB`) / `TodoListArchivedSignal`, declarative `[config]` (`max_items`, `max_inject_bytes`, `archive_retention_days`), and `om todo {status|list|show|set|add|mark|watch|history {list|show}|clear|export}` with `--json`.
 
 ### Positive Consequences
 

@@ -22,9 +22,10 @@ use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_todo::{
     ArchiveReason, ExportFormat, SIGNAL_LIST_ARCHIVED, SIGNAL_LIST_CHANGED, SqliteTodoStore,
     TODO_CONTROL_INTERFACE, TODO_CONTROL_NAMESPACE, TODO_GROUP, TOOL_SET, TOOL_UPDATE,
-    TodoClearRequest, TodoControlClient as _, TodoExportRequest, TodoGetRequest,
-    TodoHistoryRequest, TodoItemStatus, TodoListRequest, TodoListState, TodoManager,
-    TodoRuntimeConfig, TodoStore,
+    TodoChangeKind, TodoClearRequest, TodoControlClient as _, TodoExportRequest, TodoGetRequest,
+    TodoHistoryGetRequest, TodoHistoryListRequest, TodoItemDraft, TodoItemPatch, TodoItemStatus,
+    TodoListArchivedSignal, TodoListChangedSignal, TodoListRequest, TodoListState, TodoManager,
+    TodoRuntimeConfig, TodoSetRequest, TodoStore, TodoUpdateRequest,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::{BotSpawnRequest, BotTalkRequest, TimelineSubmitRequest};
@@ -561,9 +562,7 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
     // Wait for TurnFinished / Idle signal to transition list to Paused.
     wait_until(Duration::from_secs(5), || async {
         h.admin
-            .todo_get(&TodoGetRequest {
-                bot_id: bot.id.clone(),
-            })
+            .todo_get(&TodoGetRequest::new(bot.id.clone()))
             .await
             .ok()
             .and_then(|r| r.list)
@@ -573,22 +572,21 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
 
     let paused_list = h
         .admin
-        .todo_get(&TodoGetRequest {
-            bot_id: bot.id.clone(),
-        })
+        .todo_get(&TodoGetRequest::new(bot.id.clone()))
         .await?
         .list
         .ok_or("expected paused list")?;
     assert_eq!(paused_list.state, TodoListState::Paused);
     assert_eq!(paused_list.items[1].status, TodoItemStatus::InProgress);
 
-    // Control Plane reflection: interface == "todo".
+    // Control Plane reflection: interface == "todo" with all 10 symmetrical RPCs.
     let services = h.admin.runtime().controls().await?;
     let todo_svc = services
         .iter()
         .find(|s| s.namespace == TODO_CONTROL_NAMESPACE)
         .ok_or("todo control service not registered")?;
     assert_eq!(todo_svc.interface.as_deref(), Some(TODO_CONTROL_INTERFACE));
+    assert_eq!(todo_svc.actions.len(), 10);
 
     let status_report = h.admin.todo_status().await?;
     assert_eq!(status_report.counts.paused, 1);
@@ -633,17 +631,36 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
     // Wait for TurnFinished to auto-archive the completed list.
     wait_until(Duration::from_secs(5), || async {
         h.admin
-            .todo_get(&TodoGetRequest {
-                bot_id: bot.id.clone(),
-            })
+            .todo_get(&TodoGetRequest::new(bot.id.clone()))
             .await
-            .is_ok_and(|r| r.list.is_none())
+            .is_ok_and(|r| r.list.is_none() && r.last_archive.is_some())
     })
     .await?;
 
+    // `todo.get` seamlessly surfaces `last_archive` for UIs even after live completion archival.
+    let post_complete = h
+        .admin
+        .todo_get(&TodoGetRequest::new(bot.id.clone()))
+        .await?;
+    assert!(post_complete.list.is_none());
+    let last_archive = post_complete
+        .last_archive
+        .ok_or("expected last_archive on todo.get")?;
+    assert_eq!(last_archive.reason, ArchiveReason::Completed);
+    assert_eq!(last_archive.items.len(), 2);
+
+    // Point lookup via `todo.history.get(archive_id)` returns the exact archived snapshot.
+    let by_id = h
+        .admin
+        .todo_history_get(&TodoHistoryGetRequest {
+            archive_id: last_archive.archive_id.clone(),
+        })
+        .await?;
+    assert_eq!(by_id.archive, Some(last_archive));
+
     let history = h
         .admin
-        .todo_history(&TodoHistoryRequest {
+        .todo_history_list(&TodoHistoryListRequest {
             bot_id: Some(bot.id.clone()),
             reason: Some(ArchiveReason::Completed),
             limit: Some(10),
@@ -680,26 +697,34 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
         "completed list must not leak into subsequent turns"
     );
 
-    // Verify both todo.list.changed and todo.list.archived signals were received on SignalBus.
-    let mut saw_changed = false;
+    // Verify both todo.list.changed and todo.list.archived decode into typed SignalBus DTOs.
+    let mut saw_changed_with_list = false;
     let mut saw_archived = false;
     let sig_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < sig_deadline && !(saw_changed && saw_archived) {
+    while tokio::time::Instant::now() < sig_deadline && !(saw_changed_with_list && saw_archived) {
         if let Ok(Some(Ok(SignalServerFrame::Signal {
             signal: Signal::Custom(custom),
             ..
         }))) = tokio::time::timeout(Duration::from_millis(200), sig_conn.recv()).await
         {
             if custom.name == SIGNAL_LIST_CHANGED {
-                saw_changed = true;
-            }
-            if custom.name == SIGNAL_LIST_ARCHIVED {
-                saw_archived = true;
+                let parsed: TodoListChangedSignal = serde_json::from_value(custom.payload)?;
+                if parsed.bot_id == bot.id && parsed.list.is_some() {
+                    saw_changed_with_list = true;
+                }
+            } else if custom.name == SIGNAL_LIST_ARCHIVED {
+                let parsed: TodoListArchivedSignal = serde_json::from_value(custom.payload)?;
+                if parsed.bot_id == bot.id && parsed.reason == ArchiveReason::Completed {
+                    saw_archived = true;
+                }
             }
         }
     }
-    assert!(saw_changed, "expected todo.list.changed signal");
-    assert!(saw_archived, "expected todo.list.archived signal");
+    assert!(
+        saw_changed_with_list,
+        "expected typed todo.list.changed signal with embedded list"
+    );
+    assert!(saw_archived, "expected typed todo.list.archived signal");
 
     // Verify export (JSON & Markdown) + BotStatus::Closed reaping + hot config reload.
     let export_md = h
@@ -712,6 +737,7 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
         .await?;
     assert_eq!(export_md.live_count, 0);
     assert_eq!(export_md.history_count, 1);
+    assert!(!export_md.truncated);
     assert!(export_md.content.contains("Analyze competitor pricing"));
 
     // Create a list and close the Bot -> reaped as BotClosed.
@@ -742,9 +768,7 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
     h.admin.bots().close(&bot.id).await?;
     wait_until(Duration::from_secs(5), || async {
         h.admin
-            .todo_get(&TodoGetRequest {
-                bot_id: bot.id.clone(),
-            })
+            .todo_get(&TodoGetRequest::new(bot.id.clone()))
             .await
             .is_ok_and(|r| r.list.is_none())
     })
@@ -752,7 +776,7 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
 
     let closed_history = h
         .admin
-        .todo_history(&TodoHistoryRequest {
+        .todo_history_list(&TodoHistoryListRequest {
             bot_id: Some(bot.id.clone()),
             reason: Some(ArchiveReason::BotClosed),
             limit: Some(10),
@@ -782,6 +806,7 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
         .admin
         .todo_clear(&TodoClearRequest {
             bot_id: bot.id.clone(),
+            expected_revision: None,
         })
         .await?;
     assert!(!clear_noop.cleared);
@@ -881,23 +906,19 @@ async fn multi_bot_isolation_clear_archival_and_actionable_errors() -> TestResul
     // Bot B's cleared list is archived with ArchiveReason::Cleared while Bot A's list stays intact.
     let a_live = h
         .admin
-        .todo_get(&TodoGetRequest {
-            bot_id: bot_a.id.clone(),
-        })
+        .todo_get(&TodoGetRequest::new(bot_a.id.clone()))
         .await?;
     assert!(a_live.list.is_some());
 
     let b_live = h
         .admin
-        .todo_get(&TodoGetRequest {
-            bot_id: bot_b.id.clone(),
-        })
+        .todo_get(&TodoGetRequest::new(bot_b.id.clone()))
         .await?;
     assert!(b_live.list.is_none());
 
     let b_hist = h
         .admin
-        .todo_history(&TodoHistoryRequest {
+        .todo_history_list(&TodoHistoryListRequest {
             bot_id: Some(bot_b.id.clone()),
             reason: Some(ArchiveReason::Cleared),
             limit: Some(5),
@@ -905,6 +926,208 @@ async fn multi_bot_isolation_clear_archival_and_actionable_errors() -> TestResul
         })
         .await?;
     assert_eq!(b_hist.archives.len(), 1);
+
+    h.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn control_plane_writes_cas_batch_list_and_typed_blocked_signal() -> TestResult {
+    let dir = tempdir()?;
+    let h = TodoHarness::start(dir.path(), 100_000).await?;
+
+    let mut sig_conn = h
+        .admin
+        .connect_signals(
+            SignalFilter::topics([SignalTopic::Custom]).with_custom_patterns(["todo.*"]),
+        )
+        .await?;
+
+    // Spawn two idle Bots so we can exercise Control Plane seeding, CAS, and batch queries.
+    h.oracle.push_step(ScriptedStep::finish());
+    let bot_one = h
+        .admin
+        .bots()
+        .spawn(&BotSpawnRequest {
+            name: "ops-one".to_owned(),
+            role: "Ops specialist one".to_owned(),
+            instructions: None,
+            policy: None,
+            model: None,
+            reasoning_effort: None,
+            labels: BTreeMap::new(),
+            parts: Some(vec![Part::text("ready")]),
+        })
+        .await?;
+    h.wait_bot_idle(&bot_one.id).await?;
+
+    h.oracle.push_step(ScriptedStep::finish());
+    let bot_two = h
+        .admin
+        .bots()
+        .spawn(&BotSpawnRequest {
+            name: "ops-two".to_owned(),
+            role: "Ops specialist two".to_owned(),
+            instructions: None,
+            policy: None,
+            model: None,
+            reasoning_effort: None,
+            labels: BTreeMap::new(),
+            parts: Some(vec![Part::text("ready")]),
+        })
+        .await?;
+    h.wait_bot_idle(&bot_two.id).await?;
+    let _ = h.oracle.take_recorded();
+
+    // 1. Operator seeds Bot One via `todo.set` with CAS expected_revision = 0.
+    let seeded = h
+        .admin
+        .todo_set(&TodoSetRequest {
+            bot_id: bot_one.id.clone(),
+            expected_revision: Some(0),
+            goal: Some("Deploy release v2".to_owned()),
+            items: vec![
+                TodoItemDraft {
+                    title: "Run smoke checks".to_owned(),
+                    status: TodoItemStatus::InProgress,
+                    note: None,
+                    refs: Vec::new(),
+                },
+                TodoItemDraft {
+                    title: "Promote traffic".to_owned(),
+                    status: TodoItemStatus::Pending,
+                    note: None,
+                    refs: Vec::new(),
+                },
+            ],
+        })
+        .await?;
+    let list_one = seeded.list.ok_or("expected seeded list")?;
+    assert_eq!(list_one.revision, 1);
+    assert_eq!(list_one.updated_by, "control:cli:admin");
+
+    // Also seed Bot Two (non-blocked) to test `has_blocked` + batch `bot_ids`.
+    h.admin
+        .todo_set(&TodoSetRequest {
+            bot_id: bot_two.id.clone(),
+            expected_revision: Some(0),
+            goal: Some("Monitor metrics".to_owned()),
+            items: vec![TodoItemDraft {
+                title: "Check p99 latency".to_owned(),
+                status: TodoItemStatus::Pending,
+                note: None,
+                refs: Vec::new(),
+            }],
+        })
+        .await?;
+
+    // 2. Operator updates Bot One item #1 to `blocked` with valid CAS -> rev=2.
+    let updated = h
+        .admin
+        .todo_update(&TodoUpdateRequest {
+            bot_id: bot_one.id.clone(),
+            expected_revision: Some(1),
+            goal: None,
+            updates: vec![TodoItemPatch {
+                id: 1,
+                status: Some(TodoItemStatus::Blocked),
+                title: None,
+                note: Some("Awaiting human MFA approval".to_owned()),
+                refs: Some(vec!["ticket:OPS-42".to_owned()]),
+            }],
+            add: Vec::new(),
+        })
+        .await?;
+    assert_eq!(updated.list.revision, 2);
+    assert_eq!(updated.list.updated_by, "control:cli:admin");
+
+    // 3. Stale CAS on `todo.update` fails cleanly with conflict.
+    let stale_err = h
+        .admin
+        .todo_update(&TodoUpdateRequest {
+            bot_id: bot_one.id.clone(),
+            expected_revision: Some(1),
+            goal: Some("Stale write".to_owned()),
+            updates: Vec::new(),
+            add: Vec::new(),
+        })
+        .await
+        .err()
+        .ok_or("expected conflict on stale expected_revision")?;
+    assert!(
+        stale_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("conflict")
+            || stale_err.to_string().contains("revision"),
+        "expected conflict diagnostic, got: {stale_err}"
+    );
+
+    // 4. Batch `todo.list` with `bot_ids`, `has_blocked = true`, `include_items = true`.
+    let blocked_dashboard = h
+        .admin
+        .todo_list(&TodoListRequest {
+            bot_ids: vec![bot_one.id.clone(), bot_two.id.clone()],
+            has_blocked: Some(true),
+            include_items: true,
+            ..TodoListRequest::default()
+        })
+        .await?;
+    assert_eq!(blocked_dashboard.lists.len(), 1);
+    assert_eq!(blocked_dashboard.lists[0].bot_id, bot_one.id);
+    assert_eq!(
+        blocked_dashboard.lists[0].items.as_ref().map(Vec::len),
+        Some(2)
+    );
+
+    // 5. Typed `TodoListChangedSignal` reflects `has_blocked == true`, `changed_item_ids == [1]`,
+    //    `updated_by == "control:cli:admin"`, and embedded `list`.
+    let mut saw_blocked_signal = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_blocked_signal {
+        if let Ok(Some(Ok(SignalServerFrame::Signal {
+            signal: Signal::Custom(custom),
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(200), sig_conn.recv()).await
+            && custom.name == SIGNAL_LIST_CHANGED
+        {
+            let parsed: TodoListChangedSignal = serde_json::from_value(custom.payload)?;
+            if parsed.bot_id == bot_one.id
+                && parsed.revision == 2
+                && parsed.has_blocked
+                && parsed.change_kind == TodoChangeKind::Updated
+                && parsed.updated_by == "control:cli:admin"
+                && parsed.changed_item_ids == vec![1]
+                && parsed.list.is_some()
+            {
+                saw_blocked_signal = true;
+            }
+        }
+    }
+    assert!(
+        saw_blocked_signal,
+        "expected typed TodoListChangedSignal with has_blocked=true and embedded list"
+    );
+
+    // 6. When Bot One wakes up, it sees the operator-seeded & updated <todo_list rev="2"> via BeforeInfer!
+    h.oracle.push_step(ScriptedStep::finish());
+    h.admin
+        .bots()
+        .talk(&BotTalkRequest {
+            bot_id: bot_one.id.clone(),
+            parts: vec![Part::text("check your seeded checklist")],
+            priority: Priority::Normal,
+            idempotency_key: Some("check-seeded-1".to_owned()),
+        })
+        .await?;
+    h.wait_bot_idle(&bot_one.id).await?;
+
+    let recs = h.oracle.take_recorded();
+    assert_eq!(recs.len(), 1);
+    let injected = recs[0].user_texts.join("\n");
+    assert!(injected.contains("<todo_list rev=\"2\" state=\"active\" progress=\"0/2\">"));
+    assert!(injected.contains("Deploy release v2"));
+    assert!(injected.contains("Awaiting human MFA approval"));
 
     h.shutdown().await
 }

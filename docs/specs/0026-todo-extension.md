@@ -29,9 +29,9 @@ Non-goals:
 - `TodoListState`: `active | paused | completed`.
 - `ArchiveReason`: `completed | replaced | cleared | bot_closed | operator_cleared`.
 - `TodoItem`: `{ id: u32, title: String (1..=160 chars, single-line), status, note?: String (<= 400 chars), refs: Vec<String> (<= 5 unique, 1..=256 chars each), updated_at_ms: i64 }`.
-- `TodoList`: `{ bot_id: BotId, goal?: String (<= 200 chars, single-line), revision: u64, state: TodoListState, next_item_id: u32, items: Vec<TodoItem>, created_at_ms: i64, updated_at_ms: i64 }`.
-- `TodoArchiveRecord`: `{ archive_id: String, bot_id: BotId, reason: ArchiveReason, goal?: String, revision: u64, items: Vec<TodoItem>, created_at_ms: i64, archived_at_ms: i64 }`.
-- Tables in `todo.db` (`rusqlite` bundled + `rusqlite_migration`, `tokio-rusqlite` single writer + `deadpool-sqlite` reader pool): `todo_meta`, `bot_revisions`, `todo_lists`, and `todo_history`, with automatic retention pruning beyond `archive_retention_days`.
+- `TodoList`: `{ bot_id: BotId, goal?: String (<= 200 chars, single-line), revision: u64, state: TodoListState, updated_by: String, next_item_id: u32, items: Vec<TodoItem>, created_at_ms: i64, updated_at_ms: i64 }`.
+- `TodoArchiveRecord`: `{ archive_id: String, bot_id: BotId, reason: ArchiveReason, updated_by: String, goal?: String, revision: u64, items: Vec<TodoItem>, created_at_ms: i64, archived_at_ms: i64 }`.
+- Tables in `todo.db` (`rusqlite` bundled + `rusqlite_migration`, `tokio-rusqlite` single writer + `deadpool-sqlite` reader pool): `todo_meta`, `bot_revisions`, `todo_lists` (with indexed `has_blocked` and `updated_by`), and `todo_history`, enforcing atomic `expected_revision` CAS inside SQLite `BEGIN IMMEDIATE` transactions and automatic retention pruning beyond `archive_retention_days`.
 
 ### 3. Bot Capability Surface (`AgentExposure::Bot`, Group `"todo"`) & Agent-Native Projection
 
@@ -50,17 +50,21 @@ Non-goals:
   - `TurnFinished { actor: Bot { id, .. }, .. }` or `BotStatusChanged { bot_id, status: Idle }`: if `state == Completed`, archive (`ArchiveReason::Completed`) and evict from active state; if `state == Active`, transition list `state` to `Paused` without mutating individual item statuses.
   - `BotStatusChanged { bot_id, status: Closed }`: archive any live list (`ArchiveReason::BotClosed`) and evict from active state.
 
-### 5. Control Plane (`todo.*`, `interface = "todo"`), Signals, & Companion CLI (`om-todo`)
+### 5. Control Plane (`todo.*`, `interface = "todo"`), Typed Signals, & Companion CLI (`om-todo`)
 
-- Self-described Control service `todo` (`ControlServiceSpec::new("todo", ...).with_interface("todo")`) with 7 lossless RPCs: `todo.status`, `todo.test_config`, `todo.list`, `todo.get`, `todo.history`, `todo.clear`, `todo.export`.
-- Custom `SignalSpec`s: `todo.list.changed` and `todo.list.archived`.
-- Companion CLI `om-todo` (`om todo {status|list|show|history|clear|export}`, all supporting `--json`).
+- Self-described Control service `todo` (`ControlServiceSpec::new("todo", ...).with_interface("todo")`) with 10 lossless RPCs, all carrying explicit JSON `input_schema` and rejecting direct `Actor::Bot` callers:
+  - Read & diagnostics: `todo.status`, `todo.test_config`, `todo.list` (supports `state`, `bot_id`, batch `bot_ids` up to 100, `has_blocked`, `include_items`, cursor pagination), `todo.get` (supports `include_last_archive = true` fallback so UIs smoothly display just-completed runs after turn-end archival), `todo.history.list`, `todo.history.get` (point lookup by `archive_id`), and `todo.export` (multi-page pagination with explicit `truncated: bool`).
+  - Bidirectional writes with optimistic CAS (`expected_revision` → `TodoError::Conflict` / `"conflict"`) and `ctx.actor().label()` attribution (`updated_by`): `todo.set`, `todo.update`, `todo.clear`.
+- Strongly typed custom `SignalSpec`s emitted strictly after releasing per-Bot mutex locks:
+  - `todo.list.changed` (`TodoListChangedSignal`: `bot_id`, `revision`, `change_kind`, `state`, `updated_by`, `goal`, `done_count`, `finished_count`, `blocked_count`, `has_blocked`, `total_count`, `remaining_count`, `current_item`, `changed_item_ids`, and zero-N+1 embedded `list` when serialized JSON <= `48 KiB`).
+  - `todo.list.archived` (`TodoListArchivedSignal`: `archive_id`, `bot_id`, `revision`, `reason`, `updated_by`, `goal`, progress counts).
+- Companion CLI `om-todo` (`om todo {status|list|show|set|add|mark|watch|history {list|show}|clear|export}`, all supporting `--json`).
 
 ## Plan
 
-1. Scaffold `extensions/todo` (`Cargo.toml`, `extension.toml`, `contract.rs`, `config.rs`, `env.rs`, `render.rs`, `store/{mod.rs,migrations.rs,sqlite.rs}`).
-2. Implement `service.rs`, `handler.rs`, `client.rs`, `cli/{mod.rs,ui.rs}`, `lib.rs`, and `bin/{oms_ext_todo.rs,om_todo.rs}`.
-3. Add modular unit tests (`tests/unit/`) and loopback `GatewayServer` integration tests (`tests/integration/main.rs`) covering post-compaction `BeforeInfer` re-projection, zero-syscall permissions, and full lifecycle transitions.
+1. Scaffold `extensions/todo` (`Cargo.toml`, `extension.toml`, `contract/{mod,rpc}.rs`, `config.rs`, `env.rs`, `render.rs`, `store/{mod,migrations,sqlite}.rs`).
+2. Implement `service/{mod,mutations,queries}.rs`, `handler/{mod,schema}.rs`, `client.rs`, `cli/{mod,ui}.rs`, `lib.rs`, and `bin/{oms_ext_todo,om_todo}.rs`.
+3. Add modular unit tests (`tests/unit/`) and loopback `GatewayServer` integration tests (`tests/integration/main.rs`) covering post-compaction `BeforeInfer` re-projection, zero-syscall permissions, Control Plane writes with CAS, `last_archive`, batch `list`, typed signals, and full lifecycle transitions.
 4. Wire workspace `Cargo.toml`, `.github/workflows/release.yml`, and repository docs (`architecture.md`, `roadmap.md`, `development.md`, `testing.md`, `decisions/README.md`), run all gates, and promote ADR 0026 + Spec 0026.
 
 ## Verification
@@ -80,5 +84,5 @@ Implemented in [`extensions/todo/`](../../extensions/todo/Cargo.toml) (`om-ext-t
 
 Verified by:
 - Modular unit suite ([`extensions/todo/tests/unit/main.rs`](../../extensions/todo/tests/unit/main.rs)): `contract_and_config`, `render`, `sqlite_store`, `service`, and `cli_ui`.
-- Loopback `GatewayServer` integration suite ([`extensions/todo/tests/integration/main.rs`](../../extensions/todo/tests/integration/main.rs)) enforcing `TokenPolicy::extension(manifest.to_permissions())` (`syscalls = []`), zero Foreground tools/injection, linked `ext_todo_todo__{set,update}` schemas, mid-turn compaction `<todo_list>` re-projection, `TurnFinished` `Paused` & `Completed` auto-archival, `BotStatus::Closed` reaping, multi-Bot isolation, `todo.*` Control RPCs (`interface = "todo"`), `todo.list.{changed,archived}` signals, and hot config reload.
+- Loopback `GatewayServer` integration suite ([`extensions/todo/tests/integration/main.rs`](../../extensions/todo/tests/integration/main.rs)) enforcing `TokenPolicy::extension(manifest.to_permissions())` (`syscalls = []`), zero Foreground tools/injection, linked `ext_todo_todo__{set,update}` schemas, mid-turn compaction `<todo_list>` re-projection, `TurnFinished` `Paused` & `Completed` auto-archival, `last_archive` fallback on `todo.get`, `BotStatus::Closed` reaping, multi-Bot isolation, bidirectional Control Plane writes (`todo.set`, `todo.update`) with CAS `expected_revision` and `updated_by` attribution, batch `todo.list(bot_ids, has_blocked, include_items)`, `todo.history.{list,get}`, typed `TodoListChangedSignal` / `TodoListArchivedSignal` delivery, and hot config reload.
 - Full workspace formatting, clippy (including `--no-default-features --features host` and `--features client`), `cargo test --workspace --all-features`, `cargo tree` zero-coupling check, `node scripts/run-gates.mjs`, and `build-extension-bundle.mjs pack`.
