@@ -44,7 +44,7 @@ o-machine/
 │   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Extension Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
-├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`, `Dockerfile.browser`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`, `docker-compose.browser.yml`, `docker-compose.livekit.yml`, `livekit.yaml.example`), `Caddyfile`, cloud-agnostic operational scripts (`setup.sh`, `backup.sh`), `systemd` (`oms.service`, `oms-backup.{service,timer}`)/`launchd` units, and cloud quickstart guide
+├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`, `Dockerfile.browser`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`, `docker-compose.browser.yml`, `docker-compose.livekit.yml`, `livekit.yaml.example`), `Caddyfile` + zero-domain `Caddyfile.ip`, cloud-agnostic operational scripts (`setup.sh`, `backup.sh`), `systemd` (`oms.service`, `oms-backup.{service,timer}`)/`launchd` units, and cloud quickstart guide
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
 └── scripts/                # Deterministic repository governance gates and pure-Node extension packager (`build-extension-bundle.mjs`)
 ```

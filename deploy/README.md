@@ -22,14 +22,17 @@ Works identically on any Linux VPS (**Alibaba Cloud ECS**, **AWS EC2**, **Hetzne
 ./deploy/setup.sh
 
 # Non-interactive examples:
-# 1) Standard (oms + workspace) + Auto-HTTPS on AWS / Hetzner / DigitalOcean
+# 1) Zero-domain Standard + Auto-HTTPS using public IP (Let's Encrypt shortlived IP cert — no domain needed!)
+./deploy/setup.sh --preset standard --exposure ip-tls --non-interactive
+
+# 2) Standard (oms + workspace) + custom domain Auto-HTTPS on AWS / Hetzner / DigitalOcean
 ./deploy/setup.sh --preset standard --exposure tls --domain om.example.com --non-interactive
 
-# 2) Full (oms + workspace + browser) built from checkout with Mainland China Debian mirror
+# 3) Full (oms + workspace + browser) built from checkout with Mainland China Debian mirror
 ./deploy/setup.sh --preset full --exposure tls --domain om.example.com \
   --mode build --apt-mirror mirrors.aliyun.com --non-interactive
 
-# 3) Private Tailscale Serve (zero open public ports)
+# 4) Private Tailscale Serve (zero open public ports)
 ./deploy/setup.sh --preset standard --exposure tailscale --non-interactive
 ```
 
@@ -144,9 +147,10 @@ Security & reliability invariants enforced by `deploy/livekit.yaml.example`:
 
 ## Quickstart 3: Public HTTPS with Automatic Let's Encrypt (`--profile tls`)
 
-Point an `A`/`AAAA` DNS record (e.g. `om.example.com`) to your Alibaba Cloud ECS or AWS EC2 public IP and open TCP ports `80` and `443` in the cloud security group.
+Supports **both** custom domains (`deploy/Caddyfile`) and **zero-domain public IP addresses** (`deploy/Caddyfile.ip` using Let's Encrypt's GA `shortlived` IP certificate profile with automatic ~6-day background renewal). Open TCP ports `80` and `443` in your cloud security group / firewall.
 
-Create `deploy/.env` (never commit):
+- **Zero-domain (public IP only)**: run `./deploy/setup.sh --preset standard --exposure ip-tls` (auto-detects your public IP and configures `OMS_CADDYFILE=./Caddyfile.ip` + `OMS_PUBLIC_IP=<IP>` so browsers, mobile clients, and `om` CLI connect with a trusted green-lock `https://<IP>`).
+- **Custom domain**: point an `A`/`AAAA` DNS record (e.g. `om.example.com`) to your cloud VM public IP and create `deploy/.env` (never commit):
 
 ```dotenv
 OMS_DOMAIN=om.example.com

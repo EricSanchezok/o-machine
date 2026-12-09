@@ -16,6 +16,7 @@ MANAGED_HEADER="# Managed by deploy/setup.sh"
 PRESET=""
 EXPOSURE=""
 DOMAIN=""
+PUBLIC_IP=""
 ENDPOINT=""
 MODE=""
 WORKSPACE_FLAVOR=""
@@ -44,13 +45,16 @@ Options:
           standard - oms + isolated workspace sidecar (`oms-workspace`)
           browser  - oms + isolated Chromium sidecar (`oms-browser`)
           full     - oms + both workspace and browser sidecars
-  --exposure <tls|tailscale|local>
+  --exposure <tls|ip-tls|tailscale|local>
         Network exposure mode:
-          tls       - public Auto-HTTPS via Caddy + Let's Encrypt (ports 80/443)
+          tls       - public domain Auto-HTTPS via Caddy + Let's Encrypt (ports 80/443)
+          ip-tls    - zero-domain public IP Auto-HTTPS via Caddy + Let's Encrypt shortlived cert (ports 80/443)
           tailscale - private HTTPS via `tailscale serve` (no public ports)
           local     - localhost bind only (`127.0.0.1:8080`)
   --domain <FQDN>
         Public domain name for `--exposure tls` (e.g. `om.example.com`).
+  --ip <PUBLIC_IP>
+        Public IPv4/IPv6 address for `--exposure ip-tls` (auto-detected if omitted).
   --endpoint <URL>
         Explicit `OMACHINE_ADVERTISED_ENDPOINTS` URL (e.g. `https://om.tailnet.ts.net`).
   --mode <pull|build>
@@ -78,7 +82,10 @@ Examples:
   # Interactive guided setup on any cloud VPS
   ./deploy/setup.sh
 
-  # Non-interactive Standard + Auto-HTTPS (AWS / Hetzner / DigitalOcean)
+  # Zero-domain Standard + Auto-HTTPS using public IP (no domain purchase required)
+  ./deploy/setup.sh --preset standard --exposure ip-tls --non-interactive
+
+  # Non-interactive Standard + Auto-HTTPS with custom domain (AWS / Hetzner / DigitalOcean)
   ./deploy/setup.sh --preset standard --exposure tls --domain om.example.com --non-interactive
 
   # Non-interactive Full (workspace + browser) built from source with Mainland China APT mirror
@@ -124,6 +131,11 @@ parse_args() {
       --domain)
         require_value "$1" "$#"
         DOMAIN="$2"
+        shift 2
+        ;;
+      --ip)
+        require_value "$1" "$#"
+        PUBLIC_IP="$2"
         shift 2
         ;;
       --endpoint)
@@ -179,6 +191,21 @@ parse_args() {
         die "Unknown option: $1. Run with --help for usage."
         ;;
     esac
+  done
+}
+
+detect_public_ip() {
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  local ip=""
+  local svc=""
+  for svc in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com"; do
+    ip="$(curl -4fsS --max-time 5 "$svc" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      printf '%s' "$ip"
+      return 0
+    fi
   done
 }
 
@@ -253,15 +280,17 @@ prompt_missing() {
 
   if [[ -z "$EXPOSURE" ]]; then
     printf '\nSelect network exposure mode:\n'
-    printf '  1) tls       - public Auto-HTTPS via Caddy + Let'\''s Encrypt (ports 80/443) [default]\n'
-    printf '  2) tailscale - private HTTPS via Tailscale Serve (zero public ports)\n'
-    printf '  3) local     - localhost bind only (127.0.0.1:8080)\n'
-    printf 'Choice [1-3, default 1]: '
+    printf '  1) ip-tls    - zero-domain public IP Auto-HTTPS via Caddy + Let'\''s Encrypt (ports 80/443)\n'
+    printf '  2) tls       - custom domain Auto-HTTPS via Caddy + Let'\''s Encrypt (ports 80/443) [default]\n'
+    printf '  3) tailscale - private HTTPS via Tailscale Serve (zero public ports)\n'
+    printf '  4) local     - localhost bind only (127.0.0.1:8080)\n'
+    printf 'Choice [1-4, default 2]: '
     read -r choice
-    case "${choice:-1}" in
-      1|tls)       EXPOSURE="tls" ;;
-      2|tailscale) EXPOSURE="tailscale" ;;
-      3|local)     EXPOSURE="local" ;;
+    case "${choice:-2}" in
+      1|ip-tls)    EXPOSURE="ip-tls" ;;
+      2|tls)       EXPOSURE="tls" ;;
+      3|tailscale) EXPOSURE="tailscale" ;;
+      4|local)     EXPOSURE="local" ;;
       *) die "Invalid exposure selection: ${choice}" ;;
     esac
   fi
@@ -269,6 +298,19 @@ prompt_missing() {
   if [[ "$EXPOSURE" == "tls" && -z "$DOMAIN" ]]; then
     printf '\nPublic domain pointing to this host (e.g. om.example.com): '
     read -r DOMAIN
+  fi
+
+  if [[ "$EXPOSURE" == "ip-tls" && -z "$PUBLIC_IP" ]]; then
+    local detected_ip=""
+    detected_ip="$(detect_public_ip)"
+    if [[ -n "$detected_ip" ]]; then
+      printf '\nPublic IP address for Auto-HTTPS [%s]: ' "$detected_ip"
+      read -r choice
+      PUBLIC_IP="${choice:-$detected_ip}"
+    else
+      printf '\nPublic IP address pointing to this host (e.g. 203.0.113.10): '
+      read -r PUBLIC_IP
+    fi
   fi
 
   if [[ "$EXPOSURE" == "tailscale" && -z "$ENDPOINT" ]]; then
@@ -319,8 +361,8 @@ validate_inputs() {
   esac
 
   case "$EXPOSURE" in
-    tls|tailscale|local) ;;
-    *) die "Invalid --exposure '${EXPOSURE}'. Expected: tls | tailscale | local." ;;
+    tls|ip-tls|tailscale|local) ;;
+    *) die "Invalid --exposure '${EXPOSURE}'. Expected: tls | ip-tls | tailscale | local." ;;
   esac
 
   case "$MODE" in
@@ -340,6 +382,25 @@ validate_inputs() {
     if [[ "$DOMAIN" == *"://"* || "$DOMAIN" == *"/"* || "$DOMAIN" =~ [[:space:]] ]]; then
       die "Invalid --domain '${DOMAIN}': pass a bare hostname/FQDN without scheme or path (e.g. om.example.com)."
     fi
+  fi
+
+  if [[ "$EXPOSURE" == "ip-tls" ]]; then
+    if [[ -z "$PUBLIC_IP" ]]; then
+      PUBLIC_IP="$(detect_public_ip)"
+    fi
+    if [[ -z "$PUBLIC_IP" ]]; then
+      die "--ip <PUBLIC_IP> is required when --exposure ip-tls is selected (auto-detection failed)."
+    fi
+    if [[ "$PUBLIC_IP" == *"://"* || "$PUBLIC_IP" == *"/"* || "$PUBLIC_IP" =~ [[:space:]] ]]; then
+      die "Invalid --ip '${PUBLIC_IP}': pass a bare public IPv4 or IPv6 address (e.g. 203.0.113.10)."
+    fi
+    case "$PUBLIC_IP" in
+      127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|169.254.*|::1|fc*|fd*|fe80:*)
+        die "Invalid --ip '${PUBLIC_IP}': Let's Encrypt only issues certificates for public IP addresses (use --exposure tailscale or --exposure local for private IPs)."
+        ;;
+    esac
+    [[ -f "${DEPLOY_DIR}/Caddyfile.ip" ]] \
+      || die "Missing ${DEPLOY_DIR}/Caddyfile.ip for --exposure ip-tls."
   fi
 
   if [[ -n "$ENDPOINT" ]]; then
@@ -528,11 +589,24 @@ write_env_file() {
   local advertised_endpoint="$ENDPOINT"
   local trusted_proxies=""
   local compose_profiles=""
+  local caddyfile_path=""
 
   case "$EXPOSURE" in
     tls)
       compose_profiles="tls"
       [[ -n "$advertised_endpoint" ]] || advertised_endpoint="https://${DOMAIN}"
+      trusted_proxies="172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+      ;;
+    ip-tls)
+      compose_profiles="tls"
+      caddyfile_path="./Caddyfile.ip"
+      if [[ -z "$advertised_endpoint" ]]; then
+        if [[ "$PUBLIC_IP" == *:* ]]; then
+          advertised_endpoint="https://[${PUBLIC_IP}]"
+        else
+          advertised_endpoint="https://${PUBLIC_IP}"
+        fi
+      fi
       trusted_proxies="172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
       ;;
     tailscale)
@@ -553,8 +627,14 @@ write_env_file() {
   if [[ -n "$compose_profiles" ]]; then
     env_content+="COMPOSE_PROFILES=${compose_profiles}\n"
   fi
+  if [[ -n "$caddyfile_path" ]]; then
+    env_content+="OMS_CADDYFILE=${caddyfile_path}\n"
+  fi
   if [[ "$EXPOSURE" == "tls" ]]; then
     env_content+="OMS_DOMAIN=${DOMAIN}\n"
+  fi
+  if [[ "$EXPOSURE" == "ip-tls" ]]; then
+    env_content+="OMS_PUBLIC_IP=${PUBLIC_IP}\n"
   fi
   if [[ -n "$advertised_endpoint" ]]; then
     env_content+="OMACHINE_ADVERTISED_ENDPOINTS=${advertised_endpoint}\n"

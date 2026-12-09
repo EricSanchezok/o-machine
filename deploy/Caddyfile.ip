@@ -1,0 +1,55 @@
+# O-Machine Automatic HTTPS Reverse Proxy (Caddy 2 — Zero-Domain Public IP Mode)
+#
+# Uses Let's Encrypt's GA short-lived IP address certificates (`profile shortlived`,
+# ~6-day validity with automatic background renewal via ARI / TLS-ALPN-01 / HTTP-01).
+#
+# Required environment variables (written automatically by `deploy/setup.sh --exposure ip-tls`):
+#   OMS_CADDYFILE=./Caddyfile.ip
+#   OMS_PUBLIC_IP=203.0.113.10
+#   OMACHINE_ADVERTISED_ENDPOINTS=https://203.0.113.10
+#   OMACHINE_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+
+{
+	default_sni {$OMS_PUBLIC_IP}
+}
+
+https://{$OMS_PUBLIC_IP} {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Proxy HTTP RPC, streaming BlobStore I/O, and WebSockets (/v1/data, /v1/signal, /v1/extension).
+	# Caddy automatically sets X-Forwarded-For / X-Forwarded-Proto and upgrades WebSockets.
+	reverse_proxy oms:8080 {
+		flush_interval -1
+	}
+
+	# Optional same-origin static Web client (`apps/web` dist/) with zero CORS configuration:
+	# Mount the built frontend bundle at `/srv/web:ro` on the `caddy` service and replace the
+	# `reverse_proxy` block above with:
+	#
+	# handle /v1/* {
+	# 	reverse_proxy oms:8080 {
+	# 		flush_interval -1
+	# 	}
+	# }
+	# handle /livez {
+	# 	reverse_proxy oms:8080
+	# }
+	# handle {
+	# 	root * /srv/web
+	# 	try_files {path} /index.html
+	# 	file_server
+	# }
+}
