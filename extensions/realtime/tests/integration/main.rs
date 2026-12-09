@@ -5,7 +5,7 @@
 //! Real loopback `GatewayServer` (`WS /v1/extension`, `StateStore`, `SignalBus`, `TokenStore`)
 //! integration tests for `om-ext-realtime`:
 //! 1. Manifest least-privilege enforcement (`extension.toml` -> zero LLM tools, zero
-//!    `TimelineRead`, 18 `realtime.*` RPCs in `control.list`, 4 `realtime.*` signals in `signal.list`).
+//!    `TimelineRead`, 19 `realtime.*` RPCs in `control.list`, 5 `realtime.*` signals in `signal.list`).
 //! 2. Full typed [`RealtimeControlClient`] roundtrip over real HTTP/WS Gateway including
 //!    cross-extension `ext:browser` session open, operator `Controller` join, Floor Control CAS +
 //!    Room Metadata mirroring, `send_data`, `track.mute`, `dispatch.{create,list,delete}`,

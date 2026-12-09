@@ -91,6 +91,12 @@ struct BodySession {
     stale_dropped_steps: u64,
     total_escalations: u64,
     hold_reason: Option<String>,
+    /// Owning `om-ext-realtime` session ID when `PausedByHuman` was entered from a realtime
+    /// Floor Control signal (`None` for hardware `BodyEvent::HumanTakeover` or operator e-stop).
+    human_takeover_realtime_session_id: Option<String>,
+    /// Monotonic `floor.lease_epoch` of the active realtime floor takeover (guards against
+    /// out-of-order release signals).
+    human_takeover_floor_epoch: Option<u64>,
     active_step_cancel: CancelToken,
     next_tool_token_id: u64,
     active_tool_cancels: BTreeMap<u64, CancelToken>,
@@ -120,6 +126,8 @@ impl BodySession {
             stale_dropped_steps: 0,
             total_escalations: 0,
             hold_reason: None,
+            human_takeover_realtime_session_id: None,
+            human_takeover_floor_epoch: None,
             active_step_cancel: CancelToken::new(),
             next_tool_token_id: 1,
             active_tool_cancels: BTreeMap::new(),
@@ -185,6 +193,8 @@ impl BodySession {
         }
         self.directive_revision = self.directive_revision.saturating_add(1);
         self.state = next_state;
+        self.human_takeover_realtime_session_id = None;
+        self.human_takeover_floor_epoch = None;
         if hold_reason.is_some() {
             self.hold_reason = hold_reason;
         }
@@ -203,6 +213,93 @@ fn bodies_bound_to_bot(sessions: &BTreeMap<String, BodySession>, bot_id: &BotId)
         .filter(|(_, s)| s.bound_bot_id.as_ref() == Some(bot_id))
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+type TakeoverTransition = (bool, Option<BodyStopCommand>, Option<BotId>, SessionState);
+
+fn apply_human_takeover_activate(
+    session: &mut BodySession,
+    holder: Option<&str>,
+    realtime_origin: Option<(&str, Option<u64>)>,
+) -> Option<TakeoverTransition> {
+    if matches!(
+        session.state,
+        SessionState::EmergencyHold | SessionState::Detached
+    ) {
+        return None;
+    }
+    let reason = format!("human takeover by {}", holder.unwrap_or("operator"));
+    if session.state == SessionState::PausedByHuman {
+        match realtime_origin {
+            None => {
+                // Hardware takeover takes authoritative precedence over a realtime floor pause so
+                // a subsequent realtime release cannot clear it.
+                session.human_takeover_realtime_session_id = None;
+                session.human_takeover_floor_epoch = None;
+                session.hold_reason = Some(reason);
+            }
+            Some((rt_sid, epoch)) => {
+                let cur_rt_sid = session.human_takeover_realtime_session_id.as_deref()?;
+                if let (Some(sig_ep), Some(cur_ep)) = (epoch, session.human_takeover_floor_epoch)
+                    && cur_rt_sid == rt_sid
+                    && sig_ep < cur_ep
+                {
+                    return None;
+                }
+                session.human_takeover_realtime_session_id = Some(rt_sid.to_owned());
+                session.human_takeover_floor_epoch = epoch;
+                session.hold_reason = Some(reason);
+            }
+        }
+        return Some((false, None, session.bound_bot_id.clone(), session.state));
+    }
+
+    let rev = session.halt_actuation(
+        SessionState::PausedByHuman,
+        true,
+        false,
+        Some(reason.clone()),
+    );
+    if let Some((rt_sid, epoch)) = realtime_origin {
+        session.human_takeover_realtime_session_id = Some(rt_sid.to_owned());
+        session.human_takeover_floor_epoch = epoch;
+    }
+    let cmd = BodyStopCommand {
+        mode: BodyStopMode::SoftPause,
+        directive_revision: rev,
+        reason,
+    };
+    Some((true, Some(cmd), session.bound_bot_id.clone(), session.state))
+}
+
+fn apply_human_takeover_release(
+    session: &mut BodySession,
+    req_unlock: bool,
+    realtime_origin: Option<(&str, Option<u64>)>,
+) -> Option<TakeoverTransition> {
+    if session.state != SessionState::PausedByHuman {
+        return None;
+    }
+    if let Some((rt_sid, sig_epoch)) = realtime_origin {
+        if session.human_takeover_realtime_session_id.as_deref() != Some(rt_sid) {
+            return None;
+        }
+        if let (Some(sig_ep), Some(cur_ep)) = (sig_epoch, session.human_takeover_floor_epoch)
+            && sig_ep < cur_ep
+        {
+            return None;
+        }
+    }
+    session.safety_locked = req_unlock;
+    session.hold_reason = None;
+    session.human_takeover_realtime_session_id = None;
+    session.human_takeover_floor_epoch = None;
+    session.state = if session.bound_bot_id.is_none() {
+        SessionState::Detached
+    } else {
+        session.idle_or_locked_state()
+    };
+    Some((true, None, session.bound_bot_id.clone(), session.state))
 }
 
 struct LoopTaskHandle {
@@ -597,6 +694,8 @@ impl SessionCoordinator {
             let rev = session.halt_actuation(SessionState::Detached, true, true, None);
             session.safety_locked = false;
             session.hold_reason = None;
+            session.human_takeover_realtime_session_id = None;
+            session.human_takeover_floor_epoch = None;
             session.session_cerebellum_override = None;
             session.escalation_gate.reset_for_new_directive();
             let prev = session.bound_bot_id.take();
@@ -855,6 +954,8 @@ impl SessionCoordinator {
                 .or_insert_with(|| BodySession::new(body_id, cap, now_ms));
             session.safety_locked = false;
             session.hold_reason = None;
+            session.human_takeover_realtime_session_id = None;
+            session.human_takeover_floor_epoch = None;
             if matches!(
                 session.state,
                 SessionState::SafetyLocked
@@ -1228,59 +1329,8 @@ impl SessionCoordinator {
                 .await;
             }
             BodyEvent::HumanTakeover { active, holder } => {
-                let (bound_bot, new_state) = {
-                    let mut sessions = self
-                        .sessions
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(session) = sessions.get_mut(body_id) {
-                        if *active {
-                            session.halt_actuation(
-                                SessionState::PausedByHuman,
-                                true,
-                                false,
-                                Some(format!(
-                                    "human takeover by {}",
-                                    holder.as_deref().unwrap_or("operator")
-                                )),
-                            );
-                        } else if session.state == SessionState::PausedByHuman {
-                            let req_unlock = self
-                                .bodies
-                                .get_spec(body_id)
-                                .zip(self.bodies.handshake(body_id))
-                                .is_some_and(|(s, h)| self.effective_require_safety_unlock(&s, &h));
-                            session.safety_locked = req_unlock;
-                            session.hold_reason = None;
-                            session.state = if session.bound_bot_id.is_none() {
-                                SessionState::Detached
-                            } else {
-                                session.idle_or_locked_state()
-                            };
-                        }
-                        (session.bound_bot_id.clone(), session.state)
-                    } else {
-                        (None, SessionState::Detached)
-                    }
-                };
-                if let Some(bot_id) = bound_bot {
-                    let msg = format!(
-                        "[Embodied Human Takeover]\nbody_id: {body_id}\nactive: {active}\nstate: {new_state}"
-                    );
-                    let _ = self
-                        .host
-                        .bot_talk(
-                            &bot_id,
-                            vec![Part::text(msg)],
-                            if *active {
-                                EscalationUrgency::Urgent.to_priority()
-                            } else {
-                                EscalationUrgency::Normal.to_priority()
-                            },
-                            None,
-                        )
-                        .await;
-                }
+                self.apply_human_takeover(body_id, *active, holder.as_deref(), None)
+                    .await;
                 return;
             }
             BodyEvent::SafetyLockChanged { locked, reason } => {
@@ -1355,11 +1405,72 @@ impl SessionCoordinator {
         }
     }
 
+    async fn apply_human_takeover(
+        &self,
+        body_id: &str,
+        active: bool,
+        holder: Option<&str>,
+        realtime_origin: Option<(&str, Option<u64>)>,
+    ) {
+        let req_unlock = self
+            .bodies
+            .get_spec(body_id)
+            .zip(self.bodies.handshake(body_id))
+            .is_some_and(|(s, h)| self.effective_require_safety_unlock(&s, &h));
+
+        let Some((transitioned, stop_cmd, bound_bot, new_state)) = ({
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.get_mut(body_id).and_then(|session| {
+                if active {
+                    apply_human_takeover_activate(session, holder, realtime_origin)
+                } else {
+                    apply_human_takeover_release(session, req_unlock, realtime_origin)
+                }
+            })
+        }) else {
+            return;
+        };
+
+        if let Some(cmd) = stop_cmd {
+            self.finalize_halt(body_id, Some(cmd), None).await;
+        }
+        if transitioned && let Some(bot_id) = bound_bot {
+            let msg = format!(
+                "[Embodied Human Takeover]\nbody_id: {body_id}\nactive: {active}\nstate: {new_state}"
+            );
+            let _ = self
+                .host
+                .bot_talk(
+                    &bot_id,
+                    vec![Part::text(msg)],
+                    if active {
+                        EscalationUrgency::Urgent.to_priority()
+                    } else {
+                        EscalationUrgency::Normal.to_priority()
+                    },
+                    None,
+                )
+                .await;
+        }
+    }
+
     /// Consumes sibling `om-ext-realtime` Floor Control and room lifecycle signals
     /// (`realtime.floor.changed` and `realtime.session.closed`) to yield or return control cleanly
     /// (`PausedByHuman`).
     pub(crate) async fn on_realtime_floor_signal(&self, name: &str, payload: &Value) {
-        let (active, holder) = match name {
+        let Some(rt_session_id) = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+
+        let (active, holder, floor_epoch) = match name {
             "realtime.floor.changed" => {
                 let Some(floor) = payload.get("floor") else {
                     return;
@@ -1367,6 +1478,7 @@ impl SessionCoordinator {
                 let Some(state) = floor.get("state").and_then(Value::as_str) else {
                     return;
                 };
+                let epoch = floor.get("lease_epoch").and_then(Value::as_u64);
                 match state {
                     "human_owned" => {
                         let holder = floor
@@ -1374,30 +1486,34 @@ impl SessionCoordinator {
                             .or_else(|| floor.get("holder_source_id"))
                             .and_then(Value::as_str)
                             .map(str::to_owned);
-                        (true, holder)
+                        (true, holder, epoch)
                     }
-                    "agent_owned" | "released" => (false, None),
+                    "agent_owned" | "released" => (false, None, epoch),
                     _ => return,
                 }
             }
-            "realtime.session.closed" => (false, None),
+            "realtime.session.closed" => (false, None, None),
             _ => return,
         };
 
         let body_ids = self.resolve_realtime_target_bodies(payload);
         for body_id in body_ids {
-            self.on_body_event(
+            self.apply_human_takeover(
                 &body_id,
-                BodyEvent::HumanTakeover {
-                    active,
-                    holder: holder.clone(),
-                },
+                active,
+                holder.as_deref(),
+                Some((rt_session_id, floor_epoch)),
             )
             .await;
         }
     }
 
     fn resolve_realtime_target_bodies(&self, payload: &Value) -> Vec<String> {
+        let kind = payload.get("kind").and_then(Value::as_str);
+        if kind != Some("robot") {
+            return Vec::new();
+        }
+
         if let Some(id) = payload
             .get("metadata")
             .and_then(|meta| meta.get("body_id"))
@@ -1406,11 +1522,6 @@ impl SessionCoordinator {
             .filter(|s| !s.is_empty())
         {
             return vec![id.to_owned()];
-        }
-
-        let kind = payload.get("kind").and_then(Value::as_str);
-        if kind != Some("robot") {
-            return Vec::new();
         }
 
         if let Some(rk) = payload
@@ -1436,12 +1547,7 @@ impl SessionCoordinator {
             }
         }
 
-        self.sessions
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
+        Vec::new()
     }
 
     /// Deterministically stops and detaches every Body leased to a `Closed` specialist Bot.

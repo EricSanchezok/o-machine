@@ -2064,6 +2064,7 @@ fn track_spec_schema() -> Value {
 fn floor_lease_schema() -> Value {
     json!({
         "type": "object",
+        "description": "Authoritative Floor Control lease snapshot.",
         "required": ["state", "lease_epoch", "updated_at_ms"],
         "properties": {
             "state": { "type": "string", "enum": ["agent_owned", "human_owned", "released"], "description": "Current Floor Control ownership state." },
@@ -2125,7 +2126,7 @@ fn session_join_schema() -> Value {
         "required": ["session_id"],
         "properties": {
             "session_id": { "type": "string", "minLength": 1, "description": "Target active session identifier." },
-            "role": { "type": "string", "enum": ["viewer", "controller", "publisher", "participant", "agent"], "default": "viewer", "description": "Participant role preset (non-owner extensions are limited to viewer/controller)." },
+            "role": { "type": "string", "enum": ["viewer", "controller", "publisher", "participant", "agent"], "default": "viewer", "description": "Participant role preset (non-owner extensions are limited to viewer)." },
             "display_name": { "type": "string", "description": "Optional human-readable display name shown to room peers." },
             "allowed_sources": { "type": "array", "items": { "type": "string", "enum": ["camera", "microphone", "screen_share", "screen_share_audio"] }, "description": "Optional publish source allowlist (only valid for publishing roles)." },
             "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 600, "description": "Optional short-lived JWT TTL override in seconds." },

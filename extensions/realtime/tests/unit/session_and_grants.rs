@@ -855,7 +855,9 @@ async fn session_leave_auto_releases_floor_and_honors_close_when_owner_leaves() 
     };
     assert_eq!(unauth.code(), "unauthorized");
 
-    // Operator leaves gracefully -> removes join, releases Floor atomically, does NOT set revoke_token_ts.
+    // Operator leaves gracefully -> removes join, releases Floor atomically, invalidates departing
+    // JWT via `revoke_token_ts` + `revoked_joins` guard without emitting `participant.evicted`.
+    h.signals.clear();
     let leave_resp: om_ext_realtime::RealtimeSessionLeaveResponse = serde_json::from_value(
         h.manager
             .handle_control(
@@ -883,9 +885,37 @@ async fn session_leave_auto_releases_floor_and_honors_close_when_owner_leaves() 
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let expected_ts = om_ext_realtime::RealtimeClock::now_ms(h.clock.as_ref());
     assert!(removals.iter().any(|r| {
-        r.identity == ctrl_offer.participant_identity && r.revoke_token_ts_ms.is_none()
+        r.identity == ctrl_offer.participant_identity && r.revoke_token_ts_ms == Some(expected_ts)
     }));
+    let after_leave: om_ext_realtime::RealtimeSessionGetResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_GET,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionGetRequest {
+                    session_id: sid.clone(),
+                    include_live: false,
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert!(
+        after_leave
+            .session
+            .revoked_joins
+            .contains_key(&ctrl_offer.participant_identity),
+        "session.leave must arm revoked_joins guard to prevent ghost JWT reconnects"
+    );
+    assert!(
+        !h.signals
+            .snapshot()
+            .iter()
+            .any(|(n, _)| n == om_ext_realtime::SIGNAL_PARTICIPANT_EVICTED),
+        "session.leave must remain semantically distinct from participant.kick"
+    );
 
     // Idempotent replay succeeds cleanly with `left_now = false`.
     let replay: om_ext_realtime::RealtimeSessionLeaveResponse = serde_json::from_value(
@@ -961,8 +991,8 @@ async fn cross_extension_join_acl_enforces_least_privilege() -> TestResult {
     )?;
     let sid = open.session.session_id;
 
-    // Non-owner extension may join as Viewer or Controller (non-hidden).
-    let _viewer: RealtimeJoinOffer = serde_json::from_value(
+    // Non-owner extension may join strictly as a non-hidden Viewer.
+    let viewer: RealtimeJoinOffer = serde_json::from_value(
         h.manager
             .handle_control(
                 CONTROL_SESSION_JOIN,
@@ -975,22 +1005,13 @@ async fn cross_extension_join_acl_enforces_least_privilege() -> TestResult {
             )
             .await?,
     )?;
-    let _ctrl: RealtimeJoinOffer = serde_json::from_value(
-        h.manager
-            .handle_control(
-                CONTROL_SESSION_JOIN,
-                serde_json::to_value(RealtimeSessionJoinRequest::new(
-                    &sid,
-                    RealtimeJoinRole::Controller,
-                ))?,
-                &foreign,
-                &cancel,
-            )
-            .await?,
-    )?;
+    assert!(viewer.permissions.can_subscribe);
+    assert!(!viewer.permissions.can_publish);
+    assert!(!viewer.permissions.can_publish_data);
 
-    // Non-owner extension is rejected for Publisher, Participant, Agent, or hidden=true.
+    // Non-owner extension is rejected for Controller, Publisher, Participant, Agent, or hidden=true.
     for (role, hidden) in [
+        (RealtimeJoinRole::Controller, false),
         (RealtimeJoinRole::Publisher, false),
         (RealtimeJoinRole::Participant, false),
         (RealtimeJoinRole::Agent, false),
@@ -1014,6 +1035,26 @@ async fn cross_extension_join_acl_enforces_least_privilege() -> TestResult {
         };
         assert_eq!(err.code(), "unauthorized");
     }
+
+    // Defense-in-depth: non-owner extension cannot acquire floor control on another extension's room.
+    let Err(floor_err) = h
+        .manager
+        .handle_control(
+            om_ext_realtime::CONTROL_FLOOR_ACQUIRE,
+            serde_json::to_value(om_ext_realtime::RealtimeFloorAcquireRequest {
+                session_id: sid.clone(),
+                participant_identity: viewer.participant_identity,
+                lease_secs: Some(60),
+                force: false,
+            })?,
+            &foreign,
+            &cancel,
+        )
+        .await
+    else {
+        return Err("non-owner extension floor.acquire must fail".into());
+    };
+    assert_eq!(floor_err.code(), "unauthorized");
     Ok(())
 }
 
@@ -1220,5 +1261,123 @@ fn consumer_helpers_verify_floor_commands_and_datachannel_caps() -> TestResult {
             .map(|e| e.code()),
         Some("invalid_argument")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_open_rejects_zero_max_participants_and_list_dedups_same_ms_and_history()
+-> TestResult {
+    use om_ext_realtime::RealtimeStateBackend as _;
+
+    let h = UnitHarness::new();
+    let owner = Actor::Extension {
+        id: ExtensionId::new("browser")?,
+    };
+    let cancel = CancelToken::new();
+
+    // `max_participants = 0` must be rejected to match JSON Schema `minimum: 1`.
+    let mut bad_open = RealtimeSessionOpenRequest::new(RealtimeSessionKind::Browser).without_join();
+    bad_open.max_participants = Some(0);
+    let Err(err) = h
+        .manager
+        .handle_control(
+            CONTROL_SESSION_OPEN,
+            serde_json::to_value(bad_open)?,
+            &owner,
+            &cancel,
+        )
+        .await
+    else {
+        return Err("max_participants=0 must be rejected".into());
+    };
+    assert_eq!(err.code(), "invalid_argument");
+
+    // Open 4 sessions at the EXACT same clock millisecond to test cursor tie-breaking.
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let open: RealtimeSessionOpenResponse = serde_json::from_value(
+            h.manager
+                .handle_control(
+                    CONTROL_SESSION_OPEN,
+                    serde_json::to_value(
+                        RealtimeSessionOpenRequest::new(RealtimeSessionKind::Browser)
+                            .with_title(format!("SameMs {i}"))
+                            .without_join(),
+                    )?,
+                    &owner,
+                    &cancel,
+                )
+                .await?,
+        )?;
+        ids.push(open.session.session_id);
+    }
+    ids.sort();
+
+    // Paginate 2 per page -> must walk all 4 in ascending `session_id` tie-break order with zero skips/dups.
+    let p1: om_ext_realtime::RealtimeSessionListResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_LIST,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionListRequest {
+                    limit: Some(2),
+                    ..Default::default()
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(p1.total, 4);
+    assert!(p1.has_more);
+    let p2: om_ext_realtime::RealtimeSessionListResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_LIST,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionListRequest {
+                    limit: Some(2),
+                    cursor: p1.next_cursor.clone(),
+                    ..Default::default()
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert!(!p2.has_more);
+    let walked: Vec<String> = p1
+        .sessions
+        .into_iter()
+        .chain(p2.sessions)
+        .map(|s| s.session_id)
+        .collect();
+    assert_eq!(walked, ids);
+
+    // Simulate mid-archival overlap where the same session temporarily exists in both `session:` and `history:`.
+    let dup_sid = &ids[0];
+    let raw = h
+        .state
+        .get(&format!("session:{dup_sid}"))
+        .await?
+        .ok_or("missing session record")?;
+    h.state.set(&format!("history:{dup_sid}"), raw).await?;
+
+    let all: om_ext_realtime::RealtimeSessionListResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_LIST,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionListRequest {
+                    include_closed: true,
+                    ..Default::default()
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(
+        all.total, 4,
+        "list_sessions(include_closed=true) must deduplicate overlapping session:/history: entries"
+    );
+    assert_eq!(all.sessions.len(), 4);
     Ok(())
 }

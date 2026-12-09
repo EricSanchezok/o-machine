@@ -356,10 +356,13 @@ fn apply_floor_acquire(
             input.participant_identity, session.session_id
         )));
     };
-    if !input.caller.is_operator && target.owner_source_id != input.caller.source_id {
+    if !input.caller.is_operator
+        && (session.owner_source_id != input.caller.source_id
+            || target.owner_source_id != input.caller.source_id)
+    {
         return Err(RealtimeError::Unauthorized(format!(
-            "caller '{}' does not own participant '{}'",
-            input.caller.source_id, input.participant_identity
+            "caller '{}' is not authorized to acquire floor for participant '{}' in session '{}'",
+            input.caller.source_id, input.participant_identity, session.session_id
         )));
     }
     if target.role == RealtimeJoinRole::Viewer {

@@ -584,7 +584,11 @@ async fn run_demo(
     };
     let resp = handle.session_open(&req).await.map_err(map_gateway_err)?;
     if json_mode {
-        emit_json(&resp)?;
+        if args.wait {
+            emit_json_line(&resp)?;
+        } else {
+            emit_json(&resp)?;
+        }
     } else {
         println!(
             "{}",
@@ -606,38 +610,8 @@ async fn run_demo(
         );
     }
 
-    let filter = SignalFilter::custom([format!("{}.*", handle.namespace())]);
-    if let Ok(mut stream) = client.connect_signals(filter).await {
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    stream.close().await;
-                    break;
-                }
-                maybe_frame = stream.recv() => {
-                    let Some(Ok(SignalServerFrame::Signal { signal: Signal::Custom(custom) })) = maybe_frame else {
-                        break;
-                    };
-                    if custom.payload.get("session_id").and_then(Value::as_str) != Some(session_id.as_str()) {
-                        continue;
-                    }
-                    if json_mode {
-                        emit_json_line(&custom)?;
-                    } else {
-                        println!(
-                            "{}",
-                            ui::render_signal_event_line(custom.ts_ms, &custom.name, &custom.payload, color)
-                        );
-                    }
-                    if custom.name.ends_with(".session.closed") {
-                        stream.close().await;
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    } else {
-        let _ = tokio::signal::ctrl_c().await;
+    if watch_demo_signals(client, handle.namespace(), &session_id, json_mode, color).await? {
+        return Ok(());
     }
 
     let close_resp = handle
@@ -648,7 +622,7 @@ async fn run_demo(
         .await
         .map_err(map_gateway_err)?;
     if json_mode {
-        emit_json(&close_resp)?;
+        emit_json_line(&close_resp)?;
     } else {
         println!(
             "\n{}",
@@ -656,6 +630,76 @@ async fn run_demo(
         );
     }
     Ok(())
+}
+
+/// Streams demo session signals until either the session closes remotely (returns `Ok(true)`) or
+/// the operator presses Ctrl-C (returns `Ok(false)`).
+async fn watch_demo_signals(
+    client: &OMachineClient,
+    namespace: &str,
+    session_id: &str,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<bool> {
+    let filter = SignalFilter::custom([format!("{namespace}.*")]);
+    let Ok(mut stream) = client.connect_signals(filter).await else {
+        let _ = tokio::signal::ctrl_c().await;
+        return Ok(false);
+    };
+
+    let mut stream_dropped = false;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                stream.close().await;
+                break;
+            }
+            maybe_frame = stream.recv() => {
+                match maybe_frame {
+                    Some(Ok(SignalServerFrame::Signal { signal: Signal::Custom(custom) })) => {
+                        if custom.payload.get("session_id").and_then(Value::as_str) != Some(session_id) {
+                            continue;
+                        }
+                        if json_mode {
+                            emit_json_line(&custom)?;
+                        } else {
+                            println!(
+                                "{}",
+                                ui::render_signal_event_line(custom.ts_ms, &custom.name, &custom.payload, color)
+                            );
+                        }
+                        if custom.name.ends_with(".session.closed") {
+                            stream.close().await;
+                            return Ok(true);
+                        }
+                    }
+                    Some(Ok(SignalServerFrame::Lagged { channel, skipped })) => {
+                        if !json_mode {
+                            eprintln!(
+                                "{} lagged on signal channel '{channel}' (skipped {skipped} events)",
+                                warning_badge("LAGGED", color)
+                            );
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    None | Some(Err(_)) => {
+                        stream_dropped = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if stream_dropped {
+        if !json_mode {
+            eprintln!(
+                "{} signal stream disconnected; keeping demo room open until Ctrl-C...",
+                warning_badge("DISCONNECTED", color)
+            );
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    Ok(false)
 }
 
 async fn run_events(
@@ -792,7 +836,7 @@ async fn run_watch(
             .map_err(map_gateway_err)?;
 
         if json_mode {
-            emit_json(&serde_json::json!({
+            emit_json_line(&serde_json::json!({
                 "status": status,
                 "sessions": sessions.sessions,
                 "total": sessions.total,

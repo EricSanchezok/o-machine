@@ -2594,7 +2594,12 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
 
 /// Minimal in-memory SFU provider double for real dual-extension `oms-ext-realtime` +
 /// `oms-ext-embodied` loopback `GatewayServer` integration verification.
-struct DualExtMockRealtimeProvider;
+#[derive(Default)]
+struct DualExtMockRealtimeProvider {
+    rooms: std::sync::RwLock<
+        std::collections::HashMap<String, om_ext_realtime::provider::ProviderRoomInfo>,
+    >,
+}
 
 #[async_trait::async_trait]
 impl om_ext_realtime::RealtimeProvider for DualExtMockRealtimeProvider {
@@ -2630,37 +2635,62 @@ impl om_ext_realtime::RealtimeProvider for DualExtMockRealtimeProvider {
         spec: &om_ext_realtime::provider::CreateRoomSpec,
         _cancel: &sdk::CancelToken,
     ) -> om_ext_realtime::Result<om_ext_realtime::provider::ProviderRoomInfo> {
-        Ok(om_ext_realtime::provider::ProviderRoomInfo {
+        let info = om_ext_realtime::provider::ProviderRoomInfo {
             sid: format!("RM_{}", spec.name),
             name: spec.name.clone(),
             metadata: spec.metadata.clone(),
             num_participants: 0,
             creation_time: 1_796_738_000,
-        })
+        };
+        self.rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.name.clone(), info.clone());
+        Ok(info)
     }
 
     async fn list_rooms(
         &self,
-        _names: Vec<String>,
+        names: Vec<String>,
         _cancel: &sdk::CancelToken,
     ) -> om_ext_realtime::Result<Vec<om_ext_realtime::provider::ProviderRoomInfo>> {
-        Ok(Vec::new())
+        let guard = self
+            .rooms
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .values()
+            .filter(|r| names.is_empty() || names.contains(&r.name))
+            .cloned()
+            .collect())
     }
 
     async fn delete_room(
         &self,
-        _room: &str,
+        room: &str,
         _cancel: &sdk::CancelToken,
     ) -> om_ext_realtime::Result<()> {
+        self.rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(room);
         Ok(())
     }
 
     async fn update_room_metadata(
         &self,
-        _room: &str,
-        _metadata: &str,
+        room: &str,
+        metadata: &str,
         _cancel: &sdk::CancelToken,
     ) -> om_ext_realtime::Result<()> {
+        if let Some(info) = self
+            .rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(room)
+        {
+            metadata.clone_into(&mut info.metadata);
+        }
         Ok(())
     }
 
@@ -2824,7 +2854,7 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
             as Arc<dyn RealtimeStateBackend>,
         omachine: Some(rt_omachine.clone()),
         machine_id: None,
-        provider_factory: Arc::new(|_| Ok(Arc::new(DualExtMockRealtimeProvider))),
+        provider_factory: Arc::new(|_| Ok(Arc::new(DualExtMockRealtimeProvider::default()))),
         clock: Arc::new(SystemRealtimeClock),
         signal_sink: Arc::new(GatewaySignalSink::new(rt_omachine.clone()))
             as Arc<dyn RealtimeSignalSink>,
@@ -2917,12 +2947,14 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
         SessionState::ReadyIdle
     );
 
-    // 1. Open a browser realtime room and acquire Floor -> `dual_arm` MUST stay unaffected!
+    // 1. Open a browser realtime room (even with spoofed `metadata.body_id`) AND an untargeted
+    //    robot room (no `resource_key`, no `metadata.body_id`) -> `dual_arm` MUST stay unaffected!
     let browser_open = harness
         .admin
         .realtime_session_open(
             &RealtimeSessionOpenRequest::new(RealtimeSessionKind::Browser)
                 .with_resource_key("tab:99")
+                .with_metadata(json!({ "body_id": "dual_arm" }))
                 .with_initial_floor(RealtimeFloorState::AgentOwned)
                 .without_join(),
         )
@@ -2943,6 +2975,32 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
             force: false,
         })
         .await?;
+
+    let untargeted_robot = harness
+        .admin
+        .realtime_session_open(
+            &RealtimeSessionOpenRequest::new(RealtimeSessionKind::Robot)
+                .with_initial_floor(RealtimeFloorState::AgentOwned)
+                .without_join(),
+        )
+        .await?;
+    let untargeted_join = harness
+        .admin
+        .realtime_session_join(&RealtimeSessionJoinRequest::new(
+            &untargeted_robot.session.session_id,
+            RealtimeJoinRole::Controller,
+        ))
+        .await?;
+    let _ = harness
+        .admin
+        .realtime_floor_acquire(&RealtimeFloorAcquireRequest {
+            session_id: untargeted_robot.session.session_id.clone(),
+            participant_identity: untargeted_join.participant_identity.clone(),
+            lease_secs: Some(60),
+            force: false,
+        })
+        .await?;
+
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         harness
@@ -2951,7 +3009,7 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
             .await?
             .state,
         SessionState::ReadyIdle,
-        "browser room Floor acquisition must never pause robot body"
+        "browser room (even with metadata.body_id) and untargeted robot room must fail closed"
     );
 
     // 2. Open a robot teleop realtime room linked via `resource_key = "body:dual_arm"` ->
@@ -3001,6 +3059,46 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
         .await,
         "live realtime.floor.acquire must transition embodied body into PausedByHuman with holder"
     );
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.stops
+                .lock()
+                .await
+                .iter()
+                .any(|s| s.mode == BodyStopMode::SoftPause)
+        })
+        .await,
+        "realtime.floor.acquire takeover must dispatch SoftPause stop command to Body"
+    );
+
+    // 2b. An unrelated `realtime.session.closed` targeting `dual_arm` from a DIFFERENT session_id
+    //     MUST NOT release the active takeover owned by `robot_open.session.session_id`!
+    harness
+        .admin
+        .signals()
+        .emit(&SignalEmitRequest::new(
+            "realtime.session.closed",
+            json!({
+                "session_id": "rt_unrelated_other_room",
+                "room": "om-rt_unrelated_other_room",
+                "kind": "robot",
+                "owner_source_id": "cli:admin",
+                "resource_key": "body:dual_arm",
+                "reason": "closed_by_operator",
+                "closed_at_ms": 1_796_738_000_005_i64
+            }),
+        ))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("dual_arm")
+            .await?
+            .state,
+        SessionState::PausedByHuman,
+        "unrelated realtime.session.closed must not release another room's PausedByHuman hold"
+    );
 
     // 3. Operator closes UI tab -> calls ONLY `realtime.session.leave` (no separate floor.release):
     //    realtime atomically releases Floor & emits `realtime.floor.changed`, returning `dual_arm`
@@ -3025,6 +3123,51 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
         })
         .await,
         "realtime.session.leave auto-releasing floor must return safety-locked body from PausedByHuman to SafetyLocked"
+    );
+
+    // 4. Hardware `EmergencyHold` MUST NEVER be downgraded to `PausedByHuman` by a realtime floor
+    //    acquisition!
+    body.send_event(BodyEvent::Emergency {
+        code: "collision_detected".to_owned(),
+        summary: "joint torque limit".to_owned(),
+        frame_id: None,
+    })
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("dual_arm")
+                .await
+                .is_ok_and(|s| s.state == SessionState::EmergencyHold)
+        })
+        .await
+    );
+    let teleop_join_2 = harness
+        .admin
+        .realtime_session_join(&RealtimeSessionJoinRequest::new(
+            &robot_open.session.session_id,
+            RealtimeJoinRole::Controller,
+        ))
+        .await?;
+    let _ = harness
+        .admin
+        .realtime_floor_acquire(&RealtimeFloorAcquireRequest {
+            session_id: robot_open.session.session_id.clone(),
+            participant_identity: teleop_join_2.participant_identity,
+            lease_secs: Some(60),
+            force: false,
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("dual_arm")
+            .await?
+            .state,
+        SessionState::EmergencyHold,
+        "realtime.floor.acquire must never overwrite hardware EmergencyHold"
     );
 
     rt_shutdown.cancel();

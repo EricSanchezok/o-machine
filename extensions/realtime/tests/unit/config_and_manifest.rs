@@ -249,10 +249,6 @@ fn reflection_schemas_for_all_19_actions_and_5_signals_are_complete() -> TestRes
             sig.name
         );
         for (prop_name, prop_schema) in props {
-            if prop_name == "floor" {
-                assert_eq!(prop_schema["type"], "object");
-                continue;
-            }
             assert!(
                 prop_schema
                     .get("description")

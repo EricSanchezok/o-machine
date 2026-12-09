@@ -571,6 +571,7 @@ pub(crate) fn configured_runtime_config(server_url: &str, api_key: &str) -> Real
 pub(crate) struct UnitHarness {
     pub(crate) manager: Arc<RealtimeManager>,
     pub(crate) provider: Arc<MockRealtimeProvider>,
+    pub(crate) state: Arc<MockStateBackend>,
     pub(crate) clock: Arc<MockClock>,
     pub(crate) signals: Arc<RecordingSignalSink>,
 }
@@ -613,6 +614,7 @@ impl UnitHarness {
         Self {
             manager,
             provider: primary,
+            state,
             clock,
             signals,
         }

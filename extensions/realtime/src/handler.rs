@@ -253,8 +253,8 @@ impl RealtimeManager {
     /// Builds the least-privilege [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     ///
     /// Declares zero LLM tools (`capability_groups = []`), zero hooks, zero skills, strictly
-    /// `SignalTopic::Auth` subscription (zero `TimelineRead`), 4 custom `realtime.*` signals, and
-    /// the 18-action `realtime` Control Plane namespace.
+    /// `SignalTopic::Auth` subscription (zero `TimelineRead`), 5 custom `realtime.*` signals, and
+    /// the 19-action `realtime` Control Plane namespace.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
         ExtensionRegistration::new(source)
@@ -1084,14 +1084,9 @@ impl RealtimeManager {
                             caller.source_id, session.session_id
                         )));
                     }
-                    if matches!(
-                        req.role,
-                        RealtimeJoinRole::Publisher
-                            | RealtimeJoinRole::Participant
-                            | RealtimeJoinRole::Agent
-                    ) {
+                    if req.role != RealtimeJoinRole::Viewer {
                         return Err(RealtimeError::Unauthorized(format!(
-                            "non-owner extension '{}' cannot join session '{}' with role '{}' (only 'viewer' or 'controller' allowed)",
+                            "non-owner extension '{}' cannot join session '{}' with role '{}' (only 'viewer' allowed)",
                             caller.source_id, session.session_id, req.role
                         )));
                     }
@@ -1195,6 +1190,7 @@ impl RealtimeManager {
                         participant_identity,
                         &floor_syncs,
                         floor_released,
+                        now_ms,
                         cancel,
                         ctx,
                     )
@@ -1261,12 +1257,14 @@ impl RealtimeManager {
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_leave_active(
         &self,
         session: &RealtimeSessionRecord,
         participant_identity: &str,
         floor_syncs: &[crate::floor::PendingParticipantSync],
         floor_released: bool,
+        now_ms: i64,
         cancel: &CancelToken,
         ctx: Option<&ExtensionCallContext>,
     ) {
@@ -1275,14 +1273,14 @@ impl RealtimeManager {
             .provider_for_cluster(&session.cluster_fingerprint)
         {
             if let Err(err) = provider
-                .remove_participant(&session.room, participant_identity, None, cancel)
+                .remove_participant(&session.room, participant_identity, Some(now_ms), cancel)
                 .await
             {
-                debug!(
+                warn!(
                     session_id = %session.session_id,
                     participant = %participant_identity,
                     error = %err,
-                    "best-effort SFU disconnect during session.leave failed"
+                    "SFU disconnect/revocation during session.leave failed; relying on revoked_joins fast-guard"
                 );
             }
             if floor_released
@@ -1296,6 +1294,7 @@ impl RealtimeManager {
                 );
             }
         }
+        self.reconciler.activate_revocation_guard();
         if floor_released {
             let payload =
                 serde_json::to_value(FloorTransition::from_session(session, true).to_signal())
@@ -1520,17 +1519,6 @@ impl RealtimeManager {
             .await?;
 
         if changed {
-            if let Ok(provider) = self.require_session_provider(&updated) {
-                let meta_json = build_room_metadata_json(&updated)?;
-                match provider
-                    .update_room_metadata(&updated.room, &meta_json, cancel)
-                    .await
-                {
-                    Ok(()) | Err(RealtimeError::NotFound(_)) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-
             let signal_payload = serde_json::to_value(&RealtimeSessionUpdatedSignal {
                 session_id: updated.session_id.clone(),
                 room: updated.room.clone(),
@@ -1545,6 +1533,19 @@ impl RealtimeManager {
             .unwrap_or_default();
             self.emit_signal(SIGNAL_SESSION_UPDATED, signal_payload, ctx)
                 .await;
+        }
+
+        if (changed || req.metadata.is_some())
+            && let Ok(provider) = self.require_session_provider(&updated)
+        {
+            let meta_json = build_room_metadata_json(&updated)?;
+            match provider
+                .update_room_metadata(&updated.room, &meta_json, cancel)
+                .await
+            {
+                Ok(()) | Err(RealtimeError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
 
         Ok(RealtimeSessionUpdateResponse { session: updated })
@@ -2266,6 +2267,13 @@ fn apply_session_leave_cas(
         let Some(removed) = session.joins.remove(participant_identity) else {
             return Ok(LeaveCasOutcome::AlreadyGone);
         };
+        let guard_until_ms = now_ms.saturating_add(
+            i64::try_from(MAX_TOKEN_TTL_SECS.saturating_mul(1_000)).unwrap_or(i64::MAX),
+        );
+        session.revoked_joins.retain(|_, exp| *exp > now_ms);
+        session
+            .revoked_joins
+            .insert(participant_identity.to_owned(), guard_until_ms);
         let (floor_syncs, floor_released) =
             if session.floor.holder_participant_identity.as_deref() == Some(participant_identity) {
                 reset_floor_to_default(session, now_ms)
@@ -2365,6 +2373,11 @@ fn validate_session_open_request(
         None => cfg.default_session_max_secs,
     };
 
+    if req.max_participants == Some(0) {
+        return Err(RealtimeError::InvalidArgument(
+            "max_participants must be at least 1 (omit for unlimited)".to_owned(),
+        ));
+    }
     if let (Some(min_ms), Some(max_ms)) = (req.min_playout_delay_ms, req.max_playout_delay_ms)
         && min_ms > max_ms
     {
