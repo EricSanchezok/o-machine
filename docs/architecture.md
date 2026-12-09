@@ -33,6 +33,7 @@ o-machine/
 │   ├── mcp/                # First-party hot-pluggable MCP 2025-11-25/2026 adapter extension (package `om-ext-mcp`, `extension.toml` + `oms-ext-mcp` + `om-mcp`, tools + SEP-2640 skills + headless OAuth 2.1, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── workspace/          # First-party hot-pluggable multi-instance workspace execution & binary blob-bridging extension (package `om-ext-workspace`, `extension.toml` + `oms-ext-workspace` + `om-workspace`, 4-tool Bot surface `exec`/`proc`/`pull_blob`/`push_blob`, `SourceId`-derived `<id>.*` Control Plane, Cloud Linux Sidecar Landlock + `oom_score_adj` hardening, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── browser/            # First-party hot-pluggable multi-instance headless Chromium automation extension (package `om-ext-browser`, `extension.toml` + `oms-ext-browser` + `om-browser`, 6-tool Bot surface `open`/`snapshot`/`act`/`download`/`inspect`/`handoff`, `SourceId`-derived `<id>.*` Control Plane, disambiguated `BeforeInfer` `Zone 3A` live tab awareness, HKDF + `XChaCha20-Poly1305` credential vault & state snapshots, supervised `PinchTab` backend behind `BrowserBackend`, zero compile-time coupling to `oms`/`om`/`kernel`)
+│   ├── realtime/           # First-party hot-pluggable real-time WebRTC SFU control broker extension (package `om-ext-realtime`, `extension.toml` + `oms-ext-realtime` + `om-realtime`, zero LLM tools, pure-Rust `livekit-api` behind `RealtimeProvider` with zero `libwebrtc`/OpenSSL, 18 `realtime.*` Control RPCs, 4 `realtime.*` custom signals, CAS `resource_key` & Floor Control lease arbiter, `SignalTopic::Auth` `TokenRevoked` sub-second eviction with `revoke_token_ts`, `machine_id`-scoped reconciler, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
@@ -41,7 +42,7 @@ o-machine/
 │   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Extension Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
-├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`, `Dockerfile.browser`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`, `docker-compose.browser.yml`), `Caddyfile`, `systemd`/`launchd` units, and cloud quickstart guide
+├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`, `Dockerfile.browser`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`, `docker-compose.browser.yml`, `docker-compose.livekit.yml`, `livekit.yaml.example`), `Caddyfile`, `systemd`/`launchd` units, and cloud quickstart guide
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
 └── scripts/                # Deterministic repository governance gates and pure-Node extension packager (`build-extension-bundle.mjs`)
 ```

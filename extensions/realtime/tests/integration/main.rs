@@ -1,0 +1,965 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Real loopback `GatewayServer` (`WS /v1/extension`, `StateStore`, `SignalBus`, `TokenStore`)
+//! integration tests for `om-ext-realtime`:
+//! 1. Manifest least-privilege enforcement (`extension.toml` -> zero LLM tools, zero
+//!    `TimelineRead`, 18 `realtime.*` RPCs in `control.list`, 4 `realtime.*` signals in `signal.list`).
+//! 2. Full typed [`RealtimeControlClient`] roundtrip over real HTTP/WS Gateway including
+//!    cross-extension `ext:browser` session open, operator `Controller` join, Floor Control CAS +
+//!    Room Metadata mirroring, `send_data`, `track.mute`, `dispatch.{create,list,delete}`,
+//!    `participant.kick`, `session.close`, and live `WS /v1/signal` custom broadcast receipt.
+//! 3. Real `token.rotate(grace_secs = 0)` (graceful -> zero eviction) vs real `token.revoke`
+//!    (emergency -> automatic `Signal::TokenRevoked` floor release + SFU `remove_participant`).
+//! 4. Live Docker `livekit/livekit-server` E2E (`live_livekit` module, enabled via
+//!    `OMACHINE_REALTIME_LIVE_TEST=1`).
+
+#![allow(clippy::too_many_lines)]
+
+mod live_livekit;
+
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use gateway::{GatewayServer, ServerConfig};
+use kernel::gateway::TokenPolicy;
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::BlobStore;
+use kernel::telemetry::Usage;
+use kernel::{Kernel, KernelConfig, SystemClock};
+use om_ext_realtime::provider::{
+    CreateRoomSpec, MintTokenSpec, MintedToken, ParticipantUpdateSpec, ProviderFactory,
+    ProviderProbeResult, ProviderRoomInfo, RealtimeProvider,
+};
+use om_ext_realtime::{
+    GatewaySignalSink, GatewayStateBackend, REALTIME_CONTROL_NAMESPACE, RealtimeControlClient as _,
+    RealtimeDataDelivery, RealtimeDispatchCreateRequest, RealtimeDispatchDeleteRequest,
+    RealtimeDispatchListRequest, RealtimeDispatchSummary, RealtimeError,
+    RealtimeFloorAcquireRequest, RealtimeFloorReleaseRequest, RealtimeFloorRenewRequest,
+    RealtimeFloorState, RealtimeJoinRole, RealtimeLiveParticipant, RealtimeLiveTrack,
+    RealtimeManager, RealtimeManagerInit, RealtimeParticipantKickRequest, RealtimeProviderKind,
+    RealtimeRuntimeConfig, RealtimeSessionCloseRequest, RealtimeSessionGetRequest,
+    RealtimeSessionJoinRequest, RealtimeSessionKind, RealtimeSessionListRequest,
+    RealtimeSessionOpenRequest, RealtimeSessionRefreshTokenRequest, RealtimeSessionSendDataRequest,
+    RealtimeSessionStatus, RealtimeSessionUpdateRequest, RealtimeSignalSink, RealtimeStateBackend,
+    RealtimeTrackMuteRequest, Result as RealtimeResult, RevocationRetryPolicy,
+    SIGNAL_FLOOR_CHANGED, SIGNAL_PARTICIPANT_EVICTED, SIGNAL_SESSION_CLOSED, SIGNAL_SESSION_OPENED,
+    SystemRealtimeClock, TOPIC_CONTROL_RELIABLE,
+};
+use proto::event::{AssistantTurn, Part, Source};
+use proto::permissions::{CreateTokenRequest, ExtensionPermissions, RotateTokenRequest};
+use proto::signal::{Signal, SignalFilter};
+use proto::wire::SignalServerFrame;
+use proto::{ExtensionId, ExtensionManifest, PlaneAccess, SourceId};
+use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
+use serde_json::json;
+use storage::StorageBundle;
+use tokio::net::TcpListener;
+use zeroize::Zeroizing;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+struct StubOracle;
+
+#[async_trait]
+impl Oracle for StubOracle {
+    fn model(&self, name: &str) -> Option<ModelSpec> {
+        Some(ModelSpec::fallback(name))
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec::fallback("mock/stub")]
+    }
+
+    async fn infer(
+        &self,
+        _req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        _cancel: &CancelToken,
+        _on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        Ok(InferOutcome {
+            turn: AssistantTurn {
+                parts: vec![Part::text("ok")],
+                calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+            usage: Usage {
+                model: "mock/stub".to_owned(),
+                vendor: "mock".to_owned(),
+                input_tokens: 1,
+                cached_read_tokens: 0,
+                cached_write_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                cost_usd: None,
+                ttft_ms: None,
+                latency_ms: 1,
+            },
+            finish_reason: FinishReason::Stop,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedEviction {
+    pub(crate) room: String,
+    pub(crate) identity: String,
+    pub(crate) revoke_token_ts_ms: i64,
+}
+
+pub(crate) struct RecordingMockProvider {
+    cluster_fp: String,
+    server_url: String,
+    api_url: String,
+    rooms: RwLock<HashMap<String, ProviderRoomInfo>>,
+    dispatches: RwLock<HashMap<String, Vec<RealtimeDispatchSummary>>>,
+    pub(crate) evictions: Mutex<Vec<RecordedEviction>>,
+    pub(crate) sent_packets: Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl RecordingMockProvider {
+    fn new(cfg: &RealtimeRuntimeConfig) -> Self {
+        Self {
+            cluster_fp: cfg.cluster_fingerprint(),
+            server_url: cfg
+                .server_url
+                .clone()
+                .unwrap_or_else(|| "wss://mock.livekit.local".to_owned()),
+            api_url: cfg
+                .effective_api_url()
+                .unwrap_or_else(|| "https://mock.livekit.local".to_owned()),
+            rooms: RwLock::new(HashMap::new()),
+            dispatches: RwLock::new(HashMap::new()),
+            evictions: Mutex::new(Vec::new()),
+            sent_packets: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl RealtimeProvider for RecordingMockProvider {
+    fn provider_kind(&self) -> RealtimeProviderKind {
+        RealtimeProviderKind::Livekit
+    }
+
+    fn cluster_fingerprint(&self) -> &str {
+        &self.cluster_fp
+    }
+
+    fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
+    fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
+    async fn probe(&self, _cancel: &CancelToken) -> RealtimeResult<ProviderProbeResult> {
+        let live_rooms = self
+            .rooms
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        Ok(ProviderProbeResult {
+            live_rooms,
+            latency_ms: 3,
+            clock_skew_ms: Some(15),
+        })
+    }
+
+    async fn create_room(
+        &self,
+        spec: &CreateRoomSpec,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<ProviderRoomInfo> {
+        let info = ProviderRoomInfo {
+            sid: format!("RM_{}", spec.name),
+            name: spec.name.clone(),
+            metadata: spec.metadata.clone(),
+            num_participants: 0,
+            creation_time: 1_760_000_000,
+        };
+        self.rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.name.clone(), info.clone());
+        Ok(info)
+    }
+
+    async fn list_rooms(
+        &self,
+        names: Vec<String>,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<Vec<ProviderRoomInfo>> {
+        let guard = self
+            .rooms
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if names.is_empty() {
+            return Ok(guard.values().cloned().collect());
+        }
+        Ok(names.iter().filter_map(|n| guard.get(n).cloned()).collect())
+    }
+
+    async fn delete_room(&self, room: &str, _cancel: &CancelToken) -> RealtimeResult<()> {
+        self.rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(room);
+        Ok(())
+    }
+
+    async fn update_room_metadata(
+        &self,
+        room: &str,
+        metadata: &str,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<()> {
+        let mut guard = self
+            .rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(r) = guard.get_mut(room) {
+            metadata.clone_into(&mut r.metadata);
+            Ok(())
+        } else {
+            Err(RealtimeError::NotFound(format!("room '{room}' not found")))
+        }
+    }
+
+    async fn list_participants(
+        &self,
+        _room: &str,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<Vec<RealtimeLiveParticipant>> {
+        Ok(Vec::new())
+    }
+
+    async fn update_participant(
+        &self,
+        _room: &str,
+        _identity: &str,
+        _update: &ParticipantUpdateSpec,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<()> {
+        Ok(())
+    }
+
+    async fn remove_participant(
+        &self,
+        room: &str,
+        identity: &str,
+        revoke_token_ts_ms: i64,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<()> {
+        self.evictions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(RecordedEviction {
+                room: room.to_owned(),
+                identity: identity.to_owned(),
+                revoke_token_ts_ms,
+            });
+        Ok(())
+    }
+
+    async fn mute_published_track(
+        &self,
+        _room: &str,
+        _identity: &str,
+        track_sid: &str,
+        muted: bool,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<RealtimeLiveTrack> {
+        Ok(RealtimeLiveTrack {
+            sid: track_sid.to_owned(),
+            name: "screen".to_owned(),
+            kind: "video".to_owned(),
+            source: "screen_share".to_owned(),
+            mime_type: Some("video/h264".to_owned()),
+            muted,
+            width: Some(1280),
+            height: Some(720),
+            simulcast: true,
+        })
+    }
+
+    async fn send_data(
+        &self,
+        room: &str,
+        data: Vec<u8>,
+        _delivery: RealtimeDataDelivery,
+        _topic: Option<String>,
+        _destinations: Vec<String>,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<()> {
+        self.sent_packets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((room.to_owned(), data));
+        Ok(())
+    }
+
+    async fn create_dispatch(
+        &self,
+        room: &str,
+        agent_name: &str,
+        metadata: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<RealtimeDispatchSummary> {
+        let mut guard = self
+            .dispatches
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.entry(room.to_owned()).or_default();
+        let item = RealtimeDispatchSummary {
+            dispatch_id: format!("AD_{}", list.len() + 1),
+            agent_name: agent_name.to_owned(),
+            room: room.to_owned(),
+            metadata: metadata.unwrap_or_default().to_owned(),
+        };
+        list.push(item.clone());
+        Ok(item)
+    }
+
+    async fn list_dispatches(
+        &self,
+        room: &str,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<Vec<RealtimeDispatchSummary>> {
+        let guard = self
+            .dispatches
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get(room).cloned().unwrap_or_default())
+    }
+
+    async fn delete_dispatch(
+        &self,
+        room: &str,
+        dispatch_id: &str,
+        _cancel: &CancelToken,
+    ) -> RealtimeResult<RealtimeDispatchSummary> {
+        let mut guard = self
+            .dispatches
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.entry(room.to_owned()).or_default();
+        let Some(pos) = list.iter().position(|d| d.dispatch_id == dispatch_id) else {
+            return Err(RealtimeError::NotFound(format!(
+                "dispatch '{dispatch_id}' not found"
+            )));
+        };
+        Ok(list.remove(pos))
+    }
+
+    fn mint_join_token(&self, spec: &MintTokenSpec, now_ms: i64) -> RealtimeResult<MintedToken> {
+        let ttl_ms = i64::try_from(spec.ttl_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        Ok(MintedToken {
+            token: format!("mock_jwt_{}_{}", spec.room, spec.participant_identity),
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        })
+    }
+}
+
+pub(crate) struct RealtimeGatewayHarness {
+    pub(crate) kernel: Arc<Kernel>,
+    kernel_task: tokio::task::JoinHandle<()>,
+    pub(crate) endpoint: String,
+    pub(crate) admin: OMachineClient,
+    pub(crate) ext_omachine: OMachineClient,
+    pub(crate) browser_ext: OMachineClient,
+    pub(crate) manager: Arc<RealtimeManager>,
+    pub(crate) mock_provider: Option<Arc<RecordingMockProvider>>,
+    ext_shutdown: CancelToken,
+    ext_task: tokio::task::JoinHandle<()>,
+    server: GatewayServer,
+    server_task: tokio::task::JoinHandle<gateway::Result<()>>,
+}
+
+impl RealtimeGatewayHarness {
+    async fn start_with_mock() -> Result<Self, Box<dyn Error>> {
+        let cfg = RealtimeRuntimeConfig {
+            provider: RealtimeProviderKind::Livekit,
+            server_url: Some("wss://mock-lk.example.com".to_owned()),
+            api_url: None,
+            api_key: Some("API_MOCK".to_owned()),
+            api_secret: Some(Zeroizing::new(
+                "mock_secret_32_bytes_minimum_val".to_owned(),
+            )),
+            ..RealtimeRuntimeConfig::default()
+        };
+        let mock = Arc::new(RecordingMockProvider::new(&cfg));
+        let mock_clone = Arc::clone(&mock);
+        let factory: ProviderFactory =
+            Arc::new(move |_| Ok(Arc::clone(&mock_clone) as Arc<dyn RealtimeProvider>));
+        Self::start_inner(cfg, factory, Some(mock)).await
+    }
+
+    pub(crate) async fn start_with_real_provider(
+        cfg: RealtimeRuntimeConfig,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::start_inner(
+            cfg,
+            om_ext_realtime::provider::default_provider_factory(),
+            None,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        fallback_config: RealtimeRuntimeConfig,
+        provider_factory: ProviderFactory,
+        mock_provider: Option<Arc<RecordingMockProvider>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
+        manifest.validate()?;
+        let ext_perms = manifest.to_permissions();
+        let ext_source = manifest.extension.id.source_id();
+
+        let bundle = StorageBundle::in_memory();
+        let kernel = Arc::new(Kernel::with_clock(
+            KernelConfig::default(),
+            SystemClock::shared(),
+            bundle.into_kernel_deps(Arc::new(StubOracle)),
+        ));
+        let _ = kernel
+            .gateway()
+            .init_ephemeral_identity(Some("Realtime E2E".to_owned()), None, Vec::new())
+            .await?;
+
+        let admin_token = "tok_admin_rt_e2e";
+        kernel
+            .gateway()
+            .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
+
+        let ext_token = "tok_ext_rt_e2e";
+        kernel.gateway().set_memory_token(
+            ext_token,
+            TokenPolicy {
+                source_id: ext_source.clone(),
+                label: Some("realtime-extension".to_owned()),
+                planes: PlaneAccess {
+                    data: false,
+                    control: true,
+                    extension: true,
+                },
+                extension: Some(ext_perms),
+            },
+        )?;
+
+        // Peer extension `ext:browser` authorized to invoke `realtime.*` Control Plane RPCs.
+        let browser_id = ExtensionId::new("browser")?;
+        let browser_perms = ExtensionPermissions {
+            extension_id: browser_id.clone(),
+            upcalls: std::collections::BTreeSet::new(),
+            syscalls: std::collections::BTreeSet::new(),
+            hook_points: std::collections::BTreeSet::new(),
+            control_provide: std::collections::BTreeSet::new(),
+            control_call: std::collections::BTreeSet::from(["realtime.*".to_owned()]),
+            signal_emit: std::collections::BTreeSet::new(),
+            inference_models: std::collections::BTreeSet::new(),
+        };
+        let browser_token = "tok_ext_browser_e2e";
+        kernel.gateway().set_memory_token(
+            browser_token,
+            TokenPolicy {
+                source_id: browser_id.source_id(),
+                label: Some("browser-extension".to_owned()),
+                planes: PlaneAccess {
+                    data: false,
+                    control: true,
+                    extension: true,
+                },
+                extension: Some(browser_perms),
+            },
+        )?;
+
+        let kernel_runner = Arc::clone(&kernel);
+        let kernel_task = tokio::spawn(async move {
+            let _ = kernel_runner.run().await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+        let server_handle = server.clone();
+        let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+        let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
+        let ext_omachine = OMachineClient::new(ClientConfig::new(&endpoint, ext_token))?;
+        let browser_ext = OMachineClient::new(ClientConfig::new(&endpoint, browser_token))?;
+
+        let manager = Arc::new(RealtimeManager::new(RealtimeManagerInit {
+            state: Arc::new(GatewayStateBackend::new(ext_omachine.clone()))
+                as Arc<dyn RealtimeStateBackend>,
+            omachine: Some(ext_omachine.clone()),
+            machine_id: None,
+            provider_factory,
+            clock: Arc::new(SystemRealtimeClock),
+            signal_sink: Arc::new(GatewaySignalSink::new(ext_omachine.clone()))
+                as Arc<dyn RealtimeSignalSink>,
+            fallback_config,
+            revocation_retry_policy: RevocationRetryPolicy {
+                backoffs: vec![Duration::from_millis(10), Duration::from_millis(20)],
+            },
+        }));
+
+        let registration =
+            RealtimeManager::registration(Source::new(ext_source.clone(), "extension"));
+        let ext_client = ExtensionClient::connect(ext_omachine.clone(), registration);
+        let ext_shutdown = CancelToken::new();
+        let shutdown_bg = ext_shutdown.clone();
+        let mgr_bg = Arc::clone(&manager);
+        let ext_task = tokio::spawn(async move {
+            ext_client.run(mgr_bg, shutdown_bg).await;
+        });
+
+        for _ in 0..400 {
+            if manager.registered_epoch() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            manager.registered_epoch() > 0,
+            "oms-ext-realtime failed to register with loopback GatewayServer"
+        );
+
+        Ok(Self {
+            kernel,
+            kernel_task,
+            endpoint,
+            admin,
+            ext_omachine,
+            browser_ext,
+            manager,
+            mock_provider,
+            ext_shutdown,
+            ext_task,
+            server,
+            server_task,
+        })
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.ext_shutdown.cancel();
+        let _ = self.ext_task.await;
+        self.manager.shutdown().await;
+        self.server.shutdown();
+        let _ = self.server_task.await;
+        self.kernel.shutdown();
+        let _ = self.kernel_task.await;
+    }
+}
+
+#[tokio::test]
+async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> TestResult {
+    let h = RealtimeGatewayHarness::start_with_mock().await?;
+
+    // 1. Verify least-privilege manifest enforcement: `ext:realtime` has ZERO `TimelineRead`!
+    let forbidden_timeline = h
+        .ext_omachine
+        .control_ok("timeline.events", json!({ "limit": 5 }))
+        .await;
+    assert!(
+        forbidden_timeline.is_err(),
+        "realtime extension must be denied timeline.events (zero TimelineRead)"
+    );
+
+    // 2. Verify `control.list` exposes `realtime` namespace with all 18 actions, and `signal.list`
+    //    exposes all 4 `realtime.*` custom signals.
+    let control_list = h.admin.control_ok("control.list", json!({})).await?;
+    let services = control_list["services"]
+        .as_array()
+        .ok_or("services array missing")?;
+    let rt_svc = services
+        .iter()
+        .find(|s| s["namespace"] == REALTIME_CONTROL_NAMESPACE)
+        .ok_or("realtime control namespace missing")?;
+    assert_eq!(
+        rt_svc["actions"]
+            .as_array()
+            .ok_or("actions array missing")?
+            .len(),
+        18
+    );
+
+    let signal_list = h.admin.signals().list().await?;
+    for expected in [
+        SIGNAL_SESSION_OPENED,
+        SIGNAL_SESSION_CLOSED,
+        SIGNAL_FLOOR_CHANGED,
+        SIGNAL_PARTICIPANT_EVICTED,
+    ] {
+        assert!(
+            signal_list.iter().any(|s| s.name == expected),
+            "missing declared signal '{expected}' in signal.list"
+        );
+    }
+
+    // 3. Subscribe on real `WS /v1/signal` for `realtime.*` custom broadcasts.
+    let mut sig_sub = h
+        .admin
+        .connect_signals(SignalFilter::custom(["realtime.*"]))
+        .await?;
+
+    // 4. `realtime.status` and `realtime.test_config`.
+    let status = h.admin.realtime_status().await?;
+    assert!(status.configured);
+    assert!(status.machine_id.is_some());
+    let probe = h.admin.realtime_test_config().await?;
+    assert!(probe.ok);
+
+    // 5. Cross-extension `ext:browser` opens a Browser Live View session (`AgentOwned` default floor).
+    let opened = h
+        .browser_ext
+        .realtime_session_open(&RealtimeSessionOpenRequest {
+            kind: RealtimeSessionKind::Browser,
+            title: Some("Stripe Checkout".to_owned()),
+            resource_key: Some("tab:99".to_owned()),
+            initial_floor: Some(RealtimeFloorState::AgentOwned),
+            ..Default::default()
+        })
+        .await?;
+    assert!(!opened.reused);
+    assert_eq!(opened.session.owner_source_id.as_str(), "ext:browser");
+    let sid = opened.session.session_id.clone();
+
+    // 6. Operator joins as `Controller`, refreshes token, acquires/renews/releases Floor Control.
+    let offer = h
+        .admin
+        .realtime_session_join(&RealtimeSessionJoinRequest {
+            session_id: sid.clone(),
+            role: RealtimeJoinRole::Controller,
+            display_name: Some("Admin Desktop".to_owned()),
+            allowed_sources: Vec::new(),
+            ttl_secs: Some(90),
+            attributes: BTreeMap::new(),
+            hidden: false,
+        })
+        .await?;
+    let refreshed = h
+        .admin
+        .realtime_session_refresh_token(&RealtimeSessionRefreshTokenRequest {
+            session_id: sid.clone(),
+            participant_identity: offer.participant_identity.clone(),
+            ttl_secs: Some(60),
+        })
+        .await?;
+    assert_eq!(refreshed.participant_identity, offer.participant_identity);
+
+    let acquired = h
+        .admin
+        .realtime_floor_acquire(&RealtimeFloorAcquireRequest {
+            session_id: sid.clone(),
+            participant_identity: offer.participant_identity.clone(),
+            lease_secs: Some(60),
+            force: false,
+        })
+        .await?;
+    assert_eq!(acquired.floor.state, RealtimeFloorState::HumanOwned);
+    assert_eq!(acquired.floor.lease_epoch, 2);
+
+    let renewed = h
+        .admin
+        .realtime_floor_renew(&RealtimeFloorRenewRequest {
+            session_id: sid.clone(),
+            lease_epoch: 2,
+            lease_secs: Some(120),
+        })
+        .await?;
+    assert_eq!(renewed.floor.lease_epoch, 2);
+
+    let released = h
+        .admin
+        .realtime_floor_release(&RealtimeFloorReleaseRequest {
+            session_id: sid.clone(),
+            lease_epoch: Some(2),
+        })
+        .await?;
+    assert_eq!(released.floor.state, RealtimeFloorState::AgentOwned);
+    assert_eq!(released.floor.lease_epoch, 3);
+
+    // 7. `session.list`, `session.get(include_live)`, `session.update`, `session.send_data`,
+    //    `track.mute`, `dispatch.{create,list,delete}`, `participant.kick`, `session.close`.
+    let listed = h
+        .admin
+        .realtime_session_list(&RealtimeSessionListRequest {
+            kind: Some(RealtimeSessionKind::Browser),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(listed.sessions.len(), 1);
+
+    let got = h
+        .admin
+        .realtime_session_get(&RealtimeSessionGetRequest {
+            session_id: sid.clone(),
+            include_live: true,
+        })
+        .await?;
+    assert!(got.live_participants.is_some());
+
+    let updated = h
+        .browser_ext
+        .realtime_session_update(&RealtimeSessionUpdateRequest {
+            session_id: sid.clone(),
+            title: Some("Stripe 3DS".to_owned()),
+            tracks: None,
+            metadata: Some(json!({ "step": "3ds" })),
+        })
+        .await?;
+    assert_eq!(updated.session.title.as_deref(), Some("Stripe 3DS"));
+
+    let sent = h
+        .admin
+        .realtime_session_send_data(&RealtimeSessionSendDataRequest {
+            session_id: sid.clone(),
+            delivery: RealtimeDataDelivery::Reliable,
+            topic: TOPIC_CONTROL_RELIABLE.to_owned(),
+            payload: json!({ "kind": "hud.banner", "text": "Taking over" }),
+            destination_identities: Vec::new(),
+        })
+        .await?;
+    assert!(sent.bytes_sent > 0);
+
+    let muted = h
+        .admin
+        .realtime_track_mute(&RealtimeTrackMuteRequest {
+            session_id: sid.clone(),
+            participant_identity: offer.participant_identity.clone(),
+            track_sid: "TR_screen_1".to_owned(),
+            muted: true,
+        })
+        .await?;
+    assert!(muted.track.muted);
+
+    let disp = h
+        .admin
+        .realtime_dispatch_create(&RealtimeDispatchCreateRequest {
+            session_id: sid.clone(),
+            agent_name: "helper-agent".to_owned(),
+            metadata: Some("{}".to_owned()),
+        })
+        .await?;
+    let disp_list = h
+        .admin
+        .realtime_dispatch_list(&RealtimeDispatchListRequest {
+            session_id: sid.clone(),
+        })
+        .await?;
+    assert_eq!(disp_list.dispatches.len(), 1);
+    let _ = h
+        .admin
+        .realtime_dispatch_delete(&RealtimeDispatchDeleteRequest {
+            session_id: sid.clone(),
+            dispatch_id: disp.dispatch.dispatch_id,
+        })
+        .await?;
+
+    let kicked = h
+        .admin
+        .realtime_participant_kick(&RealtimeParticipantKickRequest {
+            session_id: sid.clone(),
+            participant_identity: Some(offer.participant_identity.clone()),
+            source_id: None,
+            reason: Some("done".to_owned()),
+        })
+        .await?;
+    assert_eq!(kicked.evicted_identities, vec![offer.participant_identity]);
+
+    let closed = h
+        .browser_ext
+        .realtime_session_close(&RealtimeSessionCloseRequest {
+            session_id: sid,
+            reason: Some("checkout_done".to_owned()),
+        })
+        .await?;
+    assert!(closed.closed_now);
+    assert_eq!(closed.session.status, RealtimeSessionStatus::Closed);
+
+    // 8. Verify all 4 custom signals arrived over live `WS /v1/signal`.
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && seen.len() < 5 {
+        match tokio::time::timeout(Duration::from_millis(200), sig_sub.recv()).await {
+            Ok(Some(Ok(SignalServerFrame::Signal {
+                signal: Signal::Custom(custom),
+            }))) => {
+                seen.push(custom.name);
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        seen.iter().any(|n| n == SIGNAL_SESSION_OPENED),
+        "seen: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|n| n == SIGNAL_FLOOR_CHANGED),
+        "seen: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|n| n == SIGNAL_PARTICIPANT_EVICTED),
+        "seen: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|n| n == SIGNAL_SESSION_CLOSED),
+        "seen: {seen:?}"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatically() -> TestResult
+{
+    let h = RealtimeGatewayHarness::start_with_mock().await?;
+    let mock = h
+        .mock_provider
+        .as_ref()
+        .ok_or("mock provider missing")?
+        .clone();
+
+    // 1. Mint a persisted bearer token for `cli:phone` via real `token.create`.
+    let phone_source = SourceId::new("cli:phone")?;
+    let created = h
+        .admin
+        .tokens()
+        .create(&CreateTokenRequest {
+            source_id: phone_source.clone(),
+            planes: PlaneAccess::full(),
+            label: Some("Test Phone".to_owned()),
+            ttl_secs: None,
+            extension: None,
+        })
+        .await?;
+    let phone_client = OMachineClient::new(ClientConfig::new(&h.endpoint, &created.token))?;
+
+    // 2. Open a session and have `cli:phone` join in 2 windows and acquire Floor Control.
+    let opened = h
+        .browser_ext
+        .realtime_session_open(&RealtimeSessionOpenRequest {
+            kind: RealtimeSessionKind::Browser,
+            initial_floor: Some(RealtimeFloorState::AgentOwned),
+            ..Default::default()
+        })
+        .await?;
+    let sid = opened.session.session_id.clone();
+
+    let w1 = phone_client
+        .realtime_session_join(&RealtimeSessionJoinRequest {
+            session_id: sid.clone(),
+            role: RealtimeJoinRole::Controller,
+            display_name: Some("Phone Window 1".to_owned()),
+            allowed_sources: Vec::new(),
+            ttl_secs: None,
+            attributes: BTreeMap::new(),
+            hidden: false,
+        })
+        .await?;
+    let w2 = phone_client
+        .realtime_session_join(&RealtimeSessionJoinRequest {
+            session_id: sid.clone(),
+            role: RealtimeJoinRole::Viewer,
+            display_name: Some("Phone Window 2".to_owned()),
+            allowed_sources: Vec::new(),
+            ttl_secs: None,
+            attributes: BTreeMap::new(),
+            hidden: false,
+        })
+        .await?;
+
+    let _ = phone_client
+        .realtime_floor_acquire(&RealtimeFloorAcquireRequest {
+            session_id: sid.clone(),
+            participant_identity: w1.participant_identity.clone(),
+            lease_secs: Some(120),
+            force: false,
+        })
+        .await?;
+
+    // 3. Rotate `cli:phone`'s token via real `token.rotate(grace_secs = 0)` -> emits
+    //    `Signal::TokenRevoked { reason: Rotated, has_other_active_tokens: true }`.
+    //    `oms-ext-realtime` MUST NOT evict the live WebRTC joins!
+    let rotated = h
+        .admin
+        .tokens()
+        .rotate(&RotateTokenRequest {
+            id: Some(created.summary.id.clone()),
+            ttl_secs: None,
+            grace_secs: Some(0),
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        mock.evictions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "graceful token.rotate must NOT evict live participants"
+    );
+
+    // 4. Now revoke the active token via real `token.revoke` -> emits
+    //    `Signal::TokenRevoked { reason: Revoked }` -> automatic floor release + eviction of BOTH windows!
+    let revoked = h.admin.tokens().revoke(&rotated.summary.id).await?;
+    assert!(revoked);
+
+    for _ in 0..200 {
+        let count = mock
+            .evictions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        if count >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let evictions = mock
+        .evictions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        evictions.len(),
+        2,
+        "expected both windows evicted: {evictions:?}"
+    );
+    assert!(
+        evictions
+            .iter()
+            .all(|e| e.room == opened.session.room && e.revoke_token_ts_ms > 0)
+    );
+    assert!(
+        evictions
+            .iter()
+            .any(|e| e.identity == w1.participant_identity)
+    );
+    assert!(
+        evictions
+            .iter()
+            .any(|e| e.identity == w2.participant_identity)
+    );
+
+    // Floor must have automatically reverted to `AgentOwned`.
+    let after = h
+        .admin
+        .realtime_session_get(&RealtimeSessionGetRequest {
+            session_id: sid,
+            include_live: false,
+        })
+        .await?;
+    assert_eq!(after.session.floor.state, RealtimeFloorState::AgentOwned);
+
+    h.shutdown().await;
+    Ok(())
+}
