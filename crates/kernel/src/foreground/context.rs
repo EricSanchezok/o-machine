@@ -6,35 +6,26 @@
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
 use proto::event::{Event, EventKind, Part, Source};
-use proto::skill::SkillSummary;
 use serde_json::json;
 
 use crate::cancel::CancelToken;
-use crate::capability::GroupClaim;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::foreground::compactor::ForegroundCompaction;
+use crate::foreground::prompt::compose_foreground_system;
 use crate::hook::{Actor, BeforeInferParams, HookRegistry, empty_bot_labels, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    StaticSlot, advance_cold_media_watermark, align_context_items, append_static_slots,
-    archived_summary_event, prune_event_media,
+    TurnSurface, advance_cold_media_watermark, align_context_items, archived_summary_event,
+    prune_event_media,
 };
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
 
-/// Compile-time neutral core protocol anchored in `Foreground Zone 0A`.
-pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str =
-    include_str!("../../prompts/foreground_kernel_protocol.md").trim_ascii();
-
 /// Input bundle for [`build_foreground_context`].
 pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) model: &'a ModelSpec,
-    pub(crate) bot_claims: &'a [GroupClaim],
-    pub(crate) skills: &'a [SkillSummary],
-    pub(crate) model_routes: &'a [(String, Option<ModelSpec>)],
-    pub(crate) static_slots: &'a [StaticSlot],
-    pub(crate) max_static_bytes: usize,
+    pub(crate) surface: &'a TurnSurface,
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
     pub(crate) media_pruned_through_id: u64,
     pub(crate) media_cache_ttl_ms: i64,
@@ -71,24 +62,12 @@ pub(crate) struct ForegroundItemsProjection<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// Projects Foreground's 4-zone, 7-slot [`Context`] and returns the updated monotonic
-/// `media_pruned_through_id` watermark.
+/// Projects Foreground's 4-zone [`Context`] from `params.surface` and returns the updated
+/// monotonic `media_pruned_through_id` watermark.
 pub(crate) async fn build_foreground_context(
     params: ForegroundContextBuild<'_>,
 ) -> Result<(Context, u64)> {
-    let fg_slots: Vec<StaticSlot> = params
-        .static_slots
-        .iter()
-        .filter(|slot| slot.exposure.allows_foreground())
-        .cloned()
-        .collect();
-    let system = build_foreground_system_zone(
-        params.bot_claims,
-        params.skills,
-        params.model_routes,
-        &fg_slots,
-        params.max_static_bytes,
-    );
+    let system = compose_foreground_system(params.surface);
 
     let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
     let uncompacted =
@@ -173,10 +152,41 @@ pub(crate) async fn project_foreground_items(
         });
     }
 
+    let bots_view: Vec<serde_json::Value> = params
+        .bots_roster
+        .iter()
+        .map(|bot| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_owned(), json!(bot.id));
+            if let Some(owner) = &bot.owner {
+                obj.insert("owner".to_owned(), json!(owner));
+            }
+            obj.insert("name".to_owned(), json!(bot.name));
+            obj.insert("role".to_owned(), json!(bot.role));
+            if let Some(model) = &bot.model {
+                obj.insert("model".to_owned(), json!(model));
+            }
+            if let Some(effort) = bot.reasoning_effort {
+                obj.insert("reasoning_effort".to_owned(), json!(effort));
+            }
+            if !bot.labels.is_empty() {
+                obj.insert("labels".to_owned(), json!(bot.labels));
+            }
+            obj.insert("status".to_owned(), json!(bot.status));
+            if let Some(note) = &bot.status_note {
+                obj.insert("status_note".to_owned(), json!(note));
+            }
+            obj.insert(
+                "updated_at_utc".to_owned(),
+                json!(proto::time::format_utc_rfc3339(bot.updated_at)),
+            );
+            serde_json::Value::Object(obj)
+        })
+        .collect();
     let snapshot_json = json!({
-        "now_ms": params.now_ms,
+        "now_utc": proto::time::format_utc_rfc3339_with_weekday(params.now_ms),
         "active_sources": params.active_sources,
-        "bots": params.bots_roster,
+        "bots": bots_view,
     });
     items.push(EventKind::User {
         parts: vec![Part::text(format!(
@@ -193,65 +203,6 @@ pub(crate) async fn project_foreground_items(
 
     align_context_items(&mut items);
     items
-}
-
-fn build_foreground_system_zone(
-    bot_claims: &[GroupClaim],
-    skills: &[SkillSummary],
-    model_routes: &[(String, Option<ModelSpec>)],
-    static_slots: &[StaticSlot],
-    max_static_bytes: usize,
-) -> Vec<Part> {
-    let mut system = vec![Part::text(FOREGROUND_KERNEL_PROTOCOL)];
-
-    if !bot_claims.is_empty() {
-        let mut claims_block = String::from("# Delegatable Bot Capability Groups");
-        for item in bot_claims {
-            claims_block.push_str("\n- ");
-            claims_block.push_str(&item.group);
-            claims_block.push_str(": ");
-            claims_block.push_str(&item.claim);
-        }
-        system.push(Part::text(claims_block));
-    }
-
-    if !skills.is_empty() {
-        let mut skills_block = String::from("# Delegatable Bot Skills");
-        for item in skills {
-            skills_block.push_str("\n- ");
-            skills_block.push_str(&item.name);
-            skills_block.push_str(": ");
-            skills_block.push_str(&item.description);
-        }
-        system.push(Part::text(skills_block));
-    }
-
-    if !model_routes.is_empty() {
-        let mut routes_block = String::from("# Available Bot Model Routes");
-        for (alias, spec) in model_routes {
-            routes_block.push_str("\n- ");
-            routes_block.push_str(alias);
-            if let Some(s) = spec {
-                let reasoning = match s.supports_reasoning {
-                    Some(true) => "yes",
-                    Some(false) => "no",
-                    None => "unknown",
-                };
-                routes_block.push_str(": ");
-                routes_block.push_str(&s.vendor);
-                routes_block.push('/');
-                routes_block.push_str(&s.id);
-                routes_block.push_str(" (reasoning: ");
-                routes_block.push_str(reasoning);
-                routes_block.push(')');
-            }
-        }
-        system.push(Part::text(routes_block));
-    }
-
-    append_static_slots(&mut system, static_slots, max_static_bytes);
-
-    system
 }
 
 fn project_foreground_event(ev: Event, media_pruned_through_id: u64) -> EventKind {

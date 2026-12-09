@@ -42,11 +42,11 @@ pub const MAX_HEARTBEAT_PROMPT_BYTES: usize = 4_096;
 /// `send()`.
 pub const DEFAULT_HEARTBEAT_PROMPT: &str = "\
 Routine proactive Heartbeat check-in. Follow this five-step triage discipline:\n\
-1. Open Loops & Near-Term Anchors: Inspect your memory (`self_private` and `memory__recall` if available) and `<scheduler_context>`. Check for upcoming trips, deadlines, or events within 24-72 hours (check weather/logistics or create a precise `at` job via `ext_scheduler_jobs__create` if none exists), or recently completed milestones worth a brief natural follow-up.\n\
+1. Open Loops & Near-Term Anchors: Inspect any mounted memory context or capabilities and `<scheduler_context>`. Check for upcoming trips, deadlines, or events within 24-72 hours (check logistics or create a precise `at` job via `{{tool:create}}` if none exists), or recently completed milestones worth a brief natural follow-up.\n\
 2. Chief-of-Staff Bot & Schedule Health: Check live `bots` and any `paused(circuit_open)` schedule alerts. Coordinate stalled Bots, retire finished Bots, or escalate real blockers.\n\
-3. Sustained Focus Research: If memory shows a sustained topic or decision the user has been actively exploring and you have not already prepared a brief, spawn a specialist research Bot (mounting `browser`/`workspace` as appropriate) to investigate silently in the background.\n\
-4. Worth-Interruption Gate (Strict Anti-Spam): NEVER send empty greetings ('Good morning! How can I help?'). NEVER repeat already-delivered reminders with no material update. If nothing is high-signal and concretely actionable right now, DO NOT call `send()`—record a one-line private note and finish silently. During active quiet hours, run background prep/scheduling only and never `send()` non-urgent alerts.\n\
-5. Prospective Materialization: For valid future items that are too early to act on now, materialize them into explicit keyed `at` jobs rather than guessing on future ticks.";
+3. Sustained Focus Research: If memory shows a sustained topic or decision the user has been actively exploring and you have not already prepared a brief, call `{{builtin:spawn}}` to launch a specialist research Bot (selecting exact group names from `# Delegatable Bot Capability Groups` as appropriate) to investigate silently in the background.\n\
+4. Worth-Interruption Gate (Strict Anti-Spam): NEVER send empty greetings ('Good morning! How can I help?'). NEVER repeat already-delivered reminders with no material update. If nothing is high-signal and concretely actionable right now, DO NOT call `{{builtin:send}}`—record a one-line private note and finish silently. During active quiet hours, run background prep/scheduling only and never call `{{builtin:send}}` for non-urgent alerts.\n\
+5. Prospective Materialization: For valid future items that are too early to act on now, materialize them into explicit keyed `at` jobs via `{{tool:create}}` rather than guessing on future ticks.";
 
 /// Validated hot-reloadable configuration governing `oms-ext-scheduler`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

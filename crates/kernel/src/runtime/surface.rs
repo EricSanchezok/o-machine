@@ -1,0 +1,125 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Single-snapshot static [`TurnSurface`] resolved once at the start of every Foreground or `Bot`
+//! turn to drive both `Context.system` composition and `TurnDeps.capability_specs`.
+
+use std::sync::Arc;
+
+use proto::capability::{CapabilitySpec, GroupClaim, GroupInstructions, decode_capability_name};
+use proto::policy::BotPolicy;
+use proto::runtime::StaticSlot;
+use proto::skill::SkillSummary;
+
+use crate::capability::CapabilityRegistry;
+use crate::oracle::{ModelSpec, Oracle};
+use crate::runtime::LiveConfigSnapshot;
+use crate::skill::SkillRegistry;
+
+/// Complete static turn surface snapshotted once before building `Context` and `TurnDeps`.
+///
+/// Guarantees that the actor's static system prompt (`Context.system`) and callable declaration
+/// list (`InferRequest.capabilities`) are always derived from the exact same point-in-time view of
+/// mounted capabilities, skills, and static prompt slots.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnSurface {
+    /// Sorted encoded capability specifications mounted for this actor (`TurnDeps.capability_specs`).
+    pub(crate) capabilities: Arc<[CapabilitySpec]>,
+    /// Sorted group instructions for every group with >= 1 mounted capability on this actor.
+    pub(crate) group_instructions: Arc<[GroupInstructions]>,
+    /// Foreground-only: Bot-delegatable capability group claims (empty for Bots).
+    pub(crate) bot_claims: Arc<[GroupClaim]>,
+    /// Sorted skill summaries visible to this actor.
+    pub(crate) skills: Vec<SkillSummary>,
+    /// Foreground-only: configured failover model route aliases and primary specs (empty for Bots).
+    pub(crate) model_routes: Vec<(String, Option<ModelSpec>)>,
+    /// Exposure- and policy-filtered static prompt slots for this actor.
+    pub(crate) static_slots: Vec<StaticSlot>,
+    /// Maximum aggregate UTF-8 byte budget for static prompt slots.
+    pub(crate) max_static_bytes: usize,
+}
+
+impl TurnSurface {
+    /// Captures Foreground's complete static turn surface in one pass.
+    #[must_use]
+    pub(crate) fn for_foreground(
+        capabilities: &CapabilityRegistry,
+        skills: &SkillRegistry,
+        oracle: &dyn Oracle,
+        cfg: &LiveConfigSnapshot,
+    ) -> Self {
+        let cap_surface = capabilities.foreground_surface();
+        let model_routes = oracle
+            .route_aliases()
+            .into_iter()
+            .map(|alias| {
+                let spec = oracle.model(&alias);
+                (alias, spec)
+            })
+            .collect();
+        let static_slots = cfg
+            .static_slots
+            .iter()
+            .filter(|slot| slot.exposure.allows_foreground())
+            .cloned()
+            .collect();
+        Self {
+            capabilities: cap_surface.capabilities,
+            group_instructions: cap_surface.group_instructions,
+            bot_claims: cap_surface.bot_claims,
+            skills: skills.list_summaries().to_vec(),
+            model_routes,
+            static_slots,
+            max_static_bytes: cfg.max_static_slot_bytes,
+        }
+    }
+
+    /// Captures a specialist `Bot`'s policy-filtered static turn surface in one pass.
+    #[must_use]
+    pub(crate) fn for_bot(
+        policy: &BotPolicy,
+        capabilities: &CapabilityRegistry,
+        skills: &SkillRegistry,
+        cfg: &LiveConfigSnapshot,
+    ) -> Self {
+        let cap_surface = capabilities.bot_surface_for(policy);
+        let unrestricted_slots = policy.is_unrestricted_static_slots();
+        let static_slots = cfg
+            .static_slots
+            .iter()
+            .filter(|slot| {
+                slot.exposure.allows_bot()
+                    && (unrestricted_slots || policy.allows_static_slot(&slot.slot_id))
+            })
+            .cloned()
+            .collect();
+        Self {
+            capabilities: cap_surface.capabilities,
+            group_instructions: cap_surface.group_instructions,
+            bot_claims: cap_surface.bot_claims,
+            skills: skills.summaries_for_policy(Some(policy)),
+            model_routes: Vec::new(),
+            static_slots,
+            max_static_bytes: cfg.max_static_slot_bytes,
+        }
+    }
+
+    /// Returns `true` when `encoded_name` is mounted in `self.capabilities` (`O(log N)`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_capability(&self, encoded_name: &str) -> bool {
+        self.capabilities
+            .binary_search_by(|spec| spec.name.as_str().cmp(encoded_name))
+            .is_ok()
+    }
+
+    /// Returns `true` when at least one capability belonging to `group` is mounted directly on
+    /// this actor.
+    #[must_use]
+    pub(crate) fn has_group(&self, group: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|spec| decode_capability_name(&spec.name).0 == group)
+    }
+}

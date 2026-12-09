@@ -186,8 +186,14 @@ pub(crate) fn validate_model_and_effort(
         ));
     }
     let Some(spec) = oracle.model(trimmed) else {
+        let routes = oracle.route_aliases();
+        let hint = if routes.is_empty() {
+            String::new()
+        } else {
+            format!(" (available routes: {})", routes.join(", "))
+        };
         return Err(KernelError::InvalidArgument(format!(
-            "model or route '{trimmed}' is not configured on Oracle"
+            "model or route '{trimmed}' is not configured{hint}"
         )));
     };
     if let Some(level) = effort

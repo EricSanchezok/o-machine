@@ -1071,3 +1071,99 @@ fn workspace_control_client_validates_namespace() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn workspace_capability_groups_link_cleanly_across_multi_instance_sources() -> TestResult {
+    use om_ext_workspace::{
+        TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    };
+    use proto::SourceId;
+    use proto::capability::{
+        encode_remote_capability_name, link_capability_template, link_schema_descriptions,
+        namespace_remote_group,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("demo");
+    std::fs::create_dir_all(&ws)?;
+    let manager = WorkspaceManager::new(WorkspaceConfig {
+        mounts: vec![WorkspaceMount::new("ws", &ws, None)?],
+        spool_dir: tmp.path().join("spools"),
+        skills_dir: None,
+        omachine: None,
+        allow_skill_write: true,
+        child_env: BTreeMap::new(),
+        mirror_profile: MirrorProfile::Global,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
+        limits: WorkspaceLimits::default(),
+    })?;
+
+    for raw_source in ["ext:workspace", "node:macbook"] {
+        let source_id = SourceId::new(raw_source)?;
+        for group in manager.capability_groups() {
+            let namespaced = namespace_remote_group(&source_id, &group.name);
+            let raw_names: Vec<&str> = group.entries.iter().map(|e| e.name.as_str()).collect();
+
+            let claim = group.claim.as_deref().ok_or("missing claim")?;
+            let linked_claim = link_capability_template(claim, &namespaced, &raw_names);
+            assert_eq!(linked_claim.unresolved, Vec::<String>::new());
+            assert!(linked_claim.text.contains(&namespaced));
+
+            let inst = group
+                .instructions
+                .as_deref()
+                .ok_or("missing instructions")?;
+            let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
+            assert!(
+                linked_inst.unresolved.is_empty(),
+                "workspace instructions unresolved: {:?}",
+                linked_inst.unresolved
+            );
+            for tool in [
+                TOOL_EXEC,
+                TOOL_PROC,
+                TOOL_PULL_BLOB,
+                TOOL_PUSH_BLOB,
+                TOOL_INSTALL_SKILL,
+                TOOL_DELETE_SKILL,
+            ] {
+                let expected = encode_remote_capability_name(&source_id, "ws", tool);
+                assert!(
+                    linked_inst.text.contains(&expected),
+                    "expected '{expected}' in linked instructions: {}",
+                    linked_inst.text
+                );
+            }
+
+            assert!(
+                !linked_inst.text.contains("oom_score_adj")
+                    && !linked_inst.text.contains("cap-std")
+                    && !linked_inst.text.contains("OMS"),
+                "workspace instructions leaked internal jargon: {}",
+                linked_inst.text
+            );
+            let proc_wire = encode_remote_capability_name(&source_id, "ws", TOOL_PROC);
+            for entry in &group.entries {
+                let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
+                assert_eq!(desc.unresolved, Vec::<String>::new());
+                assert!(!desc.text.contains("Part::Blob") && !desc.text.contains("OMS"));
+                let mut schema = entry.params_schema.clone();
+                let schema_unresolved =
+                    link_schema_descriptions(&mut schema, &namespaced, &raw_names);
+                assert_eq!(schema_unresolved, Vec::<String>::new());
+                if entry.name == TOOL_EXEC {
+                    assert!(desc.text.contains(&proc_wire));
+                    assert!(
+                        schema["properties"]["interactive"]["description"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(&proc_wire))
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

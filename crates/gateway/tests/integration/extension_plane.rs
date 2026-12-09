@@ -43,6 +43,7 @@ fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
                 "type": "object",
                 "properties": { "cmd": { "type": "string" } }
             }),
+            exposure: None,
             locks: vec!["mac:shell".to_owned()],
             interrupt_policy: InterruptPolicy::Cancel,
         }],

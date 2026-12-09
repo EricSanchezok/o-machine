@@ -39,6 +39,7 @@ fn capability_interpolates_lock_templates_from_json_args() {
             name: "deploy".to_owned(),
             description: "deploy".to_owned(),
             params_schema: json!({"type": "object"}),
+            exposure: None,
             locks: vec![
                 "desktop".to_owned(),
                 "repo:{path}".to_owned(),

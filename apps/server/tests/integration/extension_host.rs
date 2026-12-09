@@ -281,6 +281,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
                     name: "ping".to_owned(),
                     description: "Returns pong".to_owned(),
                     params_schema: json!({"type": "object"}),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::default(),
                 }],

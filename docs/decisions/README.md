@@ -89,3 +89,5 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0019 — Unified semantic capability error architecture](0019-semantic-capability-error-architecture.md)
 - [0020 — Standalone `extensions/scheduler` architecture: event-driven SQLite engine, exposure-split tools, default-ON proactive Heartbeat, and full-client Control API](0020-scheduler-extension-architecture.md)
 - [0021 — Pure-kernel primitives: `Bot.labels`, kernel-owned single-track `ext.*` with `ExtensionSupervisor`, exhaustive `ReasoningEffort` & `route_aliases`, and normalized `Event.idempotency_key`](0021-core-primitives-labels-ext-directory-and-reasoning.md)
+- [0022 — Link-time capability symbol resolution and surface-driven system prompt assembly](0022-dynamic-capability-linking-and-surface-driven-prompts.md)
+- [0023 — Agent-Native tool surface, per-entry exposure narrowing, and hybrid output projections](0023-agent-native-tool-surface-and-output-projections.md)

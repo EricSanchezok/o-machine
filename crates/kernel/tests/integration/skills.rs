@@ -40,6 +40,7 @@ fn make_group_cap(name: &str, out: &str) -> Arc<dyn Capability> {
             name: name.to_owned(),
             description: format!("test tool {name}"),
             params_schema: json!({"type": "object"}),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },
@@ -516,13 +517,20 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
 
     let results = collect_bot_cap_results(&h, &restricted.id).await?;
     assert_eq!(results.len(), 3);
+    let (ok0, ok1, ok2) = (!results[0].1, !results[1].1, results[2].1);
     assert!(
-        !results[0].1
-            && results[0].2.contains("Main guide")
-            && results[0].2.contains("references/api.md")
+        ok0 && results[0]
+            .2
+            .starts_with("[skill name=public-doc path=SKILL.md ")
     );
-    assert!(!results[1].1 && results[1].2.contains("GET /health"));
-    assert!(results[2].1 && results[2].2.contains("not permitted"));
+    assert!(results[0].2.contains("\nfiles: ") && results[0].2.contains("Main guide"));
+    assert!(
+        ok1 && results[1]
+            .2
+            .starts_with("[skill name=public-doc path=references/api.md ")
+    );
+    assert!(!results[1].2.contains("\nfiles: ") && results[1].2.contains("GET /health"));
+    assert!(ok2 && results[2].2.contains("not permitted"));
     assert!(h.kernel.skills().get("secret-ops").is_some());
     Ok(())
 }
@@ -976,5 +984,97 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
     assert!(!h.blobs.head(&mcp_md).await?.pinned);
     let cloud_blob = cloud_rec.files[0].blob_id.clone();
     assert!(h.blobs.head(&cloud_blob).await?.pinned);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.max_inline_result_bytes = 512;
+    let h = TestHarness::with_config(cfg);
+
+    let entry_body = format!("# Big Skill\n{}", "instruction line\n".repeat(40));
+    let entry_blob = put_blob_str(&h, "text/markdown", "SKILL.md", &entry_body).await?;
+    let ref_blob = put_blob_str(&h, "text/plain", "ref.txt", "ref").await?;
+    let mut files = vec![put_file("SKILL.md", &entry_blob, false)];
+    for i in 0..80 {
+        files.push(put_file(
+            &format!("references/doc_{i:03}.md"),
+            &ref_blob,
+            false,
+        ));
+    }
+    let _ = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "huge-manifest".to_owned(),
+            description: "Skill with 81 files".to_owned(),
+            files,
+            content: None,
+        })
+        .await?;
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("reader", "Reads large skills"),
+        )
+        .await?;
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "rs_big",
+            "read_skill",
+            json!({ "name": "huge-manifest" }),
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("read huge-manifest")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let bot_reqs: Vec<_> = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "bot")
+        .collect();
+    let result_text = bot_reqs[1]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "rs_big" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing read_skill result")?;
+    assert!(
+        result_text.starts_with("[skill name=huge-manifest path=SKILL.md "),
+        "must not be double-offloaded into an outer [offloaded ...] notice: {result_text}"
+    );
+    assert!(
+        result_text.contains("more)"),
+        "expected bounded files manifest ellipsis: {result_text}"
+    );
+    assert!(
+        result_text.contains("read_blob(id=") && !result_text.contains("[offloaded"),
+        "must point directly to the skill blob without double-offloading: {result_text}"
+    );
     Ok(())
 }
