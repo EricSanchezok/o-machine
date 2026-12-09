@@ -320,6 +320,52 @@ pub fn current_exe_path() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
+/// Pure resolver capturing the real host user `$HOME` directory before child environment isolation.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn resolve_host_home_from<F>(mut lookup: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    lookup("HOME")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Captures the real host user `$HOME` directory once at daemon startup (used on macOS for
+/// red-line sensitive deny paths and `RUSTUP_HOME` continuity under isolated child `$HOME`).
+#[cfg(feature = "host")]
+#[must_use]
+pub fn host_home_dir() -> Option<PathBuf> {
+    resolve_host_home_from(|key| std::env::var(key).ok())
+}
+
+/// Pure fallback resolver extracting a per-user macOS Darwin temp directory from ambient `TMPDIR`
+/// only when it lives strictly inside `/var/folders/` or `/private/var/folders/`.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn resolve_darwin_tmpdir_fallback_from<F>(mut lookup: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let raw = lookup("TMPDIR")?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with("/var/folders/") || trimmed.starts_with("/private/var/folders/") {
+        Some(PathBuf::from(trimmed))
+    } else {
+        None
+    }
+}
+
+/// Captures a per-user macOS Darwin temp directory from ambient `TMPDIR` when `getconf` is
+/// unavailable.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn host_darwin_tmpdir() -> Option<PathBuf> {
+    resolve_darwin_tmpdir_fallback_from(|key| std::env::var(key).ok())
+}
+
 #[cfg(feature = "host")]
 fn resolve_default_subdir_from<F>(
     mut lookup: F,

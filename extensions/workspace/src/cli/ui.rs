@@ -233,21 +233,41 @@ fn render_workspaces_table(
     )
 }
 
+fn format_sandbox_status(report: &WorkspaceStatusReport) -> String {
+    match report.sandbox.os.as_str() {
+        "linux" => {
+            let landlock_flag = if report.sandbox.landlock_active {
+                "on"
+            } else {
+                "off"
+            };
+            let oom_flag = if report.sandbox.oom_score_adj_active {
+                "+1000"
+            } else {
+                "off"
+            };
+            format!(
+                "{} (landlock: {landlock_flag} · oom_score_adj: {oom_flag})",
+                report.sandbox.effective_level
+            )
+        }
+        "macos" => {
+            let seatbelt_flag = if report.sandbox.seatbelt_active {
+                "on"
+            } else {
+                "off"
+            };
+            format!(
+                "{} (seatbelt: {seatbelt_flag})",
+                report.sandbox.effective_level
+            )
+        }
+        _ => report.sandbox.effective_level.to_string(),
+    }
+}
+
 fn build_workspace_status_rows(report: &WorkspaceStatusReport) -> Vec<(&'static str, String)> {
-    let landlock_flag = if report.sandbox.landlock_active {
-        "on"
-    } else {
-        "off"
-    };
-    let oom_flag = if report.sandbox.oom_score_adj_active {
-        "+1000"
-    } else {
-        "off"
-    };
-    let sandbox_summary = format!(
-        "{} (landlock: {landlock_flag} · oom_score_adj: {oom_flag})",
-        report.sandbox.effective_level
-    );
+    let sandbox_summary = format_sandbox_status(report);
 
     let max_procs_label = if report.limits.max_concurrent_procs == 0 {
         "unlimited".to_owned()

@@ -89,6 +89,8 @@ fn make_local_manager(
         child_env: capture_sanitized_child_env(&[]),
         sandbox_mode: SandboxMode::None,
         self_exe: None,
+        host_home: None,
+        darwin_temp_dirs: Vec::new(),
         limits,
     });
     Ok((pm, dirs))

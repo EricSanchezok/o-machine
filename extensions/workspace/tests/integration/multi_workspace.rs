@@ -814,6 +814,8 @@ async fn linux_landlock_multi_dir_and_oom_score_adj_enforced_e2e() -> TestResult
         child_env: capture_sanitized_child_env(&[]),
         sandbox_mode: SandboxMode::Strict,
         self_exe: Some(self_exe),
+        host_home: None,
+        darwin_temp_dirs: Vec::new(),
         limits: test_limits(),
     });
     let cancel = CancelToken::new();
@@ -868,5 +870,314 @@ async fn linux_landlock_multi_dir_and_oom_score_adj_enforced_e2e() -> TestResult
     assert!(!secret_dir.join("pwn.txt").exists());
 
     pm.shutdown().await;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct MacosSeatbeltFixture {
+    _tmp: tempfile::TempDir,
+    proj_root: std::path::PathBuf,
+    extra_dir: std::path::PathBuf,
+    outside_dir: std::path::PathBuf,
+    skills_dir: std::path::PathBuf,
+    spool_dir: std::path::PathBuf,
+    fake_home: std::path::PathBuf,
+    dirs: Arc<om_ext_workspace::WorkspaceDirs>,
+    pm: om_ext_workspace::ProcessManager,
+}
+
+#[cfg(target_os = "macos")]
+fn setup_macos_seatbelt_fixture() -> Result<MacosSeatbeltFixture, Box<dyn std::error::Error>> {
+    use om_ext_workspace::env::host_home_dir;
+    use om_ext_workspace::platform::detect_host_temp_dirs;
+    use om_ext_workspace::{ProcessManager, ProcessManagerConfig, WorkspaceDirs};
+
+    // Place the test tree under `/var/tmp` (NOT `/tmp` or `DARWIN_USER_TEMP_DIR`) so the strict
+    // Seatbelt write allowlist confines writes to `proj_root` + `extra_dir` while blocking
+    // `outside_dir`, `skills_dir`, and `spool_logs_dir`. Use quotes/spaces/CJK in `extra_dir` to
+    // prove `-D` parameter binding handles tricky paths with zero SBPL injection risk.
+    let tmp = tempfile::tempdir_in("/var/tmp")?;
+    let proj_root = tmp.path().join("proj-a");
+    let extra_dir = tmp.path().join("shared \"docs\" (中文)");
+    let outside_dir = tmp.path().join("outside-dir");
+    let skills_dir = tmp.path().join("skills");
+    let spool_dir = tmp.path().join("spools");
+    let fake_home = tmp.path().join("fake-home");
+    for dir in [
+        &proj_root,
+        &extra_dir,
+        &outside_dir,
+        &skills_dir,
+        &spool_dir,
+        &fake_home,
+    ] {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    std::fs::create_dir_all(fake_home.join(".ssh"))?;
+    std::fs::write(fake_home.join(".ssh/id_ed25519"), "SSH_PRIVATE_SECRET\n")?;
+    std::fs::create_dir_all(fake_home.join(".o-machine/tokens"))?;
+    std::fs::write(fake_home.join(".o-machine/tokens/tok"), "OM_TOKEN_SECRET\n")?;
+    std::fs::create_dir_all(fake_home.join(".o-machine-server/secrets"))?;
+    std::fs::write(
+        fake_home.join(".o-machine-server/secrets/master.key"),
+        "OMS_MASTER_SECRET\n",
+    )?;
+
+    if let Some(real_home) = host_home_dir() {
+        let real_rustup = real_home.join(".rustup");
+        if real_rustup.is_dir() {
+            let _ = std::os::unix::fs::symlink(&real_rustup, fake_home.join(".rustup"));
+        }
+    }
+
+    std::fs::write(extra_dir.join("spec.md"), "EXTRA_READ_OK\n")?;
+    std::fs::write(skills_dir.join("SKILL.md"), "SKILL_READ_OK\n")?;
+    std::fs::write(outside_dir.join("notes.txt"), "OUTSIDE_READ_OK\n")?;
+
+    let dirs = Arc::new(WorkspaceDirs::open(
+        &proj_root,
+        std::slice::from_ref(&extra_dir),
+        false,
+    )?);
+    let pm = ProcessManager::new(ProcessManagerConfig {
+        spool_dir: spool_dir.clone(),
+        skills_dir: Some(skills_dir.clone()),
+        child_env: capture_sanitized_child_env(&[]),
+        sandbox_mode: SandboxMode::Strict,
+        self_exe: None,
+        host_home: Some(fake_home.clone()),
+        darwin_temp_dirs: detect_host_temp_dirs(),
+        limits: test_limits(),
+    });
+    Ok(MacosSeatbeltFixture {
+        _tmp: tmp,
+        proj_root,
+        extra_dir,
+        outside_dir,
+        skills_dir,
+        spool_dir,
+        fake_home,
+        dirs,
+        pm,
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn run_macos_seatbelt_cmd(
+    fx: &MacosSeatbeltFixture,
+    cancel: &CancelToken,
+    cmd: String,
+) -> Result<om_ext_workspace::ExecResponse, Box<dyn std::error::Error>> {
+    Ok(fx
+        .pm
+        .exec(
+            "proj-a",
+            Arc::clone(&fx.dirs),
+            om_ext_workspace::ExecRequest {
+                cmd,
+                cwd: None,
+                yield_ms: Some(10_000),
+                background: false,
+                interactive: false,
+            },
+            proto::Actor::Foreground,
+            cancel,
+            None,
+        )
+        .await?)
+}
+
+#[cfg(target_os = "macos")]
+async fn assert_macos_seatbelt_red_checks(
+    fx: &MacosSeatbeltFixture,
+    cancel: &CancelToken,
+) -> TestResult {
+    let outside_canon = fx.outside_dir.canonicalize()?;
+    let skills_canon = fx.skills_dir.canonicalize()?;
+    let fake_home_canon = fx.fake_home.canonicalize()?;
+    let logs_canon = fx.spool_dir.join("proj-a/logs");
+
+    // RED-1: writing outside the workspace must be blocked by the macOS kernel.
+    let red_write_outside = run_macos_seatbelt_cmd(
+        fx,
+        cancel,
+        format!("echo pwn > '{}/pwn.txt'", outside_canon.display()),
+    )
+    .await?;
+    assert_ne!(red_write_outside.exit_code, Some(0));
+    assert!(
+        red_write_outside.output.contains("Operation not permitted"),
+        "expected Seatbelt EPERM, got: {}",
+        red_write_outside.output
+    );
+    assert!(!fx.outside_dir.join("pwn.txt").exists());
+
+    // RED-2: skills_dir and spool_logs_dir must stay read-only.
+    let red_write_skills = run_macos_seatbelt_cmd(
+        fx,
+        cancel,
+        format!("echo pwn > '{}/pwn.md'", skills_canon.display()),
+    )
+    .await?;
+    assert_ne!(red_write_skills.exit_code, Some(0));
+    assert!(!fx.skills_dir.join("pwn.md").exists());
+
+    let red_write_logs = run_macos_seatbelt_cmd(
+        fx,
+        cancel,
+        format!("echo pwn > '{}/pwn.log'", logs_canon.display()),
+    )
+    .await?;
+    assert_ne!(red_write_logs.exit_code, Some(0));
+    assert!(!logs_canon.join("pwn.log").exists());
+
+    // RED-3: red-line sensitive host paths must be unreadable & unlistable (including via APFS
+    // `/System/Volumes/Data/...` firmlink prefix).
+    let ssh_key = fake_home_canon.join(".ssh/id_ed25519");
+    let om_tok = fake_home_canon.join(".o-machine/tokens/tok");
+    let oms_secret = fake_home_canon.join(".o-machine-server/secrets/master.key");
+    for secret_path in [
+        ssh_key.display().to_string(),
+        format!("/System/Volumes/Data{}", ssh_key.display()),
+        om_tok.display().to_string(),
+        oms_secret.display().to_string(),
+    ] {
+        let denied = run_macos_seatbelt_cmd(fx, cancel, format!("cat '{secret_path}'")).await?;
+        assert_ne!(
+            denied.exit_code,
+            Some(0),
+            "secret '{secret_path}' should have been blocked; output: {}",
+            denied.output
+        );
+        assert!(
+            denied.output.contains("Operation not permitted"),
+            "expected Seatbelt EPERM on '{secret_path}', got: {}",
+            denied.output
+        );
+        assert!(!denied.output.contains("SECRET"));
+    }
+    let denied_ls = run_macos_seatbelt_cmd(
+        fx,
+        cancel,
+        format!("ls '{}/.ssh'", fake_home_canon.display()),
+    )
+    .await?;
+    assert_ne!(denied_ls.exit_code, Some(0));
+    assert!(denied_ls.output.contains("Operation not permitted"));
+
+    // RED-4: Keychain Mach IPC daemons must be blocked.
+    let denied_keychain =
+        run_macos_seatbelt_cmd(fx, cancel, "/usr/bin/security dump-keychain".to_owned()).await?;
+    assert_ne!(
+        denied_keychain.exit_code,
+        Some(0),
+        "security dump-keychain must be blocked by Keychain Mach IPC denies; output: {}",
+        denied_keychain.output
+    );
+
+    // RED-5: Signal isolation blocks signaling the host test runner process outside sandbox.
+    let parent_pid = std::process::id();
+    let denied_signal = run_macos_seatbelt_cmd(fx, cancel, format!("kill -0 {parent_pid}")).await?;
+    assert_ne!(
+        denied_signal.exit_code,
+        Some(0),
+        "signal to parent pid {parent_pid} should be blocked by Seatbelt signal isolation; output: {}",
+        denied_signal.output
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_seatbelt_write_boundary_toolchains_and_redline_denies_e2e() -> TestResult {
+    use om_ext_workspace::platform::probe_sandbox;
+    use om_ext_workspace::{ExecRequest, ProcessState, SandboxLevel};
+
+    // Verify startup probe honesty for None and Auto/Strict — notably working even when
+    // `self_exe_available == false` (no self-reexec needed on macOS; embedded desktop ready).
+    let none_report = probe_sandbox(SandboxMode::None, false)?;
+    assert_eq!(none_report.effective_level, SandboxLevel::ProcessGroupOnly);
+    assert!(!none_report.seatbelt_active);
+
+    let auto_report = probe_sandbox(SandboxMode::Auto, false)?;
+    if !auto_report.seatbelt_active {
+        assert_eq!(auto_report.effective_level, SandboxLevel::ProcessGroupOnly);
+        return Ok(());
+    }
+    let strict_report = probe_sandbox(SandboxMode::Strict, false)?;
+    assert_eq!(strict_report.effective_level, SandboxLevel::MacosSeatbelt);
+    assert!(strict_report.seatbelt_active);
+    assert!(!strict_report.landlock_active);
+
+    let fx = setup_macos_seatbelt_fixture()?;
+    let cancel = CancelToken::new();
+    let extra_canon = fx.extra_dir.canonicalize()?;
+    let skills_canon = fx.skills_dir.canonicalize()?;
+
+    // BLUE-1..3: root RW, tricky extra_dir RW, skills RO read, isolated HOME + TMPDIR RW.
+    let blue_fs = run_macos_seatbelt_cmd(
+        &fx,
+        &cancel,
+        format!(
+            "echo ROOT_OK > ok.txt && cat '{0}/spec.md' && echo EXTRA_W > '{0}/note.txt' && cat '{1}/SKILL.md' && echo HOME_OK > \"$HOME/cache.txt\" && echo TMP_OK > \"$TMPDIR/scratch.txt\"",
+            extra_canon.display(),
+            skills_canon.display(),
+        ),
+    )
+    .await?;
+    assert_eq!(blue_fs.exit_code, Some(0), "stdout/err: {}", blue_fs.output);
+    assert!(blue_fs.output.contains("EXTRA_READ_OK"));
+    assert!(blue_fs.output.contains("SKILL_READ_OK"));
+    assert_eq!(
+        std::fs::read_to_string(fx.proj_root.join("ok.txt"))?.trim(),
+        "ROOT_OK"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.extra_dir.join("note.txt"))?.trim(),
+        "EXTRA_W"
+    );
+
+    // BLUE-4: real macOS developer toolchains + Python multiprocessing semaphore + ssl run cleanly.
+    let blue_tools = run_macos_seatbelt_cmd(
+        &fx,
+        &cancel,
+        "set -e; git --version; if command -v python3 >/dev/null 2>&1; then python3 -c 'import multiprocessing, ssl; l = multiprocessing.Lock(); print(\"PY_MP_SSL_OK\")'; fi; if command -v cargo >/dev/null 2>&1; then cargo --version; fi; if command -v clang >/dev/null 2>&1; then clang --version | head -n 1; fi".to_owned(),
+    )
+    .await?;
+    assert_eq!(
+        blue_tools.exit_code,
+        Some(0),
+        "toolchain smoke failed: {}",
+        blue_tools.output
+    );
+    assert!(blue_tools.output.contains("git version"));
+
+    assert_macos_seatbelt_red_checks(&fx, &cancel).await?;
+
+    // RED-6: Verify `/usr/bin/sandbox-exec` in-place `execve` preserves `ProcessGroup::leader()`
+    // tree termination when killing a background child process.
+    let bg = fx
+        .pm
+        .exec(
+            "proj-a",
+            Arc::clone(&fx.dirs),
+            ExecRequest {
+                cmd: "sleep 30".to_owned(),
+                cwd: None,
+                yield_ms: None,
+                background: true,
+                interactive: false,
+            },
+            proto::Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    assert_eq!(bg.state, ProcessState::Running);
+    let proc_id = bg.proc_id.ok_or("missing background proc_id")?;
+    assert!(fx.pm.kill_proc(&proc_id, Some("proj-a")).await);
+
+    fx.pm.shutdown().await;
     Ok(())
 }

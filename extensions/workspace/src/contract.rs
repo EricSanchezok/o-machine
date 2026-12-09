@@ -309,11 +309,12 @@ impl std::fmt::Display for MirrorProfile {
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
     /// Enable the strongest safe OS-native isolation supported on the current host (e.g. Linux
-    /// `oom_score_adj=+1000` + `landlock`) and degrade transparently with explicit diagnostics
-    /// when a kernel feature is unavailable.
+    /// `oom_score_adj=+1000` + `landlock`, or macOS Seatbelt) and degrade transparently with
+    /// explicit diagnostics when a kernel feature is unavailable.
     #[default]
     Auto,
-    /// Require OS-native filesystem sandboxing (e.g. Linux Landlock) and fail fast if unavailable.
+    /// Require OS-native filesystem sandboxing (Linux Landlock or macOS Seatbelt) and fail fast if
+    /// unavailable.
     Strict,
     /// Disable OS-native filesystem sandboxing (retains `process-wrap` process-group/JobObject
     /// cleanup and `cap-std` path confinement; typical when outer container isolation suffices).
@@ -347,7 +348,9 @@ pub enum SandboxLevel {
     LinuxLandlock,
     /// Linux `oom_score_adj=+1000` + POSIX `ProcessGroup` (Landlock unavailable or disabled).
     LinuxProcessGroup,
-    /// POSIX `ProcessGroup` isolation only (e.g. macOS host pending Seatbelt seam).
+    /// macOS Seatbelt kernel confinement (`/usr/bin/sandbox-exec`) + POSIX `ProcessGroup`.
+    MacosSeatbelt,
+    /// POSIX `ProcessGroup` isolation only (e.g. Seatbelt/Landlock unavailable or disabled).
     ProcessGroupOnly,
     /// Windows `JobObject` isolation only (zero `unsafe` Win32 ACL mutation).
     JobObjectOnly,
@@ -361,6 +364,7 @@ impl SandboxLevel {
         match self {
             Self::LinuxLandlock => "linux_landlock",
             Self::LinuxProcessGroup => "linux_process_group",
+            Self::MacosSeatbelt => "macos_seatbelt",
             Self::ProcessGroupOnly => "process_group_only",
             Self::JobObjectOnly => "job_object_only",
         }
@@ -386,6 +390,9 @@ pub struct SandboxReport {
     pub effective_level: SandboxLevel,
     /// `true` when Linux Landlock LSM rules are actively applied to child processes.
     pub landlock_active: bool,
+    /// `true` when macOS Seatbelt kernel rules are actively applied to child processes.
+    #[serde(default)]
+    pub seatbelt_active: bool,
     /// `true` when Linux child processes raise `/proc/self/oom_score_adj` to `+1000`.
     pub oom_score_adj_active: bool,
     /// Concise human-readable explanation of active isolation or degradation reason.

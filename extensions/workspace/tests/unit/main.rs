@@ -14,11 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use om_ext_workspace::env::{
-    build_sanitized_child_env, resolve_default_skills_dir_from, resolve_default_spool_dir_from,
+    build_sanitized_child_env, resolve_darwin_tmpdir_fallback_from,
+    resolve_default_skills_dir_from, resolve_default_spool_dir_from, resolve_host_home_from,
 };
 use om_ext_workspace::path::sanitize_relative_path;
 use om_ext_workspace::platform::{
-    LaunchSpec, active_shell, build_linux_sandbox_plan, parse_cgroup_oom_kill_count,
+    LaunchSpec, MacosRwEntry, active_shell, build_linux_sandbox_plan, build_macos_sandbox_plan,
+    collect_protected_deny_ancestors, compile_macos_seatbelt_profile, parse_cgroup_oom_kill_count,
 };
 use om_ext_workspace::{
     CrFolder, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP, DEFAULT_WORKSPACE_ID,
@@ -546,6 +548,8 @@ fn linux_sandbox_plan_includes_extra_dirs_rw_and_keeps_logs_skills_ro() {
         pipe_stdin: false,
         sandbox_mode: SandboxMode::Auto,
         self_exe: None,
+        host_home: None,
+        darwin_temp_dirs: Vec::new(),
     };
     let plan = build_linux_sandbox_plan(&spec);
     assert!(plan.enable_landlock);
@@ -620,6 +624,8 @@ fn linux_sandbox_plan_includes_extra_dirs_rw_and_keeps_logs_skills_ro() {
         pipe_stdin: false,
         sandbox_mode: SandboxMode::None,
         self_exe: None,
+        host_home: None,
+        darwin_temp_dirs: Vec::new(),
     });
     assert!(!disabled.enable_landlock);
     assert!(disabled.raise_oom_score_adj);
@@ -627,6 +633,268 @@ fn linux_sandbox_plan_includes_extra_dirs_rw_and_keeps_logs_skills_ro() {
     let cgroup_sample = "low 0\nhigh 12\nmax 3\noom 1\noom_kill 2\noom_group_kill 0\n";
     assert_eq!(parse_cgroup_oom_kill_count(cgroup_sample), Some(2));
     assert_eq!(parse_cgroup_oom_kill_count("low 0\nhigh 0\n"), None);
+}
+
+#[test]
+fn macos_sandbox_plan_enforces_strict_write_allowlist_and_shadow_guarded_redlines() {
+    let host_home = Path::new("/Users/tester").to_path_buf();
+    let darwin_t = Path::new("/var/folders/ab/cd123/T").to_path_buf();
+    let darwin_c = Path::new("/var/folders/ab/cd123/C").to_path_buf();
+    let spec = LaunchSpec {
+        command: "cargo test".to_owned(),
+        cwd: Path::new("/Users/tester/.o-machine-server/workspaces/default").to_path_buf(),
+        workspace_root: Path::new("/Users/tester/.o-machine-server/workspaces/default")
+            .to_path_buf(),
+        extra_dirs: vec![
+            Path::new("/Users/tester/code/shared-lib").to_path_buf(),
+            Path::new("/Users/tester/code/shared-lib").to_path_buf(),
+        ],
+        home_dir: Path::new("/Users/tester/.cache/om-ext-workspace/spools/default/home")
+            .to_path_buf(),
+        temp_dir: Path::new("/Users/tester/.cache/om-ext-workspace/spools/default/tmp/p1")
+            .to_path_buf(),
+        spool_logs_dir: Some(
+            Path::new("/Users/tester/.cache/om-ext-workspace/spools/default/logs").to_path_buf(),
+        ),
+        skills_dir: Some(Path::new("/Users/tester/.cache/om-ext-workspace/skills").to_path_buf()),
+        env: BTreeMap::new(),
+        pipe_stdin: false,
+        sandbox_mode: SandboxMode::Strict,
+        self_exe: None,
+        host_home: Some(host_home.clone()),
+        darwin_temp_dirs: vec![darwin_t.clone(), darwin_c.clone(), darwin_t.clone()],
+    };
+
+    let plan = build_macos_sandbox_plan(&spec);
+    assert!(plan.enable_seatbelt);
+    assert!(plan.strict_seatbelt);
+    assert!(plan.read_write_paths.contains(&spec.workspace_root));
+    assert!(
+        plan.read_write_paths
+            .contains(&Path::new("/Users/tester/code/shared-lib").to_path_buf())
+    );
+    assert_eq!(
+        plan.read_write_paths
+            .iter()
+            .filter(|p| p.as_path() == Path::new("/Users/tester/code/shared-lib"))
+            .count(),
+        1,
+        "duplicate extra_dirs must be deduplicated in macOS plan"
+    );
+    assert!(plan.read_write_paths.contains(&spec.home_dir));
+    assert!(plan.read_write_paths.contains(&spec.temp_dir));
+    assert!(plan.read_write_paths.contains(&darwin_t));
+    assert!(plan.read_write_paths.contains(&darwin_c));
+    assert!(
+        plan.read_write_paths
+            .contains(&Path::new("/dev/null").to_path_buf())
+    );
+    assert!(
+        !plan
+            .read_write_paths
+            .contains(&Path::new("/private/var/folders").to_path_buf()),
+        "must not grant blanket /private/var/folders write access"
+    );
+    assert!(
+        !plan
+            .read_write_paths
+            .contains(&Path::new("/Users/tester/.cache/om-ext-workspace/skills").to_path_buf()),
+        "skills_dir must remain read-only (outside write allowlist)"
+    );
+    assert!(
+        !plan.read_write_paths.contains(
+            &Path::new("/Users/tester/.cache/om-ext-workspace/spools/default/logs").to_path_buf()
+        ),
+        "spool_logs_dir must remain read-only (outside write allowlist)"
+    );
+
+    // Red-line sensitive paths must be blocked, while supervised workspace under
+    // `~/.o-machine-server/workspaces/default` is NOT shadowed.
+    for expected_deny in [
+        Path::new("/Library/Keychains").to_path_buf(),
+        host_home.join(".ssh"),
+        host_home.join(".aws"),
+        host_home.join("Library/Keychains"),
+        host_home.join(".o-machine/tokens"),
+        host_home.join(".o-machine-server/secrets"),
+        host_home.join(".o-machine-server/identity"),
+    ] {
+        assert!(
+            plan.deny_paths.contains(&expected_deny),
+            "expected red-line deny path '{}' missing",
+            expected_deny.display()
+        );
+    }
+    assert!(
+        !plan
+            .deny_paths
+            .iter()
+            .any(|deny| spec.workspace_root.starts_with(deny)),
+        "supervised workspace root must never be shadowed by any deny rule"
+    );
+
+    assert_macos_shadow_guard_edge_cases(&spec, &host_home);
+}
+
+fn assert_macos_shadow_guard_edge_cases(base: &LaunchSpec, host_home: &Path) {
+    // Shadow-Guard skips denying an explicitly mounted directory (e.g. `~/.aws/proj`)
+    // while keeping unrelated red-line paths (`~/.ssh`) blocked.
+    let explicit_aws = build_macos_sandbox_plan(&LaunchSpec {
+        cwd: host_home.join(".aws/proj"),
+        workspace_root: host_home.join(".aws/proj"),
+        ..base.clone()
+    });
+    assert!(!explicit_aws.deny_paths.contains(&host_home.join(".aws")));
+    assert!(explicit_aws.deny_paths.contains(&host_home.join(".ssh")));
+
+    // Mounting host_home itself must STILL deny nested red-line subdirs like `~/.ssh`.
+    let mounted_home = build_macos_sandbox_plan(&LaunchSpec {
+        cwd: host_home.to_path_buf(),
+        workspace_root: host_home.to_path_buf(),
+        ..base.clone()
+    });
+    assert!(mounted_home.deny_paths.contains(&host_home.join(".ssh")));
+
+    let disabled = build_macos_sandbox_plan(&LaunchSpec {
+        sandbox_mode: SandboxMode::None,
+        ..base.clone()
+    });
+    assert!(!disabled.enable_seatbelt);
+    assert!(!disabled.strict_seatbelt);
+}
+
+#[test]
+fn compile_macos_seatbelt_profile_parameterizes_paths_and_blocks_keychains_and_moves() -> TestResult
+{
+    let tricky_dir = PathBuf::from("/Users/tester/proj \"a\" \\ (中文)");
+    let dev_null = PathBuf::from("/dev/null");
+    let host_home = PathBuf::from("/Users/tester");
+    let deny_ssh = host_home.join(".ssh");
+    let deny_keychains = host_home.join("Library/Keychains");
+
+    let rw_entries = vec![
+        MacosRwEntry {
+            path: tricky_dir.clone(),
+            is_dir: true,
+        },
+        MacosRwEntry {
+            path: host_home.clone(),
+            is_dir: true,
+        },
+        MacosRwEntry {
+            path: dev_null.clone(),
+            is_dir: false,
+        },
+    ];
+    let denies = vec![deny_ssh.clone(), deny_keychains.clone()];
+    let ancestors = collect_protected_deny_ancestors(&denies, &[tricky_dir.clone(), host_home]);
+    assert!(
+        ancestors.contains(&PathBuf::from("/Users/tester/Library")),
+        "ancestor inside mounted home must be move-protected: {ancestors:?}"
+    );
+    assert!(
+        ancestors.contains(&PathBuf::from("/Users/tester")),
+        "mounted home itself must be move-protected when containing denied subdirs"
+    );
+    assert!(
+        !ancestors.contains(&PathBuf::from("/")),
+        "filesystem root must never be emitted as an unlink target"
+    );
+
+    let inv = compile_macos_seatbelt_profile(&rw_entries, &denies, &ancestors)?;
+
+    // Tricky path must ONLY live in `-D` params, NEVER raw-interpolated into SBPL policy text.
+    assert!(
+        !inv.policy.contains("中文") && !inv.policy.contains("proj"),
+        "policy must bind dynamic paths strictly via (param ...): {}",
+        inv.policy
+    );
+    assert!(
+        inv.params
+            .iter()
+            .any(|(k, v)| k == "RW_0" && v == "/Users/tester/proj \"a\" \\ (中文)")
+    );
+    assert!(
+        inv.policy
+            .contains("(allow file-write* (subpath (param \"RW_0\")))")
+    );
+    assert!(
+        inv.policy
+            .contains("(allow file-write* (literal (param \"RW_2\")))")
+    );
+
+    // All 5 macOS Keychain Mach IPC daemons + Python IPC + JVM sysctl + signal isolation.
+    for required in [
+        "(deny default)",
+        "(allow file-read*)",
+        "(allow process-exec*)",
+        "(allow file-map-executable)",
+        "(allow signal (target self))",
+        "(allow signal (target same-sandbox))",
+        "(allow ipc-posix-sem*)",
+        "(allow sysctl-write (sysctl-name \"kern.grade_cputype\"))",
+        "(deny mach-lookup (global-name \"com.apple.SecurityServer\"))",
+        "(deny mach-lookup (global-name \"com.apple.securityd\"))",
+        "(deny mach-lookup (global-name \"com.apple.security.keychaind\"))",
+        "(deny mach-lookup (global-name \"com.apple.secd\"))",
+        "(deny mach-lookup (global-name \"com.apple.security.agent\"))",
+        "(deny file-read-data (subpath (param \"DENY_0\")))",
+        "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"DENY_ANC_0\"))))",
+    ] {
+        assert!(
+            inv.policy.contains(required),
+            "missing expected SBPL rule '{required}'"
+        );
+    }
+
+    // Network socket deny must appear AFTER `(allow network*)` for Seatbelt last-match-wins.
+    let net_allow_pos = inv
+        .policy
+        .find("(allow network*)")
+        .ok_or("missing (allow network*)")?;
+    let net_deny_pos = inv
+        .policy
+        .find("(deny network-outbound (subpath (param \"DENY_0\")))")
+        .ok_or("missing network-outbound deny")?;
+    assert!(net_deny_pos > net_allow_pos);
+
+    // NUL bytes and empty paths must be rejected cleanly.
+    assert!(compile_macos_seatbelt_profile(&[], &[PathBuf::from("/tmp/bad\0path")], &[]).is_err());
+    assert!(compile_macos_seatbelt_profile(&[], &[PathBuf::new()], &[]).is_err());
+
+    // Normal project workspace (outside host_home) produces zero ancestor move-guards.
+    let isolated_ancestors =
+        collect_protected_deny_ancestors(&denies, &[PathBuf::from("/Users/tester/code/app")]);
+    assert!(isolated_ancestors.is_empty());
+    Ok(())
+}
+
+#[test]
+fn env_host_home_and_darwin_tmpdir_resolvers_enforce_boundaries() {
+    assert_eq!(
+        resolve_host_home_from(|k| (k == "HOME").then(|| " /Users/alice ".to_owned())),
+        Some(PathBuf::from("/Users/alice"))
+    );
+    assert_eq!(
+        resolve_host_home_from(|k| (k == "HOME").then(|| "   ".to_owned())),
+        None
+    );
+    assert_eq!(
+        resolve_darwin_tmpdir_fallback_from(|k| {
+            (k == "TMPDIR").then(|| "/var/folders/mf/abc/T/".to_owned())
+        }),
+        Some(PathBuf::from("/var/folders/mf/abc/T/"))
+    );
+    assert_eq!(
+        resolve_darwin_tmpdir_fallback_from(|k| {
+            (k == "TMPDIR").then(|| "/private/var/folders/mf/abc/T".to_owned())
+        }),
+        Some(PathBuf::from("/private/var/folders/mf/abc/T"))
+    );
+    assert_eq!(
+        resolve_darwin_tmpdir_fallback_from(|k| (k == "TMPDIR").then(|| "/tmp".to_owned())),
+        None
+    );
 }
 
 #[test]
@@ -1358,6 +1626,13 @@ fn workspace_capability_groups_and_surfaces_satisfy_agent_native_laws() -> TestR
         "Part::Blob",
         "OMS",
         "EventStore",
+        "nono",
+        "Seatbelt",
+        "SBPL",
+        "sandbox_init",
+        "sandbox-exec",
+        "confstr",
+        "DARWIN_USER_TEMP_DIR",
     ];
     for raw_source in ["ext:workspace", "node:macbook"] {
         assert_agent_native_group_surface(&manager, raw_source, &forbidden_jargon)?;
@@ -1558,6 +1833,7 @@ fn sample_workspace_status_report() -> (
             requested_mode: SandboxMode::Auto,
             effective_level: SandboxLevel::LinuxLandlock,
             landlock_active: true,
+            seatbelt_active: false,
             oom_score_adj_active: true,
             note: "Linux Landlock LSM active".to_owned(),
         },
@@ -1592,10 +1868,27 @@ fn workspace_cli_renders_status_list_upsert_and_remove_views() {
 
     let styled = render_workspace_status(&report, ColorMode::Enabled, Some(140));
     assert!(styled.contains("linux_landlock"));
+    assert!(styled.contains("landlock: on"));
     assert!(styled.contains("transient timeout"));
     assert!(styled.contains("/workspace (+1 extra)"));
     assert!(styled.contains("unavailable"));
     assert!(styled.contains("Config Rev"));
+
+    let mut macos_report = report.clone();
+    macos_report.sandbox = om_ext_workspace::SandboxReport {
+        os: "macos".to_owned(),
+        arch: "aarch64".to_owned(),
+        requested_mode: SandboxMode::Strict,
+        effective_level: om_ext_workspace::SandboxLevel::MacosSeatbelt,
+        landlock_active: false,
+        seatbelt_active: true,
+        oom_score_adj_active: false,
+        note: "macOS Seatbelt active".to_owned(),
+    };
+    let macos_view = render_workspace_status(&macos_report, ColorMode::Plain, Some(140));
+    assert!(macos_view.contains("macos_seatbelt (seatbelt: on)"));
+    assert!(!macos_view.contains("landlock:"));
+    assert!(!macos_view.contains("oom_score_adj:"));
 
     let plain = render_workspace_status(&report, ColorMode::Plain, Some(140));
     assert!(!plain.contains("\x1b["));

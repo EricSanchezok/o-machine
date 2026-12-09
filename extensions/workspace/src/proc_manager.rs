@@ -55,6 +55,10 @@ pub struct ProcessManagerConfig {
     pub sandbox_mode: SandboxMode,
     /// Optional path to `oms-ext-workspace` enabling Linux zero-`unsafe` self-reexec `_exec-child`.
     pub self_exe: Option<PathBuf>,
+    /// Optional real host user `$HOME` captured once at startup (macOS red-line denies & `RUSTUP_HOME`).
+    pub host_home: Option<PathBuf>,
+    /// Optional per-user macOS Darwin temp/cache directories captured once at startup.
+    pub darwin_temp_dirs: Vec<PathBuf>,
     /// Operational limits (`0` / `None` = unlimited by default).
     pub limits: WorkspaceLimits,
 }
@@ -320,6 +324,8 @@ pub struct ProcessManager {
     spool_dir: PathBuf,
     skills_dir: Option<PathBuf>,
     self_exe: Option<PathBuf>,
+    host_home: Option<PathBuf>,
+    darwin_temp_dirs: Vec<PathBuf>,
     policy: RwLock<ProcessRuntimePolicy>,
     signal_client: Option<OMachineClient>,
     signal_namespace: Option<String>,
@@ -345,6 +351,8 @@ impl ProcessManager {
             spool_dir: config.spool_dir,
             skills_dir: config.skills_dir,
             self_exe: config.self_exe,
+            host_home: config.host_home,
+            darwin_temp_dirs: config.darwin_temp_dirs,
             policy: RwLock::new(ProcessRuntimePolicy {
                 child_env: config.child_env,
                 sandbox_mode: config.sandbox_mode,
@@ -878,6 +886,8 @@ impl ProcessManager {
             pipe_stdin,
             sandbox_mode: policy.sandbox_mode,
             self_exe: self.self_exe.clone(),
+            host_home: self.host_home.clone(),
+            darwin_temp_dirs: self.darwin_temp_dirs.clone(),
         })?;
         let pid = spawned.child.id();
         let (spool, disk_writer) =

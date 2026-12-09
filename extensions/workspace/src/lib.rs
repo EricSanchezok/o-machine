@@ -95,6 +95,11 @@ pub use network::{
 #[cfg(feature = "host")]
 pub use path::{CollectedWorkspaceFile, WorkspaceDir, WorkspaceDirs, WorkspaceFileSlice};
 #[cfg(feature = "host")]
+pub use platform::{
+    LinuxSandboxPlan, MacosRwEntry, MacosSandboxPlan, MacosSeatbeltInvocation,
+    build_linux_sandbox_plan, build_macos_sandbox_plan, compile_macos_seatbelt_profile,
+};
+#[cfg(feature = "host")]
 pub use probe::{WorkspaceProbe, probe_workspace};
 #[cfg(feature = "host")]
 pub use proc_manager::{

@@ -31,6 +31,7 @@ pub fn probe_sandbox(mode: SandboxMode) -> Result<SandboxReport> {
         requested_mode: mode,
         effective_level: SandboxLevel::JobObjectOnly,
         landlock_active: false,
+        seatbelt_active: false,
         oom_score_adj_active: false,
         note: "Windows JobObject seam active (zero unsafe Win32 ACL); use Linux Docker/WSL2 sidecar for strict isolation".to_owned(),
     })

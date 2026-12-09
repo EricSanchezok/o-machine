@@ -323,6 +323,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         allow_skill_write = resolved.allow_skill_write,
         sandbox_level = ?sandbox.effective_level,
         landlock_active = sandbox.landlock_active,
+        seatbelt_active = sandbox.seatbelt_active,
         oom_score_adj_active = sandbox.oom_score_adj_active,
         mirror_mode = ?mirror_mode,
         mirror_profile = %mirror_profile,

@@ -6,7 +6,9 @@
 //! - [`unix`] (shared POSIX `process-wrap` `ProcessGroup::leader()` + `SIGTERM -> SIGKILL`):
 //!   - [`unix::linux`]: Cloud Linux Sidecar hardening (`oom_score_adj=+1000` + `landlock 0.4` via
 //!     zero-`unsafe` self-reexec `_exec-child`, plus cgroup `memory.events` OOM diagnostics).
-//!   - [`unix::macos`]: Reserved macOS Seatbelt seam (runs cleanly under POSIX `ProcessGroup`).
+//!   - [`unix::macos`]: Native macOS Seatbelt confinement via Apple's `/usr/bin/sandbox-exec`
+//!     with `-D` parameterized SBPL rules (zero `unsafe`, zero extra crates, strict write allowlist
+//!     + open read/exec + red-line credential/Keychain denies).
 //! - [`windows`]: Reserved Windows `JobObject` seam (zero `unsafe` Win32 ACL mutation).
 
 #[cfg(unix)]
@@ -15,13 +17,14 @@ pub mod unix;
 pub mod windows;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{Result, SandboxMode, SandboxReport};
+use crate::contract::{Result, SandboxMode, SandboxReport, WorkspaceError};
 
 /// Platform-independent launch specification for a single workspace command.
 #[derive(Debug, Clone)]
@@ -50,6 +53,12 @@ pub struct LaunchSpec {
     pub sandbox_mode: SandboxMode,
     /// Optional path to `oms-ext-workspace` enabling Linux zero-`unsafe` self-reexec `_exec-child`.
     pub self_exe: Option<PathBuf>,
+    /// Optional real host user `$HOME` directory captured once at daemon startup (used on macOS for
+    /// red-line sensitive deny paths and `RUSTUP_HOME` continuity under isolated child `$HOME`).
+    pub host_home: Option<PathBuf>,
+    /// Optional per-user macOS Darwin temp/cache directories (`DARWIN_USER_TEMP_DIR` /
+    /// `DARWIN_USER_CACHE_DIR`) captured once at startup for native Apple/Clang/Swift tools.
+    pub darwin_temp_dirs: Vec<PathBuf>,
 }
 
 /// Spawned OS process handle with separated stdio streams and pre-spawn OOM diagnostic baseline.
@@ -190,6 +199,340 @@ pub fn build_linux_sandbox_plan(spec: &LaunchSpec) -> LinuxSandboxPlan {
     }
 }
 
+/// Pure, cross-platform description of the macOS Seatbelt confinement plan compiled into a
+/// `-D`-parameterized `/usr/bin/sandbox-exec` profile (unit-tested on every OS, enforced on macOS).
+///
+/// Follows the strict-write / open-read / red-line-deny model aligned with Codex and Claude Code:
+/// writes are strictly confined to `read_write_paths`, system/toolchain reads and exec stay open
+/// for zero developer friction, and sensitive host credentials/keychains/private stores in
+/// `deny_paths` are blocked at the kernel layer via last-match-wins Seatbelt rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacosSandboxPlan {
+    /// Shell command string executed after confinement.
+    pub command: String,
+    /// Canonical working directory (`chdir` target).
+    pub cwd: PathBuf,
+    /// Directories and character devices granted read-write Seatbelt access (strict write allowlist).
+    pub read_write_paths: Vec<PathBuf>,
+    /// Red-line sensitive host paths denied for read/write/exec/socket access (last-match-wins).
+    pub deny_paths: Vec<PathBuf>,
+    /// Whether to apply macOS Seatbelt kernel confinement.
+    pub enable_seatbelt: bool,
+    /// When `true`, abort child launch if Seatbelt cannot be enforced on this host.
+    pub strict_seatbelt: bool,
+}
+
+/// Concrete read-write target passed into [`compile_macos_seatbelt_profile`], distinguishing
+/// directories (`subpath`) from files/character devices (`literal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosRwEntry {
+    /// Host path to allow for `file-write*` and `file-ioctl`.
+    pub path: PathBuf,
+    /// `true` for directories (`subpath`), `false` for regular files or `/dev/*` devices (`literal`).
+    pub is_dir: bool,
+}
+
+/// Compiled `/usr/bin/sandbox-exec` invocation (`-p <policy>` + `-D<key>=<value>` bindings).
+///
+/// All dynamic host paths are bound strictly via `(param "<KEY>")` and `-D<KEY>=<VALUE>` (adopted
+/// from `openai/codex`), eliminating SBPL string-interpolation injection by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosSeatbeltInvocation {
+    /// Pure ASCII SBPL policy referencing dynamic paths solely through `(param "...")`.
+    pub policy: String,
+    /// `(key, value)` pairs passed to `/usr/bin/sandbox-exec` as `-D<key>=<value>`.
+    pub params: Vec<(String, String)>,
+}
+
+/// Static SBPL base ruleset shared by every confined macOS command.
+///
+/// Combines Apache-2.0 hardened primitives from `openai/codex` (`seatbelt_base_policy.sbpl`:
+/// `kern.grade_cputype` JVM sysctl, same-sandbox signal/process-info) and `always-further/nono`
+/// (`crates/nono/src/sandbox/macos.rs`: all 5 legacy + modern Keychain Mach IPC daemon denies,
+/// `ipc-posix-sem*` for Python multiprocessing, TTY/PTY `file-ioctl`, `(deny mach-priv*)`).
+const MACOS_SEATBELT_BASE_POLICY: &str = "\
+(version 1)\n\
+(deny default)\n\
+(allow process-fork)\n\
+(allow process-exec*)\n\
+(allow file-map-executable)\n\
+(allow process-info* (target self))\n\
+(allow process-info* (target same-sandbox))\n\
+(allow signal (target self))\n\
+(allow signal (target same-sandbox))\n\
+(allow sysctl-read)\n\
+(allow sysctl-write (sysctl-name \"kern.grade_cputype\"))\n\
+(allow mach-lookup)\n\
+(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n\
+(deny mach-lookup (global-name \"com.apple.securityd\"))\n\
+(deny mach-lookup (global-name \"com.apple.security.keychaind\"))\n\
+(deny mach-lookup (global-name \"com.apple.secd\"))\n\
+(deny mach-lookup (global-name \"com.apple.security.agent\"))\n\
+(allow mach-per-user-lookup)\n\
+(allow mach-task-name)\n\
+(deny mach-priv*)\n\
+(allow ipc-posix-shm-read-data)\n\
+(allow ipc-posix-shm-write-data)\n\
+(allow ipc-posix-shm-write-create)\n\
+(allow ipc-posix-sem*)\n\
+(allow system-fsctl)\n\
+(allow system-info)\n\
+(allow pseudo-tty)\n\
+(allow file-ioctl (literal \"/dev/tty\"))\n\
+(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))\n\
+(allow file-ioctl (regex #\"^/dev/pty[a-z][0-9a-f]+$\"))\n\
+(allow file-read*)\n";
+
+/// Standard macOS scratch directories and character devices granted read-write access alongside
+/// `workspace_root`, `extra_dirs`, isolated `home_dir`, `temp_dir`, and per-user Darwin temp dirs.
+pub const MACOS_SEATBELT_RW_DEFAULTS: &[&str] = &[
+    "/tmp",
+    "/private/tmp",
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/full",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/dtracehelper",
+];
+
+/// Minimal red-line sensitive subpaths under the real host `$HOME` blocked at the macOS Seatbelt
+/// kernel layer (keychains, cloud/SSH/registry credentials, browser stores, private messages/mail,
+/// and O-Machine daemon/client secrets).
+///
+/// O-Machine paths target exact sensitive subpaths rather than `~/.o-machine-server` as a whole so
+/// supervised `oms ExtensionHost` workspaces (`~/.o-machine-server/workspaces/...`) are never shadowed.
+pub const MACOS_REDLINE_DENY_SUBDIRS: &[&str] = &[
+    // Cryptographic keys, cloud/registry/CLI credentials, and password managers
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".gcloud",
+    ".kube",
+    ".docker",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".vault-token",
+    ".terraform.d",
+    ".config/op",
+    ".1password",
+    ".password-store",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    // macOS Keychains & 1Password containers (Mach IPC daemons are also blocked in MACOS_SEATBELT_BASE_POLICY)
+    "Library/Keychains",
+    "Library/Group Containers/2BUA8C4S2C.com.1password",
+    "Library/Application Support/1Password",
+    "Library/Containers/com.1password.1password",
+    // Browser cookies/passwords & private personal stores
+    "Library/Safari",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
+    "Library/Application Support/BraveSoftware",
+    "Library/Messages",
+    "Library/Mail",
+    "Library/Cookies",
+    // O-Machine client tokens & server secrets (precise subpaths)
+    ".o-machine/tokens",
+    ".o-machine/machines.toml",
+    ".o-machine-server/identity",
+    ".o-machine-server/secrets",
+    ".o-machine-server/data",
+    ".o-machine-server/backups",
+    ".o-machine-server/oms.lock",
+    ".o-machine-server/secrets.env",
+];
+
+/// Collects strict ancestor directories of `deny_paths` that lie inside any directory in
+/// `writable_dirs` (excluding `/`), so [`compile_macos_seatbelt_profile`] can pin them with
+/// `(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal ...)))` and prevent
+/// `mv`/rename bypasses when a broad parent directory (such as `$HOME`) is explicitly mounted RW.
+#[must_use]
+pub fn collect_protected_deny_ancestors(
+    deny_paths: &[PathBuf],
+    writable_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut ancestors = Vec::new();
+    for deny in deny_paths {
+        let mut cur = deny.parent();
+        while let Some(anc) = cur {
+            if anc != Path::new("/") && writable_dirs.iter().any(|rw| anc.starts_with(rw)) {
+                push_unique_path(&mut ancestors, anc.to_path_buf());
+            }
+            cur = anc.parent();
+        }
+    }
+    ancestors
+}
+
+/// Compiles resolved macOS Seatbelt read-write targets, red-line deny paths, and move-protected
+/// ancestor directories into a `-D`-parameterized [`MacosSeatbeltInvocation`].
+pub fn compile_macos_seatbelt_profile(
+    rw_entries: &[MacosRwEntry],
+    deny_paths: &[PathBuf],
+    protected_ancestors: &[PathBuf],
+) -> Result<MacosSeatbeltInvocation> {
+    let mut policy = String::from(MACOS_SEATBELT_BASE_POLICY);
+    let mut params =
+        Vec::with_capacity(rw_entries.len() + deny_paths.len() + protected_ancestors.len());
+
+    let mut seen_rw = Vec::<(String, bool)>::new();
+    for entry in rw_entries {
+        let val = validate_seatbelt_param_path(&entry.path)?;
+        if seen_rw
+            .iter()
+            .any(|(existing, is_dir)| existing == &val && *is_dir == entry.is_dir)
+        {
+            continue;
+        }
+        let idx = seen_rw.len();
+        seen_rw.push((val.clone(), entry.is_dir));
+        let key = format!("RW_{idx}");
+        let matcher = if entry.is_dir { "subpath" } else { "literal" };
+        let _ = writeln!(policy, "(allow file-write* ({matcher} (param \"{key}\")))");
+        let _ = writeln!(policy, "(allow file-ioctl ({matcher} (param \"{key}\")))");
+        params.push((key, val));
+    }
+
+    policy.push_str("(allow network*)\n(allow system-socket)\n");
+
+    let mut seen_deny = Vec::<String>::new();
+    for path in deny_paths {
+        let val = validate_seatbelt_param_path(path)?;
+        if seen_deny.iter().any(|existing| existing == &val) {
+            continue;
+        }
+        let idx = seen_deny.len();
+        seen_deny.push(val.clone());
+        let key = format!("DENY_{idx}");
+        let _ = writeln!(
+            policy,
+            "(allow file-read-metadata (subpath (param \"{key}\")))"
+        );
+        let _ = writeln!(policy, "(deny file-read-data (subpath (param \"{key}\")))");
+        let _ = writeln!(policy, "(deny file-write* (subpath (param \"{key}\")))");
+        let _ = writeln!(policy, "(deny process-exec* (subpath (param \"{key}\")))");
+        let _ = writeln!(
+            policy,
+            "(deny file-map-executable (subpath (param \"{key}\")))"
+        );
+        let _ = writeln!(
+            policy,
+            "(deny network-outbound (subpath (param \"{key}\")))"
+        );
+        params.push((key, val));
+    }
+
+    let mut seen_anc = Vec::<String>::new();
+    for anc in protected_ancestors {
+        let val = validate_seatbelt_param_path(anc)?;
+        if seen_anc.iter().any(|existing| existing == &val) {
+            continue;
+        }
+        let idx = seen_anc.len();
+        seen_anc.push(val.clone());
+        let key = format!("DENY_ANC_{idx}");
+        let _ = writeln!(
+            policy,
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"{key}\"))))"
+        );
+        params.push((key, val));
+    }
+
+    Ok(MacosSeatbeltInvocation { policy, params })
+}
+
+fn validate_seatbelt_param_path(path: &Path) -> Result<String> {
+    let Some(raw) = path.to_str() else {
+        return Err(WorkspaceError::Process(format!(
+            "Seatbelt path '{}' is not valid UTF-8",
+            path.display()
+        )));
+    };
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(WorkspaceError::Process(
+            "Seatbelt path must be non-empty and contain no NUL bytes".to_owned(),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Builds a deterministic [`MacosSandboxPlan`] directly from a [`LaunchSpec`], enforcing a strict
+/// write allowlist and shadow-guarded red-line sensitive denies.
+#[must_use]
+pub fn build_macos_sandbox_plan(spec: &LaunchSpec) -> MacosSandboxPlan {
+    let mut read_write_paths: Vec<PathBuf> = MACOS_SEATBELT_RW_DEFAULTS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    for dir in &spec.darwin_temp_dirs {
+        if !dir.as_os_str().is_empty() {
+            push_unique_path(&mut read_write_paths, dir.clone());
+        }
+    }
+    push_unique_path(&mut read_write_paths, spec.workspace_root.clone());
+    for extra in &spec.extra_dirs {
+        push_unique_path(&mut read_write_paths, extra.clone());
+    }
+    push_unique_path(&mut read_write_paths, spec.home_dir.clone());
+    push_unique_path(&mut read_write_paths, spec.temp_dir.clone());
+
+    let mut granted_roots: Vec<PathBuf> = Vec::with_capacity(3 + spec.extra_dirs.len());
+    push_granted_root_variants(&mut granted_roots, &spec.workspace_root);
+    for extra in &spec.extra_dirs {
+        push_granted_root_variants(&mut granted_roots, extra);
+    }
+    push_granted_root_variants(&mut granted_roots, &spec.home_dir);
+    push_granted_root_variants(&mut granted_roots, &spec.temp_dir);
+
+    let mut deny_paths = Vec::new();
+    let system_keychains = PathBuf::from("/Library/Keychains");
+    if !deny_shadows_granted_root(&system_keychains, &granted_roots) {
+        push_unique_path(&mut deny_paths, system_keychains);
+    }
+    if let Some(host_home) = &spec.host_home
+        && !host_home.as_os_str().is_empty()
+    {
+        for rel in MACOS_REDLINE_DENY_SUBDIRS {
+            let candidate = host_home.join(rel);
+            if !deny_shadows_granted_root(&candidate, &granted_roots) {
+                push_unique_path(&mut deny_paths, candidate);
+            }
+        }
+    }
+
+    MacosSandboxPlan {
+        command: spec.command.clone(),
+        cwd: spec.cwd.clone(),
+        read_write_paths,
+        deny_paths,
+        enable_seatbelt: spec.sandbox_mode != SandboxMode::None,
+        strict_seatbelt: spec.sandbox_mode == SandboxMode::Strict,
+    }
+}
+
+/// Detects per-user OS scratch/cache directories needed by native toolchains once at startup
+/// (on macOS, queries per-user `DARWIN_USER_TEMP_DIR` / `DARWIN_USER_CACHE_DIR`; empty elsewhere).
+#[must_use]
+pub fn detect_host_temp_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        unix::macos::detect_darwin_user_temp_dirs()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Returns the active host shell executable invoked by [`spawn_child`] on the current platform.
 #[must_use]
 pub fn active_shell() -> &'static str {
@@ -264,12 +607,10 @@ pub fn probe_sandbox(mode: SandboxMode, self_exe_available: bool) -> Result<Sand
     {
         let _ = self_exe_available;
         if mode == SandboxMode::Strict {
-            return Err(crate::contract::WorkspaceError::SandboxUnavailable(
-                format!(
-                    "strict sandbox unsupported on OS '{}'",
-                    std::env::consts::OS
-                ),
-            ));
+            return Err(WorkspaceError::SandboxUnavailable(format!(
+                "strict sandbox unsupported on OS '{}'",
+                std::env::consts::OS
+            )));
         }
         Ok(SandboxReport {
             os: std::env::consts::OS.to_owned(),
@@ -277,6 +618,7 @@ pub fn probe_sandbox(mode: SandboxMode, self_exe_available: bool) -> Result<Sand
             requested_mode: mode,
             effective_level: crate::contract::SandboxLevel::ProcessGroupOnly,
             landlock_active: false,
+            seatbelt_active: false,
             oom_score_adj_active: false,
             note: "running with basic process-group isolation".to_owned(),
         })
@@ -349,4 +691,34 @@ fn push_unique_path(dst: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !dst.iter().any(|existing| existing == &candidate) {
         dst.push(candidate);
     }
+}
+
+fn push_granted_root_variants(dst: &mut Vec<PathBuf>, root: &Path) {
+    push_unique_path(dst, root.to_path_buf());
+    if let Ok(canon) = std::fs::canonicalize(root) {
+        push_unique_path(dst, canon);
+    }
+}
+
+/// Shadow-Guard: returns `true` when `deny_candidate` equals or is an ancestor of any explicitly
+/// granted writable root, preventing Seatbelt last-match-wins deny rules from accidentally
+/// blocking a user-authorized or `oms ExtensionHost`-supervised workspace root.
+fn deny_shadows_granted_root(deny_candidate: &Path, granted_roots: &[PathBuf]) -> bool {
+    let canonical = std::fs::canonicalize(deny_candidate).ok();
+    let parent_canonical = deny_candidate
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .and_then(|canon_parent| {
+            deny_candidate
+                .file_name()
+                .map(|name| canon_parent.join(name))
+        });
+
+    granted_roots.iter().any(|root| {
+        root.starts_with(deny_candidate)
+            || canonical.as_deref().is_some_and(|c| root.starts_with(c))
+            || parent_canonical
+                .as_deref()
+                .is_some_and(|c| root.starts_with(c))
+    })
 }

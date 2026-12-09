@@ -69,7 +69,7 @@ use crate::contract::{
 use crate::env::OMACHINE_SKILLS_DIR;
 use crate::network::{apply_mirror_defaults, resolve_mirror_profile};
 use crate::path::WorkspaceDirs;
-use crate::platform::{active_shell, probe_sandbox};
+use crate::platform::{active_shell, detect_host_temp_dirs, probe_sandbox};
 use crate::probe::{WorkspaceProbe, probe_workspace};
 use crate::proc_manager::{
     ExecRequest, ExecResponse, ProcRequest, ProcResponse, ProcessManager, ProcessManagerConfig,
@@ -230,6 +230,8 @@ impl WorkspaceManager {
             child_env: effective_child_env,
             sandbox_mode: config.sandbox_mode,
             self_exe: config.self_exe,
+            host_home: crate::env::host_home_dir(),
+            darwin_temp_dirs: detect_host_temp_dirs(),
             limits: config.limits.clone(),
         })
         .with_signal_client(config.omachine.clone(), control_namespace.clone());
@@ -2361,6 +2363,10 @@ fn format_sandbox_summary(sandbox: &SandboxReport, has_skills_dir: bool) -> Stri
             format!(
                 "filesystem sandboxed (rw: workspace root and any attached extra directories, persistent workspace $HOME, per-command $TMPDIR, /tmp; ro: system paths, spool logs{skills_ro})"
             )
+        }
+        SandboxLevel::MacosSeatbelt => {
+            "filesystem sandboxed (writes restricted to workspace root, attached extra directories, persistent workspace $HOME, and temporary directories; reads allowed for system and toolchains; sensitive host credentials, keychains, and private stores blocked)"
+                .to_owned()
         }
         SandboxLevel::LinuxProcessGroup
         | SandboxLevel::ProcessGroupOnly
