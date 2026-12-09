@@ -2,9 +2,15 @@
 # Minimal O-Machine Server (`oms`) production image — zero extensions baked in.
 # Install extensions dynamically at runtime via `om ext install <id>` or pair
 # with an isolated `oms-ext-workspace` sidecar (`deploy/docker-compose.standard.yml`).
+#
+# Optional build-time mirror overrides (defaults stay global upstream for CI):
+#   docker build -f deploy/Dockerfile.oms --build-arg APT_MIRROR=mirrors.aliyun.com .
 
 ARG RUST_VERSION=1.98
-FROM rust:${RUST_VERSION}-bookworm AS builder
+ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
 
 ARG TARGETARCH
 WORKDIR /src
@@ -20,14 +26,21 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     cargo build --release --locked --package o-machine-server --bin oms \
     && cp /src/target/release/oms /usr/local/bin/oms
 
-FROM debian:bookworm-slim AS runtime
+FROM ${DEBIAN_IMAGE} AS runtime
+
+ARG APT_MIRROR=
 
 LABEL org.opencontainers.image.title="o-machine-server" \
       org.opencontainers.image.description="Minimal O-Machine daemon (oms) with SQLite/FS persistence and hot-pluggable Extension Plane" \
       org.opencontainers.image.source="https://github.com/EricSanchezok/o-machine" \
       org.opencontainers.image.licenses="MPL-2.0"
 
-RUN apt-get update \
+RUN if [ -n "${APT_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" "$f"; \
+      done; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 omachine \
@@ -46,6 +59,9 @@ WORKDIR /var/lib/o-machine
 VOLUME ["/var/lib/o-machine"]
 EXPOSE 8080
 STOPSIGNAL SIGTERM
+
+# Build-time ABI & non-root smoke check across amd64/arm64.
+RUN /usr/local/bin/oms --version
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8080/livez"]

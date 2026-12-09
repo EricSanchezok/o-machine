@@ -47,6 +47,11 @@ services:
       - /run/handoff:uid=10001,gid=10001,mode=0700,size=1m
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
     networks:
       - omachine_net
     healthcheck:
@@ -73,6 +78,11 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
     networks:
       - omachine_net
 

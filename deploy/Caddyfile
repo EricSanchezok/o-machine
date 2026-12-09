@@ -20,4 +20,22 @@
 	reverse_proxy oms:8080 {
 		flush_interval -1
 	}
+
+	# Optional same-origin static Web client (`apps/web` dist/) with zero CORS configuration:
+	# Mount the built frontend bundle at `/srv/web:ro` on the `caddy` service and replace the
+	# `reverse_proxy` block above with:
+	#
+	# handle /v1/* {
+	# 	reverse_proxy oms:8080 {
+	# 		flush_interval -1
+	# 	}
+	# }
+	# handle /livez {
+	# 	reverse_proxy oms:8080
+	# }
+	# handle {
+	# 	root * /srv/web
+	# 	try_files {path} /index.html
+	# 	file_server
+	# }
 }

@@ -1,0 +1,33 @@
+# Hardened systemd oneshot service for daily online O-Machine Server (`oms`) backups.
+#
+# Install alongside `deploy/systemd/oms-backup.timer`:
+#   sudo install -d -m 0755 /usr/local/lib/o-machine
+#   sudo install -m 0755 deploy/backup.sh /usr/local/lib/o-machine/backup.sh
+#   sudo cp deploy/systemd/oms-backup.service deploy/systemd/oms-backup.timer /etc/systemd/system/
+#   # Optional: create /etc/o-machine/backup.env (chmod 0600) with:
+#   #   OMACHINE_BACKUP_MODE=native
+#   #   OMACHINE_BACKUP_OUT_DIR=/var/lib/o-machine/backups
+#   #   OMACHINE_BACKUP_KEEP=14
+#   #   # Optional offsite upload (pick any):
+#   #   # OMACHINE_BACKUP_S3_URI=s3://my-bucket/o-machine-backups
+#   #   # OMACHINE_BACKUP_OSS_URI=oss://my-bucket/o-machine-backups
+#   #   # OMACHINE_BACKUP_RCLONE_REMOTE=myremote:o-machine-backups
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now oms-backup.timer
+
+[Unit]
+Description=Online backup for O-Machine Server (oms)
+Documentation=https://github.com/EricSanchezok/o-machine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=OMACHINE_BACKUP_MODE=auto
+Environment=OMACHINE_BACKUP_KEEP=7
+EnvironmentFile=-/etc/o-machine/backup.env
+ExecStart=/usr/local/lib/o-machine/backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

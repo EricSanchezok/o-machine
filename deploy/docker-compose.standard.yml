@@ -41,6 +41,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.workspace
+      target: ${OMS_WORKSPACE_TARGET:-runtime}
     restart: unless-stopped
     init: true
     depends_on:
@@ -75,6 +76,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
     networks:
       - omachine_net
 

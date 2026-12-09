@@ -4,11 +4,40 @@ This directory contains production-ready container images, Docker Compose preset
 
 ## Architecture at a Glance
 
-- **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
+- **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions, optional `APT_MIRROR`/`RUST_IMAGE`/`DEBIAN_IMAGE` build overrides, and bounded `20m × 3` JSON log rotation). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
 - **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`. Published in two tags: default `:latest` (standard dev & personal-agent environment with `git`, `rg`, `fd`, `jq`, `sqlite3`, `tmux`, `procps`, `python3` + `uv`/`uvx`, `node` 22 + `npm`/`npx`) and `:slim` (minimal shell + search base). Includes zero-config startup mirror detection (`OMACHINE_WORKSPACE_MIRROR=auto`) that automatically switches `uv`/`pip`/`npm`/`go`/`rustup`/`hf` to Mainland China mirrors when global registries are blocked or severely degraded.
 - **Isolated Browser Sidecar (`deploy/Dockerfile.browser`)**: ships `oms-ext-browser` alongside SHA-256-verified pinned `PinchTab` (`v0.15.2`), Debian `chromium`, and `fonts-noto-cjk` in its own unprivileged container (`UID 10001`, `init: true`, `shm_size: "1gb"`, `cap_drop: [ALL]`, `no-new-privileges: true`). Connects with manifest-scoped `TokenPolicy::extension(ExtensionPermissions)` (`ext:browser`, `/run/secrets/browser_token`, `extensions/browser/extension.toml`) and derives its AEAD credential vault & state-snapshot keys from `/run/secrets/browser_master_key`.
 - **Self-Hosted LiveKit SFU Preset (`deploy/docker-compose.livekit.yml` + `deploy/livekit.yaml.example`)**: single-node zero-Redis `livekit/livekit-server` deployment (`network_mode: host`, `room.auto_create: false`, UDP `50000-60000`, TCP `7881`, `sysctl` socket buffer guidance, and TURN SSRF egress hardening checklist) paired with the pure-Rust `realtime` extension (`om-ext-realtime`, installable directly via `om ext install realtime` with zero media-plane bloat inside `oms`).
 - **Dynamic Extension Distribution**: install, pin, hot-upgrade, or roll back extensions at runtime from any paired device with `om ext search`, `om ext install <pkg> [--as <id>]`, `om ext tree`, `om ext rollback <id>`, and `om ext lock {export, sync}` — `oms` verifies Ed25519 signatures and SHA-256 digests over HTTPS (anti-SSRF hardened) against `<data-dir>/extensions/trust.json`, blocks silent permission escalations, cross-package hijacks, and downgrades, and performs quiesced 4-in-1 cold-state (`bundle/` + `data/` + `StateStore["ext:<id>:*"]` + meta) snapshots with automatic and manual rollback.
+
+---
+
+## Quickstart 0: One-Command Guided Setup (`./deploy/setup.sh`)
+
+Works identically on any Linux VPS (**Alibaba Cloud ECS**, **AWS EC2**, **Hetzner**, **DigitalOcean**, **Tencent/Huawei Cloud**) or self-hosted Linux/macOS host (`amd64` and `arm64`):
+
+```bash
+# Interactive guided wizard (selects preset, exposure mode, image pull/build, generates
+# idempotent 0400 UID-10001 secrets + 0600 deploy/.env, starts stack, and prints pairing URI)
+./deploy/setup.sh
+
+# Non-interactive examples:
+# 1) Standard (oms + workspace) + Auto-HTTPS on AWS / Hetzner / DigitalOcean
+./deploy/setup.sh --preset standard --exposure tls --domain om.example.com --non-interactive
+
+# 2) Full (oms + workspace + browser) built from checkout with Mainland China Debian mirror
+./deploy/setup.sh --preset full --exposure tls --domain om.example.com \
+  --mode build --apt-mirror mirrors.aliyun.com --non-interactive
+
+# 3) Private Tailscale Serve (zero open public ports)
+./deploy/setup.sh --preset standard --exposure tailscale --non-interactive
+```
+
+What `./deploy/setup.sh` configures automatically:
+- **Idempotent secrets (`deploy/secrets/`, `0700` dir / `0400` files)**: generates missing 256-bit tokens (`workspace_token`, `browser_token`, `browser_master_key`), applies `chown 10001:10001` on Linux for standalone Docker Engine, and never overwrites existing tokens on re-runs.
+- **Deterministic `deploy/.env` (`0600`)**: backs up any prior `.env` to `.env.bak.<timestamp>` (`0600`), sets `COMPOSE_FILE`, `COMPOSE_PROFILES`, `OMS_DOMAIN`, `OMACHINE_ADVERTISED_ENDPOINTS`, and `OMACHINE_TRUSTED_PROXIES`, and manages gitignored `deploy/docker-compose.local.yml` automatically for `--preset full`.
+- **Day-2 simplicity**: after setup, routine operations inside `deploy/` need zero `-f` flags (`cd deploy && docker compose ps / logs -f oms / pull && docker compose up -d`).
+- **Pre-release & Mainland China networking**: use `--mode pull` once GHCR release tags are published, or `--mode build` (with optional `--apt-mirror mirrors.aliyun.com`) to build directly from a git checkout.
 
 ---
 
@@ -80,7 +109,7 @@ docker compose \
   up -d
 ```
 
-To run **both** `oms-workspace` and `oms-browser` together — or multiple isolated sidecar instances of the same package — supply a small local override listing each `--external-extension` flag (and manifest volume mount) on `oms` (so neither Compose override replaces the other's `oms.command` array), or declare each sidecar under `[[extensions.external]]` in `config.toml` using `manifest_file` with an optional `extension_id` mount override (mirroring `--as <id>` for supervised bundles).
+To run **both** `oms-workspace` and `oms-browser` together, run `./deploy/setup.sh --preset full` (which generates a gitignored `deploy/docker-compose.local.yml` combining both `--external-extension` flags cleanly) — or, for custom / multi-instance sidecars of the same package, supply a local override listing each `--external-extension` flag (and manifest volume mount) on `oms`, or declare each sidecar under `[[extensions.external]]` in `config.toml` using `manifest_file` with an optional `extension_id` mount override (mirroring `--as <id>` for supervised bundles).
 
 ---
 
@@ -202,7 +231,21 @@ Operator security & snapshot controls:
 
 ## Backups, Restore & Diagnostics (`oms backup` / `restore` / `doctor`)
 
-All persistent state (`o-machine.db`, `blobs/`, `identity/`, `secrets/`, `extensions/`, `config.toml`, `secrets.env`) can be backed up **online** while `oms` is live using SQLite's online Backup API:
+All persistent state (`o-machine.db`, `blobs/`, `identity/`, `secrets/`, `extensions/`, `config.toml`, `secrets.env`) can be backed up **online** while `oms` is live using SQLite's online Backup API.
+
+Use the cloud-agnostic [`deploy/backup.sh`](backup.sh) script for unattended cron or `systemd` backups with atomic `0600` output, strict retention pruning (`oms-backup-*.tar.gz` only), and optional vendor-neutral offsite sync:
+
+```bash
+# Auto-detect running Docker `oms` container (or local `oms` binary), keep 7 newest snapshots
+./deploy/backup.sh --out-dir ./deploy/backups --keep 7
+
+# Optional read-only `oms doctor` preflight + offsite upload (pick any: S3/R2/MinIO, OSS, rclone)
+./deploy/backup.sh --doctor --keep 14 --s3-uri s3://my-bucket/o-machine-backups
+./deploy/backup.sh --doctor --keep 14 --oss-uri oss://my-bucket/o-machine-backups
+./deploy/backup.sh --doctor --keep 14 --rclone-remote myremote:o-machine-backups
+```
+
+Or run the underlying `oms` commands directly:
 
 ```bash
 # Run diagnostics (strictly read-only; exits non-zero on any failure)
@@ -211,10 +254,6 @@ docker compose -f deploy/docker-compose.yml exec oms oms doctor
 # Create a consistent 0600 backup archive with SHA-256 manifest
 docker compose -f deploy/docker-compose.yml exec oms \
   oms backup --output /var/lib/o-machine/backups/oms-$(date +%F).tar.gz
-
-# Sync encrypted-at-rest archives to S3 or Alibaba Cloud OSS (cron example on host)
-# aws s3 cp /path/to/oms-2026-01-01.tar.gz s3://my-bucket/o-machine-backups/
-# ossutil cp /path/to/oms-2026-01-01.tar.gz oss://my-bucket/o-machine-backups/
 ```
 
 To restore onto a fresh server or after disaster recovery (**stop `oms` first** — `oms restore` refuses to run while `oms.lock` is held):
@@ -230,5 +269,5 @@ oms doctor --data-dir /var/lib/o-machine
 
 ## Native Bare-Metal Service Units
 
-- **Linux (`systemd`)**: see [systemd/oms.service](systemd/oms.service) (uses `DynamicUser=yes`, `StateDirectory=o-machine`, `ProtectSystem=strict`, and optional `LoadCredential` for sidecar secrets).
+- **Linux (`systemd`)**: see [systemd/oms.service](systemd/oms.service) (uses `DynamicUser=yes`, `StateDirectory=o-machine`, `ProtectSystem=strict`, and optional `LoadCredential` for sidecar secrets) and scheduled online backup units [systemd/oms-backup.service](systemd/oms-backup.service) + [systemd/oms-backup.timer](systemd/oms-backup.timer) (daily `03:30` with jitter, invoking `deploy/backup.sh`).
 - **macOS (`launchd`)**: see [launchd/com.omachine.oms.plist](launchd/com.omachine.oms.plist) (per-user LaunchAgent template).

@@ -1,0 +1,15 @@
+# Daily online backup timer for O-Machine Server (`oms`).
+# Runs at 03:30 local time with up to 15 minutes jitter and catches up after downtime.
+
+[Unit]
+Description=Daily online backup timer for O-Machine Server (oms)
+Documentation=https://github.com/EricSanchezok/o-machine
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=oms-backup.service
+
+[Install]
+WantedBy=timers.target
