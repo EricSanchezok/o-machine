@@ -233,7 +233,9 @@ pub(super) fn build_hooks() -> Vec<HookMeta> {
 /// Declares the two custom `SignalBus` schemas emitted by `oms-ext-todo`.
 #[must_use]
 pub(super) fn build_signal_specs() -> Vec<SignalSpec> {
-    vec![
+    let contract =
+        proto::SignalContract::new(TODO_CONTROL_INTERFACE, proto::ContractVersion::new(1, 0)).ok();
+    let specs = vec![
         SignalSpec::new(SIGNAL_LIST_CHANGED)
             .with_description(
                 "Emitted when a Bot todo list is created, replaced, updated, paused, or completed (embeds full list when <= 48 KiB for zero-N+1 UI updates)",
@@ -301,7 +303,14 @@ pub(super) fn build_signal_specs() -> Vec<SignalSpec> {
                     "total_count"
                 ]
             })),
-    ]
+    ];
+    specs
+        .into_iter()
+        .map(|mut s| {
+            s.contract.clone_from(&contract);
+            s
+        })
+        .collect()
 }
 
 /// Declares the self-described `todo.*` Control Plane service (`interface = "todo"`, 10 actions).
@@ -311,14 +320,15 @@ pub(super) fn build_control_services() -> Vec<ControlServiceSpec> {
     actions.extend(write_control_actions());
     actions.extend(history_and_export_control_actions());
 
-    vec![
-        ControlServiceSpec::new(TODO_CONTROL_NAMESPACE)
-            .with_interface(TODO_CONTROL_INTERFACE)
-            .with_description(
-                "Inspect, mutate (with optimistic CAS), export, and archive single-Bot todo lists and immutable history",
-            )
-            .with_actions(actions),
-    ]
+    let mut spec = ControlServiceSpec::new(TODO_CONTROL_NAMESPACE)
+        .with_description(
+            "Inspect, mutate (with optimistic CAS), export, and archive single-Bot todo lists and immutable history",
+        )
+        .with_actions(actions);
+    spec.interface =
+        proto::InterfaceContract::new(TODO_CONTROL_INTERFACE, proto::ContractVersion::new(1, 0))
+            .ok();
+    vec![spec]
 }
 
 fn read_control_actions() -> Vec<ControlActionSpec> {

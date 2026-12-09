@@ -227,16 +227,25 @@ impl WorkspaceManager {
         let Some(ns) = self.control_namespace.as_deref() else {
             return Vec::new();
         };
+        let contract = proto::SignalContract::new(
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        let attach = |mut spec: SignalSpec| {
+            spec.contract.clone_from(&contract);
+            spec
+        };
         vec![
-            SignalSpec::new(format!("{ns}.proc.started")).with_description(
+            attach(SignalSpec::new(format!("{ns}.proc.started")).with_description(
                 "Emitted when a managed workspace command spawns inside a mounted workspace",
-            ),
-            SignalSpec::new(format!("{ns}.proc.exited")).with_description(
+            )),
+            attach(SignalSpec::new(format!("{ns}.proc.exited")).with_description(
                 "Emitted when a managed workspace command exits, is killed, or is OOM-terminated",
-            ),
-            SignalSpec::new(format!("{ns}.skills.synced")).with_description(
+            )),
+            attach(SignalSpec::new(format!("{ns}.skills.synced")).with_description(
                 "Emitted when $OMACHINE_SKILLS_DIR reconciles a skill catalog update or sync error transition",
-            ),
+            )),
         ]
     }
 
@@ -248,13 +257,11 @@ impl WorkspaceManager {
         let Some(ns) = self.control_namespace.as_deref() else {
             return Vec::new();
         };
-        vec![
-            ControlServiceSpec::new(ns)
-                .with_interface(DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
-                .with_description(
-                    "Workspace execution sandbox, environment probes, process inspection/logs/stdin, and read-only filesystem browsing",
-                )
-                .with_actions(vec![
+        let mut spec = ControlServiceSpec::new(ns)
+            .with_description(
+                "Workspace execution sandbox, environment probes, process inspection/logs/stdin, and read-only filesystem browsing",
+            )
+            .with_actions(vec![
                     ControlActionSpec::new(
                         CONTROL_STATUS,
                         "Inspect mounted workspaces, environment probes, sandbox posture, limits, and process totals",
@@ -382,8 +389,13 @@ impl WorkspaceManager {
                         },
                         "additionalProperties": false
                     })),
-                ]),
-        ]
+                ]);
+        spec.interface = proto::InterfaceContract::new(
+            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        vec![spec]
     }
 
     /// Builds the [`CapabilityGroup`] definitions registered on `WS /v1/extension`.

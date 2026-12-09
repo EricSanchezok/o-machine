@@ -112,13 +112,14 @@ fn write_versioned_target_bundle(
     fs::create_dir_all(&plat_bin)?;
     let manifest = format!(
         r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "demo"
+package = "omachine/demo"
 version = "{version}"
 name = "Demo CLI Extension"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime.targets."{platform}"]
 command = "bin/{platform}/oms-ext-demo"
@@ -126,7 +127,7 @@ cli_command = "bin/{platform}/om-demo"
 
 [permissions]
 upcalls = ["control"]
-control_provide = ["demo"]
+control_provide = ["$self"]
 syscalls = ["storage"]
 "#
     );
@@ -294,6 +295,7 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
         "install",
         &bundle_str,
         "--yes",
+        "--allow-unsigned",
     ])?;
     dispatch(cli_install).await?;
     let layout = ClientLayout::new(&cli_dir);
@@ -341,7 +343,7 @@ async fn verify_incompatible_platform_fails_fast(tmp_root: &Path, cli_dir_str: &
     fs::create_dir_all(bad_arch_dir.join("bin"))?;
     fs::write(
         bad_arch_dir.join("extension.toml"),
-        "schema_version = 1\n[extension]\nid = \"other\"\nversion = \"0.1.0\"\nprotocol = \"om-ext/0-alpha\"\n[runtime.targets.\"plan9-mips64\"]\ncommand = \"bin/ext\"\n",
+        "schema_version = 2\n[extension]\npackage = \"omachine/other\"\nversion = \"0.1.0\"\nprotocol = \"om-ext/1\"\napi_level = 1\n[runtime.targets.\"plan9-mips64\"]\ncommand = \"bin/ext\"\n",
     )?;
     fs::write(bad_arch_dir.join("bin/ext"), "#!/bin/sh\n")?;
     let bad_arch_str = bad_arch_dir.to_string_lossy().into_owned();
@@ -529,6 +531,7 @@ async fn verify_multi_machine_install_dispatch_and_gc(
             "install",
             bundle,
             "--yes",
+            "--allow-unsigned",
         ])?)
         .await?;
     }
@@ -623,6 +626,8 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
     let cli_sha = sha256_hex(&cli_bytes);
     let platform = proto::current_platform_target();
 
+    let secret_seed = [0x33_u8; 32];
+    let public_key = proto::extension::trust::ed25519_public_key_b64(&secret_seed);
     let (reg_addr, reg_task) = spawn_mock_registry_server(
         platform,
         archive_bytes,
@@ -630,6 +635,7 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
         manifest_sha,
         cli_bytes,
         cli_sha,
+        secret_seed,
     )
     .await?;
     let registry_url = format!("http://{reg_addr}/registry.json");
@@ -669,34 +675,45 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
     .await?;
     let cli_dir_str = cli_dir.to_string_lossy().into_owned();
 
-    // 1. `om ext search` against mock static registry.json succeeds.
-    dispatch(Cli::try_parse_from([
-        "om",
-        "--cli-dir",
+    // Register the mock registry/publisher Ed25519 key via `om ext trust add`.
+    run_om_json(
         &cli_dir_str,
-        "--json",
-        "ext",
-        "search",
-        "demo",
-        "--registry",
-        &registry_url,
-    ])?)
+        &[
+            "ext",
+            "trust",
+            "add",
+            "--key-id",
+            "reg-test-v1",
+            "--public-key",
+            &public_key,
+            "--publisher",
+            "omachine",
+            "--role",
+            "registry",
+        ],
+    )
+    .await?;
+
+    // 1. `om ext search` against mock static registry.json succeeds.
+    run_om_json(
+        &cli_dir_str,
+        &["ext", "search", "demo", "--registry", &registry_url],
+    )
     .await?;
 
     // 2. `om ext install demo --registry <url> --yes` installs on server directly via Url
     //    (zero blob upload from client) and downloads verified standalone companion CLI locally.
-    dispatch(Cli::try_parse_from([
-        "om",
-        "--cli-dir",
+    run_om_json(
         &cli_dir_str,
-        "--json",
-        "ext",
-        "install",
-        "demo",
-        "--registry",
-        &registry_url,
-        "--yes",
-    ])?)
+        &[
+            "ext",
+            "install",
+            "demo",
+            "--registry",
+            &registry_url,
+            "--yes",
+        ],
+    )
     .await?;
 
     let layout = ClientLayout::new(&cli_dir);
@@ -713,7 +730,85 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
     Ok(())
 }
 
+async fn run_om_json(cli_dir: &str, args: &[&str]) -> TestResult {
+    let mut full = vec!["om", "--cli-dir", cli_dir, "--json"];
+    full.extend_from_slice(args);
+    dispatch(Cli::try_parse_from(full)?).await?;
+    Ok(())
+}
+
 #[cfg(unix)]
+fn build_signed_mock_registry_json(
+    platform: &str,
+    archive_sha: &str,
+    manifest_sha: &str,
+    cli_sha: &str,
+    secret_seed: &[u8; 32],
+) -> Result<Vec<u8>, std::io::Error> {
+    let pkg =
+        proto::PackageId::new("omachine/demo").map_err(|e| std::io::Error::other(e.to_string()))?;
+    let bundle_sig = proto::extension::trust::sign_ed25519_payload(
+        secret_seed,
+        &proto::extension::trust::bundle_signing_payload(
+            &pkg,
+            "0.1.0",
+            platform,
+            archive_sha,
+            manifest_sha,
+        ),
+    );
+    let cli_sig = proto::extension::trust::sign_ed25519_payload(
+        secret_seed,
+        &proto::extension::trust::cli_signing_payload(&pkg, "0.1.0", platform, cli_sha),
+    );
+    let mut reg_val = serde_json::json!({
+        "schema_version": 2,
+        "sequence": 1,
+        "expires_at_ms": 0,
+        "updated_at": "2026-12-06T00:00:00Z",
+        "key_id": "reg-test-v1",
+        "extensions": [{
+            "package": "omachine/demo",
+            "version": "0.1.0",
+            "name": "Demo Extension",
+            "description": "Registry distribution test extension",
+            "protocol": proto::wire::EXTENSION_PROTOCOL_VERSION,
+            "api_level": proto::wire::EXTENSION_API_LEVEL,
+            "permissions": {
+                "upcalls": ["control"],
+                "control_provide": ["$self"]
+            },
+            "bundles": {
+                platform: {
+                    "url": "demo-server.tar.gz",
+                    "sha256": archive_sha,
+                    "manifest_sha256": manifest_sha,
+                    "key_id": "reg-test-v1",
+                    "signature": bundle_sig
+                }
+            },
+            "cli": {
+                platform: {
+                    "url": "om-demo",
+                    "sha256": cli_sha,
+                    "key_id": "reg-test-v1",
+                    "signature": cli_sig
+                }
+            }
+        }]
+    });
+    let reg_sig = proto::extension::trust::sign_ed25519_payload(
+        secret_seed,
+        &proto::extension::trust::registry_signing_payload(&reg_val),
+    );
+    if let Some(obj) = reg_val.as_object_mut() {
+        obj.insert("signature".to_owned(), serde_json::json!(reg_sig));
+    }
+    Ok(reg_val.to_string().into_bytes())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn spawn_mock_registry_server(
     platform: String,
     archive_bytes: Vec<u8>,
@@ -721,42 +816,20 @@ async fn spawn_mock_registry_server(
     manifest_sha: String,
     cli_bytes: Vec<u8>,
     cli_sha: String,
+    secret_seed: [u8; 32],
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let registry_json = serde_json::json!({
-        "schema_version": 1,
-        "updated_at": "2026-12-06T00:00:00Z",
-        "extensions": [{
-            "id": "demo",
-            "version": "0.1.0",
-            "name": "Demo Extension",
-            "description": "Registry distribution test extension",
-            "protocol": proto::wire::EXTENSION_PROTOCOL_VERSION,
-            "permissions": {
-                "upcalls": ["control"],
-                "control_provide": ["demo"]
-            },
-            "bundles": {
-                platform.clone(): {
-                    "url": "demo-server.tar.gz",
-                    "sha256": archive_sha,
-                    "manifest_sha256": manifest_sha
-                }
-            },
-            "cli": {
-                platform: {
-                    "url": "om-demo",
-                    "sha256": cli_sha
-                }
-            }
-        }]
-    })
-    .to_string()
-    .into_bytes();
+    let registry_json = build_signed_mock_registry_json(
+        &platform,
+        &archive_sha,
+        &manifest_sha,
+        &cli_sha,
+        &secret_seed,
+    )?;
 
     let handle = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
@@ -804,25 +877,26 @@ fn write_configurable_bundle(bundle_dir: &Path) -> TestResult {
     fs::create_dir_all(&plat_bin)?;
     let manifest = format!(
         r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "cfgdemo"
+package = "omachine/cfgdemo"
 version = "0.1.0"
 name = "Configurable Demo"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime.targets."{platform}"]
 command = "bin/{platform}/oms-ext-cfgdemo"
 
 [permissions]
 upcalls = ["control"]
-control_provide = ["cfgdemo"]
+control_provide = ["$self"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "cfgdemo.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "provider"
@@ -954,13 +1028,15 @@ async fn om_ext_config_show_set_secret_file_test_and_unset_end_to_end() -> TestR
 
     let manifest_raw = fs::read_to_string(bundle_dir.join("extension.toml"))?;
     let manifest: proto::ExtensionManifest = toml::from_str(&manifest_raw)?;
+    let cfgdemo_id = manifest.default_extension_id()?;
     let card = o_machine_cli::cli::ui::render_extension_permissions_card(
         &manifest,
+        &cfgdemo_id,
         host::theme::ColorMode::Plain,
     );
     assert!(card.contains("Config"));
     assert!(card.contains("5 field(s) (1 secret)"));
-    assert!(card.contains("test=cfgdemo.test_config"));
+    assert!(card.contains("test=$self.test_config"));
 
     let mut cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg.server.bind);
@@ -1016,8 +1092,12 @@ async fn verify_ext_config_cli_flow(
     bundle_str: &str,
     secret_file_spec: &str,
 ) -> TestResult {
-    // 1. Install enters NeedsConfig cleanly with `--yes`.
-    run_ext_cli(cli_dir_str, &["ext", "install", bundle_str, "--yes"]).await?;
+    // 1. Install enters NeedsConfig cleanly with `--yes --allow-unsigned`.
+    run_ext_cli(
+        cli_dir_str,
+        &["ext", "install", bundle_str, "--yes", "--allow-unsigned"],
+    )
+    .await?;
     let detail = target.client.extensions().get("cfgdemo").await?;
     let proto::ExtensionManagement::Supervised {
         state,

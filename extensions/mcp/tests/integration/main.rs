@@ -318,7 +318,8 @@ impl ExtensionHarness {
 
         let manifest =
             host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
-        let mcp_perms = manifest.to_permissions();
+        let mcp_id = manifest.default_extension_id()?;
+        let mcp_perms = manifest.bind_permissions(&mcp_id)?;
         let mcp_source = mcp_perms.extension_id.source_id();
         let ext_token = "tok_ext_mcp_e2e";
         kernel

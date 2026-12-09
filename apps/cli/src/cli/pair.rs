@@ -181,23 +181,24 @@ impl From<HookPointArg> for HookPoint {
 /// Shared declarative extension-permission flags flattened into both `om token create` and `om pair create`.
 #[derive(Debug, Default, Args)]
 pub struct ExtensionPermissionArgs {
-    /// Load canonical extension ID and `[permissions]` directly from an `extension.toml` manifest
-    /// (mutually exclusive with `--extension-id` and inline permission flags).
+    /// Load canonical `[permissions]` directly from an `extension.toml` manifest
+    /// (may be paired with `--extension-id` to override the default mounted instance ID; mutually
+    /// exclusive with inline permission flags).
     #[arg(
         long,
         conflicts_with_all = [
-            "extension_id",
             "upcalls",
             "syscalls",
             "hook_points",
             "control_provide",
             "control_call",
+            "control_call_interfaces",
             "signal_emit",
             "inference_models",
         ]
     )]
     pub extension_manifest: Option<PathBuf>,
-    /// Canonical kebab-case extension ID bound to `ext:<id>` (e.g. `"robot"`, `"browser"`).
+    /// Canonical kebab-case extension ID bound to `ext:<id>` (e.g. `"robot"`, `"workspace-gpu"`).
     #[arg(long)]
     pub extension_id: Option<String>,
     /// Granted Extension Plane Upcall slot (`capability`, `skill`, `hook`, `signal`, `control`; repeatable).
@@ -215,6 +216,9 @@ pub struct ExtensionPermissionArgs {
     /// Allowed external Control Plane RPC pattern (`*`, `<ns>.*`, or `<ns>.<action>`; repeatable).
     #[arg(long = "control-call")]
     pub control_call: Vec<String>,
+    /// Allowed interface-scoped Control Plane RPC pattern (`<iface>@<major>.*` or `<iface>@<major>.<action>`; repeatable).
+    #[arg(long = "control-call-interface")]
+    pub control_call_interfaces: Vec<String>,
     /// Allowed non-reserved custom Signal Bus namespace emitted via `signal.emit` (repeatable).
     #[arg(long = "signal-emit")]
     pub signal_emit: Vec<String>,
@@ -234,6 +238,7 @@ impl ExtensionPermissionArgs {
             || !self.hook_points.is_empty()
             || !self.control_provide.is_empty()
             || !self.control_call.is_empty()
+            || !self.control_call_interfaces.is_empty()
             || !self.signal_emit.is_empty()
             || !self.inference_models.is_empty()
     }
@@ -267,7 +272,15 @@ impl ExtensionPermissionArgs {
 
         let perms = if let Some(path) = &self.extension_manifest {
             let manifest = load_extension_manifest_from_file(path)?;
-            manifest.to_permissions()
+            let ext_id = match &self.extension_id {
+                Some(raw_id) => ExtensionId::new(raw_id.trim())?,
+                None => manifest
+                    .default_extension_id()
+                    .map_err(CliError::InvalidArgument)?,
+            };
+            manifest
+                .bind_permissions(&ext_id)
+                .map_err(CliError::InvalidArgument)?
         } else if let Some(raw_id) = &self.extension_id {
             let ext_id = ExtensionId::new(raw_id.trim())?;
             let mut perms = ExtensionPermissions::minimal(ext_id);
@@ -288,6 +301,12 @@ impl ExtensionPermissionArgs {
             );
             perms.control_call.extend(
                 self.control_call
+                    .iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            );
+            perms.control_call_interfaces.extend(
+                self.control_call_interfaces
                     .iter()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty()),

@@ -39,14 +39,9 @@ pub struct BrowserCli {
     /// Server connection & output flags injected by `om browser ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
-    /// Target browser Control Plane namespace (e.g. `browser`, `browser-macbook`).
-    #[arg(
-        long,
-        global = true,
-        env = OMACHINE_BROWSER_CONTROL_NAMESPACE,
-        default_value = DEFAULT_BROWSER_CONTROL_NAMESPACE
-    )]
-    pub namespace: String,
+    /// Target browser Control Plane namespace (defaults to injected `OMACHINE_EXT_ID` or `"browser"`).
+    #[arg(long, global = true, env = OMACHINE_BROWSER_CONTROL_NAMESPACE)]
+    pub namespace: Option<String>,
     /// Browser management command to execute.
     #[command(subcommand)]
     pub command: BrowserCommand,
@@ -238,7 +233,10 @@ pub async fn dispatch(cli: BrowserCli) -> Result<()> {
     let json_mode = cli.target.is_json(is_json_env_set());
     let color = detect_cli_color_mode();
     let client = cli.target.build_client().map_err(BrowserError::Transport)?;
-    let browser = BrowserControlClient::new(&client, &cli.namespace)
+    let namespace = cli
+        .target
+        .resolve_control_namespace(cli.namespace.as_deref(), DEFAULT_BROWSER_CONTROL_NAMESPACE);
+    let browser = BrowserControlClient::new(&client, namespace)
         .map_err(|err| BrowserError::InvalidArgument(err.to_string()))?;
 
     match cli.command {

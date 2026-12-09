@@ -1232,7 +1232,11 @@ impl kernel::gateway::ExtensionSupervisor for MockConfigHost {
         Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
     }
 
-    async fn remove(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+    async fn remove(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionRemoveResult> {
         Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
     }
 
@@ -1240,11 +1244,43 @@ impl kernel::gateway::ExtensionSupervisor for MockConfigHost {
         &self,
         _: &ExtensionId,
         _: bool,
+        _: bool,
     ) -> kernel::Result<proto::ExtensionSummary> {
         Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
     }
 
     async fn reload(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn rollback(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionRollbackResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    fn dependency_graph(&self) -> kernel::Result<proto::ExtensionDependencyGraphView> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    fn lockfile(&self) -> kernel::Result<proto::ExtensionLockfile> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    fn trust_list(&self) -> kernel::Result<proto::ExtensionTrustStore> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn trust_add(
+        &self,
+        _: proto::ExtensionTrustAddRequest,
+    ) -> kernel::Result<proto::TrustedKeyRecord> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn trust_remove(&self, _: &str) -> kernel::Result<bool> {
         Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
     }
 

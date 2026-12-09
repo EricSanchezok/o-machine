@@ -23,10 +23,10 @@ use proto::control::{
     MAX_CONTROL_SERVICES_PER_EXTENSION,
 };
 use proto::event::BlobData;
-use proto::permissions::{is_valid_control_action, is_valid_control_interface};
+use proto::permissions::is_valid_control_action;
 use proto::signal::{RuntimeChangeKind, Signal};
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{AgentExposure, BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
+use proto::{AgentExposure, BlobId, Bytes, ExtensionId, InterfaceContract, SourceId, SyscallScope};
 use serde_json::json;
 
 use crate::bot::BotPool;
@@ -97,7 +97,7 @@ struct ControlServiceEntry {
     handler: Arc<dyn ControlNamespace>,
     owner_node: Option<(SourceId, u64)>,
     is_host: bool,
-    interface: Option<String>,
+    interface: Option<InterfaceContract>,
     description: Option<String>,
     actions: Vec<ControlActionSpec>,
 }
@@ -628,12 +628,7 @@ impl Gateway {
                 "invalid or reserved control namespace '{namespace}'"
             )));
         }
-        validate_control_service_metadata(
-            &namespace,
-            spec.interface.as_deref(),
-            spec.description.as_deref(),
-            &spec.actions,
-        )?;
+        validate_control_service_metadata(&namespace, spec.description.as_deref(), &spec.actions)?;
         {
             let mut map = self
                 .control_services
@@ -650,7 +645,7 @@ impl Gateway {
                     handler,
                     owner_node,
                     is_host: allow_reserved,
-                    interface: normalize_opt_desc(spec.interface),
+                    interface: spec.interface,
                     description: normalize_opt_desc(spec.description),
                     actions: spec.actions,
                 },
@@ -839,12 +834,7 @@ impl Gateway {
                     "duplicate control namespace '{ns}' in registration"
                 )));
             }
-            validate_control_service_metadata(
-                ns,
-                svc.interface.as_deref(),
-                svc.description.as_deref(),
-                &svc.actions,
-            )?;
+            validate_control_service_metadata(ns, svc.description.as_deref(), &svc.actions)?;
             if let Some(existing) = map.get(ns) {
                 let owned_by_same =
                     matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -876,12 +866,7 @@ impl Gateway {
                         "invalid or reserved control namespace '{ns}'"
                     )));
                 }
-                validate_control_service_metadata(
-                    ns,
-                    spec.interface.as_deref(),
-                    spec.description.as_deref(),
-                    &spec.actions,
-                )?;
+                validate_control_service_metadata(ns, spec.description.as_deref(), &spec.actions)?;
                 if let Some(existing) = map.get(ns) {
                     let owned_by_same =
                         matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -906,7 +891,7 @@ impl Gateway {
                         handler,
                         owner_node: Some((source_id.clone(), epoch)),
                         is_host: false,
-                        interface: normalize_opt_desc(spec.interface),
+                        interface: spec.interface,
                         description: normalize_opt_desc(spec.description),
                         actions: spec.actions,
                     },
@@ -934,6 +919,17 @@ impl Gateway {
                     entry.owner_node.as_ref().map(|(src, _)| src.clone()),
                 )
             })
+    }
+
+    /// Returns the live versioned [`InterfaceContract`] exposed by non-host extension Control
+    /// Plane `namespace`, used by dynamic `control_call_interfaces` ACL authorization.
+    pub(super) fn control_service_interface(&self, namespace: &str) -> Option<InterfaceContract> {
+        self.control_services
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(namespace)
+            .filter(|entry| !entry.is_host)
+            .and_then(|entry| entry.interface.clone())
     }
 
     /// Clears all in-memory per-extension guardrail state (both `inference.generate` and
@@ -1015,18 +1011,9 @@ fn normalize_opt_desc(raw: Option<String>) -> Option<String> {
 
 fn validate_control_service_metadata(
     namespace: &str,
-    interface: Option<&str>,
     description: Option<&str>,
     actions: &[ControlActionSpec],
 ) -> Result<()> {
-    if let Some(raw_iface) = interface {
-        let trimmed = raw_iface.trim();
-        if !is_valid_control_interface(trimmed) {
-            return Err(KernelError::InvalidArgument(format!(
-                "invalid control service interface '{raw_iface}' in service '{namespace}' (must be 1..=30 lowercase ASCII [a-z0-9-] without '--')"
-            )));
-        }
-    }
     if let Some(desc) = description
         && desc.trim().len() > MAX_CONTROL_DESCRIPTION_BYTES
     {

@@ -33,8 +33,13 @@ fn manifest_declares_zero_syscalls_and_valid_hot_config() -> TestResult {
     let manifest: ExtensionManifest = toml::from_str(raw)?;
     manifest.validate()?;
 
-    assert_eq!(manifest.extension.id.as_str(), TODO_EXTENSION_ID);
-    assert_eq!(manifest.extension.protocol, "om-ext/0-alpha");
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/todo");
+    assert_eq!(ext_id.as_str(), TODO_EXTENSION_ID);
+    assert_eq!(
+        manifest.extension.protocol,
+        proto::wire::EXTENSION_PROTOCOL_VERSION
+    );
     assert_eq!(
         manifest.permissions.upcalls,
         BTreeSet::from([
@@ -50,10 +55,19 @@ fn manifest_declares_zero_syscalls_and_valid_hot_config() -> TestResult {
     );
     assert_eq!(
         manifest.permissions.control_provide,
-        BTreeSet::from([TODO_CONTROL_NAMESPACE.to_owned()])
+        BTreeSet::from(["$self".to_owned()])
     );
     assert_eq!(
         manifest.permissions.signal_emit,
+        BTreeSet::from(["$self".to_owned()])
+    );
+    let perms = manifest.bind_permissions(&ext_id)?;
+    assert_eq!(
+        perms.control_provide,
+        BTreeSet::from([TODO_CONTROL_NAMESPACE.to_owned()])
+    );
+    assert_eq!(
+        perms.signal_emit,
         BTreeSet::from([TODO_CONTROL_NAMESPACE.to_owned()])
     );
     assert!(
@@ -62,7 +76,11 @@ fn manifest_declares_zero_syscalls_and_valid_hot_config() -> TestResult {
     );
 
     let cfg_schema = &manifest.config;
-    assert_eq!(cfg_schema.test_action.as_deref(), Some("todo.test_config"));
+    assert_eq!(cfg_schema.test_action.as_deref(), Some("$self.test_config"));
+    assert_eq!(
+        cfg_schema.resolve_test_action(&ext_id)?.as_deref(),
+        Some("todo.test_config")
+    );
     assert_eq!(cfg_schema.fields.len(), 3);
     assert!(
         cfg_schema.fields.iter().all(|f| !f.required),
@@ -102,8 +120,11 @@ fn capability_group_control_service_and_signals_follow_agent_native_laws() -> Te
     assert_eq!(services.len(), 1);
     assert_eq!(services[0].namespace, TODO_CONTROL_NAMESPACE);
     assert_eq!(
-        services[0].interface.as_deref(),
-        Some(TODO_CONTROL_INTERFACE)
+        services[0].interface,
+        Some(proto::InterfaceContract::new(
+            TODO_CONTROL_INTERFACE,
+            proto::ContractVersion::new(1, 0),
+        )?)
     );
     let action_names: Vec<&str> = services[0]
         .actions

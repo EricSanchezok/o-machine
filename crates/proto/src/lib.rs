@@ -55,19 +55,20 @@ pub use control::{
 };
 pub use event::{CapabilityOutput, Priority, StreamFrame};
 pub use extension::{
-    BUNDLE_SIGNATURE_FILE, BUNDLE_SIGNATURE_SCHEMA_VERSION, BundleSignature, ConfigApplyAction,
-    ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType, ConfigReloadMode,
-    ConfigSuggestionSource, EXT_CONTROL_NAMESPACE, EXTENSION_LOCKFILE_NAME,
+    BUNDLE_SIGNATURE_FILE, BUNDLE_SIGNATURE_SCHEMA_VERSION, BundleSignature, BundleSignatureClaim,
+    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
+    ConfigReloadMode, ConfigSuggestionSource, EXT_CONTROL_NAMESPACE, EXTENSION_LOCKFILE_NAME,
     EXTENSION_LOCKFILE_SCHEMA_VERSION, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
     EXTENSION_TRUST_STORE_SCHEMA_VERSION, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
     ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
-    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDependencyEdge,
-    ExtensionDependencyGraph, ExtensionDependencyGraphView, ExtensionDependencyNode,
-    ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource,
-    ExtensionLockfile, ExtensionManagement, ExtensionManifest, ExtensionPermissionsSection,
-    ExtensionRegistryIndex, ExtensionRemoveResult, ExtensionRuntimeState, ExtensionRuntimeTarget,
-    ExtensionSummary, ExtensionTrustAddRequest, ExtensionTrustPolicy, ExtensionTrustStore,
-    LockedExtensionEntry, REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryExtensionEntry,
+    ExtensionConfigTestResult, ExtensionConfigView, ExtensionContractsSection,
+    ExtensionDependencyEdge, ExtensionDependencyGraph, ExtensionDependencyGraphView,
+    ExtensionDependencyNode, ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult,
+    ExtensionInstallSource, ExtensionLockfile, ExtensionManagement, ExtensionManifest,
+    ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
+    ExtensionRollbackResult, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
+    ExtensionTrustAddRequest, ExtensionTrustPolicy, ExtensionTrustStore, LockedExtensionEntry,
+    REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryEnvelopeClaim, RegistryExtensionEntry,
     SecretFieldStatus, TrustedKeyRecord, TrustedKeyRole, ValidatedConfigPatch,
     current_platform_target, is_forbidden_pass_env_key, is_valid_config_field_key,
     is_valid_platform_target, is_valid_sha256_hex,
@@ -79,9 +80,9 @@ pub use id::{
 pub use oracle::{ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, HOST_CONTROL_NAMESPACE,
-    MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken,
-    SELF_NAMESPACE_TOKEN, SyscallScope, TokenPolicy, TokenSummary, UpcallKind,
-    is_valid_control_call_interface_pattern, is_valid_control_interface,
+    MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS, PermissionDiff, PlaneAccess,
+    RotateTokenRequest, RotatedToken, SELF_NAMESPACE_TOKEN, SyscallScope, TokenPolicy,
+    TokenSummary, UpcallKind, is_valid_control_call_interface_pattern, is_valid_control_interface,
     is_valid_self_namespace_template, parse_control_call_interface_pattern,
     resolve_extension_control_namespace, resolve_self_namespace_template,
 };

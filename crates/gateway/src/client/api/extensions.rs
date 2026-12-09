@@ -2,13 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `ext.{list,get,install,remove,enable,disable,reload,config.*}` host extension lifecycle and
-//! declarative configuration sub-client.
+//! `ext.{list,get,install,remove,enable,disable,reload,rollback,graph,lock,trust.*,config.*}`
+//! host extension lifecycle, dependency graph, lockfile, trust ring, and declarative configuration
+//! sub-client.
 
 use proto::{
     ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSnapshot,
-    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionInstallRequest,
-    ExtensionInstallResult, ExtensionRemoveResult, ExtensionSummary,
+    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDependencyGraphView, ExtensionDetail,
+    ExtensionInstallRequest, ExtensionInstallResult, ExtensionLockfile, ExtensionRemoveResult,
+    ExtensionRollbackResult, ExtensionSummary, ExtensionTrustAddRequest, ExtensionTrustStore,
+    TrustedKeyRecord,
 };
 use serde_json::json;
 
@@ -26,8 +29,8 @@ impl ExtensionsApi<'_> {
         self.list_filtered(None, None).await
     }
 
-    /// Lists extensions optionally filtered by declared Control Plane `interface` family and/or
-    /// live `connected` status (`"ext.list"`).
+    /// Lists extensions optionally filtered by versioned Control Plane `interface` filter
+    /// (`"realtime"`, `"realtime@1"`, `"realtime@1.2"`) and/or live `connected` status (`"ext.list"`).
     pub async fn list_filtered(
         &self,
         interface: Option<&str>,
@@ -47,13 +50,13 @@ impl ExtensionsApi<'_> {
         decode_field("ext.list", payload, "extensions")
     }
 
-    /// Inspects full manifest, permission boundary, and stderr tail for an extension (`"ext.get"`).
+    /// Inspects full manifest, permission boundary, contracts, and stderr tail (`"ext.get"`).
     pub async fn get(&self, id: &str) -> Result<ExtensionDetail> {
         let payload = self.0.control_ok("ext.get", json!({ "id": id })).await?;
         decode_field("ext.get", payload, "extension")
     }
 
-    /// Installs or replaces a host-supervised extension from an uploaded `.tar.gz` blob (`"ext.install"`).
+    /// Installs or replaces a host-supervised extension bundle (`"ext.install"`).
     pub async fn install(&self, req: &ExtensionInstallRequest) -> Result<ExtensionInstallResult> {
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize ExtensionInstallRequest failed: {err}"))
@@ -62,9 +65,17 @@ impl ExtensionsApi<'_> {
         decode_value("ext.install", payload)
     }
 
-    /// Stops, uninstalls, and deterministically wipes an extension's bundle, state, slots, and secrets (`"ext.remove"`).
+    /// Stops, uninstalls, and wipes an extension's bundle, state, slots, and secrets (`"ext.remove"`).
     pub async fn remove(&self, id: &str) -> Result<ExtensionRemoveResult> {
-        let payload = self.0.control_ok("ext.remove", json!({ "id": id })).await?;
+        self.remove_with_force(id, false).await
+    }
+
+    /// Stops and uninstalls an extension, optionally overriding reverse-dependency protection (`"ext.remove"`).
+    pub async fn remove_with_force(&self, id: &str, force: bool) -> Result<ExtensionRemoveResult> {
+        let payload = self
+            .0
+            .control_ok("ext.remove", json!({ "id": id, "force": force }))
+            .await?;
         decode_value("ext.remove", payload)
     }
 
@@ -76,9 +87,14 @@ impl ExtensionsApi<'_> {
 
     /// Disables an installed extension and stops its process without deleting config or secrets (`"ext.disable"`).
     pub async fn disable(&self, id: &str) -> Result<ExtensionSummary> {
+        self.disable_with_force(id, false).await
+    }
+
+    /// Disables an installed extension, optionally overriding reverse-dependency protection (`"ext.disable"`).
+    pub async fn disable_with_force(&self, id: &str, force: bool) -> Result<ExtensionSummary> {
         let payload = self
             .0
-            .control_ok("ext.disable", json!({ "id": id }))
+            .control_ok("ext.disable", json!({ "id": id, "force": force }))
             .await?;
         decode_field("ext.disable", payload, "extension")
     }
@@ -87,6 +103,52 @@ impl ExtensionsApi<'_> {
     pub async fn reload(&self, id: &str) -> Result<ExtensionSummary> {
         let payload = self.0.control_ok("ext.reload", json!({ "id": id })).await?;
         decode_field("ext.reload", payload, "extension")
+    }
+
+    /// Restores a supervised extension's bundle, private `data/`, and `StateStore["ext:<id>:*"]`
+    /// from its committed `.last-good/` snapshot (`"ext.rollback"`).
+    pub async fn rollback(&self, id: &str, force: bool) -> Result<ExtensionRollbackResult> {
+        let payload = self
+            .0
+            .control_ok("ext.rollback", json!({ "id": id, "force": force }))
+            .await?;
+        decode_value("ext.rollback", payload)
+    }
+
+    /// Inspects the resolved inter-extension dependency graph (`"ext.graph"`).
+    pub async fn graph(&self) -> Result<ExtensionDependencyGraphView> {
+        let payload = self.0.control_ok("ext.graph", json!({})).await?;
+        decode_value("ext.graph", payload)
+    }
+
+    /// Exports the host's authoritative reproducible `extensions.lock` snapshot (`"ext.lock"`).
+    pub async fn lockfile(&self) -> Result<ExtensionLockfile> {
+        let payload = self.0.control_ok("ext.lock", json!({})).await?;
+        decode_value("ext.lock", payload)
+    }
+
+    /// Lists trusted Ed25519 publisher/registry keys and registry sequence watermarks (`"ext.trust.list"`).
+    pub async fn trust_list(&self) -> Result<ExtensionTrustStore> {
+        let payload = self.0.control_ok("ext.trust.list", json!({})).await?;
+        decode_value("ext.trust.list", payload)
+    }
+
+    /// Adds or replaces a trusted Ed25519 publisher/registry key (`"ext.trust.add"`).
+    pub async fn trust_add(&self, req: &ExtensionTrustAddRequest) -> Result<TrustedKeyRecord> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize ExtensionTrustAddRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("ext.trust.add", body).await?;
+        decode_field("ext.trust.add", payload, "key")
+    }
+
+    /// Removes a trusted Ed25519 key by `key_id`, returning `true` when one existed (`"ext.trust.remove"`).
+    pub async fn trust_remove(&self, key_id: &str) -> Result<bool> {
+        let payload = self
+            .0
+            .control_ok("ext.trust.remove", json!({ "key_id": key_id }))
+            .await?;
+        decode_field("ext.trust.remove", payload, "removed")
     }
 
     /// Fetches the schema, redacted secret status, stored values, missing required fields, and

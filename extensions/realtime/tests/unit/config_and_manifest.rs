@@ -32,8 +32,10 @@ fn extension_manifest_declares_least_privilege_realtime_contract() -> TestResult
     let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
     manifest.validate()?;
 
-    assert_eq!(manifest.extension.id.as_str(), "realtime");
-    let perms = manifest.to_permissions();
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/realtime");
+    assert_eq!(ext_id.as_str(), "realtime");
+    let perms = manifest.bind_permissions(&ext_id)?;
     assert!(perms.allows_upcall(UpcallKind::Control));
     assert!(perms.allows_upcall(UpcallKind::Signal));
     assert!(!perms.allows_upcall(UpcallKind::Capability));
@@ -198,7 +200,10 @@ async fn test_config_flags_clock_skew_above_5000ms() -> TestResult {
 fn reflection_schemas_for_all_19_actions_and_5_signals_are_complete() -> TestResult {
     let svc = control_service_spec();
     assert_eq!(svc.namespace, "realtime");
-    assert_eq!(svc.interface.as_deref(), Some("realtime"));
+    assert_eq!(
+        svc.interface,
+        Some(proto::InterfaceContract::parse("realtime@1.0")?)
+    );
     assert_eq!(svc.actions.len(), 19);
 
     for action in &svc.actions {

@@ -16,7 +16,10 @@ use zeroize::Zeroize as _;
 
 use crate::Value;
 use crate::id::ExtensionId;
-use crate::permissions::{UpcallKind, is_valid_control_action, is_valid_control_namespace};
+use crate::permissions::{
+    UpcallKind, is_valid_control_action, is_valid_self_namespace_template,
+    resolve_self_namespace_template,
+};
 
 use super::ExtensionSummary;
 
@@ -602,6 +605,26 @@ impl ExtensionConfigSchema {
         Ok(())
     }
 
+    /// Resolves `test_action` (`"$self.<action>"` or `"$self-<suffix>.<action>"`) against a
+    /// concrete mounted `instance_id` into `"<bound_namespace>.<action>"`.
+    pub fn resolve_test_action(&self, instance_id: &ExtensionId) -> Result<Option<String>, String> {
+        let Some(template) = &self.test_action else {
+            return Ok(None);
+        };
+        let Some((ns_template, act)) = template.split_once('.') else {
+            return Err(format!(
+                "config.test_action '{template}' must be '$self.<action>' or '$self-<suffix>.<action>'"
+            ));
+        };
+        if !is_valid_control_action(act) {
+            return Err(format!(
+                "config.test_action '{template}' has invalid Control Plane action '{act}'"
+            ));
+        }
+        let bound_ns = resolve_self_namespace_template(ns_template, instance_id)?;
+        Ok(Some(format!("{bound_ns}.{act}")))
+    }
+
     /// Evaluates visibility, effective non-secret values, missing required fields, and unknown legacy keys.
     #[must_use]
     pub fn evaluate(
@@ -727,19 +750,19 @@ fn validate_test_action(
             "config.test_action '{action}' requires 'control' in permissions.upcalls"
         ));
     }
-    let Some((ns, act)) = action.split_once('.') else {
+    let Some((ns_template, act)) = action.split_once('.') else {
         return Err(format!(
-            "config.test_action '{action}' must be '<namespace>.<action>'"
+            "config.test_action '{action}' must be '$self.<action>' or '$self-<suffix>.<action>'"
         ));
     };
-    if !is_valid_control_namespace(ns) || !is_valid_control_action(act) {
+    if !is_valid_self_namespace_template(ns_template) || !is_valid_control_action(act) {
         return Err(format!(
-            "config.test_action '{action}' is not a valid Control Plane operation"
+            "config.test_action '{action}' must use '$self' or '$self-<suffix>' followed by a valid Control Plane action"
         ));
     }
-    if !control_provide.contains(ns) {
+    if !control_provide.contains(ns_template) {
         return Err(format!(
-            "config.test_action '{action}' targets namespace '{ns}' not declared in permissions.control_provide"
+            "config.test_action '{action}' targets namespace template '{ns_template}' not declared in permissions.control_provide"
         ));
     }
     Ok(())

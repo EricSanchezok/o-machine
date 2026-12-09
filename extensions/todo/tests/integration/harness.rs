@@ -243,7 +243,8 @@ impl TodoHarness {
     ) -> Result<Self, Box<dyn Error>> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
-        let ext_perms = manifest.to_permissions();
+        let ext_id = manifest.default_extension_id()?;
+        let ext_perms = manifest.bind_permissions(&ext_id)?;
         assert!(
             ext_perms.syscalls.is_empty(),
             "todo extension must operate with zero kernel syscalls"

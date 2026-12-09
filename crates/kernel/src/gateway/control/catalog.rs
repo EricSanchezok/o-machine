@@ -6,6 +6,7 @@
 //! SDKs can introspect every core operation and JSON `input_schema` without hardcoding.
 
 use proto::control::{ControlActionSpec, ControlServiceSummary};
+use proto::{ContractVersion, InterfaceContract};
 use serde_json::json;
 
 /// Returns every built-in kernel Control Plane namespace (excluding `"ext"`, which is provided by
@@ -39,7 +40,7 @@ fn kernel_service(
 ) -> ControlServiceSummary {
     ControlServiceSummary {
         namespace: namespace.to_owned(),
-        interface: Some("kernel".to_owned()),
+        interface: InterfaceContract::new("kernel", ContractVersion::new(1, 0)).ok(),
         owner: None,
         description: Some(description.to_owned()),
         actions,

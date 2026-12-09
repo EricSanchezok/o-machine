@@ -89,6 +89,10 @@ pub const OMACHINE_TELEMETRY_RETENTION_DAYS: &str = "OMACHINE_TELEMETRY_RETENTIO
 pub const OMACHINE_DISCOVER_FROM_ENV: &str = "OMACHINE_DISCOVER_FROM_ENV";
 /// Overrides `[extensions].allowed_install_hosts` (comma-separated lowercase hostnames).
 pub const OMACHINE_EXT_ALLOWED_INSTALL_HOSTS: &str = "OMACHINE_EXT_ALLOWED_INSTALL_HOSTS";
+/// Overrides `[extensions].trust_policy` (`strict` default | `enforced`).
+pub const OMACHINE_EXT_TRUST_POLICY: &str = "OMACHINE_EXT_TRUST_POLICY";
+/// Overrides `[extensions].max_snapshot_mb` (`1024` default; non-CoW `data/` snapshot ceiling in MiB).
+pub const OMACHINE_EXT_MAX_SNAPSHOT_MB: &str = "OMACHINE_EXT_MAX_SNAPSHOT_MB";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
 pub const OMACHINE_RECOVERY_KEY: &str = "OMACHINE_RECOVERY_KEY";
 /// Optional `0600` file path where first-boot `oms init` / `oms serve` writes the one-time
@@ -269,6 +273,20 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         description: "Comma-separated HTTPS host allowlist for remote ext.install(Url) downloads",
     },
     EnvVarSpec {
+        name: OMACHINE_EXT_TRUST_POLICY,
+        scope: "[extensions]",
+        default_hint: "strict",
+        sensitive: false,
+        description: "Extension signature policy: strict (default) or enforced (forbids --allow-unsigned)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_EXT_MAX_SNAPSHOT_MB,
+        scope: "[extensions]",
+        default_hint: "1024",
+        sensitive: false,
+        description: "Maximum non-CoW extension data/ snapshot size in MiB before upgrade",
+    },
+    EnvVarSpec {
         name: OMACHINE_RECOVERY_KEY,
         scope: "identity",
         default_hint: "<unset>",
@@ -438,13 +456,33 @@ pub fn apply_env_overrides_from(
     if let Some(raw_bool) = lookup(OMACHINE_DISCOVER_FROM_ENV) {
         cfg.oracle.discover_from_env = parse_env_bool(OMACHINE_DISCOVER_FROM_ENV, &raw_bool)?;
     }
+    apply_extension_env_overrides(&mut cfg.extensions, &lookup)?;
+    Ok(())
+}
+
+fn apply_extension_env_overrides(
+    ext: &mut crate::config::ExtensionsSection,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
     if let Some(raw_hosts) = lookup(OMACHINE_EXT_ALLOWED_INSTALL_HOSTS) {
-        cfg.extensions.allowed_install_hosts = raw_hosts
+        ext.allowed_install_hosts = raw_hosts
             .split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
             .map(str::to_ascii_lowercase)
             .collect();
+    }
+    if let Some(raw_policy) = lookup(OMACHINE_EXT_TRUST_POLICY) {
+        ext.trust_policy = proto::ExtensionTrustPolicy::parse(&raw_policy)
+            .map_err(|err| ServerError::Config(format!("{OMACHINE_EXT_TRUST_POLICY}: {err}")))?;
+    }
+    if let Some(raw_mb) = lookup(OMACHINE_EXT_MAX_SNAPSHOT_MB) {
+        let mb: usize = raw_mb.trim().parse().map_err(|_| {
+            ServerError::Config(format!(
+                "invalid integer for {OMACHINE_EXT_MAX_SNAPSHOT_MB}='{raw_mb}'"
+            ))
+        })?;
+        ext.max_snapshot_mb = mb;
     }
     Ok(())
 }

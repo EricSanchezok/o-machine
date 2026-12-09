@@ -383,7 +383,8 @@ fn custom_signal_patterns_filter_and_manifest_emit_enforce_boundaries() -> TestR
 
     // Manifest `signal_emit` works without requiring `UpcallKind::Signal` (emit-only extensions).
     let mut emit_only = sample_mcp_manifest();
-    emit_only.permissions.signal_emit = BTreeSet::from(["mcp".to_owned(), "mcp-events".to_owned()]);
+    emit_only.permissions.signal_emit =
+        BTreeSet::from(["$self".to_owned(), "$self-events".to_owned()]);
     emit_only.validate().map_err(std::io::Error::other)?;
     let mut bad_emit = sample_mcp_manifest();
     bad_emit.permissions.signal_emit = BTreeSet::from(["memory".to_owned()]);
@@ -500,12 +501,16 @@ fn sample_mcp_manifest() -> ExtensionManifest {
     ExtensionManifest {
         schema_version: EXTENSION_MANIFEST_SCHEMA_VERSION,
         extension: ExtensionMetaSection {
-            id: ExtensionId::new("mcp").unwrap_or_else(|e| panic!("valid id: {e}")),
+            package: proto::PackageId::new("omachine/mcp")
+                .unwrap_or_else(|e| panic!("valid pkg: {e}")),
             version: "0.1.0".to_owned(),
             name: Some("MCP Adapter".to_owned()),
             description: Some("Hot-pluggable MCP bridge".to_owned()),
             protocol: proto::wire::EXTENSION_PROTOCOL_VERSION.to_owned(),
+            api_level: proto::wire::EXTENSION_API_LEVEL,
+            required_features: BTreeSet::new(),
         },
+        contracts: proto::ExtensionContractsSection::default(),
         runtime: ExtensionRuntimeSection {
             command: Some("bin/oms-ext-mcp".to_owned()),
             args: vec!["--stdio".to_owned()],
@@ -517,8 +522,9 @@ fn sample_mcp_manifest() -> ExtensionManifest {
             upcalls: BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]),
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
-            control_provide: BTreeSet::from(["mcp".to_owned()]),
+            control_provide: BTreeSet::from(["$self".to_owned()]),
             control_call: BTreeSet::new(),
+            control_call_interfaces: BTreeSet::new(),
             signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         },
@@ -530,7 +536,12 @@ fn sample_mcp_manifest() -> ExtensionManifest {
 fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> TestResult {
     let valid = sample_mcp_manifest();
     valid.validate().map_err(std::io::Error::other)?;
-    let mapped = valid.to_permissions();
+    let mcp_id = valid
+        .default_extension_id()
+        .map_err(std::io::Error::other)?;
+    let mapped = valid
+        .bind_permissions(&mcp_id)
+        .map_err(std::io::Error::other)?;
     assert_eq!(mapped.extension_id.as_str(), "mcp");
     assert!(mapped.allows_upcall(UpcallKind::Capability));
     assert!(mapped.allows_upcall(UpcallKind::Control));
@@ -540,6 +551,16 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     assert!(!mapped.allows_syscall(SyscallScope::Inference));
     assert_eq!(mapped.control_provide, BTreeSet::from(["mcp".to_owned()]));
     assert!(mapped.control_call.is_empty());
+
+    // Binding the same manifest under `--as mcp-west` projects `$self` cleanly.
+    let west_id = ExtensionId::new("mcp-west")?;
+    let west_perms = valid
+        .bind_permissions(&west_id)
+        .map_err(std::io::Error::other)?;
+    assert_eq!(
+        west_perms.control_provide,
+        BTreeSet::from(["mcp-west".to_owned()])
+    );
 
     let mut bad = valid.clone();
     bad.schema_version = 99;
@@ -615,17 +636,26 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     bad.permissions.hook_points.insert(HookPoint::BeforeInfer);
     assert!(bad.validate().is_err());
 
-    // Control provide namespaces must be non-reserved and bound to `extension.id` or `<id>-*`.
-    for bad_ns in ["ext", "secret", "status", "capability", "memory", "mcp2"] {
+    // Control provide namespaces in `extension.toml` must use `$self` or `$self-<suffix>` templates.
+    for bad_ns in [
+        "ext",
+        "secret",
+        "status",
+        "capability",
+        "memory",
+        "mcp",
+        "mcp2",
+    ] {
         let mut bad = valid.clone();
         bad.permissions.control_provide = BTreeSet::from([bad_ns.to_owned()]);
         assert!(
             bad.validate().is_err(),
-            "expected control_provide '{bad_ns}' rejected for ext 'mcp'"
+            "expected control_provide '{bad_ns}' rejected in manifest"
         );
     }
     let mut sub_ns = valid.clone();
-    sub_ns.permissions.control_provide = BTreeSet::from(["mcp".to_owned(), "mcp-admin".to_owned()]);
+    sub_ns.permissions.control_provide =
+        BTreeSet::from(["$self".to_owned(), "$self-admin".to_owned()]);
     sub_ns.validate().map_err(std::io::Error::other)?;
     Ok(())
 }
@@ -681,7 +711,12 @@ fn signal_channel_routing_and_inference_policy_contracts() -> TestResult {
         .syscalls
         .insert(SyscallScope::Inference);
     manifest.validate().map_err(std::io::Error::other)?;
-    let perms = manifest.to_permissions();
+    let mcp_id = manifest
+        .default_extension_id()
+        .map_err(std::io::Error::other)?;
+    let perms = manifest
+        .bind_permissions(&mcp_id)
+        .map_err(std::io::Error::other)?;
     assert!(perms.allows_inference_model("default"));
     assert!(!perms.allows_inference_model("utility-fast"));
     assert!(!perms.allows_inference_model("opus-ultra"));
@@ -693,7 +728,9 @@ fn signal_channel_routing_and_inference_policy_contracts() -> TestResult {
         .syscalls
         .insert(SyscallScope::Inference);
     open_manifest.validate().map_err(std::io::Error::other)?;
-    let open_perms = open_manifest.to_permissions();
+    let open_perms = open_manifest
+        .bind_permissions(&mcp_id)
+        .map_err(std::io::Error::other)?;
     assert!(open_perms.allows_inference_model("utility-fast"));
     assert!(open_perms.allows_inference_model("default"));
     assert!(open_perms.allows_inference_model("opus-ultra"));
@@ -971,7 +1008,7 @@ fn sample_image_config_schema() -> Result<proto::ExtensionConfigSchema, Box<dyn 
     Ok(serde_json::from_value(json!({
         "schema_version": 1,
         "reload": "hot",
-        "test_action": "image.test_config",
+        "test_action": "$self.test_config",
         "fields": [
             {
                 "key": "provider",
@@ -1054,7 +1091,7 @@ fn extension_config_schema_validates_and_evaluates_conditions() -> TestResult {
     }
 
     let schema = sample_image_config_schema()?;
-    let ctrl_provide = BTreeSet::from(["image".to_owned()]);
+    let ctrl_provide = BTreeSet::from(["$self".to_owned()]);
     let upcalls = BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]);
     schema
         .validate(&ctrl_provide, &upcalls)

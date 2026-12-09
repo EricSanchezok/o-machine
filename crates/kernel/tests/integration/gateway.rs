@@ -2146,7 +2146,11 @@ impl kernel::gateway::ExtensionSupervisor for MockExtHost {
         Err(KernelError::InvalidArgument("mock".to_owned()))
     }
 
-    async fn remove(&self, _: &proto::ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+    async fn remove(
+        &self,
+        _: &proto::ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionRemoveResult> {
         Err(KernelError::InvalidArgument("mock".to_owned()))
     }
 
@@ -2154,12 +2158,50 @@ impl kernel::gateway::ExtensionSupervisor for MockExtHost {
         &self,
         _: &proto::ExtensionId,
         _: bool,
+        _: bool,
     ) -> kernel::Result<proto::ExtensionSummary> {
         Err(KernelError::InvalidArgument("mock".to_owned()))
     }
 
     async fn reload(&self, _: &proto::ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
         Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn rollback(
+        &self,
+        _: &proto::ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionRollbackResult> {
+        Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    fn dependency_graph(&self) -> kernel::Result<proto::ExtensionDependencyGraphView> {
+        Ok(proto::ExtensionDependencyGraph::default().to_view())
+    }
+
+    fn lockfile(&self) -> kernel::Result<proto::ExtensionLockfile> {
+        Ok(proto::ExtensionLockfile {
+            schema_version: proto::EXTENSION_LOCKFILE_SCHEMA_VERSION,
+            generated_at_ms: 0,
+            api_level: proto::wire::EXTENSION_API_LEVEL,
+            platform: proto::current_platform_target(),
+            extensions: Vec::new(),
+        })
+    }
+
+    fn trust_list(&self) -> kernel::Result<proto::ExtensionTrustStore> {
+        Ok(proto::ExtensionTrustStore::default())
+    }
+
+    async fn trust_add(
+        &self,
+        _: proto::ExtensionTrustAddRequest,
+    ) -> kernel::Result<proto::TrustedKeyRecord> {
+        Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn trust_remove(&self, _: &str) -> kernel::Result<bool> {
+        Ok(false)
     }
 
     async fn config_get(
@@ -2191,14 +2233,19 @@ impl kernel::gateway::ExtensionSupervisor for MockExtHost {
             applied: proto::ConfigApplyAction::NoOp,
             extension: proto::ExtensionSummary {
                 id: req.id.clone(),
+                package: None,
                 name: None,
                 version: Some("0.1.0".to_owned()),
                 platform: None,
+                api_level: Some(proto::wire::EXTENSION_API_LEVEL),
                 connected: false,
                 epoch: None,
                 last_seen_at: None,
                 control_namespaces: Vec::new(),
                 interfaces: Vec::new(),
+                signal_contracts: Vec::new(),
+                provides: Vec::new(),
+                requires: Vec::new(),
                 permissions: proto::ExtensionPermissions::minimal(req.id),
                 management: proto::ExtensionManagement::Supervised {
                     enabled: true,
@@ -2207,6 +2254,8 @@ impl kernel::gateway::ExtensionSupervisor for MockExtHost {
                     restarts: 0,
                     config_revision: 1,
                     missing_config: Vec::new(),
+                    missing_dependencies: Vec::new(),
+                    rollback_available: false,
                     last_error: None,
                 },
             },

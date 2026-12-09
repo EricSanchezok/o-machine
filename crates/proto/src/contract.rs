@@ -192,13 +192,16 @@ impl FromStr for SemVer {
     }
 }
 
-/// Compares two version strings using strict [`SemVer`] precedence when both parse cleanly,
-/// falling back to deterministic lexicographical ordering for non-SemVer strings.
+/// Compares two version strings with a strict total order: valid [`SemVer`] versions compare by
+/// SemVer 2.0 precedence and always rank above non-SemVer strings, while two non-SemVer strings
+/// compare lexicographically.
 #[must_use]
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     match (SemVer::parse(a), SemVer::parse(b)) {
         (Ok(va), Ok(vb)) => va.cmp(&vb),
-        _ => a.cmp(b),
+        (Ok(_), Err(_)) => Ordering::Greater,
+        (Err(_), Ok(_)) => Ordering::Less,
+        (Err(_), Err(_)) => a.cmp(b),
     }
 }
 

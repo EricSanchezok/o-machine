@@ -23,8 +23,8 @@ use host::process::{compute_jittered_backoff, spawn_bounded_pipe_drain};
 use kernel::gateway::{Gateway, TokenPolicy};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use proto::{
-    ConfigApplyAction, ConfigReloadMode, ExtensionDetail, ExtensionManagement, ExtensionManifest,
-    ExtensionRuntimeState, ExtensionSummary,
+    ConfigApplyAction, ConfigReloadMode, ContractId, ExtensionDetail, ExtensionManagement,
+    ExtensionManifest, ExtensionPermissions, ExtensionRuntimeState, ExtensionSummary,
 };
 use rand::RngExt as _;
 use tokio::process::Command;
@@ -65,12 +65,19 @@ pub(crate) struct ExtensionSnapshot {
     pub(crate) config_ready: bool,
     pub(crate) config_revision: u64,
     pub(crate) missing_config: Vec<String>,
+    pub(crate) deps_ready: bool,
+    pub(crate) missing_dependencies: Vec<ContractId>,
     pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
 
 impl ExtensionSnapshot {
-    fn new(installed: InstalledExtension, readiness: &ConfigReadiness) -> Self {
-        let state = initial_state_for(installed.state.enabled, readiness.ready);
+    fn new(
+        installed: InstalledExtension,
+        readiness: &ConfigReadiness,
+        missing_dependencies: Vec<ContractId>,
+    ) -> Self {
+        let deps_ready = missing_dependencies.is_empty();
+        let state = initial_state_for(installed.state.enabled, readiness.ready, deps_ready);
         Self {
             installed,
             state,
@@ -80,6 +87,8 @@ impl ExtensionSnapshot {
             config_ready: readiness.ready,
             config_revision: readiness.revision,
             missing_config: readiness.missing_required.clone(),
+            deps_ready,
+            missing_dependencies,
             stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
         }
     }
@@ -93,17 +102,41 @@ impl ExtensionSnapshot {
         } else {
             self.state
         };
+        let permissions = self
+            .installed
+            .manifest
+            .bind_permissions(&self.installed.id)
+            .unwrap_or_else(|_| ExtensionPermissions::minimal(self.installed.id.clone()));
         ExtensionSummary {
             id: self.installed.id.clone(),
+            package: Some(self.installed.manifest.extension.package.clone()),
             name: self.installed.manifest.extension.name.clone(),
             version: Some(self.installed.manifest.extension.version.clone()),
             platform: None,
+            api_level: Some(self.installed.manifest.extension.api_level),
             connected,
             epoch,
             last_seen_at: None,
             control_namespaces: Vec::new(),
             interfaces: Vec::new(),
-            permissions: self.installed.manifest.to_permissions(),
+            signal_contracts: Vec::new(),
+            provides: self
+                .installed
+                .manifest
+                .contracts
+                .provides
+                .iter()
+                .cloned()
+                .collect(),
+            requires: self
+                .installed
+                .manifest
+                .contracts
+                .requires
+                .iter()
+                .cloned()
+                .collect(),
+            permissions,
             management: ExtensionManagement::Supervised {
                 enabled: self.installed.state.enabled,
                 state: effective_state,
@@ -111,6 +144,8 @@ impl ExtensionSnapshot {
                 restarts: self.restarts,
                 config_revision: self.config_revision,
                 missing_config: self.missing_config.clone(),
+                missing_dependencies: self.missing_dependencies.clone(),
+                rollback_available: self.installed.rollback_available,
                 last_error: self.last_error.clone(),
             },
         }
@@ -144,6 +179,7 @@ pub(crate) enum SupervisorCommand {
     SetEnabled {
         enabled: bool,
         readiness: ConfigReadiness,
+        missing_dependencies: Vec<ContractId>,
         ack: oneshot::Sender<u64>,
     },
     /// Gracefully stops the active process and pauses restarts so `bundle/` can be swapped safely.
@@ -153,12 +189,23 @@ pub(crate) enum SupervisorCommand {
     Reload {
         installed: Box<InstalledExtension>,
         readiness: ConfigReadiness,
+        missing_dependencies: Vec<ContractId>,
         ack: oneshot::Sender<u64>,
     },
     ConfigReconciled {
         readiness: ConfigReadiness,
         reload: ConfigReloadMode,
         ack: oneshot::Sender<ConfigReconcileResult>,
+    },
+    /// Reconciles boot-time `[contracts].requires` readiness; wakes extensions waiting in
+    /// `NeedsDependencies` once providers are `Running`, without killing already-running processes.
+    DepsReconciled {
+        missing_dependencies: Vec<ContractId>,
+        ack: oneshot::Sender<u64>,
+    },
+    /// Marks `rollback_available` in the live snapshot after `.last-good/` promotion.
+    SetRollbackAvailable {
+        available: bool,
     },
     Shutdown,
 }
@@ -181,12 +228,15 @@ pub(crate) struct SupervisorDeps {
 pub(crate) fn spawn_extension_supervisor(
     installed: InstalledExtension,
     readiness: &ConfigReadiness,
+    missing_dependencies: Vec<ContractId>,
     deps: SupervisorDeps,
 ) -> ExtensionHandle {
-    let initial_state = initial_state_for(installed.state.enabled, readiness.ready);
+    let deps_ready = missing_dependencies.is_empty();
+    let initial_state = initial_state_for(installed.state.enabled, readiness.ready, deps_ready);
     let snapshot = Arc::new(RwLock::new(ExtensionSnapshot::new(
         installed.clone(),
         readiness,
+        missing_dependencies,
     )));
     let (state_tx, state_rx) = watch::channel(SupervisorStatus {
         state: initial_state,
@@ -197,6 +247,7 @@ pub(crate) fn spawn_extension_supervisor(
     let actor = ExtensionActor {
         installed,
         config_ready: readiness.ready,
+        deps_ready,
         deps,
         snapshot: Arc::clone(&snapshot),
         state_tx,
@@ -213,11 +264,17 @@ pub(crate) fn spawn_extension_supervisor(
     }
 }
 
-const fn initial_state_for(enabled: bool, config_ready: bool) -> ExtensionRuntimeState {
+const fn initial_state_for(
+    enabled: bool,
+    config_ready: bool,
+    deps_ready: bool,
+) -> ExtensionRuntimeState {
     if !enabled {
         ExtensionRuntimeState::Disabled
     } else if !config_ready {
         ExtensionRuntimeState::NeedsConfig
+    } else if !deps_ready {
+        ExtensionRuntimeState::NeedsDependencies
     } else {
         ExtensionRuntimeState::Starting
     }
@@ -277,6 +334,7 @@ struct SpawnedChild {
 struct ExtensionActor {
     installed: InstalledExtension,
     config_ready: bool,
+    deps_ready: bool,
     deps: SupervisorDeps,
     snapshot: Arc<RwLock<ExtensionSnapshot>>,
     state_tx: watch::Sender<SupervisorStatus>,
@@ -293,6 +351,8 @@ impl ExtensionActor {
             self.set_state(ExtensionRuntimeState::Disabled, None, None);
         } else if !self.config_ready {
             self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+        } else if !self.deps_ready {
+            self.set_state(ExtensionRuntimeState::NeedsDependencies, None, None);
         } else {
             retry_at = self.try_spawn();
         }
@@ -330,7 +390,11 @@ impl ExtensionActor {
 
                 () = &mut timer, if retry_at.is_some() => {
                     retry_at = None;
-                    if self.installed.state.enabled && self.config_ready && self.active.is_none() {
+                    if self.installed.state.enabled
+                        && self.config_ready
+                        && self.deps_ready
+                        && self.active.is_none()
+                    {
                         retry_at = self.try_spawn();
                     }
                 }
@@ -349,28 +413,11 @@ impl ExtensionActor {
             SupervisorCommand::SetEnabled {
                 enabled,
                 readiness,
+                missing_dependencies,
                 ack,
             } => {
-                self.installed.state.enabled = enabled;
-                self.apply_readiness(&readiness);
-                self.consecutive_failures = 0;
-                *retry_at = None;
-                {
-                    let mut snap = self
-                        .snapshot
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    snap.installed.state.enabled = enabled;
-                }
-                if !enabled {
-                    self.stop_active_process().await;
-                    self.set_state(ExtensionRuntimeState::Disabled, None, None);
-                } else if !self.config_ready {
-                    self.stop_active_process().await;
-                    self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
-                } else if self.active.is_none() {
-                    *retry_at = self.try_spawn();
-                }
+                self.handle_set_enabled(enabled, &readiness, missing_dependencies, retry_at)
+                    .await;
                 let _ = ack.send(self.generation);
                 false
             }
@@ -384,30 +431,11 @@ impl ExtensionActor {
             SupervisorCommand::Reload {
                 installed,
                 readiness,
+                missing_dependencies,
                 ack,
             } => {
-                self.stop_active_process().await;
-                self.installed = *installed;
-                self.apply_readiness(&readiness);
-                self.consecutive_failures = 0;
-                *retry_at = None;
-                {
-                    let mut snap = self
-                        .snapshot
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    snap.installed = self.installed.clone();
-                    if let Ok(mut ring) = snap.stderr_tail.lock() {
-                        ring.clear();
-                    }
-                }
-                if !self.installed.state.enabled {
-                    self.set_state(ExtensionRuntimeState::Disabled, None, None);
-                } else if !self.config_ready {
-                    self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
-                } else {
-                    *retry_at = self.try_spawn();
-                }
+                self.handle_reload(*installed, &readiness, missing_dependencies, retry_at)
+                    .await;
                 let _ = ack.send(self.generation);
                 false
             }
@@ -420,10 +448,120 @@ impl ExtensionActor {
                 let _ = ack.send(result);
                 false
             }
+            SupervisorCommand::DepsReconciled {
+                missing_dependencies,
+                ack,
+            } => {
+                self.handle_deps_reconciled(missing_dependencies, retry_at);
+                let _ = ack.send(self.generation);
+                false
+            }
+            SupervisorCommand::SetRollbackAvailable { available } => {
+                self.installed.rollback_available = available;
+                let mut snap = self
+                    .snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                snap.installed.rollback_available = available;
+                false
+            }
             SupervisorCommand::Shutdown => {
                 self.stop_active_process().await;
                 self.set_state(ExtensionRuntimeState::Stopped, None, None);
                 true
+            }
+        }
+    }
+
+    async fn handle_set_enabled(
+        &mut self,
+        enabled: bool,
+        readiness: &ConfigReadiness,
+        missing_dependencies: Vec<ContractId>,
+        retry_at: &mut Option<Instant>,
+    ) {
+        self.installed.state.enabled = enabled;
+        self.apply_readiness(readiness);
+        self.apply_deps_readiness(missing_dependencies);
+        self.consecutive_failures = 0;
+        *retry_at = None;
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.installed.state.enabled = enabled;
+        }
+        if !enabled {
+            self.stop_active_process().await;
+            self.set_state(ExtensionRuntimeState::Disabled, None, None);
+        } else if !self.config_ready {
+            self.stop_active_process().await;
+            self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+        } else if !self.deps_ready {
+            self.stop_active_process().await;
+            self.set_state(ExtensionRuntimeState::NeedsDependencies, None, None);
+        } else if self.active.is_none() {
+            *retry_at = self.try_spawn();
+        }
+    }
+
+    async fn handle_reload(
+        &mut self,
+        installed: InstalledExtension,
+        readiness: &ConfigReadiness,
+        missing_dependencies: Vec<ContractId>,
+        retry_at: &mut Option<Instant>,
+    ) {
+        self.stop_active_process().await;
+        self.installed = installed;
+        self.apply_readiness(readiness);
+        self.apply_deps_readiness(missing_dependencies);
+        self.consecutive_failures = 0;
+        *retry_at = None;
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.installed = self.installed.clone();
+            if let Ok(mut ring) = snap.stderr_tail.lock() {
+                ring.clear();
+            }
+        }
+        if !self.installed.state.enabled {
+            self.set_state(ExtensionRuntimeState::Disabled, None, None);
+        } else if !self.config_ready {
+            self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+        } else if !self.deps_ready {
+            self.set_state(ExtensionRuntimeState::NeedsDependencies, None, None);
+        } else {
+            *retry_at = self.try_spawn();
+        }
+    }
+
+    fn handle_deps_reconciled(
+        &mut self,
+        missing_dependencies: Vec<ContractId>,
+        retry_at: &mut Option<Instant>,
+    ) {
+        self.apply_deps_readiness(missing_dependencies);
+        // Runtime fault isolation (ADR 0028): never kill an already-running process when
+        // a provider restarts; only transition waiting `NeedsDependencies` -> `Starting`.
+        if self.installed.state.enabled && self.config_ready && self.active.is_none() {
+            if self.deps_ready {
+                let cur_state = self
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state;
+                if cur_state == ExtensionRuntimeState::NeedsDependencies {
+                    *retry_at = None;
+                    self.consecutive_failures = 0;
+                    *retry_at = self.try_spawn();
+                }
+            } else {
+                self.set_state(ExtensionRuntimeState::NeedsDependencies, None, None);
             }
         }
     }
@@ -496,6 +634,12 @@ impl ExtensionActor {
                     }
                 }
             }
+        } else if !self.deps_ready {
+            self.set_state(ExtensionRuntimeState::NeedsDependencies, None, None);
+            ConfigReconcileResult {
+                generation: self.generation,
+                applied: ConfigApplyAction::SavedInactive,
+            }
         } else {
             let was_degraded = prev_state == ExtensionRuntimeState::Degraded;
             *retry_at = None;
@@ -523,6 +667,16 @@ impl ExtensionActor {
         snap.missing_config.clone_from(&readiness.missing_required);
     }
 
+    fn apply_deps_readiness(&mut self, missing_dependencies: Vec<ContractId>) {
+        self.deps_ready = missing_dependencies.is_empty();
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.deps_ready = self.deps_ready;
+        snap.missing_dependencies = missing_dependencies;
+    }
+
     fn try_spawn(&mut self) -> Option<Instant> {
         self.generation = self.generation.saturating_add(1);
         let Some(gateway) = self.deps.gateway.upgrade() else {
@@ -531,7 +685,15 @@ impl ExtensionActor {
         };
         let source_id = self.installed.id.source_id();
         let mut raw_token = mint_ephemeral_extension_token();
-        let policy = TokenPolicy::extension(self.installed.manifest.to_permissions());
+        let perms = match self.installed.manifest.bind_permissions(&self.installed.id) {
+            Ok(p) => p,
+            Err(err) => {
+                raw_token.zeroize();
+                return self
+                    .record_failure(&format!("failed to bind extension permissions: {err}"));
+            }
+        };
+        let policy = TokenPolicy::extension(perms);
         if let Err(err) = gateway.set_memory_token(raw_token.as_str(), policy) {
             raw_token.zeroize();
             let reason = format!("failed to mint ephemeral extension token: {err}");

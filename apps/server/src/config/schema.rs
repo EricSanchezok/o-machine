@@ -513,15 +513,17 @@ const fn is_default_media_keep_recent_turns(v: &usize) -> bool {
 ///
 /// Every external sidecar binds an explicit least-privilege [`proto::ExtensionPermissions`] policy
 /// identical to host-supervised extensions — either by referencing a canonical `extension.toml`
-/// (`manifest_file`, single source of truth) or by declaring inline `extension_id` + `[permissions]`
-/// (mutually exclusive).
+/// (`manifest_file`, optionally paired with `extension_id` to mount multiple instances of the same
+/// package) or by declaring inline `extension_id` + `[permissions]` (mutually exclusive with
+/// `manifest_file`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalExtensionEntry {
-    /// Path to a canonical `extension.toml` manifest (mutually exclusive with `extension_id`/`permissions`).
+    /// Path to a canonical `extension.toml` manifest (mutually exclusive with inline `permissions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_file: Option<PathBuf>,
-    /// Inline canonical kebab-case `ExtensionId` (mutually exclusive with `manifest_file`).
+    /// Local mount `ExtensionId` (required when `manifest_file` is omitted; optional mount override
+    /// when `manifest_file` is set, mirroring `--as <id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_id: Option<String>,
     /// Inline declarative `[permissions]` matching `extension.toml` (mutually exclusive with `manifest_file`;
@@ -535,7 +537,8 @@ pub struct ExternalExtensionEntry {
     pub label: Option<String>,
 }
 
-/// `[extensions]` section controlling server-side remote bundle installs and external sidecars.
+/// `[extensions]` section controlling server-side remote bundle installs, trust policy, snapshots,
+/// and external sidecars.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionsSection {
@@ -550,6 +553,12 @@ pub struct ExtensionsSection {
     /// Maximum remote `.tar.gz` bundle download size in MiB (`128` default; must be `>= 1`).
     #[serde(default = "default_max_remote_bundle_mb")]
     pub max_remote_bundle_mb: usize,
+    /// Supply-chain signature enforcement policy (`strict` default | `enforced`).
+    #[serde(default)]
+    pub trust_policy: proto::ExtensionTrustPolicy,
+    /// Maximum non-CoW `data/` snapshot size in MiB during pre-upgrade 4-in-1 backup (`1024` default; `>= 1`).
+    #[serde(default = "default_max_snapshot_mb")]
+    pub max_snapshot_mb: usize,
     /// Pre-shared least-privilege external sidecar extensions loaded from Docker/Kubernetes/systemd
     /// secret files and bound to canonical `TokenPolicy::extension(ExtensionPermissions)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -562,6 +571,8 @@ impl Default for ExtensionsSection {
             allowed_install_hosts: Vec::new(),
             allow_private_registry_hosts: Vec::new(),
             max_remote_bundle_mb: default_max_remote_bundle_mb(),
+            trust_policy: proto::ExtensionTrustPolicy::Strict,
+            max_snapshot_mb: default_max_snapshot_mb(),
             external: Vec::new(),
         }
     }
@@ -573,6 +584,10 @@ fn is_default_extensions(ext: &ExtensionsSection) -> bool {
 
 const fn default_max_remote_bundle_mb() -> usize {
     128
+}
+
+const fn default_max_snapshot_mb() -> usize {
+    1024
 }
 
 /// `[oracle]` section in `config.toml`.

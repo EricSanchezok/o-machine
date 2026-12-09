@@ -18,7 +18,19 @@ pub struct SignalsApi<'a>(pub(super) &'a OMachineClient);
 impl SignalsApi<'_> {
     /// Lists all online declared custom signal descriptors (`"signal.list"`).
     pub async fn list(&self) -> Result<Vec<SignalSummary>> {
-        let payload = self.0.control_ok("signal.list", json!({})).await?;
+        self.list_filtered(None).await
+    }
+
+    /// Lists online custom signal descriptors optionally filtered by `contract` (`signal:<family>[@<major>[.<minor>]]`).
+    pub async fn list_filtered(&self, contract: Option<&str>) -> Result<Vec<SignalSummary>> {
+        let mut body = serde_json::Map::new();
+        if let Some(c) = contract {
+            body.insert("contract".to_owned(), json!(c));
+        }
+        let payload = self
+            .0
+            .control_ok("signal.list", Value::Object(body))
+            .await?;
         decode_field("signal.list", payload, "signals")
     }
 

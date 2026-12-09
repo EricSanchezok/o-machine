@@ -6,15 +6,15 @@
 //! (via optional [`crate::gateway::ExtensionSupervisor`]), externally provisioned tokens
 //! (`TokenStore`), and live/historical `WS /v1/extension` handshake metadata.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use proto::control::{ControlActionSpec, ControlServiceSummary};
-use proto::permissions::is_valid_control_interface;
 use proto::{
-    Actor, EXT_CONTROL_NAMESPACE, ExtensionConfigPatchRequest, ExtensionConfigTestRequest,
-    ExtensionDetail, ExtensionId, ExtensionInstallRequest, ExtensionManagement, ExtensionSummary,
-    Value,
+    Actor, ContractId, ContractVersion, EXT_CONTROL_NAMESPACE, ExtensionConfigPatchRequest,
+    ExtensionConfigTestRequest, ExtensionDependencyGraph, ExtensionDependencyNode, ExtensionDetail,
+    ExtensionId, ExtensionInstallRequest, ExtensionManagement, ExtensionSummary,
+    ExtensionTrustAddRequest, InterfaceContract, InterfaceFilter, Value,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -29,6 +29,20 @@ use crate::gateway::extension::ExtensionSupervisor;
 #[serde(deny_unknown_fields)]
 struct IdPayload {
     id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdForcePayload {
+    id: String,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyIdPayload {
+    key_id: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -46,7 +60,7 @@ struct ExtListFilter {
 pub(crate) fn ext_control_service_summary() -> ControlServiceSummary {
     ControlServiceSummary {
         namespace: EXT_CONTROL_NAMESPACE.to_owned(),
-        interface: Some(EXT_CONTROL_NAMESPACE.to_owned()),
+        interface: InterfaceContract::new(EXT_CONTROL_NAMESPACE, ContractVersion::new(1, 0)).ok(),
         owner: None,
         description: Some(
             "Unified extension directory (supervised + external/remote) and host lifecycle control"
@@ -55,11 +69,11 @@ pub(crate) fn ext_control_service_summary() -> ControlServiceSummary {
         actions: vec![
             ControlActionSpec::new(
                 "list",
-                "List all supervised and external/remote extensions with live connectivity and interfaces",
+                "List all supervised and external/remote extensions with live connectivity and versioned interfaces",
             ),
             ControlActionSpec::new(
                 "get",
-                "Inspect summary, permissions, interfaces, and optional manifest/stderr of one extension",
+                "Inspect summary, permissions, contracts, and optional manifest/stderr of one extension",
             ),
             ControlActionSpec::new(
                 "install",
@@ -78,6 +92,27 @@ pub(crate) fn ext_control_service_summary() -> ControlServiceSummary {
                 "reload",
                 "Restart a supervised extension daemon with a fresh bearer token",
             ),
+            ControlActionSpec::new(
+                "rollback",
+                "Restore a supervised extension's bundle, private data, and StateStore keys from .last-good/",
+            ),
+            ControlActionSpec::new(
+                "graph",
+                "Inspect the resolved inter-extension contract dependency graph, boot order, and missing contracts",
+            ),
+            ControlActionSpec::new(
+                "lock",
+                "Export the host's authoritative reproducible extensions.lock snapshot",
+            ),
+            ControlActionSpec::new(
+                "trust.list",
+                "List trusted Ed25519 publisher/registry keys and registry sequence watermarks",
+            ),
+            ControlActionSpec::new(
+                "trust.add",
+                "Add or update a trusted Ed25519 publisher or registry key",
+            ),
+            ControlActionSpec::new("trust.remove", "Remove a trusted Ed25519 key by key_id"),
             ControlActionSpec::new(
                 "config.get",
                 "Inspect a supervised extension's config schema, stored values, redacted secrets, and suggestions",
@@ -109,6 +144,7 @@ pub(super) async fn dispatch(
     match action {
         "list" => handle_list(gw, payload),
         "get" => handle_get(gw, policy, payload),
+        "graph" => handle_graph(gw, &payload),
         "install" => {
             let sup = require_supervisor(gw, action)?;
             let req: ExtensionInstallRequest = decode_payload(action, payload)?;
@@ -118,17 +154,17 @@ pub(super) async fn dispatch(
         }
         "remove" => {
             let sup = require_supervisor(gw, action)?;
-            let id = parse_id_payload(action, payload)?;
+            let (id, force) = parse_id_force_payload(action, payload)?;
             reject_if_external_only(gw, sup.as_ref(), &id, action)?;
-            let res = sup.remove(&id).await?;
+            let res = sup.remove(&id, force).await?;
             gw.clear_extension_peer_state(&id).await;
             to_json_value(res)
         }
         "enable" | "disable" => {
             let sup = require_supervisor(gw, action)?;
-            let id = parse_id_payload(action, payload)?;
+            let (id, force) = parse_id_force_payload(action, payload)?;
             reject_if_external_only(gw, sup.as_ref(), &id, action)?;
-            let ext = sup.set_enabled(&id, action == "enable").await?;
+            let ext = sup.set_enabled(&id, action == "enable", force).await?;
             Ok(json!({ "extension": gw.enrich_extension_summary(ext) }))
         }
         "reload" => {
@@ -137,6 +173,36 @@ pub(super) async fn dispatch(
             reject_if_external_only(gw, sup.as_ref(), &id, action)?;
             let ext = sup.reload(&id).await?;
             Ok(json!({ "extension": gw.enrich_extension_summary(ext) }))
+        }
+        "rollback" => {
+            let sup = require_supervisor(gw, action)?;
+            let (id, force) = parse_id_force_payload(action, payload)?;
+            reject_if_external_only(gw, sup.as_ref(), &id, action)?;
+            let mut res = sup.rollback(&id, force).await?;
+            res.extension = gw.enrich_extension_summary(res.extension);
+            to_json_value(res)
+        }
+        "lock" => {
+            let sup = require_supervisor(gw, action)?;
+            require_empty_object(action, &payload)?;
+            to_json_value(sup.lockfile()?)
+        }
+        "trust.list" => {
+            let sup = require_supervisor(gw, action)?;
+            require_empty_object(action, &payload)?;
+            to_json_value(sup.trust_list()?)
+        }
+        "trust.add" => {
+            let sup = require_supervisor(gw, action)?;
+            let req: ExtensionTrustAddRequest = decode_payload(action, payload)?;
+            let key = sup.trust_add(req).await?;
+            Ok(json!({ "key": key }))
+        }
+        "trust.remove" => {
+            let sup = require_supervisor(gw, action)?;
+            let req: KeyIdPayload = decode_payload(action, payload)?;
+            let removed = sup.trust_remove(req.key_id.trim()).await?;
+            Ok(json!({ "key_id": req.key_id.trim(), "removed": removed }))
         }
         "config.get" => {
             let sup = require_supervisor(gw, action)?;
@@ -152,7 +218,7 @@ pub(super) async fn dispatch(
             res.extension = gw.enrich_extension_summary(res.extension);
             to_json_value(res)
         }
-        "config.self" => handle_config_self(gw, payload, ctx).await,
+        "config.self" => handle_config_self(gw, &payload, ctx).await,
         "config.test" => {
             let sup = require_supervisor(gw, action)?;
             let req: ExtensionConfigTestRequest = decode_payload(action, payload)?;
@@ -171,16 +237,21 @@ fn handle_list(gw: &Gateway, payload: Value) -> Result<Value> {
     } else {
         decode_payload("list", payload)?
     };
-    if let Some(iface) = filter.interface.as_deref()
-        && !is_valid_control_interface(iface)
-    {
-        return Err(KernelError::InvalidArgument(format!(
-            "invalid ext.list interface filter '{iface}'"
-        )));
-    }
+    let parsed_iface = match filter.interface.as_deref() {
+        Some(raw) => Some(InterfaceFilter::parse(raw).map_err(|err| {
+            KernelError::InvalidArgument(format!(
+                "invalid ext.list interface filter '{raw}': {err}"
+            ))
+        })?),
+        None => None,
+    };
     let mut extensions = gw.list_all_extensions();
-    if let Some(iface) = filter.interface.as_deref() {
-        extensions.retain(|ext| ext.interfaces.iter().any(|candidate| candidate == iface));
+    if let Some(iface_filter) = &parsed_iface {
+        extensions.retain(|ext| {
+            ext.interfaces
+                .iter()
+                .any(|candidate| iface_filter.matches(candidate))
+        });
     }
     if let Some(connected) = filter.connected {
         extensions.retain(|ext| ext.connected == connected);
@@ -200,13 +271,39 @@ fn handle_get(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<Valu
     Ok(json!({ "extension": detail }))
 }
 
-async fn handle_config_self(gw: &Gateway, payload: Value, ctx: ControlContext) -> Result<Value> {
-    let is_empty = payload.is_null() || payload.as_object().is_some_and(serde_json::Map::is_empty);
-    if !is_empty {
-        return Err(KernelError::InvalidArgument(
-            "ext.config.self accepts an empty object '{}' only".to_owned(),
-        ));
+fn handle_graph(gw: &Gateway, payload: &Value) -> Result<Value> {
+    require_empty_object("graph", payload)?;
+    if let Some(sup) = gw.extension_supervisor() {
+        return to_json_value(sup.dependency_graph()?);
     }
+    // Fallback when running kernel without a local supervisor: build view from connected external peers.
+    let nodes = gw
+        .list_all_extensions()
+        .into_iter()
+        .map(|ext| {
+            let mut provides: BTreeSet<ContractId> = ext.provides.into_iter().collect();
+            for iface in ext.interfaces {
+                provides.insert(ContractId::Interface(iface));
+            }
+            for sig in ext.signal_contracts {
+                provides.insert(ContractId::Signal(sig));
+            }
+            ExtensionDependencyNode {
+                id: ext.id,
+                package: ext.package,
+                enabled: true,
+                running: ext.connected,
+                provides,
+                requires: ext.requires.into_iter().collect(),
+                optional: BTreeSet::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    to_json_value(ExtensionDependencyGraph::build(nodes).to_view())
+}
+
+async fn handle_config_self(gw: &Gateway, payload: &Value, ctx: ControlContext) -> Result<Value> {
+    require_empty_object("config.self", payload)?;
     let Actor::Extension { id } = ctx.actor else {
         return Err(KernelError::Unauthorized(
             "ext.config.self is strictly restricted to extension tokens; operators must use ext.config.get"
@@ -215,6 +312,16 @@ async fn handle_config_self(gw: &Gateway, payload: Value, ctx: ControlContext) -
     };
     let sup = require_supervisor(gw, "config.self")?;
     to_json_value(sup.config_self(&id).await?)
+}
+
+fn require_empty_object(action: &str, payload: &Value) -> Result<()> {
+    let is_empty = payload.is_null() || payload.as_object().is_some_and(serde_json::Map::is_empty);
+    if !is_empty {
+        return Err(KernelError::InvalidArgument(format!(
+            "ext.{action} accepts an empty object '{{}}' only"
+        )));
+    }
+    Ok(())
 }
 
 fn require_supervisor(gw: &Gateway, action: &str) -> Result<Arc<dyn ExtensionSupervisor>> {
@@ -243,6 +350,13 @@ fn parse_id_payload(action: &str, payload: Value) -> Result<ExtensionId> {
     let req: IdPayload = decode_payload(action, payload)?;
     ExtensionId::new(req.id.trim())
         .map_err(|err| KernelError::InvalidArgument(format!("invalid extension id: {err}")))
+}
+
+fn parse_id_force_payload(action: &str, payload: Value) -> Result<(ExtensionId, bool)> {
+    let req: IdForcePayload = decode_payload(action, payload)?;
+    let id = ExtensionId::new(req.id.trim())
+        .map_err(|err| KernelError::InvalidArgument(format!("invalid extension id: {err}")))?;
+    Ok((id, req.force))
 }
 
 fn decode_payload<T: serde::de::DeserializeOwned>(action: &str, payload: Value) -> Result<T> {
@@ -323,10 +437,14 @@ impl Gateway {
             if summary.version.is_none() {
                 summary.version = peer.version;
             }
+            if summary.api_level.is_none() {
+                summary.api_level = peer.api_level;
+            }
             summary.platform = peer.platform;
             summary.last_seen_at = Some(peer.last_seen_at);
             summary.control_namespaces = peer.control_namespaces;
             summary.interfaces = peer.interfaces;
+            summary.signal_contracts = peer.signal_contracts;
         }
         summary
     }
@@ -338,27 +456,60 @@ impl Gateway {
     ) -> ExtensionSummary {
         let source_id = id.source_id();
         let (epoch, peer) = self.extension_session_and_peer(id, &source_id);
-        let (name, version, platform, last_seen_at, control_namespaces, interfaces) = match peer {
+        let (
+            name,
+            version,
+            platform,
+            api_level,
+            last_seen_at,
+            control_namespaces,
+            interfaces,
+            signal_contracts,
+        ) = match peer {
             Some(p) => (
                 p.name,
                 p.version,
                 p.platform,
+                p.api_level,
                 Some(p.last_seen_at),
                 p.control_namespaces,
                 p.interfaces,
+                p.signal_contracts,
             ),
-            None => (None, None, None, None, Vec::new(), Vec::new()),
+            None => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
         };
+        let mut provides: Vec<ContractId> = interfaces
+            .iter()
+            .cloned()
+            .map(ContractId::Interface)
+            .chain(signal_contracts.iter().cloned().map(ContractId::Signal))
+            .collect();
+        provides.sort();
+        provides.dedup();
         ExtensionSummary {
             id: id.clone(),
+            package: None,
             name: name.or(token_entry.label),
             version,
             platform,
+            api_level,
             connected: epoch.is_some(),
             epoch,
             last_seen_at,
             control_namespaces,
             interfaces,
+            signal_contracts,
+            provides,
+            requires: Vec::new(),
             permissions: token_entry.permissions,
             management: ExtensionManagement::External {
                 persisted: token_entry.persisted,

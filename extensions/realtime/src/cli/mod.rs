@@ -46,9 +46,9 @@ pub struct RealtimeCli {
     /// Server connection & output flags injected by `om realtime ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
-    /// Target realtime Control Plane namespace (default `"realtime"`).
-    #[arg(long, global = true, default_value = REALTIME_CONTROL_NAMESPACE)]
-    pub namespace: String,
+    /// Target realtime Control Plane namespace (defaults to injected `OMACHINE_EXT_ID` or `"realtime"`).
+    #[arg(long, global = true)]
+    pub namespace: Option<String>,
     /// Realtime operation to execute.
     #[command(subcommand)]
     pub command: RealtimeCommand,
@@ -513,7 +513,10 @@ pub async fn dispatch(cli: RealtimeCli) -> Result<()> {
         .target
         .build_client()
         .map_err(RealtimeError::Transport)?;
-    let handle = RealtimeControlHandle::new(&client, &cli.namespace).map_err(map_gateway_err)?;
+    let namespace = cli
+        .target
+        .resolve_control_namespace(cli.namespace.as_deref(), REALTIME_CONTROL_NAMESPACE);
+    let handle = RealtimeControlHandle::new(&client, namespace).map_err(map_gateway_err)?;
 
     match cli.command {
         RealtimeCommand::Status => run_status(&handle, json_mode, color).await,

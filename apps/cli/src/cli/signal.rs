@@ -25,7 +25,11 @@ use crate::target::{ConnectionTarget, TargetOptions};
 #[derive(Debug, Subcommand)]
 pub enum SignalCommand {
     /// List online custom signal specifications declared by connected extensions (`signal.list`).
-    List,
+    List {
+        /// Optional signal contract filter (`signal:<family>[@<major>[.<minor>]]`).
+        #[arg(long)]
+        contract: Option<String>,
+    },
     /// Emit a custom broadcast signal onto the unified `SignalBus` (`signal.emit`).
     Emit(SignalEmitArgs),
     /// Watch live kernel and custom signals over `WS /v1/signal`.
@@ -118,14 +122,20 @@ pub async fn run_signal(
 ) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
-        SignalCommand::List => handle_signal_list(&target.client, json_out).await,
+        SignalCommand::List { contract } => {
+            handle_signal_list(&target.client, contract.as_deref(), json_out).await
+        }
         SignalCommand::Emit(args) => handle_signal_emit(&target.client, args, json_out).await,
         SignalCommand::Watch(args) => handle_signal_watch(&target.client, args, json_out).await,
     }
 }
 
-async fn handle_signal_list(client: &OMachineClient, json_out: bool) -> Result<()> {
-    let signals = client.signals().list().await?;
+async fn handle_signal_list(
+    client: &OMachineClient,
+    contract: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let signals = client.signals().list_filtered(contract).await?;
     if json_out {
         print_json(&json!({ "signals": signals }))?;
     } else {

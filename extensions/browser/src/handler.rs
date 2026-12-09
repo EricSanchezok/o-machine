@@ -203,13 +203,11 @@ impl BrowserManager {
         let Some(ns) = self.config.control_namespace.as_deref() else {
             return Vec::new();
         };
-        vec![
-            ControlServiceSpec::new(ns)
-                .with_interface("browser")
-                .with_description(
-                    "Browser automation status, persistent profiles, tabs, handoff, encrypted state, and credentials",
-                )
-                .with_actions(vec![
+        let mut spec = ControlServiceSpec::new(ns)
+            .with_description(
+                "Browser automation status, persistent profiles, tabs, handoff, encrypted state, and credentials",
+            )
+            .with_actions(vec![
                     ControlActionSpec::new(
                         CONTROL_STATUS,
                         "Inspect browser backend health, profiles, instances, tabs, and vault summary",
@@ -274,8 +272,10 @@ impl BrowserManager {
                         CONTROL_CREDENTIAL_DELETE,
                         "Delete a web credential from the encrypted vault",
                     ),
-                ]),
-        ]
+                ]);
+        spec.interface =
+            proto::InterfaceContract::new("browser", proto::ContractVersion::new(1, 0)).ok();
+        vec![spec]
     }
 
     /// Gracefully halts the idle sweeper and stops the supervised browser backend.

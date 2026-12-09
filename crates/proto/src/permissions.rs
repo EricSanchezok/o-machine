@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
 use crate::actor::Actor;
+use crate::contract::InterfaceContract;
 use crate::hook::HookPoint;
 use crate::id::{ExtensionId, SourceId};
 
@@ -644,6 +645,10 @@ pub struct ExtensionPermissions {
     /// (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`). Strictly disjoint from kernel reserved namespaces.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_call: BTreeSet<String>,
+    /// Allowed external non-reserved Control Plane interface grants decoupled from instance names
+    /// (`"<interface>@<major>"` or `"<interface>@<major>.<action>"`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub control_call_interfaces: BTreeSet<String>,
     /// Allowed non-reserved custom signal namespaces this extension may emit via `"signal.emit"`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub signal_emit: BTreeSet<String>,
@@ -664,6 +669,7 @@ impl ExtensionPermissions {
             hook_points: BTreeSet::new(),
             control_provide: BTreeSet::new(),
             control_call: BTreeSet::new(),
+            control_call_interfaces: BTreeSet::new(),
             signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         }
@@ -721,6 +727,24 @@ impl ExtensionPermissions {
         self.control_call.contains("*")
             || self.control_call.contains(op)
             || self.control_call.contains(&format!("{namespace}.*"))
+    }
+
+    /// Returns `true` when this extension holds a [`Self::control_call_interfaces`] grant
+    /// authorizing `action` on a service exposing `interface` (`<iface>@<major>` or
+    /// `<iface>@<major>.<action>`).
+    #[must_use]
+    pub fn allows_control_call_interface(
+        &self,
+        interface: &InterfaceContract,
+        action: &str,
+    ) -> bool {
+        if !is_valid_control_action(action) {
+            return false;
+        }
+        let major_grant = format!("{}@{}", interface.name(), interface.version().major);
+        let action_grant = format!("{major_grant}.{action}");
+        self.control_call_interfaces.contains(&major_grant)
+            || self.control_call_interfaces.contains(&action_grant)
     }
 
     /// Returns `true` when this extension is authorized to subscribe to transcript-carrying
@@ -781,6 +805,9 @@ impl ExtensionPermissions {
                 ));
             }
         }
+        for pattern in &self.control_call_interfaces {
+            parse_control_call_interface_pattern(pattern)?;
+        }
         for ns in &self.signal_emit {
             if !is_valid_signal_namespace(ns) {
                 return Err(format!(
@@ -835,6 +862,270 @@ impl ExtensionPermissions {
     pub fn allows_inference_model(&self, model: &str) -> bool {
         self.allows_syscall(SyscallScope::Inference)
             && (self.inference_models.is_empty() || self.inference_models.contains(model))
+    }
+}
+
+/// Structured privilege diff computed between an installed extension's current manifest and a
+/// candidate upgrade manifest across all 9 least-privilege boundary dimensions.
+///
+/// Any non-empty addition or broadening (`has_escalation() == true`) blocks silent hot upgrades
+/// inside `oms` until the operator explicitly confirms `approve_permissions: true` pinned to
+/// `expected_manifest_sha256`.
+// Source: Chrome Extensions Permission Warnings — https://developer.chrome.com/docs/extensions/develop/concepts/permission-warnings
+// Derived: pure bugfix upgrades without new privileges proceed seamlessly while privilege expansions
+// require explicit human confirmation bound to the exact manifest digest.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionDiff {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_upcalls: BTreeSet<UpcallKind>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_upcalls: BTreeSet<UpcallKind>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_syscalls: BTreeSet<SyscallScope>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_syscalls: BTreeSet<SyscallScope>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_hook_points: BTreeSet<HookPoint>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_hook_points: BTreeSet<HookPoint>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_control_provide: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_control_provide: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_control_call: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_control_call: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_control_call_interfaces: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_control_call_interfaces: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_signal_emit: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_signal_emit: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_inference_models: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_inference_models: BTreeSet<String>,
+    /// `true` when a previously restricted `inference_models` allowlist became unrestricted (`[]`)
+    /// while `SyscallScope::Inference` is granted.
+    #[serde(default)]
+    pub inference_models_unrestricted: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_pass_env: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_pass_env: BTreeSet<String>,
+}
+
+impl PermissionDiff {
+    /// Computes the deterministic [`PermissionDiff`] from `(old_perms, old_pass_env)` to
+    /// `(new_perms, new_pass_env)`.
+    #[must_use]
+    pub fn compute(
+        old_perms: &ExtensionPermissions,
+        old_pass_env: &[String],
+        new_perms: &ExtensionPermissions,
+        new_pass_env: &[String],
+    ) -> Self {
+        let old_env: BTreeSet<String> = old_pass_env.iter().cloned().collect();
+        let new_env: BTreeSet<String> = new_pass_env.iter().cloned().collect();
+
+        // Handling `inference_models` allowlist semantics:
+        // empty allowlist = unrestricted (broadest); non-empty = restricted allowlist.
+        let old_inf = old_perms.allows_syscall(SyscallScope::Inference);
+        let new_inf = new_perms.allows_syscall(SyscallScope::Inference);
+        let inference_models_unrestricted = new_inf
+            && new_perms.inference_models.is_empty()
+            && (!old_inf || !old_perms.inference_models.is_empty());
+        let added_inference_models = if new_inf && !new_perms.inference_models.is_empty() {
+            if old_inf && old_perms.inference_models.is_empty() {
+                // Narrowing from unrestricted to an explicit allowlist is NOT an escalation.
+                BTreeSet::new()
+            } else {
+                new_perms
+                    .inference_models
+                    .difference(&old_perms.inference_models)
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let removed_inference_models = if old_inf {
+            old_perms
+                .inference_models
+                .difference(&new_perms.inference_models)
+                .cloned()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        Self {
+            added_upcalls: new_perms
+                .upcalls
+                .difference(&old_perms.upcalls)
+                .copied()
+                .collect(),
+            removed_upcalls: old_perms
+                .upcalls
+                .difference(&new_perms.upcalls)
+                .copied()
+                .collect(),
+            added_syscalls: new_perms
+                .syscalls
+                .difference(&old_perms.syscalls)
+                .copied()
+                .collect(),
+            removed_syscalls: old_perms
+                .syscalls
+                .difference(&new_perms.syscalls)
+                .copied()
+                .collect(),
+            added_hook_points: new_perms
+                .hook_points
+                .difference(&old_perms.hook_points)
+                .copied()
+                .collect(),
+            removed_hook_points: old_perms
+                .hook_points
+                .difference(&new_perms.hook_points)
+                .copied()
+                .collect(),
+            added_control_provide: new_perms
+                .control_provide
+                .difference(&old_perms.control_provide)
+                .cloned()
+                .collect(),
+            removed_control_provide: old_perms
+                .control_provide
+                .difference(&new_perms.control_provide)
+                .cloned()
+                .collect(),
+            added_control_call: new_perms
+                .control_call
+                .difference(&old_perms.control_call)
+                .cloned()
+                .collect(),
+            removed_control_call: old_perms
+                .control_call
+                .difference(&new_perms.control_call)
+                .cloned()
+                .collect(),
+            added_control_call_interfaces: new_perms
+                .control_call_interfaces
+                .difference(&old_perms.control_call_interfaces)
+                .cloned()
+                .collect(),
+            removed_control_call_interfaces: old_perms
+                .control_call_interfaces
+                .difference(&new_perms.control_call_interfaces)
+                .cloned()
+                .collect(),
+            added_signal_emit: new_perms
+                .signal_emit
+                .difference(&old_perms.signal_emit)
+                .cloned()
+                .collect(),
+            removed_signal_emit: old_perms
+                .signal_emit
+                .difference(&new_perms.signal_emit)
+                .cloned()
+                .collect(),
+            added_inference_models,
+            removed_inference_models,
+            inference_models_unrestricted,
+            added_pass_env: new_env.difference(&old_env).cloned().collect(),
+            removed_pass_env: old_env.difference(&new_env).cloned().collect(),
+        }
+    }
+
+    /// Returns `true` when the upgrade adds or broadens any privilege boundary.
+    #[must_use]
+    pub fn has_escalation(&self) -> bool {
+        !self.added_upcalls.is_empty()
+            || !self.added_syscalls.is_empty()
+            || !self.added_hook_points.is_empty()
+            || !self.added_control_provide.is_empty()
+            || !self.added_control_call.is_empty()
+            || !self.added_control_call_interfaces.is_empty()
+            || !self.added_signal_emit.is_empty()
+            || !self.added_inference_models.is_empty()
+            || self.inference_models_unrestricted
+            || !self.added_pass_env.is_empty()
+    }
+
+    /// Returns `true` when no permissions changed in either direction.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.has_escalation()
+            && self.removed_upcalls.is_empty()
+            && self.removed_syscalls.is_empty()
+            && self.removed_hook_points.is_empty()
+            && self.removed_control_provide.is_empty()
+            && self.removed_control_call.is_empty()
+            && self.removed_control_call_interfaces.is_empty()
+            && self.removed_signal_emit.is_empty()
+            && self.removed_inference_models.is_empty()
+            && self.removed_pass_env.is_empty()
+    }
+
+    /// Formats concise human-readable summary lines describing added privileges for error messages.
+    #[must_use]
+    pub fn escalation_summary(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.added_upcalls.is_empty() {
+            let items: Vec<&str> = self.added_upcalls.iter().map(|u| u.as_str()).collect();
+            lines.push(format!("+upcalls: [{}]", items.join(", ")));
+        }
+        if !self.added_syscalls.is_empty() {
+            let items: Vec<&str> = self.added_syscalls.iter().map(|s| s.as_str()).collect();
+            lines.push(format!("+syscalls: [{}]", items.join(", ")));
+        }
+        if !self.added_hook_points.is_empty() {
+            let items: Vec<&str> = self.added_hook_points.iter().map(|h| h.as_str()).collect();
+            lines.push(format!("+hook_points: [{}]", items.join(", ")));
+        }
+        if !self.added_control_provide.is_empty() {
+            let items: Vec<&str> = self
+                .added_control_provide
+                .iter()
+                .map(String::as_str)
+                .collect();
+            lines.push(format!("+control_provide: [{}]", items.join(", ")));
+        }
+        if !self.added_control_call.is_empty() {
+            let items: Vec<&str> = self.added_control_call.iter().map(String::as_str).collect();
+            lines.push(format!("+control_call: [{}]", items.join(", ")));
+        }
+        if !self.added_control_call_interfaces.is_empty() {
+            let items: Vec<&str> = self
+                .added_control_call_interfaces
+                .iter()
+                .map(String::as_str)
+                .collect();
+            lines.push(format!("+control_call_interfaces: [{}]", items.join(", ")));
+        }
+        if !self.added_signal_emit.is_empty() {
+            let items: Vec<&str> = self.added_signal_emit.iter().map(String::as_str).collect();
+            lines.push(format!("+signal_emit: [{}]", items.join(", ")));
+        }
+        if self.inference_models_unrestricted {
+            lines.push("+inference_models: unrestricted (*)".to_owned());
+        } else if !self.added_inference_models.is_empty() {
+            let items: Vec<&str> = self
+                .added_inference_models
+                .iter()
+                .map(String::as_str)
+                .collect();
+            lines.push(format!("+inference_models: [{}]", items.join(", ")));
+        }
+        if !self.added_pass_env.is_empty() {
+            let items: Vec<&str> = self.added_pass_env.iter().map(String::as_str).collect();
+            lines.push(format!("+runtime.pass_env: [{}]", items.join(", ")));
+        }
+        lines
     }
 }
 

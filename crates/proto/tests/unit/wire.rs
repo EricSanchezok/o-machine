@@ -73,7 +73,7 @@ fn sample_register_json() -> serde_json::Value {
         }],
         "control_services": [{
             "namespace": "desktop",
-            "interface": "workspace",
+            "interface": "workspace@1.0",
             "description": "Local display control",
             "actions": [{
                 "name": "ping",
@@ -95,6 +95,8 @@ fn extension_register_frame_round_trip() -> TestResult {
     };
     let ExtensionRegistration {
         protocol_version,
+        api_level,
+        features,
         source,
         name,
         version,
@@ -107,6 +109,8 @@ fn extension_register_frame_round_trip() -> TestResult {
         control_services,
     } = *reg;
     assert_eq!(protocol_version, EXTENSION_PROTOCOL_VERSION);
+    assert_eq!(api_level, proto::wire::EXTENSION_API_LEVEL);
+    assert!(features.is_empty());
     assert_eq!(source.id.as_str(), "node:macbook");
     assert_eq!(name.as_deref(), Some("MacBook Node"));
     assert_eq!(version.as_deref(), Some("1.2.3"));
@@ -149,7 +153,7 @@ fn extension_register_frame_round_trip() -> TestResult {
         control_services,
         vec![
             ControlServiceSpec::new("desktop")
-                .with_interface("workspace")
+                .with_interface(proto::InterfaceContract::parse("workspace@1.0")?)
                 .with_description("Local display control")
                 .with_actions(vec![
                     ControlActionSpec::new("ping", "Check desktop bridge health")

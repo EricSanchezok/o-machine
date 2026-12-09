@@ -125,7 +125,7 @@ pub(super) async fn dispatch_control_op(
     parent_signal_id: Option<&str>,
 ) -> Result<Value> {
     let policy = &caller.policy;
-    authorize::authorize_control_op(policy, op)?;
+    authorize::authorize_control_op(gw, policy, op)?;
 
     match op {
         "status" | "config.get" | "config.patch" | "model.list" | "capability.list"
@@ -185,8 +185,9 @@ pub(super) async fn dispatch_control_op(
         | "pair.revoke" => auth::dispatch(gw, caller, op, payload).await,
 
         "ext.list" | "ext.get" | "ext.install" | "ext.remove" | "ext.enable" | "ext.disable"
-        | "ext.reload" | "ext.config.get" | "ext.config.patch" | "ext.config.self"
-        | "ext.config.test" => {
+        | "ext.reload" | "ext.rollback" | "ext.graph" | "ext.lock" | "ext.trust.list"
+        | "ext.trust.add" | "ext.trust.remove" | "ext.config.get" | "ext.config.patch"
+        | "ext.config.self" | "ext.config.test" => {
             let effective_cancel = cancel.child();
             let session_revoked = policy
                 .extension

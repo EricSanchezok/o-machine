@@ -3,17 +3,28 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// build-extension-bundle.mjs — zero-dependency O-Machine extension packager and
-// static `registry.json` index generator.
+// build-extension-bundle.mjs — zero-dependency O-Machine extension packager,
+// Ed25519 signer, and static `registry.json` v2 index generator.
 //
-// Uses pure-Node deterministic POSIX ustar `.tar` + `node:zlib` gzip compression so
-// archives are identical across Linux, macOS, and Windows (no external `tar` dialect bugs).
+// Uses pure-Node deterministic POSIX ustar `.tar` + `node:zlib` gzip compression +
+// `node:crypto` Ed25519 signing so archives and signatures are identical across
+// Linux, macOS, and Windows and verify strictly against `crates/proto` (`verify`).
 //
 // Subcommands:
-//   pack  --ext-dir <dir> --platform <os-arch> --target-dir <dir> --out-dir <dir>
-//   index --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>]
+//   keygen [--out-seed <file>] [--json]
+//   pack   --ext-dir <dir> --platform <os-arch> --target-dir <dir> --out-dir <dir>
+//          [--key-id <id> (--signing-key <b64url-or-file> | --signing-key-env <VAR>)]
+//   index  --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>]
+//          [--sequence <u64>] [--ttl-days <days>]
+//          [--key-id <id> (--signing-key <b64url-or-file> | --signing-key-env <VAR>)]
 
-import { createHash } from 'node:crypto';
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign as cryptoSign,
+} from 'node:crypto';
 import {
   chmod,
   copyFile,
@@ -28,9 +39,18 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
-const REGISTRY_SCHEMA_VERSION = 1;
-const EXTENSION_MANIFEST_SCHEMA_VERSION = 1;
-const EXTENSION_PROTOCOL_VERSION = 'om-ext/0-alpha';
+const REGISTRY_SCHEMA_VERSION = 2;
+const EXTENSION_MANIFEST_SCHEMA_VERSION = 2;
+const EXTENSION_PROTOCOL_VERSION = 'om-ext/1';
+const EXTENSION_API_LEVEL = 1;
+
+const DOMAIN_REGISTRY_V1 = 'omachine-ext-registry-v1';
+const DOMAIN_BUNDLE_V1 = 'omachine-ext-bundle-v1';
+const DOMAIN_CLI_V1 = 'omachine-ext-cli-v1';
+const BUNDLE_SIGNATURE_SCHEMA_VERSION = 1;
+
+// RFC 8410 PKCS#8 DER prefix for a raw 32-byte Ed25519 private key seed.
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 
 function parseArgs(argv) {
   const [subcommand, ...rest] = argv;
@@ -375,12 +395,115 @@ export function parseExtensionManifestToml(source) {
   return doc;
 }
 
+/**
+ * Serializes any JSON value with recursively lexicographically sorted object keys and zero
+ * insignificant whitespace, matching `crates/proto/src/extension/trust.rs::canonical_json_bytes`.
+ */
+export function canonicalJsonString(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJsonString).join(',')}]`;
+  }
+  const keys = Object.keys(value).sort();
+  const pairs = [];
+  for (const key of keys) {
+    if (value[key] === undefined) continue;
+    pairs.push(`${JSON.stringify(key)}:${canonicalJsonString(value[key])}`);
+  }
+  return `{${pairs.join(',')}}`;
+}
+
+function bundleSigningPayload(pkg, version, platform, archiveSha256, manifestSha256) {
+  return Buffer.from(
+    `${DOMAIN_BUNDLE_V1}\npackage=${pkg}\nversion=${version}\nplatform=${platform}\narchive_sha256=${archiveSha256.toLowerCase()}\nmanifest_sha256=${manifestSha256.toLowerCase()}\n`,
+    'utf8',
+  );
+}
+
+function cliSigningPayload(pkg, version, platform, cliSha256) {
+  return Buffer.from(
+    `${DOMAIN_CLI_V1}\npackage=${pkg}\nversion=${version}\nplatform=${platform}\ncli_sha256=${cliSha256.toLowerCase()}\n`,
+    'utf8',
+  );
+}
+
+function registrySigningPayload(unsignedIndex) {
+  return Buffer.from(`${DOMAIN_REGISTRY_V1}\n${canonicalJsonString(unsignedIndex)}`, 'utf8');
+}
+
+async function loadSigningKey(flags) {
+  const keyId = typeof flags['key-id'] === 'string' ? flags['key-id'].trim() : '';
+  let rawSpec = '';
+  if (typeof flags['signing-key'] === 'string' && flags['signing-key'].trim()) {
+    rawSpec = flags['signing-key'].trim();
+  } else if (typeof flags['signing-key-env'] === 'string' && flags['signing-key-env'].trim()) {
+    const envName = flags['signing-key-env'].trim();
+    rawSpec = (process.env[envName] ?? '').trim();
+  }
+
+  if (!keyId && !rawSpec) {
+    return null;
+  }
+  if (!keyId || !rawSpec) {
+    throw new Error('signing requires both --key-id and (--signing-key or non-empty --signing-key-env)');
+  }
+
+  let keyText = rawSpec;
+  try {
+    const s = await stat(rawSpec);
+    if (s.isFile()) {
+      keyText = (await readFile(rawSpec, 'utf8')).trim();
+    }
+  } catch {
+    // Treat as inline Base64URL-no-pad 32-byte seed or PEM literal.
+  }
+
+  let privateKey;
+  if (keyText.includes('BEGIN PRIVATE KEY')) {
+    privateKey = createPrivateKey(keyText);
+  } else {
+    const seed = Buffer.from(keyText, 'base64url');
+    if (seed.length !== 32) {
+      throw new Error(
+        `invalid Ed25519 signing key seed length (${seed.length} bytes; expected 32-byte Base64URL-no-pad or PKCS#8 PEM)`,
+      );
+    }
+    privateKey = createPrivateKey({
+      key: Buffer.concat([ED25519_PKCS8_PREFIX, seed]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+  }
+  const pubSpki = createPublicKey(privateKey).export({ format: 'der', type: 'spki' });
+  const publicKeyB64 = pubSpki.subarray(-32).toString('base64url');
+  return {
+    keyId,
+    publicKeyB64,
+    signB64(payloadBuf) {
+      return cryptoSign(null, payloadBuf, privateKey).toString('base64url');
+    },
+  };
+}
+
 function validatePlatformTarget(platform) {
   if (!/^[a-z0-9]+-[a-z0-9_]+$/.test(platform) || platform.length > 48) {
     throw new Error(
       `invalid --platform '${platform}' (expected canonical '<os>-<arch>', e.g. 'linux-x86_64')`,
     );
   }
+}
+
+function parsePackageId(raw, manifestPath) {
+  if (typeof raw !== 'string' || !/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(raw)) {
+    throw new Error(
+      `${manifestPath}: invalid [extension].package '${String(raw)}' (expected '<publisher>/<name>' kebab-case)`,
+    );
+  }
+  const [publisher, name] = raw.split('/');
+  const stem = publisher === 'omachine' ? name : `${publisher}-${name}`;
+  return { full: raw, publisher, name, stem };
 }
 
 async function sha256File(filePath) {
@@ -463,7 +586,6 @@ export function buildDeterministicUstarTar(entries) {
     }
   }
 
-  // Standard 1024-byte EOF trailer (two zero blocks).
   chunks.push(Buffer.alloc(1024, 0));
   return Buffer.concat(chunks);
 }
@@ -478,16 +600,10 @@ function withExeSuffix(relPath, isWindows) {
 function rewriteWindowsManifestPaths(manifestText, serverRel, cliRel) {
   let out = manifestText;
   if (serverRel && !serverRel.toLowerCase().endsWith('.exe')) {
-    out = out.replace(
-      `command = "${serverRel}"`,
-      `command = "${serverRel}.exe"`,
-    );
+    out = out.replace(`command = "${serverRel}"`, `command = "${serverRel}.exe"`);
   }
   if (cliRel && !cliRel.toLowerCase().endsWith('.exe')) {
-    out = out.replace(
-      `cli_command = "${cliRel}"`,
-      `cli_command = "${cliRel}.exe"`,
-    );
+    out = out.replace(`cli_command = "${cliRel}"`, `cli_command = "${cliRel}.exe"`);
   }
   return out;
 }
@@ -500,6 +616,7 @@ function buildPermissionsObject(perms = {}) {
     'hook_points',
     'control_provide',
     'control_call',
+    'control_call_interfaces',
     'signal_emit',
     'inference_models',
   ]) {
@@ -510,12 +627,70 @@ function buildPermissionsObject(perms = {}) {
   return out;
 }
 
+function buildContractsObject(contracts = {}) {
+  const out = {};
+  for (const field of ['provides', 'requires', 'optional']) {
+    if (Array.isArray(contracts[field]) && contracts[field].length > 0) {
+      out[field] = [...new Set(contracts[field])].sort();
+    }
+  }
+  if (contracts.recommended_providers && typeof contracts.recommended_providers === 'object') {
+    const entries = Object.entries(contracts.recommended_providers).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    if (entries.length > 0) {
+      out.recommended_providers = Object.fromEntries(entries);
+    }
+  }
+  return out;
+}
+
+async function runKeygen(flags) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const seed = privateKey.export({ format: 'der', type: 'pkcs8' }).subarray(-32);
+  const pub = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const seedB64 = seed.toString('base64url');
+  const publicKeyB64 = pub.toString('base64url');
+
+  if (typeof flags['out-seed'] === 'string' && flags['out-seed'].trim()) {
+    const outPath = path.resolve(flags['out-seed'].trim());
+    await mkdir(path.dirname(outPath), { recursive: true });
+    await writeFile(outPath, `${seedB64}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      await chmod(outPath, 0o600);
+    } catch {
+      // Best-effort on Windows.
+    }
+  }
+
+  if (flags.json) {
+    console.log(
+      JSON.stringify(
+        {
+          public_key: publicKeyB64,
+          ...(flags['out-seed'] ? { seed_file: path.resolve(flags['out-seed']) } : { secret_seed: seedB64 }),
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(`public_key (register with 'om ext trust add'): ${publicKeyB64}`);
+    if (flags['out-seed']) {
+      console.log(`secret_seed written (0600): ${path.resolve(flags['out-seed'])}`);
+    } else {
+      console.log(`secret_seed (store securely as OMACHINE_RELEASE_SIGNING_KEY): ${seedB64}`);
+    }
+  }
+}
+
 async function runPack(flags) {
   const extDir = path.resolve(requireFlag(flags, 'ext-dir'));
   const platform = requireFlag(flags, 'platform');
   const targetDir = path.resolve(requireFlag(flags, 'target-dir'));
   const outDir = path.resolve(requireFlag(flags, 'out-dir'));
   validatePlatformTarget(platform);
+  const signer = await loadSigningKey(flags);
 
   const isWindows = platform.startsWith('windows-');
   const manifestPath = path.join(extDir, 'extension.toml');
@@ -531,14 +706,22 @@ async function runPack(flags) {
 
   const ext = parsed.extension ?? {};
   const runtime = parsed.runtime ?? {};
-  if (!ext.id || !ext.version) {
-    throw new Error(`${manifestPath}: missing [extension].id or [extension].version`);
+  if (ext.id !== undefined) {
+    throw new Error(`${manifestPath}: legacy [extension].id is forbidden in schema v2; use [extension].package`);
+  }
+  const pkg = parsePackageId(ext.package, manifestPath);
+  if (!ext.version) {
+    throw new Error(`${manifestPath}: missing [extension].version`);
   }
   const protocol = ext.protocol ?? EXTENSION_PROTOCOL_VERSION;
   if (protocol !== EXTENSION_PROTOCOL_VERSION) {
     throw new Error(
       `${manifestPath}: unsupported protocol '${protocol}' (expected '${EXTENSION_PROTOCOL_VERSION}')`,
     );
+  }
+  const apiLevel = ext.api_level ?? EXTENSION_API_LEVEL;
+  if (!Number.isInteger(apiLevel) || apiLevel < 1) {
+    throw new Error(`${manifestPath}: invalid [extension].api_level '${String(apiLevel)}'`);
   }
   if (!runtime.command) {
     throw new Error(`${manifestPath}: missing [runtime].command`);
@@ -575,19 +758,42 @@ async function runPack(flags) {
   if (cliRel && cliBytes) {
     tarEntries.push({ name: cliRel, mode: 0o755, data: cliBytes });
   }
+  if (signer) {
+    const embeddedSig = {
+      schema_version: BUNDLE_SIGNATURE_SCHEMA_VERSION,
+      package: pkg.full,
+      version: ext.version,
+      platform,
+      manifest_sha256: manifestSha256,
+      key_id: signer.keyId,
+      signature: signer.signB64(
+        bundleSigningPayload(pkg.full, ext.version, platform, 'embedded', manifestSha256),
+      ),
+    };
+    tarEntries.push({
+      name: 'SIGNATURE.json',
+      mode: 0o644,
+      data: Buffer.from(`${JSON.stringify(embeddedSig, null, 2)}\n`, 'utf8'),
+    });
+  }
 
   const tarBytes = buildDeterministicUstarTar(tarEntries);
   const gzBytes = gzipSync(tarBytes, { level: 9 });
 
   await mkdir(outDir, { recursive: true });
-  const archiveFilename = `om-ext-${ext.id}-${ext.version}-${platform}.tar.gz`;
+  const archiveFilename = `om-ext-${pkg.stem}-${ext.version}-${platform}.tar.gz`;
   const archivePath = path.join(outDir, archiveFilename);
   await writeFile(archivePath, gzBytes);
 
-  const bundleDigest = {
-    sha256: sha256Bytes(gzBytes),
-    size_bytes: gzBytes.length,
-  };
+  const bundleSha256 = sha256Bytes(gzBytes);
+  const bundleSig = signer
+    ? {
+        key_id: signer.keyId,
+        signature: signer.signB64(
+          bundleSigningPayload(pkg.full, ext.version, platform, bundleSha256, manifestSha256),
+        ),
+      }
+    : {};
 
   let cliArtifact = null;
   if (cliBinName && cliSrcPath && cliBytes) {
@@ -600,34 +806,46 @@ async function runPack(flags) {
     if (!isWindows) {
       await chmod(cliOutPath, 0o755);
     }
+    const cliSha256 = sha256Bytes(cliBytes);
+    const cliSig = signer
+      ? {
+          key_id: signer.keyId,
+          signature: signer.signB64(cliSigningPayload(pkg.full, ext.version, platform, cliSha256)),
+        }
+      : {};
     cliArtifact = {
       filename: cliOutName,
-      sha256: sha256Bytes(cliBytes),
+      sha256: cliSha256,
       size_bytes: cliBytes.length,
+      ...cliSig,
     };
   }
 
+  const contracts = buildContractsObject(parsed.contracts);
   const meta = {
-    id: ext.id,
+    package: pkg.full,
     version: ext.version,
     ...(ext.name ? { name: ext.name } : {}),
     ...(ext.description ? { description: ext.description } : {}),
     protocol,
+    api_level: apiLevel,
+    ...(Object.keys(contracts).length > 0 ? { contracts } : {}),
     permissions: buildPermissionsObject(parsed.permissions),
     platform,
     bundle: {
       filename: archiveFilename,
-      sha256: bundleDigest.sha256,
-      size_bytes: bundleDigest.size_bytes,
+      sha256: bundleSha256,
+      size_bytes: gzBytes.length,
       manifest_sha256: manifestSha256,
+      ...bundleSig,
     },
     ...(cliArtifact ? { cli: cliArtifact } : {}),
   };
 
-  const metaPath = path.join(outDir, `om-ext-${ext.id}-${ext.version}-${platform}.meta.json`);
+  const metaPath = path.join(outDir, `om-ext-${pkg.stem}-${ext.version}-${platform}.meta.json`);
   await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
   console.log(
-    `packed ${archiveFilename} (${bundleDigest.size_bytes} bytes, sha256=${bundleDigest.sha256})`,
+    `packed ${archiveFilename} (${gzBytes.length} bytes, sha256=${bundleSha256}${signer ? `, signed=${signer.keyId}` : ''})`,
   );
 }
 
@@ -658,6 +876,26 @@ async function runIndex(flags) {
     typeof flags.checksums === 'string' && flags.checksums.trim()
       ? path.resolve(flags.checksums.trim())
       : null;
+  const signer = await loadSigningKey(flags);
+
+  const nowMs = Date.now();
+  const sequence =
+    typeof flags.sequence === 'string' && flags.sequence.trim()
+      ? Number.parseInt(flags.sequence.trim(), 10)
+      : Math.floor(nowMs / 1000);
+  if (!Number.isInteger(sequence) || sequence < 1) {
+    throw new Error(`invalid --sequence '${String(flags.sequence)}' (expected positive integer)`);
+  }
+  const ttlDays =
+    typeof flags['ttl-days'] === 'string' && flags['ttl-days'].trim()
+      ? Number.parseInt(flags['ttl-days'].trim(), 10)
+      : signer
+        ? 90
+        : 0;
+  if (!Number.isInteger(ttlDays) || ttlDays < 0) {
+    throw new Error(`invalid --ttl-days '${String(flags['ttl-days'])}'`);
+  }
+  const expiresAtMs = ttlDays > 0 ? nowMs + ttlDays * 86_400_000 : 0;
 
   const allFiles = await collectFilesRecursive(inputDir);
   const metaFiles = allFiles.filter((file) => file.endsWith('.meta.json')).sort();
@@ -665,46 +903,77 @@ async function runIndex(flags) {
     throw new Error(`no *.meta.json fragments found under '${inputDir}'`);
   }
 
-  const byIdVersion = new Map();
+  const byPkgVersion = new Map();
   for (const metaFile of metaFiles) {
     const meta = JSON.parse(await readFile(metaFile, 'utf8'));
-    const key = `${meta.id}@${meta.version}`;
-    let entry = byIdVersion.get(key);
+    if (!meta.package) {
+      throw new Error(`${metaFile}: missing 'package' field (schema v2 required)`);
+    }
+    const key = `${meta.package}@${meta.version}`;
+    let entry = byPkgVersion.get(key);
     if (!entry) {
       entry = {
-        id: meta.id,
+        package: meta.package,
         version: meta.version,
         ...(meta.name ? { name: meta.name } : {}),
         ...(meta.description ? { description: meta.description } : {}),
         protocol: meta.protocol ?? EXTENSION_PROTOCOL_VERSION,
+        api_level: meta.api_level ?? EXTENSION_API_LEVEL,
+        ...(meta.contracts ? { contracts: meta.contracts } : {}),
         permissions: meta.permissions ?? {},
         bundles: {},
         cli: {},
       };
-      byIdVersion.set(key, entry);
+      byPkgVersion.set(key, entry);
     }
 
     if (entry.bundles[meta.platform]) {
       throw new Error(`duplicate bundle metadata for '${key}' platform '${meta.platform}'`);
     }
-    entry.bundles[meta.platform] = {
+    const bundleArtifact = {
       url: joinArtifactUrl(baseUrl, meta.bundle.filename),
       sha256: meta.bundle.sha256,
       size_bytes: meta.bundle.size_bytes,
       manifest_sha256: meta.bundle.manifest_sha256,
     };
+    if (meta.bundle.key_id && meta.bundle.signature) {
+      bundleArtifact.key_id = meta.bundle.key_id;
+      bundleArtifact.signature = meta.bundle.signature;
+    } else if (signer) {
+      bundleArtifact.key_id = signer.keyId;
+      bundleArtifact.signature = signer.signB64(
+        bundleSigningPayload(
+          meta.package,
+          meta.version,
+          meta.platform,
+          meta.bundle.sha256,
+          meta.bundle.manifest_sha256,
+        ),
+      );
+    }
+    entry.bundles[meta.platform] = bundleArtifact;
 
     if (meta.cli) {
-      entry.cli[meta.platform] = {
+      const cliArtifact = {
         url: joinArtifactUrl(baseUrl, meta.cli.filename),
         sha256: meta.cli.sha256,
         size_bytes: meta.cli.size_bytes,
       };
+      if (meta.cli.key_id && meta.cli.signature) {
+        cliArtifact.key_id = meta.cli.key_id;
+        cliArtifact.signature = meta.cli.signature;
+      } else if (signer) {
+        cliArtifact.key_id = signer.keyId;
+        cliArtifact.signature = signer.signB64(
+          cliSigningPayload(meta.package, meta.version, meta.platform, meta.cli.sha256),
+        );
+      }
+      entry.cli[meta.platform] = cliArtifact;
     }
   }
 
-  const extensions = [...byIdVersion.values()]
-    .sort((a, b) => a.id.localeCompare(b.id) || a.version.localeCompare(b.version))
+  const extensions = [...byPkgVersion.values()]
+    .sort((a, b) => a.package.localeCompare(b.package) || a.version.localeCompare(b.version))
     .map((entry) => {
       const sortedBundles = Object.fromEntries(
         Object.entries(entry.bundles).sort(([a], [b]) => a.localeCompare(b)),
@@ -713,11 +982,13 @@ async function runIndex(flags) {
         Object.entries(entry.cli).sort(([a], [b]) => a.localeCompare(b)),
       );
       const clean = {
-        id: entry.id,
+        package: entry.package,
         version: entry.version,
         ...(entry.name ? { name: entry.name } : {}),
         ...(entry.description ? { description: entry.description } : {}),
         protocol: entry.protocol,
+        api_level: entry.api_level,
+        ...(entry.contracts ? { contracts: entry.contracts } : {}),
         permissions: entry.permissions,
         bundles: sortedBundles,
       };
@@ -729,13 +1000,21 @@ async function runIndex(flags) {
 
   const index = {
     schema_version: REGISTRY_SCHEMA_VERSION,
-    updated_at: new Date().toISOString(),
+    sequence,
+    expires_at_ms: expiresAtMs,
+    updated_at: new Date(nowMs).toISOString(),
+    ...(signer ? { key_id: signer.keyId } : {}),
     extensions,
   };
+  if (signer) {
+    index.signature = signer.signB64(registrySigningPayload(index));
+  }
 
   await mkdir(path.dirname(outPath), { recursive: true });
   await writeFile(outPath, `${JSON.stringify(index, null, 2)}\n`, 'utf8');
-  console.log(`wrote ${outPath} (${extensions.length} extension entries)`);
+  console.log(
+    `wrote ${outPath} (${extensions.length} extension entries, sequence=${sequence}${signer ? `, signed=${signer.keyId}` : ''})`,
+  );
 
   if (checksumsPath) {
     const outResolved = path.resolve(outPath);
@@ -766,15 +1045,18 @@ async function runIndex(flags) {
 
 async function main() {
   const { subcommand, flags } = parseArgs(process.argv.slice(2));
-  if (subcommand === 'pack') {
+  if (subcommand === 'keygen') {
+    await runKeygen(flags);
+  } else if (subcommand === 'pack') {
     await runPack(flags);
   } else if (subcommand === 'index') {
     await runIndex(flags);
   } else {
     console.error(
       'Usage:\n' +
-        '  node scripts/build-extension-bundle.mjs pack --ext-dir <dir> --platform <os-arch> --target-dir <dir> --out-dir <dir>\n' +
-        '  node scripts/build-extension-bundle.mjs index --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>]',
+        '  node scripts/build-extension-bundle.mjs keygen [--out-seed <file>] [--json]\n' +
+        '  node scripts/build-extension-bundle.mjs pack --ext-dir <dir> --platform <os-arch> --target-dir <dir> --out-dir <dir> [--key-id <id> --signing-key <seed-or-pem>]\n' +
+        '  node scripts/build-extension-bundle.mjs index --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>] [--sequence <N>] [--ttl-days <D>] [--key-id <id> --signing-key-env <VAR>]',
     );
     process.exit(1);
   }

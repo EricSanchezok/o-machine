@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Value;
 use crate::actor::Actor;
+use crate::contract::SignalContract;
 use crate::event::{Event, EventStream, StreamFrame};
 use crate::id::{BotId, SourceId};
 use crate::permissions::{
@@ -201,6 +202,10 @@ impl SignalTopic {
 pub struct SignalSpec {
     /// Non-reserved `<namespace>.<event>` signal name (e.g. `"memory.entry.created"`).
     pub name: String,
+    /// Optional versioned signal schema contract orthogonal to mount prefix
+    /// (e.g. `"signal:realtime.session@1.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<SignalContract>,
     /// Concise human-readable description of when this signal is emitted.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -215,9 +220,17 @@ impl SignalSpec {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            contract: None,
             description: String::new(),
             payload_schema: None,
         }
+    }
+
+    /// Attaches a versioned [`SignalContract`] schema identifier decoupled from instance prefixes.
+    #[must_use]
+    pub fn with_contract(mut self, contract: SignalContract) -> Self {
+        self.contract = Some(contract);
+        self
     }
 
     /// Attaches a concise description for `signal.list` introspection.
@@ -240,6 +253,9 @@ impl SignalSpec {
 pub struct SignalSummary {
     /// Non-reserved `<namespace>.<event>` custom signal name.
     pub name: String,
+    /// Optional versioned signal schema contract orthogonal to mount prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<SignalContract>,
     /// Owning extension `SourceId` (`None` for host-local signal declarations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,

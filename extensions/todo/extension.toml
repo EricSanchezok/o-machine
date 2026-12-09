@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "todo"
+package = "omachine/todo"
 version = "0.1.0"
 name = "Bot Todo List"
 description = "Zero-syscall single-Bot task checklist and working-state extension with per-step notes and artifact refs, post-compaction awareness, honest paused turn-end semantics, and client-ready history APIs"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["todo@1.0", "signal:todo@1.0"]
 
 [runtime]
 command = "bin/oms-ext-todo"
@@ -16,14 +20,14 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_infer"]
-control_provide = ["todo"]
-signal_emit = ["todo"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = []
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "todo.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "max_items"

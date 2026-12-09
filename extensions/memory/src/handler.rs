@@ -397,30 +397,35 @@ impl MemoryManager {
     /// `memory.forgotten`, `memory.dream.completed`).
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
+        let contract =
+            proto::SignalContract::new(MEMORY_CONTROL_NAMESPACE, proto::ContractVersion::new(1, 0))
+                .ok();
+        let attach = |mut spec: SignalSpec| {
+            spec.contract.clone_from(&contract);
+            spec
+        };
         vec![
-            SignalSpec::new(SIGNAL_INGESTED).with_description(
+            attach(SignalSpec::new(SIGNAL_INGESTED).with_description(
                 "Emitted when the Warm Path Observer ingests new or reinforced memories from a tape span",
-            ),
-            SignalSpec::new(SIGNAL_UPDATED)
-                .with_description("Emitted when an explicit memory is created or reinforced"),
-            SignalSpec::new(SIGNAL_FORGOTTEN)
-                .with_description("Emitted when an active memory is bi-temporally invalidated"),
-            SignalSpec::new(SIGNAL_DREAM_COMPLETED).with_description(
+            )),
+            attach(SignalSpec::new(SIGNAL_UPDATED)
+                .with_description("Emitted when an explicit memory is created or reinforced")),
+            attach(SignalSpec::new(SIGNAL_FORGOTTEN)
+                .with_description("Emitted when an active memory is bi-temporally invalidated")),
+            attach(SignalSpec::new(SIGNAL_DREAM_COMPLETED).with_description(
                 "Emitted when Cold Path Dreamer finishes conflict resolution, consolidation, and StaticSlot compilation",
-            ),
+            )),
         ]
     }
 
     /// Declares the self-described `memory.*` Control Plane service (`16` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
-        vec![
-            ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
-                .with_interface(MEMORY_CONTROL_NAMESPACE)
-                .with_description(
-                    "Cognitive long-term memory inspection, graph/entity/episode visualization, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
-                )
-                .with_actions(vec![
+        let mut spec = ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
+            .with_description(
+                "Cognitive long-term memory inspection, graph/entity/episode visualization, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
+            )
+            .with_actions(vec![
                     ControlActionSpec::new(
                         CONTROL_STATUS,
                         "Return live SQLite counts, cache readiness, provider status, and active config",
@@ -485,8 +490,13 @@ impl MemoryManager {
                         CONTROL_EPISODE_LIST,
                         "List tape-anchored L2 episodes filtered by stream, Bot, status, and time window",
                     ),
-                ]),
-        ]
+                ]);
+        spec.interface = proto::InterfaceContract::new(
+            MEMORY_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        vec![spec]
     }
 
     async fn handle_before_infer(

@@ -195,7 +195,7 @@ pub const SCHEDULER_ENV_SPECS: &[EnvVarSpec] = &[
 
 #[cfg(all(feature = "host", feature = "client"))]
 const COMBINED_ENV_SPECS: [EnvVarSpec;
-    DAEMON_ENV_SPECS.len() + SCHEDULER_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1] = {
+    DAEMON_ENV_SPECS.len() + SCHEDULER_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 2] = {
     const fn str_eq(a: &str, b: &str) -> bool {
         let ab = a.as_bytes();
         let bb = b.as_bytes();
@@ -218,7 +218,7 @@ const COMBINED_ENV_SPECS: [EnvVarSpec;
         sensitive: false,
         description: "",
     };
-        DAEMON_ENV_SPECS.len() + SCHEDULER_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1];
+        DAEMON_ENV_SPECS.len() + SCHEDULER_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 2];
     let mut idx = 0;
     let mut i = 0;
     while i < DAEMON_ENV_SPECS.len() {
@@ -234,7 +234,10 @@ const COMBINED_ENV_SPECS: [EnvVarSpec;
     }
     let mut k = 0;
     while k < CLI_ENV_SPECS.len() {
-        if !str_eq(CLI_ENV_SPECS[k].name, OMACHINE_ALLOW_INSECURE_HTTP) {
+        let name = CLI_ENV_SPECS[k].name;
+        if !str_eq(name, OMACHINE_ALLOW_INSECURE_HTTP)
+            && !str_eq(name, host::extension::OMACHINE_EXT_ID)
+        {
             out[idx] = CLI_ENV_SPECS[k];
             idx += 1;
         }

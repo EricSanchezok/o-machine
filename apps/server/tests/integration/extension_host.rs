@@ -129,13 +129,14 @@ fn build_test_bundle_with_signals(
     };
     let manifest = format!(
         r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "{id}"
+package = "omachine/{id}"
 version = "0.1.0"
 name = "Test Extension {id}"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime]
 command = "bin/run-probe"
@@ -331,8 +332,8 @@ async fn verify_install_guards_and_install(
     let (archive, manifest_sha256) = build_test_bundle_with_signals(
         &bundle_dir,
         "probe",
-        &["probe", "probe-shared"],
-        &["probe", "probe-events"],
+        &["$self", "$self-shared"],
+        &["$self", "$self-events"],
     )?;
     let blob = admin
         .blobs()
@@ -351,7 +352,17 @@ async fn verify_install_guards_and_install(
             source: ExtensionInstallSource::Blob {
                 blob_id: blob.id.clone(),
             },
+            id: None,
             expected_manifest_sha256: Some("0".repeat(64)),
+            approve_permissions: false,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
             enable: true,
             replace: false,
         })
@@ -380,7 +391,17 @@ async fn verify_install_guards_and_install(
             source: ExtensionInstallSource::Blob {
                 blob_id: blob2.id.clone(),
             },
+            id: None,
             expected_manifest_sha256: Some(manifest_sha256),
+            approve_permissions: false,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
             enable: true,
             replace: false,
         })
@@ -430,7 +451,7 @@ async fn verify_namespace_install_conflicts(
     // Cross-extension control_provide conflict must be rejected at install time.
     let conflict_dir = scratch_root.join("conflict-bundle");
     let (conflict_archive, conflict_sha) =
-        build_test_bundle(&conflict_dir, "probe-shared", &["probe-shared"])?;
+        build_test_bundle(&conflict_dir, "probe-shared", &["$self"])?;
     let conflict_blob = admin
         .blobs()
         .upload(BlobData::new(
@@ -445,7 +466,17 @@ async fn verify_namespace_install_conflicts(
             source: ExtensionInstallSource::Blob {
                 blob_id: conflict_blob.id,
             },
+            id: None,
             expected_manifest_sha256: Some(conflict_sha),
+            approve_permissions: false,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
             enable: true,
             replace: false,
         })
@@ -465,7 +496,7 @@ async fn verify_namespace_install_conflicts(
     // Cross-extension signal_emit conflict must also be rejected at install time.
     let sig_conflict_dir = scratch_root.join("sig-conflict-bundle");
     let (sig_archive, sig_sha) =
-        build_test_bundle_with_signals(&sig_conflict_dir, "probe-events", &[], &["probe-events"])?;
+        build_test_bundle_with_signals(&sig_conflict_dir, "probe-events", &[], &["$self"])?;
     let sig_blob = admin
         .blobs()
         .upload(BlobData::new(
@@ -480,7 +511,17 @@ async fn verify_namespace_install_conflicts(
             source: ExtensionInstallSource::Blob {
                 blob_id: sig_blob.id,
             },
+            id: None,
             expected_manifest_sha256: Some(sig_sha),
+            approve_permissions: false,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
             enable: true,
             replace: false,
         })
@@ -654,19 +695,20 @@ fn build_worker_bundle(
     let _ = fs::remove_dir_all(bundle_dir);
     fs::create_dir_all(bundle_dir.join("bin"))?;
     let upcalls_block = if with_control_upcall {
-        format!("upcalls = [\"control\"]\ncontrol_provide = [\"{id}\"]\n")
+        "upcalls = [\"control\"]\ncontrol_provide = [\"$self\"]\n".to_owned()
     } else {
         String::new()
     };
     let manifest = format!(
         r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "{id}"
+package = "omachine/{id}"
 version = "{version}"
 name = "Worker {id}"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime]
 command = "bin/run-worker"
@@ -706,7 +748,17 @@ async fn upload_and_install(
         .extensions()
         .install(&ExtensionInstallRequest {
             source: ExtensionInstallSource::Blob { blob_id: blob.id },
+            id: None,
             expected_manifest_sha256: Some(sha),
+            approve_permissions: true,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
             enable: true,
             replace,
         })
@@ -888,7 +940,17 @@ async fn verify_upgrade_rollback_and_pinned_blob(
             source: ExtensionInstallSource::Blob {
                 blob_id: pinned_blob.id.clone(),
             },
+            id: None,
             expected_manifest_sha256: Some(v2_sha),
+            approve_permissions: true,
+            allow_unsigned: true,
+            allow_downgrade: false,
+            allow_missing_deps: false,
+            replace_package: false,
+            skip_data_snapshot: false,
+            force: false,
+            key_id: None,
+            signature: None,
             enable: true,
             replace: true,
         })
@@ -1080,12 +1142,12 @@ fn build_configurable_bundle(
 
     fs::create_dir_all(bundle_dir.join("bin"))?;
     let perms_block = if with_control {
-        format!("upcalls = [\"control\"]\ncontrol_provide = [\"{id}\"]")
+        "upcalls = [\"control\"]\ncontrol_provide = [\"$self\"]".to_owned()
     } else {
         "upcalls = []".to_owned()
     };
     let test_action_line = if with_control {
-        format!("test_action = \"{id}.test_config\"\n")
+        "test_action = \"$self.test_config\"\n".to_owned()
     } else {
         String::new()
     };
@@ -1095,13 +1157,14 @@ fn build_configurable_bundle(
         ""
     };
     let manifest = format!(
-        r#"schema_version = 1
+        r#"schema_version = 2
 
 [extension]
-id = "{id}"
+package = "omachine/{id}"
 version = "{version}"
 name = "Image Generator"
 protocol = "{EXTENSION_PROTOCOL_VERSION}"
+api_level = 1
 
 [runtime]
 command = "bin/ext.sh"

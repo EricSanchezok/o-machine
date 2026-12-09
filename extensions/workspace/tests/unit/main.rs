@@ -1023,12 +1023,18 @@ fn workspace_cli_renders_procs_and_kill_across_widths_and_plain_mode() -> TestRe
 #[test]
 fn workspace_manifest_declares_valid_permissions_signals_and_hot_config() -> TestResult {
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
-    assert_eq!(manifest.extension.id.as_str(), "workspace");
-    assert!(manifest.permissions.control_provide.contains("workspace"));
-    assert!(manifest.permissions.signal_emit.contains("workspace"));
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/workspace");
+    assert_eq!(ext_id.as_str(), "workspace");
+    assert!(manifest.permissions.control_provide.contains("$self"));
+    assert!(manifest.permissions.signal_emit.contains("$self"));
     assert_eq!(manifest.config.reload, proto::ConfigReloadMode::Hot);
     assert_eq!(
         manifest.config.test_action.as_deref(),
+        Some("$self.test_config")
+    );
+    assert_eq!(
+        manifest.config.resolve_test_action(&ext_id)?.as_deref(),
         Some("workspace.test_config")
     );
     assert_eq!(manifest.config.fields.len(), 9);
