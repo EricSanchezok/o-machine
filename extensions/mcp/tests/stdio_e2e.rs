@@ -338,13 +338,11 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: Some(15),
     };
-    let secrets = McpSecretUpdate {
-        secret_env: Some(BTreeMap::from([(
-            "VAULT_SECRET".to_owned(),
-            "vault_0600_val".to_owned(),
-        )])),
-        ..McpSecretUpdate::default()
-    };
+    let mut secrets = McpSecretUpdate::default();
+    secrets.secret_env = Some(BTreeMap::from([(
+        "VAULT_SECRET".to_owned(),
+        "vault_0600_val".to_owned(),
+    )]));
 
     let added = admin.mcp_put(&spec, &secrets).await?;
     assert_eq!(added.server.state, McpServerState::Ready);
@@ -392,7 +390,7 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         !detail.stderr_tail.is_empty(),
         "expected non-empty MCP server stderr_tail"
     );
-    assert!(detail.stderr_tail.len() <= 32);
+    assert!(detail.stderr_tail.len() <= om_ext_mcp::config::DEFAULT_MAX_STDERR_LINES);
     assert_eq!(detail.secret_env_keys, vec!["VAULT_SECRET".to_owned()]);
 
     // Simulate reload: shut down first extension instance, boot second instance, call recover().

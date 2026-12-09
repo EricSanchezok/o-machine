@@ -248,7 +248,10 @@ impl McpSecretVault {
         self.host.secret_set(&key, encoded).await
     }
 
-    /// Merges a partial [`McpSecretUpdate`] into the host `SecretStore` for `server_name`.
+    /// Applies a partial [`McpSecretUpdate`] into the host `SecretStore` for `server_name`:
+    /// removes keys listed in `unset_secret_env` / `unset_secret_headers`, upserts keys present in
+    /// `secret_env` / `secret_headers` while preserving untouched sibling keys, and updates
+    /// `oauth_client_secret` when specified.
     pub async fn apply_secret_update(
         &self,
         server_name: &str,
@@ -258,13 +261,30 @@ impl McpSecretVault {
         if update.is_empty() {
             return Ok(current);
         }
+        for key in &update.unset_secret_env {
+            if let Some(mut removed) = current.secret_env.remove(key) {
+                removed.zeroize();
+            }
+        }
+        for name in &update.unset_secret_headers {
+            if let Some(mut removed) = current.secret_headers.remove(name) {
+                removed.zeroize();
+            }
+        }
         if let Some(env) = &update.secret_env {
-            current.secret_env.clone_from(env);
+            for (k, v) in env {
+                current.secret_env.insert(k.clone(), v.clone());
+            }
         }
         if let Some(headers) = &update.secret_headers {
-            current.secret_headers.clone_from(headers);
+            for (k, v) in headers {
+                current.secret_headers.insert(k.clone(), v.clone());
+            }
         }
         if let Some(client_secret) = &update.oauth_client_secret {
+            if let Some(prev) = current.oauth_client_secret.as_mut() {
+                prev.zeroize();
+            }
             current.oauth_client_secret.clone_from(client_secret);
         }
         self.save_secrets(server_name, &current).await?;

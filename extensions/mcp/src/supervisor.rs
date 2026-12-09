@@ -28,17 +28,22 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::bridge::{McpClientHandler, McpLiveSlot, McpToolRuntime, ProgressHeartbeats};
+use crate::bridge::{
+    MAX_RECENT_LOGS, McpClientHandler, McpLiveSlot, McpToolRuntime, ProgressHeartbeats,
+};
+use crate::config::McpRuntimeConfig;
 use crate::contract::{
-    MAX_CLAIM_BYTES, MAX_INSTRUCTIONS_BYTES, MCP_STATE_PREFIX, McpError, McpPinPolicy,
+    MAX_CLAIM_BYTES, MAX_INSTRUCTIONS_BYTES, MCP_STATE_PREFIX, McpError, McpLogEntry, McpPinPolicy,
     McpPinStatus, McpServerDetail, McpServerSpec, McpServerState, McpServerSummary,
     McpSkillMountStatus, McpSkillSummary, McpToolSummary, McpTransportSpec, Result,
+    SIGNAL_CATALOG_CHANGED, SIGNAL_SERVER_STATE_CHANGED,
 };
 use crate::host_port::GatewayMcpHostPort;
 use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
@@ -51,17 +56,14 @@ use crate::skills::{
 };
 use crate::vault::{McpEnvSnapshot, McpSecretVault};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOOLS_CHANGED_DEBOUNCE: Duration = Duration::from_millis(500);
 const BASE_BACKOFF_MS: u64 = 1_000;
 const MAX_BACKOFF_MS: u64 = 60_000;
 const HEALTHY_SESSION_RESET: Duration = Duration::from_secs(30);
-const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_ERROR_BYTES: usize = 64 * 1024;
-const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 256;
 
 /// Persistent record written atomically into host `StateStore` at relative `"server:<name>"`
@@ -267,13 +269,18 @@ pub(crate) struct ServerSnapshot {
     pub(crate) server_info: Option<String>,
     pub(crate) tools: Vec<McpToolSummary>,
     pub(crate) skills: Vec<McpSkillSummary>,
+    pub(crate) connected_since_ms: Option<i64>,
+    pub(crate) last_transition_ms: Option<i64>,
+    pub(crate) consecutive_failures: u32,
+    pub(crate) next_retry_at_ms: Option<i64>,
     pub(crate) last_error: Option<String>,
     pub(crate) cached_auth_challenge: Option<String>,
     pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+    pub(crate) recent_logs: Arc<StdMutex<VecDeque<McpLogEntry>>>,
 }
 
 impl ServerSnapshot {
-    fn new(record: StoredServerRecord) -> Self {
+    fn new(record: StoredServerRecord, max_stderr_lines: usize, now_ms: i64) -> Self {
         let state = if record.spec.enabled {
             McpServerState::Connecting
         } else {
@@ -295,9 +302,14 @@ impl ServerSnapshot {
             server_info: None,
             tools: Vec::new(),
             skills: Vec::new(),
+            connected_since_ms: None,
+            last_transition_ms: Some(now_ms),
+            consecutive_failures: 0,
+            next_retry_at_ms: None,
             last_error: None,
             cached_auth_challenge: None,
-            stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
+            stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(max_stderr_lines))),
+            recent_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
         }
     }
 
@@ -308,10 +320,11 @@ impl ServerSnapshot {
         };
         let tools_count = if matches!(self.state, McpServerState::Ready | McpServerState::Degraded)
         {
-            self.tools.len()
+            self.tools.iter().filter(|t| t.mounted).count()
         } else {
             0
         };
+        let filtered_tools_count = self.tools.iter().filter(|t| !t.mounted).count();
         let skills_count = if matches!(self.state, McpServerState::Ready | McpServerState::Degraded)
         {
             self.skills
@@ -329,10 +342,15 @@ impl ServerSnapshot {
             exposure: self.spec.exposure,
             state: self.state,
             tools_count,
+            filtered_tools_count,
             skills_count,
             pin_policy: self.spec.pin_policy,
             pin_status: self.pin_status,
             has_oauth_tokens,
+            connected_since_ms: self.connected_since_ms,
+            last_transition_ms: self.last_transition_ms,
+            consecutive_failures: self.consecutive_failures,
+            next_retry_at_ms: self.next_retry_at_ms,
             last_error: self.last_error.clone(),
         }
     }
@@ -357,6 +375,13 @@ impl ServerSnapshot {
             skills: self.skills.clone(),
             stderr_tail: self
                 .stderr_tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect(),
+            recent_logs: self
+                .recent_logs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
@@ -388,6 +413,7 @@ pub(crate) enum SupervisorCommand {
         ack: oneshot::Sender<()>,
     },
     ResyncSkills,
+    ConfigUpdated,
     Shutdown,
 }
 
@@ -405,6 +431,7 @@ pub(crate) struct SupervisorDeps {
     pub(crate) vault: Arc<McpSecretVault>,
     pub(crate) env: Arc<McpEnvSnapshot>,
     pub(crate) workspace_dir: PathBuf,
+    pub(crate) runtime_config: Arc<RwLock<McpRuntimeConfig>>,
 }
 
 pub(crate) fn spawn_server_supervisor(
@@ -412,7 +439,17 @@ pub(crate) fn spawn_server_supervisor(
     deps: SupervisorDeps,
     initial_ack: Option<oneshot::Sender<McpServerSummary>>,
 ) -> ServerHandle {
-    let snapshot = Arc::new(RwLock::new(ServerSnapshot::new(record.clone())));
+    let max_stderr_lines = deps
+        .runtime_config
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .max_stderr_lines;
+    let now_ms = deps.host.now_ms();
+    let snapshot = Arc::new(RwLock::new(ServerSnapshot::new(
+        record.clone(),
+        max_stderr_lines,
+        now_ms,
+    )));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (invalid_grant_tx, invalid_grant_rx) = mpsc::unbounded_channel();
 
@@ -480,7 +517,7 @@ impl ServerActor {
         if self.spec.enabled {
             retry_at = self.attempt_connect().await;
         } else {
-            self.set_state(McpServerState::Disabled, None);
+            self.set_state(McpServerState::Disabled, None, None);
         }
         if let Some(ack) = initial_ack {
             let _ = ack.send(self.current_summary().await);
@@ -519,6 +556,7 @@ impl ServerActor {
                     self.set_state(
                         McpServerState::NeedsAuth,
                         Some("OAuth refresh token expired or revoked; run `om mcp auth`".to_owned()),
+                        None,
                     );
                 }
 
@@ -577,7 +615,7 @@ impl ServerActor {
         if self.spec.enabled {
             *retry_at = self.attempt_connect().await;
         } else {
-            self.set_state(McpServerState::Disabled, None);
+            self.set_state(McpServerState::Disabled, None, None);
         }
     }
 
@@ -645,6 +683,7 @@ impl ServerActor {
                             "OAuth credentials cleared; run `om mcp auth` to re-authorize"
                                 .to_owned(),
                         ),
+                        None,
                     );
                 }
                 let _ = ack.send(());
@@ -653,6 +692,13 @@ impl ServerActor {
             SupervisorCommand::ResyncSkills => {
                 if self.active.is_some() {
                     self.last_skills_hash = None;
+                    self.refresh_active_catalog().await;
+                }
+                false
+            }
+            SupervisorCommand::ConfigUpdated => {
+                if self.active.is_some() && self.spec.request_timeout_secs.is_none() {
+                    self.last_group_hash = None;
                     self.refresh_active_catalog().await;
                 }
                 false
@@ -689,12 +735,20 @@ impl ServerActor {
     }
 
     async fn attempt_connect(&mut self) -> Option<Instant> {
-        self.set_state(McpServerState::Connecting, None);
+        self.set_state(McpServerState::Connecting, None, None);
         let (catalog_changed_tx, catalog_changed_rx) = mpsc::unbounded_channel();
+        let recent_logs = Arc::clone(
+            &self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recent_logs,
+        );
         let handler = McpClientHandler::new(
             self.name.clone(),
             Arc::clone(&self.progress),
             catalog_changed_tx,
+            recent_logs,
         );
 
         let connect_result = match &self.spec.transport {
@@ -706,17 +760,13 @@ impl ServerActor {
             Ok(session) => session,
             Err(ConnectOutcome::NeedsAuth { challenge, message }) => {
                 self.unregister_catalog().await;
-                {
-                    let mut snap = self
-                        .snapshot
+                if let Some(ch) = challenge {
+                    self.snapshot
                         .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    snap.state = McpServerState::NeedsAuth;
-                    snap.last_error = Some(message);
-                    if challenge.is_some() {
-                        snap.cached_auth_challenge = challenge;
-                    }
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cached_auth_challenge = Some(ch);
                 }
+                self.set_state(McpServerState::NeedsAuth, Some(message), None);
                 return None;
             }
             Err(ConnectOutcome::Transient(message)) => {
@@ -732,6 +782,14 @@ impl ServerActor {
             exit_task,
             connected_at: Instant::now(),
         });
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.connected_since_ms = Some(self.deps.host.now_ms());
+            snap.next_retry_at_ms = None;
+        }
 
         if let Err(err) = self.sync_catalog_from_active().await {
             warn!(server = %self.name, error = %err, "initial catalog discovery failed after connect");
@@ -740,6 +798,10 @@ impl ServerActor {
         }
 
         self.consecutive_failures = 0;
+        self.snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consecutive_failures = 0;
         None
     }
 
@@ -809,6 +871,9 @@ impl ServerActor {
                 ConnectOutcome::Transient(format!("failed to spawn '{command}': {err}"))
             })?;
 
+        let runtime_cfg = self.runtime_config();
+        let handshake_timeout = runtime_cfg.handshake_timeout();
+
         if let Some(stderr) = stderr_opt {
             if let Some(prev) = self.pending_stderr_task.take() {
                 prev.abort();
@@ -824,17 +889,17 @@ impl ServerActor {
                 format!("mcp:{}", self.name),
                 "stderr",
                 stderr,
-                Some((ring, MAX_STDERR_LINES)),
+                Some((ring, runtime_cfg.max_stderr_lines)),
                 MAX_STDERR_LINE_BYTES,
             ));
         }
 
-        let running = tokio::time::timeout(HANDSHAKE_TIMEOUT, serve_client(handler, transport))
+        let running = tokio::time::timeout(handshake_timeout, serve_client(handler, transport))
             .await
             .map_err(|_| {
                 ConnectOutcome::Transient(format!(
                     "MCP stdio handshake timed out after {}s",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                    handshake_timeout.as_secs()
                 ))
             })?
             .map_err(|err| {
@@ -889,6 +954,7 @@ impl ServerActor {
                 ConnectOutcome::Transient(format!("failed to build HTTP client: {err}"))
             })?;
 
+        let handshake_timeout = self.runtime_config().handshake_timeout();
         let has_static_auth = custom_headers.contains_key(&http::header::AUTHORIZATION);
         let config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
             .custom_headers(custom_headers)
@@ -899,7 +965,7 @@ impl ServerActor {
 
         let init_res = if has_static_auth {
             let transport = StreamableHttpClientTransport::with_client(reqwest_client, config);
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, serve_client(handler, transport)).await
+            tokio::time::timeout(handshake_timeout, serve_client(handler, transport)).await
         } else {
             let cred_store = self
                 .deps
@@ -922,7 +988,7 @@ impl ServerActor {
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
             let auth_client = AuthClient::new(reqwest_client, auth_manager);
             let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, serve_client(handler, transport)).await
+            tokio::time::timeout(handshake_timeout, serve_client(handler, transport)).await
         };
 
         let running = match init_res {
@@ -945,7 +1011,7 @@ impl ServerActor {
             Err(_) => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP HTTP handshake timed out after {}s",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                    handshake_timeout.as_secs()
                 )));
             }
         };
@@ -1027,24 +1093,85 @@ impl ServerActor {
             }
         };
 
-        {
+        self.commit_catalog_snapshot(
+            state,
+            pin_status,
+            &manifest_sha,
+            server_info_label,
+            prepared,
+            next_skills_snapshot,
+            last_error.as_deref(),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_catalog_snapshot(
+        &self,
+        state: McpServerState,
+        pin_status: McpPinStatus,
+        manifest_sha: &str,
+        server_info_label: Option<String>,
+        prepared: PreparedToolBundle,
+        next_skills_snapshot: Option<Vec<McpSkillSummary>>,
+        last_error: Option<&str>,
+    ) {
+        let now_ms = self.deps.host.now_ms();
+        let (state_transition, catalog_changed, mounted_skills_count) = {
             let mut snap = self
                 .snapshot
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev_state = snap.state;
+            let prev_manifest = snap.current_manifest_sha256.clone();
+            let prev_pin = snap.pin_status;
+
             snap.state = state;
+            if prev_state != state {
+                snap.last_transition_ms = Some(now_ms);
+            }
             snap.pin_status = pin_status;
             snap.pinned_manifest_sha256
                 .clone_from(&self.pinned_manifest_sha256);
-            snap.current_manifest_sha256 = Some(manifest_sha);
+            snap.current_manifest_sha256 = Some(manifest_sha.to_owned());
             snap.server_info = server_info_label;
             snap.tools = prepared.summaries;
             if let Some(skills) = next_skills_snapshot {
                 snap.skills = skills;
             }
-            snap.last_error = last_error;
+            snap.consecutive_failures = 0;
+            snap.next_retry_at_ms = None;
+            snap.last_error = last_error.map(str::to_owned);
+
+            let skills_count = snap
+                .skills
+                .iter()
+                .filter(|s| s.status == McpSkillMountStatus::Mounted)
+                .count();
+            let changed = prev_manifest.as_deref() != Some(manifest_sha) || prev_pin != pin_status;
+            (
+                (prev_state != state).then_some(prev_state),
+                changed,
+                skills_count,
+            )
+        };
+
+        if let Some(from) = state_transition {
+            self.emit_state_changed(from, state, pin_status, 0, None, last_error);
         }
-        Ok(())
+        if catalog_changed {
+            self.deps.host.emit_signal(
+                SIGNAL_CATALOG_CHANGED,
+                json!({
+                    "server": self.name,
+                    "manifest_sha256": manifest_sha,
+                    "pin_status": pin_status,
+                    "tools_count": prepared.mounted_count,
+                    "filtered_tools_count": prepared.filtered_count,
+                    "skills_count": mounted_skills_count,
+                }),
+            );
+        }
     }
 
     async fn mount_prepared_tools(
@@ -1054,7 +1181,16 @@ impl ServerActor {
         effective_instructions: Option<String>,
         manifest_sha: &str,
     ) -> Result<()> {
-        let exposure_tag = format!("{:?}", self.spec.exposure);
+        let effective_timeout = self
+            .spec
+            .request_timeout_secs
+            .map(Duration::from_secs)
+            .or_else(|| self.runtime_config().default_request_timeout());
+        let exposure_tag = format!(
+            "{:?}:{}",
+            self.spec.exposure,
+            effective_timeout.map_or(0, |d| d.as_secs())
+        );
         let group_hash = compute_group_snapshot_sha256(
             &exposure_tag,
             effective_claim.as_deref(),
@@ -1075,7 +1211,7 @@ impl ServerActor {
                 &prepared.specs,
                 &self.live_slot,
                 &self.progress,
-                self.spec.request_timeout_secs.map(Duration::from_secs),
+                effective_timeout,
             );
             let entries: Vec<CapabilitySpec> =
                 prepared.specs.iter().map(|(_, s)| s.clone()).collect();
@@ -1096,7 +1232,8 @@ impl ServerActor {
                 .await?;
             info!(
                 server = %self.name,
-                tools = prepared.summaries.len(),
+                tools = prepared.mounted_count,
+                filtered_tools = prepared.filtered_count,
                 manifest = %&manifest_sha[..12.min(manifest_sha.len())],
                 "mounted MCP capability group via ExtensionPlane"
             );
@@ -1229,19 +1366,35 @@ impl ServerActor {
         self.deps.host.state_set(&key, encoded).await
     }
 
+    fn runtime_config(&self) -> McpRuntimeConfig {
+        self.deps
+            .runtime_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     async fn record_connect_failure(&mut self, reason: &str) -> Instant {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let threshold = self.runtime_config().circuit_breaker_threshold;
         let delay =
             compute_jittered_backoff(self.consecutive_failures, BASE_BACKOFF_MS, MAX_BACKOFF_MS);
-        if self.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
+        let now_ms = self.deps.host.now_ms();
+        if self.consecutive_failures >= threshold {
             warn!(
                 server = %self.name,
                 failures = self.consecutive_failures,
+                threshold,
                 error = %reason,
                 "MCP circuit breaker tripped; unregistering capability group and skills"
             );
             self.unregister_catalog().await;
-            self.set_state(McpServerState::CircuitOpen, Some(reason.to_owned()));
+            let retry_ms = i64::try_from(MAX_BACKOFF_MS).unwrap_or(0);
+            self.set_state(
+                McpServerState::CircuitOpen,
+                Some(reason.to_owned()),
+                Some(now_ms.saturating_add(retry_ms)),
+            );
             Instant::now() + Duration::from_millis(MAX_BACKOFF_MS)
         } else {
             warn!(
@@ -1251,7 +1404,12 @@ impl ServerActor {
                 error = %reason,
                 "MCP server degraded; retaining group during transient reconnect backoff"
             );
-            self.set_state(McpServerState::Degraded, Some(reason.to_owned()));
+            let retry_ms = i64::try_from(delay.as_millis()).unwrap_or(0);
+            self.set_state(
+                McpServerState::Degraded,
+                Some(reason.to_owned()),
+                Some(now_ms.saturating_add(retry_ms)),
+            );
             Instant::now() + delay
         }
     }
@@ -1266,6 +1424,10 @@ impl ServerActor {
         if let Some(handle) = self.pending_stderr_task.take() {
             handle.abort();
         }
+        self.snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connected_since_ms = None;
         if unregister {
             self.unregister_catalog().await;
         }
@@ -1292,13 +1454,65 @@ impl ServerActor {
         snap.skills.clear();
     }
 
-    fn set_state(&self, state: McpServerState, last_error: Option<String>) {
-        let mut snap = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snap.state = state;
-        snap.last_error = last_error;
+    fn set_state(
+        &self,
+        state: McpServerState,
+        last_error: Option<String>,
+        next_retry_at_ms: Option<i64>,
+    ) {
+        let now_ms = self.deps.host.now_ms();
+        let (transition, pin_status) = {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = snap.state;
+            snap.state = state;
+            if prev != state {
+                snap.last_transition_ms = Some(now_ms);
+            }
+            if !matches!(state, McpServerState::Ready | McpServerState::PinMismatch) {
+                snap.connected_since_ms = None;
+            }
+            snap.consecutive_failures = self.consecutive_failures;
+            snap.next_retry_at_ms = next_retry_at_ms;
+            snap.last_error.clone_from(&last_error);
+            ((prev != state).then_some(prev), snap.pin_status)
+        };
+        if let Some(from) = transition {
+            self.emit_state_changed(
+                from,
+                state,
+                pin_status,
+                self.consecutive_failures,
+                next_retry_at_ms,
+                last_error.as_deref(),
+            );
+        }
+        drop(last_error);
+    }
+
+    fn emit_state_changed(
+        &self,
+        from: McpServerState,
+        to: McpServerState,
+        pin_status: McpPinStatus,
+        consecutive_failures: u32,
+        next_retry_at_ms: Option<i64>,
+        last_error: Option<&str>,
+    ) {
+        self.deps.host.emit_signal(
+            SIGNAL_SERVER_STATE_CHANGED,
+            json!({
+                "server": self.name,
+                "from": from,
+                "to": to,
+                "pin_status": pin_status,
+                "consecutive_failures": consecutive_failures,
+                "next_retry_at_ms": next_retry_at_ms,
+                "last_error": last_error,
+            }),
+        );
     }
 
     async fn current_summary(&self) -> McpServerSummary {
@@ -1327,6 +1541,8 @@ struct PreparedToolBundle {
     specs: Vec<(String, CapabilitySpec)>,
     manifest_entries: Vec<ToolManifestEntry>,
     summaries: Vec<McpToolSummary>,
+    mounted_count: usize,
+    filtered_count: usize,
 }
 
 fn extract_peer_metadata(
@@ -1362,24 +1578,28 @@ fn build_tool_bundle(
     let allow_set: HashSet<&str> = spec.allow_tools.iter().map(String::as_str).collect();
     let deny_set: HashSet<&str> = spec.deny_tools.iter().map(String::as_str).collect();
 
-    let mut filtered: Vec<&Tool> = raw_tools
-        .iter()
-        .filter(|tool| {
-            let name = tool.name.as_ref();
-            if deny_set.contains(name) {
-                return false;
-            }
-            allow_set.is_empty() || allow_set.contains(name)
-        })
-        .collect();
-    filtered.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
+    let mut sorted_tools: Vec<&Tool> = raw_tools.iter().collect();
+    sorted_tools.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
 
-    let mut used_names = HashSet::with_capacity(filtered.len());
-    let mut specs = Vec::with_capacity(filtered.len());
-    let mut manifest_entries = Vec::with_capacity(filtered.len());
-    let mut summaries = Vec::with_capacity(filtered.len());
+    let mut mounted_tools = Vec::new();
+    let mut excluded_tools = Vec::new();
+    for tool in sorted_tools {
+        let name = tool.name.as_ref();
+        if deny_set.contains(name) {
+            excluded_tools.push((tool, "denied by deny_tools"));
+        } else if !allow_set.is_empty() && !allow_set.contains(name) {
+            excluded_tools.push((tool, "not in allow_tools"));
+        } else {
+            mounted_tools.push(tool);
+        }
+    }
 
-    for tool in filtered {
+    let mut used_names = HashSet::with_capacity(mounted_tools.len());
+    let mut specs = Vec::with_capacity(mounted_tools.len());
+    let mut manifest_entries = Vec::with_capacity(mounted_tools.len());
+    let mut summaries = Vec::with_capacity(mounted_tools.len() + excluded_tools.len());
+
+    for tool in mounted_tools {
         let raw_name = tool.name.as_ref().to_owned();
         let cap_name = sanitize_mcp_tool_name(&raw_name, &mut used_names);
         let raw_desc = tool
@@ -1408,21 +1628,49 @@ fn build_tool_bundle(
             raw_name: raw_name.clone(),
             capability_name: cap_name.clone(),
             description: description.clone(),
-            params_schema,
+            params_schema: params_schema.clone(),
         });
         summaries.push(McpToolSummary {
             raw_name: raw_name.clone(),
             capability_name: cap_name,
             encoded_name,
             description,
+            input_schema: Some(params_schema),
+            mounted: true,
+            filter_reason: None,
         });
         specs.push((raw_name, cap_spec));
+    }
+
+    let mounted_count = specs.len();
+    let filtered_count = excluded_tools.len();
+    for (tool, reason) in excluded_tools {
+        let raw_name = tool.name.as_ref().to_owned();
+        let description = tool
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or("MCP tool")
+            .to_owned();
+        let params_schema = normalize_mcp_input_schema(&tool.input_schema);
+        summaries.push(McpToolSummary {
+            raw_name,
+            capability_name: String::new(),
+            encoded_name: String::new(),
+            description,
+            input_schema: Some(params_schema),
+            mounted: false,
+            filter_reason: Some(reason.to_owned()),
+        });
     }
 
     PreparedToolBundle {
         specs,
         manifest_entries,
         summaries,
+        mounted_count,
+        filtered_count,
     }
 }
 
@@ -1465,24 +1713,29 @@ fn resolve_group_claim(
     if let Some(desc) = server_desc.map(str::trim).filter(|s| !s.is_empty()) {
         return truncate_utf8(desc, MAX_CLAIM_BYTES);
     }
-    if tools.is_empty() {
+    let mounted: Vec<&McpToolSummary> = tools.iter().filter(|t| t.mounted).collect();
+    if mounted.is_empty() {
         return truncate_utf8(
             &format!("MCP server '{}' (0 tools).", spec.name),
             MAX_CLAIM_BYTES,
         );
     }
-    let tool_noun = if tools.len() == 1 { "tool" } else { "tools" };
-    let mut out = format!("MCP server '{}' ({} {tool_noun}): ", spec.name, tools.len());
-    for (listed, tool) in tools.iter().enumerate() {
+    let tool_noun = if mounted.len() == 1 { "tool" } else { "tools" };
+    let mut out = format!(
+        "MCP server '{}' ({} {tool_noun}): ",
+        spec.name,
+        mounted.len()
+    );
+    for (listed, tool) in mounted.iter().enumerate() {
         let sep = if listed == 0 { "" } else { ", " };
-        let remaining_after = tools.len().saturating_sub(listed + 1);
+        let remaining_after = mounted.len().saturating_sub(listed + 1);
         let tail_reserve = if remaining_after > 0 {
             format!(", ... (+{remaining_after} more)").len()
         } else {
             0
         };
         if out.len() + sep.len() + tool.capability_name.len() + tail_reserve > MAX_CLAIM_BYTES {
-            let omitted = tools.len().saturating_sub(listed);
+            let omitted = mounted.len().saturating_sub(listed);
             if listed > 0 {
                 let _ = write!(out, ", ... (+{omitted} more)");
             }

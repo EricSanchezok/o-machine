@@ -156,6 +156,34 @@ impl GatewayMcpHostPort {
             .await
             .map_err(|err| McpError::Transport(format!("skills_sync failed: {err}")))
     }
+
+    /// Probes read-only access to the host `SecretStore` namespace (`"secret.list_keys"`).
+    pub async fn probe_secret_store(&self) -> Result<()> {
+        let _ = self
+            .omachine
+            .secrets()
+            .list_keys(None)
+            .await
+            .map_err(|err| McpError::Vault(format!("secret.list_keys failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Emits a best-effort custom signal on the Unified Signal Bus (`signal.emit`).
+    ///
+    /// Runs asynchronously so signal delivery never blocks supervisor progress or RPC responses,
+    /// and tolerates missing `signal_emit` permissions on standalone/legacy tokens.
+    pub fn emit_signal(&self, name: &'static str, payload: Value) {
+        let client = self.omachine.clone();
+        tokio::spawn(async move {
+            if let Err(err) = client.signals().emit_simple(name, payload).await {
+                tracing::debug!(
+                    signal = name,
+                    error = %err,
+                    "best-effort MCP signal emission skipped"
+                );
+            }
+        });
+    }
 }
 
 #[async_trait]

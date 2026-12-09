@@ -21,11 +21,13 @@ use om_ext_mcp::skills::{
 };
 use om_ext_mcp::vault::{McpEnvSnapshot, McpSecretVault, McpServerSecrets};
 use om_ext_mcp::{
-    McpPinPolicy, McpSecretUpdate, McpServerSpec, McpSkillMountStatus, McpTransportSpec,
-    SecretVaultStore, parse_import_manifest, validate_server_spec,
+    McpError, McpExportEntry, McpExportFormat, McpOAuthPatch, McpPinPolicy, McpRuntimeConfig,
+    McpSecretUpdate, McpServerPatchRequest, McpServerSpec, McpSkillMountStatus, McpTransportPatch,
+    McpTransportSpec, PatchValue, SecretVaultStore, apply_server_patch, parse_import_manifest,
+    render_export_manifest, validate_server_spec,
 };
 use proto::capability::{AgentExposure, is_valid_capability_name};
-use proto::{SyscallScope, UpcallKind};
+use proto::{ConfigReloadMode, ExtensionConfigSnapshot, SyscallScope, UpcallKind};
 use rmcp::model::{Skill, SkillFrontmatter, SkillResource, SkillResources};
 use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
 use serde_json::{Map, Value, json};
@@ -98,11 +100,29 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
         ])
     );
     assert_eq!(perms.control_provide, BTreeSet::from(["mcp".to_owned()]));
+    assert_eq!(perms.signal_emit, BTreeSet::from(["mcp".to_owned()]));
     assert_eq!(
         perms.syscalls,
         BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets])
     );
-    assert!(perms.hook_points.is_empty());
+    assert_eq!(perms.hook_points.len(), 0);
+
+    let cfg = &manifest.config;
+    assert_eq!(cfg.schema_version, 1);
+    assert_eq!(cfg.reload, ConfigReloadMode::Hot);
+    assert_eq!(cfg.test_action.as_deref(), Some("mcp.test_config"));
+    let keys: BTreeSet<&str> = cfg.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "default_pin_policy",
+            "default_mount_skills",
+            "default_request_timeout_secs",
+            "handshake_timeout_secs",
+            "circuit_breaker_threshold",
+            "max_stderr_lines",
+        ])
+    );
     Ok(())
 }
 
@@ -359,17 +379,16 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
     let vault = Arc::new(McpSecretVault::new(Arc::clone(&store) as _));
 
     // 1. Secret persistence via SecretVaultStore & Debug redaction.
-    let update = McpSecretUpdate {
-        secret_env: Some(BTreeMap::from([(
-            "API_KEY".to_owned(),
-            "sk_super_secret".to_owned(),
-        )])),
-        secret_headers: Some(BTreeMap::from([(
-            "Authorization".to_owned(),
-            "Bearer top_secret".to_owned(),
-        )])),
-        oauth_client_secret: Some(Some("cs_secret_value".to_owned())),
-    };
+    let mut update = McpSecretUpdate::default();
+    update.secret_env = Some(BTreeMap::from([(
+        "API_KEY".to_owned(),
+        "sk_super_secret".to_owned(),
+    )]));
+    update.secret_headers = Some(BTreeMap::from([(
+        "Authorization".to_owned(),
+        "Bearer top_secret".to_owned(),
+    )]));
+    update.oauth_client_secret = Some(Some("cs_secret_value".to_owned()));
     let saved = vault.apply_secret_update("demo", &update).await?;
     let dbg_str = format!("{saved:?}");
     let vault_dbg = format!("{vault:?}");
@@ -617,4 +636,541 @@ fn sep2640_path_extraction_frontmatter_verification_and_planning_enforce_guardra
                 .as_deref()
                 .is_some_and(|r| r.contains("ASCII"))
     }));
+}
+
+#[test]
+fn runtime_config_parses_snapshots_and_rejects_invalid_values() -> TestResult {
+    let defaults = McpRuntimeConfig::default();
+    let empty = ExtensionConfigSnapshot::default();
+    assert_eq!(
+        McpRuntimeConfig::from_snapshot(&empty, &defaults)?,
+        defaults
+    );
+
+    let mut snap = ExtensionConfigSnapshot::default();
+    snap.revision = 3;
+    snap.values
+        .insert("default_pin_policy".to_owned(), json!("strict"));
+    snap.values
+        .insert("default_mount_skills".to_owned(), json!(false));
+    snap.values
+        .insert("default_request_timeout_secs".to_owned(), json!(45));
+    snap.values
+        .insert("handshake_timeout_secs".to_owned(), json!(15));
+    snap.values
+        .insert("circuit_breaker_threshold".to_owned(), json!(3));
+    snap.values
+        .insert("max_stderr_lines".to_owned(), json!(128));
+
+    let parsed = McpRuntimeConfig::from_snapshot(&snap, &defaults)?;
+    assert_eq!(parsed.default_pin_policy, McpPinPolicy::Strict);
+    assert!(!parsed.default_mount_skills);
+    assert_eq!(parsed.default_request_timeout_secs, Some(45));
+    assert_eq!(parsed.handshake_timeout_secs, 15);
+    assert_eq!(parsed.circuit_breaker_threshold, 3);
+    assert_eq!(parsed.max_stderr_lines, 128);
+
+    // Zero timeout converts cleanly to None (sliding heartbeats only).
+    snap.values
+        .insert("default_request_timeout_secs".to_owned(), json!(0));
+    let zero_timeout = McpRuntimeConfig::from_snapshot(&snap, &defaults)?;
+    assert_eq!(zero_timeout.default_request_timeout_secs, None);
+
+    // Out-of-range and invalid enum values are rejected.
+    let mut bad_enum = ExtensionConfigSnapshot::default();
+    bad_enum.revision = 1;
+    bad_enum
+        .values
+        .insert("default_pin_policy".to_owned(), json!("invalid"));
+    let Err(err) = McpRuntimeConfig::from_snapshot(&bad_enum, &defaults) else {
+        return Err("expected invalid enum error".into());
+    };
+    assert_eq!(err.code(), "invalid_argument");
+
+    let mut bad_range = ExtensionConfigSnapshot::default();
+    bad_range.revision = 1;
+    bad_range
+        .values
+        .insert("handshake_timeout_secs".to_owned(), json!(2));
+    assert!(McpRuntimeConfig::from_snapshot(&bad_range, &defaults).is_err());
+
+    let mut bad_cb = ExtensionConfigSnapshot::default();
+    bad_cb.revision = 1;
+    bad_cb
+        .values
+        .insert("circuit_breaker_threshold".to_owned(), json!(0));
+    assert!(McpRuntimeConfig::from_snapshot(&bad_cb, &defaults).is_err());
+
+    let mut bad_stderr = ExtensionConfigSnapshot::default();
+    bad_stderr.revision = 1;
+    bad_stderr
+        .values
+        .insert("max_stderr_lines".to_owned(), json!(8));
+    assert!(McpRuntimeConfig::from_snapshot(&bad_stderr, &defaults).is_err());
+    Ok(())
+}
+
+#[test]
+fn mcp_error_codes_are_stable() {
+    assert_eq!(
+        McpError::InvalidArgument("x".into()).code(),
+        "invalid_argument"
+    );
+    assert_eq!(McpError::NotFound("x".into()).code(), "not_found");
+    assert_eq!(McpError::AuthRequired("x".into()).code(), "auth_required");
+    assert_eq!(McpError::OAuth("x".into()).code(), "oauth_error");
+    assert_eq!(McpError::PinMismatch("x".into()).code(), "pin_mismatch");
+    assert_eq!(McpError::Vault("x".into()).code(), "vault_error");
+    assert_eq!(McpError::Transport("x".into()).code(), "transport_failed");
+}
+
+#[test]
+fn patch_value_serde_and_apply_server_patch_preserve_untouched_fields() -> TestResult {
+    // 1. Tri-state RFC 7396 deserialization: absent -> Unchanged, null -> Clear, value -> Set.
+    let p_absent: McpServerPatchRequest = serde_json::from_value(json!({ "name": "gh" }))?;
+    assert_eq!(p_absent.claim, PatchValue::Unchanged);
+    assert_eq!(p_absent.request_timeout_secs, PatchValue::Unchanged);
+    assert!(p_absent.is_noop());
+
+    let p_clear: McpServerPatchRequest = serde_json::from_value(json!({
+        "name": "gh",
+        "claim": null,
+        "request_timeout_secs": 30
+    }))?;
+    assert_eq!(p_clear.claim, PatchValue::Clear);
+    assert_eq!(p_clear.request_timeout_secs, PatchValue::Set(30));
+    let roundtrip = serde_json::to_value(&p_clear)?;
+    assert!(roundtrip.get("claim").is_some_and(Value::is_null));
+    assert_eq!(roundtrip["request_timeout_secs"], json!(30));
+    assert!(roundtrip.get("instructions").is_none());
+
+    // 2. Patching a stdio server preserves untouched fields and updates/removes env keys cleanly.
+    let stdio_base = McpServerSpec {
+        name: "gh".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Stdio {
+            command: "npx".to_owned(),
+            args: vec!["-y".to_owned(), "@pkg/gh".to_owned()],
+            cwd: Some("/tmp".to_owned()),
+            env: BTreeMap::from([
+                ("KEEP".to_owned(), "1".to_owned()),
+                ("DROP".to_owned(), "2".to_owned()),
+            ]),
+        },
+        exposure: AgentExposure::Bot,
+        claim: Some("Old claim".to_owned()),
+        instructions: Some("Keep me".to_owned()),
+        allow_tools: vec!["search".to_owned()],
+        deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Strict,
+        request_timeout_secs: Some(60),
+    };
+    let stdio_patch = McpServerPatchRequest {
+        name: "gh".to_owned(),
+        claim: PatchValue::Clear,
+        request_timeout_secs: PatchValue::Clear,
+        transport: Some(McpTransportPatch::Stdio {
+            command: None,
+            args: None,
+            cwd: PatchValue::Clear,
+            env: BTreeMap::from([("ADDED".to_owned(), "3".to_owned())]),
+            unset_env: vec!["DROP".to_owned()],
+        }),
+        ..McpServerPatchRequest::default()
+    };
+    let merged = apply_server_patch(&stdio_base, &stdio_patch)?;
+    assert!(merged.enabled);
+    assert_eq!(merged.exposure, AgentExposure::Bot);
+    assert_eq!(merged.claim, None);
+    assert_eq!(merged.instructions.as_deref(), Some("Keep me"));
+    assert_eq!(merged.allow_tools, vec!["search".to_owned()]);
+    assert_eq!(merged.pin_policy, McpPinPolicy::Strict);
+    assert_eq!(merged.request_timeout_secs, None);
+    match &merged.transport {
+        McpTransportSpec::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => {
+            assert_eq!(command, "npx");
+            assert_eq!(args, &vec!["-y".to_owned(), "@pkg/gh".to_owned()]);
+            assert_eq!(*cwd, None);
+            assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));
+            assert_eq!(env.get("ADDED").map(String::as_str), Some("3"));
+            assert!(!env.contains_key("DROP"));
+        }
+        McpTransportSpec::Http { .. } => return Err("expected stdio".into()),
+    }
+
+    // 3. Transport kind mismatch is rejected cleanly.
+    let bad_kind = McpServerPatchRequest {
+        name: "gh".to_owned(),
+        transport: Some(McpTransportPatch::Http {
+            url: Some("https://example.com/mcp".to_owned()),
+            headers: BTreeMap::new(),
+            unset_headers: Vec::new(),
+            oauth: PatchValue::Set(McpOAuthPatch::default()),
+            allow_private_oauth_addresses: None,
+        }),
+        ..McpServerPatchRequest::default()
+    };
+    assert!(apply_server_patch(&stdio_base, &bad_kind).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vault_targeted_unset_preserves_sibling_secrets() -> TestResult {
+    let store = Arc::new(InMemorySecretVaultStore::default());
+    let vault = McpSecretVault::new(Arc::clone(&store) as _);
+
+    let mut initial = McpSecretUpdate::default();
+    initial.secret_env = Some(BTreeMap::from([
+        ("KEEP_ENV".to_owned(), "val_keep".to_owned()),
+        ("DROP_ENV".to_owned(), "val_drop".to_owned()),
+    ]));
+    initial.secret_headers = Some(BTreeMap::from([
+        ("X-Keep".to_owned(), "hdr_keep".to_owned()),
+        ("X-Drop".to_owned(), "hdr_drop".to_owned()),
+    ]));
+    initial.oauth_client_secret = Some(Some("cs_keep".to_owned()));
+    vault.apply_secret_update("srv", &initial).await?;
+
+    let mut delta = McpSecretUpdate::default();
+    delta.secret_env = Some(BTreeMap::from([(
+        "NEW_ENV".to_owned(),
+        "val_new".to_owned(),
+    )]));
+    delta.unset_secret_env = vec!["DROP_ENV".to_owned()];
+    delta.unset_secret_headers = vec!["X-Drop".to_owned()];
+    let after = vault.apply_secret_update("srv", &delta).await?;
+
+    assert_eq!(
+        after.secret_env_keys(),
+        vec!["KEEP_ENV".to_owned(), "NEW_ENV".to_owned()]
+    );
+    assert_eq!(after.secret_header_keys(), vec!["X-Keep".to_owned()]);
+    assert_eq!(after.oauth_client_secret.as_deref(), Some("cs_keep"));
+    Ok(())
+}
+
+#[test]
+fn export_manifest_redacts_secrets_and_roundtrips_through_import() -> TestResult {
+    let stdio_spec = McpServerSpec {
+        name: "github".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Stdio {
+            command: "npx".to_owned(),
+            args: vec![
+                "-y".to_owned(),
+                "@modelcontextprotocol/server-github".to_owned(),
+            ],
+            cwd: None,
+            env: BTreeMap::from([("ORG".to_owned(), "acme".to_owned())]),
+        },
+        exposure: AgentExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    let http_spec = McpServerSpec {
+        name: "notion".to_owned(),
+        enabled: false,
+        transport: McpTransportSpec::Http {
+            url: "https://mcp.notion.com/mcp".to_owned(),
+            headers: BTreeMap::from([("X-Client".to_owned(), "o-machine".to_owned())]),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Both,
+        claim: Some("Notion docs".to_owned()),
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Strict,
+        request_timeout_secs: Some(30),
+    };
+    let gh_secret_keys = vec!["GITHUB_TOKEN".to_owned()];
+    let notion_header_keys = vec!["Authorization".to_owned()];
+    let entries = [
+        McpExportEntry {
+            spec: &stdio_spec,
+            secret_env_keys: &gh_secret_keys,
+            secret_header_keys: &[],
+        },
+        McpExportEntry {
+            spec: &http_spec,
+            secret_env_keys: &[],
+            secret_header_keys: &notion_header_keys,
+        },
+    ];
+
+    let std_json = render_export_manifest(&entries, McpExportFormat::McpServersJson)?;
+    assert!(std_json.contains("\"${GITHUB_TOKEN}\""));
+    assert!(std_json.contains("\"${SECRET_AUTHORIZATION}\""));
+    let reparsed_std = parse_import_manifest(&std_json)?;
+    assert_eq!(reparsed_std.len(), 2);
+    assert!(reparsed_std.iter().all(|e| e.secrets.is_empty()));
+
+    let native_json = render_export_manifest(&entries, McpExportFormat::NativeJson)?;
+    assert!(native_json.contains("\"redacted_secret_keys\""));
+    let reparsed_native = parse_import_manifest(&native_json)?;
+    assert_eq!(reparsed_native.len(), 2);
+
+    let toml_out = render_export_manifest(&entries, McpExportFormat::Toml)?;
+    assert!(toml_out.contains("redacted secret_env keys"));
+    assert!(toml_out.contains("redacted secret_headers keys"));
+    let reparsed_toml = parse_import_manifest(&toml_out)?;
+    assert_eq!(reparsed_toml.len(), 2);
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn om_mcp_cli_parses_update_export_and_secret_file_with_redaction() -> TestResult {
+    use clap::Parser as _;
+    use om_ext_mcp::cli::{McpCli, McpCommand, build_patch_from_update};
+
+    let tmp = tempfile::NamedTempFile::new()?;
+    std::fs::write(tmp.path(), "super_secret_file_token\n")?;
+    let file_flag = format!("API_TOKEN={}", tmp.path().display());
+
+    let parsed = McpCli::try_parse_from([
+        "om-mcp",
+        "update",
+        "github",
+        "--disable",
+        "--pin-policy",
+        "strict",
+        "--clear-claim",
+        "--unset-secret-env",
+        "OLD_TOKEN",
+        "--secret-env-file",
+        &file_flag,
+        "--secret-env",
+        "INLINE_KEY=inline_secret_value",
+    ])?;
+    let dbg = format!("{parsed:?}");
+    assert!(!dbg.contains("inline_secret_value"));
+    assert!(!dbg.contains("super_secret_file_token"));
+
+    let McpCommand::Update(update_args) = parsed.command else {
+        return Err("expected Update command".into());
+    };
+    let patch = build_patch_from_update(&update_args)?;
+    assert_eq!(patch.enabled, Some(false));
+    assert_eq!(patch.pin_policy, Some(McpPinPolicy::Strict));
+    assert_eq!(patch.claim, PatchValue::Clear);
+    assert_eq!(patch.secrets.unset_secret_env, vec!["OLD_TOKEN".to_owned()]);
+    assert_eq!(
+        patch
+            .secrets
+            .secret_env
+            .as_ref()
+            .and_then(|m| m.get("API_TOKEN"))
+            .map(String::as_str),
+        Some("super_secret_file_token")
+    );
+
+    let export_cli = McpCli::try_parse_from([
+        "om-mcp",
+        "export",
+        "--format",
+        "toml",
+        "--server",
+        "github",
+        "--include-disabled",
+    ])?;
+    assert!(matches!(export_cli.command, McpCommand::Export(_)));
+
+    let status_cli = McpCli::try_parse_from(["om-mcp", "status"])?;
+    assert!(matches!(status_cli.command, McpCommand::Status));
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn ui_renderers_format_status_and_list_across_widths_and_plain() {
+    use host::theme::ColorMode;
+    use om_ext_mcp::cli::ui::{render_mcp_servers_table, render_mcp_status};
+    use om_ext_mcp::{
+        McpAttentionItem, McpPinStatus, McpServerState, McpServerSummary, McpStatusCounts,
+        McpStatusReport,
+    };
+
+    let report = McpStatusReport {
+        config_revision: 4,
+        defaults: McpRuntimeConfig::default(),
+        counts: McpStatusCounts {
+            total: 2,
+            enabled: 2,
+            disabled: 0,
+            ready: 1,
+            connecting: 0,
+            degraded: 0,
+            needs_auth: 1,
+            pin_mismatch: 0,
+            circuit_open: 0,
+        },
+        total_tools: 3,
+        total_filtered_tools: 1,
+        total_skills: 1,
+        attention: vec![McpAttentionItem {
+            server: "notion".to_owned(),
+            state: McpServerState::NeedsAuth,
+            pin_status: McpPinStatus::Unpinned,
+            reason: "OAuth authorization required".to_owned(),
+            suggested_action: "om mcp auth notion".to_owned(),
+        }],
+    };
+    let status_wide = render_mcp_status(&report, ColorMode::Enabled, Some(120));
+    assert!(status_wide.contains("MCP Adapter Status"));
+    assert!(status_wide.contains("Needs Attention (1)"));
+    assert!(status_wide.contains("om mcp auth notion"));
+    let status_narrow = render_mcp_status(&report, ColorMode::Plain, Some(64));
+    assert!(status_narrow.contains("Config Rev"));
+    assert!(status_narrow.contains("3 mounted (1 filtered)"));
+
+    let empty_list = render_mcp_servers_table(&[], ColorMode::Plain, Some(100));
+    assert!(empty_list.contains("No MCP servers configured"));
+    assert!(empty_list.contains("om mcp add"));
+
+    let summary = McpServerSummary {
+        name: "github".to_owned(),
+        enabled: true,
+        transport_kind: "http".to_owned(),
+        target: "https://mcp.github.example/mcp".to_owned(),
+        exposure: AgentExposure::Bot,
+        state: McpServerState::Ready,
+        tools_count: 1,
+        filtered_tools_count: 1,
+        skills_count: 0,
+        pin_policy: McpPinPolicy::Strict,
+        pin_status: McpPinStatus::Pinned,
+        has_oauth_tokens: true,
+        connected_since_ms: Some(1_700_000_000_000),
+        last_transition_ms: Some(1_700_000_000_000),
+        consecutive_failures: 0,
+        next_retry_at_ms: None,
+        last_error: None,
+    };
+    let list_out = render_mcp_servers_table(
+        std::slice::from_ref(&summary),
+        ColorMode::Enabled,
+        Some(120),
+    );
+    assert!(list_out.contains("● ready"));
+    assert!(list_out.contains("1 (+1 filtered)"));
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn ui_renderer_formats_inspect_detail_with_schemas_filtered_tools_and_logs() {
+    use host::theme::ColorMode;
+    use om_ext_mcp::cli::ui::render_mcp_server_detail;
+    use om_ext_mcp::{
+        McpLogEntry, McpPinStatus, McpServerDetail, McpServerState, McpServerSummary,
+        McpToolSummary,
+    };
+
+    let summary = McpServerSummary {
+        name: "github".to_owned(),
+        enabled: true,
+        transport_kind: "http".to_owned(),
+        target: "https://mcp.github.example/mcp".to_owned(),
+        exposure: AgentExposure::Bot,
+        state: McpServerState::Ready,
+        tools_count: 1,
+        filtered_tools_count: 1,
+        skills_count: 0,
+        pin_policy: McpPinPolicy::Strict,
+        pin_status: McpPinStatus::Pinned,
+        has_oauth_tokens: true,
+        connected_since_ms: Some(1_700_000_000_000),
+        last_transition_ms: Some(1_700_000_000_000),
+        consecutive_failures: 0,
+        next_retry_at_ms: None,
+        last_error: None,
+    };
+    let detail = McpServerDetail {
+        spec: McpServerSpec {
+            name: "github".to_owned(),
+            enabled: true,
+            transport: McpTransportSpec::Http {
+                url: "https://mcp.github.example/mcp".to_owned(),
+                headers: BTreeMap::new(),
+                oauth: None,
+                allow_private_oauth_addresses: false,
+            },
+            exposure: AgentExposure::Bot,
+            claim: None,
+            instructions: None,
+            allow_tools: Vec::new(),
+            deny_tools: vec!["delete_repo".to_owned()],
+            mount_skills: true,
+            allow_skills: Vec::new(),
+            deny_skills: Vec::new(),
+            pin_policy: McpPinPolicy::Strict,
+            request_timeout_secs: Some(45),
+        },
+        summary,
+        secret_env_keys: Vec::new(),
+        secret_header_keys: vec!["Authorization".to_owned()],
+        has_oauth_client_secret: false,
+        current_manifest_sha256: Some("abc123".to_owned()),
+        pinned_manifest_sha256: Some("abc123".to_owned()),
+        server_info: Some("github-mcp 2.0.0".to_owned()),
+        tools: vec![
+            McpToolSummary {
+                raw_name: "list_issues".to_owned(),
+                capability_name: "list_issues".to_owned(),
+                encoded_name: "ext_mcp_github__list_issues".to_owned(),
+                description: "List repository issues".to_owned(),
+                input_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string" },
+                        "state": { "type": "string" }
+                    },
+                    "required": ["repo"]
+                })),
+                mounted: true,
+                filter_reason: None,
+            },
+            McpToolSummary {
+                raw_name: "delete_repo".to_owned(),
+                capability_name: String::new(),
+                encoded_name: String::new(),
+                description: "Delete a repository".to_owned(),
+                input_schema: Some(json!({ "type": "object", "properties": {} })),
+                mounted: false,
+                filter_reason: Some("denied by deny_tools".to_owned()),
+            },
+        ],
+        skills: Vec::new(),
+        stderr_tail: Vec::new(),
+        recent_logs: vec![McpLogEntry {
+            timestamp_ms: 1_700_000_001_000,
+            level: "warning".to_owned(),
+            logger: Some("rate-limit".to_owned()),
+            message: "approaching secondary API quota".to_owned(),
+        }],
+    };
+    let detail_out = render_mcp_server_detail(&detail, ColorMode::Plain, Some(120));
+    assert!(detail_out.contains("repo*, state"));
+    assert!(detail_out.contains("[filtered: denied by deny_tools]"));
+    assert!(detail_out.contains("Recent Server Logs (1)"));
+    assert!(detail_out.contains("WARNING [rate-limit] approaching secondary API quota"));
 }
