@@ -1871,16 +1871,12 @@ pub fn print_extension_graph(view: &ExtensionDependencyGraphView) {
                     }
                 })
                 .collect();
-            let missing = view
-                .missing_requires
-                .get(&node.id)
-                .map(|list| {
-                    list.iter()
-                        .map(|c| format!("MISSING {c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
+            let missing = view.missing_requires.get(&node.id).map_or_default(|list| {
+                list.iter()
+                    .map(|c| format!("MISSING {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
             let requires_col = match (deps.is_empty(), missing.is_empty()) {
                 (true, true) => "-".to_owned(),
                 (false, true) => deps.join(", "),
