@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
+use proto::permissions::is_valid_control_namespace;
 use proto::signal::{Signal, SignalChannel, SignalSpec};
 use proto::store::BotStatus;
 use proto::{
@@ -32,23 +33,27 @@ use crate::config::WorkspaceRuntimeConfig;
 use crate::contract::{
     CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ, CONTROL_KILL, CONTROL_PROC_GET,
     CONTROL_PROC_INPUT, CONTROL_PROC_LOGS, CONTROL_PROCS, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_PROC_DETAIL_TAIL_BYTES, MAX_CLIENT_READ_BYTES,
-    MAX_FS_LIST_DEPTH, MAX_FS_LIST_LIMIT, MAX_PROC_LOGS_WAIT_MS, MirrorMode, MirrorProfile, Result,
-    SIGNAL_PROC_EXITED, SIGNAL_PROC_STARTED, SIGNAL_SKILLS_SYNCED, SandboxLevel, SandboxReport,
-    TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceConfigTestReport, WorkspaceError,
-    WorkspaceFsExportBlobRequest, WorkspaceFsExportBlobResponse, WorkspaceFsListRequest,
-    WorkspaceFsListResponse, WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceHealthCheck,
-    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountProbe,
-    WorkspaceMountStatus, WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
+    DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_PROC_DETAIL_TAIL_BYTES,
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, MAX_CLIENT_READ_BYTES, MAX_FS_LIST_DEPTH,
+    MAX_FS_LIST_LIMIT, MAX_PROC_LOGS_WAIT_MS, MirrorMode, MirrorProfile, ProcessState,
+    ProcessSummary, Result, SandboxLevel, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
+    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig,
+    WorkspaceConfigTestReport, WorkspaceError, WorkspaceFsExportBlobRequest,
+    WorkspaceFsExportBlobResponse, WorkspaceFsListRequest, WorkspaceFsListResponse,
+    WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceHealthCheck, WorkspaceKillReport,
+    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountProbe, WorkspaceMountStatus,
+    WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
     WorkspaceProcInputResponse, WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
     WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
+use crate::env::OMACHINE_SKILLS_DIR;
 use crate::network::{apply_mirror_defaults, resolve_mirror_profile};
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
 use crate::probe::{WorkspaceProbe, probe_workspace};
-use crate::proc_manager::{ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig};
+use crate::proc_manager::{
+    ExecRequest, ExecResponse, ProcRequest, ProcResponse, ProcessManager, ProcessManagerConfig,
+};
 use crate::skill_sync::SkillSyncer;
 use crate::skill_tools::{
     DeleteSkillRequest, InstallSkillRequest, delete_skill, install_skill,
@@ -83,6 +88,7 @@ pub struct WorkspaceManager {
     skill_sync: Option<Arc<SkillSyncer>>,
     base_child_env: BTreeMap<String, String>,
     has_self_exe: bool,
+    control_namespace: Option<String>,
     fallback_config: WorkspaceRuntimeConfig,
     live: RwLock<WorkspaceLiveState>,
     extension_sender: RwLock<Option<ExtensionSender>>,
@@ -101,6 +107,7 @@ impl std::fmt::Debug for WorkspaceManager {
             .field("skills_dir", &self.skills_dir)
             .field("allow_skill_write", &live.allow_skill_write)
             .field("reap_on_bot_close", &live.reap_on_bot_close)
+            .field("control_namespace", &self.control_namespace)
             .finish_non_exhaustive()
     }
 }
@@ -115,7 +122,7 @@ impl WorkspaceManager {
                 "WorkspaceConfig requires at least one mounted workspace".to_owned(),
             ));
         }
-
+        let control_namespace = validate_control_namespace(config.control_namespace.as_deref())?;
         let has_self_exe = config.self_exe.is_some();
         let sandbox = probe_sandbox(config.sandbox_mode, has_self_exe)?;
         let spool_dir = resolve_canonical_dir(&config.spool_dir, "spool_dir")?;
@@ -125,7 +132,11 @@ impl WorkspaceManager {
             .map(|dir| resolve_canonical_dir(dir, "skills_dir"))
             .transpose()?;
         let skill_sync = match (skills_dir.as_deref(), config.omachine.clone()) {
-            (Some(dir), Some(client)) => Some(SkillSyncer::start(dir, client)?),
+            (Some(dir), Some(client)) => Some(SkillSyncer::start_with_signal_namespace(
+                dir,
+                client,
+                control_namespace.clone(),
+            )?),
             _ => None,
         };
 
@@ -148,39 +159,13 @@ impl WorkspaceManager {
             max_exited_retained: config.limits.max_exited_retained,
             exited_ttl_secs: config.limits.exited_ttl_secs,
         };
-
-        let mut mounts = BTreeMap::new();
-        for mount in config.mounts {
-            if mounts.contains_key(&mount.group) {
-                return Err(WorkspaceError::InvalidArgument(format!(
-                    "duplicate workspace mount group '{}'",
-                    mount.group
-                )));
-            }
-            let dir = Arc::new(WorkspaceDir::open(&mount.root)?);
-            let probe = probe_workspace(dir.canonical_root(), &effective_child_env);
-            let procs = ProcessManager::new(ProcessManagerConfig {
-                group: mount.group.clone(),
-                workspace_dir: Arc::clone(&dir),
-                spool_dir: spool_dir.clone(),
-                skills_dir: skills_dir.clone(),
-                child_env: effective_child_env.clone(),
-                sandbox_mode: config.sandbox_mode,
-                self_exe: config.self_exe.clone(),
-                limits: config.limits.clone(),
-            })
-            .with_signal_client(config.omachine.clone());
-            mounts.insert(
-                mount.group.clone(),
-                Arc::new(MountedWorkspace {
-                    group: mount.group,
-                    custom_claim: mount.claim,
-                    dir,
-                    probe,
-                    procs,
-                }),
-            );
-        }
+        let mounts = open_mounted_workspaces(
+            &config,
+            &spool_dir,
+            skills_dir.as_deref(),
+            &effective_child_env,
+            control_namespace.as_deref(),
+        )?;
 
         let live = WorkspaceLiveState {
             sandbox,
@@ -199,6 +184,7 @@ impl WorkspaceManager {
             skill_sync,
             base_child_env,
             has_self_exe,
+            control_namespace,
             fallback_config,
             live: RwLock::new(live),
             extension_sender: RwLock::new(None),
@@ -227,28 +213,44 @@ impl WorkspaceManager {
         self.live_state().sandbox
     }
 
-    /// Declares the 3 custom `SignalSpec`s emitted by `oms-ext-workspace`.
+    /// Returns the configured Control Plane namespace (`None` for capability-only nodes).
+    #[inline]
     #[must_use]
-    pub fn signal_specs() -> Vec<SignalSpec> {
+    pub fn control_namespace(&self) -> Option<&str> {
+        self.control_namespace.as_deref()
+    }
+
+    /// Declares the 3 custom `SignalSpec`s emitted by this workspace instance (empty when no
+    /// Control Plane namespace is registered).
+    #[must_use]
+    pub fn signal_specs(&self) -> Vec<SignalSpec> {
+        let Some(ns) = self.control_namespace.as_deref() else {
+            return Vec::new();
+        };
         vec![
-            SignalSpec::new(SIGNAL_PROC_STARTED).with_description(
+            SignalSpec::new(format!("{ns}.proc.started")).with_description(
                 "Emitted when a managed workspace command spawns inside a mounted workspace",
             ),
-            SignalSpec::new(SIGNAL_PROC_EXITED).with_description(
+            SignalSpec::new(format!("{ns}.proc.exited")).with_description(
                 "Emitted when a managed workspace command exits, is killed, or is OOM-terminated",
             ),
-            SignalSpec::new(SIGNAL_SKILLS_SYNCED).with_description(
+            SignalSpec::new(format!("{ns}.skills.synced")).with_description(
                 "Emitted when $OMACHINE_SKILLS_DIR reconciles a skill catalog update or sync error transition",
             ),
         ]
     }
 
-    /// Declares the self-described `workspace.*` Control Plane service (`10` actions with schemas).
+    /// Declares the self-described `<ns>.*` Control Plane service (`10` actions with schemas,
+    /// protocol `interface = "workspace"`), or empty when running in capability-only mode.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn control_services() -> Vec<ControlServiceSpec> {
+    pub fn control_services(&self) -> Vec<ControlServiceSpec> {
+        let Some(ns) = self.control_namespace.as_deref() else {
+            return Vec::new();
+        };
         vec![
-            ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)
+            ControlServiceSpec::new(ns)
+                .with_interface(DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
                 .with_description(
                     "Workspace execution sandbox, environment probes, process inspection/logs/stdin, and read-only filesystem browsing",
                 )
@@ -690,9 +692,13 @@ impl WorkspaceManager {
     /// Kills matching running processes across mounts (backs Control Plane `"workspace.kill"`).
     pub async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> Result<WorkspaceKillReport> {
         if !req.all && req.proc_id.is_none() && req.bot_id.is_none() {
-            return Err(WorkspaceError::InvalidArgument(
-                "workspace.kill requires 'proc_id', 'bot_id', or 'all: true'".to_owned(),
-            ));
+            let ns = self
+                .control_namespace
+                .as_deref()
+                .unwrap_or(DEFAULT_WORKSPACE_CONTROL_NAMESPACE);
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "{ns}.{CONTROL_KILL} requires 'proc_id', 'bot_id', or 'all: true'"
+            )));
         }
 
         let mut killed = Vec::new();
@@ -763,7 +769,7 @@ impl WorkspaceManager {
     ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         if !self.live_state().allow_skill_write {
             return Err(ExtensionHandlerError::unauthorized(format!(
-                "{name} is disabled on this workspace node (allow_skill_write = false)"
+                "{name} is disabled on this workspace node"
             )));
         }
         match name {
@@ -916,7 +922,7 @@ impl ExtensionHandler for WorkspaceManager {
                     .exec(req, owner, ctx.cancel(), Some(&ctx))
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(CapabilityOutput::text(serialize_json(&res)?))
+                Ok(CapabilityOutput::text(format_exec_output(&res)))
             }
             TOOL_PROC => {
                 let req: ProcRequest = serde_json::from_value(args).map_err(|err| {
@@ -924,8 +930,9 @@ impl ExtensionHandler for WorkspaceManager {
                 })?;
                 if req.id.as_deref().map(str::trim).is_none_or(str::is_empty) {
                     let list = mount.procs.list_procs(None);
+                    let summaries: Vec<Value> = list.iter().map(project_proc_summary).collect();
                     return Ok(CapabilityOutput::text(serialize_json(
-                        &json!({ "procs": list }),
+                        &json!({ "procs": summaries }),
                     )?));
                 }
                 let res = mount
@@ -933,7 +940,7 @@ impl ExtensionHandler for WorkspaceManager {
                     .proc(req, ctx.cancel())
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(CapabilityOutput::text(serialize_json(&res)?))
+                Ok(CapabilityOutput::text(format_proc_output(&res)))
             }
             TOOL_PULL_BLOB => {
                 let req: PullBlobRequest = serde_json::from_value(args).map_err(|err| {
@@ -1026,7 +1033,7 @@ impl ExtensionHandler for WorkspaceManager {
         payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
-        if namespace != WORKSPACE_CONTROL_NAMESPACE {
+        if self.control_namespace.as_deref() != Some(namespace) {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unhandled control namespace '{namespace}'"
             )));
@@ -1041,14 +1048,14 @@ impl ExtensionHandler for WorkspaceManager {
                 to_control_json(self.workspace_procs(&req))
             }
             CONTROL_PROC_GET => {
-                let req: WorkspaceProcGetRequest = decode_control_req(action, payload)?;
+                let req: WorkspaceProcGetRequest = decode_control_req(namespace, action, payload)?;
                 let detail = self
                     .workspace_proc_get(&req)
                     .map_err(|err| map_handler_err(&err))?;
                 to_control_json(detail)
             }
             CONTROL_PROC_LOGS => {
-                let req: WorkspaceProcLogsRequest = decode_control_req(action, payload)?;
+                let req: WorkspaceProcLogsRequest = decode_control_req(namespace, action, payload)?;
                 let logs = self
                     .workspace_proc_logs(&req, ctx.cancel())
                     .await
@@ -1056,7 +1063,8 @@ impl ExtensionHandler for WorkspaceManager {
                 to_control_json(logs)
             }
             CONTROL_PROC_INPUT => {
-                let req: WorkspaceProcInputRequest = decode_control_req(action, payload)?;
+                let req: WorkspaceProcInputRequest =
+                    decode_control_req(namespace, action, payload)?;
                 let receipt = self
                     .workspace_proc_input(&req)
                     .await
@@ -1064,7 +1072,7 @@ impl ExtensionHandler for WorkspaceManager {
                 to_control_json(receipt)
             }
             CONTROL_KILL => {
-                let req: WorkspaceKillRequest = decode_control_req(action, payload)?;
+                let req: WorkspaceKillRequest = decode_control_req(namespace, action, payload)?;
                 let report = self
                     .workspace_kill(&req)
                     .await
@@ -1075,7 +1083,7 @@ impl ExtensionHandler for WorkspaceManager {
                 let req: WorkspaceFsListRequest = if payload.is_null() {
                     WorkspaceFsListRequest::default()
                 } else {
-                    decode_control_req(action, payload)?
+                    decode_control_req(namespace, action, payload)?
                 };
                 let report = self
                     .workspace_fs_list(&req)
@@ -1084,7 +1092,7 @@ impl ExtensionHandler for WorkspaceManager {
                 to_control_json(report)
             }
             CONTROL_FS_READ => {
-                let req: WorkspaceFsReadRequest = decode_control_req(action, payload)?;
+                let req: WorkspaceFsReadRequest = decode_control_req(namespace, action, payload)?;
                 let report = self
                     .workspace_fs_read(&req)
                     .await
@@ -1092,7 +1100,8 @@ impl ExtensionHandler for WorkspaceManager {
                 to_control_json(report)
             }
             CONTROL_FS_EXPORT_BLOB => {
-                let req: WorkspaceFsExportBlobRequest = decode_control_req(action, payload)?;
+                let req: WorkspaceFsExportBlobRequest =
+                    decode_control_req(namespace, action, payload)?;
                 let report = self
                     .workspace_fs_export_blob(&req, ctx.omachine(), ctx.cancel())
                     .await
@@ -1133,12 +1142,13 @@ fn probe_to_dto(probe: &WorkspaceProbe) -> WorkspaceMountProbe {
 }
 
 fn decode_control_req<T: serde::de::DeserializeOwned>(
+    namespace: &str,
     action: &str,
     payload: Value,
 ) -> std::result::Result<T, ExtensionHandlerError> {
     serde_json::from_value(payload).map_err(|err| {
         ExtensionHandlerError::invalid_argument(format!(
-            "invalid workspace.{action} payload: {err}"
+            "invalid {namespace}.{action} payload: {err}"
         ))
     })
 }
@@ -1162,7 +1172,6 @@ fn resolve_canonical_dir(raw: &Path, label: &str) -> Result<PathBuf> {
 }
 
 fn render_default_claim(
-    group: &str,
     probe: &WorkspaceProbe,
     sandbox: &SandboxReport,
     allow_skill_write: bool,
@@ -1179,7 +1188,7 @@ fn render_default_claim(
         ""
     };
     format!(
-        "Workspace '{group}' ({project_label}, {}/{}): exec/proc shell execution, pull_blob/push_blob file transfer{skill_note}",
+        "Workspace '{{{{group}}}}' ({project_label}, {}/{}): shell execution, file blob transfer{skill_note}",
         sandbox.os, sandbox.arch
     )
 }
@@ -1188,22 +1197,18 @@ fn format_sandbox_summary(sandbox: &SandboxReport, has_skills_dir: bool) -> Stri
     match sandbox.effective_level {
         SandboxLevel::LinuxLandlock => {
             let skills_ro = if has_skills_dir {
-                ", $OMACHINE_SKILLS_DIR"
+                format!(", ${OMACHINE_SKILLS_DIR}")
             } else {
-                ""
+                String::new()
             };
             format!(
-                "linux_landlock (rw: workspace root, persistent mount $HOME, per-command $TMPDIR, /tmp; ro: system paths, mount spool logs{skills_ro})"
+                "filesystem sandboxed (rw: workspace root, persistent mount $HOME, per-command $TMPDIR, /tmp; ro: system paths, spool logs{skills_ro})"
             )
         }
-        SandboxLevel::LinuxProcessGroup => {
-            "linux_process_group (process-tree isolation + oom_score_adj=+1000; OS filesystem confinement inactive)".to_owned()
-        }
-        SandboxLevel::ProcessGroupOnly => {
-            "process_group_only (process-tree isolation + cap-std blob confinement; OS filesystem confinement inactive)".to_owned()
-        }
-        SandboxLevel::JobObjectOnly => {
-            "job_object_only (Windows JobObject process-tree isolation + cap-std blob confinement)"
+        SandboxLevel::LinuxProcessGroup
+        | SandboxLevel::ProcessGroupOnly
+        | SandboxLevel::JobObjectOnly => {
+            "process-tree isolated (no OS filesystem confinement; blob file transfers stay confined to workspace root)"
                 .to_owned()
         }
     }
@@ -1229,9 +1234,8 @@ fn render_mount_instructions(
     allow_skill_write: bool,
 ) -> String {
     let mut out = format!(
-        "Workspace mount `{}`: `{}` ({}/{}, shell: `{}`).\n\
+        "Workspace mount `{{{{group}}}}`: `{}` ({}/{}, shell: `{}`).\n\
          - Sandbox: {}",
-        mount.group,
         mount.dir.canonical_root().display(),
         sandbox.os,
         sandbox.arch,
@@ -1270,8 +1274,9 @@ fn render_mount_instructions(
         );
     }
 
-    out.push_str(
-        "\n- Persistent `$HOME` is isolated per mount (outside the workspace root) and survives across `exec` calls for caches/configs; `$TMPDIR` is per-command ephemeral.",
+    let _ = write!(
+        out,
+        "\n- Persistent `$HOME` is isolated per mount (outside the workspace root) and survives across `{{{{tool:{TOOL_EXEC}}}}}` calls for caches/configs; `$TMPDIR` is per-command ephemeral."
     );
 
     if mirror_profile == MirrorProfile::Cn {
@@ -1281,20 +1286,21 @@ fn render_mount_instructions(
     }
 
     if skills_dir.is_some() {
-        out.push_str(
-            "\n- Synced OMS skills are mounted read-only at `$OMACHINE_SKILLS_DIR/<skill-name>/`; run bundled scripts directly via `$OMACHINE_SKILLS_DIR/<skill-name>/...`.",
+        let _ = write!(
+            out,
+            "\n- Synced skills are mounted read-only at `${OMACHINE_SKILLS_DIR}/<skill-name>/`; run bundled scripts directly via `${OMACHINE_SKILLS_DIR}/<skill-name>/...`."
         );
     }
 
     let _ = write!(
         out,
-        "\n- Workflow: `{TOOL_EXEC}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{TOOL_PROC}`, never re-run). Use `{TOOL_PULL_BLOB}` / `{TOOL_PUSH_BLOB}` to transfer files between `BlobStore` and the workspace (pass `attach: true` on `{TOOL_PUSH_BLOB}` to also inspect a workspace image, PDF, audio, or video directly in context)."
+        "\n- Workflow: `{{{{tool:{TOOL_EXEC}}}}}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{{{{tool:{TOOL_PROC}}}}}`, never re-run; for long jobs, pair with a scheduled wakeup when available instead of tight polling). Use `{{{{tool:{TOOL_PULL_BLOB}}}}}` / `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to transfer files between stored blobs and the workspace (pass `attach: true` on `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to also inspect a workspace image, PDF, audio, or video directly in context)."
     );
 
     if allow_skill_write {
         let _ = write!(
             out,
-            "\n- Skill authoring: use `{TOOL_INSTALL_SKILL}` to publish or update a cloud skill from a workspace directory (containing `SKILL.md`) or single markdown file, and `{TOOL_DELETE_SKILL}` to delete a cloud skill by name."
+            "\n- Skill authoring: use `{{{{tool:{TOOL_INSTALL_SKILL}}}}}` to publish or update a cloud skill from a workspace directory (containing `SKILL.md`) or single markdown file, and `{{{{tool:{TOOL_DELETE_SKILL}}}}}` to delete a cloud skill by name."
         );
     }
 
@@ -1310,9 +1316,9 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
          (working directory and shell variables do NOT persist across calls — pass relative `cwd` or chain `cd ... && ...`). \
          Stdout and stderr are merged; output exceeding {inline_budget} is head+tail truncated with the full log saved to `spool_path` \
          (readable via `rg`, `sed`, or `tail`). Stdin defaults to `/dev/null` with non-interactive defaults (`CI=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`); \
-         pass `interactive: true` only when sending stdin via `{TOOL_PROC}`. Fast commands return immediately on exit; \
-         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state: \"running\"` and `proc_id` — \
-         follow up via `{TOOL_PROC}` instead of re-running."
+         pass `interactive: true` only when sending stdin via `{{{{tool:{TOOL_PROC}}}}}`. Fast commands return immediately on exit; \
+         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state=running` and `proc_id` — \
+         follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running."
     );
     if sandbox.os == "windows" {
         description.push_str(
@@ -1346,11 +1352,12 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
                 },
                 "interactive": {
                     "type": "boolean",
-                    "description": format!("Keep stdin pipe open so subsequent {TOOL_PROC}(id=..., input=...) calls can write to the process.")
+                    "description": format!("Keep stdin pipe open so subsequent {{{{tool:{TOOL_PROC}}}}}(id=..., input=...) calls can write to the process.")
                 }
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -1392,6 +1399,7 @@ fn proc_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -1401,7 +1409,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
     [
         CapabilitySpec {
             name: TOOL_PULL_BLOB.to_owned(),
-            description: "Download a BlobStore asset into a workspace-relative file path \
+            description: "Download a stored blob into a workspace-relative file path \
                           (rejects absolute paths, `..`, symlink escapes, and special files). \
                           Creates missing parent directories automatically and writes atomically."
                 .to_owned(),
@@ -1411,7 +1419,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                 "properties": {
                     "blob_id": {
                         "type": "string",
-                        "description": "Source BlobId in BlobStore."
+                        "description": "Source blob ID."
                     },
                     "path": {
                         "type": "string",
@@ -1424,12 +1432,13 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                 },
                 "additionalProperties": false
             }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },
         CapabilitySpec {
             name: TOOL_PUSH_BLOB.to_owned(),
-            description: "Upload a regular file from a workspace-relative path into BlobStore \
+            description: "Upload a regular file from a workspace-relative path as a stored blob \
                           (rejects absolute paths, `..`, symlink escapes, FIFOs, and device nodes). \
                           Auto-detects MIME type and returns only the `blob_id` receipt by default; \
                           pass `attach: true` to also inspect a workspace image, PDF, audio, or video directly in context."
@@ -1452,11 +1461,12 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                     },
                     "attach": {
                         "type": "boolean",
-                        "description": "Attach multimodal Part::Blob in the tool result for direct model inspection (default false)."
+                        "description": "Attach inline media in the tool result for direct visual/document inspection (default false)."
                     }
                 },
                 "additionalProperties": false
             }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },
@@ -1487,9 +1497,10 @@ fn build_capability_group(
         entries.extend(skill_write_capability_specs());
     }
 
-    let claim = mount.custom_claim.clone().unwrap_or_else(|| {
-        render_default_claim(&mount.group, &mount.probe, sandbox, allow_skill_write)
-    });
+    let claim = mount
+        .custom_claim
+        .clone()
+        .unwrap_or_else(|| render_default_claim(&mount.probe, sandbox, allow_skill_write));
 
     CapabilityGroup {
         name: mount.group.clone(),
@@ -1508,4 +1519,181 @@ fn serialize_json<T: serde::Serialize>(
     value: &T,
 ) -> std::result::Result<String, ExtensionHandlerError> {
     serde_json::to_string(value).map_err(|err| ExtensionHandlerError::internal(err.to_string()))
+}
+
+const fn process_state_label(state: ProcessState) -> &'static str {
+    match state {
+        ProcessState::Running => "running",
+        ProcessState::Exited => "exited",
+        ProcessState::Killed => "killed",
+    }
+}
+
+fn actor_short_label(actor: &Actor) -> String {
+    match actor {
+        Actor::Foreground => "foreground".to_owned(),
+        Actor::Bot { id, .. } => format!("bot:{id}"),
+        Actor::Control { source_id, .. } => format!("control:{source_id}"),
+        Actor::Extension { id } => format!("ext:{id}"),
+    }
+}
+
+fn format_exec_output(res: &ExecResponse) -> String {
+    let mut header = format!("state={}", process_state_label(res.state));
+    if let Some(code) = res.exit_code {
+        let _ = write!(header, " exit_code={code}");
+    }
+    if let Some(sig) = res.signal {
+        let _ = write!(header, " signal={sig}");
+    }
+    if res.oom_killed {
+        header.push_str(" oom_killed=true");
+    }
+    if let Some(ref proc_id) = res.proc_id {
+        let _ = write!(header, " proc_id={proc_id}");
+    }
+    let _ = write!(header, " cwd={} elapsed_ms={}", res.cwd, res.elapsed_ms);
+    if res.silent_for_ms > 0 {
+        let _ = write!(header, " silent_for_ms={}", res.silent_for_ms);
+    }
+    if let Some(ref reason) = res.handoff_reason {
+        let _ = write!(header, " handoff={reason}");
+    }
+    if res.truncated_bytes > 0 {
+        let _ = write!(header, " truncated_bytes={}", res.truncated_bytes);
+    }
+    if res.dropped_bytes > 0 {
+        let _ = write!(header, " dropped_bytes={}", res.dropped_bytes);
+    }
+    if let Some(ref spool) = res.spool_path {
+        let _ = write!(header, " spool_path={spool}");
+    }
+    if res.output.is_empty() {
+        header
+    } else {
+        format!("{header}\n--- output ---\n{}", res.output)
+    }
+}
+
+fn format_proc_output(res: &ProcResponse) -> String {
+    let mut header = format!(
+        "proc_id={} state={} owner={}",
+        res.proc_id,
+        process_state_label(res.state),
+        actor_short_label(&res.owner)
+    );
+    if let Some(code) = res.exit_code {
+        let _ = write!(header, " exit_code={code}");
+    }
+    if let Some(sig) = res.signal {
+        let _ = write!(header, " signal={sig}");
+    }
+    if res.oom_killed {
+        header.push_str(" oom_killed=true");
+    }
+    let _ = write!(
+        header,
+        " elapsed_ms={} silent_for_ms={} stdin_open={}",
+        res.elapsed_ms, res.silent_for_ms, res.stdin_open
+    );
+    if res.skipped_bytes > 0 {
+        let _ = write!(header, " skipped_bytes={}", res.skipped_bytes);
+    }
+    if res.has_more {
+        header.push_str(" has_more=true");
+    }
+    if res.dropped_bytes > 0 {
+        let _ = write!(header, " dropped_bytes={}", res.dropped_bytes);
+    }
+    if let Some(ref spool) = res.spool_path {
+        let _ = write!(header, " spool_path={spool}");
+    }
+    if res.output.is_empty() {
+        header
+    } else {
+        format!("{header}\n--- output ---\n{}", res.output)
+    }
+}
+
+fn project_proc_summary(summary: &ProcessSummary) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("proc_id".to_owned(), json!(summary.proc_id));
+    obj.insert("owner".to_owned(), json!(actor_short_label(&summary.owner)));
+    obj.insert("command".to_owned(), json!(summary.command));
+    obj.insert("cwd".to_owned(), json!(summary.cwd));
+    obj.insert("state".to_owned(), json!(summary.state));
+    if let Some(code) = summary.exit_code {
+        obj.insert("exit_code".to_owned(), json!(code));
+    }
+    if let Some(sig) = summary.signal {
+        obj.insert("signal".to_owned(), json!(sig));
+    }
+    if summary.oom_killed {
+        obj.insert("oom_killed".to_owned(), json!(true));
+    }
+    obj.insert("elapsed_ms".to_owned(), json!(summary.elapsed_ms));
+    obj.insert("silent_for_ms".to_owned(), json!(summary.silent_for_ms));
+    obj.insert("stdin_open".to_owned(), json!(summary.stdin_open));
+    if let Some(ref spool) = summary.spool_path {
+        obj.insert("spool_path".to_owned(), json!(spool));
+    }
+    Value::Object(obj)
+}
+
+fn validate_control_namespace(raw: Option<&str>) -> Result<Option<String>> {
+    raw.map(|value| {
+        let trimmed = value.trim();
+        if !is_valid_control_namespace(trimmed) {
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "invalid control namespace '{value}' (must be valid kebab-case and not reserved by the kernel)"
+            )));
+        }
+        Ok(trimmed.to_owned())
+    })
+    .transpose()
+}
+
+fn open_mounted_workspaces(
+    config: &WorkspaceConfig,
+    spool_dir: &Path,
+    skills_dir: Option<&Path>,
+    effective_child_env: &BTreeMap<String, String>,
+    control_namespace: Option<&str>,
+) -> Result<BTreeMap<String, Arc<MountedWorkspace>>> {
+    let mut mounts = BTreeMap::new();
+    for mount in &config.mounts {
+        if mounts.contains_key(&mount.group) {
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "duplicate workspace mount group '{}'",
+                mount.group
+            )));
+        }
+        let dir = Arc::new(WorkspaceDir::open(&mount.root)?);
+        let probe = probe_workspace(dir.canonical_root(), effective_child_env);
+        let procs = ProcessManager::new(ProcessManagerConfig {
+            group: mount.group.clone(),
+            workspace_dir: Arc::clone(&dir),
+            spool_dir: spool_dir.to_path_buf(),
+            skills_dir: skills_dir.map(Path::to_path_buf),
+            child_env: effective_child_env.clone(),
+            sandbox_mode: config.sandbox_mode,
+            self_exe: config.self_exe.clone(),
+            limits: config.limits.clone(),
+        })
+        .with_signal_client(
+            config.omachine.clone(),
+            control_namespace.map(str::to_owned),
+        );
+        mounts.insert(
+            mount.group.clone(),
+            Arc::new(MountedWorkspace {
+                group: mount.group.clone(),
+                custom_claim: mount.claim.clone(),
+                dir,
+                probe,
+                procs,
+            }),
+        );
+    }
+    Ok(mounts)
 }

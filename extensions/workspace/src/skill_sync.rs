@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, watch};
 use tracing::{debug, info, warn};
 
-use crate::contract::{Result, SIGNAL_SKILLS_SYNCED, WorkspaceError};
+use crate::contract::{DEFAULT_WORKSPACE_CONTROL_NAMESPACE, Result, WorkspaceError};
 
 const MAX_CONCURRENT_BLOB_DOWNLOADS: usize = 8;
 const RETRY_BACKOFFS: &[Duration] = &[
@@ -76,6 +76,7 @@ pub struct SkillSyncer {
     state_path: PathBuf,
     staging_dir: PathBuf,
     omachine: OMachineClient,
+    signal_namespace: Option<String>,
     state_lock: Mutex<LocalSyncState>,
     dirty: AtomicBool,
     notify: Notify,
@@ -95,8 +96,22 @@ impl std::fmt::Debug for SkillSyncer {
 
 impl SkillSyncer {
     /// Initializes `skills_dir`, loads persisted sync state from its parent directory, and spawns
-    /// the background single-flight reconcile worker.
+    /// the background single-flight reconcile worker using the default `"workspace"` signal namespace.
     pub fn start(skills_dir: &Path, omachine: OMachineClient) -> Result<Arc<Self>> {
+        Self::start_with_signal_namespace(
+            skills_dir,
+            omachine,
+            Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
+        )
+    }
+
+    /// Initializes `skills_dir` with an explicit optional custom signal namespace (`None` disables
+    /// custom `*.skills.synced` emits for capability-only nodes).
+    pub fn start_with_signal_namespace(
+        skills_dir: &Path,
+        omachine: OMachineClient,
+        signal_namespace: Option<String>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(skills_dir)?;
         let canonical = skills_dir.canonicalize()?;
         if !canonical.is_dir() {
@@ -138,6 +153,7 @@ impl SkillSyncer {
             state_path,
             staging_dir,
             omachine,
+            signal_namespace,
             state_lock: Mutex::new(initial_state),
             dirty: AtomicBool::new(false),
             notify: Notify::new(),
@@ -223,6 +239,7 @@ impl SkillSyncer {
         if changed {
             emit_skills_synced_signal(
                 &self.omachine,
+                self.signal_namespace.as_deref(),
                 synced_skills,
                 root_sha256.as_deref(),
                 Some(message),
@@ -346,6 +363,7 @@ impl SkillSyncer {
         {
             emit_skills_synced_signal(
                 &self.omachine,
+                self.signal_namespace.as_deref(),
                 snap.synced_skills,
                 snap.root_sha256.as_deref(),
                 None,
@@ -356,10 +374,15 @@ impl SkillSyncer {
 
 fn emit_skills_synced_signal(
     omachine: &OMachineClient,
+    signal_namespace: Option<&str>,
     synced_skills: usize,
     root_sha256: Option<&str>,
     error: Option<&str>,
 ) {
+    let Some(ns) = signal_namespace else {
+        return;
+    };
+    let signal_name = format!("{ns}.skills.synced");
     let client = omachine.clone();
     let payload = serde_json::json!({
         "synced_skills": synced_skills,
@@ -367,12 +390,8 @@ fn emit_skills_synced_signal(
         "error": error,
     });
     tokio::spawn(async move {
-        if let Err(err) = client
-            .signals()
-            .emit_simple(SIGNAL_SKILLS_SYNCED, payload)
-            .await
-        {
-            debug!(signal = SIGNAL_SKILLS_SYNCED, error = %err, "best-effort skill sync signal skipped");
+        if let Err(err) = client.signals().emit_simple(&signal_name, payload).await {
+            debug!(signal = %signal_name, error = %err, "best-effort skill sync signal skipped");
         }
     });
 }

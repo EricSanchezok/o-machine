@@ -17,8 +17,8 @@ use thiserror::Error;
 /// Default capability group short name exposed per mounted workspace.
 pub const DEFAULT_WORKSPACE_GROUP: &str = "ws";
 
-/// Reserved Control Plane namespace owned by this extension (`workspace.*`).
-pub const WORKSPACE_CONTROL_NAMESPACE: &str = "workspace";
+/// Default Control Plane namespace owned by a primary workspace instance (`workspace.*`).
+pub const DEFAULT_WORKSPACE_CONTROL_NAMESPACE: &str = "workspace";
 
 /// Capability name for foreground/background command execution.
 pub const TOOL_EXEC: &str = "exec";
@@ -496,6 +496,10 @@ pub struct WorkspaceConfig {
     /// When `true` (default), automatically kills running processes owned by a `Bot` upon
     /// `Signal::BotStatusChanged { status: BotStatus::Closed, .. }` (never on `Idle`).
     pub reap_on_bot_close: bool,
+    /// Optional Control Plane namespace served by this workspace node (e.g. `Some("workspace")`
+    /// or `Some("workspace-macbook")`). `None` runs as a capability-only node without registering
+    /// any Control Plane namespace.
+    pub control_namespace: Option<String>,
     /// Operational limits (`0` / `None` = unlimited by default).
     pub limits: WorkspaceLimits,
 }

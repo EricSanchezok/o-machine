@@ -139,24 +139,56 @@ pub fn is_valid_extension_id(id: &str) -> bool {
 #[inline]
 #[must_use]
 pub fn is_valid_control_namespace(namespace: &str) -> bool {
-    let bytes = namespace.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_CONTROL_NAMESPACE_LEN {
-        return false;
+    is_valid_secret_namespace(namespace) && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
+}
+
+/// Returns `true` when `interface` is a valid Control Plane service interface family identifier
+/// (`1..=30` lowercase ASCII `[a-z0-9-]`, starting with `[a-z]`, ending with `[a-z0-9]`, no `--`).
+///
+/// Unlike [`is_valid_control_namespace`], interface names are orthogonal to routing namespaces and
+/// describe protocol families such as `"workspace"`, `"browser"`, `"mcp"`, `"memory"`, or `"scheduler"`.
+#[inline]
+#[must_use]
+pub fn is_valid_control_interface(interface: &str) -> bool {
+    is_valid_secret_namespace(interface)
+}
+
+/// Resolves the canonical Control Plane namespace for an extension instance from its authenticated
+/// [`SourceId`] (`"ext:<id>"` -> `"<id>"`), applying an optional explicit override.
+///
+/// - When `override_ns` is supplied, validates syntax and non-reservedness via
+///   [`is_valid_control_namespace`], and for `"ext:<id>"` sources enforces single-source ownership
+///   (`ns == <id>` or `ns.starts_with("<id>-")`).
+/// - When `override_ns` is omitted, derives `"<id>"` from `"ext:<id>"` (enabling zero-config
+///   multi-instance deployments such as `ext:workspace-macbook` -> `"workspace-macbook"`), or
+///   validates and returns `default_ns` for non-`"ext:*"` full-peer sources.
+pub fn resolve_extension_control_namespace(
+    source_id: &SourceId,
+    override_ns: Option<&str>,
+    default_ns: &str,
+) -> Result<String, String> {
+    let ext_id = source_id.extension_id();
+    let candidate = match override_ns {
+        Some(explicit) => explicit.trim(),
+        None => match &ext_id {
+            Some(id) => return Ok(id.as_str().to_owned()),
+            None => default_ns.trim(),
+        },
+    };
+    if !is_valid_control_namespace(candidate) {
+        return Err(format!(
+            "invalid or reserved control namespace '{candidate}' (must be 1..=30 lowercase ASCII [a-z0-9-] without '--' or reserved kernel names)"
+        ));
     }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
+    if let Some(id) = ext_id {
+        let prefix = format!("{id}-");
+        if candidate != id.as_str() && !candidate.starts_with(&prefix) {
+            return Err(format!(
+                "control namespace '{candidate}' must equal '{id}' or start with '{prefix}' for source '{source_id}'"
+            ));
+        }
     }
-    let last = bytes[bytes.len() - 1];
-    if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
-        return false;
-    }
-    if namespace.contains("--") {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
+    Ok(candidate.to_owned())
 }
 
 /// Returns `true` when `action` is a valid Control Plane action suffix (`1..=64` ASCII

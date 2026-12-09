@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use kernel::oracle::{
     Context, FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle,
+    ReasoningEffort,
 };
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
@@ -22,6 +23,7 @@ use tokio::sync::Notify;
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedInfer {
     pub(crate) model: String,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) is_generate: bool,
     pub(crate) system: Vec<Part>,
     pub(crate) items: Vec<EventKind>,
@@ -206,6 +208,8 @@ pub(crate) struct ScriptedOracle {
     queues: Mutex<HashMap<String, VecDeque<ScriptedStep>>>,
     recorded: Mutex<Vec<RecordedInfer>>,
     max_context_tokens: AtomicUsize,
+    route_aliases: Mutex<Vec<String>>,
+    spec_overrides: Mutex<HashMap<String, Option<ModelSpec>>>,
 }
 
 impl Default for ScriptedOracle {
@@ -214,6 +218,8 @@ impl Default for ScriptedOracle {
             queues: Mutex::new(HashMap::new()),
             recorded: Mutex::new(Vec::new()),
             max_context_tokens: AtomicUsize::new(200_000),
+            route_aliases: Mutex::new(Vec::new()),
+            spec_overrides: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -234,6 +240,25 @@ impl ScriptedOracle {
         self.max_context_tokens.store(limit, Ordering::Release);
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn set_route_aliases(&self, aliases: impl IntoIterator<Item = impl Into<String>>) {
+        let mut sorted: Vec<String> = aliases.into_iter().map(Into::into).collect();
+        sorted.sort();
+        sorted.dedup();
+        *self
+            .route_aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sorted;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_model_override(&self, id: impl Into<String>, spec: Option<ModelSpec>) {
+        self.spec_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.into(), spec);
+    }
+
     pub(crate) fn recorded_requests(&self) -> Vec<RecordedInfer> {
         self.recorded
             .lock()
@@ -245,12 +270,21 @@ impl ScriptedOracle {
 #[async_trait]
 impl Oracle for ScriptedOracle {
     fn model(&self, name: &str) -> Option<ModelSpec> {
+        if let Some(overridden) = self
+            .spec_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+        {
+            return overridden.clone();
+        }
         Some(ModelSpec {
             id: name.to_owned(),
             vendor: "test-vendor".to_owned(),
             supported_mimes: vec!["image/*".to_owned(), "text/*".to_owned()],
             max_context_tokens: self.max_context_tokens.load(Ordering::Acquire),
             max_output_tokens: 16_384,
+            supports_reasoning: None,
         })
     }
 
@@ -264,8 +298,16 @@ impl Oracle for ScriptedOracle {
                 supported_mimes: vec!["image/*".to_owned(), "text/*".to_owned()],
                 max_context_tokens: limit,
                 max_output_tokens: 16_384,
+                supports_reasoning: None,
             })
             .collect()
+    }
+
+    fn route_aliases(&self) -> Vec<String> {
+        self.route_aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn infer(
@@ -281,6 +323,7 @@ impl Oracle for ScriptedOracle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(RecordedInfer {
                 model: req.model.to_owned(),
+                reasoning_effort: req.reasoning_effort,
                 is_generate,
                 system: req.context.system.clone(),
                 items: req.context.items.clone(),

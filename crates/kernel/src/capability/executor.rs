@@ -5,11 +5,11 @@
 //! Single-step concurrent capability batch executor (`execute_batch`) guaranteeing ordered
 //! `Resource` lease safety, sliding `Heartbeat` idle watchdogs, and strict 1:1 `call_id` pairing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::capability::{CapabilityCall, InterruptPolicy};
+use proto::capability::{CapabilityCall, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
 use proto::event::{EventKind, Part};
 use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
 use proto::policy::BotPolicy;
@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::run_with_idle_timeout;
-use crate::capability::offload::{ReadBlobCapability, offload_oversized_parts};
+use crate::capability::offload::offload_oversized_parts;
 use crate::capability::registry::{
     Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
 };
@@ -31,8 +31,8 @@ use crate::capability::validate::{
 use crate::clock::Clock;
 use crate::error::KernelError;
 use crate::hook::{
-    AfterCapabilityOutcome, BeforeCapabilityOutcome, HookRegistry, run_after_capability,
-    run_before_capability,
+    AfterCapabilityOutcome, BeforeCapabilityOutcome, HookRegistry, empty_bot_labels,
+    run_after_capability, run_before_capability,
 };
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
@@ -54,6 +54,7 @@ pub(crate) struct BatchDeps<'a> {
     pub(crate) clock: &'a Arc<dyn Clock>,
     pub(crate) metrics: &'a Arc<RuntimeMetrics>,
     pub(crate) bot_policy: Option<&'a BotPolicy>,
+    pub(crate) bot_labels: Option<&'a Arc<BTreeMap<String, String>>>,
     pub(crate) idle_timeout: Duration,
     pub(crate) max_inline_bytes: usize,
 }
@@ -63,8 +64,6 @@ pub(crate) struct BatchDeps<'a> {
 pub(crate) struct BatchOutcome {
     /// `(EventKind::CapabilityResult, interrupted)` pairs aligned 1:1 with input `calls`.
     pub(crate) results: Vec<(EventKind, bool)>,
-    /// `true` when every call in the batch returned an error or cancellation.
-    pub(crate) all_errored: bool,
 }
 
 /// Executes all `calls` concurrently while guaranteeing every `call_id` receives a paired
@@ -86,6 +85,9 @@ pub(crate) async fn execute_batch(
     let mut task_indices: HashMap<tokio::task::Id, usize> = HashMap::with_capacity(calls.len());
     let mut set = JoinSet::new();
     let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
+    let shared_labels = deps
+        .bot_labels
+        .map_or_else(|| Arc::clone(empty_bot_labels()), Arc::clone);
 
     for (idx, call) in calls.iter().enumerate() {
         let resolved = match prevalidate_call(deps.registry, call, caller, deps.bot_policy) {
@@ -107,7 +109,8 @@ pub(crate) async fn execute_batch(
         let call_name = call.name.clone();
         let args = call.args.clone();
         let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
-            .with_bot_policy(shared_policy.clone());
+            .with_bot_policy(shared_policy.clone())
+            .with_bot_labels(Arc::clone(&shared_labels));
 
         let abort_handle = set.spawn(async move {
             let outcome = execute_call(
@@ -150,16 +153,12 @@ pub(crate) async fn execute_batch(
     }
 
     let step_cancelled = cancel.is_cancelled();
-    let mut all_errored = true;
     let mut results = Vec::with_capacity(calls.len());
 
     for (idx, call) in calls.iter().enumerate() {
         let single = outcomes[idx]
             .take()
             .unwrap_or_else(|| cancelled_outcome(&call.name));
-        if !single.is_error {
-            all_errored = false;
-        }
         let interrupted = single.was_cancelled && step_cancelled;
         results.push((
             EventKind::CapabilityResult {
@@ -171,10 +170,7 @@ pub(crate) async fn execute_batch(
         ));
     }
 
-    BatchOutcome {
-        results,
-        all_errored,
-    }
+    BatchOutcome { results }
 }
 
 /// Runs the single pre-execution choke point: caller resolution (exposure + `BotPolicy`),
@@ -229,6 +225,7 @@ async fn execute_call(
             name: encoded_name.to_owned(),
             args,
         },
+        &ctx.bot_labels,
         &ctx.cancel,
         deps.telemetry.as_ref(),
         deps.clock.as_ref(),
@@ -244,6 +241,7 @@ async fn execute_call(
                 encoded_name,
                 parts,
                 is_error,
+                &ctx.bot_labels,
                 ctx.blobs.as_ref(),
                 &ctx.cancel,
             )
@@ -316,6 +314,7 @@ async fn await_capability_execution(
     ctx: InvokeContext,
 ) -> CallOutcome {
     let heartbeat = ctx.heartbeat.clone();
+    let bot_labels = Arc::clone(&ctx.bot_labels);
     let child_cancel = match policy {
         InterruptPolicy::Cancel => caller_cancel.child(),
         InterruptPolicy::Atomic | InterruptPolicy::Detach => CancelToken::new(),
@@ -355,6 +354,7 @@ async fn await_capability_execution(
                 encoded_name,
                 output.parts,
                 output.is_error,
+                &bot_labels,
                 blobs.as_ref(),
                 &caller_cancel,
             )
@@ -369,6 +369,7 @@ async fn await_capability_execution(
                 encoded_name,
                 vec![Part::text(format_kernel_error(encoded_name, &err))],
                 true,
+                &bot_labels,
                 blobs.as_ref(),
                 &caller_cancel,
             )
@@ -406,6 +407,7 @@ async fn finalize_call_outcome(
     encoded_name: &str,
     raw_parts: Vec<Part>,
     raw_is_error: bool,
+    bot_labels: &Arc<BTreeMap<String, String>>,
     blobs: &dyn BlobStore,
     cancel: &CancelToken,
 ) -> CallOutcome {
@@ -418,6 +420,7 @@ async fn finalize_call_outcome(
             parts: raw_parts,
             is_error: raw_is_error,
         },
+        bot_labels,
         cancel,
         deps.telemetry.as_ref(),
         deps.clock.as_ref(),
@@ -435,7 +438,10 @@ async fn finalize_call_outcome(
     };
 
     deps.metrics.record_capability_outcome(is_error);
-    let bounded = if encoded_name == ReadBlobCapability::NAME {
+    let bounded = if matches!(
+        encoded_name,
+        KERNEL_CAPABILITY_READ_BLOB | proto::capability::KERNEL_CAPABILITY_READ_SKILL
+    ) {
         parts
     } else {
         offload_oversized_parts(
@@ -481,10 +487,7 @@ fn cancelled_batch(calls: &[CapabilityCall]) -> BatchOutcome {
             )
         })
         .collect();
-    BatchOutcome {
-        results,
-        all_errored: true,
-    }
+    BatchOutcome { results }
 }
 
 fn detached_outcome(encoded_name: &str) -> CallOutcome {

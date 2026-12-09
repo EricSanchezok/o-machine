@@ -520,6 +520,7 @@ async fn verify_restart_recovery_and_tombstone_reset(client: &OMachineClient) ->
             .runtime()
             .models()
             .await?
+            .models
             .iter()
             .all(|m| m.vendor != "bootmock")
     );

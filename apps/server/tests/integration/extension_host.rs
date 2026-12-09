@@ -270,28 +270,23 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
     let admin = paired.client;
 
     let ext_data_dir = daemon.layout().extensions_dir().join("probe/data");
-    let probe_reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(SourceId::new("ext:probe")?, "extension"),
-        capability_groups: vec![CapabilityGroup {
-            name: "tools".to_owned(),
-            exposure: AgentExposure::Both,
-            claim: None,
-            instructions: None,
-            entries: vec![CapabilitySpec {
-                name: "ping".to_owned(),
-                description: "Returns pong".to_owned(),
-                params_schema: json!({"type": "object"}),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::default(),
-            }],
-        }],
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        signal_filter: None,
-        signal_specs: Vec::new(),
-        control_services: vec![proto::ControlServiceSpec::new("probe")],
-    };
+    let probe_reg =
+        ExtensionRegistration::new(Source::new(SourceId::new("ext:probe")?, "extension"))
+            .with_capability_groups(vec![CapabilityGroup {
+                name: "tools".to_owned(),
+                exposure: AgentExposure::Both,
+                claim: None,
+                instructions: None,
+                entries: vec![CapabilitySpec {
+                    name: "ping".to_owned(),
+                    description: "Returns pong".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::default(),
+                }],
+            }])
+            .with_control_services([proto::ControlServiceSpec::new("probe")]);
     let probe_connector = AutoExtConnector::spawn(ext_data_dir.clone(), probe_reg);
 
     // Upload and hot-install probe extension without restarting oms, plus verify C1 & namespace guards.
@@ -392,13 +387,38 @@ async fn verify_install_guards_and_install(
         .await?;
     assert_eq!(installed.extension.id.as_str(), "probe");
     assert!(!installed.replaced);
-    assert!(installed.extension.pid.is_some());
+    assert!(supervised_view(&installed.extension).2.is_some());
     assert!(
         admin.blobs().head(&blob2.id).await.is_err(),
         "temporary unpinned install blob must be deleted after successful install"
     );
 
     verify_namespace_install_conflicts(admin, scratch_root, daemon).await
+}
+
+#[cfg(unix)]
+fn supervised_view(
+    summary: &proto::ExtensionSummary,
+) -> (bool, ExtensionRuntimeState, Option<u32>, u64, &[String]) {
+    match &summary.management {
+        proto::ExtensionManagement::Supervised {
+            enabled,
+            state,
+            pid,
+            config_revision,
+            missing_config,
+            ..
+        } => (
+            *enabled,
+            *state,
+            *pid,
+            *config_revision,
+            missing_config.as_slice(),
+        ),
+        other @ proto::ExtensionManagement::External { .. } => {
+            panic!("expected Supervised management, got {other:?}")
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -489,7 +509,10 @@ async fn verify_ephemeral_token_scope_and_connection(
     let ext_client = OMachineClient::new(ClientConfig::new(ext_endpoint, ext_token))?;
     // AutoExtConnector connected WS /v1/extension during install using the minted ephemeral token.
     let detail = admin.extensions().get("probe").await?;
-    assert_eq!(detail.summary.state, ExtensionRuntimeState::Running);
+    assert_eq!(
+        supervised_view(&detail.summary).1,
+        ExtensionRuntimeState::Running
+    );
     assert!(detail.summary.connected);
     assert_eq!(detail.summary.epoch, Some(1));
     assert!(
@@ -552,7 +575,20 @@ async fn verify_ephemeral_token_scope_and_connection(
             .await
             .is_err()
     );
-    assert!(ext_client.extensions().list().await.is_err());
+    // Public read-only directory discovery (`ext.list` / `ext.get`) succeeds for extension tokens
+    // while redacting local daemon `stderr_tail`; mutating `ext.*` lifecycle ops remain forbidden.
+    let ext_seen = ext_client.extensions().list().await?;
+    assert!(
+        ext_seen.iter().any(|e| e.id.as_str() == "probe"),
+        "extension token must be able to discover peers via ext.list"
+    );
+    let ext_detail = ext_client.extensions().get("probe").await?;
+    assert!(
+        ext_detail.stderr_tail.is_empty(),
+        "ext.get must redact supervised daemon stderr_tail for extension tokens"
+    );
+    assert!(ext_client.extensions().disable("probe").await.is_err());
+    assert!(ext_client.extensions().reload("probe").await.is_err());
     assert!(
         ext_client
             .secrets()
@@ -572,8 +608,9 @@ async fn verify_lifecycle_and_wipe(
 ) -> TestResult {
     // Disable stops the process and IMMEDIATELY revokes the first ephemeral token.
     let disabled = admin.extensions().disable("probe").await?;
-    assert_eq!(disabled.state, ExtensionRuntimeState::Disabled);
-    assert!(!disabled.enabled);
+    let (dis_enabled, dis_state, _, _, _) = supervised_view(&disabled);
+    assert_eq!(dis_state, ExtensionRuntimeState::Disabled);
+    assert!(!dis_enabled);
 
     let stale_client = OMachineClient::new(ClientConfig::new(ext_endpoint, first_token))?;
     assert!(
@@ -583,11 +620,12 @@ async fn verify_lifecycle_and_wipe(
 
     // Enable restarts with a new PID & epoch; reload rotates PID & epoch again.
     let enabled = admin.extensions().enable("probe").await?;
-    assert!(enabled.enabled && enabled.connected && enabled.epoch == Some(2));
-    assert!(enabled.pid.is_some());
+    let (en_enabled, _, en_pid, _, _) = supervised_view(&enabled);
+    assert!(en_enabled && enabled.connected && enabled.epoch == Some(2));
+    assert!(en_pid.is_some());
     let reloaded = admin.extensions().reload("probe").await?;
     assert!(reloaded.connected && reloaded.epoch == Some(3));
-    assert!(reloaded.pid.is_some());
+    assert!(supervised_view(&reloaded).2.is_some());
 
     // Remove wipes bundle dir, ext:probe:* state, ext:probe:* slots, and secrets/probe.vault.
     let removed = admin.extensions().remove("probe").await?;
@@ -744,8 +782,8 @@ async fn verify_graceful_term_flush_and_revoke(
     let (v1_archive, v1_sha) =
         build_worker_bundle(&scratch.join("v1"), "worker", "0.1.0", true, v1_script)?;
     let inst1 = upload_and_install(admin, v1_archive, v1_sha, false).await?;
-    assert_eq!(inst1.extension.version, "0.1.0");
-    assert!(inst1.extension.pid.is_some());
+    assert_eq!(inst1.extension.version.as_deref(), Some("0.1.0"));
+    assert!(supervised_view(&inst1.extension).2.is_some());
     assert!(inst1.extension.connected);
 
     let ext_data = daemon.layout().extensions_dir().join("worker/data");
@@ -764,7 +802,10 @@ async fn verify_graceful_term_flush_and_revoke(
         .await?;
     fs::write(ext_data.join("flush_done.txt"), b"ok")?;
     let disabled = disable_task.await??;
-    assert_eq!(disabled.state, ExtensionRuntimeState::Disabled);
+    assert_eq!(
+        supervised_view(&disabled).1,
+        ExtensionRuntimeState::Disabled
+    );
     assert!(
         ext_client.state().get("graceful_flush").await.is_err(),
         "ephemeral token must be revoked immediately after process exit"
@@ -775,7 +816,8 @@ async fn verify_graceful_term_flush_and_revoke(
     );
 
     let reenabled = admin.extensions().enable("worker").await?;
-    assert!(reenabled.enabled && reenabled.pid.is_some());
+    let (reen_enabled, _, reen_pid, _, _) = supervised_view(&reenabled);
+    assert!(reen_enabled && reen_pid.is_some());
     Ok(())
 }
 
@@ -806,8 +848,9 @@ async fn verify_upgrade_rollback_and_pinned_blob(
         "expected rollback diagnostic with stderr tail, got: {msg}"
     );
     let after_rb = admin.extensions().get("worker").await?;
-    assert_eq!(after_rb.summary.version, "0.1.0");
-    assert!(after_rb.summary.enabled && after_rb.summary.pid.is_some());
+    assert_eq!(after_rb.summary.version.as_deref(), Some("0.1.0"));
+    let (rb_enabled, _, rb_pid, _, _) = supervised_view(&after_rb.summary);
+    assert!(rb_enabled && rb_pid.is_some());
     assert_no_temp_extension_dirs(daemon.layout().extensions_dir())?;
 
     // Healthy upgrade to zero-upcall v0.2.0 using a PINNED blob exercises ZERO_UPCALL_STABILITY_WAIT
@@ -851,8 +894,8 @@ async fn verify_upgrade_rollback_and_pinned_blob(
         })
         .await?;
     assert!(upgraded.replaced);
-    assert_eq!(upgraded.extension.version, "0.2.0");
-    assert!(upgraded.extension.pid.is_some());
+    assert_eq!(upgraded.extension.version.as_deref(), Some("0.2.0"));
+    assert!(supervised_view(&upgraded.extension).2.is_some());
     assert!(
         admin.blobs().head(&pinned_blob.id).await?.pinned,
         "pinned blob matching an extension archive must never be deleted by ext.install"
@@ -1210,12 +1253,10 @@ async fn declarative_extension_config_lifecycle_vault_hot_reload_and_wipe() -> T
         &token_file,
     )?;
     let installed = upload_and_install(&admin, archive1, sha1, false).await?;
-    assert_eq!(
-        installed.extension.state,
-        ExtensionRuntimeState::NeedsConfig
-    );
-    assert_eq!(installed.extension.pid, None);
-    assert_eq!(installed.extension.missing_config, vec!["api_key"]);
+    let (_, inst_state, inst_pid, _, inst_missing) = supervised_view(&installed.extension);
+    assert_eq!(inst_state, ExtensionRuntimeState::NeedsConfig);
+    assert_eq!(inst_pid, None);
+    assert_eq!(inst_missing, &["api_key"]);
     assert!(!token_file.exists());
 
     // 2. `ext.config.get` exposes redacted status, schema, and live `oracle_models`; `self_config` forbidden.
@@ -1247,9 +1288,10 @@ async fn declarative_extension_config_lifecycle_vault_hot_reload_and_wipe() -> T
     assert_eq!(patched1.applied, ConfigApplyAction::Started);
     assert_eq!(patched1.config.revision, 1);
     assert!(patched1.config.secrets["api_key"].is_set);
-    assert_eq!(patched1.extension.missing_config, [] as [String; 0]);
-    assert_eq!(patched1.extension.state, ExtensionRuntimeState::Running);
-    let pid1 = patched1.extension.pid.ok_or("expected spawned pid")?;
+    let (_, p1_state, p1_pid, _, p1_missing) = supervised_view(&patched1.extension);
+    assert_eq!(p1_missing, &[] as &[String]);
+    assert_eq!(p1_state, ExtensionRuntimeState::Running);
+    let pid1 = p1_pid.ok_or("expected spawned pid")?;
     assert!(daemon.layout().secrets_dir().join("ext.vault").is_file());
 
     assert_runtime_extensions_signal(&mut sig_sub).await;
@@ -1312,13 +1354,14 @@ async fn verify_hot_reload_and_provider_toggle(
         tokio::spawn(async move { admin.extensions().config_test("img").await })
     };
     let invoke = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
-    let Some(gateway::ExtensionEvent::Frame(proto::wire::ExtensionServerFrame::ControlInvoke {
-        call_id,
-        action,
-        ..
-    })) = invoke
-    else {
+    let Some(gateway::ExtensionEvent::Frame(frame)) = invoke else {
         return Err(format!("expected ControlInvoke for test_config, got {invoke:?}").into());
+    };
+    let proto::wire::ExtensionServerFrame::ControlInvoke {
+        call_id, action, ..
+    } = *frame
+    else {
+        return Err(format!("expected ControlInvoke for test_config, got {frame:?}").into());
     };
     assert_eq!(action, "test_config");
     ext_conn
@@ -1338,7 +1381,7 @@ async fn verify_hot_reload_and_provider_toggle(
         })
         .await?;
     assert_eq!(hot.applied, ConfigApplyAction::HotNotified);
-    assert_eq!(hot.extension.pid, Some(pid1));
+    assert_eq!(supervised_view(&hot.extension).2, Some(pid1));
     let push = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
     assert_eq!(
         push,
@@ -1356,8 +1399,9 @@ async fn verify_hot_reload_and_provider_toggle(
         })
         .await?;
     assert_eq!(step1.applied, ConfigApplyAction::StoppedForConfig);
-    assert_eq!(step1.extension.state, ExtensionRuntimeState::NeedsConfig);
-    assert_eq!(step1.extension.missing_config, vec!["base_url"]);
+    let (_, s1_state, _, _, s1_missing) = supervised_view(&step1.extension);
+    assert_eq!(s1_state, ExtensionRuntimeState::NeedsConfig);
+    assert_eq!(s1_missing, &["base_url"]);
     assert!(step1.config.secrets["api_key"].is_set);
 
     let _ = fs::remove_file(token_file);
@@ -1410,7 +1454,7 @@ async fn verify_upgrade_restart_and_wipe(
     let _upgraded = upload_and_install(admin, archive2, sha2, true).await?;
     let view_v2 = admin.extensions().config_get("img").await?;
     assert_eq!(view_v2.unknown_stored_keys, vec!["legacy_tag"]);
-    let pid_before_restart = admin.extensions().get("img").await?.summary.pid;
+    let pid_before_restart = supervised_view(&admin.extensions().get("img").await?.summary).2;
     let restarted = admin
         .extensions()
         .config_patch(&ExtensionConfigPatchRequest {
@@ -1420,7 +1464,7 @@ async fn verify_upgrade_restart_and_wipe(
         })
         .await?;
     assert_eq!(restarted.applied, ConfigApplyAction::Restarted);
-    assert_ne!(restarted.extension.pid, pid_before_restart);
+    assert_ne!(supervised_view(&restarted.extension).2, pid_before_restart);
     assert_eq!(restarted.config.unknown_stored_keys, [] as [String; 0]);
 
     // 9. Remove deterministically wipes host:ext_config:img AND ext.vault["config:img"].
@@ -1436,11 +1480,9 @@ async fn verify_upgrade_restart_and_wipe(
         token_file,
     )?;
     let reinstalled = upload_and_install(admin, archive3, sha3, false).await?;
-    assert_eq!(
-        reinstalled.extension.state,
-        ExtensionRuntimeState::NeedsConfig
-    );
-    assert_eq!(reinstalled.extension.config_revision, 0);
+    let (_, re_state, _, re_rev, _) = supervised_view(&reinstalled.extension);
+    assert_eq!(re_state, ExtensionRuntimeState::NeedsConfig);
+    assert_eq!(re_rev, 0);
     assert!(!admin.extensions().config_get("img").await?.secrets["api_key"].is_set);
     Ok(())
 }

@@ -33,9 +33,9 @@ use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_workspace::env::capture_sanitized_child_env;
 use om_ext_workspace::{
-    ExecRequest, MirrorProfile, ProcRequest, ProcessManager, ProcessManagerConfig, ProcessState,
-    PullBlobRequest, PushBlobRequest, SandboxMode, TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceControlClient as _, WorkspaceDir,
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, ExecRequest, MirrorProfile, ProcRequest, ProcessManager,
+    ProcessManagerConfig, ProcessState, PullBlobRequest, PushBlobRequest, SandboxMode,
+    TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL, WorkspaceConfig, WorkspaceControlClient, WorkspaceDir,
     WorkspaceError, WorkspaceKillRequest, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
     WorkspaceProcsRequest, pull_blob, push_blob,
 };
@@ -43,7 +43,7 @@ use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority, Source};
 use proto::signal::{SignalFilter, SignalTopic};
 use proto::skill::{SkillPutFile, SkillPutRequest};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{
     Actor, BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind,
 };
@@ -629,7 +629,7 @@ impl SidecarE2eHarness {
         sidecar_perms.upcalls.insert(UpcallKind::Signal);
         sidecar_perms
             .control_provide
-            .insert(WORKSPACE_CONTROL_NAMESPACE.to_owned());
+            .insert(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned());
         sidecar_perms.syscalls.insert(SyscallScope::Storage);
         kernel.gateway().set_memory_token(
             sidecar_token,
@@ -659,19 +659,15 @@ impl SidecarE2eHarness {
             sandbox_mode: SandboxMode::Auto,
             self_exe: None,
             reap_on_bot_close: true,
+            control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
             limits: test_limits(),
         })?);
 
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(sidecar_source.clone(), "extension"),
-            capability_groups: manager.capability_groups(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([SignalTopic::Bots])),
-            signal_specs: Vec::new(),
-            control_services: vec![proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)],
-        };
+        let registration =
+            ExtensionRegistration::new(Source::new(sidecar_source.clone(), "extension"))
+                .with_capability_groups(manager.capability_groups())
+                .with_signal_filter(SignalFilter::topics([SignalTopic::Bots]))
+                .with_control_services(manager.control_services());
         let ext_client = ExtensionClient::connect(sidecar_client, registration);
         let ext_shutdown = CancelToken::new();
         let ext_shutdown_bg = ext_shutdown.clone();
@@ -807,7 +803,8 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
 
     let h = SidecarE2eHarness::start(tmp.path(), oracle, bundle).await?;
 
-    let status = h.admin.workspace_status().await?;
+    let ws_ctrl = WorkspaceControlClient::default_namespace(&h.admin);
+    let status = ws_ctrl.status().await?;
     assert_eq!(status.mounts.len(), 2);
     assert_eq!(status.running_procs, 0);
 
@@ -816,11 +813,11 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-bot-a".to_owned(),
-            "Process CSV and start background server A".to_owned(),
-            None,
-            Some(vec![Part::text("Run the workspace pipeline now.")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "ws-bot-a",
+                "Process CSV and start background server A",
+            )
+            .with_parts(vec![Part::text("Run the workspace pipeline now.")]),
         )
         .await?;
     let events_a = h.wait_bot_idle(&bot_a.id).await?;
@@ -841,9 +838,8 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
 
     // Crucial invariant: Bot A transitioned to `BotStatus::Idle` (task finished) -> its background
     // process MUST remain alive and carry unforgeable `owner == Actor::Bot { id: bot_a.id, .. }`.
-    let procs_a = h
-        .admin
-        .workspace_procs(&WorkspaceProcsRequest {
+    let procs_a = ws_ctrl
+        .procs(&WorkspaceProcsRequest {
             group: Some("work_b".to_owned()),
             bot_id: Some(bot_a.id.clone()),
             state: None,
@@ -868,23 +864,20 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-bot-b".to_owned(),
-            "Start background server B".to_owned(),
-            None,
-            Some(vec![Part::text("Start server B.")]),
-            None,
+            proto::control::BotSpawnRequest::new("ws-bot-b", "Start background server B")
+                .with_parts(vec![Part::text("Start server B.")]),
         )
         .await?;
+    let ws_ctrl = WorkspaceControlClient::default_namespace(&h.admin);
     let _ = h.wait_bot_idle(&secondary_bot.id).await?;
-    assert_eq!(h.admin.workspace_status().await?.running_procs, 2);
+    assert_eq!(ws_ctrl.status().await?.running_procs, 2);
 
     // Archiving primary Bot via `close` (`BotStatus::Closed`) automatically reaps ONLY its running
     // process while keeping secondary Bot's running process intact.
     h.kernel.bots().close(primary_bot_id).await?;
     for _ in 0..400 {
-        let report = h
-            .admin
-            .workspace_procs(&WorkspaceProcsRequest {
+        let report = ws_ctrl
+            .procs(&WorkspaceProcsRequest {
                 group: Some("work_b".to_owned()),
                 bot_id: Some(primary_bot_id.clone()),
                 state: None,
@@ -900,9 +893,8 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let primary_after = h
-        .admin
-        .workspace_procs(&WorkspaceProcsRequest {
+    let primary_after = ws_ctrl
+        .procs(&WorkspaceProcsRequest {
             group: Some("work_b".to_owned()),
             bot_id: Some(primary_bot_id.clone()),
             state: None,
@@ -910,9 +902,8 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         .await?;
     assert_eq!(primary_after.procs[0].state, ProcessState::Killed);
 
-    let secondary_after = h
-        .admin
-        .workspace_procs(&WorkspaceProcsRequest {
+    let secondary_after = ws_ctrl
+        .procs(&WorkspaceProcsRequest {
             group: Some("work_b".to_owned()),
             bot_id: Some(secondary_bot.id.clone()),
             state: None,
@@ -922,9 +913,8 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
     assert_eq!(secondary_after.procs[0].state, ProcessState::Running);
 
     // Explicit `workspace.kill` by `bot_id` cleanly terminates secondary Bot's running process.
-    let kill_secondary = h
-        .admin
-        .workspace_kill(&WorkspaceKillRequest {
+    let kill_secondary = ws_ctrl
+        .kill(&WorkspaceKillRequest {
             group: Some("work_b".to_owned()),
             proc_id: None,
             bot_id: Some(secondary_bot.id.clone()),
@@ -932,7 +922,7 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         })
         .await?;
     assert_eq!(kill_secondary.killed.len(), 1);
-    assert_eq!(h.admin.workspace_status().await?.running_procs, 0);
+    assert_eq!(ws_ctrl.status().await?.running_procs, 0);
     Ok(())
 }
 
@@ -1178,7 +1168,7 @@ struct SkillNodeSpec<'a> {
     spool_dir: &'a std::path::Path,
     skills_dir: &'a std::path::Path,
     allow_skill_write: bool,
-    control_namespace: bool,
+    control_namespace: Option<String>,
 }
 
 #[cfg(unix)]
@@ -1196,25 +1186,17 @@ impl SkillWorkspaceNode {
             sandbox_mode: SandboxMode::None,
             self_exe: None,
             reap_on_bot_close: true,
+            control_namespace: spec.control_namespace,
             limits: test_limits(),
         })?);
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(spec.source_id.clone(), "extension"),
-            capability_groups: manager.capability_groups(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([
-                SignalTopic::Skills,
-                SignalTopic::Bots,
-            ])),
-            signal_specs: Vec::new(),
-            control_services: if spec.control_namespace {
-                vec![proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)]
-            } else {
-                Vec::new()
-            },
-        };
+        let registration =
+            ExtensionRegistration::new(Source::new(spec.source_id.clone(), "extension"))
+                .with_capability_groups(manager.capability_groups())
+                .with_signal_filter(SignalFilter::topics([
+                    SignalTopic::Skills,
+                    SignalTopic::Bots,
+                ]))
+                .with_control_services(manager.control_services());
         let ext_client = ExtensionClient::connect(client, registration);
         let shutdown = CancelToken::new();
         let shutdown_bg = shutdown.clone();
@@ -1293,11 +1275,7 @@ impl BotToolDriver {
             .bots()
             .spawn(
                 &BotSender::Agent(Caller::Foreground),
-                "skill-e2e-bot".to_owned(),
-                "Workspace skill E2E runner".to_owned(),
-                None,
-                None,
-                None,
+                proto::control::BotSpawnRequest::new("skill-e2e-bot", "Workspace skill E2E runner"),
             )
             .await?;
         Ok(Self {
@@ -1309,7 +1287,7 @@ impl BotToolDriver {
         })
     }
 
-    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+    async fn call_text(&self, cap_name: &str, args: Value) -> Result<String, Box<dyn Error>> {
         let seq = self
             .next_call
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1362,12 +1340,17 @@ impl BotToolDriver {
                         Part::Text { text } => Some(text.as_str()),
                         Part::Blob { .. } | Part::Data { .. } => None,
                     })
-                    .ok_or("expected JSON text response")?;
-                return Ok(serde_json::from_str(text)?);
+                    .ok_or("expected text response")?;
+                return Ok(text.to_owned());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         Err(format!("timed out waiting for Bot capability '{cap_name}'").into())
+    }
+
+    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+        let text = self.call_text(cap_name, args).await?;
+        Ok(serde_json::from_str(&text)?)
     }
 }
 
@@ -1431,7 +1414,7 @@ fn register_skill_e2e_tokens(kernel: &Kernel) -> Result<(SourceId, SourceId), Bo
     local_perms.syscalls.insert(SyscallScope::Skills);
     local_perms
         .control_provide
-        .insert(WORKSPACE_CONTROL_NAMESPACE.to_owned());
+        .insert(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned());
     kernel
         .gateway()
         .set_memory_token("tok_local_ws_skills", TokenPolicy::extension(local_perms))?;
@@ -1441,11 +1424,21 @@ fn register_skill_e2e_tokens(kernel: &Kernel) -> Result<(SourceId, SourceId), Bo
     let mut remote_perms = ExtensionPermissions::minimal(remote_ext_id);
     remote_perms.upcalls.insert(UpcallKind::Capability);
     remote_perms.upcalls.insert(UpcallKind::Signal);
+    remote_perms.upcalls.insert(UpcallKind::Control);
+    remote_perms.control_provide.insert("remote-ws".to_owned());
     remote_perms.syscalls.insert(SyscallScope::Storage);
     kernel.gateway().set_memory_token(
         "tok_remote_readonly_ws",
         TokenPolicy::extension(remote_perms),
     )?;
+    let cap_only_ext_id = ExtensionId::new("cap-only-ws")?;
+    let mut cap_only_perms = ExtensionPermissions::minimal(cap_only_ext_id);
+    cap_only_perms.upcalls.insert(UpcallKind::Capability);
+    cap_only_perms.upcalls.insert(UpcallKind::Signal);
+    cap_only_perms.syscalls.insert(SyscallScope::Storage);
+    kernel
+        .gateway()
+        .set_memory_token("tok_cap_only_ws", TokenPolicy::extension(cap_only_perms))?;
     Ok((local_ext_id.source_id(), remote_source))
 }
 
@@ -1476,6 +1469,16 @@ async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> 
     let remote_work = tmp.path().join("remote/work");
     let remote_skills = tmp.path().join("remote/skills");
 
+    let local_ns = proto::resolve_extension_control_namespace(
+        &local_source,
+        None,
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    )?;
+    let remote_ns = proto::resolve_extension_control_namespace(
+        &remote_source,
+        None,
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    )?;
     let local_node = SkillWorkspaceNode::start(
         &kernel,
         SkillNodeSpec {
@@ -1486,7 +1489,7 @@ async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> 
             spool_dir: &tmp.path().join("local/spools"),
             skills_dir: &local_skills,
             allow_skill_write: true,
-            control_namespace: true,
+            control_namespace: Some(local_ns),
         },
     )
     .await?;
@@ -1500,27 +1503,14 @@ async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> 
             spool_dir: &tmp.path().join("remote/spools"),
             skills_dir: &remote_skills,
             allow_skill_write: false,
-            control_namespace: false,
+            control_namespace: Some(remote_ns),
         },
     )
     .await?;
 
     local_node.wait_for_root(&initial_root).await?;
     remote_node.wait_for_root(&initial_root).await?;
-    for dir in [&local_skills, &remote_skills] {
-        let entries: Vec<String> = std::fs::read_dir(dir)?
-            .map(|e| Ok::<String, std::io::Error>(e?.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_, _>>()?;
-        assert_eq!(entries, vec!["pre-seeded"]);
-    }
-
-    let remote_entries: Vec<String> = remote_node.manager.capability_groups()[0]
-        .entries
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
-    assert!(!remote_entries.iter().any(|n| n == TOOL_INSTALL_SKILL));
-    assert!(!remote_entries.iter().any(|n| n == TOOL_DELETE_SKILL));
+    assert_initial_skill_nodes(&local_skills, &remote_skills, &remote_node)?;
 
     let admin = OMachineClient::new(ClientConfig::new(&endpoint, "tok_admin_skills_ws"))?;
     let bot = BotToolDriver::spawn(Arc::clone(&kernel), bundle, oracle).await?;
@@ -1535,6 +1525,18 @@ async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> 
     )
     .await?;
 
+    verify_multi_instance_workspace_control_plane(
+        &kernel,
+        &endpoint,
+        tmp.path(),
+        &admin,
+        &bot,
+        &remote_source,
+        &local_work,
+        &remote_work,
+    )
+    .await?;
+
     verify_remote_extension_skill_auto_sync(&kernel, &endpoint, &admin, &local_node, &remote_node)
         .await?;
 
@@ -1542,6 +1544,28 @@ async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> 
     remote_node.shutdown().await;
     server.shutdown();
     let _ = server_task.await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_initial_skill_nodes(
+    local_skills: &std::path::Path,
+    remote_skills: &std::path::Path,
+    remote_node: &SkillWorkspaceNode,
+) -> TestResult {
+    for dir in [local_skills, remote_skills] {
+        let entries: Vec<String> = std::fs::read_dir(dir)?
+            .map(|e| Ok::<String, std::io::Error>(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(entries, vec!["pre-seeded"]);
+    }
+    let remote_entries: Vec<String> = remote_node.manager.capability_groups()[0]
+        .entries
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    assert!(!remote_entries.iter().any(|n| n == TOOL_INSTALL_SKILL));
+    assert!(!remote_entries.iter().any(|n| n == TOOL_DELETE_SKILL));
     Ok(())
 }
 
@@ -1564,13 +1588,13 @@ async fn verify_workspace_skill_roundtrip(
 
     for cap in [&local_exec, &remote_exec] {
         let out = bot
-            .call_json(
+            .call_text(
                 cap,
                 json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/pre-seeded/scripts/greet.sh\" world" }),
             )
             .await?;
-        assert_eq!(out["exit_code"], 0);
-        assert_eq!(out["output"].as_str().map(str::trim), Some("GREET:world"));
+        assert!(out.starts_with("state=exited exit_code=0 "), "exec: {out}");
+        assert!(out.contains("\n--- output ---\nGREET:world"), "exec: {out}");
     }
 
     let authored = local_work.join("drafts/live-tool");
@@ -1595,23 +1619,29 @@ async fn verify_workspace_skill_roundtrip(
 
     // Immediate read-your-own-writes on local node (zero sleep).
     let local_v1 = bot
-        .call_json(
+        .call_text(
             &local_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
+    assert!(
+        local_v1.contains("\n--- output ---\nV1"),
+        "local_v1: {local_v1}"
+    );
 
     // Scoped remote extension (without `skills` syscall) receives `Signal::SkillsChanged` and syncs live.
     let v1_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v1_root).await?;
     let remote_v1 = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(remote_v1["output"].as_str().map(str::trim), Some("V1"));
+    assert!(
+        remote_v1.contains("\n--- output ---\nV1"),
+        "remote_v1: {remote_v1}"
+    );
 
     // Incremental edit: only 1 file uploaded, 1 reused.
     std::fs::write(authored.join("scripts/calc.sh"), "#!/bin/sh\necho V2\n")?;
@@ -1624,14 +1654,19 @@ async fn verify_workspace_skill_roundtrip(
     let v2_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v2_root).await?;
     let remote_v2 = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(remote_v2["output"].as_str().map(str::trim), Some("V2"));
+    assert!(
+        remote_v2.contains("\n--- output ---\nV2"),
+        "remote_v2: {remote_v2}"
+    );
 
-    let status = admin.workspace_status().await?;
+    let status = WorkspaceControlClient::default_namespace(admin)
+        .status()
+        .await?;
     assert_eq!(status.synced_skills, 2);
     assert_eq!(status.synced_root_sha256.as_deref(), Some(v2_root.as_str()));
     assert!(status.allow_skill_write);
@@ -1645,6 +1680,114 @@ async fn verify_workspace_skill_roundtrip(
     let final_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&final_root).await?;
     assert!(!remote_node.skills_dir.join("live-tool").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn verify_multi_instance_workspace_control_plane(
+    kernel: &Kernel,
+    endpoint: &str,
+    tmp_root: &std::path::Path,
+    admin: &OMachineClient,
+    bot: &BotToolDriver,
+    remote_source: &SourceId,
+    local_work: &std::path::Path,
+    remote_work: &std::path::Path,
+) -> TestResult {
+    // A capability-only node (`control_namespace: None`) connects without `UpcallKind::Control`.
+    let cap_only_node = SkillWorkspaceNode::start(
+        kernel,
+        SkillNodeSpec {
+            endpoint,
+            token: "tok_cap_only_ws",
+            source_id: SourceId::new("ext:cap-only-ws")?,
+            workdir: &tmp_root.join("cap_only/work"),
+            spool_dir: &tmp_root.join("cap_only/spools"),
+            skills_dir: &tmp_root.join("cap_only/skills"),
+            allow_skill_write: false,
+            control_namespace: None,
+        },
+    )
+    .await?;
+
+    // Both `workspace.*` and `remote-ws.*` coexist simultaneously in `control.list`, while
+    // `cap-only-ws` registers no Control Plane namespace.
+    let services = admin.runtime().controls().await?;
+    assert!(
+        services.iter().any(|s| s.namespace == "workspace"),
+        "primary workspace namespace must be registered in control.list"
+    );
+    assert!(
+        services.iter().any(|s| s.namespace == "remote-ws"),
+        "secondary remote-ws namespace must be registered in control.list"
+    );
+    assert!(
+        !services.iter().any(|s| s.namespace == "cap-only-ws"),
+        "capability-only node must not register a Control Plane namespace"
+    );
+
+    let local_ctrl = WorkspaceControlClient::default_namespace(admin);
+    let remote_ctrl = WorkspaceControlClient::new(admin, "remote-ws")?;
+    let local_status = local_ctrl.status().await?;
+    let remote_status = remote_ctrl.status().await?;
+    assert_eq!(
+        local_status.mounts[0].root,
+        local_work.canonicalize()?.display().to_string()
+    );
+    assert!(local_status.allow_skill_write);
+    assert_eq!(
+        remote_status.mounts[0].root,
+        remote_work.canonicalize()?.display().to_string()
+    );
+    assert!(!remote_status.allow_skill_write);
+
+    // Background process started on `remote-ws` is isolated from `workspace.*` and killed via `remote-ws.kill`.
+    let remote_exec = encode_remote_capability_name(remote_source, "ws", "exec");
+    let spawned = bot
+        .call_text(
+            &remote_exec,
+            json!({ "cmd": "sleep 60", "background": true }),
+        )
+        .await?;
+    let proc_id = spawned
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
+        .ok_or("missing remote proc_id")?
+        .to_owned();
+
+    let local_procs = local_ctrl.procs(&WorkspaceProcsRequest::default()).await?;
+    assert!(
+        !local_procs
+            .procs
+            .iter()
+            .any(|p| p.proc_id == proc_id && p.state == ProcessState::Running),
+        "primary workspace node must not report remote-ws running process"
+    );
+    let remote_procs = remote_ctrl.procs(&WorkspaceProcsRequest::default()).await?;
+    assert!(
+        remote_procs
+            .procs
+            .iter()
+            .any(|p| p.proc_id == proc_id && p.state == ProcessState::Running),
+        "remote-ws node must report its own running process"
+    );
+
+    let killed = remote_ctrl
+        .kill(&WorkspaceKillRequest {
+            group: Some("ws".to_owned()),
+            proc_id: Some(proc_id.clone()),
+            bot_id: None,
+            all: false,
+        })
+        .await?;
+    assert_eq!(killed.killed, vec![proc_id]);
+    assert_eq!(remote_ctrl.status().await?.running_procs, 0);
+
+    cap_only_node.shutdown().await;
     Ok(())
 }
 
@@ -1875,11 +2018,11 @@ async fn pull_blob_returns_path_violation_before_network_and_maps_missing_blob_t
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-err-bot".to_owned(),
-            "Verify workspace semantic error codes".to_owned(),
-            None,
-            Some(vec![Part::text("check errors")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "ws-err-bot",
+                "Verify workspace semantic error codes",
+            )
+            .with_parts(vec![Part::text("check errors")]),
         )
         .await?;
     let _ = h.wait_bot_idle(&bot.id).await?;
@@ -1993,19 +2136,18 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         sandbox_mode: SandboxMode::None,
         self_exe: None,
         reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
         limits: test_limits(),
     })?);
 
-    let registration = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(ext_source.clone(), "extension"),
-        capability_groups: manager.capability_groups(),
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        signal_filter: Some(SignalFilter::topics([SignalTopic::Bots])),
-        signal_specs: WorkspaceManager::signal_specs(),
-        control_services: WorkspaceManager::control_services(),
-    };
+    let registration = ExtensionRegistration::new(Source::new(ext_source.clone(), "extension"))
+        .with_name("Workspace Sandbox")
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_platform(proto::current_platform_target())
+        .with_capability_groups(manager.capability_groups())
+        .with_signal_filter(SignalFilter::topics([SignalTopic::Bots]))
+        .with_signal_specs(manager.signal_specs())
+        .with_control_services(manager.control_services());
     let ext_client = ExtensionClient::connect(ext_omachine, registration);
     manager.set_extension_sender(ext_client.sender());
     let ext_shutdown = CancelToken::new();
@@ -2036,8 +2178,12 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     let services = admin.runtime().controls().await?;
     let ws_svc = services
         .iter()
-        .find(|s| s.namespace == WORKSPACE_CONTROL_NAMESPACE)
+        .find(|s| s.namespace == DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
         .ok_or("workspace control service missing")?;
+    assert_eq!(
+        ws_svc.interface.as_deref(),
+        Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
+    );
     assert_eq!(ws_svc.actions.len(), 10);
     assert!(
         ws_svc
@@ -2056,17 +2202,19 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         );
     }
 
+    let ws = WorkspaceControlClient::default_namespace(&admin);
+
     // 2. Enriched status (probe + limits) and test_config probe.
-    let status = admin.workspace_status().await?;
+    let status = ws.status().await?;
     assert_eq!(status.mounts.len(), 1);
     let probe = status.mounts[0]
         .probe
         .as_ref()
         .ok_or("workspace.status missing mount probe")?;
     assert!(probe.manifests.iter().any(|m| m == "Cargo.toml"));
-    assert!(!probe.shell.is_empty());
+    assert_ne!(probe.shell, "");
 
-    let health = admin.workspace_test_config().await?;
+    let health = ws.test_config().await?;
     assert!(
         health.ok,
         "workspace.test_config failed: {}",
@@ -2082,8 +2230,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     let driver = BotToolDriver::spawn(Arc::clone(&kernel), bundle.clone(), oracle).await?;
     let exec_cap = encode_remote_capability_name(&ext_source, "ws", "exec");
     let proc_cap = encode_remote_capability_name(&ext_source, "ws", "proc");
-    let exec_json = driver
-        .call_json(
+    let exec_text = driver
+        .call_text(
             &exec_cap,
             json!({
                 "cmd": "echo READY; while IFS= read -r line; do echo ECHO:$line; done; echo BYE",
@@ -2091,17 +2239,21 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
             }),
         )
         .await?;
-    let proc_id = exec_json["proc_id"]
-        .as_str()
-        .ok_or("missing proc_id")?
+    let proc_id = exec_text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
+        .ok_or_else(|| format!("missing proc_id in exec output: {exec_text:?}"))?
         .to_owned();
 
     // Wait for READY via non-destructive workspace.proc.logs (offset=0, wait_ms=1000).
     let mut logs_cursor = 0_u64;
     let mut seen_ready = false;
     for _ in 0..20 {
-        let chunk = admin
-            .workspace_proc_logs(&WorkspaceProcLogsRequest {
+        let chunk = ws
+            .proc_logs(&WorkspaceProcLogsRequest {
                 group: None,
                 proc_id: proc_id.clone(),
                 offset: Some(logs_cursor),
@@ -2119,8 +2271,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     assert!(seen_ready, "workspace.proc.logs should stream READY output");
 
     // Send operator stdin via workspace.proc.input and verify echoed output streams cleanly.
-    let input_receipt = admin
-        .workspace_proc_input(&WorkspaceProcInputRequest {
+    let input_receipt = ws
+        .proc_input(&WorkspaceProcInputRequest {
             group: None,
             proc_id: proc_id.clone(),
             input: Some("hello-client\n".to_owned()),
@@ -2132,8 +2284,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
 
     let mut streamed = String::new();
     for _ in 0..20 {
-        let chunk = admin
-            .workspace_proc_logs(&WorkspaceProcLogsRequest {
+        let chunk = ws
+            .proc_logs(&WorkspaceProcLogsRequest {
                 group: None,
                 proc_id: proc_id.clone(),
                 offset: Some(logs_cursor),
@@ -2154,8 +2306,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     );
 
     // Inspect via workspace.proc.get and verify inline tail_preview + full command.
-    let detail = admin
-        .workspace_proc_get(&WorkspaceProcGetRequest {
+    let detail = ws
+        .proc_get(&WorkspaceProcGetRequest {
             group: None,
             proc_id: proc_id.clone(),
             tail_bytes: Some(4096),
@@ -2166,34 +2318,31 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     assert!(detail.tail_preview.contains("ECHO:hello-client"));
 
     // Verify Bot's own incremental `proc(id)` cursor was NEVER consumed by operator logs/get calls!
-    let bot_proc_json = driver
-        .call_json(&proc_cap, json!({ "id": proc_id }))
+    let bot_proc_text = driver
+        .call_text(&proc_cap, json!({ "id": proc_id }))
         .await?;
     assert!(
-        bot_proc_json["output"]
-            .as_str()
-            .unwrap_or("")
-            .contains("ECHO:hello-client"),
-        "operator readonly log reads must never steal unread bytes from Bot proc(): {bot_proc_json}"
+        bot_proc_text.contains("ECHO:hello-client"),
+        "operator readonly log reads must never steal unread bytes from Bot proc(): {bot_proc_text}"
     );
 
     // Filter workspace.procs by state=exited vs state=running.
-    let exited_list = admin
-        .workspace_procs(&WorkspaceProcsRequest {
+    let exited_list = ws
+        .procs(&WorkspaceProcsRequest {
             group: None,
             bot_id: Some(driver.bot_id.clone()),
             state: Some(ProcessState::Exited),
         })
         .await?;
     assert_eq!(exited_list.procs.len(), 1);
-    let running_list = admin
-        .workspace_procs(&WorkspaceProcsRequest {
+    let running_list = ws
+        .procs(&WorkspaceProcsRequest {
             group: None,
             bot_id: None,
             state: Some(ProcessState::Running),
         })
         .await?;
-    assert!(running_list.procs.is_empty());
+    assert_eq!(running_list.procs.len(), 0);
 
     // Confirm both custom signals arrived on SignalBus.
     let mut saw_started = false;
@@ -2219,8 +2368,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     assert!(saw_exited, "expected workspace.proc.exited custom signal");
 
     // 4. Read-only filesystem Control Plane APIs: fs.list, fs.read (text + binary), fs.export_blob.
-    let ls = admin
-        .workspace_fs_list(&WorkspaceFsListRequest {
+    let ls = ws
+        .fs_list(&WorkspaceFsListRequest {
             group: None,
             path: None,
             recursive: true,
@@ -2231,8 +2380,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         .await?;
     assert!(ls.entries.iter().any(|e| e.path == "docs/report.md"));
 
-    let read_txt = admin
-        .workspace_fs_read(&WorkspaceFsReadRequest {
+    let read_txt = ws
+        .fs_read(&WorkspaceFsReadRequest {
             group: None,
             path: "docs/report.md".to_owned(),
             offset_bytes: 0,
@@ -2245,8 +2394,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         Some("line-1\nline-2\nline-3\n")
     );
 
-    let read_bin = admin
-        .workspace_fs_read(&WorkspaceFsReadRequest {
+    let read_bin = ws
+        .fs_read(&WorkspaceFsReadRequest {
             group: None,
             path: "chart.png".to_owned(),
             offset_bytes: 0,
@@ -2256,8 +2405,8 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     assert!(read_bin.is_binary);
     assert!(read_bin.content.is_none());
 
-    let exported = admin
-        .workspace_fs_export_blob(&WorkspaceFsExportBlobRequest {
+    let exported = ws
+        .fs_export_blob(&WorkspaceFsExportBlobRequest {
             group: None,
             path: "chart.png".to_owned(),
             mime: None,
@@ -2283,7 +2432,7 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
         .insert(CONFIG_KEY_DEFAULT_YIELD_MS.to_owned(), json!(9_500));
     manager.on_config_changed(Arc::new(cfg_snap)).await;
 
-    let status_after = admin.workspace_status().await?;
+    let status_after = ws.status().await?;
     assert_eq!(status_after.config_revision, 4);
     assert!(!status_after.allow_skill_write);
     assert_eq!(status_after.limits.default_yield_ms, 9_500);

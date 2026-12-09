@@ -7,14 +7,14 @@
 //! extension session disconnect), model allowlist enforcement, and host-owned rate/budget guardrails.
 
 use proto::event::{EventKind, Part};
-use proto::{Map, Value};
+use proto::{Map, ReasoningEffort, Value};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
-use crate::oracle::GenerateRequest;
+use crate::oracle::{GenerateRequest, validate_model_and_effort};
 
 struct ParsedInferenceArgs {
     model: String,
@@ -22,7 +22,7 @@ struct ParsedInferenceArgs {
     user_parts: Vec<Part>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
     extra: Option<Map<String, Value>>,
 }
 
@@ -40,6 +40,7 @@ pub(super) async fn dispatch(
     let cfg = gw.live_config.snapshot();
     let utility_model = cfg.resolved_utility_model();
     let mut parsed = parse_inference_args(payload, utility_model)?;
+    validate_model_and_effort(gw.oracle.as_ref(), &parsed.model, parsed.reasoning_effort)?;
 
     let actor = policy.to_actor();
     let caller = actor.label();
@@ -81,7 +82,7 @@ pub(super) async fn dispatch(
         }],
         temperature: parsed.temperature,
         max_tokens: parsed.max_tokens,
-        reasoning_effort: parsed.reasoning_effort.as_deref(),
+        reasoning_effort: parsed.reasoning_effort,
         extra: parsed.extra.as_ref(),
     };
 
@@ -227,10 +228,14 @@ fn parse_inference_args(payload: &Value, default_model: &str) -> Result<ParsedIn
         .get("max_tokens")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    let reasoning_effort = payload
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let reasoning_effort = match payload.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+            })?,
+        ),
+    };
     let extra = match payload.get("extra") {
         Some(v) => Some(
             serde_json::from_value::<Map<String, Value>>(v.clone())

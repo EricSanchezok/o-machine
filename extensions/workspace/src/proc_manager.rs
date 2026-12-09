@@ -30,9 +30,9 @@ use tracing::{debug, info, warn};
 
 use crate::contract::{
     DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_PROC_LOGS_TAIL_BYTES, MAX_CLIENT_READ_BYTES,
-    MAX_PROC_LOGS_WAIT_MS, ProcessCounts, ProcessState, ProcessSummary, Result, SIGNAL_PROC_EXITED,
-    SIGNAL_PROC_STARTED, SandboxMode, WorkspaceError, WorkspaceLimits, WorkspaceProcDetail,
-    WorkspaceProcInputResponse, WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
+    MAX_PROC_LOGS_WAIT_MS, ProcessCounts, ProcessState, ProcessSummary, Result, SandboxMode,
+    WorkspaceError, WorkspaceLimits, WorkspaceProcDetail, WorkspaceProcInputResponse,
+    WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::{
@@ -321,6 +321,7 @@ pub struct ProcessManager {
     self_exe: Option<PathBuf>,
     policy: RwLock<ProcessRuntimePolicy>,
     signal_client: Option<OMachineClient>,
+    signal_namespace: Option<String>,
     next_seq: AtomicU64,
     procs: Mutex<HashMap<String, Arc<ProcessEntry>>>,
 }
@@ -354,16 +355,22 @@ impl ProcessManager {
                 limits: config.limits,
             }),
             signal_client: None,
+            signal_namespace: None,
             next_seq: AtomicU64::new(0),
             procs: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Attaches an authenticated [`OMachineClient`] for best-effort `workspace.proc.*` Signal Bus
-    /// broadcasts on process spawn and exit.
+    /// Attaches an authenticated [`OMachineClient`] and signal namespace (e.g. `"workspace"` or
+    /// `"workspace-macbook"`) for best-effort `<ns>.proc.*` Signal Bus broadcasts.
     #[must_use]
-    pub fn with_signal_client(mut self, client: Option<OMachineClient>) -> Self {
+    pub fn with_signal_client(
+        mut self,
+        client: Option<OMachineClient>,
+        namespace: Option<String>,
+    ) -> Self {
         self.signal_client = client;
+        self.signal_namespace = namespace;
         self
     }
 
@@ -855,7 +862,12 @@ impl ProcessManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(proc_id.clone(), Arc::clone(&entry));
 
-        emit_proc_started_signal(self.signal_client.as_ref(), &entry, req.background);
+        emit_proc_started_signal(
+            self.signal_client.as_ref(),
+            self.signal_namespace.as_deref(),
+            &entry,
+            req.background,
+        );
 
         tokio::spawn(run_child_supervisor(
             Arc::clone(&entry),
@@ -865,6 +877,7 @@ impl ProcessManager {
             stderr_task,
             kill_rx,
             self.signal_client.clone(),
+            self.signal_namespace.clone(),
             SupervisorConfig {
                 pipe_drain_grace: Duration::from_millis(policy.limits.pipe_drain_grace_ms),
                 kill_grace: Duration::from_millis(policy.limits.kill_grace_ms),
@@ -1110,12 +1123,16 @@ fn build_running_exec_response(
 
 fn emit_proc_started_signal(
     client: Option<&OMachineClient>,
+    namespace: Option<&str>,
     entry: &ProcessEntry,
     background: bool,
 ) {
+    let Some(ns) = namespace else {
+        return;
+    };
     emit_workspace_signal(
         client,
-        SIGNAL_PROC_STARTED,
+        format!("{ns}.proc.started"),
         json!({
             "group": entry.group,
             "proc_id": entry.proc_id,
@@ -1149,6 +1166,7 @@ async fn run_child_supervisor(
     stderr_task: Option<JoinHandle<()>>,
     mut kill_rx: oneshot::Receiver<()>,
     signal_client: Option<OMachineClient>,
+    signal_namespace: Option<String>,
     cfg: SupervisorConfig,
 ) {
     let lifetime_deadline = cfg.max_lifetime.map(|d| tokio::time::Instant::now() + d);
@@ -1213,23 +1231,25 @@ async fn run_child_supervisor(
     entry.spool.notifier().notify_waiters();
 
     let (total_output_bytes, dropped_bytes) = entry.spool.byte_counters();
-    emit_workspace_signal(
-        signal_client.as_ref(),
-        SIGNAL_PROC_EXITED,
-        json!({
-            "group": entry.group,
-            "proc_id": entry.proc_id,
-            "owner": entry.owner,
-            "state": final_state,
-            "exit_code": diag.exit_code,
-            "signal": diag.signal,
-            "oom_killed": diag.oom_killed,
-            "elapsed_ms": entry.elapsed_ms(),
-            "total_output_bytes": total_output_bytes,
-            "dropped_bytes": dropped_bytes,
-            "finished_at_ms": finished_at_ms,
-        }),
-    );
+    if let Some(ns) = signal_namespace.as_deref() {
+        emit_workspace_signal(
+            signal_client.as_ref(),
+            format!("{ns}.proc.exited"),
+            json!({
+                "group": entry.group,
+                "proc_id": entry.proc_id,
+                "owner": entry.owner,
+                "state": final_state,
+                "exit_code": diag.exit_code,
+                "signal": diag.signal,
+                "oom_killed": diag.oom_killed,
+                "elapsed_ms": entry.elapsed_ms(),
+                "total_output_bytes": total_output_bytes,
+                "dropped_bytes": dropped_bytes,
+                "finished_at_ms": finished_at_ms,
+            }),
+        );
+    }
 
     info!(
         group = %entry.group,
@@ -1353,15 +1373,15 @@ async fn wait_for_offset_or_exit(
 
 fn emit_workspace_signal(
     client: Option<&OMachineClient>,
-    name: &'static str,
+    name: String,
     payload: serde_json::Value,
 ) {
     let Some(client) = client.cloned() else {
         return;
     };
     tokio::spawn(async move {
-        if let Err(err) = client.signals().emit_simple(name, payload).await {
-            debug!(signal = name, error = %err, "best-effort workspace signal emit skipped");
+        if let Err(err) = client.signals().emit_simple(&name, payload).await {
+            debug!(signal = %name, error = %err, "best-effort workspace signal emit skipped");
         }
     });
 }

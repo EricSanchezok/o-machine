@@ -16,4 +16,61 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "skill", "control"]
 control_provide = ["mcp"]
+signal_emit = ["mcp"]
 syscalls = ["storage", "secrets"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "mcp.test_config"
+
+[[config.fields]]
+key = "default_pin_policy"
+type = "enum"
+title = "Default Pin Policy"
+description = "Default anti-rug-pull manifest pinning policy applied when adding servers without an explicit override"
+options = ["warn", "strict", "off"]
+default = "warn"
+
+[[config.fields]]
+key = "default_mount_skills"
+type = "boolean"
+title = "Default Mount Skills"
+description = "Whether newly configured MCP servers automatically mount SEP-2640 remote skills by default"
+default = true
+
+[[config.fields]]
+key = "default_request_timeout_secs"
+type = "integer"
+title = "Default Tool Request Timeout (Seconds)"
+description = "Fallback hard ceiling for MCP tool invocations when a server spec omits request_timeout_secs (0 = sliding heartbeats only)"
+min = 0
+max = 86400
+default = 0
+
+[[config.fields]]
+key = "handshake_timeout_secs"
+type = "integer"
+title = "Handshake Timeout (Seconds)"
+description = "Timeout for initial MCP stdio or Streamable HTTP initialize handshake"
+min = 5
+max = 300
+default = 20
+
+[[config.fields]]
+key = "circuit_breaker_threshold"
+type = "integer"
+title = "Circuit Breaker Threshold"
+description = "Consecutive failed connection attempts before opening the circuit breaker and unmounting tools"
+min = 1
+max = 50
+default = 5
+
+[[config.fields]]
+key = "max_stderr_lines"
+type = "integer"
+title = "Max stderr Lines"
+description = "Maximum rolling stdio child stderr lines retained per server for diagnostics"
+min = 16
+max = 500
+default = 64

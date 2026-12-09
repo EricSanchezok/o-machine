@@ -76,6 +76,7 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
         name: "get_weather".to_owned(),
         description: "Look up weather".to_owned(),
         params_schema: json!({"type":"object","properties":{"city":{"type":"string"}}}),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }];
@@ -91,7 +92,7 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
                 capabilities: &caps,
                 temperature: Some(0.2),
                 max_tokens: Some(512),
-                reasoning_effort: Some("high"),
+                reasoning_effort: Some(proto::ReasoningEffort::High),
                 extra: None,
             },
             &blobs,
@@ -461,5 +462,53 @@ async fn openai_chat_records_args_parse_error_and_replays_empty_object() -> Test
         .ok_or("missing replayed tool_calls")?;
     assert_eq!(replay_calls[0]["function"]["arguments"], "{}");
     assert_eq!(replay_calls[1]["function"]["arguments"], "{}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_chat_reasoning_effort_off_omits_field_and_max_maps_to_high() -> TestResult {
+    let sse = MockResponse::sse(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+    let server = MockServer::start(vec![sse.clone(), sse]).await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(WireProtocol::OpenAiChat, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("ping")],
+        }],
+    };
+
+    for effort in [proto::ReasoningEffort::Off, proto::ReasoningEffort::Max] {
+        let _ = router
+            .infer(
+                InferRequest {
+                    model: "openai/gpt-5.6",
+                    context: &ctx,
+                    capabilities: &[],
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: Some(effort),
+                    extra: None,
+                },
+                &blobs,
+                &cancel,
+                &|_| {},
+            )
+            .await?;
+    }
+
+    let recorded = server.recorded();
+    assert!(recorded[0].json_body()?.get("reasoning_effort").is_none());
+    assert_eq!(recorded[1].json_body()?["reasoning_effort"], "high");
     Ok(())
 }

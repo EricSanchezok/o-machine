@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::theme::{ColorMode, print_json, terminal_width};
 use proto::{BlobId, BotId};
-use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 
 use crate::cli::ui::{
@@ -20,13 +19,14 @@ use crate::cli::ui::{
     render_workspace_kill, render_workspace_proc_detail, render_workspace_proc_input,
     render_workspace_procs, render_workspace_status,
 };
-use crate::client::WorkspaceControlClient as _;
+use crate::client::WorkspaceControlClient;
 use crate::contract::{
-    ProcessState, Result, WorkspaceError, WorkspaceFsExportBlobRequest, WorkspaceFsListRequest,
-    WorkspaceFsReadRequest, WorkspaceKillRequest, WorkspaceProcGetRequest,
-    WorkspaceProcInputRequest, WorkspaceProcLogsRequest, WorkspaceProcsRequest,
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, ProcessState, Result, WorkspaceError,
+    WorkspaceFsExportBlobRequest, WorkspaceFsListRequest, WorkspaceFsReadRequest,
+    WorkspaceKillRequest, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
+    WorkspaceProcLogsRequest, WorkspaceProcsRequest,
 };
-use crate::env::{detect_color_mode, is_json_env_set};
+use crate::env::{OMACHINE_WORKSPACE_CONTROL_NAMESPACE, detect_color_mode, is_json_env_set};
 
 const FOLLOW_POLL_WAIT_MS: u64 = 5_000;
 
@@ -41,6 +41,14 @@ pub struct WorkspaceCli {
     /// Server connection & output flags injected by `om workspace ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
+    /// Target workspace Control Plane namespace (e.g. `workspace`, `workspace-macbook`).
+    #[arg(
+        long,
+        global = true,
+        env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE,
+        default_value = DEFAULT_WORKSPACE_CONTROL_NAMESPACE
+    )]
+    pub namespace: String,
     /// Workspace operation to execute.
     #[command(subcommand)]
     pub command: WorkspaceCommand,
@@ -242,23 +250,29 @@ pub async fn dispatch(cli: WorkspaceCli) -> Result<()> {
         .target
         .build_client()
         .map_err(WorkspaceError::Transport)?;
+    let workspace = WorkspaceControlClient::new(&client, &cli.namespace)
+        .map_err(|err| WorkspaceError::InvalidArgument(err.to_string()))?;
 
     match cli.command {
-        WorkspaceCommand::Status => run_status(&client, json_mode, color).await,
-        WorkspaceCommand::Procs(args) => run_procs(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Proc(args) => run_proc_detail(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Logs(args) => run_logs(&client, &args, json_mode).await,
-        WorkspaceCommand::Input(args) => run_input(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Kill(args) => run_kill(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Ls(args) => run_ls(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Read(args) => run_read(&client, &args, json_mode, color).await,
-        WorkspaceCommand::Export(args) => run_export(&client, &args, json_mode, color).await,
+        WorkspaceCommand::Status => run_status(&workspace, json_mode, color).await,
+        WorkspaceCommand::Procs(args) => run_procs(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Proc(args) => run_proc_detail(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Logs(args) => run_logs(&workspace, &args, json_mode).await,
+        WorkspaceCommand::Input(args) => run_input(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Kill(args) => run_kill(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Ls(args) => run_ls(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Read(args) => run_read(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Export(args) => run_export(&workspace, &args, json_mode, color).await,
     }
 }
 
-async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let report = client
-        .workspace_status()
+async fn run_status(
+    workspace: &WorkspaceControlClient<'_>,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let report = workspace
+        .status()
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -273,7 +287,7 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
 }
 
 async fn run_procs(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &ProcsArgs,
     json_mode: bool,
     color: ColorMode,
@@ -284,8 +298,8 @@ async fn run_procs(
         bot_id,
         state: args.state.map(Into::into),
     };
-    let report = client
-        .workspace_procs(&req)
+    let report = workspace
+        .procs(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -300,7 +314,7 @@ async fn run_procs(
 }
 
 async fn run_proc_detail(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &ProcDetailArgs,
     json_mode: bool,
     color: ColorMode,
@@ -310,8 +324,8 @@ async fn run_proc_detail(
         proc_id: args.proc_id.clone(),
         tail_bytes: args.tail,
     };
-    let detail = client
-        .workspace_proc_get(&req)
+    let detail = workspace
+        .proc_get(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -325,7 +339,11 @@ async fn run_proc_detail(
     Ok(())
 }
 
-async fn run_logs(client: &OMachineClient, args: &LogsArgs, json_mode: bool) -> Result<()> {
+async fn run_logs(
+    workspace: &WorkspaceControlClient<'_>,
+    args: &LogsArgs,
+    json_mode: bool,
+) -> Result<()> {
     let initial_req = WorkspaceProcLogsRequest {
         group: args.group.clone(),
         proc_id: args.proc_id.clone(),
@@ -334,8 +352,8 @@ async fn run_logs(client: &OMachineClient, args: &LogsArgs, json_mode: bool) -> 
         max_bytes: args.max_bytes,
         wait_ms: None,
     };
-    let first = client
-        .workspace_proc_logs(&initial_req)
+    let first = workspace
+        .proc_logs(&initial_req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
 
@@ -368,7 +386,7 @@ async fn run_logs(client: &OMachineClient, args: &LogsArgs, json_mode: bool) -> 
         };
         let chunk = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            res = client.workspace_proc_logs(&req) => {
+            res = workspace.proc_logs(&req) => {
                 res.map_err(|err| WorkspaceError::Transport(err.to_string()))?
             }
         };
@@ -401,7 +419,7 @@ fn emit_log_chunk(
 }
 
 async fn run_input(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &InputArgs,
     json_mode: bool,
     color: ColorMode,
@@ -434,8 +452,8 @@ async fn run_input(
         input,
         eof: args.eof,
     };
-    let receipt = client
-        .workspace_proc_input(&req)
+    let receipt = workspace
+        .proc_input(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -447,7 +465,7 @@ async fn run_input(
 }
 
 async fn run_kill(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &KillArgs,
     json_mode: bool,
     color: ColorMode,
@@ -464,8 +482,8 @@ async fn run_kill(
         bot_id,
         all: args.all,
     };
-    let report = client
-        .workspace_kill(&req)
+    let report = workspace
+        .kill(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -477,7 +495,7 @@ async fn run_kill(
 }
 
 async fn run_ls(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &LsArgs,
     json_mode: bool,
     color: ColorMode,
@@ -490,8 +508,8 @@ async fn run_ls(
         include_hidden: args.include_hidden,
         limit: args.limit,
     };
-    let report = client
-        .workspace_fs_list(&req)
+    let report = workspace
+        .fs_list(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -506,7 +524,7 @@ async fn run_ls(
 }
 
 async fn run_read(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &ReadArgs,
     json_mode: bool,
     color: ColorMode,
@@ -517,8 +535,8 @@ async fn run_read(
         offset_bytes: args.offset,
         max_bytes: args.max_bytes,
     };
-    let report = client
-        .workspace_fs_read(&req)
+    let report = workspace
+        .fs_read(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -530,7 +548,7 @@ async fn run_read(
 }
 
 async fn run_export(
-    client: &OMachineClient,
+    workspace: &WorkspaceControlClient<'_>,
     args: &ExportArgs,
     json_mode: bool,
     color: ColorMode,
@@ -541,15 +559,16 @@ async fn run_export(
         mime: args.mime.clone(),
         name: args.name.clone(),
     };
-    let receipt = client
-        .workspace_fs_export_blob(&req)
+    let receipt = workspace
+        .fs_export_blob(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
 
     let saved_path = if let Some(dest) = &args.out {
         let blob_id = BlobId::new(&receipt.blob_id)
             .map_err(|err| WorkspaceError::Transport(format!("invalid blob_id receipt: {err}")))?;
-        let downloaded = client
+        let downloaded = workspace
+            .client()
             .blobs()
             .download(&blob_id)
             .await

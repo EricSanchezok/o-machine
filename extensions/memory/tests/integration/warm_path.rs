@@ -318,11 +318,10 @@ async fn extension_plane_e2e_warm_bot_milestone_hard_acl_clamping_and_dynamic_gr
         .bots()
         .spawn(
             &ext_social,
-            "social_warm_bot".to_owned(),
-            "Handles external Alice community threads".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new(
+                "social_warm_bot",
+                "Handles external Alice community threads",
+            ),
         )
         .await?;
     let bot_stream = format!("bot:{}", bot.id);

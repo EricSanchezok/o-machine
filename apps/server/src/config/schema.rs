@@ -14,6 +14,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use oracle::{MediaPolicy, ModelOverride, RetryPolicy, WireProtocol};
+use proto::ReasoningEffort;
 use proto::runtime::ExtensionInferenceGuardrails;
 use serde::{Deserialize, Serialize};
 
@@ -389,6 +390,13 @@ pub struct KernelSection {
     /// Optional lightweight utility model route/ID (`None` falls back to `default_model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utility_model: Option<String>,
+    /// Optional default reasoning effort for Foreground turns (`None` uses provider default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional default reasoning effort for specialist Bot turns (`None` uses provider default;
+    /// never inherits `default_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_reasoning_effort: Option<ReasoningEffort>,
     /// Sliding capability liveness timeout in seconds (`180` default; `0` disables).
     #[serde(default = "default_cap_idle_secs")]
     pub capability_idle_timeout_secs: u64,
@@ -437,6 +445,8 @@ impl Default for KernelSection {
             default_model: default_model_name(),
             bot_model: None,
             utility_model: None,
+            default_reasoning_effort: None,
+            bot_reasoning_effort: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
             media_cache_ttl_secs: default_media_cache_ttl_secs(),
             media_keep_recent_turns: default_media_keep_recent_turns(),

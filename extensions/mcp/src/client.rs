@@ -12,13 +12,20 @@ use serde_json::json;
 
 use crate::contract::{
     McpAuthBeginRequest, McpAuthBeginResult, McpAuthCompleteRequest, McpAuthCompleteResult,
-    McpDeleteResult, McpPutResult, McpRevokeAuthResult, McpSecretUpdate, McpServerDetail,
-    McpServerSpec, McpServerSummary,
+    McpConfigTestReport, McpDeleteResult, McpExportRequest, McpExportResponse, McpPutResult,
+    McpRevokeAuthResult, McpSecretUpdate, McpServerDetail, McpServerPatchRequest, McpServerSpec,
+    McpServerSummary, McpStatusReport,
 };
 
 /// Typed `mcp.*` Control Plane operations mounted on [`OMachineClient`].
 #[allow(async_fn_in_trait)]
 pub trait McpControlClient {
+    /// Returns fleet-wide MCP server counts, global defaults, and actionable alerts (`"mcp.status"`).
+    async fn mcp_status(&self) -> sdk::Result<McpStatusReport>;
+
+    /// Probes host `StateStore` / `SecretStore` reachability and summarizes fleet readiness (`"mcp.test_config"`).
+    async fn mcp_test_config(&self) -> sdk::Result<McpConfigTestReport>;
+
     /// Lists all configured MCP servers and their live runtime status (`"mcp.list"`).
     async fn mcp_list(&self) -> sdk::Result<Vec<McpServerSummary>>;
 
@@ -31,6 +38,12 @@ pub trait McpControlClient {
         spec: &McpServerSpec,
         secrets: &McpSecretUpdate,
     ) -> sdk::Result<McpPutResult>;
+
+    /// Partially updates an existing MCP server spec and/or host `0600` secrets (`"mcp.patch"`).
+    async fn mcp_patch(&self, req: &McpServerPatchRequest) -> sdk::Result<McpServerSummary>;
+
+    /// Exports strictly redacted MCP server definitions (`"mcp.export"`).
+    async fn mcp_export(&self, req: &McpExportRequest) -> sdk::Result<McpExportResponse>;
 
     /// Stops, unregisters, and permanently deletes an MCP server and its credentials (`"mcp.delete"`).
     async fn mcp_delete(&self, name: &str) -> sdk::Result<McpDeleteResult>;
@@ -58,6 +71,16 @@ pub trait McpControlClient {
 }
 
 impl McpControlClient for OMachineClient {
+    async fn mcp_status(&self) -> sdk::Result<McpStatusReport> {
+        let payload = self.control_ok("mcp.status", json!({})).await?;
+        decode_value("mcp.status", payload)
+    }
+
+    async fn mcp_test_config(&self) -> sdk::Result<McpConfigTestReport> {
+        let payload = self.control_ok("mcp.test_config", json!({})).await?;
+        decode_value("mcp.test_config", payload)
+    }
+
     async fn mcp_list(&self) -> sdk::Result<Vec<McpServerSummary>> {
         let payload = self.control_ok("mcp.list", json!({})).await?;
         decode_field("mcp.list", payload, "servers")
@@ -79,6 +102,20 @@ impl McpControlClient for OMachineClient {
         });
         let payload = self.control_ok("mcp.put", body).await?;
         decode_value("mcp.put", payload)
+    }
+
+    async fn mcp_patch(&self, req: &McpServerPatchRequest) -> sdk::Result<McpServerSummary> {
+        let body = serde_json::to_value(req)
+            .map_err(|err| GatewayError::Codec(format!("serialize mcp.patch failed: {err}")))?;
+        let payload = self.control_ok("mcp.patch", body).await?;
+        decode_field("mcp.patch", payload, "server")
+    }
+
+    async fn mcp_export(&self, req: &McpExportRequest) -> sdk::Result<McpExportResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|err| GatewayError::Codec(format!("serialize mcp.export failed: {err}")))?;
+        let payload = self.control_ok("mcp.export", body).await?;
+        decode_value("mcp.export", payload)
     }
 
     async fn mcp_delete(&self, name: &str) -> sdk::Result<McpDeleteResult> {

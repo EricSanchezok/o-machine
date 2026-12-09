@@ -20,6 +20,10 @@ pub const SKILL_ENTRY_FILE: &str = "SKILL.md";
 /// VCS and OS metadata entry names ignored when collecting a local Skill directory tree.
 pub const IGNORED_SKILL_ENTRIES: &[&str] = &[".git", ".DS_Store", "Thumbs.db"];
 
+/// Canonical environment variable pointing to the read-only synced cloud skills directory
+/// exposed inside mounted workspace executions (`$OMACHINE_SKILLS_DIR`).
+pub const OMACHINE_SKILLS_DIR: &str = "OMACHINE_SKILLS_DIR";
+
 /// Maximum ASCII length of a [`SkillRecord::name`] (`1..=64` ASCII `[a-z0-9-]`).
 pub const MAX_SKILL_NAME_LEN: usize = 64;
 

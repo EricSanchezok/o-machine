@@ -9,6 +9,7 @@ This repository's governance layer is managed by repo-seed; product code remains
 Route governance work explicitly:
 
 - Change or pull-request review must use `repo-review`.
+- Authoring or changing prompts, context injections, tool schemas, tool outputs, or model-facing errors must use `agent-native-surface`.
 - A durable choice with meaningful alternatives must use `repo-decisions`.
 - New complexity, delivery, ownership, security, release, or incident signals must use `repo-governance`.
 - Seeding, adoption, governance-layer upgrades, or upstream repair must use the global `repo-seed` skill. If it is unavailable, stop and ask rather than hand-copying upstream governance.
@@ -72,6 +73,7 @@ Follow [docs/testing.md](docs/testing.md). Keep `src/` 100% pure production code
 
 ## Skills
 
+- [`.agents/skills/agent-native-surface`](.agents/skills/agent-native-surface/SKILL.md) — design laws and pre-commit checklist for prompts, tool schemas, tool outputs, and model-facing errors.
 - [`.agents/skills/repo-review`](.agents/skills/repo-review/SKILL.md) — semantic review policy (instantiated per project) before merging.
 - [`.agents/skills/repo-decisions`](.agents/skills/repo-decisions/SKILL.md) — how to write and update decision records.
 - [`.agents/skills/repo-governance`](.agents/skills/repo-governance/SKILL.md) — progressive capability assessment, authorization, and upgrades.

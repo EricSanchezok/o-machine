@@ -14,6 +14,7 @@ fn model_spec_matches_wildcards_parameters_and_case_insensitively() {
         supported_mimes: vec!["image/*".to_owned(), "application/pdf".to_owned()],
         max_context_tokens: 200_000,
         max_output_tokens: 16_384,
+        supports_reasoning: Some(true),
     };
 
     assert!(spec.supports_mime("image/png"));

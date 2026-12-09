@@ -20,9 +20,10 @@ use om_ext_workspace::platform::{
     LaunchSpec, active_shell, build_linux_sandbox_plan, parse_cgroup_oom_kill_count,
 };
 use om_ext_workspace::{
-    CrFolder, MirrorProfile, OutputSpool, SandboxMode, SpoolConfig, TOOL_EXEC, TOOL_PROC,
-    WorkspaceConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits, WorkspaceManager,
-    WorkspaceMount, apply_mirror_defaults, detect_mime, probe_workspace, select_mirror_profile,
+    CrFolder, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, MirrorProfile, OutputSpool, SandboxMode,
+    SpoolConfig, TOOL_EXEC, TOOL_PROC, WorkspaceConfig, WorkspaceDir, WorkspaceError,
+    WorkspaceLimits, WorkspaceManager, WorkspaceMount, apply_mirror_defaults, detect_mime,
+    probe_workspace, select_mirror_profile,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -730,6 +731,7 @@ fn capability_groups_surface_workspace_probe_and_frontier_contracts() -> TestRes
         sandbox_mode: SandboxMode::None,
         self_exe: None,
         reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
         limits: WorkspaceLimits::default(),
     })?;
 
@@ -791,6 +793,7 @@ fn capability_groups_surface_cn_mirror_profile_in_status_and_instructions() -> T
         sandbox_mode: SandboxMode::None,
         self_exe: None,
         reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
         limits: WorkspaceLimits::default(),
     })?;
 
@@ -1208,6 +1211,48 @@ fn workspace_dir_fs_list_and_read_enforce_confinement_and_binary_detection() -> 
     Ok(())
 }
 
+#[test]
+fn workspace_manager_validates_control_namespace_and_supports_capability_only_mode() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+
+    let make_cfg = |ns: Option<&str>| -> Result<WorkspaceConfig, WorkspaceError> {
+        Ok(WorkspaceConfig {
+            mounts: vec![WorkspaceMount::new("ws", &ws, None)?],
+            spool_dir: tmp.path().join("spools"),
+            skills_dir: None,
+            omachine: None,
+            allow_skill_write: false,
+            child_env: BTreeMap::new(),
+            mirror_profile: MirrorProfile::Global,
+            sandbox_mode: SandboxMode::None,
+            self_exe: None,
+            reap_on_bot_close: true,
+            control_namespace: ns.map(str::to_owned),
+            limits: WorkspaceLimits::default(),
+        })
+    };
+
+    let custom = WorkspaceManager::new(make_cfg(Some("workspace-macbook"))?)?;
+    assert_eq!(custom.control_namespace(), Some("workspace-macbook"));
+    let specs = custom.control_services();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].namespace, "workspace-macbook");
+
+    let cap_only = WorkspaceManager::new(make_cfg(None)?)?;
+    assert_eq!(cap_only.control_namespace(), None);
+    assert_eq!(cap_only.control_services(), []);
+
+    for bad in ["", "status", "BadNS", "ws_under"] {
+        assert!(
+            WorkspaceManager::new(make_cfg(Some(bad))?).is_err(),
+            "invalid control namespace '{bad}' must be rejected"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "client")]
 #[test]
 fn workspace_cli_renders_proc_detail_and_input_views() {
@@ -1331,4 +1376,125 @@ fn workspace_cli_renders_fs_list_read_and_export_views() {
         ColorMode::Plain,
     );
     assert!(exp.contains("sha256:abcd") && exp.contains("/tmp/plot.png"));
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_control_client_validates_namespace() -> TestResult {
+    use om_ext_workspace::WorkspaceControlClient;
+    use sdk::{ClientConfig, OMachineClient};
+
+    let client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:18789", "tok_test"))?;
+    let default_handle = WorkspaceControlClient::default_namespace(&client);
+    assert_eq!(
+        default_handle.namespace(),
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE
+    );
+
+    let mac_handle = WorkspaceControlClient::new(&client, "workspace-macbook")?;
+    assert_eq!(mac_handle.namespace(), "workspace-macbook");
+
+    for bad in ["", "control", "Bad_NS"] {
+        assert!(
+            WorkspaceControlClient::new(&client, bad).is_err(),
+            "WorkspaceControlClient must reject invalid namespace '{bad}'"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_capability_groups_link_cleanly_across_multi_instance_sources() -> TestResult {
+    use om_ext_workspace::{
+        TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    };
+    use proto::SourceId;
+    use proto::capability::{
+        encode_remote_capability_name, link_capability_template, link_schema_descriptions,
+        namespace_remote_group,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("demo");
+    std::fs::create_dir_all(&ws)?;
+    let manager = WorkspaceManager::new(WorkspaceConfig {
+        mounts: vec![WorkspaceMount::new("ws", &ws, None)?],
+        spool_dir: tmp.path().join("spools"),
+        skills_dir: None,
+        omachine: None,
+        allow_skill_write: true,
+        child_env: BTreeMap::new(),
+        mirror_profile: MirrorProfile::Global,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
+        limits: WorkspaceLimits::default(),
+    })?;
+
+    for raw_source in ["ext:workspace", "node:macbook"] {
+        let source_id = SourceId::new(raw_source)?;
+        for group in manager.capability_groups() {
+            let namespaced = namespace_remote_group(&source_id, &group.name);
+            let raw_names: Vec<&str> = group.entries.iter().map(|e| e.name.as_str()).collect();
+
+            let claim = group.claim.as_deref().ok_or("missing claim")?;
+            let linked_claim = link_capability_template(claim, &namespaced, &raw_names);
+            assert_eq!(linked_claim.unresolved, Vec::<String>::new());
+            assert!(linked_claim.text.contains(&namespaced));
+
+            let inst = group
+                .instructions
+                .as_deref()
+                .ok_or("missing instructions")?;
+            let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
+            assert!(
+                linked_inst.unresolved.is_empty(),
+                "workspace instructions unresolved: {:?}",
+                linked_inst.unresolved
+            );
+            for tool in [
+                TOOL_EXEC,
+                TOOL_PROC,
+                TOOL_PULL_BLOB,
+                TOOL_PUSH_BLOB,
+                TOOL_INSTALL_SKILL,
+                TOOL_DELETE_SKILL,
+            ] {
+                let expected = encode_remote_capability_name(&source_id, "ws", tool);
+                assert!(
+                    linked_inst.text.contains(&expected),
+                    "expected '{expected}' in linked instructions: {}",
+                    linked_inst.text
+                );
+            }
+
+            assert!(
+                !linked_inst.text.contains("oom_score_adj")
+                    && !linked_inst.text.contains("cap-std")
+                    && !linked_inst.text.contains("OMS"),
+                "workspace instructions leaked internal jargon: {}",
+                linked_inst.text
+            );
+            let proc_wire = encode_remote_capability_name(&source_id, "ws", TOOL_PROC);
+            for entry in &group.entries {
+                let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
+                assert_eq!(desc.unresolved, Vec::<String>::new());
+                assert!(!desc.text.contains("Part::Blob") && !desc.text.contains("OMS"));
+                let mut schema = entry.params_schema.clone();
+                let schema_unresolved =
+                    link_schema_descriptions(&mut schema, &namespaced, &raw_names);
+                assert_eq!(schema_unresolved, Vec::<String>::new());
+                if entry.name == TOOL_EXEC {
+                    assert!(desc.text.contains(&proc_wire));
+                    assert!(
+                        schema["properties"]["interactive"]["description"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(&proc_wire))
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -10,6 +10,7 @@
 //! model can call built-in `read_blob` on demand.
 
 use proto::BlobId;
+use proto::capability::KERNEL_CAPABILITY_READ_BLOB;
 use proto::event::{Event, EventKind, Part};
 
 use crate::oracle::Context;
@@ -28,10 +29,10 @@ pub(crate) fn format_pruned_media_placeholder(
 ) -> String {
     match name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(filename) => format!(
-            "[earlier media omitted: blob_id={id} name={filename} mime={mime}; call read_blob to re-inspect]"
+            "[earlier media omitted: blob_id={id} name={filename} mime={mime}; call {KERNEL_CAPABILITY_READ_BLOB} to re-inspect]"
         ),
         None => format!(
-            "[earlier media omitted: blob_id={id} mime={mime}; call read_blob to re-inspect]"
+            "[earlier media omitted: blob_id={id} mime={mime}; call {KERNEL_CAPABILITY_READ_BLOB} to re-inspect]"
         ),
     }
 }

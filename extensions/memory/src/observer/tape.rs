@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 
-use proto::capability::CapabilityCall;
+use proto::capability::{CapabilityCall, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_TALK};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
 use proto::{BotId, SourceId, Value};
 
@@ -310,7 +310,7 @@ fn format_assistant_event<S: BuildHasher>(
             memory_call_ids.insert(call.call_id.clone());
             continue;
         }
-        if call.name == "send" {
+        if call.name == KERNEL_CAPABILITY_SEND {
             let (target_label, maybe_chan) = extract_send_target(call);
             if channel_id.is_none() {
                 channel_id = maybe_chan;
@@ -327,7 +327,7 @@ fn format_assistant_event<S: BuildHasher>(
                     segments.push(format!("[{ts}] Assistant: {text}"));
                 }
             }
-        } else if call.name == "talk" {
+        } else if call.name == KERNEL_CAPABILITY_TALK {
             let recipient = call
                 .args
                 .get("to")

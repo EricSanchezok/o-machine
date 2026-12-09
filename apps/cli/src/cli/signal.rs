@@ -367,6 +367,7 @@ fn format_signal_line(signal: &Signal, mode: ColorMode) -> String {
                 crate::cli::ui::format_bot_status(*status)
             )
         }
+        Signal::BotUpdated { bot } => format_bot_updated_line(bot),
         Signal::UsageRecorded {
             actor,
             model,
@@ -409,6 +410,21 @@ fn format_signal_line(signal: &Signal, mode: ColorMode) -> String {
             mode,
         ),
     }
+}
+
+fn format_bot_updated_line(bot: &proto::store::BotSummary) -> String {
+    let labels = if bot.labels.is_empty() {
+        String::new()
+    } else {
+        let pairs = bot
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" · labels=[{pairs}]")
+    };
+    format!("[bots] {} ({}) updated{labels}", bot.id, bot.name)
 }
 
 fn format_stream_frame_desc(frame: &StreamFrame) -> String {

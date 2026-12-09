@@ -14,7 +14,10 @@ use std::fmt::Write as _;
 use jsonschema::Validator;
 use jsonschema::error::{TypeKind, ValidationError, ValidationErrorKind};
 use proto::Value;
-use proto::capability::{decode_capability_name, format_capability_error};
+use proto::capability::{
+    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_TALK,
+    decode_capability_name, format_capability_error,
+};
 
 use crate::error::KernelError;
 
@@ -294,19 +297,19 @@ pub(super) fn format_resolve_rejection(rejection: &CapabilityRejection) -> Strin
         CapabilityRejection::NotExposedToForeground { name, group } => format_capability_error(
             "unauthorized",
             &format!(
-                "capability '{name}' (group '{group}') is Bot-only and cannot be called directly by Foreground. Delegate to a Bot with group '{group}' via `spawn`, `patch_bot`, or `talk`."
+                "capability '{name}' (group '{group}') is Bot-only and cannot be called directly by Foreground. Delegate to a Bot with group '{group}' via `{KERNEL_CAPABILITY_SPAWN}`, `{KERNEL_CAPABILITY_PATCH_BOT}`, or `{KERNEL_CAPABILITY_TALK}`."
             ),
         ),
         CapabilityRejection::NotExposedToBot { name } => format_capability_error(
             "unauthorized",
             &format!(
-                "capability '{name}' is restricted to Foreground; coordinate via `talk` (to: \"foreground\") if needed."
+                "capability '{name}' is restricted to Foreground; coordinate via `{KERNEL_CAPABILITY_TALK}` (to: \"foreground\") if needed."
             ),
         ),
         CapabilityRejection::DeniedByBotPolicy { name } => format_capability_error(
             "unauthorized",
             &format!(
-                "capability '{name}' is not permitted by this bot's policy. Do not retry; inform `foreground` via `talk` if you need this capability mounted."
+                "capability '{name}' is not permitted by this bot's policy. Do not retry; inform `foreground` via `{KERNEL_CAPABILITY_TALK}` if you need this capability mounted."
             ),
         ),
     }

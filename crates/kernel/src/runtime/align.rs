@@ -287,6 +287,10 @@ pub(crate) fn archive_transcript_budget(max_context_tokens: usize) -> usize {
     max_context_tokens.saturating_mul(2).max(16 * 1024)
 }
 
+const MAX_ARCHIVE_PART_PREVIEW_BYTES: usize = 2048;
+const MAX_ARCHIVE_CALL_ARGS_BYTES: usize = 2048;
+const MAX_ARCHIVE_DATA_PREVIEW_BYTES: usize = 512;
+
 /// Renders an archived slice of [`Event`]s (plus an optional `previous_summary`) into a bounded
 /// Markdown transcript shared by both Foreground and `Bot` compactors.
 pub(crate) fn format_archive_transcript(
@@ -311,23 +315,48 @@ pub(crate) fn format_archive_transcript(
                 );
             }
             EventKind::Assistant(turn) => {
-                let calls: Vec<&str> = turn.calls.iter().map(|c| c.name.as_str()).collect();
-                let _ = writeln!(
-                    body,
-                    "[Assistant #{} calls={:?}] {}",
-                    event.id,
-                    calls,
-                    summarize_parts_preview(&turn.parts)
-                );
+                let interrupted_tag = if event.interrupted {
+                    " interrupted"
+                } else {
+                    ""
+                };
+                let text_preview = summarize_parts_preview(&turn.parts);
+                if text_preview.is_empty() {
+                    let _ = writeln!(body, "[Assistant #{}{interrupted_tag}]", event.id);
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "[Assistant #{}{interrupted_tag}] {text_preview}",
+                        event.id
+                    );
+                }
+                for call in &turn.calls {
+                    let raw_args = serde_json::to_string(&call.args).unwrap_or_default();
+                    let bounded_args = crate::text::truncate_utf8(
+                        &raw_args,
+                        MAX_ARCHIVE_CALL_ARGS_BYTES,
+                        "...[truncated]",
+                    );
+                    let _ = writeln!(
+                        body,
+                        "  -> call({}) {}({bounded_args})",
+                        call.call_id, call.name
+                    );
+                }
             }
             EventKind::CapabilityResult {
                 call_id,
                 parts,
                 is_error,
             } => {
+                let interrupted_tag = if event.interrupted {
+                    " interrupted"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     body,
-                    "[Result #{} call={call_id} err={is_error}] {}",
+                    "[Result #{} call={call_id} err={is_error}{interrupted_tag}] {}",
                     event.id,
                     summarize_parts_preview(parts)
                 );
@@ -350,29 +379,46 @@ fn bound_transcript_body(body: &str, max_bytes: usize) -> String {
 }
 
 fn summarize_parts_preview(parts: &[Part]) -> String {
-    let mut out = String::new();
+    let mut text_body = String::new();
+    let mut meta_parts = Vec::new();
     for part in parts {
         match part {
             Part::Text { text } => {
                 if !text.is_empty() {
-                    push_spaced(&mut out, text);
+                    push_spaced(&mut text_body, text);
                 }
             }
-            Part::Blob { id, mime, .. } => {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                let _ = write!(out, "[blob {id} {mime}]");
+            Part::Blob { id, mime, name } => {
+                let descriptor = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => format!("[blob {id} {mime} name={name}]"),
+                    None => format!("[blob {id} {mime}]"),
+                };
+                meta_parts.push(descriptor);
             }
-            Part::Data { kind, .. } => {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                let _ = write!(out, "[data {kind}]");
+            Part::Data { kind, payload } => {
+                let raw = serde_json::to_string(payload).unwrap_or_default();
+                let preview = crate::text::truncate_utf8(
+                    &raw,
+                    MAX_ARCHIVE_DATA_PREVIEW_BYTES,
+                    "...[truncated]",
+                );
+                meta_parts.push(format!("[data {kind}: {preview}]"));
             }
         }
     }
-    crate::text::truncate_utf8(&out, 2048, "...[truncated]")
+    let meta_joined = meta_parts.join(" ");
+    let text_budget = if meta_joined.is_empty() {
+        MAX_ARCHIVE_PART_PREVIEW_BYTES
+    } else {
+        MAX_ARCHIVE_PART_PREVIEW_BYTES
+            .saturating_sub(meta_joined.len().saturating_add(1))
+            .max(512)
+    };
+    let mut out = crate::text::truncate_utf8(&text_body, text_budget, "...[truncated]");
+    if !meta_joined.is_empty() {
+        push_spaced(&mut out, &meta_joined);
+    }
+    out
 }
 
 fn push_spaced(out: &mut String, segment: &str) {

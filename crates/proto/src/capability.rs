@@ -10,8 +10,41 @@ use serde::{Deserialize, Serialize};
 use crate::Value;
 use crate::id::SourceId;
 
-/// Reserved group name for kernel built-in capabilities (`spawn`, `talk`, `stop`, `close`, `query_bots`, `send`, `read_blob`).
+/// Reserved group name for kernel built-in capabilities (`spawn`, `patch_bot`, `stop`, `close`,
+/// `send`, `talk`, `query_bots`, `read_blob`, `read_skill`).
 pub const KERNEL_GROUP_NAME: &str = "kernel";
+
+/// Built-in Foreground capability spawning a persistent specialist `Bot`.
+pub const KERNEL_CAPABILITY_SPAWN: &str = "spawn";
+/// Built-in Foreground capability updating an existing `Bot`'s metadata or mount policy.
+pub const KERNEL_CAPABILITY_PATCH_BOT: &str = "patch_bot";
+/// Built-in Foreground capability interrupting a running `Bot`.
+pub const KERNEL_CAPABILITY_STOP: &str = "stop";
+/// Built-in Foreground capability retiring and archiving a `Bot`.
+pub const KERNEL_CAPABILITY_CLOSE: &str = "close";
+/// Built-in Foreground capability delivering an outbound message to an external human channel.
+pub const KERNEL_CAPABILITY_SEND: &str = "send";
+/// Built-in shared capability delivering an asynchronous message between Foreground and `Bot`s.
+pub const KERNEL_CAPABILITY_TALK: &str = "talk";
+/// Built-in shared capability querying persistent `Bot`s beyond the live roster.
+pub const KERNEL_CAPABILITY_QUERY_BOTS: &str = "query_bots";
+/// Built-in shared capability reading UTF-8 slices or reloading media assets from `BlobStore`.
+pub const KERNEL_CAPABILITY_READ_BLOB: &str = "read_blob";
+/// Built-in `Bot`-exclusive capability reading files from mounted cloud/remote `Skill`s.
+pub const KERNEL_CAPABILITY_READ_SKILL: &str = "read_skill";
+
+/// Exhaustive list of all kernel built-in capability names in the reserved `"kernel"` group.
+pub const KERNEL_BUILTIN_CAPABILITIES: &[&str] = &[
+    KERNEL_CAPABILITY_SPAWN,
+    KERNEL_CAPABILITY_PATCH_BOT,
+    KERNEL_CAPABILITY_STOP,
+    KERNEL_CAPABILITY_CLOSE,
+    KERNEL_CAPABILITY_SEND,
+    KERNEL_CAPABILITY_TALK,
+    KERNEL_CAPABILITY_QUERY_BOTS,
+    KERNEL_CAPABILITY_READ_BLOB,
+    KERNEL_CAPABILITY_READ_SKILL,
+];
 
 /// Maximum length of a `CapabilityGroup::name` (`<= 30` so `<group>__<tool>` never exceeds `64` chars).
 pub const MAX_GROUP_NAME_LEN: usize = 30;
@@ -71,6 +104,19 @@ impl AgentExposure {
     pub const fn allows_bot(self) -> bool {
         matches!(self, Self::Bot | Self::Both)
     }
+
+    /// Intersects two Stage-1 exposure gates, returning `None` when they are disjoint
+    /// (for example `Foreground` vs `Bot`).
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Both, narrowed) | (narrowed, Self::Both) => Some(narrowed),
+            (Self::Foreground, Self::Foreground) => Some(Self::Foreground),
+            (Self::Bot, Self::Bot) => Some(Self::Bot),
+            (Self::Foreground, Self::Bot) | (Self::Bot, Self::Foreground) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for AgentExposure {
@@ -101,12 +147,58 @@ pub struct CapabilitySpec {
     pub description: String,
     /// JSON Schema describing expected `args`.
     pub params_schema: Value,
+    /// Optional per-entry Stage-1 exposure narrowing within the enclosing [`CapabilityGroup`].
+    ///
+    /// When `None`, the entry inherits [`CapabilityGroup::exposure`]. When `Some`, the kernel
+    /// intersects it with the group exposure and rejects disjoint combinations at registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<AgentExposure>,
     /// Local mutual-exclusion lock keys or `{field}` argument templates (`empty` means lock-free).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<String>,
     /// Cancellation handling policy during active execution.
     #[serde(default)]
     pub interrupt_policy: InterruptPolicy,
+}
+
+impl CapabilitySpec {
+    /// Constructs a lock-free, group-inheriting [`CapabilitySpec`] with default cancel policy.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        params_schema: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            params_schema,
+            exposure: None,
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+        }
+    }
+
+    /// Narrows Stage-1 exposure for this individual entry within its enclosing [`CapabilityGroup`].
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: AgentExposure) -> Self {
+        self.exposure = Some(exposure);
+        self
+    }
+
+    /// Attaches local mutual-exclusion lock key templates.
+    #[must_use]
+    pub fn with_locks(mut self, locks: Vec<String>) -> Self {
+        self.locks = locks;
+        self
+    }
+
+    /// Sets the cancellation handling policy for in-flight invocations.
+    #[must_use]
+    pub const fn with_interrupt_policy(mut self, policy: InterruptPolicy) -> Self {
+        self.interrupt_policy = policy;
+        self
+    }
 }
 
 /// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.
@@ -120,20 +212,33 @@ pub struct CapabilityGroup {
     /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
-    /// Optional operational instructions injected into a Bot's `Zone B0C` (maps to MCP `InitializeResult.instructions`).
+    /// Optional operational instructions injected into the mounting actor's static system zone
+    /// (maps to MCP `InitializeResult.instructions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     /// Individual callable tools belonging to this group.
     pub entries: Vec<CapabilitySpec>,
 }
 
-/// Sorted `(group, claim)` pair rendered into Foreground's `Zone 0B` system prompt.
+/// Sorted `(group, claim)` pair rendered into Foreground's static delegatable-groups section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupClaim {
     /// Registered group name.
     pub group: String,
     /// One-sentence capability summary.
     pub claim: String,
+}
+
+/// Sorted `(group, capabilities, instructions)` manual rendered into an actor's static system zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInstructions {
+    /// Registered namespaced group name (e.g. `"ext_workspace_ws"`, `"ext_scheduler_jobs"`).
+    pub group: String,
+    /// Exact encoded wire capability names from this group currently mounted for the actor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Link-resolved group-level operational instructions.
+    pub instructions: String,
 }
 
 /// Structured summary of an online [`CapabilityGroup`] exposed by Control Plane `"capability.list"`.
@@ -146,10 +251,10 @@ pub struct CapabilityGroupSummary {
     pub owner: Option<SourceId>,
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
     pub exposure: AgentExposure,
-    /// Optional concise capability claim shown in Foreground's `Zone 0B`.
+    /// Optional concise capability claim surfaced for Bot-delegatable groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
-    /// Optional operational instructions shown in Bot's `Zone B0C`.
+    /// Optional operational instructions surfaced to actors mounting this group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     /// Callable capabilities belonging to this group (with encoded wire names).
@@ -382,6 +487,164 @@ pub fn encode_remote_capability_name(
 ) -> String {
     let namespaced = namespace_remote_group(source_id, group_name);
     encode_capability_name(&namespaced, capability_name)
+}
+
+/// Result of expanding link-time capability prompt symbols (`{{group}}`, `{{tool:<raw>}}`,
+/// `{{builtin:<name>}}`) for one [`CapabilityGroup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityTemplateLink {
+    /// Expanded text with recognized tokens replaced by their exact wire names.
+    pub text: String,
+    /// Recognized `{{tool:...}}` or `{{builtin:...}}` tokens whose target was not in scope.
+    pub unresolved: Vec<String>,
+}
+
+/// Expands link-time capability prompt symbols for one [`CapabilityGroup`].
+///
+/// Supported tokens:
+/// - `{{group}}` -> `namespaced_group`
+/// - `{{tool:<raw>}}` -> `encode_capability_name(namespaced_group, raw)` when `raw` is in `raw_capability_names`
+/// - `{{builtin:<name>}}` -> `<name>` when `<name>` is in [`KERNEL_BUILTIN_CAPABILITIES`]
+///
+/// Any unrecognized `{{...}}` expression (such as Jinja/Mustache/GitHub Actions syntax inside
+/// third-party MCP descriptions) is preserved verbatim without adding an unresolved diagnostic.
+#[must_use]
+pub fn link_capability_template(
+    input: &str,
+    namespaced_group: &str,
+    raw_capability_names: &[&str],
+) -> CapabilityTemplateLink {
+    if !input.contains("{{") {
+        return CapabilityTemplateLink {
+            text: input.to_owned(),
+            unresolved: Vec::new(),
+        };
+    }
+
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut unresolved = Vec::new();
+    let mut cursor = 0_usize;
+
+    while let Some(rel_open) = input[cursor..].find("{{") {
+        let open = cursor + rel_open;
+        out.push_str(&input[cursor..open]);
+
+        let after_open = open + 2;
+        let Some(rel_close) = input[after_open..].find("}}") else {
+            out.push_str(&input[open..]);
+            return CapabilityTemplateLink {
+                text: out,
+                unresolved,
+            };
+        };
+        let close = after_open + rel_close;
+        let inner = &input[after_open..close];
+
+        if let Some(nested_open) = inner.find("{{") {
+            let advance = after_open + nested_open;
+            out.push_str(&input[open..advance]);
+            cursor = advance;
+            continue;
+        }
+
+        let raw_token = &input[open..close + 2];
+        if inner == "group" {
+            out.push_str(namespaced_group);
+        } else if let Some(raw_cap) = inner.strip_prefix("tool:") {
+            if !raw_cap.is_empty() && raw_capability_names.contains(&raw_cap) {
+                out.push_str(&encode_capability_name(namespaced_group, raw_cap));
+            } else {
+                unresolved.push(raw_token.to_owned());
+                out.push_str(raw_token);
+            }
+        } else if let Some(builtin_name) = inner.strip_prefix("builtin:") {
+            if !builtin_name.is_empty() && KERNEL_BUILTIN_CAPABILITIES.contains(&builtin_name) {
+                out.push_str(builtin_name);
+            } else {
+                unresolved.push(raw_token.to_owned());
+                out.push_str(raw_token);
+            }
+        } else {
+            out.push_str(raw_token);
+        }
+
+        cursor = close + 2;
+    }
+
+    out.push_str(&input[cursor..]);
+    CapabilityTemplateLink {
+        text: out,
+        unresolved,
+    }
+}
+
+/// Recursively links capability prompt symbols inside JSON Schema `"description"` string values
+/// without altering `enum`, `const`, `pattern`, `default`, `examples`, property names, or schema
+/// structure. Returns any unresolved `{{tool:...}}` / `{{builtin:...}}` tokens encountered.
+pub fn link_schema_descriptions(
+    schema: &mut Value,
+    namespaced_group: &str,
+    raw_capability_names: &[&str],
+) -> Vec<String> {
+    let mut unresolved = Vec::new();
+    link_schema_node(
+        schema,
+        namespaced_group,
+        raw_capability_names,
+        false,
+        &mut unresolved,
+    );
+    unresolved
+}
+
+fn link_schema_node(
+    node: &mut Value,
+    namespaced_group: &str,
+    raw_capability_names: &[&str],
+    in_properties_map: bool,
+    unresolved: &mut Vec<String>,
+) {
+    match node {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if !in_properties_map
+                    && matches!(key.as_str(), "default" | "examples" | "const" | "enum")
+                {
+                    continue;
+                }
+                if !in_properties_map
+                    && key == "description"
+                    && let Value::String(text) = value
+                {
+                    let linked =
+                        link_capability_template(text, namespaced_group, raw_capability_names);
+                    *text = linked.text;
+                    unresolved.extend(linked.unresolved);
+                } else {
+                    let child_is_properties = !in_properties_map && key == "properties";
+                    link_schema_node(
+                        value,
+                        namespaced_group,
+                        raw_capability_names,
+                        child_is_properties,
+                        unresolved,
+                    );
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                link_schema_node(
+                    item,
+                    namespaced_group,
+                    raw_capability_names,
+                    false,
+                    unresolved,
+                );
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
 }
 
 fn fnv1a_32(parts: &[&str]) -> u32 {

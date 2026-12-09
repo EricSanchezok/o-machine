@@ -7,11 +7,11 @@
 //! `CancelToken` -> `notifications/cancelled`, and zero-Base64 multimodal `BlobStore` offloading.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -34,10 +34,13 @@ use sdk::{CancelToken, ExtensionCallContext, ExtensionHandlerError};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use crate::contract::McpLogEntry;
 use crate::host_port::GatewayMcpHostPort;
 
 /// Maximum decoded binary payload size accepted from a single MCP multimodal content block (`25 MiB`).
 pub(crate) const MAX_MCP_BINARY_PART_BYTES: usize = 25 * 1024 * 1024;
+/// Maximum rolling upstream MCP `notifications/message` entries retained per server.
+pub(crate) const MAX_RECENT_LOGS: usize = 64;
 const MAX_LOG_MESSAGE_CHARS: usize = 512;
 
 /// Shared map routing upstream `notifications/progress` tokens to active invocation channels.
@@ -136,6 +139,7 @@ pub(crate) struct McpClientHandler {
     server_name: String,
     progress: Arc<ProgressHeartbeats>,
     catalog_changed_tx: mpsc::UnboundedSender<()>,
+    recent_logs: Arc<StdMutex<VecDeque<McpLogEntry>>>,
 }
 
 impl McpClientHandler {
@@ -143,11 +147,13 @@ impl McpClientHandler {
         server_name: String,
         progress: Arc<ProgressHeartbeats>,
         catalog_changed_tx: mpsc::UnboundedSender<()>,
+        recent_logs: Arc<StdMutex<VecDeque<McpLogEntry>>>,
     ) -> Self {
         Self {
             server_name,
             progress,
             catalog_changed_tx,
+            recent_logs,
         }
     }
 }
@@ -220,15 +226,50 @@ impl ClientHandler for McpClientHandler {
         params: LoggingMessageNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        let raw = params.data.to_string();
-        let preview: String = raw.chars().take(MAX_LOG_MESSAGE_CHARS).collect();
+        let raw = match &params.data {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let preview: String = raw
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\t' | ' '))
+            .take(MAX_LOG_MESSAGE_CHARS)
+            .collect();
+        let level_label = serde_json::to_value(params.level)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{:?}", params.level).to_ascii_lowercase());
+        let logger = params
+            .logger
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         debug!(
             server = %self.server_name,
-            level = ?params.level,
-            logger = params.logger.as_deref().unwrap_or("mcp"),
+            level = %level_label,
+            logger = logger.as_deref().unwrap_or("mcp"),
             message = %preview,
             "mcp server log"
         );
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let mut ring = self
+            .recent_logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while ring.len() >= MAX_RECENT_LOGS {
+            ring.pop_front();
+        }
+        ring.push_back(McpLogEntry {
+            timestamp_ms,
+            level: level_label,
+            logger,
+            message: preview,
+        });
         std::future::ready(())
     }
 }
@@ -329,13 +370,10 @@ impl McpToolRuntime {
                 let _ = handle
                     .cancel(Some("cancelled by O-Machine kernel".to_owned()))
                     .await;
-                Err(ExtensionHandlerError::new(
-                    "cancelled",
-                    format!(
-                        "MCP tool '{}.{}' cancelled",
-                        self.server_name, self.raw_tool_name
-                    ),
-                ))
+                Err(ExtensionHandlerError::cancelled(format!(
+                    "MCP tool '{}.{}' cancelled",
+                    self.server_name, self.raw_tool_name
+                )))
             }
             ToolWaitOutcome::TimedOut(timeout) => {
                 let _ = handle
@@ -406,8 +444,14 @@ async fn convert_server_result(
         ServerResult::CallToolResult(res) => res,
         ServerResult::EmptyResult(_) => CallToolResult::default(),
         other => {
+            tracing::debug!(
+                server = %server_name,
+                tool = %tool_name,
+                response = ?other,
+                "MCP tool returned unexpected response variant"
+            );
             return Err(ExtensionHandlerError::internal(format!(
-                "MCP tool '{server_name}.{tool_name}' returned unexpected response variant: {other:?}"
+                "MCP tool '{server_name}.{tool_name}' returned an unexpected response type"
             )));
         }
     };
@@ -472,7 +516,10 @@ async fn convert_content_block(
                 );
                 store_base64_blob(&blob, &mime, Some(uri), host).await
             }
-            other => Ok(Part::text(format!("{other:?}"))),
+            other => {
+                tracing::debug!(variant = ?other, "ignoring unsupported MCP embedded resource variant");
+                Ok(Part::text("[unsupported MCP resource content]"))
+            }
         },
         ContentBlock::ResourceLink(res) => {
             let mut line = format!("[resource_link: {} ({})]", res.name, res.uri);
@@ -486,7 +533,10 @@ async fn convert_content_block(
             }
             Ok(Part::text(line))
         }
-        other => Ok(Part::text(format!("{other:?}"))),
+        other => {
+            tracing::debug!(variant = ?other, "ignoring unsupported MCP content block variant");
+            Ok(Part::text("[unsupported MCP content block]"))
+        }
     }
 }
 

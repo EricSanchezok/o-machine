@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Strongly typed `workspace.*` Control Plane extension trait for [`sdk::OMachineClient`],
+//! Strongly typed `<namespace>.*` Control Plane client handle backed by [`sdk::OMachineClient`],
 //! sharing exact [`crate::contract`] request and response DTOs with [`crate::WorkspaceManager`].
 
 use proto::Value;
+use proto::permissions::is_valid_control_namespace;
 use sdk::{GatewayError, OMachineClient};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,7 +15,7 @@ use serde_json::json;
 use crate::contract::{
     CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ, CONTROL_KILL, CONTROL_PROC_GET,
     CONTROL_PROC_INPUT, CONTROL_PROC_LOGS, CONTROL_PROCS, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfigTestReport, WorkspaceFsExportBlobRequest,
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfigTestReport, WorkspaceFsExportBlobRequest,
     WorkspaceFsExportBlobResponse, WorkspaceFsListRequest, WorkspaceFsListResponse,
     WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceKillReport, WorkspaceKillRequest,
     WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
@@ -22,142 +23,138 @@ use crate::contract::{
     WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 
-/// Typed `workspace.*` Control Plane operations mounted on [`OMachineClient`].
-#[allow(async_fn_in_trait)]
-pub trait WorkspaceControlClient {
-    /// Fetches live workspace mounts, environment probes, sandbox posture, and process counts (`"workspace.status"`).
-    async fn workspace_status(&self) -> sdk::Result<WorkspaceStatusReport>;
-
-    /// Invokes workspace configuration, mount, and sandbox health diagnostics (`"workspace.test_config"`).
-    async fn workspace_test_config(&self) -> sdk::Result<WorkspaceConfigTestReport>;
-
-    /// Lists active and retained processes matching `req` (`"workspace.procs"`).
-    async fn workspace_procs(
-        &self,
-        req: &WorkspaceProcsRequest,
-    ) -> sdk::Result<WorkspaceProcsReport>;
-
-    /// Fetches full details and optional trailing output preview for one process (`"workspace.proc.get"`).
-    async fn workspace_proc_get(
-        &self,
-        req: &WorkspaceProcGetRequest,
-    ) -> sdk::Result<WorkspaceProcDetail>;
-
-    /// Reads bounded process output logs non-destructively (`"workspace.proc.logs"`).
-    async fn workspace_proc_logs(
-        &self,
-        req: &WorkspaceProcLogsRequest,
-    ) -> sdk::Result<WorkspaceProcLogsResponse>;
-
-    /// Writes operator stdin bytes and/or closes stdin on a running process (`"workspace.proc.input"`).
-    async fn workspace_proc_input(
-        &self,
-        req: &WorkspaceProcInputRequest,
-    ) -> sdk::Result<WorkspaceProcInputResponse>;
-
-    /// Terminates matching running workspace processes (`"workspace.kill"`).
-    async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport>;
-
-    /// Lists entries inside a confined workspace directory (`"workspace.fs.list"`).
-    async fn workspace_fs_list(
-        &self,
-        req: &WorkspaceFsListRequest,
-    ) -> sdk::Result<WorkspaceFsListResponse>;
-
-    /// Reads a bounded UTF-8 text preview slice of a confined workspace file (`"workspace.fs.read"`).
-    async fn workspace_fs_read(
-        &self,
-        req: &WorkspaceFsReadRequest,
-    ) -> sdk::Result<WorkspaceFsReadResponse>;
-
-    /// Exports a confined workspace file into `BlobStore` (`"workspace.fs.export_blob"`).
-    async fn workspace_fs_export_blob(
-        &self,
-        req: &WorkspaceFsExportBlobRequest,
-    ) -> sdk::Result<WorkspaceFsExportBlobResponse>;
+/// Borrowed typed Control Plane client targeting a single workspace extension namespace (e.g.
+/// `"workspace"` or `"workspace-macbook"`).
+#[derive(Debug, Clone)]
+pub struct WorkspaceControlClient<'a> {
+    client: &'a OMachineClient,
+    namespace: String,
 }
 
-impl WorkspaceControlClient for OMachineClient {
-    async fn workspace_status(&self) -> sdk::Result<WorkspaceStatusReport> {
-        call_control(self, CONTROL_STATUS, json!({})).await
+impl<'a> WorkspaceControlClient<'a> {
+    /// Creates a typed client targeting an explicit workspace Control Plane `namespace`,
+    /// validating syntax and non-reservedness before issuing RPCs.
+    pub fn new(client: &'a OMachineClient, namespace: impl Into<String>) -> sdk::Result<Self> {
+        let raw = namespace.into();
+        let trimmed = raw.trim();
+        if !is_valid_control_namespace(trimmed) {
+            return Err(GatewayError::InvalidArgument(format!(
+                "invalid workspace control namespace '{raw}' (must be valid kebab-case and not reserved by the kernel)"
+            )));
+        }
+        Ok(Self {
+            client,
+            namespace: trimmed.to_owned(),
+        })
     }
 
-    async fn workspace_test_config(&self) -> sdk::Result<WorkspaceConfigTestReport> {
-        call_control(self, CONTROL_TEST_CONFIG, json!({})).await
+    /// Creates a typed client targeting [`DEFAULT_WORKSPACE_CONTROL_NAMESPACE`] (`"workspace"`).
+    #[must_use]
+    pub fn default_namespace(client: &'a OMachineClient) -> Self {
+        Self {
+            client,
+            namespace: DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned(),
+        }
     }
 
-    async fn workspace_procs(
-        &self,
-        req: &WorkspaceProcsRequest,
-    ) -> sdk::Result<WorkspaceProcsReport> {
-        call_control_req(self, CONTROL_PROCS, req).await
+    /// Returns the Control Plane namespace targeted by this handle.
+    #[inline]
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
     }
 
-    async fn workspace_proc_get(
+    /// Returns the underlying [`OMachineClient`] (e.g. for blob downloads after `fs_export_blob`).
+    #[inline]
+    #[must_use]
+    pub const fn client(&self) -> &'a OMachineClient {
+        self.client
+    }
+
+    /// Fetches live workspace mounts, environment probes, sandbox posture, and process counts (`"<ns>.status"`).
+    pub async fn status(&self) -> sdk::Result<WorkspaceStatusReport> {
+        self.call_control(CONTROL_STATUS, json!({})).await
+    }
+
+    /// Invokes workspace configuration, mount, and sandbox health diagnostics (`"<ns>.test_config"`).
+    pub async fn test_config(&self) -> sdk::Result<WorkspaceConfigTestReport> {
+        self.call_control(CONTROL_TEST_CONFIG, json!({})).await
+    }
+
+    /// Lists active and retained processes matching `req` (`"<ns>.procs"`).
+    pub async fn procs(&self, req: &WorkspaceProcsRequest) -> sdk::Result<WorkspaceProcsReport> {
+        self.call_control_req(CONTROL_PROCS, req).await
+    }
+
+    /// Fetches full details and optional trailing output preview for one process (`"<ns>.proc.get"`).
+    pub async fn proc_get(
         &self,
         req: &WorkspaceProcGetRequest,
     ) -> sdk::Result<WorkspaceProcDetail> {
-        call_control_req(self, CONTROL_PROC_GET, req).await
+        self.call_control_req(CONTROL_PROC_GET, req).await
     }
 
-    async fn workspace_proc_logs(
+    /// Reads bounded process output logs non-destructively (`"<ns>.proc.logs"`).
+    pub async fn proc_logs(
         &self,
         req: &WorkspaceProcLogsRequest,
     ) -> sdk::Result<WorkspaceProcLogsResponse> {
-        call_control_req(self, CONTROL_PROC_LOGS, req).await
+        self.call_control_req(CONTROL_PROC_LOGS, req).await
     }
 
-    async fn workspace_proc_input(
+    /// Writes operator stdin bytes and/or closes stdin on a running process (`"<ns>.proc.input"`).
+    pub async fn proc_input(
         &self,
         req: &WorkspaceProcInputRequest,
     ) -> sdk::Result<WorkspaceProcInputResponse> {
-        call_control_req(self, CONTROL_PROC_INPUT, req).await
+        self.call_control_req(CONTROL_PROC_INPUT, req).await
     }
 
-    async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport> {
-        call_control_req(self, CONTROL_KILL, req).await
+    /// Terminates matching running workspace processes (`"<ns>.kill"`).
+    pub async fn kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport> {
+        self.call_control_req(CONTROL_KILL, req).await
     }
 
-    async fn workspace_fs_list(
+    /// Lists entries inside a confined workspace directory (`"<ns>.fs.list"`).
+    pub async fn fs_list(
         &self,
         req: &WorkspaceFsListRequest,
     ) -> sdk::Result<WorkspaceFsListResponse> {
-        call_control_req(self, CONTROL_FS_LIST, req).await
+        self.call_control_req(CONTROL_FS_LIST, req).await
     }
 
-    async fn workspace_fs_read(
+    /// Reads a bounded UTF-8 text preview slice of a confined workspace file (`"<ns>.fs.read"`).
+    pub async fn fs_read(
         &self,
         req: &WorkspaceFsReadRequest,
     ) -> sdk::Result<WorkspaceFsReadResponse> {
-        call_control_req(self, CONTROL_FS_READ, req).await
+        self.call_control_req(CONTROL_FS_READ, req).await
     }
 
-    async fn workspace_fs_export_blob(
+    /// Exports a confined workspace file into `BlobStore` (`"<ns>.fs.export_blob"`).
+    pub async fn fs_export_blob(
         &self,
         req: &WorkspaceFsExportBlobRequest,
     ) -> sdk::Result<WorkspaceFsExportBlobResponse> {
-        call_control_req(self, CONTROL_FS_EXPORT_BLOB, req).await
+        self.call_control_req(CONTROL_FS_EXPORT_BLOB, req).await
     }
-}
 
-async fn call_control<T: DeserializeOwned>(
-    client: &OMachineClient,
-    action: &str,
-    body: Value,
-) -> sdk::Result<T> {
-    let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{action}");
-    let payload = client.control_ok(&op, body).await?;
-    serde_json::from_value(payload)
-        .map_err(|err| GatewayError::Codec(format!("decode '{op}' response failed: {err}")))
-}
+    async fn call_control<T: DeserializeOwned>(&self, action: &str, body: Value) -> sdk::Result<T> {
+        let op = format!("{}.{action}", self.namespace);
+        let payload = self.client.control_ok(&op, body).await?;
+        serde_json::from_value(payload)
+            .map_err(|err| GatewayError::Codec(format!("decode '{op}' response failed: {err}")))
+    }
 
-async fn call_control_req<Req: Serialize, Res: DeserializeOwned>(
-    client: &OMachineClient,
-    action: &str,
-    req: &Req,
-) -> sdk::Result<Res> {
-    let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{action}");
-    let body = serde_json::to_value(req)
-        .map_err(|err| GatewayError::Codec(format!("serialize '{op}' request failed: {err}")))?;
-    call_control(client, action, body).await
+    async fn call_control_req<Req: Serialize, Res: DeserializeOwned>(
+        &self,
+        action: &str,
+        req: &Req,
+    ) -> sdk::Result<Res> {
+        let op = format!("{}.{action}", self.namespace);
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
+        })?;
+        self.call_control(action, body).await
+    }
 }

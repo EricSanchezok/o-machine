@@ -12,11 +12,11 @@ use async_trait::async_trait;
 use proto::capability::{
     AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
     decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
-    namespace_remote_group,
+    link_capability_template, link_schema_descriptions, namespace_remote_group,
 };
 use proto::policy::BotPolicy;
 use proto::{Actor, BotId, CapabilityOutput, SourceId, Value};
-use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::Heartbeat;
@@ -83,6 +83,9 @@ pub struct InvokeContext {
     pub heartbeat: Heartbeat,
     /// Optional active [`BotPolicy`] when invoked by a specialist `Bot` (`None` for Foreground).
     pub bot_policy: Option<Arc<BotPolicy>>,
+    /// Authoritative read-only `Bot.labels` snapshot when invoked by a specialist `Bot`
+    /// (empty map for Foreground).
+    pub bot_labels: Arc<BTreeMap<String, String>>,
 }
 
 impl InvokeContext {
@@ -95,6 +98,7 @@ impl InvokeContext {
             cancel,
             heartbeat: Heartbeat::new(),
             bot_policy: None,
+            bot_labels: Arc::clone(crate::hook::empty_bot_labels()),
         }
     }
 
@@ -102,6 +106,13 @@ impl InvokeContext {
     #[must_use]
     pub fn with_bot_policy(mut self, policy: Option<Arc<BotPolicy>>) -> Self {
         self.bot_policy = policy;
+        self
+    }
+
+    /// Attaches the calling specialist `Bot`'s authoritative read-only coordinate labels.
+    #[must_use]
+    pub fn with_bot_labels(mut self, labels: Arc<BTreeMap<String, String>>) -> Self {
+        self.bot_labels = labels;
         self
     }
 }
@@ -138,21 +149,25 @@ pub struct CapabilityGroupMeta {
     pub name: String,
     /// Stage-1 exposure gate (`Foreground`, `Bot`, or `Both`).
     pub exposure: AgentExposure,
-    /// Concise capability claim surfaced in Foreground's `Zone 0B` when `exposure.allows_bot()`.
+    /// Concise capability claim surfaced in Foreground's delegatable-groups section when
+    /// `exposure.allows_bot()`.
     pub claim: Option<String>,
-    /// Operational instructions injected into Bot's `Zone B0C` when `exposure.allows_bot()`.
+    /// Operational instructions injected into actors mounting this group (Foreground, Bot, or Both
+    /// according to `exposure`).
     pub instructions: Option<String>,
 }
 
-pub use proto::capability::GroupClaim;
+pub use proto::capability::{GroupClaim, GroupInstructions};
 
-/// Sorted `(group, instructions)` pair rendered into a Bot's `Zone B0C` system prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupInstructions {
-    /// Registered group name.
-    pub group: String,
-    /// Group-level operational instructions.
-    pub instructions: String,
+/// Single-lock capability surface resolved once at the start of an actor turn.
+#[derive(Debug, Clone)]
+pub(crate) struct CapabilitySurface {
+    /// Exact encoded specs passed to `Oracle::infer` (`TurnDeps.capability_specs`).
+    pub(crate) capabilities: Arc<[CapabilitySpec]>,
+    /// Sorted instructions for every group with >= 1 mounted capability and non-empty instructions.
+    pub(crate) group_instructions: Arc<[GroupInstructions]>,
+    /// Foreground-only: Bot-delegatable capability group claims (empty for Bots).
+    pub(crate) bot_claims: Arc<[GroupClaim]>,
 }
 
 /// Validated remote capability group plus its constructed [`Capability`] bridges.
@@ -191,6 +206,7 @@ struct RegistryState {
     groups: BTreeMap<String, RegisteredGroupRecord>,
     by_encoded_name: HashMap<String, (AgentExposure, ResolvedCapability)>,
     foreground_specs: Arc<[CapabilitySpec]>,
+    foreground_instructions: Arc<[GroupInstructions]>,
     bot_specs: Arc<[CapabilitySpec]>,
     all_specs: Arc<[CapabilitySpec]>,
     group_summaries: Arc<[CapabilityGroupSummary]>,
@@ -204,6 +220,7 @@ impl Default for RegistryState {
             groups: BTreeMap::new(),
             by_encoded_name: HashMap::new(),
             foreground_specs: Arc::from([]),
+            foreground_instructions: Arc::from([]),
             bot_specs: Arc::from([]),
             all_specs: Arc::from([]),
             group_summaries: Arc::from([]),
@@ -217,11 +234,12 @@ impl RegistryState {
     fn rebuild_snapshots(&mut self) {
         self.by_encoded_name.clear();
         let mut foreground_specs = Vec::new();
+        let mut foreground_instructions = Vec::new();
         let mut bot_specs = Vec::new();
         let mut all_specs = Vec::new();
         let mut group_summaries = Vec::with_capacity(self.groups.len());
         let mut claims = Vec::new();
-        let mut instructions = Vec::new();
+        let mut bot_instructions = Vec::new();
 
         for (group_name, group) in &self.groups {
             let clean_claim = group
@@ -237,22 +255,9 @@ impl RegistryState {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
 
-            if group.exposure.allows_bot() {
-                if let Some(claim) = &clean_claim {
-                    claims.push(GroupClaim {
-                        group: group_name.clone(),
-                        claim: claim.clone(),
-                    });
-                }
-                if let Some(inst) = &clean_instructions {
-                    instructions.push(GroupInstructions {
-                        group: group_name.clone(),
-                        instructions: inst.clone(),
-                    });
-                }
-            }
-
             let mut group_entries = Vec::with_capacity(group.entries.len());
+            let mut fg_cap_names = Vec::new();
+            let mut bot_cap_names = Vec::new();
             for entry in &group.entries {
                 self.by_encoded_name.insert(
                     entry.encoded_spec.name.clone(),
@@ -269,13 +274,44 @@ impl RegistryState {
                 all_specs.push(entry.encoded_spec.clone());
                 group_entries.push(entry.encoded_spec.clone());
                 if entry.exposure.allows_foreground() {
+                    fg_cap_names.push(entry.encoded_spec.name.clone());
                     foreground_specs.push(entry.encoded_spec.clone());
                 }
                 if entry.exposure.allows_bot() {
+                    bot_cap_names.push(entry.encoded_spec.name.clone());
                     bot_specs.push(entry.encoded_spec.clone());
                 }
             }
             group_entries.sort_by(|a, b| a.name.cmp(&b.name));
+            fg_cap_names.sort();
+            bot_cap_names.sort();
+
+            if !fg_cap_names.is_empty()
+                && let Some(inst) = &clean_instructions
+            {
+                foreground_instructions.push(GroupInstructions {
+                    group: group_name.clone(),
+                    capabilities: fg_cap_names,
+                    instructions: inst.clone(),
+                });
+            }
+
+            if !bot_cap_names.is_empty() {
+                if let Some(claim) = &clean_claim {
+                    claims.push(GroupClaim {
+                        group: group_name.clone(),
+                        claim: claim.clone(),
+                    });
+                }
+                if let Some(inst) = &clean_instructions {
+                    bot_instructions.push(GroupInstructions {
+                        group: group_name.clone(),
+                        capabilities: bot_cap_names,
+                        instructions: inst.clone(),
+                    });
+                }
+            }
+
             group_summaries.push(CapabilityGroupSummary {
                 name: group_name.clone(),
                 owner: group.owner_node.as_ref().map(|(src, _)| src.clone()),
@@ -291,11 +327,12 @@ impl RegistryState {
         all_specs.sort_by(|a, b| a.name.cmp(&b.name));
 
         self.foreground_specs = Arc::from(foreground_specs);
+        self.foreground_instructions = Arc::from(foreground_instructions);
         self.bot_specs = Arc::from(bot_specs);
         self.all_specs = Arc::from(all_specs);
         self.group_summaries = Arc::from(group_summaries);
         self.bot_claims = Arc::from(claims);
-        self.bot_instructions = Arc::from(instructions);
+        self.bot_instructions = Arc::from(bot_instructions);
     }
 }
 
@@ -375,6 +412,18 @@ impl CapabilityRegistry {
         )
     }
 
+    /// Returns sorted `(group, capabilities, instructions)` manuals of online `Foreground | Both`
+    /// groups that have at least one mounted Foreground capability.
+    pub fn foreground_group_instructions(&self) -> Arc<[GroupInstructions]> {
+        Arc::clone(
+            &self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .foreground_instructions,
+        )
+    }
+
     /// Returns the Stage-1 filtered `Bot | Both` [`CapabilitySpec`] set sorted by name.
     pub fn bot_capabilities(&self) -> Arc<[CapabilitySpec]> {
         Arc::clone(
@@ -389,32 +438,10 @@ impl CapabilityRegistry {
     /// Returns the sorted `Bot | Both` [`CapabilitySpec`] set permitted by `policy`
     /// (`AgentExposure::allows_bot()` intersected with every layer in `policy.layers`).
     pub fn bot_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if policy.is_unrestricted_capabilities() {
-            return Arc::clone(&state.bot_specs);
-        }
-        let mut specs = Vec::new();
-        for (group_name, group) in &state.groups {
-            for entry in &group.entries {
-                if entry.exposure.allows_bot()
-                    && policy.allows_capability(
-                        &entry.encoded_spec.name,
-                        group_name,
-                        entry.scope.as_ref(),
-                    )
-                {
-                    specs.push(entry.encoded_spec.clone());
-                }
-            }
-        }
-        specs.sort_by(|a, b| a.name.cmp(&b.name));
-        Arc::from(specs)
+        self.bot_surface_for(policy).capabilities
     }
 
-    /// Returns sorted `(group, claim)` declarations of online `Bot | Both` groups for Foreground's `Zone 0B`.
+    /// Returns sorted `(group, claim)` declarations of online `Bot | Both` groups for Foreground.
     pub fn bot_group_claims(&self) -> Arc<[GroupClaim]> {
         Arc::clone(
             &self
@@ -425,7 +452,7 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns sorted `(group, instructions)` manuals of online `Bot | Both` groups for Bot's `Zone B0C`.
+    /// Returns sorted `(group, capabilities, instructions)` manuals of online `Bot | Both` groups.
     pub fn bot_group_instructions(&self) -> Arc<[GroupInstructions]> {
         Arc::clone(
             &self
@@ -436,45 +463,78 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns sorted `(group, instructions)` manuals restricted to groups that have at least one
-    /// capability permitted by `policy`.
+    /// Returns sorted `(group, capabilities, instructions)` manuals restricted to groups that have
+    /// at least one capability permitted by `policy` (listing only permitted capabilities per group).
     pub fn bot_group_instructions_for(&self, policy: &BotPolicy) -> Arc<[GroupInstructions]> {
+        self.bot_surface_for(policy).group_instructions
+    }
+
+    /// Atomically snapshots Foreground's mounted capabilities, mounted group instructions, and
+    /// Bot-delegatable group claims under a single read lock.
+    pub(crate) fn foreground_surface(&self) -> CapabilitySurface {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CapabilitySurface {
+            capabilities: Arc::clone(&state.foreground_specs),
+            group_instructions: Arc::clone(&state.foreground_instructions),
+            bot_claims: Arc::clone(&state.bot_claims),
+        }
+    }
+
+    /// Atomically snapshots a `Bot`'s policy-filtered capabilities and group instructions under a
+    /// single read lock so both views are derived from the exact same point-in-time registry state.
+    pub(crate) fn bot_surface_for(&self, policy: &BotPolicy) -> CapabilitySurface {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if policy.is_unrestricted_capabilities() {
-            return Arc::clone(&state.bot_instructions);
-        }
-        let mut instructions = Vec::new();
-        for (group_name, group) in &state.groups {
-            if !group.exposure.allows_bot() {
-                continue;
-            }
-            let Some(inst) = group
-                .instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
+            return CapabilitySurface {
+                capabilities: Arc::clone(&state.bot_specs),
+                group_instructions: Arc::clone(&state.bot_instructions),
+                bot_claims: Arc::from([]),
             };
-            let has_allowed_entry = group.entries.iter().any(|entry| {
-                entry.exposure.allows_bot()
+        }
+
+        let mut specs = Vec::new();
+        let mut group_instructions = Vec::new();
+        for (group_name, group) in &state.groups {
+            let mut allowed_in_group = Vec::new();
+            for entry in &group.entries {
+                if entry.exposure.allows_bot()
                     && policy.allows_capability(
                         &entry.encoded_spec.name,
                         group_name,
                         entry.scope.as_ref(),
                     )
-            });
-            if has_allowed_entry {
-                instructions.push(GroupInstructions {
+                {
+                    allowed_in_group.push(entry.encoded_spec.name.clone());
+                    specs.push(entry.encoded_spec.clone());
+                }
+            }
+            if !allowed_in_group.is_empty()
+                && let Some(inst) = group
+                    .instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                allowed_in_group.sort();
+                group_instructions.push(GroupInstructions {
                     group: group_name.clone(),
+                    capabilities: allowed_in_group,
                     instructions: inst.to_owned(),
                 });
             }
         }
-        Arc::from(instructions)
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        CapabilitySurface {
+            capabilities: Arc::from(specs),
+            group_instructions: Arc::from(group_instructions),
+            bot_claims: Arc::from([]),
+        }
     }
 
     /// Registers the reserved `"kernel"` built-in capabilities (`(exposure, capability)` pairs).
@@ -482,23 +542,16 @@ impl CapabilityRegistry {
         &self,
         builtins: Vec<(AgentExposure, Arc<dyn Capability>)>,
     ) {
-        let entries = builtins
-            .into_iter()
-            .map(|(exposure, capability)| {
-                let encoded_spec = capability.spec().clone();
-                let schema =
-                    CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
-                        .map(Arc::new);
-                RegisteredCapability {
-                    encoded_spec,
-                    exposure,
-                    scope: None,
-                    epoch: None,
-                    schema,
-                    capability,
-                }
-            })
-            .collect();
+        let linked = compile_linked_entries(
+            KERNEL_GROUP_NAME,
+            AgentExposure::Both,
+            None,
+            None,
+            None,
+            None,
+            None,
+            builtins,
+        );
 
         let mut state = self
             .state
@@ -511,7 +564,7 @@ impl CapabilityRegistry {
                 claim: None,
                 instructions: None,
                 owner_node: None,
-                entries,
+                entries: linked.entries,
             },
         );
         state.rebuild_snapshots();
@@ -531,7 +584,7 @@ impl CapabilityRegistry {
         }
 
         let mut seen_names = HashSet::with_capacity(entries.len());
-        let mut registered = Vec::with_capacity(entries.len());
+        let mut resolved_entries = Vec::with_capacity(entries.len());
         for capability in entries {
             let raw_spec = capability.spec();
             if !is_valid_capability_name(&raw_spec.name) {
@@ -546,19 +599,20 @@ impl CapabilityRegistry {
                     raw_spec.name, meta.name
                 )));
             }
-            let mut encoded_spec = raw_spec.clone();
-            encoded_spec.name = encode_capability_name(&meta.name, &raw_spec.name);
-            let schema = CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
-                .map(Arc::new);
-            registered.push(RegisteredCapability {
-                encoded_spec,
-                exposure: meta.exposure,
-                scope: None,
-                epoch: None,
-                schema,
-                capability,
-            });
+            let effective_exposure = resolve_entry_exposure(&meta.name, meta.exposure, raw_spec)?;
+            resolved_entries.push((effective_exposure, capability));
         }
+
+        let linked = compile_linked_entries(
+            &meta.name,
+            meta.exposure,
+            meta.claim,
+            meta.instructions,
+            None,
+            None,
+            None,
+            resolved_entries,
+        );
 
         let mut state = self
             .state
@@ -576,10 +630,10 @@ impl CapabilityRegistry {
             meta.name,
             RegisteredGroupRecord {
                 exposure: meta.exposure,
-                claim: meta.claim,
-                instructions: meta.instructions,
+                claim: linked.claim,
+                instructions: linked.instructions,
                 owner_node: None,
-                entries: registered,
+                entries: linked.entries,
             },
         );
         state.rebuild_snapshots();
@@ -631,18 +685,55 @@ impl CapabilityRegistry {
         epoch: u64,
         groups: Vec<RemoteCapabilityGroup>,
     ) -> Result<bool> {
+        // Link templates and precompile JSON Schemas strictly outside the global write lock so
+        // concurrent Foreground/Bot read locks never block on CPU-bound compilation.
+        let mut compiled_groups = Vec::with_capacity(groups.len());
+        for RemoteCapabilityGroup {
+            namespaced_name,
+            group: raw_group,
+            handlers,
+        } in groups
+        {
+            let exposure = raw_group.exposure;
+            let mut resolved_handlers = Vec::with_capacity(handlers.len());
+            for cap in handlers {
+                let effective_exposure =
+                    resolve_entry_exposure(&namespaced_name, exposure, cap.spec())?;
+                resolved_handlers.push((effective_exposure, cap));
+            }
+            let linked = compile_linked_entries(
+                &namespaced_name,
+                exposure,
+                raw_group.claim,
+                raw_group.instructions,
+                Some(source_id),
+                Some(source_id),
+                Some(epoch),
+                resolved_handlers,
+            );
+            compiled_groups.push((
+                namespaced_name,
+                RegisteredGroupRecord {
+                    exposure,
+                    claim: linked.claim,
+                    instructions: linked.instructions,
+                    owner_node: Some((source_id.clone(), epoch)),
+                    entries: linked.entries,
+                },
+            ));
+        }
+
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for item in &groups {
-            if let Some(existing) = state.groups.get(&item.namespaced_name) {
+        for (namespaced_name, _) in &compiled_groups {
+            if let Some(existing) = state.groups.get(namespaced_name) {
                 let owned_by_same =
                     matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
                 if !owned_by_same {
                     return Err(KernelError::InvalidArgument(format!(
-                        "remote capability group '{}' conflicts with an existing group owned by another provider",
-                        item.namespaced_name
+                        "remote capability group '{namespaced_name}' conflicts with an existing group owned by another provider"
                     )));
                 }
             }
@@ -652,43 +743,12 @@ impl CapabilityRegistry {
             .groups
             .values()
             .any(|g| matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
-        let has_new = !groups.is_empty();
+        let has_new = !compiled_groups.is_empty();
         state
             .groups
             .retain(|_, g| !matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
-
-        for RemoteCapabilityGroup {
-            namespaced_name,
-            group: raw_group,
-            handlers,
-        } in groups
-        {
-            let mut entries = Vec::with_capacity(handlers.len());
-            for capability in handlers {
-                let mut encoded_spec = capability.spec().clone();
-                encoded_spec.name = encode_capability_name(&namespaced_name, &encoded_spec.name);
-                let schema =
-                    CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
-                        .map(Arc::new);
-                entries.push(RegisteredCapability {
-                    encoded_spec,
-                    exposure: raw_group.exposure,
-                    scope: Some(source_id.clone()),
-                    epoch: Some(epoch),
-                    schema,
-                    capability,
-                });
-            }
-            state.groups.insert(
-                namespaced_name,
-                RegisteredGroupRecord {
-                    exposure: raw_group.exposure,
-                    claim: raw_group.claim,
-                    instructions: raw_group.instructions,
-                    owner_node: Some((source_id.clone(), epoch)),
-                    entries,
-                },
-            );
+        for (namespaced_name, record) in compiled_groups {
+            state.groups.insert(namespaced_name, record);
         }
 
         state.rebuild_snapshots();
@@ -788,6 +848,125 @@ impl CapabilityRegistry {
     }
 }
 
+struct LinkedGroupEntries {
+    claim: Option<String>,
+    instructions: Option<String>,
+    entries: Vec<RegisteredCapability>,
+}
+
+fn resolve_entry_exposure(
+    group_name: &str,
+    group_exposure: AgentExposure,
+    spec: &CapabilitySpec,
+) -> Result<AgentExposure> {
+    match spec.exposure {
+        Some(override_exp) => group_exposure.intersect(override_exp).ok_or_else(|| {
+            KernelError::InvalidArgument(format!(
+                "capability '{}' exposure '{}' is disjoint from group '{}' exposure '{}'",
+                spec.name, override_exp, group_name, group_exposure
+            ))
+        }),
+        None => Ok(group_exposure),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_linked_entries(
+    namespaced_group: &str,
+    group_exposure: AgentExposure,
+    raw_claim: Option<String>,
+    raw_instructions: Option<String>,
+    source_for_log: Option<&SourceId>,
+    scope: Option<&SourceId>,
+    epoch: Option<u64>,
+    capabilities: Vec<(AgentExposure, Arc<dyn Capability>)>,
+) -> LinkedGroupEntries {
+    let raw_names: Vec<String> = capabilities
+        .iter()
+        .map(|(_, capability)| capability.spec().name.clone())
+        .collect();
+    let raw_name_refs: Vec<&str> = raw_names.iter().map(String::as_str).collect();
+    let mut unresolved = Vec::new();
+
+    let claim = link_optional_text(raw_claim, namespaced_group, &raw_name_refs, &mut unresolved);
+    let instructions = link_optional_text(
+        raw_instructions,
+        namespaced_group,
+        &raw_name_refs,
+        &mut unresolved,
+    );
+    let mut entries = Vec::with_capacity(capabilities.len());
+    for (exposure, capability) in capabilities {
+        let encoded_spec = link_capability_spec(
+            capability.spec(),
+            group_exposure,
+            exposure,
+            namespaced_group,
+            &raw_name_refs,
+            &mut unresolved,
+        );
+        let schema =
+            CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema).map(Arc::new);
+        entries.push(RegisteredCapability {
+            encoded_spec,
+            exposure,
+            scope: scope.cloned(),
+            epoch,
+            schema,
+            capability,
+        });
+    }
+    if !unresolved.is_empty() {
+        warn!(
+            source_id = source_for_log.map(SourceId::as_str),
+            group = namespaced_group,
+            unresolved = ?unresolved,
+            "unresolved capability template symbols during registration"
+        );
+    }
+    LinkedGroupEntries {
+        claim,
+        instructions,
+        entries,
+    }
+}
+
+fn link_optional_text(
+    raw: Option<String>,
+    namespaced_group: &str,
+    raw_capability_names: &[&str],
+    unresolved: &mut Vec<String>,
+) -> Option<String> {
+    raw.map(|text| {
+        let linked = link_capability_template(&text, namespaced_group, raw_capability_names);
+        unresolved.extend(linked.unresolved);
+        linked.text
+    })
+}
+
+fn link_capability_spec(
+    raw_spec: &CapabilitySpec,
+    group_exposure: AgentExposure,
+    effective_exposure: AgentExposure,
+    namespaced_group: &str,
+    raw_capability_names: &[&str],
+    unresolved: &mut Vec<String>,
+) -> CapabilitySpec {
+    let mut encoded = raw_spec.clone();
+    encoded.name = encode_capability_name(namespaced_group, &raw_spec.name);
+    encoded.exposure = (effective_exposure != group_exposure).then_some(effective_exposure);
+    let desc_link =
+        link_capability_template(&encoded.description, namespaced_group, raw_capability_names);
+    encoded.description = desc_link.text;
+    unresolved.extend(desc_link.unresolved);
+    unresolved.extend(link_schema_descriptions(
+        &mut encoded.params_schema,
+        namespaced_group,
+        raw_capability_names,
+    ));
+    encoded
+}
+
 fn prepare_remote_groups(
     source_id: &SourceId,
     groups: Vec<CapabilityGroup>,
@@ -816,6 +995,7 @@ fn prepare_remote_groups(
                     entry.name, group.name
                 )));
             }
+            resolve_entry_exposure(&group.name, group.exposure, entry)?;
         }
         let namespaced = namespace_remote_group(source_id, &group.name);
         if !seen_groups.insert(namespaced.clone()) {

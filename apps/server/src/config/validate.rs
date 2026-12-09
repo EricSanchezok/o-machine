@@ -443,6 +443,8 @@ impl DaemonConfig {
             default_model: self.kernel.default_model.clone(),
             bot_model: self.kernel.bot_model.clone(),
             utility_model: self.kernel.utility_model.clone(),
+            default_reasoning_effort: self.kernel.default_reasoning_effort,
+            bot_reasoning_effort: self.kernel.bot_reasoning_effort,
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
             media_cache_ttl: Duration::from_secs(self.kernel.media_cache_ttl_secs),
             media_keep_recent_turns: self.kernel.media_keep_recent_turns,

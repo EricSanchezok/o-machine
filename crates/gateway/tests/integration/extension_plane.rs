@@ -43,6 +43,7 @@ fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
                 "type": "object",
                 "properties": { "cmd": { "type": "string" } }
             }),
+            exposure: None,
             locks: vec!["mac:shell".to_owned()],
             interrupt_policy: InterruptPolicy::Cancel,
         }],
@@ -106,11 +107,16 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
         group,
         name,
         args,
+        bot_labels,
     } = inbound?
     else {
         return Err("expected ExtensionServerFrame::CapabilityInvoke".into());
     };
     assert_eq!(actor, proto::Actor::Foreground);
+    assert!(
+        bot_labels.is_empty(),
+        "foreground capability calls must carry empty bot_labels"
+    );
     assert_eq!(group, "mac_tools");
     assert_eq!(name, "run_local");
     assert_eq!(args["cmd"], json!("uname"));
