@@ -929,8 +929,7 @@ pub fn render_signal_event_line(
     let rk = payload
         .get("resource_key")
         .and_then(Value::as_str)
-        .map(|k| format!(" key={k}"))
-        .unwrap_or_default();
+        .map_or_default(|k| format!(" key={k}"));
 
     let detail = if name.ends_with(".floor.changed") {
         let state = payload
@@ -944,8 +943,7 @@ pub fn render_signal_event_line(
         let holder = payload
             .pointer("/floor/holder_participant_identity")
             .and_then(Value::as_str)
-            .map(|h| format!(" holder={h}"))
-            .unwrap_or_default();
+            .map_or_default(|h| format!(" holder={h}"));
         format!("floor={state}#{epoch}{holder}")
     } else if name.ends_with(".session.closed") {
         let reason = payload
@@ -976,8 +974,7 @@ pub fn render_signal_event_line(
         let title = payload
             .get("title")
             .and_then(Value::as_str)
-            .map(|t| format!(" title=\"{}\"", truncate_single_line(t, 32)))
-            .unwrap_or_default();
+            .map_or_default(|t| format!(" title=\"{}\"", truncate_single_line(t, 32)));
         format!("owner={owner}{title}")
     };
 
