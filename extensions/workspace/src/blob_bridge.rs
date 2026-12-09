@@ -4,7 +4,7 @@
 
 //! Binary asset bridge (`pull_blob` / `push_blob`) transferring zero-Base64 raw payloads between
 //! `oms`'s `BlobStore` (`/v1/blobs` via [`sdk::OMachineClient`]) and a `cap-std`-confined
-//! [`WorkspaceDir`], with full cooperative [`CancelToken`] support.
+//! [`WorkspaceDirs`], with full cooperative [`CancelToken`] support.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use sdk::{CancelToken, GatewayError, OMachineClient};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{Result, WorkspaceError};
-use crate::path::{WorkspaceDir, sanitize_relative_path};
+use crate::path::WorkspaceDirs;
 
 /// Parsed input arguments for `pull_blob`.
 #[derive(Debug, Clone, Deserialize)]
@@ -89,9 +89,9 @@ pub struct PushBlobOutput {
     pub attachment: Option<Part>,
 }
 
-/// Downloads a blob from `oms` and atomically writes it inside `workspace_dir`, honoring `cancel`.
+/// Downloads a blob from `oms` and atomically writes it inside `workspace_dirs`, honoring `cancel`.
 pub async fn pull_blob(
-    workspace_dir: Arc<WorkspaceDir>,
+    workspace_dirs: Arc<WorkspaceDirs>,
     omachine: &OMachineClient,
     req: PullBlobRequest,
     max_transfer_bytes: u64,
@@ -103,8 +103,8 @@ pub async fn pull_blob(
 
     let blob_id = BlobId::new(req.blob_id.trim())
         .map_err(|err| WorkspaceError::InvalidArgument(format!("invalid blob_id: {err}")))?;
-    // Validate destination path before performing any network blob transfer.
-    let _ = sanitize_relative_path(&req.path, false)?;
+    // Validate destination path across root + extra_dirs before performing any network transfer.
+    let _ = workspace_dirs.validate_path_before_transfer(&req.path)?;
 
     let meta = cancel
         .run_until_cancelled(omachine.blobs().head(&blob_id))
@@ -138,24 +138,24 @@ pub async fn pull_blob(
     let target_path = req.path.clone();
     let overwrite = req.overwrite;
     let payload = downloaded.bytes;
-    let written_rel = tokio::task::spawn_blocking(move || {
-        workspace_dir.write_file_atomic(&target_path, &payload, overwrite)
+    let written_path = tokio::task::spawn_blocking(move || {
+        workspace_dirs.write_file_atomic(&target_path, &payload, overwrite)
     })
     .await
     .map_err(|err| WorkspaceError::Process(format!("blob write task panicked: {err}")))??;
 
     Ok(PullBlobResponse {
         blob_id: blob_id.to_string(),
-        path: written_rel.to_string_lossy().replace('\\', "/"),
+        path: written_path,
         mime: downloaded.mime,
         size_bytes: actual_len,
     })
 }
 
-/// Reads a confined regular file from `workspace_dir`, detects its MIME type, uploads it to
+/// Reads a confined regular file from `workspace_dirs`, detects its MIME type, uploads it to
 /// `oms` `BlobStore` (honoring `cancel`), and returns a typed [`PushBlobOutput`].
 pub async fn push_blob(
-    workspace_dir: Arc<WorkspaceDir>,
+    workspace_dirs: Arc<WorkspaceDirs>,
     omachine: &OMachineClient,
     req: PushBlobRequest,
     max_transfer_bytes: u64,
@@ -166,8 +166,8 @@ pub async fn push_blob(
     }
 
     let source_path = req.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        workspace_dir.read_regular_file(&source_path, max_transfer_bytes)
+    let (normalized_path, bytes) = tokio::task::spawn_blocking(move || {
+        workspace_dirs.read_regular_file(&source_path, max_transfer_bytes)
     })
     .await
     .map_err(|err| WorkspaceError::Process(format!("blob read task panicked: {err}")))??;
@@ -183,7 +183,7 @@ pub async fn push_blob(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(
-            || detect_mime(Path::new(&req.path), &bytes),
+            || detect_mime(Path::new(&normalized_path), &bytes),
             ToOwned::to_owned,
         );
     let name = req
@@ -193,7 +193,7 @@ pub async fn push_blob(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
-            Path::new(&req.path)
+            Path::new(&normalized_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         });
@@ -206,7 +206,6 @@ pub async fn push_blob(
         .map_err(|err| WorkspaceError::Transport(format!("blob upload failed: {err}")))?;
 
     let attach = req.attach;
-    let normalized_path = req.path.replace('\\', "/");
     let response = PushBlobResponse {
         blob_id: receipt.id.to_string(),
         path: normalized_path,

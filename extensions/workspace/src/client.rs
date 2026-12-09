@@ -15,12 +15,15 @@ use serde_json::json;
 use crate::contract::{
     CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ, CONTROL_KILL, CONTROL_PROC_GET,
     CONTROL_PROC_INPUT, CONTROL_PROC_LOGS, CONTROL_PROCS, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    CONTROL_WORKSPACE_LIST, CONTROL_WORKSPACE_REMOVE, CONTROL_WORKSPACE_UPSERT,
     DEFAULT_WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfigTestReport, WorkspaceFsExportBlobRequest,
     WorkspaceFsExportBlobResponse, WorkspaceFsListRequest, WorkspaceFsListResponse,
     WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceKillReport, WorkspaceKillRequest,
-    WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
-    WorkspaceProcInputResponse, WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
-    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    WorkspaceListRequest, WorkspaceListResponse, WorkspaceProcDetail, WorkspaceProcGetRequest,
+    WorkspaceProcInputRequest, WorkspaceProcInputResponse, WorkspaceProcLogsRequest,
+    WorkspaceProcLogsResponse, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceRemoveRequest,
+    WorkspaceRemoveResponse, WorkspaceStatusReport, WorkspaceUpsertRequest,
+    WorkspaceUpsertResponse,
 };
 
 /// Borrowed typed Control Plane client targeting a single workspace extension namespace (e.g.
@@ -71,14 +74,38 @@ impl<'a> WorkspaceControlClient<'a> {
         self.client
     }
 
-    /// Fetches live workspace mounts, environment probes, sandbox posture, and process counts (`"<ns>.status"`).
+    /// Fetches live logical workspaces, environment probes, sandbox posture, and process counts (`"<ns>.status"`).
     pub async fn status(&self) -> sdk::Result<WorkspaceStatusReport> {
         self.call_control(CONTROL_STATUS, json!({})).await
     }
 
-    /// Invokes workspace configuration, mount, and sandbox health diagnostics (`"<ns>.test_config"`).
+    /// Invokes workspace configuration, directory health, and sandbox diagnostics (`"<ns>.test_config"`).
     pub async fn test_config(&self) -> sdk::Result<WorkspaceConfigTestReport> {
         self.call_control(CONTROL_TEST_CONFIG, json!({})).await
+    }
+
+    /// Lists all logical workspaces on this node or fetches one by `workspace_id` (`"<ns>.workspace.list"`).
+    pub async fn workspace_list(
+        &self,
+        req: &WorkspaceListRequest,
+    ) -> sdk::Result<WorkspaceListResponse> {
+        self.call_control_req(CONTROL_WORKSPACE_LIST, req).await
+    }
+
+    /// Hot-registers or updates a logical workspace and persists it to cloud `StateStore` (`"<ns>.workspace.upsert"`).
+    pub async fn workspace_upsert(
+        &self,
+        req: &WorkspaceUpsertRequest,
+    ) -> sdk::Result<WorkspaceUpsertResponse> {
+        self.call_control_req(CONTROL_WORKSPACE_UPSERT, req).await
+    }
+
+    /// Removes a non-default logical workspace (`"<ns>.workspace.remove"`).
+    pub async fn workspace_remove(
+        &self,
+        req: &WorkspaceRemoveRequest,
+    ) -> sdk::Result<WorkspaceRemoveResponse> {
+        self.call_control_req(CONTROL_WORKSPACE_REMOVE, req).await
     }
 
     /// Lists active and retained processes matching `req` (`"<ns>.procs"`).
@@ -115,7 +142,7 @@ impl<'a> WorkspaceControlClient<'a> {
         self.call_control_req(CONTROL_KILL, req).await
     }
 
-    /// Lists entries inside a confined workspace directory (`"<ns>.fs.list"`).
+    /// Lists entries inside a confined logical workspace directory (`"<ns>.fs.list"`).
     pub async fn fs_list(
         &self,
         req: &WorkspaceFsListRequest,

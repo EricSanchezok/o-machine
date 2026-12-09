@@ -2,23 +2,61 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Canonical error types, capability/control identifiers, limits, and wire payloads for
+//! Canonical error types, capability/control/hook identifiers, limits, and wire payloads for
 //! `om-ext-workspace`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use proto::capability::is_valid_group_name;
-use proto::{Actor, BotId};
+use proto::{Actor, BotId, SourceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default capability group short name exposed per mounted workspace.
+/// Single fixed Bot capability group short name exposed by every workspace extension instance.
 pub const DEFAULT_WORKSPACE_GROUP: &str = "ws";
 
-/// Default Control Plane namespace owned by a primary workspace instance (`workspace.*`).
+/// Default Control Plane namespace and protocol interface owned by a workspace instance (`workspace.*`).
 pub const DEFAULT_WORKSPACE_CONTROL_NAMESPACE: &str = "workspace";
+
+/// Built-in non-removable logical workspace identifier backed by `--workdir`.
+pub const DEFAULT_WORKSPACE_ID: &str = "default";
+
+/// `BeforeInfer` hook identifier injecting `<workspace_context>` into dynamic prompt context.
+pub const HOOK_WORKSPACE_CONTEXT: &str = "workspace_context";
+
+/// Extension-scoped cloud `StateStore` key persisting logical workspace definitions (`ext:<id>:workspaces`).
+pub const STATE_KEY_WORKSPACES: &str = "workspaces";
+
+/// Current wire schema version for [`PersistedWorkspacesState`].
+pub const WORKSPACES_STATE_SCHEMA_VERSION: u32 = 1;
+
+/// `Bot.labels` key selecting which workspace extension node owns a specialist Bot's execution.
+pub const LABEL_WORKSPACE_NODE: &str = "workspace.node";
+
+/// `Bot.labels` key selecting which logical workspace on that node owns a specialist Bot's execution.
+pub const LABEL_WORKSPACE_ID: &str = "workspace.id";
+
+/// Maximum ASCII length of a logical `workspace_id`.
+pub const MAX_WORKSPACE_ID_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of an optional human display `name` for a logical workspace.
+pub const MAX_WORKSPACE_NAME_LEN: usize = 128;
+
+/// Maximum number of additional accessible directories (`extra_dirs`) attached to one workspace.
+pub const MAX_WORKSPACE_EXTRA_DIRS: usize = 32;
+
+/// Maximum number of logical workspaces managed by a single workspace extension instance.
+pub const MAX_WORKSPACES_PER_NODE: usize = 256;
+
+/// Hard byte ceiling for Foreground `<workspace_context>` `BeforeInfer` injections.
+pub const MAX_BEFORE_INFER_FG_BYTES: usize = 1_024;
+
+/// Hard byte ceiling for Bot `<workspace_context>` `BeforeInfer` injections.
+pub const MAX_BEFORE_INFER_BOT_BYTES: usize = 2_048;
+
+/// Synchronous timeout in milliseconds for the in-memory `BeforeInfer` hook.
+pub const DEFAULT_BEFORE_INFER_TIMEOUT_MS: u64 = 500;
 
 /// Capability name for foreground/background command execution.
 pub const TOOL_EXEC: &str = "exec";
@@ -30,14 +68,20 @@ pub const TOOL_PULL_BLOB: &str = "pull_blob";
 pub const TOOL_PUSH_BLOB: &str = "push_blob";
 /// Capability name for publishing or updating a cloud Skill directly from a workspace directory/file.
 pub const TOOL_INSTALL_SKILL: &str = "install_skill";
-/// Capability name for deleting a cloud Skill from OMS by name.
+/// Capability name for deleting a cloud Skill by name.
 pub const TOOL_DELETE_SKILL: &str = "delete_skill";
 
-/// Control Plane action returning live workspace mounts, sandbox status, environment probe, and process totals.
+/// Control Plane action returning live workspaces, sandbox status, environment probes, and process totals.
 pub const CONTROL_STATUS: &str = "status";
-/// Control Plane action running configuration, mount, and sandbox health checks (`ext.config.test`).
+/// Control Plane action running configuration, workspace, spool, and sandbox health checks (`ext.config.test`).
 pub const CONTROL_TEST_CONFIG: &str = "test_config";
-/// Control Plane action listing active and recently exited processes across mounts.
+/// Control Plane action listing all logical workspaces (or fetching one by `workspace_id`).
+pub const CONTROL_WORKSPACE_LIST: &str = "workspace.list";
+/// Control Plane action creating or updating a logical workspace and persisting it to cloud `StateStore`.
+pub const CONTROL_WORKSPACE_UPSERT: &str = "workspace.upsert";
+/// Control Plane action removing a non-default logical workspace from this node and cloud `StateStore`.
+pub const CONTROL_WORKSPACE_REMOVE: &str = "workspace.remove";
+/// Control Plane action listing active and recently exited processes across workspaces.
 pub const CONTROL_PROCS: &str = "procs";
 /// Control Plane action returning full details and an inline tail preview for one workspace process.
 pub const CONTROL_PROC_GET: &str = "proc.get";
@@ -45,21 +89,23 @@ pub const CONTROL_PROC_GET: &str = "proc.get";
 pub const CONTROL_PROC_LOGS: &str = "proc.logs";
 /// Control Plane action writing operator stdin bytes and/or EOF into a running interactive process.
 pub const CONTROL_PROC_INPUT: &str = "proc.input";
-/// Control Plane action terminating a specific process or all active processes.
+/// Control Plane action terminating a specific process, a Bot's processes, a workspace's processes, or all processes.
 pub const CONTROL_KILL: &str = "kill";
-/// Control Plane action listing directory entries inside a confined workspace mount.
+/// Control Plane action listing directory entries inside a confined logical workspace.
 pub const CONTROL_FS_LIST: &str = "fs.list";
 /// Control Plane action reading a bounded UTF-8 text preview of a confined workspace file.
 pub const CONTROL_FS_READ: &str = "fs.read";
 /// Control Plane action exporting a confined workspace file into `BlobStore` for multi-client download.
 pub const CONTROL_FS_EXPORT_BLOB: &str = "fs.export_blob";
 
-/// Custom Signal Bus event emitted when a workspace process spawns.
-pub const SIGNAL_PROC_STARTED: &str = "workspace.proc.started";
-/// Custom Signal Bus event emitted when a workspace process exits or is killed.
-pub const SIGNAL_PROC_EXITED: &str = "workspace.proc.exited";
-/// Custom Signal Bus event emitted when `$OMACHINE_SKILLS_DIR` completes a catalog change or error transition.
-pub const SIGNAL_SKILLS_SYNCED: &str = "workspace.skills.synced";
+/// Custom Signal Bus suffix (`<ns>.proc.started`) emitted when a workspace process spawns.
+pub const SIGNAL_SUFFIX_PROC_STARTED: &str = "proc.started";
+/// Custom Signal Bus suffix (`<ns>.proc.exited`) emitted when a workspace process exits or is killed.
+pub const SIGNAL_SUFFIX_PROC_EXITED: &str = "proc.exited";
+/// Custom Signal Bus suffix (`<ns>.skills.synced`) emitted when `$OMACHINE_SKILLS_DIR` reconciles or errors.
+pub const SIGNAL_SUFFIX_SKILLS_SYNCED: &str = "skills.synced";
+/// Custom Signal Bus suffix (`<ns>.workspaces.changed`) emitted when logical workspaces are created, updated, or removed.
+pub const SIGNAL_SUFFIX_WORKSPACES_CHANGED: &str = "workspaces.changed";
 
 /// Declarative `[config]` key selecting package-registry mirror policy (`auto`, `global`, `cn`).
 pub const CONFIG_KEY_MIRROR_MODE: &str = "mirror_mode";
@@ -71,11 +117,11 @@ pub const CONFIG_KEY_ALLOW_SKILL_WRITE: &str = "allow_skill_write";
 pub const CONFIG_KEY_REAP_ON_BOT_CLOSE: &str = "reap_on_bot_close";
 /// Declarative `[config]` key setting default synchronous `exec` wait window (`ms`).
 pub const CONFIG_KEY_DEFAULT_YIELD_MS: &str = "default_yield_ms";
-/// Declarative `[config]` key capping concurrent running processes per mount (`0` = unlimited).
+/// Declarative `[config]` key capping concurrent running processes per workspace (`0` = unlimited).
 pub const CONFIG_KEY_MAX_CONCURRENT_PROCS: &str = "max_concurrent_procs";
 /// Declarative `[config]` key capping background process lifetime in seconds (`0` = unlimited).
 pub const CONFIG_KEY_MAX_PROC_LIFETIME_SECS: &str = "max_proc_lifetime_secs";
-/// Declarative `[config]` key capping retained exited process summaries per mount (`0` = unlimited).
+/// Declarative `[config]` key capping retained exited process summaries per workspace (`0` = unlimited).
 pub const CONFIG_KEY_MAX_EXITED_RETAINED: &str = "max_exited_retained";
 /// Declarative `[config]` key setting exited process retention TTL in seconds (`0` = until shutdown).
 pub const CONFIG_KEY_EXITED_TTL_SECS: &str = "exited_ttl_secs";
@@ -105,7 +151,7 @@ pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_RAM_RING_BYTES: usize = 256 * 1024;
 /// Default per-process on-disk spool log cap (`64 MiB`).
 pub const DEFAULT_MAX_SPOOL_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Default number of exited process records retained per mounted workspace (`64`).
+/// Default number of exited process records retained per workspace (`64`).
 pub const DEFAULT_MAX_EXITED_RETAINED: usize = 64;
 /// Default retention TTL (`3600` seconds) for exited process records and spool logs.
 pub const DEFAULT_EXITED_TTL_SECS: u64 = 3_600;
@@ -116,18 +162,42 @@ pub const DEFAULT_KILL_GRACE_MS: u64 = 2_000;
 /// Default interval (`5_000` ms) between `CapabilityProgress` heartbeats during sync `exec`.
 pub const DEFAULT_PROGRESS_HEARTBEAT_MS: u64 = 5_000;
 
+/// Validates a logical `workspace_id` (`1..=64` lowercase ASCII `[a-z0-9._-]`, starting and ending
+/// with ASCII alphanumeric, containing no `".."` so it is safe both on the wire and as a spool
+/// subdirectory name).
+#[inline]
+#[must_use]
+pub fn is_valid_workspace_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_WORKSPACE_ID_LEN || raw.contains("..") {
+        return false;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(first) || !is_alnum(last) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| is_alnum(b) || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Typed errors produced by `om-ext-workspace`.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
-    /// Invalid user/model argument, group name, or configuration value.
+    /// Invalid user/model argument, workspace ID, or configuration value.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
-    /// Path escaped the mounted workspace boundary or referenced a disallowed file type.
+    /// Path escaped the workspace directory boundary or referenced a disallowed file type.
     #[error("path boundary violation: {0}")]
     PathViolation(String),
-    /// Requested workspace mount or process ID was not found.
+    /// Requested logical workspace or process ID was not found.
     #[error("not found: {0}")]
     NotFound(String),
+    /// Target logical workspace is registered but its directory is currently missing or inaccessible.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     /// Configured resource or safety ceiling was exceeded.
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
@@ -143,7 +213,7 @@ pub enum WorkspaceError {
     /// Network, SDK, or Control/Blob transport failure.
     #[error("transport error: {0}")]
     Transport(String),
-    /// Invocation was denied due to disabled write posture or insufficient token scope.
+    /// Invocation was denied due to disabled write posture, actor ownership mismatch, or token scope.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
     /// Invocation was cooperatively cancelled before completion.
@@ -159,6 +229,7 @@ impl WorkspaceError {
             Self::InvalidArgument(_) => "invalid_argument",
             Self::PathViolation(_) => "path_violation",
             Self::NotFound(_) => "not_found",
+            Self::Unavailable(_) => "unavailable",
             Self::LimitExceeded(_) => "limit_exceeded",
             Self::SandboxUnavailable(_) => "sandbox_unavailable",
             Self::Process(_) | Self::Io(_) => "process_failed",
@@ -245,7 +316,7 @@ pub enum SandboxMode {
     /// Require OS-native filesystem sandboxing (e.g. Linux Landlock) and fail fast if unavailable.
     Strict,
     /// Disable OS-native filesystem sandboxing (retains `process-wrap` process-group/JobObject
-    /// cleanup and `cap-std` blob path confinement; typical when outer container isolation suffices).
+    /// cleanup and `cap-std` path confinement; typical when outer container isolation suffices).
     None,
 }
 
@@ -418,72 +489,83 @@ impl WorkspaceLimits {
     }
 }
 
-/// Declarative definition of one mounted workspace exposed as a `CapabilityGroup`.
+/// Durable definition of one logical workspace persisted in cloud `StateStore` (`ext:<id>:workspaces`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceMount {
-    /// Valid `CapabilityGroup` name (`1..=30` ASCII `[a-zA-Z0-9_-]`, no `"__"`, e.g. `"ws"`).
-    pub group: String,
-    /// Host directory confined as this workspace's root.
-    pub root: PathBuf,
-    /// Concise capability claim surfaced in Foreground's `Zone 0B`.
+pub struct WorkspaceRecord {
+    /// Stable logical workspace identifier (`"default"` or `1..=64` `[a-z0-9._-]`).
+    pub workspace_id: String,
+    /// Optional human-friendly display name (e.g. `"O-Machine Core"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim: Option<String>,
+    pub name: Option<String>,
+    /// Primary workspace root directory on this host node.
+    pub root: PathBuf,
+    /// Additional host directories accessible equally alongside `root`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<PathBuf>,
+    /// Unix epoch millisecond timestamp when this logical workspace was first registered.
+    pub created_at_ms: i64,
+    /// Unix epoch millisecond timestamp when this logical workspace was last created or updated.
+    pub updated_at_ms: i64,
 }
 
-impl WorkspaceMount {
-    /// Creates a new [`WorkspaceMount`] after validating `group`.
-    pub fn new(
-        group: impl Into<String>,
-        root: impl Into<PathBuf>,
-        claim: Option<String>,
-    ) -> Result<Self> {
-        let group = group.into();
-        if !is_valid_group_name(&group) || group == proto::capability::KERNEL_GROUP_NAME {
-            return Err(WorkspaceError::InvalidArgument(format!(
-                "invalid workspace group name '{group}' (must be 1..=30 ASCII [a-zA-Z0-9_-], without '__' or 'kernel')"
-            )));
-        }
-        let root = root.into();
-        if root.as_os_str().is_empty() {
-            return Err(WorkspaceError::InvalidArgument(format!(
-                "workspace mount '{group}' root path must not be empty"
-            )));
-        }
-        Ok(Self { group, root, claim })
-    }
+/// Top-level JSON document persisted under `StateStore` key `ext:<id>:workspaces`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWorkspacesState {
+    /// Wire schema version (currently [`WORKSPACES_STATE_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// All logical workspace records belonging to this node (including `"default"`).
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceRecord>,
+}
 
-    /// Parses a CLI `--mount <group>=<dir>` specification.
-    pub fn parse_spec(spec: &str) -> Result<Self> {
-        let Some((group, raw_path)) = spec.split_once('=') else {
-            return Err(WorkspaceError::InvalidArgument(format!(
-                "invalid mount spec '{spec}' (expected '<group>=<dir>')"
-            )));
-        };
-        let trimmed_group = group.trim();
-        let trimmed_path = raw_path.trim();
-        if trimmed_path.is_empty() {
-            return Err(WorkspaceError::InvalidArgument(format!(
-                "mount spec '{spec}' has an empty directory path"
-            )));
+impl Default for PersistedWorkspacesState {
+    fn default() -> Self {
+        Self {
+            schema_version: WORKSPACES_STATE_SCHEMA_VERSION,
+            workspaces: Vec::new(),
         }
-        Self::new(trimmed_group, PathBuf::from(trimmed_path), None)
+    }
+}
+
+/// Live filesystem health of a logical workspace on its host node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorkspaceHealth {
+    /// `root` and all configured `extra_dirs` are open and accessible.
+    Ready,
+    /// One or more configured directories are missing, unmounted, or unreadable.
+    Unavailable {
+        /// Human-readable reason explaining why this workspace is degraded.
+        reason: String,
+    },
+}
+
+impl WorkspaceHealth {
+    /// Returns `true` when this workspace is healthy and ready for execution.
+    #[inline]
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
     }
 }
 
 /// Complete runtime configuration for [`crate::WorkspaceManager`].
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
-    /// One or more named workspace mounts exposed by this extension instance.
-    pub mounts: Vec<WorkspaceMount>,
-    /// Private directory for process log spools and child `TMPDIR` (strictly outside user workdirs).
+    /// Authoritative [`SourceId`] bound to this workspace node (e.g. `ext:workspace` or `node:macbook`).
+    pub source_id: SourceId,
+    /// Built-in non-removable `"default"` logical workspace root directory (`--workdir`).
+    pub default_workdir: PathBuf,
+    /// Optional custom capability claim overriding the auto-generated node claim.
+    pub custom_claim: Option<String>,
+    /// Private directory for process log spools, isolated `$HOME`, and child `TMPDIR` (strictly outside user workdirs).
     pub spool_dir: PathBuf,
     /// Optional read-only directory where cloud skills are incrementally synced and injected as
     /// `$OMACHINE_SKILLS_DIR` into every spawned child process (`None` disables skill syncing).
     pub skills_dir: Option<PathBuf>,
-    /// Optional authenticated [`sdk::OMachineClient`] backing background `$OMACHINE_SKILLS_DIR` sync.
+    /// Optional authenticated [`sdk::OMachineClient`] backing cloud `StateStore` sync, skill sync, and signals.
     pub omachine: Option<sdk::OMachineClient>,
-    /// When `true`, exposes one-step `install_skill` and `delete_skill` tools on each mount
-    /// (defaults to `true` in `oms`-supervised mode, `false` in standalone/remote sidecar mode).
+    /// When `true`, exposes one-step `install_skill` and `delete_skill` tools on this node.
     pub allow_skill_write: bool,
     /// Sanitized baseline environment variables inherited by spawned child commands.
     pub child_env: BTreeMap<String, String>,
@@ -504,7 +586,7 @@ pub struct WorkspaceConfig {
     pub limits: WorkspaceLimits,
 }
 
-/// Running and retained-exited process counts for a workspace mount.
+/// Running and retained-exited process counts for a node or logical workspace.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessCounts {
     /// Currently running processes.
@@ -528,9 +610,9 @@ pub enum ProcessState {
 /// Concise process summary returned by `proc()` (list mode) and `workspace.procs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessSummary {
-    /// Workspace group owning this process (e.g. `"ws"`).
-    pub group: String,
-    /// Unique process handle within the mount (e.g. `"p1"`).
+    /// Logical workspace identifier owning this process (e.g. `"default"`, `"o-machine"`).
+    pub workspace_id: String,
+    /// Node-wide unique process handle (e.g. `"p1"`).
     pub proc_id: String,
     /// Unforgeable calling [`Actor`] that spawned this process (`Foreground` or `Bot { id, .. }`).
     pub owner: Actor,
@@ -539,7 +621,7 @@ pub struct ProcessSummary {
     pub pid: Option<u32>,
     /// Truncated command string for human/model readability.
     pub command: String,
-    /// Relative working directory inside the workspace.
+    /// Working directory inside the workspace (`"."`, relative path, or canonical `extra_dir` path).
     pub cwd: String,
     /// Current lifecycle state.
     pub state: ProcessState,
@@ -568,9 +650,68 @@ pub struct ProcessSummary {
     pub spool_path: Option<String>,
 }
 
-/// Structured status response for Control Plane `"workspace.status"`.
+/// Serializable read-only environment probe summary attached to each healthy [`WorkspaceStatus`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProbeSummary {
+    /// Basename of the workspace primary root.
+    #[serde(default)]
+    pub root_name: String,
+    /// Active shell executable invoked by `exec` (e.g. `"/bin/bash"`).
+    #[serde(default)]
+    pub shell: String,
+    /// Whether `.git` exists at the workspace root.
+    #[serde(default)]
+    pub is_git_repo: bool,
+    /// Compact project tags derived from root metadata (`["git", "rust", ...]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_tags: Vec<String>,
+    /// Root instruction/documentation files detected (`AGENTS.md`, `CLAUDE.md`, `README.md`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance_files: Vec<String>,
+    /// Recognized build/package manifests detected at root (`Cargo.toml`, `package.json`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<String>,
+    /// Curated CLI tools detected on the child `PATH` (`rg`, `fd`, `git`, `python3`, `uv`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_tools: Vec<String>,
+}
+
+/// Per-workspace live status included in [`WorkspaceStatusReport`] and `workspace.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStatus {
+    /// Logical workspace identifier (`"default"` or user-defined slug).
+    pub workspace_id: String,
+    /// Optional human-friendly display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Primary workspace root path on the node (canonical when healthy).
+    pub root: String,
+    /// Additional accessible directories attached to this workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<String>,
+    /// `true` for the built-in non-removable `"default"` workspace.
+    pub is_default: bool,
+    /// Live filesystem accessibility status (`ready` or `unavailable`).
+    pub health: WorkspaceHealth,
+    /// Running process count in this workspace.
+    pub running_procs: usize,
+    /// Exited retained process count in this workspace.
+    pub exited_procs: usize,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+    /// Last modification timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+    /// Read-only environment and CLI toolchain probe (present when `health` is `Ready`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<WorkspaceProbeSummary>,
+}
+
+/// Structured status response for Control Plane `"<ns>.status"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceStatusReport {
+    /// Logical node identifier matching `workspace.node` labels (e.g. `"workspace"` or `"node:macbook"`).
+    #[serde(default)]
+    pub node_id: String,
     /// Active OS isolation self-check report.
     pub sandbox: SandboxReport,
     /// Effective package-registry mirror profile (`global` or `cn`).
@@ -602,60 +743,84 @@ pub struct WorkspaceStatusReport {
     /// Most recent background skill sync error, if any (cleared on next successful sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_skill_sync_error: Option<String>,
-    /// Active mounts, environment probes, and per-mount process counts.
-    pub mounts: Vec<WorkspaceMountStatus>,
-    /// Total currently running processes across all mounts.
+    /// All logical workspaces hosted on this node (sorted with `"default"` first).
+    pub workspaces: Vec<WorkspaceStatus>,
+    /// Total currently running processes across all workspaces.
     pub running_procs: usize,
-    /// Total retained exited processes across all mounts.
+    /// Total retained exited processes across all workspaces.
     pub exited_procs: usize,
 }
 
-/// Serializable read-only environment probe summary attached to each [`WorkspaceMountStatus`].
+/// Request payload for Control Plane `"<ns>.workspace.list"`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceMountProbe {
-    /// Basename of the mounted workspace root.
-    #[serde(default)]
-    pub root_name: String,
-    /// Active shell executable invoked by `exec` (e.g. `"/bin/bash"`).
-    #[serde(default)]
-    pub shell: String,
-    /// Whether `.git` exists at the workspace root.
-    #[serde(default)]
-    pub is_git_repo: bool,
-    /// Compact project tags derived from root metadata (`["git", "rust", ...]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub project_tags: Vec<String>,
-    /// Root instruction/documentation files detected (`AGENTS.md`, `CLAUDE.md`, `README.md`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub guidance_files: Vec<String>,
-    /// Recognized build/package manifests detected at root (`Cargo.toml`, `package.json`, ...).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub manifests: Vec<String>,
-    /// Curated CLI tools detected on the child `PATH` (`rg`, `fd`, `git`, `python3`, `uv`, ...).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub available_tools: Vec<String>,
-}
-
-/// Per-mount summary included in [`WorkspaceStatusReport`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceMountStatus {
-    /// Registered group name.
-    pub group: String,
-    /// Canonical root path on the node.
-    pub root: String,
-    /// Running process count in this mount.
-    pub running_procs: usize,
-    /// Exited retained process count in this mount.
-    pub exited_procs: usize,
-    /// Startup environment and CLI toolchain probe for this mount.
+pub struct WorkspaceListRequest {
+    /// Optional exact `workspace_id` to inspect; when omitted, lists all logical workspaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe: Option<WorkspaceMountProbe>,
+    pub workspace_id: Option<String>,
 }
 
-/// Single diagnostic check item returned by Control Plane `"workspace.test_config"`.
+/// Response payload for Control Plane `"<ns>.workspace.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListResponse {
+    /// Matching logical workspaces (`"default"` first, then sorted by `updated_at_ms` descending).
+    pub workspaces: Vec<WorkspaceStatus>,
+}
+
+/// Request payload for Control Plane `"<ns>.workspace.upsert"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUpsertRequest {
+    /// Target logical workspace identifier (`"default"` or valid `1..=64` `[a-z0-9._-]`).
+    pub workspace_id: String,
+    /// Optional human-friendly display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Primary workspace root directory (required for non-default workspaces; may be omitted for
+    /// `"default"` to update only `name`/`extra_dirs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
+    /// Additional accessible directories attached alongside `root`.
+    #[serde(default)]
+    pub extra_dirs: Vec<PathBuf>,
+    /// When `true`, creates missing `root` / `extra_dirs` directories automatically (default `false`).
+    #[serde(default)]
+    pub create_if_missing: bool,
+}
+
+/// Response payload for Control Plane `"<ns>.workspace.upsert"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUpsertResponse {
+    /// Newly created or updated workspace live status.
+    pub workspace: WorkspaceStatus,
+    /// `true` when this call created a new workspace, `false` when updating an existing one.
+    pub created: bool,
+}
+
+/// Request payload for Control Plane `"<ns>.workspace.remove"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRemoveRequest {
+    /// Logical workspace identifier to remove (removing `"default"` is rejected).
+    pub workspace_id: String,
+    /// When `true`, terminates any running processes in this workspace before removing it.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Response payload for Control Plane `"<ns>.workspace.remove"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRemoveResponse {
+    /// Target logical workspace identifier.
+    pub workspace_id: String,
+    /// `true` if the workspace existed and was removed, `false` if it did not exist.
+    pub removed: bool,
+    /// Process IDs actively terminated when `force == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub killed_procs: Vec<String>,
+}
+
+/// Single diagnostic check item returned by Control Plane `"<ns>.test_config"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceHealthCheck {
-    /// Short identifier of the probed subsystem (e.g. `"sandbox"`, `"spool_dir"`, `"mount:ws"`).
+    /// Short identifier of the probed subsystem (e.g. `"sandbox"`, `"spool_dir"`, `"workspace:default"`).
     pub name: String,
     /// `true` when this check passed.
     pub ok: bool,
@@ -663,7 +828,7 @@ pub struct WorkspaceHealthCheck {
     pub detail: String,
 }
 
-/// Structured probe response for Control Plane `"workspace.test_config"` (`ext.config.test`).
+/// Structured probe response for Control Plane `"<ns>.test_config"` (`ext.config.test`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfigTestReport {
     /// Overall health result (`true` when every critical check passed).
@@ -674,8 +839,8 @@ pub struct WorkspaceConfigTestReport {
     pub sandbox_level: SandboxLevel,
     /// Effective package-registry mirror profile.
     pub mirror_profile: MirrorProfile,
-    /// Number of mounted workspaces verified.
-    pub mounts_checked: usize,
+    /// Number of logical workspaces verified.
+    pub workspaces_checked: usize,
     /// Individual health check diagnostics.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<WorkspaceHealthCheck>,
@@ -683,12 +848,12 @@ pub struct WorkspaceConfigTestReport {
     pub message: String,
 }
 
-/// Structured filter payload for Control Plane `"workspace.procs"`.
+/// Structured filter payload for Control Plane `"<ns>.procs"`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcsRequest {
-    /// Optional workspace mount group filter (e.g. `"ws"`).
+    /// Optional logical workspace filter (e.g. `"default"`, `"o-machine"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+    pub workspace_id: Option<String>,
     /// Optional owning [`BotId`] filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<BotId>,
@@ -697,27 +862,24 @@ pub struct WorkspaceProcsRequest {
     pub state: Option<ProcessState>,
 }
 
-/// Structured process list response for Control Plane `"workspace.procs"`.
+/// Structured process list response for Control Plane `"<ns>.procs"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcsReport {
     /// Active and retained processes sorted newest-first.
     pub procs: Vec<ProcessSummary>,
 }
 
-/// Structured detail request for Control Plane `"workspace.proc.get"`.
+/// Structured detail request for Control Plane `"<ns>.proc.get"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcGetRequest {
-    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Target process identifier (e.g. `"p1"`).
+    /// Node-wide unique process identifier (e.g. `"p1"`).
     pub proc_id: String,
     /// Optional inline tail preview budget in bytes (`None` defaults to `4 KiB`, `0` skips preview).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_bytes: Option<usize>,
 }
 
-/// Full inspection record returned by Control Plane `"workspace.proc.get"`.
+/// Full inspection record returned by Control Plane `"<ns>.proc.get"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcDetail {
     /// Standard summary counters and status metadata.
@@ -740,13 +902,10 @@ pub struct WorkspaceProcDetail {
     pub tail_truncated_before: u64,
 }
 
-/// Non-destructive log read request for Control Plane `"workspace.proc.logs"`.
+/// Non-destructive log read request for Control Plane `"<ns>.proc.logs"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcLogsRequest {
-    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Target process identifier (e.g. `"p1"`).
+    /// Node-wide unique process identifier (e.g. `"p1"`).
     pub proc_id: String,
     /// Optional starting logical byte offset; when `None`, returns the trailing `tail_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -762,11 +921,11 @@ pub struct WorkspaceProcLogsRequest {
     pub wait_ms: Option<u64>,
 }
 
-/// Non-destructive log chunk returned by Control Plane `"workspace.proc.logs"`.
+/// Non-destructive log chunk returned by Control Plane `"<ns>.proc.logs"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcLogsResponse {
-    /// Owning workspace mount group.
-    pub group: String,
+    /// Owning logical workspace identifier.
+    pub workspace_id: String,
     /// Target process identifier.
     pub proc_id: String,
     /// Current lifecycle state at snapshot time.
@@ -793,13 +952,10 @@ pub struct WorkspaceProcLogsResponse {
     pub eof: bool,
 }
 
-/// Operator stdin input request for Control Plane `"workspace.proc.input"`.
+/// Operator stdin input request for Control Plane `"<ns>.proc.input"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcInputRequest {
-    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Target process identifier (e.g. `"p1"`).
+    /// Node-wide unique process identifier (e.g. `"p1"`).
     pub proc_id: String,
     /// Optional UTF-8 text written to the process's `stdin` pipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -809,7 +965,7 @@ pub struct WorkspaceProcInputRequest {
     pub eof: bool,
 }
 
-/// Operator stdin write receipt returned by Control Plane `"workspace.proc.input"`.
+/// Operator stdin write receipt returned by Control Plane `"<ns>.proc.input"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcInputResponse {
     /// Updated process summary snapshot.
@@ -820,7 +976,7 @@ pub struct WorkspaceProcInputResponse {
     pub stdin_closed: bool,
 }
 
-/// Entry kind returned by Control Plane `"workspace.fs.list"`.
+/// Entry kind returned by Control Plane `"<ns>.fs.list"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceFsEntryKind {
@@ -848,10 +1004,10 @@ impl WorkspaceFsEntryKind {
     }
 }
 
-/// One filesystem entry inside a mounted workspace returned by `"workspace.fs.list"`.
+/// One filesystem entry inside a logical workspace returned by `"<ns>.fs.list"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsEntry {
-    /// Normalized POSIX relative path from workspace root (e.g. `"src/lib.rs"`).
+    /// Normalized POSIX relative path from workspace root, or canonical absolute path for `extra_dirs`.
     pub path: String,
     /// Entry basename (e.g. `"lib.rs"`).
     pub name: String,
@@ -867,13 +1023,13 @@ pub struct WorkspaceFsEntry {
     pub executable: bool,
 }
 
-/// Directory listing request for Control Plane `"workspace.fs.list"`.
+/// Directory listing request for Control Plane `"<ns>.fs.list"`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsListRequest {
-    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    /// Optional logical workspace identifier (defaults to `"default"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Optional workspace-relative directory path (defaults to `"."`).
+    pub workspace_id: Option<String>,
+    /// Optional directory path: relative to workspace root or absolute path inside the workspace (defaults to `"."`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// When `true`, recursively traverses subdirectories up to `max_depth`.
@@ -890,27 +1046,27 @@ pub struct WorkspaceFsListRequest {
     pub limit: Option<usize>,
 }
 
-/// Directory listing response for Control Plane `"workspace.fs.list"`.
+/// Directory listing response for Control Plane `"<ns>.fs.list"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsListResponse {
-    /// Owning workspace mount group.
-    pub group: String,
-    /// Normalized listed directory path (`"."` for root).
+    /// Owning logical workspace identifier.
+    pub workspace_id: String,
+    /// Normalized listed directory path (`"."`, relative path, or canonical `extra_dir` path).
     pub path: String,
-    /// Deterministic entries sorted directories-first then lexicographically by path.
+    /// Deterministic entries sorted directories-first then lexicographically by name.
     pub entries: Vec<WorkspaceFsEntry>,
     /// `true` when additional entries existed beyond `limit`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
 }
 
-/// Bounded file preview request for Control Plane `"workspace.fs.read"`.
+/// Bounded file preview request for Control Plane `"<ns>.fs.read"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsReadRequest {
-    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    /// Optional logical workspace identifier (defaults to `"default"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Workspace-relative path to a regular file.
+    pub workspace_id: Option<String>,
+    /// Path to a regular file: relative to workspace root or absolute path inside the workspace.
     pub path: String,
     /// Byte offset to start reading from (default `0`).
     #[serde(default)]
@@ -920,12 +1076,12 @@ pub struct WorkspaceFsReadRequest {
     pub max_bytes: Option<usize>,
 }
 
-/// Bounded file preview response for Control Plane `"workspace.fs.read"`.
+/// Bounded file preview response for Control Plane `"<ns>.fs.read"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsReadResponse {
-    /// Owning workspace mount group.
-    pub group: String,
-    /// Normalized workspace-relative file path.
+    /// Owning logical workspace identifier.
+    pub workspace_id: String,
+    /// Normalized file path (relative to root or canonical `extra_dir` path).
     pub path: String,
     /// Detected MIME type (`infer` magic bytes + text-extension fallback).
     pub mime: String,
@@ -933,7 +1089,7 @@ pub struct WorkspaceFsReadResponse {
     pub size_bytes: u64,
     /// Starting byte offset of this slice.
     pub offset_bytes: u64,
-    /// Exact number of source bytes covered by `content` (0 when `is_binary == true`).
+    /// Exact number of source bytes covered by `content` (`0` when `is_binary == true`).
     pub bytes_read: usize,
     /// `true` when binary data was detected (`content` is omitted; use `workspace.fs.export_blob`).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -946,13 +1102,13 @@ pub struct WorkspaceFsReadResponse {
     pub content: Option<String>,
 }
 
-/// File export request for Control Plane `"workspace.fs.export_blob"`.
+/// File export request for Control Plane `"<ns>.fs.export_blob"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsExportBlobRequest {
-    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    /// Optional logical workspace identifier (defaults to `"default"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Workspace-relative path to a regular file to upload into `oms` `BlobStore`.
+    pub workspace_id: Option<String>,
+    /// Path to a regular file: relative to workspace root or absolute path inside the workspace.
     pub path: String,
     /// Optional explicit MIME type override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -962,14 +1118,14 @@ pub struct WorkspaceFsExportBlobRequest {
     pub name: Option<String>,
 }
 
-/// File export receipt returned by Control Plane `"workspace.fs.export_blob"`.
+/// File export receipt returned by Control Plane `"<ns>.fs.export_blob"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFsExportBlobResponse {
-    /// Owning workspace mount group.
-    pub group: String,
+    /// Owning logical workspace identifier.
+    pub workspace_id: String,
     /// Content-addressed `BlobId` downloadable via `/v1/blobs/{blob_id}`.
     pub blob_id: String,
-    /// Normalized workspace-relative source path.
+    /// Normalized source file path.
     pub path: String,
     /// Resolved MIME type uploaded to `BlobStore`.
     pub mime: String,
@@ -980,24 +1136,24 @@ pub struct WorkspaceFsExportBlobResponse {
     pub size_bytes: u64,
 }
 
-/// Structured kill request payload for Control Plane `"workspace.kill"`.
+/// Structured kill request payload for Control Plane `"<ns>.kill"`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceKillRequest {
-    /// Optional workspace mount group filter.
+    /// Optional logical workspace filter (e.g. `"o-machine"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+    pub workspace_id: Option<String>,
     /// Optional specific process identifier to terminate (e.g. `"p1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_id: Option<String>,
     /// Optional owning [`BotId`] whose running processes should be terminated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<BotId>,
-    /// When `true`, terminates every currently running process across matching mounts.
+    /// When `true`, terminates every currently running process matching `workspace_id` (or node-wide).
     #[serde(default)]
     pub all: bool,
 }
 
-/// Structured kill response for Control Plane `"workspace.kill"`.
+/// Structured kill response for Control Plane `"<ns>.kill"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceKillReport {
     /// Process IDs actively running and terminated by this request.

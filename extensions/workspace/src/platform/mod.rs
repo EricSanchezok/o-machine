@@ -30,13 +30,15 @@ pub struct LaunchSpec {
     pub command: String,
     /// Canonical working directory strictly inside the mounted workspace.
     pub cwd: PathBuf,
-    /// Canonical root of the mounted workspace (used as Landlock RW boundary).
+    /// Canonical root of the logical workspace (used as Landlock RW boundary).
     pub workspace_root: PathBuf,
-    /// Mount-scoped isolated child `$HOME` directory outside user workdirs (Landlock RW).
+    /// Additional canonical host directories attached to the logical workspace (Landlock RW).
+    pub extra_dirs: Vec<PathBuf>,
+    /// Workspace-scoped isolated child `$HOME` directory outside user workdirs (Landlock RW).
     pub home_dir: PathBuf,
     /// Private per-process temporary directory (`TMPDIR` / `TEMP` / `TMP`; Landlock RW for this process only).
     pub temp_dir: PathBuf,
-    /// Optional mount-scoped spool log directory (`<spool_dir>/<group>/logs`; Landlock RO for this mount only).
+    /// Optional workspace-scoped spool log directory (`<spool_dir>/<workspace_id>/logs`; Landlock RO).
     pub spool_logs_dir: Option<PathBuf>,
     /// Optional read-only synced skills root exposed as `$OMACHINE_SKILLS_DIR` and confined RO in Landlock.
     pub skills_dir: Option<PathBuf>,
@@ -171,6 +173,9 @@ pub fn build_linux_sandbox_plan(spec: &LaunchSpec) -> LinuxSandboxPlan {
         .map(PathBuf::from)
         .collect();
     push_unique_path(&mut read_write_paths, spec.workspace_root.clone());
+    for extra in &spec.extra_dirs {
+        push_unique_path(&mut read_write_paths, extra.clone());
+    }
     push_unique_path(&mut read_write_paths, spec.home_dir.clone());
     push_unique_path(&mut read_write_paths, spec.temp_dir.clone());
 

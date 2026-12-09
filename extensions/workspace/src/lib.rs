@@ -2,14 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! First-party hot-pluggable workspace execution and binary blob-bridging extension for
+//! First-party hot-pluggable multi-workspace execution and binary blob-bridging extension for
 //! O-Machine (`om-ext-workspace`), built exclusively on [`sdk`] and [`host`] with zero direct
 //! dependency on `kernel` or `gateway`.
 //!
 //! Delivered as two decoupled out-of-process binaries:
 //! - `oms-ext-workspace` (`host` feature): Cloud Linux Sidecar / supervised extension daemon
-//!   serving `exec`, `proc`, `pull_blob`, `push_blob`, `BotStatus::Closed` process reaping, and
-//!   `workspace.*` Control Plane RPCs.
+//!   serving a single fixed `"ws"` Bot capability group (`exec`, `proc`, `pull_blob`, `push_blob`,
+//!   `install_skill`, `delete_skill`), `BeforeInfer` `<workspace_context>` injection,
+//!   `BotStatus::Closed` process reaping, and `<ns>.*` Control Plane RPCs.
 //! - `om-workspace` (`client` feature): companion CLI automatically dispatched by `om workspace ...`.
 
 pub mod config;
@@ -59,23 +60,31 @@ pub use contract::{
     CONFIG_KEY_MAX_PROC_LIFETIME_SECS, CONFIG_KEY_MIRROR_MODE, CONFIG_KEY_REAP_ON_BOT_CLOSE,
     CONFIG_KEY_SANDBOX_MODE, CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ,
     CONTROL_KILL, CONTROL_PROC_GET, CONTROL_PROC_INPUT, CONTROL_PROC_LOGS, CONTROL_PROCS,
-    CONTROL_STATUS, CONTROL_TEST_CONFIG, DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_EXITED_TTL_SECS,
-    DEFAULT_FS_LIST_LIMIT, DEFAULT_INLINE_OUTPUT_BYTES, DEFAULT_KILL_GRACE_MS,
-    DEFAULT_MAX_EXITED_RETAINED, DEFAULT_MAX_SPOOL_FILE_BYTES, DEFAULT_PIPE_DRAIN_GRACE_MS,
-    DEFAULT_PROC_DETAIL_TAIL_BYTES, DEFAULT_PROC_LOGS_TAIL_BYTES, DEFAULT_PROGRESS_HEARTBEAT_MS,
-    DEFAULT_RAM_RING_BYTES, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP,
-    DEFAULT_YIELD_MS, MAX_CLIENT_READ_BYTES, MAX_FS_LIST_DEPTH, MAX_FS_LIST_LIMIT,
-    MAX_PROC_LOGS_WAIT_MS, MirrorMode, MirrorProfile, ProcessCounts, ProcessState, ProcessSummary,
-    Result, SIGNAL_PROC_EXITED, SIGNAL_PROC_STARTED, SIGNAL_SKILLS_SYNCED, SandboxLevel,
-    SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC,
-    TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig, WorkspaceConfigTestReport, WorkspaceError,
-    WorkspaceFsEntry, WorkspaceFsEntryKind, WorkspaceFsExportBlobRequest,
-    WorkspaceFsExportBlobResponse, WorkspaceFsListRequest, WorkspaceFsListResponse,
-    WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceHealthCheck, WorkspaceKillReport,
-    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount, WorkspaceMountProbe,
-    WorkspaceMountStatus, WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
-    WorkspaceProcInputResponse, WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
-    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    CONTROL_STATUS, CONTROL_TEST_CONFIG, CONTROL_WORKSPACE_LIST, CONTROL_WORKSPACE_REMOVE,
+    CONTROL_WORKSPACE_UPSERT, DEFAULT_BEFORE_INFER_TIMEOUT_MS, DEFAULT_CLIENT_READ_MAX_BYTES,
+    DEFAULT_EXITED_TTL_SECS, DEFAULT_FS_LIST_LIMIT, DEFAULT_INLINE_OUTPUT_BYTES,
+    DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED, DEFAULT_MAX_SPOOL_FILE_BYTES,
+    DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROC_DETAIL_TAIL_BYTES, DEFAULT_PROC_LOGS_TAIL_BYTES,
+    DEFAULT_PROGRESS_HEARTBEAT_MS, DEFAULT_RAM_RING_BYTES, DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    DEFAULT_WORKSPACE_GROUP, DEFAULT_WORKSPACE_ID, DEFAULT_YIELD_MS, HOOK_WORKSPACE_CONTEXT,
+    LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, MAX_BEFORE_INFER_BOT_BYTES,
+    MAX_BEFORE_INFER_FG_BYTES, MAX_CLIENT_READ_BYTES, MAX_FS_LIST_DEPTH, MAX_FS_LIST_LIMIT,
+    MAX_PROC_LOGS_WAIT_MS, MAX_WORKSPACE_EXTRA_DIRS, MAX_WORKSPACE_ID_LEN, MAX_WORKSPACE_NAME_LEN,
+    MAX_WORKSPACES_PER_NODE, MirrorMode, MirrorProfile, PersistedWorkspacesState, ProcessCounts,
+    ProcessState, ProcessSummary, Result, SIGNAL_SUFFIX_PROC_EXITED, SIGNAL_SUFFIX_PROC_STARTED,
+    SIGNAL_SUFFIX_SKILLS_SYNCED, SIGNAL_SUFFIX_WORKSPACES_CHANGED, STATE_KEY_WORKSPACES,
+    SandboxLevel, SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL,
+    TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACES_STATE_SCHEMA_VERSION, WorkspaceConfig,
+    WorkspaceConfigTestReport, WorkspaceError, WorkspaceFsEntry, WorkspaceFsEntryKind,
+    WorkspaceFsExportBlobRequest, WorkspaceFsExportBlobResponse, WorkspaceFsListRequest,
+    WorkspaceFsListResponse, WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceHealth,
+    WorkspaceHealthCheck, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits,
+    WorkspaceListRequest, WorkspaceListResponse, WorkspaceProbeSummary, WorkspaceProcDetail,
+    WorkspaceProcGetRequest, WorkspaceProcInputRequest, WorkspaceProcInputResponse,
+    WorkspaceProcLogsRequest, WorkspaceProcLogsResponse, WorkspaceProcsReport,
+    WorkspaceProcsRequest, WorkspaceRecord, WorkspaceRemoveRequest, WorkspaceRemoveResponse,
+    WorkspaceStatus, WorkspaceStatusReport, WorkspaceUpsertRequest, WorkspaceUpsertResponse,
+    is_valid_workspace_id,
 };
 #[cfg(feature = "host")]
 pub use handler::WorkspaceManager;
@@ -84,7 +93,7 @@ pub use network::{
     CHINA_MIRROR_ENV_DEFAULTS, apply_mirror_defaults, resolve_mirror_profile, select_mirror_profile,
 };
 #[cfg(feature = "host")]
-pub use path::{CollectedWorkspaceFile, WorkspaceDir, WorkspaceFileSlice};
+pub use path::{CollectedWorkspaceFile, WorkspaceDir, WorkspaceDirs, WorkspaceFileSlice};
 #[cfg(feature = "host")]
 pub use probe::{WorkspaceProbe, probe_workspace};
 #[cfg(feature = "host")]

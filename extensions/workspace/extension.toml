@@ -4,7 +4,7 @@ schema_version = 1
 id = "workspace"
 version = "0.1.0"
 name = "Workspace Executor"
-description = "Hot-pluggable workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OMACHINE_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
+description = "Hot-pluggable multi-workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OMACHINE_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
 protocol = "om-ext/0-alpha"
 
 [runtime]
@@ -14,7 +14,8 @@ cli_command = "bin/om-workspace"
 pass_env = []
 
 [permissions]
-upcalls = ["capability", "control", "signal"]
+upcalls = ["capability", "hook", "control", "signal"]
+hook_points = ["before_infer"]
 control_provide = ["workspace"]
 signal_emit = ["workspace"]
 syscalls = ["storage", "skills"]
@@ -44,7 +45,7 @@ default = "auto"
 key = "allow_skill_write"
 type = "boolean"
 title = "Allow Skill Authoring Tools"
-description = "Expose install_skill and delete_skill workspace tools on each mounted workspace"
+description = "Expose install_skill and delete_skill tools on this workspace node"
 default = true
 
 [[config.fields]]
@@ -67,7 +68,7 @@ default = 20000
 key = "max_concurrent_procs"
 type = "integer"
 title = "Max Concurrent Processes"
-description = "Maximum concurrent running processes per mounted workspace (0 = unlimited)"
+description = "Maximum concurrent running processes per workspace (0 = unlimited)"
 min = 0
 max = 1024
 default = 0
@@ -85,7 +86,7 @@ default = 0
 key = "max_exited_retained"
 type = "integer"
 title = "Max Exited Processes Retained"
-description = "Maximum exited process summaries and log spools retained per mounted workspace (0 = unlimited)"
+description = "Maximum exited process summaries and log spools retained per workspace (0 = unlimited)"
 min = 0
 max = 10000
 default = 64

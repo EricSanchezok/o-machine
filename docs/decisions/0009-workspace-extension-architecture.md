@@ -30,6 +30,10 @@ At the same time, agent workflows need two tightly coupled workspace capabilitie
 
 Chosen option: **Option 1** — implement `extensions/workspace` (`om-ext-workspace`: `oms-ext-workspace` + `om-workspace` + `extension.toml`) exclusively on top of `crates/sdk`, exposing 4 orthogonal tools (`exec`, `proc`, `pull_blob`, `push_blob`) per mounted workspace plus `workspace.{status,procs,kill}` Control Plane RPCs. Optimize Cloud Linux Sidecars first using mature safe Rust crates (`process-wrap 11`, `cap-std 4`, `landlock 0.4`, `strip-ansi-escapes 0.2`, `infer 0.22`) and a zero-`unsafe` self-reexec helper (`_exec-child`), while keeping clean, honest `platform/` seams for macOS and Windows and defaulting operational quotas to unlimited (`0` / `None`).
 
+### Evolution note (Spec 0010 — multi-workspace & dynamic hot-mount)
+
+Building directly on Option 1 and [ADR 0021](0021-core-primitives-labels-ext-directory-and-reasoning.md) / [ADR 0023](0023-agent-native-tool-surface-and-output-projections.md), `extensions/workspace` evolved from static per-mount groups (`--mount <group>=<dir>`) to a single fixed `"ws"` `CapabilityGroup` per node routed via `Bot.labels` (`workspace.node` + `workspace.id`), multi-directory `WorkspaceDirs` (`root` + `extra_dirs` enforced symmetrically by `cap-std` and Linux Landlock), a single node-wide `ProcessManager` with strict caller-owner `proc` isolation, a `BeforeInfer` `<workspace_context>` hook, cloud-authoritative `StateStore` persistence, `13` `<id>.*` Control Plane RPCs (adding `workspace.{list,upsert,remove}`), and `4` `SignalSpec`s (adding `<ns>.workspaces.changed`). All core drivers of Option 1 (out-of-process `ExtensionPlane`, minimal tool surface, zero `unsafe`, Cloud Linux Sidecar hardening, and unlimited operational defaults) remain unchanged.
+
 ### Positive Consequences
 
 - **Physical blast-radius isolation**: Running `oms-ext-workspace` inside one or more unprivileged Docker Sidecar containers keeps `oms` minimal, prevents secret/DB exposure, isolates OOMs per container, and supports heterogeneous environments (e.g., offline Python, Playwright, GPU) on one `oms` with zero code changes.

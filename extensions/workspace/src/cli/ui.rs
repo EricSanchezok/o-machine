@@ -14,9 +14,11 @@ use host::theme::{
 use proto::Actor;
 
 use crate::contract::{
-    ProcessState, ProcessSummary, WorkspaceFsEntryKind, WorkspaceFsExportBlobResponse,
-    WorkspaceFsListResponse, WorkspaceFsReadResponse, WorkspaceKillReport, WorkspaceMountProbe,
-    WorkspaceProcDetail, WorkspaceProcInputResponse, WorkspaceStatusReport,
+    DEFAULT_WORKSPACE_ID, ProcessState, ProcessSummary, WorkspaceFsEntryKind,
+    WorkspaceFsExportBlobResponse, WorkspaceFsListResponse, WorkspaceFsReadResponse,
+    WorkspaceHealth, WorkspaceKillReport, WorkspaceProbeSummary, WorkspaceProcDetail,
+    WorkspaceProcInputResponse, WorkspaceRemoveResponse, WorkspaceStatus, WorkspaceStatusReport,
+    WorkspaceUpsertResponse,
 };
 
 const MAX_COMMAND_PREVIEW_CHARS: usize = 60;
@@ -105,6 +107,17 @@ pub const fn format_process_state_badge(
     }
 }
 
+/// Formats a logical workspace health state with clean glyphs when color output is enabled.
+#[must_use]
+pub fn format_workspace_health(health: &WorkspaceHealth, mode: ColorMode) -> String {
+    match (health, mode) {
+        (WorkspaceHealth::Ready, ColorMode::Enabled) => "● ready".to_owned(),
+        (WorkspaceHealth::Ready, _) => "ready".to_owned(),
+        (WorkspaceHealth::Unavailable { .. }, ColorMode::Enabled) => "▲ unavailable".to_owned(),
+        (WorkspaceHealth::Unavailable { .. }, _) => "unavailable".to_owned(),
+    }
+}
+
 /// Formats normalized process termination metadata (`0`, `1`, `OOM`, `sig 15`, or `-`).
 #[must_use]
 pub fn format_process_exit(
@@ -135,7 +148,7 @@ pub fn format_actor_owner(owner: &Actor) -> String {
     }
 }
 
-fn format_mount_probe_summary(probe: Option<&WorkspaceMountProbe>) -> String {
+fn format_probe_summary(probe: Option<&WorkspaceProbeSummary>) -> String {
     let Some(p) = probe else {
         return "-".to_owned();
     };
@@ -165,6 +178,59 @@ fn format_mount_probe_summary(probe: Option<&WorkspaceMountProbe>) -> String {
     } else {
         parts.join(" · ")
     }
+}
+
+fn format_workspace_root_cell(ws: &WorkspaceStatus) -> String {
+    if ws.extra_dirs.is_empty() {
+        ws.root.clone()
+    } else {
+        format!("{} (+{} extra)", ws.root, ws.extra_dirs.len())
+    }
+}
+
+fn render_workspaces_table(
+    workspaces: &[WorkspaceStatus],
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let rows: Vec<Vec<String>> = workspaces
+        .iter()
+        .map(|w| {
+            let id_label = if w.is_default {
+                format!("{}*", w.workspace_id)
+            } else {
+                w.workspace_id.clone()
+            };
+            let env_cell = match &w.health {
+                WorkspaceHealth::Ready => format_probe_summary(w.probe.as_ref()),
+                WorkspaceHealth::Unavailable { reason } => {
+                    truncate_single_line(reason, MAX_COMMAND_PREVIEW_CHARS)
+                }
+            };
+            vec![
+                id_label,
+                w.name.as_deref().unwrap_or("-").to_owned(),
+                format_workspace_health(&w.health, mode),
+                format_workspace_root_cell(w),
+                format!("{} / {}", w.running_procs, w.exited_procs),
+                env_cell,
+            ]
+        })
+        .collect();
+    render_table_for_width(
+        &[
+            "Workspace",
+            "Name",
+            "Health",
+            "Root",
+            "Run/Exit",
+            "Environment",
+        ],
+        &rows,
+        &[0, 2, 4],
+        mode,
+        max_width,
+    )
 }
 
 fn build_workspace_status_rows(report: &WorkspaceStatusReport) -> Vec<(&'static str, String)> {
@@ -202,7 +268,11 @@ fn build_workspace_status_rows(report: &WorkspaceStatusReport) -> Vec<(&'static 
         }
     );
 
-    let mut rows = vec![
+    let mut rows = Vec::new();
+    if !report.node_id.is_empty() {
+        rows.push(("Node", report.node_id.clone()));
+    }
+    rows.extend([
         (
             "Host",
             format!("{}/{}", report.sandbox.os, report.sandbox.arch),
@@ -213,7 +283,7 @@ fn build_workspace_status_rows(report: &WorkspaceStatusReport) -> Vec<(&'static 
         ("Limits", limits_summary),
         ("Config Rev", report.config_revision.to_string()),
         ("Spool Dir", report.spool_dir.clone()),
-    ];
+    ]);
 
     let write_flag = if report.allow_skill_write {
         "on"
@@ -247,7 +317,7 @@ fn build_workspace_status_rows(report: &WorkspaceStatusReport) -> Vec<(&'static 
     rows
 }
 
-/// Renders the `om workspace status` summary card and mounted workspaces table.
+/// Renders the `om workspace status` summary card and logical workspaces table.
 #[must_use]
 pub fn render_workspace_status(
     report: &WorkspaceStatusReport,
@@ -269,37 +339,91 @@ pub fn render_workspace_status(
         );
     }
 
-    if !report.mounts.is_empty() {
-        let mount_rows: Vec<Vec<String>> = report
-            .mounts
-            .iter()
-            .map(|m| {
-                vec![
-                    m.group.clone(),
-                    m.root.clone(),
-                    format!("{} / {}", m.running_procs, m.exited_procs),
-                    format_mount_probe_summary(m.probe.as_ref()),
-                ]
-            })
-            .collect();
+    if !report.workspaces.is_empty() {
         let _ = write!(
             out,
             "\n\n{}\n{}",
-            render_header(
-                &format!("Mounted Workspaces ({})", report.mounts.len()),
-                mode
-            ),
-            render_table_for_width(
-                &["Group", "Root", "Run/Exit", "Environment"],
-                &mount_rows,
-                &[0, 2],
-                mode,
-                max_width,
-            )
+            render_header(&format!("Workspaces ({})", report.workspaces.len()), mode),
+            render_workspaces_table(&report.workspaces, mode, max_width)
         );
     }
 
     out
+}
+
+/// Renders the `om workspace list` table (or muted empty state).
+#[must_use]
+pub fn render_workspace_list(
+    workspaces: &[WorkspaceStatus],
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    if workspaces.is_empty() {
+        return format!(
+            "{}\n{}",
+            render_header("Workspaces", mode),
+            muted("No logical workspaces registered.", mode)
+        );
+    }
+    format!(
+        "{}\n{}",
+        render_header(&format!("Workspaces ({})", workspaces.len()), mode),
+        render_workspaces_table(workspaces, mode, max_width)
+    )
+}
+
+/// Renders the `om workspace add` result card.
+#[must_use]
+pub fn render_workspace_upsert(
+    res: &WorkspaceUpsertResponse,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let ws = &res.workspace;
+    let verb = if res.created { "Registered" } else { "Updated" };
+    let badge = success_badge(&format!("{verb} workspace '{}'", ws.workspace_id), mode);
+    let mut rows = vec![
+        ("Workspace", ws.workspace_id.clone()),
+        ("Health", format_workspace_health(&ws.health, mode)),
+        ("Root", ws.root.clone()),
+    ];
+    if let Some(ref name) = ws.name {
+        rows.insert(1, ("Name", name.clone()));
+    }
+    if !ws.extra_dirs.is_empty() {
+        rows.push(("Extra Dirs", ws.extra_dirs.join(", ")));
+    }
+    if let Some(ref probe) = ws.probe {
+        rows.push(("Environment", format_probe_summary(Some(probe))));
+    }
+    format!(
+        "{badge}\n{}",
+        render_kv_table_for_width(&rows, mode, max_width)
+    )
+}
+
+/// Renders the `om workspace remove` status badge.
+#[must_use]
+pub fn render_workspace_remove(res: &WorkspaceRemoveResponse, mode: ColorMode) -> String {
+    if !res.removed {
+        return warning_badge(
+            &format!("Workspace '{}' was not found.", res.workspace_id),
+            mode,
+        );
+    }
+    if res.killed_procs.is_empty() {
+        success_badge(&format!("Removed workspace '{}'", res.workspace_id), mode)
+    } else {
+        success_badge(
+            &format!(
+                "Removed workspace '{}' (terminated {} process(es): {})",
+                res.workspace_id,
+                res.killed_procs.len(),
+                res.killed_procs.join(", ")
+            ),
+            mode,
+        )
+    }
 }
 
 /// Renders the `om workspace procs` header and responsive process table (or muted empty state).
@@ -321,7 +445,7 @@ pub fn render_workspace_procs(
         .iter()
         .map(|p| {
             vec![
-                p.group.clone(),
+                p.workspace_id.clone(),
                 p.proc_id.clone(),
                 format_actor_owner(&p.owner),
                 format_process_state_badge(p.state, p.oom_killed, mode).to_owned(),
@@ -337,7 +461,13 @@ pub fn render_workspace_procs(
         render_header(&format!("Workspace Processes ({})", procs.len()), mode),
         render_table_for_width(
             &[
-                "Group", "Proc", "Owner", "State", "Exit", "Elapsed", "Command"
+                "Workspace",
+                "Proc",
+                "Owner",
+                "State",
+                "Exit",
+                "Elapsed",
+                "Command",
             ],
             &rows,
             &[1, 3, 4, 5, 0],
@@ -356,7 +486,10 @@ pub fn render_workspace_proc_detail(
 ) -> String {
     let p = &detail.summary;
     let mut rows = vec![
-        ("Process", format!("{} (group: {})", p.proc_id, p.group)),
+        (
+            "Process",
+            format!("{} (workspace: {})", p.proc_id, p.workspace_id),
+        ),
         (
             "State",
             format_process_state_badge(p.state, p.oom_killed, mode).to_owned(),
@@ -449,7 +582,7 @@ pub fn render_workspace_proc_input(
             "Wrote {} to '{}' ({}){eof_note}",
             format_bytes(u64::try_from(receipt.bytes_written).unwrap_or(u64::MAX)),
             receipt.proc.proc_id,
-            receipt.proc.group
+            receipt.proc.workspace_id
         ),
         mode,
     )
@@ -462,7 +595,7 @@ pub fn render_workspace_fs_list(
     mode: ColorMode,
     max_width: Option<u16>,
 ) -> String {
-    let title = format!("Workspace Files · {}:{}", report.group, report.path);
+    let title = format!("Workspace Files · {}:{}", report.workspace_id, report.path);
     if report.entries.is_empty() {
         return format!(
             "{}\n{}",
@@ -515,7 +648,12 @@ pub fn render_workspace_fs_list(
 /// Renders the `om workspace read` bounded preview view.
 #[must_use]
 pub fn render_workspace_fs_read(report: &WorkspaceFsReadResponse, mode: ColorMode) -> String {
-    let title = format!("Workspace File · {}:{}", report.group, report.path);
+    let title = format!("Workspace File · {}:{}", report.workspace_id, report.path);
+    let ws_flag = if report.workspace_id == DEFAULT_WORKSPACE_ID {
+        String::new()
+    } else {
+        format!(" --workspace {}", report.workspace_id)
+    };
     let meta_line = format!(
         "{} · {} total · offset {} · read {}",
         report.mime,
@@ -535,7 +673,7 @@ pub fn render_workspace_fs_read(report: &WorkspaceFsReadResponse, mode: ColorMod
             "\n{}",
             warning_badge(
                 &format!(
-                    "Binary file detected ({}). Export via: om workspace export {}",
+                    "Binary file detected ({}). Export via: om workspace export {}{ws_flag}",
                     report.mime, report.path
                 ),
                 mode
@@ -561,7 +699,7 @@ pub fn render_workspace_fs_read(report: &WorkspaceFsReadResponse, mode: ColorMod
             "\n\n{}",
             muted(
                 &format!(
-                    "Truncated at {} bytes — continue with: om workspace read {} --offset {next_offset}",
+                    "Truncated at {} bytes — continue with: om workspace read {}{ws_flag} --offset {next_offset}",
                     report.bytes_read, report.path
                 ),
                 mode
@@ -580,7 +718,7 @@ pub fn render_workspace_fs_export(
 ) -> String {
     let base = format!(
         "Exported {}:{} -> {} ({}, {})",
-        receipt.group,
+        receipt.workspace_id,
         receipt.path,
         receipt.blob_id,
         receipt.mime,
