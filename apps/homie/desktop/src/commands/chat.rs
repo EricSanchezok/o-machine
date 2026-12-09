@@ -2,9 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for the `panel` chat timeline view.
+//! IPC commands for Domain 2 (`chat`): channel timeline, multimodal send, history, and search.
 
-use o_machine_homie_core::contract::{ChatSnapshot, SendMessageInput};
+use o_machine_homie_core::contract::{
+    ChatHistoryInput, ChatSearchInput, ChatSearchResult, ChatSnapshot, SendMessageInput,
+};
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
 
@@ -14,26 +16,55 @@ use crate::commands::map_err;
 /// Returns the current [`ChatSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_chat_get_snapshot(state: State<'_, HomieAppState>) -> ChatSnapshot {
+pub fn homie_chat_snapshot(state: State<'_, HomieAppState>) -> ChatSnapshot {
     state.runtime().chat_snapshot()
 }
 
-/// Submits a new chat message (`Priority::High` or `Urgent`).
+/// Submits a new user message (`Priority::High` or `Urgent`) with optional local file attachments.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn homie_chat_send_message(
+pub async fn homie_chat_send(
     state: State<'_, HomieAppState>,
     input: SendMessageInput,
-) -> Result<(), HomieErrorPayload> {
+) -> Result<ChatSnapshot, HomieErrorPayload> {
     state
         .runtime()
         .send_message(&input)
+        .await
         .map_err(|err| map_err(&err))
 }
 
-/// Cancels the active Foreground turn.
+/// Cancels the active Foreground turn and purges queued inputs for Homie's channel.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn homie_chat_cancel_turn(state: State<'_, HomieAppState>) -> Result<(), HomieErrorPayload> {
-    state.runtime().cancel_turn().map_err(|err| map_err(&err))
+pub async fn homie_chat_cancel(state: State<'_, HomieAppState>) -> Result<(), HomieErrorPayload> {
+    state
+        .runtime()
+        .cancel_turn()
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Paginates older persisted `Timeline::Channel` messages strictly before a cursor event ID.
+#[tauri::command]
+pub async fn homie_chat_load_history(
+    state: State<'_, HomieAppState>,
+    input: ChatHistoryInput,
+) -> Result<ChatSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .load_history(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Searches persisted `Timeline::Channel` messages via `event.search`.
+#[tauri::command]
+pub async fn homie_chat_search(
+    state: State<'_, HomieAppState>,
+    input: ChatSearchInput,
+) -> Result<ChatSearchResult, HomieErrorPayload> {
+    state
+        .runtime()
+        .search_history(&input)
+        .await
+        .map_err(|err| map_err(&err))
 }

@@ -17,7 +17,9 @@ export function PairingView() {
     try {
       await homieBridge.pairMachine({
         pairingUri: pairingUri.trim(),
+        machineName: null,
         deviceLabel: deviceLabel.trim() || null,
+        allowInsecureHttp: false,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Phase 1 scaffold placeholder.';

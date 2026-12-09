@@ -2,29 +2,31 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for Homie's optional bundled `oms-ext-workspace` sidecar.
+//! IPC commands for Domain 5 (`workspace`): Homie's optional bundled `oms-ext-workspace` sidecar.
 
-use o_machine_homie_core::contract::{
-    EVENT_EXTENSIONS_CHANGED, ExtensionsSnapshot, LocalWorkspaceToggleInput,
-};
+use o_machine_homie_core::contract::{LocalWorkspaceState, WorkspaceConfigureInput};
 use o_machine_homie_core::error::HomieErrorPayload;
-use tauri::{AppHandle, Emitter as _, State};
+use tauri::State;
 
 use crate::app::HomieAppState;
 use crate::commands::map_err;
 
-/// Enables, disables, or retargets Homie's optional local workspace sidecar.
+/// Returns the current [`LocalWorkspaceState`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_workspace_set_enabled(
-    app: AppHandle,
+pub fn homie_workspace_snapshot(state: State<'_, HomieAppState>) -> LocalWorkspaceState {
+    state.runtime().workspace_snapshot()
+}
+
+/// Enables, disables, or retargets Homie's optional local workspace sidecar.
+#[tauri::command]
+pub async fn homie_workspace_configure(
     state: State<'_, HomieAppState>,
-    input: LocalWorkspaceToggleInput,
-) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
-    let snapshot = state
+    input: WorkspaceConfigureInput,
+) -> Result<LocalWorkspaceState, HomieErrorPayload> {
+    state
         .runtime()
-        .set_local_workspace_enabled(&input)
-        .map_err(|err| map_err(&err))?;
-    let _ = app.emit(EVENT_EXTENSIONS_CHANGED, &snapshot);
-    Ok(snapshot)
+        .configure_workspace(&input)
+        .await
+        .map_err(|err| map_err(&err))
 }

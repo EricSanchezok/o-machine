@@ -1,0 +1,724 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Active O-Machine server session orchestration (`OMachineClient`, `ResilientDataConnection`,
+//! and `ResilientSignalConnection`) decoupled cleanly from any GUI framework.
+
+use std::sync::Arc;
+
+use proto::BlobId;
+use proto::actor::Actor;
+use proto::cancel::CancelToken;
+use proto::control::{BlobDisposition, ControlListScope};
+use proto::event::EventKind;
+use proto::signal::{RuntimeChangeKind, Signal, SignalFilter, SignalTopic};
+use proto::wire::{DataClientFrame, DataServerFrame, SignalServerFrame};
+use sdk::{ClientConfig, DataEvent, OMachineClient, SignalStreamEvent};
+use tokio::sync::mpsc;
+
+use crate::contract::{ConnectionState, HomieEvent, PetBubble};
+use crate::error::Result;
+use crate::runtime::SharedRuntime;
+use crate::runtime::chat::{
+    DEFAULT_PRESIGN_TTL_SECS, extract_bubble_preview, resolve_presigned_url,
+};
+use crate::store::LoadedMachine;
+
+/// Initial page size hydrated from `Timeline::Channel` upon connecting to a paired server.
+const INITIAL_HISTORY_LIMIT: usize = 50;
+
+/// Live handle to an active server session (clonable without holding `RuntimeState`).
+#[derive(Clone)]
+pub(crate) struct ActiveSession {
+    pub(crate) generation: u64,
+    pub(crate) machine_name: String,
+    pub(crate) source_id: String,
+    pub(crate) allow_insecure_http: bool,
+    pub(crate) client: OMachineClient,
+    pub(crate) data_tx: mpsc::Sender<DataClientFrame>,
+    pub(crate) cancel: CancelToken,
+}
+
+impl std::fmt::Debug for ActiveSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveSession")
+            .field("generation", &self.generation)
+            .field("machine_name", &self.machine_name)
+            .field("source_id", &self.source_id)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds an authenticated [`OMachineClient`] from a persisted [`LoadedMachine`], wiring an
+/// [`sdk::IdentityUpdateHook`] that persists verified endpoint and profile updates back into
+/// `machines.toml`.
+pub(crate) fn build_client_for_machine(
+    shared: &Arc<SharedRuntime>,
+    loaded: &LoadedMachine,
+) -> Result<OMachineClient> {
+    let mut cfg = ClientConfig::with_endpoints(
+        loaded.profile.endpoints.clone(),
+        loaded.token.as_str().to_owned(),
+    );
+    cfg.expected_machine_id
+        .clone_from(&loaded.profile.machine_id);
+    cfg.allow_insecure_http = loaded.profile.allow_insecure_http;
+    cfg.known_profile_version = loaded.profile.profile_version;
+
+    let hook_shared = Arc::clone(shared);
+    let hook_machine = loaded.name.clone();
+    cfg.on_identity_updated = Some(Arc::new(move |signed, effective_endpoints| {
+        if let Err(err) = hook_shared.store.update_machine_identity(
+            &hook_machine,
+            signed.profile.version,
+            signed.profile.display_name.clone(),
+            signed.profile.handle.clone(),
+            effective_endpoints,
+        ) {
+            tracing::warn!(
+                machine = %hook_machine,
+                error = %err,
+                "failed to persist verified server identity profile update"
+            );
+            return;
+        }
+        hook_shared.reload_machine_summaries_and_emit();
+    }));
+
+    Ok(OMachineClient::new(cfg)?)
+}
+
+/// Constructs Homie's canonical surgical Signal Bus subscription filter covering Bot lifecycle,
+/// Foreground turns, runtime topology/extension changes, token revocation, and all custom
+/// extension signals (`memory.*`, `scheduler.*`, `todo.*`, etc.).
+pub(crate) fn homie_signal_filter() -> SignalFilter {
+    SignalFilter::topics([
+        SignalTopic::Bots,
+        SignalTopic::Turns,
+        SignalTopic::Runtime,
+        SignalTopic::Auth,
+        SignalTopic::Custom,
+    ])
+    .with_custom_patterns(["*"])
+}
+
+/// Spawns resilient Data Plane and Signal Bus tasks for `loaded`, returning the active session
+/// handle bound to a fresh monotonic generation and [`CancelToken`].
+pub(crate) fn spawn_session(
+    shared: &Arc<SharedRuntime>,
+    loaded: &LoadedMachine,
+    generation: u64,
+    initial_since_id: u64,
+) -> Result<ActiveSession> {
+    let client = build_client_for_machine(shared, loaded)?;
+    let cancel = CancelToken::new();
+    let (data_tx, data_rx) = mpsc::channel::<DataClientFrame>(128);
+
+    let data_shared = Arc::clone(shared);
+    let data_client = client.clone();
+    let data_cancel = cancel.clone();
+    let data_source_id = loaded.profile.source_id.as_str().to_owned();
+    tokio::spawn(run_data_loop(
+        data_shared,
+        data_client,
+        data_source_id,
+        generation,
+        initial_since_id,
+        data_rx,
+        data_cancel,
+    ));
+
+    let sig_shared = Arc::clone(shared);
+    let sig_client = client.clone();
+    let sig_cancel = cancel.clone();
+    let sig_source_id = loaded.profile.source_id.as_str().to_owned();
+    tokio::spawn(run_signal_loop(
+        sig_shared,
+        sig_client,
+        sig_source_id,
+        generation,
+        sig_cancel,
+    ));
+
+    Ok(ActiveSession {
+        generation,
+        machine_name: loaded.name.clone(),
+        source_id: loaded.profile.source_id.as_str().to_owned(),
+        allow_insecure_http: loaded.profile.allow_insecure_http,
+        client,
+        data_tx,
+        cancel,
+    })
+}
+
+async fn run_data_loop(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    source_id: String,
+    generation: u64,
+    initial_since_id: u64,
+    mut outbound_rx: mpsc::Receiver<DataClientFrame>,
+    cancel: CancelToken,
+) {
+    let mut data_conn = client.connect_data_resilient("desktop", initial_since_id);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                data_conn.close();
+                break;
+            }
+            maybe_out = outbound_rx.recv() => {
+                let Some(frame) = maybe_out else {
+                    data_conn.close();
+                    break;
+                };
+                if let Err(err) = data_conn.send_frame(frame).await {
+                    tracing::warn!(error = %err, "failed to enqueue outbound DataClientFrame");
+                }
+            }
+            maybe_event = data_conn.recv() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                handle_data_event(&shared, &client, &source_id, generation, &cancel, event);
+            }
+        }
+    }
+}
+
+fn handle_data_event(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    source_id: &str,
+    generation: u64,
+    cancel: &CancelToken,
+    event: DataEvent,
+) {
+    if !shared.is_current_session(generation) {
+        return;
+    }
+
+    match event {
+        DataEvent::Connected { reconnected } => {
+            let (machine_snap, avatar_snap) = {
+                let mut guard = shared.write_state();
+                guard.connection = ConnectionState::Connected;
+                guard.last_machine_error = None;
+                (guard.machine_snapshot(), guard.avatar_intent())
+            };
+            shared.emit(HomieEvent::MachineChanged(machine_snap));
+            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+
+            spawn_initial_hydration(
+                Arc::clone(shared),
+                client.clone(),
+                source_id.to_owned(),
+                generation,
+                reconnected,
+                cancel.clone(),
+            );
+        }
+        DataEvent::Frame(frame) => {
+            handle_data_frame(shared, client, generation, cancel, frame);
+        }
+        DataEvent::Disconnected { error, will_retry } => {
+            let (machine_snap, chat_snap, avatar_snap) = {
+                let mut guard = shared.write_state();
+                guard.connection = if will_retry {
+                    ConnectionState::Reconnecting
+                } else {
+                    ConnectionState::Offline
+                };
+                guard.last_machine_error = Some(error);
+                guard.chat.clear_stream();
+                (
+                    guard.machine_snapshot(),
+                    guard.chat.snapshot(),
+                    guard.avatar_intent(),
+                )
+            };
+            shared.emit(HomieEvent::MachineChanged(machine_snap));
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
+        DataEvent::Closed => {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let (machine_snap, chat_snap, avatar_snap) = {
+                let mut guard = shared.write_state();
+                guard.connection = ConnectionState::Offline;
+                guard.chat.clear_stream();
+                (
+                    guard.machine_snapshot(),
+                    guard.chat.snapshot(),
+                    guard.avatar_intent(),
+                )
+            };
+            shared.emit(HomieEvent::MachineChanged(machine_snap));
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
+    }
+}
+
+fn handle_data_frame(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    generation: u64,
+    cancel: &CancelToken,
+    frame: DataServerFrame,
+) {
+    match frame {
+        DataServerFrame::Ack {
+            idempotency_key,
+            event_id,
+        } => {
+            let chat_snap = {
+                let mut guard = shared.write_state();
+                guard.chat.apply_ack(&idempotency_key, event_id);
+                guard.chat.snapshot()
+            };
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+        }
+        DataServerFrame::Sync { events, has_more } => {
+            let (chat_snap, uncached_blobs) = {
+                let mut guard = shared.write_state();
+                let uncached = guard.chat.ingest_events(&events, Some(has_more));
+                (guard.chat.snapshot(), uncached)
+            };
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+            spawn_blob_hydration(
+                Arc::clone(shared),
+                client.clone(),
+                generation,
+                uncached_blobs,
+                cancel.clone(),
+            );
+        }
+        DataServerFrame::Stream { turn_id, frame } => {
+            let (chat_snap, avatar_snap) = {
+                let mut guard = shared.write_state();
+                guard.chat.apply_stream_frame(turn_id, &frame);
+                (guard.chat.snapshot(), guard.avatar_intent())
+            };
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
+        DataServerFrame::Event { event } => {
+            let is_assistant = matches!(event.kind, EventKind::Assistant(_));
+            let bubble_preview = if is_assistant {
+                extract_bubble_preview(&event)
+            } else {
+                None
+            };
+            let (chat_snap, avatar_snap, uncached_blobs) = {
+                let mut guard = shared.write_state();
+                let uncached = guard.chat.ingest_event(&event);
+                let avatar = if is_assistant {
+                    guard.unread_count = guard.unread_count.saturating_add(1);
+                    if !guard.preferences.dnd
+                        && let Some(text) = bubble_preview
+                    {
+                        let seq = shared.next_bubble_id();
+                        guard.bubble = Some(PetBubble {
+                            id: seq,
+                            text,
+                            actionable: true,
+                        });
+                    }
+                    Some(guard.avatar_intent())
+                } else {
+                    None
+                };
+                (guard.chat.snapshot(), avatar, uncached)
+            };
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+            if let Some(avatar) = avatar_snap {
+                shared.emit(HomieEvent::AvatarChanged(avatar));
+            }
+            spawn_blob_hydration(
+                Arc::clone(shared),
+                client.clone(),
+                generation,
+                uncached_blobs,
+                cancel.clone(),
+            );
+        }
+    }
+}
+
+async fn run_signal_loop(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    source_id: String,
+    generation: u64,
+    cancel: CancelToken,
+) {
+    let mut signal_conn = client.connect_signals_resilient(homie_signal_filter());
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                signal_conn.close();
+                break;
+            }
+            maybe_event = signal_conn.recv() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                handle_signal_event(&shared, &client, &source_id, generation, &cancel, event);
+            }
+        }
+    }
+}
+
+fn handle_signal_event(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    source_id: &str,
+    generation: u64,
+    cancel: &CancelToken,
+    event: SignalStreamEvent,
+) {
+    if !shared.is_current_session(generation) {
+        return;
+    }
+
+    match event {
+        SignalStreamEvent::Subscribed { reconnected, .. } => {
+            if reconnected {
+                spawn_roster_and_extension_refresh(
+                    Arc::clone(shared),
+                    client.clone(),
+                    generation,
+                    cancel.clone(),
+                );
+            }
+        }
+        SignalStreamEvent::Frame(SignalServerFrame::Signal { signal }) => {
+            handle_live_signal(shared, client, source_id, generation, cancel, signal);
+        }
+        SignalStreamEvent::Frame(SignalServerFrame::Lagged { channel, skipped }) => {
+            tracing::warn!(
+                %channel,
+                skipped,
+                "signal stream lagged; refreshing bot roster and extension catalog"
+            );
+            spawn_roster_and_extension_refresh(
+                Arc::clone(shared),
+                client.clone(),
+                generation,
+                cancel.clone(),
+            );
+        }
+        SignalStreamEvent::Frame(SignalServerFrame::Error { code, message }) => {
+            tracing::warn!(%code, %message, "signal stream reported server error");
+        }
+        SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. })
+        | SignalStreamEvent::Disconnected { .. }
+        | SignalStreamEvent::Closed => {}
+    }
+}
+
+fn handle_live_signal(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    source_id: &str,
+    generation: u64,
+    cancel: &CancelToken,
+    signal: Signal,
+) {
+    match signal {
+        Signal::BotStatusChanged {
+            bot_id,
+            name,
+            status,
+            status_note,
+        } => {
+            let (bots_snap, avatar_snap) = {
+                let mut guard = shared.write_state();
+                guard.bots.apply_status_changed(
+                    bot_id.as_str(),
+                    &name,
+                    status,
+                    status_note.as_deref(),
+                );
+                (guard.bots.snapshot(), guard.avatar_intent())
+            };
+            shared.emit(HomieEvent::BotChanged(bots_snap));
+            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
+        Signal::BotUpdated { bot } => {
+            let (bots_snap, avatar_snap) = {
+                let mut guard = shared.write_state();
+                guard.bots.apply_updated(&bot);
+                (guard.bots.snapshot(), guard.avatar_intent())
+            };
+            shared.emit(HomieEvent::BotChanged(bots_snap));
+            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
+        Signal::TurnFinished { actor, .. } => {
+            if matches!(actor, Actor::Foreground) {
+                let (chat_snap, avatar_snap) = {
+                    let mut guard = shared.write_state();
+                    guard.chat.clear_stream();
+                    (guard.chat.snapshot(), guard.avatar_intent())
+                };
+                shared.emit(HomieEvent::ChatChanged(chat_snap));
+                shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+            }
+        }
+        Signal::RuntimeChanged { kind } => {
+            if matches!(
+                kind,
+                RuntimeChangeKind::Extensions
+                    | RuntimeChangeKind::ControlNamespaces
+                    | RuntimeChangeKind::Signals
+                    | RuntimeChangeKind::Config
+            ) {
+                let s = Arc::clone(shared);
+                let c = client.clone();
+                let tok = cancel.clone();
+                tokio::spawn(async move {
+                    let _ = tok
+                        .run_until_cancelled(refresh_extensions_catalog(&s, &c, generation))
+                        .await;
+                });
+            }
+        }
+        Signal::TokenRevoked {
+            source_id: revoked_src,
+            has_other_active_tokens,
+            reason,
+            ..
+        } => {
+            if revoked_src.as_str() == source_id && !has_other_active_tokens {
+                let (machine_snap, chat_snap, avatar_snap) = {
+                    let mut guard = shared.write_state();
+                    guard.connection = ConnectionState::Offline;
+                    guard.last_machine_error = Some(format!(
+                        "device token invalidated ({reason}); please re-pair"
+                    ));
+                    guard.chat.clear_stream();
+                    (
+                        guard.machine_snapshot(),
+                        guard.chat.snapshot(),
+                        guard.avatar_intent(),
+                    )
+                };
+                shared.emit(HomieEvent::MachineChanged(machine_snap));
+                shared.emit(HomieEvent::ChatChanged(chat_snap));
+                shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+                cancel.cancel();
+            }
+        }
+        Signal::Custom(custom) => {
+            let (sig_event, ext_snap) = {
+                let mut guard = shared.write_state();
+                let ev = guard.extensions.record_custom_signal(&custom);
+                (ev, guard.extensions.snapshot())
+            };
+            shared.emit(HomieEvent::ExtensionSignal(sig_event));
+            shared.emit(HomieEvent::ExtensionChanged(ext_snap));
+        }
+        Signal::EventAppended { .. }
+        | Signal::UsageRecorded { .. }
+        | Signal::SkillsChanged { .. }
+        | Signal::Stream { .. } => {}
+    }
+}
+
+fn spawn_initial_hydration(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    source_id: String,
+    generation: u64,
+    reconnected: bool,
+    cancel: CancelToken,
+) {
+    tokio::spawn(async move {
+        let _ = Box::pin(cancel.run_until_cancelled(async {
+            if !reconnected {
+                hydrate_initial_history(&shared, &client, &source_id, generation, &cancel).await;
+            }
+            let _ = tokio::join!(
+                refresh_bots_roster(&shared, &client, generation),
+                refresh_extensions_catalog(&shared, &client, generation),
+            );
+        }))
+        .await;
+    });
+}
+
+fn spawn_roster_and_extension_refresh(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    generation: u64,
+    cancel: CancelToken,
+) {
+    tokio::spawn(async move {
+        let _ = Box::pin(cancel.run_until_cancelled(async {
+            let _ = tokio::join!(
+                refresh_bots_roster(&shared, &client, generation),
+                refresh_extensions_catalog(&shared, &client, generation),
+            );
+        }))
+        .await;
+    });
+}
+
+async fn hydrate_initial_history(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    source_id: &str,
+    generation: u64,
+    cancel: &CancelToken,
+) {
+    let timeline = format!("channel:{source_id}");
+    match client
+        .timeline()
+        .events_before(&timeline, None, Some(INITIAL_HISTORY_LIMIT))
+        .await
+    {
+        Ok(page) => {
+            if !shared.is_current_session(generation) {
+                return;
+            }
+            let (chat_snap, uncached) = {
+                let mut guard = shared.write_state();
+                let uncached = guard.chat.ingest_events(&page.events, Some(page.has_more));
+                (guard.chat.snapshot(), uncached)
+            };
+            shared.emit(HomieEvent::ChatChanged(chat_snap));
+            spawn_blob_hydration(
+                Arc::clone(shared),
+                client.clone(),
+                generation,
+                uncached,
+                cancel.clone(),
+            );
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "initial channel history hydration skipped");
+        }
+    }
+}
+
+/// Refreshes the specialist Bot roster from `oms` and broadcasts updated snapshots.
+pub(crate) async fn refresh_bots_roster(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    generation: u64,
+) -> Result<()> {
+    let roster = client.bots().roster().await?;
+    if !shared.is_current_session(generation) {
+        return Ok(());
+    }
+    let (bots_snap, avatar_snap) = {
+        let mut guard = shared.write_state();
+        guard.bots.replace_roster(&roster);
+        (guard.bots.snapshot(), guard.avatar_intent())
+    };
+    shared.emit(HomieEvent::BotChanged(bots_snap));
+    shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+    Ok(())
+}
+
+/// Refreshes `ext.list`, `control.list(Extensions)`, and `signal.list` concurrently and broadcasts
+/// an updated [`crate::contract::ExtensionsSnapshot`].
+pub(crate) async fn refresh_extensions_catalog(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    generation: u64,
+) -> Result<()> {
+    let ext_api = client.extensions();
+    let rt_api = client.runtime();
+    let sig_api = client.signals();
+    let (ext_res, ctrl_res, sig_res) = tokio::join!(
+        ext_api.list(),
+        rt_api.controls_filtered(ControlListScope::Extensions, None),
+        sig_api.list(),
+    );
+    let extensions = ext_res.unwrap_or_else(|err| {
+        tracing::debug!(error = %err, "ext.list unavailable on connected server");
+        Vec::new()
+    });
+    let control_services = ctrl_res?;
+    let signals = sig_res?;
+
+    if !shared.is_current_session(generation) {
+        return Ok(());
+    }
+    let ext_snap = {
+        let mut guard = shared.write_state();
+        guard
+            .extensions
+            .replace_catalog(&extensions, &control_services, &signals);
+        guard.extensions.snapshot()
+    };
+    shared.emit(HomieEvent::ExtensionChanged(ext_snap));
+    Ok(())
+}
+
+/// Asynchronously mints short-lived `blob.presign` download URLs for uncached blob attachments.
+pub(crate) fn spawn_blob_hydration(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    generation: u64,
+    blobs: Vec<BlobId>,
+    cancel: CancelToken,
+) {
+    if blobs.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = cancel
+            .run_until_cancelled(async {
+                let mut hydrated_any = false;
+                for blob_id in blobs {
+                    if !shared.is_current_session(generation) {
+                        return;
+                    }
+                    match client
+                        .blobs()
+                        .presign(
+                            &blob_id,
+                            Some(DEFAULT_PRESIGN_TTL_SECS),
+                            BlobDisposition::Inline,
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            let full_url =
+                                resolve_presigned_url(&client.active_endpoint(), &receipt.url_path);
+                            let mut guard = shared.write_state();
+                            guard.chat.record_presigned_url(
+                                blob_id.as_str(),
+                                &full_url,
+                                receipt.expires_at_ms,
+                            );
+                            hydrated_any = true;
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                blob_id = %blob_id,
+                                error = %err,
+                                "failed to presign blob attachment"
+                            );
+                        }
+                    }
+                }
+                if hydrated_any && shared.is_current_session(generation) {
+                    let chat_snap = shared.read_state().chat.snapshot();
+                    shared.emit(HomieEvent::ChatChanged(chat_snap));
+                }
+            })
+            .await;
+    });
+}

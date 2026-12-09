@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Pure-Rust zero-GUI domain core, typed ts-rs contracts, and deterministic companion state machine for apps/homie"
+description = "Pure-Rust zero-GUI domain core, typed ts-rs contracts, durable 0600 store, and O-Machine companion runtime for apps/homie"
 
 [lib]
 name = "o_machine_homie_core"
@@ -14,17 +14,29 @@ path = "src/lib.rs"
 test = false
 
 [dependencies]
-proto.workspace = true
+proto = { workspace = true, features = ["verify"] }
 host.workspace = true
 sdk = { workspace = true, features = ["client"] }
 
+bytes.workspace = true
+infer.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 ts-rs.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
+kernel = { path = "../../../crates/kernel" }
+storage = { path = "../../../crates/storage" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 
 [lints]
 workspace = true

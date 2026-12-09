@@ -2,8 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Cloud extension visibility and Homie's single-track optional local `oms-ext-workspace`
-//! sidecar contracts.
+//! Universal extension discovery (`ext.list`, `control.list`, `signal.list`), declarative
+//! configuration (`ext.config.*`), generic Control Plane RPC pass-through, and live
+//! `Signal::Custom` streaming contracts.
+//!
+//! Enables Homie to work dynamically with `memory@1.0`, `scheduler@1.0`, `todo@1.0`,
+//! `realtime@1.0`, or any future third-party extension with zero compile-time coupling.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -24,13 +28,23 @@ pub enum ExtensionHealth {
     Failed,
 }
 
+/// Whether an extension is supervised by `oms` or connected externally as a sidecar / remote node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionManagementKind {
+    /// Installed and supervised locally by `oms`'s `ExtensionHost`.
+    Supervised,
+    /// Externally hosted sidecar or remote paired device node.
+    External,
+}
+
 /// Summary item for one extension reported by `oms` (`ext.list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionItem {
     /// Local mount `ExtensionId`.
     pub id: String,
-    /// Global `PackageId` (e.g. `omachine/memory`).
+    /// Global `PackageId` (e.g. `omachine/memory`), when known.
     pub package_id: String,
     /// Human-readable extension name.
     pub name: String,
@@ -38,55 +52,127 @@ pub struct ExtensionItem {
     pub health: ExtensionHealth,
     /// Semantic version string.
     pub version: String,
+    /// Management posture (`supervised` vs `external`).
+    pub management: ExtensionManagementKind,
+    /// Active Control Plane namespaces registered by this extension (e.g. `["memory"]`).
+    pub control_namespaces: Vec<String>,
+    /// Versioned `InterfaceContract` and `SignalContract` identifiers provided (e.g. `"memory@1.0"`,
+    /// `"signal:memory@1.0"`).
+    pub provides: Vec<String>,
 }
 
-/// Runtime status of Homie's optional bundled `oms-ext-workspace` sidecar.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum LocalWorkspaceStatus {
-    /// Opt-in toggle is off; pure cloud-client posture.
-    #[default]
-    Disabled,
-    /// Sidecar process is starting and connecting outbound to `oms`.
-    Starting,
-    /// Sidecar is online and confined to the user-selected root directory.
-    Running,
-    /// Sidecar encountered a launch or connectivity error.
-    Error,
-}
-
-/// Status and configuration of Homie's opt-in local workspace sidecar.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalWorkspaceState {
-    /// Whether the user has opted into local workspace execution.
-    pub enabled: bool,
-    /// Live sidecar lifecycle state.
-    pub status: LocalWorkspaceStatus,
-    /// Dedicated `ExtensionId` (e.g. `ws-homie-mac`) when enabled.
-    pub extension_id: Option<String>,
-    /// User-authorized root directory path confined by OS sandbox.
-    pub root_dir: Option<String>,
-    /// Optional concise error diagnostic when `status == Error`.
-    pub last_error: Option<String>,
-}
-
-/// Input payload to enable, disable, or retarget Homie's bundled local workspace sidecar.
+/// Summary of one live Control Plane action exposed by an extension (`control.list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct LocalWorkspaceToggleInput {
-    /// Desired enabled state.
-    pub enabled: bool,
-    /// Optional authorized root directory path.
-    pub root_dir: Option<String>,
+pub struct ControlActionItem {
+    /// Action suffix within its owning namespace (e.g. `"search"`, `"list"`, `"dream"`).
+    pub action: String,
+    /// Human-readable description of what this action does.
+    pub description: String,
 }
 
-/// Combined extensions & local workspace snapshot pushed to `ExtensionsView`.
+/// Live Control Plane service discovered via `control.list` (`scope = "extensions"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlServiceItem {
+    /// Registered Control Plane namespace (e.g. `"memory"`, `"scheduler"`, `"todo"`).
+    pub namespace: String,
+    /// Optional versioned `InterfaceContract` (e.g. `"memory@1.0"`), decoupled from `--as` IDs.
+    pub interface: Option<String>,
+    /// Concise service description.
+    pub description: String,
+    /// Declared actions available under `<namespace>.<action>`.
+    pub actions: Vec<ControlActionItem>,
+}
+
+/// Live custom signal descriptor discovered via `signal.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalDescriptor {
+    /// Non-reserved `<namespace>.<event>` signal name (e.g. `"memory.entry.created"`).
+    pub name: String,
+    /// Optional versioned `SignalContract` (e.g. `"signal:memory@1.0"`).
+    pub contract: Option<String>,
+    /// Owning extension `SourceId`, when declared by an extension.
+    pub owner: Option<String>,
+    /// Concise human-readable description.
+    pub description: String,
+}
+
+/// Live custom signal received from any extension over `WS /v1/signal` (`Signal::Custom`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionSignalEvent {
+    /// Server-assigned monotonic signal identifier (e.g. `"sig_42"`).
+    pub id: String,
+    /// Hierarchical `<namespace>.<event>` signal name (e.g. `"memory.entry.created"`).
+    pub name: String,
+    /// Matched versioned `SignalContract` from `signal.list` (e.g. `"signal:memory@1.0"`), if declared.
+    pub contract: Option<String>,
+    /// Authenticated publisher actor label (`"ext:memory"`, `"control:..."`, etc.).
+    pub source_label: String,
+    /// Server-stamped Unix epoch timestamp in milliseconds.
+    #[ts(type = "number")]
+    pub ts_ms: i64,
+    /// Serialized JSON payload emitted by the extension.
+    pub payload_json: String,
+}
+
+/// Universal extension catalog and recent live custom signal snapshot.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionsSnapshot {
-    /// Homie's own optional bundled `oms-ext-workspace` sidecar state.
-    pub local_workspace: LocalWorkspaceState,
-    /// Cloud and external extensions discovered on the paired `oms` server.
-    pub remote_extensions: Vec<ExtensionItem>,
+    /// Mounted cloud and external extensions discovered via `ext.list`.
+    pub extensions: Vec<ExtensionItem>,
+    /// Live extension Control Plane services discovered via `control.list`.
+    pub control_services: Vec<ControlServiceItem>,
+    /// Live custom signal declarations discovered via `signal.list`.
+    pub declared_signals: Vec<SignalDescriptor>,
+    /// Bounded ring buffer of recently received custom extension signals (newest last).
+    pub recent_signals: Vec<ExtensionSignalEvent>,
+}
+
+/// Request payload for invoking any extension Control Plane RPC (`<namespace>.<action>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionControlCallInput {
+    /// Target Control Plane namespace (e.g. `"memory"`, `"scheduler"`, `"todo"`).
+    pub namespace: String,
+    /// Target action suffix within `namespace` (e.g. `"search"`, `"list"`).
+    pub action: String,
+    /// Serialized JSON object payload (`"{}"` when empty).
+    pub payload_json: String,
+}
+
+/// Response payload returned by [`ExtensionControlCallInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionControlCallOutput {
+    /// Full Control Plane operation invoked (`"<namespace>.<action>"`).
+    pub op: String,
+    /// Serialized JSON response payload returned by `oms`.
+    pub payload_json: String,
+}
+
+/// Request payload for patching an extension's host-managed declarative config (`ext.config.patch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionConfigPatchInput {
+    /// Target mounted `ExtensionId`.
+    pub id: String,
+    /// Serialized JSON object mapping field keys to new values (`"{}"` when none).
+    pub set_json: String,
+    /// Field keys to unset/clear back to default.
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+/// Request payload for emitting an operator custom signal (`signal.emit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionSignalEmitInput {
+    /// Non-reserved `<namespace>.<event>` signal name.
+    pub name: String,
+    /// Serialized JSON payload (`"{}"` when empty).
+    pub payload_json: String,
 }

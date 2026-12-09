@@ -2,64 +2,59 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for desktop preferences, pairing, and two-window focus control.
+//! IPC commands for Domain 7 (`settings`): persisted desktop preferences and OS side-effects.
 
-use o_machine_homie_core::contract::{
-    EVENT_AVATAR_INTENT_CHANGED, EVENT_SETTINGS_CHANGED, PairInput, SettingsSnapshot,
-    SettingsUpdateInput,
-};
+use o_machine_homie_core::contract::{SettingsPatchInput, SettingsSnapshot};
 use o_machine_homie_core::error::HomieErrorPayload;
-use tauri::{AppHandle, Emitter as _, State};
+use tauri::{AppHandle, State};
 
 use crate::app::HomieAppState;
 use crate::commands::map_err;
-use crate::windows;
+use crate::{shortcuts, windows};
 
 /// Returns the current [`SettingsSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_settings_get_snapshot(state: State<'_, HomieAppState>) -> SettingsSnapshot {
+pub fn homie_settings_snapshot(state: State<'_, HomieAppState>) -> SettingsSnapshot {
     state.runtime().settings_snapshot()
 }
 
-/// Applies desktop preference updates and broadcasts refreshed snapshots to both windows.
+/// Applies and persists desktop preference updates, syncing OS-level window/shortcut/autostart state.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_settings_update(
+pub fn homie_settings_patch(
     app: AppHandle,
     state: State<'_, HomieAppState>,
-    patch: SettingsUpdateInput,
-) -> SettingsSnapshot {
-    let settings = state.runtime().update_settings(&patch);
-    let intent = state.runtime().avatar_intent();
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &settings);
-    let _ = app.emit(EVENT_AVATAR_INTENT_CHANGED, &intent);
-    settings
-}
-
-/// Pairs Homie with an O-Machine server (Phase 1 implementation seam).
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn homie_pair_machine(
-    state: State<'_, HomieAppState>,
-    input: PairInput,
+    patch: SettingsPatchInput,
 ) -> Result<SettingsSnapshot, HomieErrorPayload> {
-    state
+    let updated = state
         .runtime()
-        .pair_machine(&input)
-        .map_err(|err| map_err(&err))
-}
+        .patch_settings(&patch)
+        .map_err(|err| map_err(&err))?;
 
-/// Shows and focuses Box 2 (`panel`).
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn homie_window_open_panel(app: AppHandle) {
-    windows::focus_panel(&app);
-}
+    if let Some(always_on_top) = patch.pet_always_on_top {
+        windows::apply_pet_always_on_top(&app, always_on_top);
+    }
+    if patch.wake_shortcut.is_some() {
+        shortcuts::register_wake_shortcut(&app, &updated.preferences.wake_shortcut);
+    }
+    #[cfg(desktop)]
+    if let Some(launch_at_login) = patch.launch_at_login {
+        use tauri_plugin_autostart::ManagerExt as _;
+        let autolaunch = app.autolaunch();
+        let res = if launch_at_login {
+            autolaunch.enable()
+        } else {
+            autolaunch.disable()
+        };
+        if let Err(err) = res {
+            tracing::warn!(
+                launch_at_login,
+                error = %err,
+                "failed to synchronize OS autostart registration"
+            );
+        }
+    }
 
-/// Hides Box 2 (`panel`) back to background/tray.
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn homie_window_hide_panel(app: AppHandle) {
-    windows::hide_panel(&app);
+    Ok(updated)
 }

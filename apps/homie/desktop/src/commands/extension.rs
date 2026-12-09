@@ -2,16 +2,99 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for cloud extension catalog visibility.
+//! IPC commands for Domain 4 (`extension`): universal extension discovery, declarative config,
+//! generic Control Plane RPC pass-through, and custom signal emission.
 
-use o_machine_homie_core::contract::ExtensionsSnapshot;
+use o_machine_homie_core::contract::{
+    ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
+    ExtensionSignalEmitInput, ExtensionsSnapshot,
+};
+use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
 
 use crate::app::HomieAppState;
+use crate::commands::map_err;
 
-/// Returns the combined cloud extensions and local workspace snapshot.
+/// Returns the current [`ExtensionsSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_extensions_get_snapshot(state: State<'_, HomieAppState>) -> ExtensionsSnapshot {
-    state.runtime().extensions_snapshot()
+pub fn homie_extension_snapshot(state: State<'_, HomieAppState>) -> ExtensionsSnapshot {
+    state.runtime().extension_snapshot()
+}
+
+/// Forces a fresh reload of `ext.list`, `control.list(Extensions)`, and `signal.list`.
+#[tauri::command]
+pub async fn homie_extension_refresh(
+    state: State<'_, HomieAppState>,
+) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .refresh_extensions()
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Fetches an extension's declarative `[config]` schema and redacted state (`ext.config.get`).
+#[tauri::command]
+pub async fn homie_extension_config_get(
+    state: State<'_, HomieAppState>,
+    id: String,
+) -> Result<String, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_config_get(&id)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Applies an atomic delta patch to an extension's host-managed config (`ext.config.patch`).
+#[tauri::command]
+pub async fn homie_extension_config_patch(
+    state: State<'_, HomieAppState>,
+    input: ExtensionConfigPatchInput,
+) -> Result<String, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_config_patch(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Runs an extension's connectivity probe (`ext.config.test`).
+#[tauri::command]
+pub async fn homie_extension_config_test(
+    state: State<'_, HomieAppState>,
+    id: String,
+) -> Result<String, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_config_test(&id)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Invokes any live extension Control Plane `<namespace>.<action>` RPC.
+#[tauri::command]
+pub async fn homie_extension_control_call(
+    state: State<'_, HomieAppState>,
+    input: ExtensionControlCallInput,
+) -> Result<ExtensionControlCallOutput, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_control_call(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Emits a custom signal onto the unified Signal Bus (`signal.emit`).
+#[tauri::command]
+pub async fn homie_extension_signal_emit(
+    state: State<'_, HomieAppState>,
+    input: ExtensionSignalEmitInput,
+) -> Result<String, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_signal_emit(&input)
+        .await
+        .map_err(|err| map_err(&err))
 }

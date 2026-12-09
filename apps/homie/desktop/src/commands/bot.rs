@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for specialist background `Bot` roster inspection and control.
+//! IPC commands for Domain 3 (`bot`): specialist background `Bot` roster and control.
 
-use o_machine_homie_core::contract::BotsSnapshot;
+use o_machine_homie_core::contract::{BotTalkInput, BotsSnapshot};
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
 
@@ -14,19 +14,45 @@ use crate::commands::map_err;
 /// Returns the current [`BotsSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_bots_get_snapshot(state: State<'_, HomieAppState>) -> BotsSnapshot {
-    state.runtime().bots_snapshot()
+pub fn homie_bot_snapshot(state: State<'_, HomieAppState>) -> BotsSnapshot {
+    state.runtime().bot_snapshot()
 }
 
-/// Requests cancellation of a specialist Bot by identifier.
+/// Delivers an asynchronous message directly to a specialist Bot (`bot.talk`).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn homie_bots_cancel(
+pub async fn homie_bot_talk(
     state: State<'_, HomieAppState>,
-    bot_id: String,
-) -> Result<(), HomieErrorPayload> {
+    input: BotTalkInput,
+) -> Result<BotsSnapshot, HomieErrorPayload> {
     state
         .runtime()
-        .cancel_bot(&bot_id)
+        .talk_bot(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Stops an actively running specialist Bot (`bot.stop`).
+#[tauri::command]
+pub async fn homie_bot_stop(
+    state: State<'_, HomieAppState>,
+    bot_id: String,
+) -> Result<bool, HomieErrorPayload> {
+    state
+        .runtime()
+        .stop_bot(&bot_id)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Permanently closes/archives a specialist Bot (`bot.close`).
+#[tauri::command]
+pub async fn homie_bot_close(
+    state: State<'_, HomieAppState>,
+    bot_id: String,
+) -> Result<BotsSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .close_bot(&bot_id)
+        .await
         .map_err(|err| map_err(&err))
 }

@@ -2,9 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Desktop preferences, theme mode, and paired machine summary contracts.
-
-use std::fmt;
+//! Desktop preferences and semantic theme contracts persisted in `settings.toml`.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -20,22 +18,6 @@ pub enum ThemeMode {
     Light,
     /// Explicit dark semantic palette.
     Dark,
-}
-
-/// Non-secret summary of a paired O-Machine server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct MachineSummary {
-    /// Local profile alias.
-    pub name: String,
-    /// Verified KERI `MachineId`.
-    pub machine_id: String,
-    /// Primary server endpoint URL.
-    pub endpoint: String,
-    /// Bound `SourceId` for Homie on this server.
-    pub source_id: String,
-    /// Whether this server is the active connection target.
-    pub active: bool,
 }
 
 /// Non-secret desktop behavior preferences persisted in `settings.toml`.
@@ -66,14 +48,12 @@ impl Default for WindowPreferences {
     }
 }
 
-/// Full settings and pairing state snapshot pushed to `SettingsView` and `PairingView`.
+/// Settings snapshot pushed to `SettingsView`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
     /// Active desktop preferences.
     pub preferences: WindowPreferences,
-    /// Non-secret paired O-Machine server profiles.
-    pub machines: Vec<MachineSummary>,
     /// Resolved local Homie data directory path (`~/.o-machine-homie`).
     pub data_dir: String,
 }
@@ -81,7 +61,7 @@ pub struct SettingsSnapshot {
 /// Partial update patch for desktop preferences.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct SettingsUpdateInput {
+pub struct SettingsPatchInput {
     /// Optional updated theme mode.
     pub theme: Option<ThemeMode>,
     /// Optional updated global wake shortcut.
@@ -92,25 +72,4 @@ pub struct SettingsUpdateInput {
     pub dnd: Option<bool>,
     /// Optional updated launch-at-login toggle.
     pub launch_at_login: Option<bool>,
-}
-
-/// Request payload to pair Homie with an O-Machine server.
-///
-/// Implements manual redacted [`fmt::Debug`] so pairing tickets are never written to logs.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct PairInput {
-    /// Pairing URI (`om://p/...`) or endpoint URL.
-    pub pairing_uri: String,
-    /// Optional human-readable device label (defaults to `Homie`).
-    pub device_label: Option<String>,
-}
-
-impl fmt::Debug for PairInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairInput")
-            .field("pairing_uri", &"[REDACTED]")
-            .field("device_label", &self.device_label)
-            .finish()
-    }
 }

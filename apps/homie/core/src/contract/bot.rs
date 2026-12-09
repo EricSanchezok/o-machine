@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Background specialist `Bot` roster contracts surfaced in `BotsView`.
+//! Background specialist `Bot` roster and control contracts mirrored from `bot.*` and `SignalBus`.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -50,4 +50,17 @@ pub struct BotsSnapshot {
     pub bots: Vec<BotSummary>,
     /// Count of currently running Bots.
     pub running_count: u32,
+}
+
+/// Payload for delivering an asynchronous message directly to a specialist Bot (`bot.talk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTalkInput {
+    /// Target specialist Bot identifier.
+    pub bot_id: String,
+    /// UTF-8 message body.
+    pub text: String,
+    /// Send with `Priority::Urgent` preemption instead of default `Priority::Normal`.
+    #[serde(default)]
+    pub urgent: bool,
 }

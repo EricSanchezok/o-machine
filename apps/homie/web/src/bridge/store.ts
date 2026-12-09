@@ -6,8 +6,10 @@ import type {
   BotsSnapshot,
   ChatSnapshot,
   ExtensionsSnapshot,
+  LocalWorkspaceState,
+  MachineSnapshot,
+  SettingsPatchInput,
   SettingsSnapshot,
-  SettingsUpdateInput,
   ThemeMode,
 } from '@/bridge/generated';
 
@@ -17,16 +19,18 @@ interface HomieStoreState {
   hydrated: boolean;
   activeTab: PanelTabId;
   commandOpen: boolean;
+  machine: MachineSnapshot;
   avatar: AvatarIntent;
   chat: ChatSnapshot;
   bots: BotsSnapshot;
   extensions: ExtensionsSnapshot;
+  workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
   setActiveTab: (tab: PanelTabId) => void;
   setCommandOpen: (open: boolean) => void;
   hydrate: () => Promise<void>;
   subscribe: () => Promise<() => void>;
-  updateSettings: (patch: Partial<SettingsUpdateInput>) => Promise<void>;
+  updateSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
 }
 
@@ -40,6 +44,12 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
   hydrated: false,
   activeTab: 'chat',
   commandOpen: false,
+  machine: {
+    connection: 'unpaired',
+    activeMachine: null,
+    machines: [],
+    lastError: null,
+  },
   avatar: {
     connection: 'unpaired',
     phase: 'idle',
@@ -53,19 +63,30 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
   },
   chat: {
     messages: [],
-    stream: { active: false, reasoningText: '', textPreview: '' },
+    stream: {
+      active: false,
+      turnId: null,
+      reasoningText: '',
+      textPreview: '',
+      activeCapability: null,
+      lastError: null,
+    },
     hasMoreHistory: false,
+    oldestEventId: null,
   },
   bots: { bots: [], runningCount: 0 },
   extensions: {
-    localWorkspace: {
-      enabled: false,
-      status: 'disabled',
-      extensionId: null,
-      rootDir: null,
-      lastError: null,
-    },
-    remoteExtensions: [],
+    extensions: [],
+    controlServices: [],
+    declaredSignals: [],
+    recentSignals: [],
+  },
+  workspace: {
+    enabled: false,
+    status: 'disabled',
+    extensionId: null,
+    rootDir: null,
+    lastError: null,
   },
   settings: {
     preferences: {
@@ -75,7 +96,6 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
       dnd: false,
       launchAtLogin: false,
     },
-    machines: [],
     dataDir: '~/.o-machine-homie',
   },
 
@@ -83,30 +103,38 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
   hydrate: async () => {
-    const [avatar, chat, bots, extensions, settings] = await Promise.all([
+    const [machine, avatar, chat, bots, extensions, workspace, settings] = await Promise.all([
+      homieBridge.getMachineSnapshot(),
       homieBridge.getAvatarIntent(),
       homieBridge.getChatSnapshot(),
       homieBridge.getBotsSnapshot(),
       homieBridge.getExtensionsSnapshot(),
+      homieBridge.getWorkspaceSnapshot(),
       homieBridge.getSettingsSnapshot(),
     ]);
     applyThemeToDocument(settings.preferences.theme);
-    set({ hydrated: true, avatar, chat, bots, extensions, settings });
+    set({ hydrated: true, machine, avatar, chat, bots, extensions, workspace, settings });
   },
 
   subscribe: async () => {
     const unlisteners = await Promise.all([
-      homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_INTENT_CHANGED, (avatar) => {
+      homieBridge.onEvent<MachineSnapshot>(HOMIE_EVENTS.MACHINE_CHANGED, (machine) => {
+        set({ machine });
+      }),
+      homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
         set({ avatar });
       }),
       homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
         set({ chat });
       }),
-      homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOTS_CHANGED, (bots) => {
+      homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
         set({ bots });
       }),
-      homieBridge.onEvent<ExtensionsSnapshot>(HOMIE_EVENTS.EXTENSIONS_CHANGED, (extensions) => {
+      homieBridge.onEvent<ExtensionsSnapshot>(HOMIE_EVENTS.EXTENSION_CHANGED, (extensions) => {
         set({ extensions });
+      }),
+      homieBridge.onEvent<LocalWorkspaceState>(HOMIE_EVENTS.WORKSPACE_CHANGED, (workspace) => {
+        set({ workspace });
       }),
       homieBridge.onEvent<SettingsSnapshot>(HOMIE_EVENTS.SETTINGS_CHANGED, (settings) => {
         applyThemeToDocument(settings.preferences.theme);
@@ -119,7 +147,7 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
   },
 
   updateSettings: async (partial) => {
-    const patch: SettingsUpdateInput = {
+    const patch: SettingsPatchInput = {
       theme: partial.theme ?? null,
       wakeShortcut: partial.wakeShortcut ?? null,
       petAlwaysOnTop: partial.petAlwaysOnTop ?? null,

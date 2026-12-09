@@ -1,0 +1,83 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! IPC commands for Domain 1 (`machine`): pairing, direct connect, and multi-machine switching.
+
+use o_machine_homie_core::contract::{DirectConnectInput, MachineSnapshot, PairMachineInput};
+use o_machine_homie_core::error::HomieErrorPayload;
+use tauri::State;
+
+use crate::app::HomieAppState;
+use crate::commands::map_err;
+
+/// Returns the current [`MachineSnapshot`].
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_machine_snapshot(state: State<'_, HomieAppState>) -> MachineSnapshot {
+    state.runtime().machine_snapshot()
+}
+
+/// Pairs Homie with an O-Machine server via an `om://p/...` pairing URI.
+#[tauri::command]
+pub async fn homie_machine_pair(
+    state: State<'_, HomieAppState>,
+    input: PairMachineInput,
+) -> Result<MachineSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .pair_machine(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Connects directly to an O-Machine server via endpoint URL and bearer token.
+#[tauri::command]
+pub async fn homie_machine_connect_direct(
+    state: State<'_, HomieAppState>,
+    input: DirectConnectInput,
+) -> Result<MachineSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .connect_direct(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Switches the active paired O-Machine server profile.
+#[tauri::command]
+pub async fn homie_machine_select(
+    state: State<'_, HomieAppState>,
+    name: String,
+) -> Result<MachineSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .select_machine(&name)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Removes a paired O-Machine server profile and its local `0600` token files.
+#[tauri::command]
+pub async fn homie_machine_remove(
+    state: State<'_, HomieAppState>,
+    name: String,
+) -> Result<MachineSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .remove_machine(&name)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Forces a clean reconnection to the active paired O-Machine server.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_machine_reconnect(
+    state: State<'_, HomieAppState>,
+) -> Result<MachineSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .reconnect_machine()
+        .map_err(|err| map_err(&err))
+}

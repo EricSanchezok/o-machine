@@ -40,6 +40,15 @@ pub fn configure_windows(app: &AppHandle) {
     let _ = panel;
 }
 
+/// Updates the `always_on_top` OS window flag for Box 1 (`pet`).
+pub fn apply_pet_always_on_top(app: &AppHandle, always_on_top: bool) {
+    if let Some(pet) = app.get_webview_window(WINDOW_PET)
+        && let Err(err) = pet.set_always_on_top(always_on_top)
+    {
+        tracing::warn!(error = %err, always_on_top, "failed to update pet always_on_top");
+    }
+}
+
 /// Shows and focuses Box 2 (`panel`).
 pub fn focus_panel(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
@@ -53,6 +62,21 @@ pub fn focus_panel(app: &AppHandle) {
 pub fn hide_panel(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let _ = panel.hide();
+    }
+}
+
+/// Toggles Box 2 (`panel`): hides when currently visible and focused, otherwise shows and focuses.
+pub fn toggle_panel(app: &AppHandle) {
+    if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
+        let visible = panel.is_visible().unwrap_or(false);
+        let focused = panel.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = panel.hide();
+        } else {
+            let _ = panel.show();
+            let _ = panel.unminimize();
+            let _ = panel.set_focus();
+        }
     }
 }
 

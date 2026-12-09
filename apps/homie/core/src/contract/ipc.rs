@@ -2,77 +2,169 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Canonical IPC command/event identifiers (`CMD_*` / `EVENT_*`) shared 1:1 between
-//! `apps/homie/desktop` and `apps/homie/web`.
+//! Symmetrical 8-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
+//! `EVENT_<DOMAIN>_<FACT>`) shared 1:1 between `apps/homie/desktop` and `apps/homie/web`.
 
-/// Fetch the current [`super::AvatarIntent`] snapshot for the `pet` window.
-pub const CMD_AVATAR_GET_INTENT: &str = "homie_avatar_get_intent";
-/// Forward a local avatar micro-interaction (pet, poke, click, drag) to `core`.
+// ---------------------------------------------------------------------------
+// Domain 1: machine (pairing, direct connect, multi-machine selection)
+// ---------------------------------------------------------------------------
+/// Fetch the current [`super::MachineSnapshot`].
+pub const CMD_MACHINE_SNAPSHOT: &str = "homie_machine_snapshot";
+/// Pair Homie with an O-Machine server via an `om://p/...` pairing URI.
+pub const CMD_MACHINE_PAIR: &str = "homie_machine_pair";
+/// Connect directly to an O-Machine server via endpoint URL and bearer token.
+pub const CMD_MACHINE_CONNECT_DIRECT: &str = "homie_machine_connect_direct";
+/// Switch the active paired O-Machine server profile.
+pub const CMD_MACHINE_SELECT: &str = "homie_machine_select";
+/// Remove a paired O-Machine server profile and its local `0600` token.
+pub const CMD_MACHINE_REMOVE: &str = "homie_machine_remove";
+/// Force a clean reconnection to the active paired O-Machine server.
+pub const CMD_MACHINE_RECONNECT: &str = "homie_machine_reconnect";
+
+// ---------------------------------------------------------------------------
+// Domain 2: chat (channel ledger, multimodal send, history, search, cancel)
+// ---------------------------------------------------------------------------
+/// Fetch the current [`super::ChatSnapshot`].
+pub const CMD_CHAT_SNAPSHOT: &str = "homie_chat_snapshot";
+/// Submit a new user message (`Priority::High` or `Urgent` barge-in) with optional attachments.
+pub const CMD_CHAT_SEND: &str = "homie_chat_send";
+/// Cancel the active Foreground turn for Homie's channel.
+pub const CMD_CHAT_CANCEL: &str = "homie_chat_cancel";
+/// Paginate older persisted `Timeline::Channel` history strictly before a cursor event ID.
+pub const CMD_CHAT_LOAD_HISTORY: &str = "homie_chat_load_history";
+/// Search persisted `Timeline::Channel` messages via `event.search`.
+pub const CMD_CHAT_SEARCH: &str = "homie_chat_search";
+
+// ---------------------------------------------------------------------------
+// Domain 3: bot (specialist Bot roster, talk, stop, close)
+// ---------------------------------------------------------------------------
+/// Fetch the current [`super::BotsSnapshot`].
+pub const CMD_BOT_SNAPSHOT: &str = "homie_bot_snapshot";
+/// Deliver an asynchronous message to a specialist Bot (`bot.talk`).
+pub const CMD_BOT_TALK: &str = "homie_bot_talk";
+/// Stop an actively running specialist Bot (`bot.stop`).
+pub const CMD_BOT_STOP: &str = "homie_bot_stop";
+/// Permanently close/archive a specialist Bot (`bot.close`).
+pub const CMD_BOT_CLOSE: &str = "homie_bot_close";
+
+// ---------------------------------------------------------------------------
+// Domain 4: extension (universal discovery, declarative config, RPC & signals)
+// ---------------------------------------------------------------------------
+/// Fetch the current [`super::ExtensionsSnapshot`].
+pub const CMD_EXTENSION_SNAPSHOT: &str = "homie_extension_snapshot";
+/// Force refresh of `ext.list`, `control.list`, and `signal.list`.
+pub const CMD_EXTENSION_REFRESH: &str = "homie_extension_refresh";
+/// Fetch an extension's declarative `[config]` schema and redacted state (`ext.config.get`).
+pub const CMD_EXTENSION_CONFIG_GET: &str = "homie_extension_config_get";
+/// Apply a delta patch to an extension's host-managed config (`ext.config.patch`).
+pub const CMD_EXTENSION_CONFIG_PATCH: &str = "homie_extension_config_patch";
+/// Run an extension's connectivity probe (`ext.config.test`).
+pub const CMD_EXTENSION_CONFIG_TEST: &str = "homie_extension_config_test";
+/// Invoke any live Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`, `todo.list`).
+pub const CMD_EXTENSION_CONTROL_CALL: &str = "homie_extension_control_call";
+/// Emit a custom signal onto the unified Signal Bus (`signal.emit`).
+pub const CMD_EXTENSION_SIGNAL_EMIT: &str = "homie_extension_signal_emit";
+
+// ---------------------------------------------------------------------------
+// Domain 5: workspace (single-track opt-in bundled oms-ext-workspace sidecar)
+// ---------------------------------------------------------------------------
+/// Fetch the current [`super::LocalWorkspaceState`].
+pub const CMD_WORKSPACE_SNAPSHOT: &str = "homie_workspace_snapshot";
+/// Enable, disable, or retarget Homie's optional bundled `oms-ext-workspace` sidecar.
+pub const CMD_WORKSPACE_CONFIGURE: &str = "homie_workspace_configure";
+
+// ---------------------------------------------------------------------------
+// Domain 6: avatar (semantic companion state & local physical interactions)
+// ---------------------------------------------------------------------------
+/// Fetch the current [`super::AvatarIntent`].
+pub const CMD_AVATAR_SNAPSHOT: &str = "homie_avatar_snapshot";
+/// Forward a local avatar micro-interaction (`click`, `pet`, `poke`, `drop_files`).
 pub const CMD_AVATAR_INTERACT: &str = "homie_avatar_interact";
+/// Dismiss any active floating `PetBubble` and mark unread notifications seen.
+pub const CMD_AVATAR_DISMISS_BUBBLE: &str = "homie_avatar_dismiss_bubble";
 
-/// Fetch the current [`super::ChatSnapshot`] for the `panel` chat view.
-pub const CMD_CHAT_GET_SNAPSHOT: &str = "homie_chat_get_snapshot";
-/// Submit a new user message (`Priority::High` or `Urgent` barge-in).
-pub const CMD_CHAT_SEND_MESSAGE: &str = "homie_chat_send_message";
-/// Cancel the active Foreground turn on the paired O-Machine server.
-pub const CMD_CHAT_CANCEL_TURN: &str = "homie_chat_cancel_turn";
-
-/// Fetch the current [`super::BotsSnapshot`] of specialist background Bots.
-pub const CMD_BOTS_GET_SNAPSHOT: &str = "homie_bots_get_snapshot";
-/// Cancel a running specialist Bot by identifier.
-pub const CMD_BOTS_CANCEL: &str = "homie_bots_cancel";
-
-/// Fetch the current [`super::ExtensionsSnapshot`] (cloud extensions + local workspace state).
-pub const CMD_EXTENSIONS_GET_SNAPSHOT: &str = "homie_extensions_get_snapshot";
-/// Toggle or configure Homie's optional bundled `oms-ext-workspace` sidecar.
-pub const CMD_WORKSPACE_SET_ENABLED: &str = "homie_workspace_set_enabled";
-
+// ---------------------------------------------------------------------------
+// Domain 7: settings (persisted desktop preferences)
+// ---------------------------------------------------------------------------
 /// Fetch the current [`super::SettingsSnapshot`].
-pub const CMD_SETTINGS_GET_SNAPSHOT: &str = "homie_settings_get_snapshot";
-/// Update user-facing desktop preferences (theme, DND, hotkey, window toggles).
-pub const CMD_SETTINGS_UPDATE: &str = "homie_settings_update";
-/// Pair Homie with an O-Machine server using a pairing URI/ticket or direct endpoint.
-pub const CMD_PAIR_MACHINE: &str = "homie_pair_machine";
+pub const CMD_SETTINGS_SNAPSHOT: &str = "homie_settings_snapshot";
+/// Apply and persist partial desktop preference updates.
+pub const CMD_SETTINGS_PATCH: &str = "homie_settings_patch";
 
-/// Show or focus the `panel` companion window (optionally selecting a tab).
+// ---------------------------------------------------------------------------
+// Domain 8: window (OS-level Pet & Panel window focus/visibility)
+// ---------------------------------------------------------------------------
+/// Show and focus Box 2 (`panel`).
 pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
-/// Hide the `panel` companion window back to background/tray.
+/// Hide Box 2 (`panel`) back to background/tray.
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
+/// Toggle Box 1 (`pet`) visibility.
+pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 
-/// Pushed whenever [`super::AvatarIntent`] changes.
-pub const EVENT_AVATAR_INTENT_CHANGED: &str = "homie://avatar-intent-changed";
+// ---------------------------------------------------------------------------
+// Pushed events (1:1 per domain + live custom extension signal stream)
+// ---------------------------------------------------------------------------
+/// Pushed whenever [`super::MachineSnapshot`] changes.
+pub const EVENT_MACHINE_CHANGED: &str = "homie://machine.changed";
 /// Pushed whenever [`super::ChatSnapshot`] changes.
-pub const EVENT_CHAT_CHANGED: &str = "homie://chat-changed";
+pub const EVENT_CHAT_CHANGED: &str = "homie://chat.changed";
 /// Pushed whenever [`super::BotsSnapshot`] changes.
-pub const EVENT_BOTS_CHANGED: &str = "homie://bots-changed";
+pub const EVENT_BOT_CHANGED: &str = "homie://bot.changed";
 /// Pushed whenever [`super::ExtensionsSnapshot`] changes.
-pub const EVENT_EXTENSIONS_CHANGED: &str = "homie://extensions-changed";
+pub const EVENT_EXTENSION_CHANGED: &str = "homie://extension.changed";
+/// Pushed live whenever any extension emits a `Signal::Custom` on `WS /v1/signal`.
+pub const EVENT_EXTENSION_SIGNAL: &str = "homie://extension.signal";
+/// Pushed whenever [`super::LocalWorkspaceState`] changes.
+pub const EVENT_WORKSPACE_CHANGED: &str = "homie://workspace.changed";
+/// Pushed whenever [`super::AvatarIntent`] changes.
+pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar.changed";
 /// Pushed whenever [`super::SettingsSnapshot`] changes.
-pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings-changed";
+pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings.changed";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
-    ("AVATAR_GET_INTENT", CMD_AVATAR_GET_INTENT),
+    ("MACHINE_SNAPSHOT", CMD_MACHINE_SNAPSHOT),
+    ("MACHINE_PAIR", CMD_MACHINE_PAIR),
+    ("MACHINE_CONNECT_DIRECT", CMD_MACHINE_CONNECT_DIRECT),
+    ("MACHINE_SELECT", CMD_MACHINE_SELECT),
+    ("MACHINE_REMOVE", CMD_MACHINE_REMOVE),
+    ("MACHINE_RECONNECT", CMD_MACHINE_RECONNECT),
+    ("CHAT_SNAPSHOT", CMD_CHAT_SNAPSHOT),
+    ("CHAT_SEND", CMD_CHAT_SEND),
+    ("CHAT_CANCEL", CMD_CHAT_CANCEL),
+    ("CHAT_LOAD_HISTORY", CMD_CHAT_LOAD_HISTORY),
+    ("CHAT_SEARCH", CMD_CHAT_SEARCH),
+    ("BOT_SNAPSHOT", CMD_BOT_SNAPSHOT),
+    ("BOT_TALK", CMD_BOT_TALK),
+    ("BOT_STOP", CMD_BOT_STOP),
+    ("BOT_CLOSE", CMD_BOT_CLOSE),
+    ("EXTENSION_SNAPSHOT", CMD_EXTENSION_SNAPSHOT),
+    ("EXTENSION_REFRESH", CMD_EXTENSION_REFRESH),
+    ("EXTENSION_CONFIG_GET", CMD_EXTENSION_CONFIG_GET),
+    ("EXTENSION_CONFIG_PATCH", CMD_EXTENSION_CONFIG_PATCH),
+    ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
+    ("EXTENSION_CONTROL_CALL", CMD_EXTENSION_CONTROL_CALL),
+    ("EXTENSION_SIGNAL_EMIT", CMD_EXTENSION_SIGNAL_EMIT),
+    ("WORKSPACE_SNAPSHOT", CMD_WORKSPACE_SNAPSHOT),
+    ("WORKSPACE_CONFIGURE", CMD_WORKSPACE_CONFIGURE),
+    ("AVATAR_SNAPSHOT", CMD_AVATAR_SNAPSHOT),
     ("AVATAR_INTERACT", CMD_AVATAR_INTERACT),
-    ("CHAT_GET_SNAPSHOT", CMD_CHAT_GET_SNAPSHOT),
-    ("CHAT_SEND_MESSAGE", CMD_CHAT_SEND_MESSAGE),
-    ("CHAT_CANCEL_TURN", CMD_CHAT_CANCEL_TURN),
-    ("BOTS_GET_SNAPSHOT", CMD_BOTS_GET_SNAPSHOT),
-    ("BOTS_CANCEL", CMD_BOTS_CANCEL),
-    ("EXTENSIONS_GET_SNAPSHOT", CMD_EXTENSIONS_GET_SNAPSHOT),
-    ("WORKSPACE_SET_ENABLED", CMD_WORKSPACE_SET_ENABLED),
-    ("SETTINGS_GET_SNAPSHOT", CMD_SETTINGS_GET_SNAPSHOT),
-    ("SETTINGS_UPDATE", CMD_SETTINGS_UPDATE),
-    ("PAIR_MACHINE", CMD_PAIR_MACHINE),
+    ("AVATAR_DISMISS_BUBBLE", CMD_AVATAR_DISMISS_BUBBLE),
+    ("SETTINGS_SNAPSHOT", CMD_SETTINGS_SNAPSHOT),
+    ("SETTINGS_PATCH", CMD_SETTINGS_PATCH),
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
+    ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.
 pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
-    ("AVATAR_INTENT_CHANGED", EVENT_AVATAR_INTENT_CHANGED),
+    ("MACHINE_CHANGED", EVENT_MACHINE_CHANGED),
     ("CHAT_CHANGED", EVENT_CHAT_CHANGED),
-    ("BOTS_CHANGED", EVENT_BOTS_CHANGED),
-    ("EXTENSIONS_CHANGED", EVENT_EXTENSIONS_CHANGED),
+    ("BOT_CHANGED", EVENT_BOT_CHANGED),
+    ("EXTENSION_CHANGED", EVENT_EXTENSION_CHANGED),
+    ("EXTENSION_SIGNAL", EVENT_EXTENSION_SIGNAL),
+    ("WORKSPACE_CHANGED", EVENT_WORKSPACE_CHANGED),
+    ("AVATAR_CHANGED", EVENT_AVATAR_CHANGED),
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
 ];

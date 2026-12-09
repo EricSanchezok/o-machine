@@ -5,6 +5,8 @@
 mod contracts;
 mod layout_and_env;
 mod reducer;
+mod store;
 mod ts_bindings_parity;
+mod workspace;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

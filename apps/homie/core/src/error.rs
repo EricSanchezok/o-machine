@@ -14,19 +14,28 @@ pub type Result<T> = std::result::Result<T, HomieError>;
 /// Structured error returned across `core` and `desktop` IPC boundaries.
 #[derive(Debug, Error)]
 pub enum HomieError {
-    /// Requested action is scaffolded for a later implementation phase.
-    #[error("homie feature '{feature}' is not implemented yet (Phase 0 scaffold)")]
-    NotImplemented {
-        /// Canonical domain feature identifier.
-        feature: &'static str,
-    },
-    /// Invalid user input or contract payload.
+    /// No active paired O-Machine server connection is available.
+    #[error("homie is not connected to any paired O-Machine server")]
+    NotConnected,
+    /// Requested machine, bot, or extension record does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Invalid user input, namespace, or contract payload.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
-    /// Local storage or filesystem failure.
+    /// Local storage, schema version, or `0600` credential store failure.
     #[error("store error: {0}")]
     Store(String),
-    /// Upstream O-Machine SDK transport or protocol error.
+    /// Bundled `oms-ext-workspace` sidecar binary could not be located.
+    #[error("oms-ext-workspace sidecar binary not found: {0}")]
+    WorkspaceBinaryMissing(String),
+    /// Local workspace sidecar supervision or launch failure.
+    #[error("workspace sidecar error: {0}")]
+    Workspace(String),
+    /// Local filesystem or process I/O failure.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Upstream O-Machine SDK transport, identity verification, or protocol error.
     #[error("sdk error: {0}")]
     Sdk(#[from] sdk::GatewayError),
 }
@@ -35,7 +44,7 @@ pub enum HomieError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HomieErrorPayload {
-    /// Stable machine-readable error code (`not_implemented`, `invalid_argument`, `store`, `sdk`).
+    /// Stable machine-readable error code.
     pub code: String,
     /// Human-readable error diagnostic.
     pub message: String,
@@ -44,9 +53,13 @@ pub struct HomieErrorPayload {
 impl From<&HomieError> for HomieErrorPayload {
     fn from(err: &HomieError) -> Self {
         let code = match err {
-            HomieError::NotImplemented { .. } => "not_implemented",
+            HomieError::NotConnected => "not_connected",
+            HomieError::NotFound(_) => "not_found",
             HomieError::InvalidArgument(_) => "invalid_argument",
             HomieError::Store(_) => "store",
+            HomieError::WorkspaceBinaryMissing(_) => "workspace_binary_missing",
+            HomieError::Workspace(_) => "workspace",
+            HomieError::Io(_) => "io",
             HomieError::Sdk(_) => "sdk",
         };
         Self {

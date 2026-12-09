@@ -6,15 +6,19 @@ use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotsSnapshot, ChatSnapshot,
-    ExtensionsSnapshot, PairInput, SendMessageInput, SettingsSnapshot, SettingsUpdateInput,
-    ThemeMode,
+    DirectConnectInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot, PairMachineInput,
+    SendMessageInput, SettingsPatchInput, SettingsSnapshot, ThemeMode,
 };
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
+use tempfile::TempDir;
 
 use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
+    assert_eq!(ALL_IPC_COMMANDS.len(), 32);
+    assert_eq!(ALL_IPC_EVENTS.len(), 8);
+
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
         assert!(
@@ -41,18 +45,34 @@ fn ipc_command_and_event_names_are_unique_and_prefixed() {
 }
 
 #[test]
-fn pair_input_debug_redacts_secret_uri() {
-    let input = PairInput {
+fn secret_bearing_inputs_redact_credentials_in_debug() {
+    let pair = PairMachineInput {
         pairing_uri: "om://p/top-secret-ticket-123".to_owned(),
+        machine_name: Some("home-mac".to_owned()),
         device_label: Some("Homie Mac".to_owned()),
+        allow_insecure_http: false,
     };
-    let rendered = format!("{input:?}");
-    assert!(!rendered.contains("top-secret-ticket-123"));
-    assert!(rendered.contains("[REDACTED]"));
+    let pair_dbg = format!("{pair:?}");
+    assert!(!pair_dbg.contains("top-secret-ticket-123"));
+    assert!(pair_dbg.contains("[REDACTED]"));
+
+    let direct = DirectConnectInput {
+        endpoint: "https://machine.example.com".to_owned(),
+        token: "om1_super_secret_bearer_token".to_owned(),
+        machine_name: Some("prod".to_owned()),
+        allow_insecure_http: false,
+    };
+    let direct_dbg = format!("{direct:?}");
+    assert!(!direct_dbg.contains("om1_super_secret_bearer_token"));
+    assert!(direct_dbg.contains("[REDACTED]"));
 }
 
 #[test]
 fn default_snapshots_round_trip_json() -> TestResult {
+    let machine: MachineSnapshot =
+        serde_json::from_str(&serde_json::to_string(&MachineSnapshot::default())?)?;
+    assert_eq!(machine, MachineSnapshot::default());
+
     let avatar: AvatarIntent =
         serde_json::from_str(&serde_json::to_string(&AvatarIntent::default())?)?;
     assert_eq!(avatar, AvatarIntent::default());
@@ -69,6 +89,10 @@ fn default_snapshots_round_trip_json() -> TestResult {
         serde_json::from_str(&serde_json::to_string(&ExtensionsSnapshot::default())?)?;
     assert_eq!(exts, ExtensionsSnapshot::default());
 
+    let workspace: LocalWorkspaceState =
+        serde_json::from_str(&serde_json::to_string(&LocalWorkspaceState::default())?)?;
+    assert_eq!(workspace, LocalWorkspaceState::default());
+
     let settings: SettingsSnapshot =
         serde_json::from_str(&serde_json::to_string(&SettingsSnapshot::default())?)?;
     assert_eq!(settings, SettingsSnapshot::default());
@@ -81,29 +105,35 @@ fn default_snapshots_round_trip_json() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn runtime_placeholder_methods_preserve_contracts() {
-    let runtime = HomieRuntime::new(HomieLayout::new("/tmp/homie-test"));
-    let updated = runtime.update_settings(&SettingsUpdateInput {
+#[tokio::test]
+async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> TestResult {
+    let dir = TempDir::new()?;
+    let runtime = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
+
+    let updated = runtime.patch_settings(&SettingsPatchInput {
         theme: Some(ThemeMode::Dark),
         dnd: Some(true),
-        ..SettingsUpdateInput::default()
-    });
+        ..SettingsPatchInput::default()
+    })?;
     assert_eq!(updated.preferences.theme, ThemeMode::Dark);
     assert!(updated.preferences.dnd);
-    assert!(runtime.avatar_intent().dnd);
+    assert!(runtime.avatar_snapshot().dnd);
 
-    let send_err = runtime.send_message(&SendMessageInput {
-        text: "hello homie".to_owned(),
-        attachment_paths: Vec::new(),
-        urgent: false,
-    });
-    assert!(matches!(send_err, Err(HomieError::NotImplemented { .. })));
+    // Reloading a fresh runtime from the same directory preserves persisted settings.
+    let reloaded = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
+    assert_eq!(
+        reloaded.settings_snapshot().preferences.theme,
+        ThemeMode::Dark
+    );
+    assert!(reloaded.settings_snapshot().preferences.dnd);
 
-    let empty_err = runtime.send_message(&SendMessageInput {
-        text: "   ".to_owned(),
-        attachment_paths: Vec::new(),
-        urgent: false,
-    });
-    assert!(matches!(empty_err, Err(HomieError::InvalidArgument(_))));
+    let send_err = runtime
+        .send_message(&SendMessageInput {
+            text: "hello homie".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+        })
+        .await;
+    assert!(matches!(send_err, Err(HomieError::NotConnected)));
+    Ok(())
 }

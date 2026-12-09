@@ -2,13 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain-sliced Tauri IPC command wrappers forwarding thinly to [`o_machine_homie_core::HomieRuntime`].
+//! Symmetrical 8-domain Tauri IPC command wrappers forwarding thinly to
+//! [`o_machine_homie_core::HomieRuntime`].
 
 pub mod avatar;
 pub mod bot;
 pub mod chat;
 pub mod extension;
+pub mod machine;
 pub mod settings;
+pub mod window;
 pub mod workspace;
 
 use o_machine_homie_core::error::{HomieError, HomieErrorPayload};
@@ -21,19 +24,45 @@ pub(crate) fn map_err(err: &HomieError) -> HomieErrorPayload {
 /// Builds the complete Tauri IPC command handler matching `core::contract::ALL_IPC_COMMANDS` 1:1.
 pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
-        avatar::homie_avatar_get_intent,
+        // Domain 1: machine
+        machine::homie_machine_snapshot,
+        machine::homie_machine_pair,
+        machine::homie_machine_connect_direct,
+        machine::homie_machine_select,
+        machine::homie_machine_remove,
+        machine::homie_machine_reconnect,
+        // Domain 2: chat
+        chat::homie_chat_snapshot,
+        chat::homie_chat_send,
+        chat::homie_chat_cancel,
+        chat::homie_chat_load_history,
+        chat::homie_chat_search,
+        // Domain 3: bot
+        bot::homie_bot_snapshot,
+        bot::homie_bot_talk,
+        bot::homie_bot_stop,
+        bot::homie_bot_close,
+        // Domain 4: extension
+        extension::homie_extension_snapshot,
+        extension::homie_extension_refresh,
+        extension::homie_extension_config_get,
+        extension::homie_extension_config_patch,
+        extension::homie_extension_config_test,
+        extension::homie_extension_control_call,
+        extension::homie_extension_signal_emit,
+        // Domain 5: workspace
+        workspace::homie_workspace_snapshot,
+        workspace::homie_workspace_configure,
+        // Domain 6: avatar
+        avatar::homie_avatar_snapshot,
         avatar::homie_avatar_interact,
-        chat::homie_chat_get_snapshot,
-        chat::homie_chat_send_message,
-        chat::homie_chat_cancel_turn,
-        bot::homie_bots_get_snapshot,
-        bot::homie_bots_cancel,
-        extension::homie_extensions_get_snapshot,
-        workspace::homie_workspace_set_enabled,
-        settings::homie_settings_get_snapshot,
-        settings::homie_settings_update,
-        settings::homie_pair_machine,
-        settings::homie_window_open_panel,
-        settings::homie_window_hide_panel,
+        avatar::homie_avatar_dismiss_bubble,
+        // Domain 7: settings
+        settings::homie_settings_snapshot,
+        settings::homie_settings_patch,
+        // Domain 8: window
+        window::homie_window_open_panel,
+        window::homie_window_hide_panel,
+        window::homie_window_toggle_pet,
     ]
 }

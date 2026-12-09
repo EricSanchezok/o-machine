@@ -2,25 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure semantic visual contract consumed by `apps/homie/web/src/avatar/` and the `pet` window.
+//! Pure semantic visual contract consumed by `apps/homie/web/src/avatar/` and Box 1 (`pet`).
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// High-level connectivity posture of Homie relative to its paired `oms` server.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionState {
-    /// No O-Machine server has been paired yet.
-    #[default]
-    Unpaired,
-    /// Connected to `oms` Data and Signal planes.
-    Connected,
-    /// Temporarily disconnected and retrying with backoff.
-    Reconnecting,
-    /// Explicitly offline or unreachable.
-    Offline,
-}
+use crate::contract::machine::ConnectionState;
 
 /// Primary behavioral phase driving Homie's avatar animation state machine.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -70,6 +57,16 @@ pub struct AvatarGaze {
     pub is_near: bool,
 }
 
+/// Condensed Bot status visible on the `pet` stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarBotStatus {
+    /// Actively executing a background task.
+    Running,
+    /// Terminated with an error requiring user attention.
+    Failed,
+}
+
 /// Minimal indicator of a background specialist Bot rendered around the avatar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -82,21 +79,11 @@ pub struct AvatarBotIndicator {
     pub status: AvatarBotStatus,
 }
 
-/// Condensed Bot status visible on the `pet` stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum AvatarBotStatus {
-    /// Actively executing a background task.
-    Running,
-    /// Terminated with an error requiring user attention.
-    Failed,
-}
-
 /// Optional read-only floating speech bubble attached to the `pet` stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PetBubble {
-    /// Monotonic bubble identifier used for `AnimatePresence` transitions.
+    /// Monotonic bubble identifier used for animated transitions.
     pub id: String,
     /// Short human-readable text snippet.
     pub text: String,

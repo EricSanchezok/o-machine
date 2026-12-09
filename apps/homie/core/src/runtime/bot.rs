@@ -2,37 +2,133 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Placeholder specialist Bot awareness tracker (Phase 1 implementation seam).
+//! Live specialist `Bot` roster tracker fed by `bot.roster` and `Signal::{BotStatusChanged, BotUpdated}`.
 
-use crate::contract::BotsSnapshot;
-use crate::error::{HomieError, Result};
+use std::collections::BTreeMap;
 
-/// Aggregates live `BotStatusChanged` and `BotUpdated` signals for the companion UI.
+use proto::store::{BotStatus, BotSummary as ProtoBotSummary};
+
+use crate::contract::{BotRunState, BotSummary, BotsSnapshot};
+use crate::runtime::chat::now_epoch_ms;
+
+/// In-memory projection of specialist Bots mirrored from `oms`.
 #[derive(Debug, Default)]
-pub struct BotService {
-    snapshot: BotsSnapshot,
+pub struct BotState {
+    bots: BTreeMap<String, BotSummary>,
 }
 
-impl BotService {
-    /// Constructs an empty [`BotService`].
-    pub fn new() -> Self {
-        Self::default()
+impl BotState {
+    /// Clears all tracked Bots (e.g. when switching paired machines).
+    pub fn reset(&mut self) {
+        self.bots.clear();
     }
 
-    /// Returns a cloned snapshot of tracked specialist Bots.
-    pub fn snapshot(&self) -> BotsSnapshot {
-        self.snapshot.clone()
-    }
-
-    /// Requests cancellation of a specialist Bot by ID (implemented in Phase 1).
-    pub fn cancel_bot(&mut self, bot_id: &str) -> Result<()> {
-        if bot_id.trim().is_empty() {
-            return Err(HomieError::InvalidArgument(
-                "bot_id must not be empty".to_owned(),
-            ));
+    /// Replaces the entire roster from a fresh `bots().roster()` snapshot.
+    pub fn replace_roster(&mut self, summaries: &[ProtoBotSummary]) {
+        self.bots.clear();
+        for summary in summaries {
+            let mapped = map_proto_summary(summary);
+            self.bots.insert(mapped.id.clone(), mapped);
         }
-        Err(HomieError::NotImplemented {
-            feature: "runtime.bot.cancel",
-        })
+    }
+
+    /// Applies an incremental `Signal::BotUpdated` delta (removing permanently `Closed` Bots to
+    /// match `bot.roster` semantics).
+    pub fn apply_updated(&mut self, summary: &ProtoBotSummary) {
+        if summary.status == BotStatus::Closed {
+            self.bots.remove(summary.id.as_str());
+            return;
+        }
+        let mapped = map_proto_summary(summary);
+        self.bots.insert(mapped.id.clone(), mapped);
+    }
+
+    /// Applies an incremental `Signal::BotStatusChanged` transition (removing permanently `Closed`
+    /// Bots to match `bot.roster` semantics).
+    pub fn apply_status_changed(
+        &mut self,
+        bot_id: &str,
+        name: &str,
+        status: BotStatus,
+        status_note: Option<&str>,
+    ) {
+        if status == BotStatus::Closed {
+            self.bots.remove(bot_id);
+            return;
+        }
+        let run_state = map_bot_status(status);
+        let now_ms = now_epoch_ms();
+        let entry = self
+            .bots
+            .entry(bot_id.to_owned())
+            .or_insert_with(|| BotSummary {
+                id: bot_id.to_owned(),
+                name: name.to_owned(),
+                role: None,
+                status: run_state,
+                status_note: None,
+                updated_at_ms: now_ms,
+            });
+        name.clone_into(&mut entry.name);
+        entry.status = run_state;
+        if let Some(note) = status_note {
+            entry.status_note = Some(note.to_owned());
+        }
+        entry.updated_at_ms = now_ms;
+    }
+
+    /// Builds an ordered [`BotsSnapshot`] (running Bots first, then most recently updated).
+    pub fn snapshot(&self) -> BotsSnapshot {
+        let mut bots: Vec<BotSummary> = self.bots.values().cloned().collect();
+        bots.sort_by(|a, b| {
+            let a_rank = status_sort_rank(a.status);
+            let b_rank = status_sort_rank(b.status);
+            a_rank
+                .cmp(&b_rank)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let running_count = u32::try_from(
+            bots.iter()
+                .filter(|b| b.status == BotRunState::Running)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        BotsSnapshot {
+            bots,
+            running_count,
+        }
+    }
+}
+
+const fn status_sort_rank(status: BotRunState) -> u8 {
+    match status {
+        BotRunState::Running => 0,
+        BotRunState::Failed => 1,
+        BotRunState::Idle => 2,
+        BotRunState::Cancelled => 3,
+        BotRunState::Closed => 4,
+    }
+}
+
+fn map_proto_summary(summary: &ProtoBotSummary) -> BotSummary {
+    let role = summary.role.trim();
+    BotSummary {
+        id: summary.id.as_str().to_owned(),
+        name: summary.name.clone(),
+        role: (!role.is_empty()).then(|| role.to_owned()),
+        status: map_bot_status(summary.status),
+        status_note: summary.status_note.clone(),
+        updated_at_ms: summary.updated_at,
+    }
+}
+
+const fn map_bot_status(status: BotStatus) -> BotRunState {
+    match status {
+        BotStatus::Idle => BotRunState::Idle,
+        BotStatus::Running => BotRunState::Running,
+        BotStatus::Failed => BotRunState::Failed,
+        BotStatus::Cancelled => BotRunState::Cancelled,
+        BotStatus::Closed => BotRunState::Closed,
     }
 }

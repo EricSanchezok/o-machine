@@ -8,12 +8,13 @@ pub mod app;
 pub mod commands;
 pub mod env;
 pub mod gaze;
+pub mod shortcuts;
 pub mod tray;
 pub mod windows;
 
 use std::process::ExitCode;
 
-use tauri::Manager as _;
+use tauri::{Manager as _, RunEvent};
 use tracing_subscriber::EnvFilter;
 
 use crate::app::HomieAppState;
@@ -31,7 +32,7 @@ fn init_tracing(log_level: Option<&str>) {
 }
 
 /// Boots the Tauri v2 desktop application with Homie's official plugin suite, native vibrancy,
-/// tray skeleton, and domain-sliced IPC commands.
+/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 8-domain IPC commands.
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
     init_tracing(resolved_env.log_level.as_deref());
@@ -56,24 +57,38 @@ pub fn run() -> ExitCode {
         }))
         .plugin(tauri_plugin_window_state::Builder::new().build());
 
-    let result = builder
+    let built = builder
         .setup(|app| {
             windows::configure_windows(app.handle());
             tray::setup_tray(app.handle())?;
             gaze::init_placeholder();
+
+            let app_state = app.state::<HomieAppState>();
+            let settings = app_state.runtime().settings_snapshot();
+            windows::apply_pet_always_on_top(app.handle(), settings.preferences.pet_always_on_top);
+            shortcuts::register_wake_shortcut(app.handle(), &settings.preferences.wake_shortcut);
+            app_state.start_background_bridge(app.handle().clone());
+
             tracing::info!(
-                data_dir = %app.state::<HomieAppState>().runtime().settings_snapshot().data_dir,
-                "homie desktop host initialized (Phase 0 scaffold)"
+                data_dir = %settings.data_dir,
+                "homie desktop host initialized"
             );
             Ok(())
         })
         .invoke_handler(commands::invoke_handler())
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match built {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if matches!(event, RunEvent::Exit) {
+                    app_handle.state::<HomieAppState>().shutdown_blocking();
+                }
+            });
+            ExitCode::SUCCESS
+        }
         Err(err) => {
-            tracing::error!(error = %err, "homie desktop host exited with error");
+            tracing::error!(error = %err, "homie desktop host failed to initialize");
             ExitCode::FAILURE
         }
     }

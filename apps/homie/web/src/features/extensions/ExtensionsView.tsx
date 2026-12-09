@@ -6,17 +6,18 @@ import { Badge, Card, EmptyState, ScrollArea, Section, Switch } from '@/design/p
 
 export function ExtensionsView() {
   const extensions = useHomieStore((s) => s.extensions);
-  const { localWorkspace, remoteExtensions } = extensions;
+  const localWorkspace = useHomieStore((s) => s.workspace);
+  const remoteExtensions = extensions.extensions;
 
   async function handleToggleWorkspace(enabled: boolean) {
     try {
-      await homieBridge.setLocalWorkspaceEnabled({
+      await homieBridge.configureWorkspace({
         enabled,
         rootDir: localWorkspace.rootDir,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Phase 2 scaffold placeholder.';
-      toast.info('Local workspace sidecar lands in Phase 2', { description: message });
+      const message = err instanceof Error ? err.message : 'Unable to configure local workspace.';
+      toast.info('Local workspace sidecar', { description: message });
     }
   }
 
