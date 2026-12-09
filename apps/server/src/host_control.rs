@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use kernel::gateway::{ControlContext, ControlNamespace};
 use kernel::{KernelError, StoreErrorKind};
 use proto::control::{ControlActionSpec, ControlServiceSpec};
-use proto::{Actor, HOST_CONTROL_NAMESPACE, Value};
+use proto::{Actor, ContractVersion, HOST_CONTROL_NAMESPACE, InterfaceContract, Value};
 use serde_json::json;
 
 use crate::cli::ops::{DoctorArgs, execute_doctor};
@@ -35,8 +35,7 @@ impl HostControlService {
     /// Declarative [`ControlServiceSpec`] mounted on `Gateway::register_host_control_service`.
     #[must_use]
     pub fn control_service_spec() -> ControlServiceSpec {
-        ControlServiceSpec::new(HOST_CONTROL_NAMESPACE)
-            .with_interface(HOST_CONTROL_NAMESPACE)
+        let mut spec = ControlServiceSpec::new(HOST_CONTROL_NAMESPACE)
             .with_description("Host daemon read-only diagnostics and operational health checks")
             .with_actions(vec![
                 ControlActionSpec::new(
@@ -48,7 +47,13 @@ impl HostControlService {
                     "properties": {},
                     "additionalProperties": false
                 })),
-            ])
+            ]);
+        if let Ok(iface) =
+            InterfaceContract::new(HOST_CONTROL_NAMESPACE, ContractVersion::new(1, 0))
+        {
+            spec = spec.with_interface(iface);
+        }
+        spec
     }
 }
 

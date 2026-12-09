@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "workspace"
+package = "omachine/workspace"
 version = "0.1.0"
 name = "Workspace Executor"
-description = "Hot-pluggable workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OMACHINE_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
-protocol = "om-ext/0-alpha"
+description = "Hot-pluggable multi-workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OMACHINE_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["workspace@1.0", "signal:workspace@1.0"]
 
 [runtime]
 command = "bin/oms-ext-workspace"
@@ -14,15 +18,16 @@ cli_command = "bin/om-workspace"
 pass_env = []
 
 [permissions]
-upcalls = ["capability", "control", "signal"]
-control_provide = ["workspace"]
-signal_emit = ["workspace"]
+upcalls = ["capability", "hook", "control", "signal"]
+hook_points = ["before_infer"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage", "skills"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "workspace.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "mirror_mode"
@@ -44,7 +49,7 @@ default = "auto"
 key = "allow_skill_write"
 type = "boolean"
 title = "Allow Skill Authoring Tools"
-description = "Expose install_skill and delete_skill workspace tools on each mounted workspace"
+description = "Expose install_skill and delete_skill tools on this workspace node"
 default = true
 
 [[config.fields]]
@@ -67,7 +72,7 @@ default = 20000
 key = "max_concurrent_procs"
 type = "integer"
 title = "Max Concurrent Processes"
-description = "Maximum concurrent running processes per mounted workspace (0 = unlimited)"
+description = "Maximum concurrent running processes per workspace (0 = unlimited)"
 min = 0
 max = 1024
 default = 0
@@ -85,7 +90,7 @@ default = 0
 key = "max_exited_retained"
 type = "integer"
 title = "Max Exited Processes Retained"
-description = "Maximum exited process summaries and log spools retained per mounted workspace (0 = unlimited)"
+description = "Maximum exited process summaries and log spools retained per workspace (0 = unlimited)"
 min = 0
 max = 10000
 default = 64

@@ -16,15 +16,17 @@ use sdk::cli::ExtensionCliTarget;
 
 use crate::cli::ui::{
     render_workspace_fs_export, render_workspace_fs_list, render_workspace_fs_read,
-    render_workspace_kill, render_workspace_proc_detail, render_workspace_proc_input,
-    render_workspace_procs, render_workspace_status,
+    render_workspace_kill, render_workspace_list, render_workspace_proc_detail,
+    render_workspace_proc_input, render_workspace_procs, render_workspace_remove,
+    render_workspace_status, render_workspace_upsert,
 };
 use crate::client::WorkspaceControlClient;
 use crate::contract::{
     DEFAULT_WORKSPACE_CONTROL_NAMESPACE, ProcessState, Result, WorkspaceError,
     WorkspaceFsExportBlobRequest, WorkspaceFsListRequest, WorkspaceFsReadRequest,
-    WorkspaceKillRequest, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
-    WorkspaceProcLogsRequest, WorkspaceProcsRequest,
+    WorkspaceKillRequest, WorkspaceListRequest, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
+    WorkspaceProcLogsRequest, WorkspaceProcsRequest, WorkspaceRemoveRequest,
+    WorkspaceUpsertRequest,
 };
 use crate::env::{OMACHINE_WORKSPACE_CONTROL_NAMESPACE, detect_color_mode, is_json_env_set};
 
@@ -35,20 +37,15 @@ const FOLLOW_POLL_WAIT_MS: u64 = 5_000;
 #[command(
     name = "om-workspace",
     version,
-    about = "Inspect and manage O-Machine workspace extension mounts, processes, logs, and files"
+    about = "Inspect and manage O-Machine logical workspaces, processes, logs, and files"
 )]
 pub struct WorkspaceCli {
     /// Server connection & output flags injected by `om workspace ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
-    /// Target workspace Control Plane namespace (e.g. `workspace`, `workspace-macbook`).
-    #[arg(
-        long,
-        global = true,
-        env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE,
-        default_value = DEFAULT_WORKSPACE_CONTROL_NAMESPACE
-    )]
-    pub namespace: String,
+    /// Target workspace Control Plane namespace (defaults to injected `OMACHINE_EXT_ID` or `"workspace"`).
+    #[arg(long, global = true, env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE)]
+    pub namespace: Option<String>,
     /// Workspace operation to execute.
     #[command(subcommand)]
     pub command: WorkspaceCommand,
@@ -57,8 +54,14 @@ pub struct WorkspaceCli {
 /// Supported subcommands under `om workspace`.
 #[derive(Debug, Subcommand)]
 pub enum WorkspaceCommand {
-    /// Display active mounts, environment probes, OS sandbox report, limits, and process totals.
+    /// Display logical workspaces, environment probes, OS sandbox report, limits, and process totals.
     Status,
+    /// List all logical workspaces on this node (or inspect one by `workspace_id`).
+    List(WorkspaceListArgs),
+    /// Hot-register or update a logical workspace (`root` + optional `--extra-dir`).
+    Add(WorkspaceAddArgs),
+    /// Remove a non-default logical workspace from this node and cloud `StateStore`.
+    Remove(WorkspaceRemoveArgs),
     /// List running and recently exited workspace processes.
     Procs(ProcsArgs),
     /// Inspect full details, full command, and recent output tail for a single process.
@@ -69,7 +72,7 @@ pub enum WorkspaceCommand {
     Input(InputArgs),
     /// Terminate a specific workspace process, all processes for a bot, or all running processes.
     Kill(KillArgs),
-    /// List files and directories inside a confined workspace mount.
+    /// List files and directories inside a confined logical workspace.
     Ls(LsArgs),
     /// Preview bounded UTF-8 text contents of a confined workspace file.
     Read(ReadArgs),
@@ -98,12 +101,47 @@ impl From<ProcessStateArg> for ProcessState {
     }
 }
 
+/// Arguments for `om workspace list [workspace_id]`.
+#[derive(Debug, Args)]
+pub struct WorkspaceListArgs {
+    /// Optional exact logical `workspace_id` to inspect.
+    pub workspace_id: Option<String>,
+}
+
+/// Arguments for `om workspace add <workspace_id> [root]`.
+#[derive(Debug, Args)]
+pub struct WorkspaceAddArgs {
+    /// Logical workspace identifier (`default` or lowercase `[a-z0-9._-]`).
+    pub workspace_id: String,
+    /// Primary workspace root directory (required for non-default workspaces; omit for `default` to update metadata/extra dirs).
+    pub root: Option<PathBuf>,
+    /// Optional human-friendly display name.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Additional accessible directories attached alongside `root` (repeatable).
+    #[arg(long = "extra-dir")]
+    pub extra_dirs: Vec<PathBuf>,
+    /// Create missing `root` / `--extra-dir` directories automatically on the node.
+    #[arg(long)]
+    pub create: bool,
+}
+
+/// Arguments for `om workspace remove <workspace_id>`.
+#[derive(Debug, Args)]
+pub struct WorkspaceRemoveArgs {
+    /// Logical workspace identifier to remove (removing `default` is forbidden).
+    pub workspace_id: String,
+    /// Terminate any running processes in this workspace before removing it.
+    #[arg(long)]
+    pub force: bool,
+}
+
 /// Arguments for `om workspace procs`.
 #[derive(Debug, Args)]
 pub struct ProcsArgs {
-    /// Optional workspace mount group filter (e.g. `ws`).
+    /// Optional logical workspace filter (e.g. `default`, `o-machine`).
     #[arg(long)]
-    pub group: Option<String>,
+    pub workspace: Option<String>,
     /// Optional owning `BotId` filter.
     #[arg(long)]
     pub bot: Option<String>,
@@ -115,11 +153,8 @@ pub struct ProcsArgs {
 /// Arguments for `om workspace proc <proc_id>`.
 #[derive(Debug, Args)]
 pub struct ProcDetailArgs {
-    /// Target process identifier (e.g. `p1`).
+    /// Node-wide unique process identifier (e.g. `p1`).
     pub proc_id: String,
-    /// Optional workspace mount group (auto-resolved when single mount).
-    #[arg(long)]
-    pub group: Option<String>,
     /// Optional inline tail preview byte budget (`0` disables output preview).
     #[arg(long)]
     pub tail: Option<usize>,
@@ -128,11 +163,8 @@ pub struct ProcDetailArgs {
 /// Arguments for `om workspace logs <proc_id>`.
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    /// Target process identifier (e.g. `p1`).
+    /// Node-wide unique process identifier (e.g. `p1`).
     pub proc_id: String,
-    /// Optional workspace mount group (auto-resolved when single mount).
-    #[arg(long)]
-    pub group: Option<String>,
     /// Trailing byte window when `--offset` is not specified (default `16384`).
     #[arg(long)]
     pub tail: Option<usize>,
@@ -150,11 +182,8 @@ pub struct LogsArgs {
 /// Arguments for `om workspace input <proc_id>`.
 #[derive(Debug, Args)]
 pub struct InputArgs {
-    /// Target running process identifier (e.g. `p1`).
+    /// Node-wide unique running process identifier (e.g. `p1`).
     pub proc_id: String,
-    /// Optional workspace mount group (auto-resolved when single mount).
-    #[arg(long)]
-    pub group: Option<String>,
     /// UTF-8 text to write to stdin (use `--newline` to append `\n`).
     #[arg(long, conflicts_with = "stdin")]
     pub text: Option<String>,
@@ -174,13 +203,13 @@ pub struct InputArgs {
 pub struct KillArgs {
     /// Process identifier to terminate (e.g. `p1`).
     pub proc_id: Option<String>,
-    /// Optional workspace mount group filter.
+    /// Optional logical workspace filter.
     #[arg(long)]
-    pub group: Option<String>,
+    pub workspace: Option<String>,
     /// Terminate all running processes owned by the given `BotId`.
     #[arg(long)]
     pub bot: Option<String>,
-    /// Terminate every currently running process across selected mounts.
+    /// Terminate every currently running process matching `--workspace` (or node-wide).
     #[arg(long)]
     pub all: bool,
 }
@@ -188,11 +217,11 @@ pub struct KillArgs {
 /// Arguments for `om workspace ls`.
 #[derive(Debug, Args)]
 pub struct LsArgs {
-    /// Optional workspace-relative directory path (defaults to `.`).
+    /// Optional directory path (relative to workspace root or absolute inside workspace; defaults to `.`).
     pub path: Option<String>,
-    /// Optional workspace mount group (auto-resolved when single mount).
+    /// Target logical workspace (defaults to `default`).
     #[arg(long)]
-    pub group: Option<String>,
+    pub workspace: Option<String>,
     /// Recursively list subdirectories.
     #[arg(short = 'r', long)]
     pub recursive: bool,
@@ -210,11 +239,11 @@ pub struct LsArgs {
 /// Arguments for `om workspace read`.
 #[derive(Debug, Args)]
 pub struct ReadArgs {
-    /// Workspace-relative file path.
+    /// File path (relative to workspace root or absolute inside workspace).
     pub path: String,
-    /// Optional workspace mount group (auto-resolved when single mount).
+    /// Target logical workspace (defaults to `default`).
     #[arg(long)]
-    pub group: Option<String>,
+    pub workspace: Option<String>,
     /// Starting byte offset (default `0`).
     #[arg(long, default_value_t = 0)]
     pub offset: u64,
@@ -226,11 +255,11 @@ pub struct ReadArgs {
 /// Arguments for `om workspace export`.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Workspace-relative file path to export into `BlobStore`.
+    /// File path (relative to workspace root or absolute inside workspace) to export into `BlobStore`.
     pub path: String,
-    /// Optional workspace mount group (auto-resolved when single mount).
+    /// Target logical workspace (defaults to `default`).
     #[arg(long)]
-    pub group: Option<String>,
+    pub workspace: Option<String>,
     /// Optional explicit MIME type override.
     #[arg(long)]
     pub mime: Option<String>,
@@ -250,11 +279,18 @@ pub async fn dispatch(cli: WorkspaceCli) -> Result<()> {
         .target
         .build_client()
         .map_err(WorkspaceError::Transport)?;
-    let workspace = WorkspaceControlClient::new(&client, &cli.namespace)
+    let namespace = cli.target.resolve_control_namespace(
+        cli.namespace.as_deref(),
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    );
+    let workspace = WorkspaceControlClient::new(&client, namespace)
         .map_err(|err| WorkspaceError::InvalidArgument(err.to_string()))?;
 
     match cli.command {
         WorkspaceCommand::Status => run_status(&workspace, json_mode, color).await,
+        WorkspaceCommand::List(args) => run_list(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Add(args) => run_add(&workspace, &args, json_mode, color).await,
+        WorkspaceCommand::Remove(args) => run_remove(&workspace, &args, json_mode, color).await,
         WorkspaceCommand::Procs(args) => run_procs(&workspace, &args, json_mode, color).await,
         WorkspaceCommand::Proc(args) => run_proc_detail(&workspace, &args, json_mode, color).await,
         WorkspaceCommand::Logs(args) => run_logs(&workspace, &args, json_mode).await,
@@ -286,6 +322,77 @@ async fn run_status(
     Ok(())
 }
 
+async fn run_list(
+    workspace: &WorkspaceControlClient<'_>,
+    args: &WorkspaceListArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let req = WorkspaceListRequest {
+        workspace_id: args.workspace_id.clone(),
+    };
+    let report = workspace
+        .workspace_list(&req)
+        .await
+        .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
+    if json_mode {
+        print_json(&report).map_err(|err| WorkspaceError::Transport(err.to_string()))?;
+        return Ok(());
+    }
+    println!(
+        "{}",
+        render_workspace_list(&report.workspaces, color, terminal_width())
+    );
+    Ok(())
+}
+
+async fn run_add(
+    workspace: &WorkspaceControlClient<'_>,
+    args: &WorkspaceAddArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let req = WorkspaceUpsertRequest {
+        workspace_id: args.workspace_id.clone(),
+        name: args.name.clone(),
+        root: args.root.clone(),
+        extra_dirs: args.extra_dirs.clone(),
+        create_if_missing: args.create,
+    };
+    let res = workspace
+        .workspace_upsert(&req)
+        .await
+        .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
+    if json_mode {
+        print_json(&res).map_err(|err| WorkspaceError::Transport(err.to_string()))?;
+        return Ok(());
+    }
+    println!("{}", render_workspace_upsert(&res, color, terminal_width()));
+    Ok(())
+}
+
+async fn run_remove(
+    workspace: &WorkspaceControlClient<'_>,
+    args: &WorkspaceRemoveArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let req = WorkspaceRemoveRequest {
+        workspace_id: args.workspace_id.clone(),
+        force: args.force,
+    };
+    let res = workspace
+        .workspace_remove(&req)
+        .await
+        .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
+    if json_mode {
+        print_json(&res).map_err(|err| WorkspaceError::Transport(err.to_string()))?;
+        return Ok(());
+    }
+    println!("{}", render_workspace_remove(&res, color));
+    Ok(())
+}
+
 async fn run_procs(
     workspace: &WorkspaceControlClient<'_>,
     args: &ProcsArgs,
@@ -294,7 +401,7 @@ async fn run_procs(
 ) -> Result<()> {
     let bot_id = parse_optional_bot_id(args.bot.as_deref())?;
     let req = WorkspaceProcsRequest {
-        group: args.group.clone(),
+        workspace_id: args.workspace.clone(),
         bot_id,
         state: args.state.map(Into::into),
     };
@@ -320,7 +427,6 @@ async fn run_proc_detail(
     color: ColorMode,
 ) -> Result<()> {
     let req = WorkspaceProcGetRequest {
-        group: args.group.clone(),
         proc_id: args.proc_id.clone(),
         tail_bytes: args.tail,
     };
@@ -345,7 +451,6 @@ async fn run_logs(
     json_mode: bool,
 ) -> Result<()> {
     let initial_req = WorkspaceProcLogsRequest {
-        group: args.group.clone(),
         proc_id: args.proc_id.clone(),
         offset: args.offset,
         tail_bytes: args.tail,
@@ -377,7 +482,6 @@ async fn run_logs(
     let mut cursor = first.next_offset;
     loop {
         let req = WorkspaceProcLogsRequest {
-            group: args.group.clone(),
             proc_id: args.proc_id.clone(),
             offset: Some(cursor),
             tail_bytes: None,
@@ -447,7 +551,6 @@ async fn run_input(
     }
 
     let req = WorkspaceProcInputRequest {
-        group: args.group.clone(),
         proc_id: args.proc_id.clone(),
         input,
         eof: args.eof,
@@ -477,7 +580,7 @@ async fn run_kill(
         ));
     }
     let req = WorkspaceKillRequest {
-        group: args.group.clone(),
+        workspace_id: args.workspace.clone(),
         proc_id: args.proc_id.clone(),
         bot_id,
         all: args.all,
@@ -501,7 +604,7 @@ async fn run_ls(
     color: ColorMode,
 ) -> Result<()> {
     let req = WorkspaceFsListRequest {
-        group: args.group.clone(),
+        workspace_id: args.workspace.clone(),
         path: args.path.clone(),
         recursive: args.recursive,
         max_depth: args.max_depth,
@@ -530,7 +633,7 @@ async fn run_read(
     color: ColorMode,
 ) -> Result<()> {
     let req = WorkspaceFsReadRequest {
-        group: args.group.clone(),
+        workspace_id: args.workspace.clone(),
         path: args.path.clone(),
         offset_bytes: args.offset,
         max_bytes: args.max_bytes,
@@ -554,7 +657,7 @@ async fn run_export(
     color: ColorMode,
 ) -> Result<()> {
     let req = WorkspaceFsExportBlobRequest {
-        group: args.group.clone(),
+        workspace_id: args.workspace.clone(),
         path: args.path.clone(),
         mime: args.mime.clone(),
         name: args.name.clone(),

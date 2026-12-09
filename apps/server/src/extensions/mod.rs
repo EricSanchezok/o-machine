@@ -3,10 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Host-side [`ExtensionHost`] supervising `<data-dir>/extensions/<id>/` processes, minting
-//! ephemeral in-memory least-privilege tokens, enforcing transactional stop-before-swap upgrades
-//! with automatic rollback, event-driven `watch` readiness probing, immediate cleanup of temporary
-//! upload blobs, deterministic uninstall wipes, and the [`ExtensionSupervisor`] host port
-//! attached to `kernel::gateway::Gateway`'s unified `"ext"` directory.
+//! ephemeral in-memory least-privilege tokens, enforcing Ed25519 trust policy & anti-silent
+//! permission escalation gates, coordinating topological boot & `NeedsDependencies` event-driven
+//! wakeups, capturing 4-in-1 cold-state `CoW` snapshots (`bundle/` + `data/` + `StateStore` + meta)
+//! for automatic & manual rollback, maintaining `<data-dir>/extensions/extensions.lock`, and
+//! implementing [`ExtensionSupervisor`] attached to `kernel::gateway::Gateway`.
 //!
 //! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<Gateway>`], never a strong
 //! `Arc<Gateway>` or `Arc<Kernel>`.
@@ -15,10 +16,13 @@ mod config_store;
 pub mod fetch;
 mod registry;
 mod supervisor;
+mod trust;
 
 pub use fetch::RemoteBundleFetchPolicy;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -30,34 +34,42 @@ use kernel::signal::SignalBus;
 use kernel::store::{BlobStore, SecretStore, StateStore};
 use kernel::{KernelError, Result as KernelResult};
 use proto::signal::{RuntimeChangeKind, Signal};
+use proto::wire::EXTENSION_API_LEVEL;
 use proto::{
-    BlobId, ConfigApplyAction, ConfigSuggestionSource, ExtensionConfigPatchRequest,
-    ExtensionConfigPatchResult, ExtensionConfigSchema, ExtensionConfigSnapshot,
-    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionId,
-    ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource, ExtensionRemoveResult,
-    ExtensionRuntimeState, ExtensionSummary, Value,
+    ConfigApplyAction, ConfigSuggestionSource, ContractId, EXTENSION_LOCKFILE_SCHEMA_VERSION,
+    ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSchema,
+    ExtensionConfigSnapshot, ExtensionConfigTestResult, ExtensionConfigView,
+    ExtensionDependencyGraph, ExtensionDependencyGraphView, ExtensionDependencyNode,
+    ExtensionDetail, ExtensionId, ExtensionInstallRequest, ExtensionInstallResult,
+    ExtensionInstallSource, ExtensionLockfile, ExtensionPermissions, ExtensionRemoveResult,
+    ExtensionRollbackResult, ExtensionRuntimeState, ExtensionSummary, ExtensionTrustAddRequest,
+    ExtensionTrustPolicy, ExtensionTrustStore, LockedExtensionEntry, PermissionDiff,
+    TrustedKeyRecord, Value, compare_semver, current_platform_target,
 };
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::env::ExtensionHostEnv;
 use crate::error::{Result, ServerError};
 use crate::extensions::config_store::{ConfigReadiness, ExtensionConfigStore};
 use crate::extensions::registry::{
-    ExtensionDiskRegistry, InstalledExtension, RollbackBackup, StagedBundle,
+    CommitStagedParams, ExtensionDiskRegistry, InstalledExtension, RollbackSnapshot, StagedBundle,
 };
 use crate::extensions::supervisor::{
     ExtensionHandle, SupervisorCommand, SupervisorDeps, SupervisorStatus,
     spawn_extension_supervisor,
 };
+use crate::extensions::trust::{ExtensionTrustManager, VerifiedSignatureMeta};
+use crate::layout::EXTENSION_TRUST_FILE_NAME;
 
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Stability grace window for zero-upcall extensions that never open `WS /v1/extension`.
 /// Sized above first-launch OS executable verification latency (e.g. macOS AMFI/XProtect scans
 /// on freshly extracted bundles) so immediate crashes are reliably caught and rolled back.
-const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_millis(2_500);
+const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_millis(4_000);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Wiring configuration for [`ExtensionHost`].
@@ -72,6 +84,10 @@ pub struct ExtensionHostConfig {
     pub env: ExtensionHostEnv,
     /// Anti-SSRF policy governing remote `ExtensionInstallSource::Url` bundle downloads.
     pub fetch_policy: RemoteBundleFetchPolicy,
+    /// Cryptographic supply-chain signature policy (`Strict` or `Enforced`).
+    pub trust_policy: ExtensionTrustPolicy,
+    /// Maximum private `data/` bytes snapshotted before upgrade (`OMACHINE_EXT_MAX_SNAPSHOT_MB`).
+    pub max_snapshot_bytes: u64,
     /// Canonical `ExtensionId`s already reserved by external sidecars (`[[extensions.external]]` /
     /// `--external-extension`), preventing colliding local installs that would contend on `ext:<id>`.
     pub reserved_external_ids: BTreeSet<ExtensionId>,
@@ -83,11 +99,18 @@ enum ReadinessOutcome {
     TimedOut,
 }
 
+enum AcquiredBundle {
+    Blob(Vec<u8>),
+    RemoteFile(tempfile::NamedTempFile),
+}
+
 /// Host supervisor managing installed out-of-process extensions behind [`ExtensionSupervisor`].
 pub struct ExtensionHost {
     disk: ExtensionDiskRegistry,
+    trust: ExtensionTrustManager,
+    max_snapshot_bytes: u64,
     gateway: Weak<Gateway>,
-    signals: RwLock<Weak<SignalBus>>,
+    signals: Arc<RwLock<Weak<SignalBus>>>,
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretStore>>,
@@ -97,7 +120,8 @@ pub struct ExtensionHost {
     fetch_policy: RemoteBundleFetchPolicy,
     reserved_external_ids: BTreeSet<ExtensionId>,
     op_lock: Mutex<()>,
-    handles: RwLock<BTreeMap<ExtensionId, ExtensionHandle>>,
+    handles: Arc<RwLock<BTreeMap<ExtensionId, ExtensionHandle>>>,
+    dep_watcher: RwLock<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for ExtensionHost {
@@ -124,7 +148,9 @@ impl ExtensionHost {
         clock: Arc<dyn Clock>,
         config: ExtensionHostConfig,
     ) -> Result<Self> {
+        let trust_path = config.extensions_dir.join(EXTENSION_TRUST_FILE_NAME);
         let disk = ExtensionDiskRegistry::new(config.extensions_dir)?;
+        let trust = ExtensionTrustManager::load(trust_path, config.trust_policy)?;
         let deps = SupervisorDeps {
             gateway: Weak::clone(&gateway),
             loopback_endpoint: config.loopback_endpoint,
@@ -135,8 +161,10 @@ impl ExtensionHost {
             ExtensionConfigStore::new(Arc::clone(&state), secrets.clone(), Arc::clone(&clock));
         Ok(Self {
             disk,
+            trust,
+            max_snapshot_bytes: config.max_snapshot_bytes,
             gateway,
-            signals: RwLock::new(Weak::new()),
+            signals: Arc::new(RwLock::new(Weak::new())),
             state,
             blobs,
             secrets,
@@ -146,7 +174,8 @@ impl ExtensionHost {
             fetch_policy: config.fetch_policy,
             reserved_external_ids: config.reserved_external_ids,
             op_lock: Mutex::new(()),
-            handles: RwLock::new(BTreeMap::new()),
+            handles: Arc::new(RwLock::new(BTreeMap::new())),
+            dep_watcher: RwLock::new(None),
         })
     }
 
@@ -160,37 +189,51 @@ impl ExtensionHost {
     }
 
     fn emit_extensions_changed(&self) {
-        let bus = self
-            .signals
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade();
-        if let Some(bus) = bus {
-            bus.publish_fact_with(|| Signal::RuntimeChanged {
-                kind: RuntimeChangeKind::Extensions,
-            });
-        }
+        emit_extensions_changed_via(&self.signals);
     }
 
-    /// Loads all installed extensions from `<data-dir>/extensions/` off the Tokio worker pool and
-    /// spawns their supervisors.
+    /// Recovers interrupted 4-in-1 upgrade snapshots (`bundle/` + `data/` + `StateStore` + meta),
+    /// loads all installed extensions in deterministic topological dependency order, starts the
+    /// event-driven `NeedsDependencies` wakeup watcher, and persists `extensions.lock`.
     pub async fn recover(&self) -> Result<usize> {
         let _guard = self.op_lock.lock().await;
         let disk = self.disk.clone();
-        let installed = tokio::task::spawn_blocking(move || {
-            disk.reconcile_startup_artifacts()?;
-            disk.load_all()
+        let (recovered_states, installed) = tokio::task::spawn_blocking(move || {
+            let states = disk.reconcile_startup_artifacts()?;
+            let items = disk.load_all()?;
+            Ok::<_, ServerError>((states, items))
         })
         .await
         .map_err(|err| ServerError::Config(format!("extension recover task panicked: {err}")))??;
-        let count = installed.len();
-        for item in installed {
+
+        for recovered in recovered_states {
+            self.restore_extension_state_keys(&recovered.id, &recovered.state_entries)
+                .await?;
+        }
+
+        // Subscribe to gateway extension session updates BEFORE spawning so early connections
+        // cannot slip past the dependency wakeup watcher.
+        let initial_session_rx = self
+            .gateway
+            .upgrade()
+            .map(|gw| gw.subscribe_extension_sessions());
+
+        let ordered = order_installed_topologically(installed, self.gateway.upgrade().as_deref());
+        let count = ordered.len();
+
+        for item in ordered {
             let id = item.id.clone();
             let readiness = self
                 .config_store
                 .evaluate_readiness(&id, &item.manifest.config)
                 .await?;
-            let handle = spawn_extension_supervisor(item, &readiness, self.deps.clone());
+            let missing_dependencies = self.compute_boot_missing_deps_for_item(&item);
+            let handle = spawn_extension_supervisor(
+                item,
+                &readiness,
+                missing_dependencies,
+                self.deps.clone(),
+            );
             let prev = self
                 .handles
                 .write()
@@ -201,12 +244,23 @@ impl ExtensionHost {
                 let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, old.task).await;
             }
         }
+
+        self.start_dependency_watcher_with(initial_session_rx);
+        self.sync_lockfile_locked().await;
         info!(extensions = count, "recovered host-supervised extensions");
         Ok(count)
     }
 
-    /// Gracefully stops every supervised extension process group and revokes all ephemeral tokens.
+    /// Gracefully stops the dependency watcher and every supervised extension process group.
     pub async fn shutdown(&self) {
+        if let Some(watcher) = self
+            .dep_watcher
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            watcher.abort();
+        }
         let drained: Vec<ExtensionHandle> = {
             let mut map = self
                 .handles
@@ -220,8 +274,16 @@ impl ExtensionHost {
         }
     }
 
-    /// Emergency synchronous teardown for `Drop` paths: signals shutdown and aborts tasks immediately.
+    /// Emergency synchronous teardown for `Drop` paths: aborts the watcher and all supervisors.
     pub fn abort_all(&self) {
+        if let Some(watcher) = self
+            .dep_watcher
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            watcher.abort();
+        }
         let drained: Vec<ExtensionHandle> = {
             let mut map = self
                 .handles
@@ -272,78 +334,93 @@ impl ExtensionHost {
         Ok(detail)
     }
 
-    /// Dispatches an [`ExtensionInstallRequest`] from either an uploaded [`BlobStore`] archive or
-    /// a server-fetched anti-SSRF HTTPS URL through the unified transactional installer.
-    pub async fn install(&self, req: ExtensionInstallRequest) -> Result<ExtensionInstallResult> {
-        match req.source {
-            ExtensionInstallSource::Blob { blob_id } => {
-                self.install_from_blob(
-                    &blob_id,
-                    req.expected_manifest_sha256,
-                    req.enable,
-                    req.replace,
-                )
-                .await
-            }
-            ExtensionInstallSource::Url {
-                url,
-                expected_archive_sha256,
-            } => {
-                self.install_from_url(
-                    &url,
-                    &expected_archive_sha256,
-                    req.expected_manifest_sha256,
-                    req.enable,
-                    req.replace,
-                )
-                .await
-            }
+    /// Computes the live [`ExtensionDependencyGraphView`] across supervised extensions and
+    /// external peers.
+    #[must_use]
+    pub fn dependency_graph_view(&self) -> ExtensionDependencyGraphView {
+        self.build_dependency_graph().to_view()
+    }
+
+    /// Generates the authoritative reproducible [`ExtensionLockfile`] for all supervised extensions.
+    #[must_use]
+    pub fn build_lockfile(&self) -> ExtensionLockfile {
+        let platform = current_platform_target();
+        let map = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let extensions: Vec<LockedExtensionEntry> = map
+            .values()
+            .map(|h| {
+                let snap = h
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let inst = &snap.installed;
+                LockedExtensionEntry {
+                    id: inst.id.clone(),
+                    package: inst.manifest.extension.package.clone(),
+                    version: inst.manifest.extension.version.clone(),
+                    enabled: inst.state.enabled,
+                    platform: platform.clone(),
+                    source_url: inst.state.source_url.clone(),
+                    archive_sha256: inst.state.archive_sha256.clone(),
+                    manifest_sha256: inst.state.manifest_sha256.clone(),
+                    key_id: inst.state.key_id.clone(),
+                    signature: inst.state.signature.clone(),
+                    provides: inst.manifest.contracts.provides.clone(),
+                    requires: inst.manifest.contracts.requires.clone(),
+                    optional: inst.manifest.contracts.optional.clone(),
+                }
+            })
+            .collect();
+        ExtensionLockfile {
+            schema_version: EXTENSION_LOCKFILE_SCHEMA_VERSION,
+            generated_at_ms: self.clock.now_ms(),
+            api_level: EXTENSION_API_LEVEL,
+            platform,
+            extensions,
         }
     }
 
-    /// Downloads a remote `.tar.gz` bundle directly on the server with anti-SSRF & archive SHA-256
-    /// verification, then extracts and activates it through the transactional upgrade pipeline.
-    pub async fn install_from_url(
-        &self,
-        url: &str,
-        expected_archive_sha256: &str,
-        expected_manifest_sha256: Option<String>,
-        enable: bool,
-        replace: bool,
-    ) -> Result<ExtensionInstallResult> {
-        // Perform network download + archive SHA-256 verification outside `op_lock` so slow
-        // registries never block concurrent `ext.list` / `ext.reload` operations.
-        let staged_archive =
-            fetch::fetch_remote_bundle_to_temp(url, expected_archive_sha256, &self.fetch_policy)
-                .await?;
-
-        let now_ms = self.clock.now_ms();
-        let _guard = self.op_lock.lock().await;
-        let disk = self.disk.clone();
-        let staged = tokio::task::spawn_blocking(move || {
-            let file = staged_archive.as_file();
-            disk.stage_from_tar_gz_reader(file, expected_manifest_sha256.as_deref(), replace)
-        })
-        .await
-        .map_err(|err| ServerError::Config(format!("extension stage task panicked: {err}")))??;
-        self.install_staged_locked(staged, enable, now_ms).await
+    /// Lists all trusted Ed25519 keys and persisted registry sequence watermarks.
+    #[must_use]
+    pub fn trust_list(&self) -> ExtensionTrustStore {
+        self.trust.snapshot()
     }
 
-    /// Installs or transactionally upgrades an extension from an uploaded `.tar.gz` blob in
-    /// [`BlobStore`], enforcing `expected_manifest_sha256` (`C1`), auto-rolling back failed
-    /// upgrades, and unconditionally cleaning up the unpinned temporary blob afterward.
-    pub async fn install_from_blob(
-        &self,
-        blob_id: &BlobId,
-        expected_manifest_sha256: Option<String>,
-        enable: bool,
-        replace: bool,
-    ) -> Result<ExtensionInstallResult> {
-        let bytes = self.blobs.get(blob_id).await?.bytes.to_vec();
-        let result = self
-            .install_tar_gz_bytes(bytes, expected_manifest_sha256, enable, replace)
-            .await;
-        if let Err(err) = self.blobs.delete_unpinned(blob_id).await {
+    /// Adds or updates a trusted Ed25519 verifying key in `<data-dir>/extensions/trust.json`.
+    pub async fn trust_add(&self, req: ExtensionTrustAddRequest) -> Result<TrustedKeyRecord> {
+        let _guard = self.op_lock.lock().await;
+        let now_ms = self.clock.now_ms();
+        self.trust.add_key(req, now_ms)
+    }
+
+    /// Removes a trusted Ed25519 key by `key_id` from `<data-dir>/extensions/trust.json`.
+    pub async fn trust_remove(&self, key_id: &str) -> Result<bool> {
+        let _guard = self.op_lock.lock().await;
+        self.trust.remove_key(key_id)
+    }
+
+    /// Monotonically advances a verified `registry.json` anti-rollback sequence watermark in
+    /// `<data-dir>/extensions/trust.json`.
+    pub async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> Result<u64> {
+        let _guard = self.op_lock.lock().await;
+        self.trust
+            .advance_registry_watermark(registry_url, sequence)
+    }
+
+    /// Unified transactional installer for both uploaded [`BlobStore`] bundles and server-fetched
+    /// anti-SSRF HTTPS URLs. Unconditionally cleans up unpinned temporary upload blobs on exit.
+    pub async fn install(&self, req: ExtensionInstallRequest) -> Result<ExtensionInstallResult> {
+        let blob_cleanup = match &req.source {
+            ExtensionInstallSource::Blob { blob_id } => Some(blob_id.clone()),
+            ExtensionInstallSource::Url { .. } => None,
+        };
+        let result = self.install_inner(req).await;
+        if let Some(blob_id) = blob_cleanup
+            && let Err(err) = self.blobs.delete_unpinned(&blob_id).await
+        {
             warn!(
                 blob_id = %blob_id,
                 error = %err,
@@ -353,37 +430,75 @@ impl ExtensionHost {
         result
     }
 
-    async fn install_tar_gz_bytes(
-        &self,
-        bytes: Vec<u8>,
-        expected_manifest_sha256: Option<String>,
-        enable: bool,
-        replace: bool,
-    ) -> Result<ExtensionInstallResult> {
+    async fn install_inner(&self, req: ExtensionInstallRequest) -> Result<ExtensionInstallResult> {
+        let (acquired, is_remote, source_url) = self.acquire_bundle_source(&req.source).await?;
         let now_ms = self.clock.now_ms();
         let _guard = self.op_lock.lock().await;
+        self.ensure_dependency_watcher_started();
 
-        let disk = self.disk.clone();
-        let staged = tokio::task::spawn_blocking(move || {
-            disk.stage_from_tar_gz(&bytes, expected_manifest_sha256.as_deref(), replace)
-        })
-        .await
-        .map_err(|err| ServerError::Config(format!("extension stage task panicked: {err}")))??;
-        self.install_staged_locked(staged, enable, now_ms).await
+        let staged = self.stage_acquired_bundle(acquired, &req).await?;
+        let sig_meta = self.verify_staged_install(&staged, &req, is_remote)?;
+        self.commit_and_activate_staged(staged, &req, sig_meta, source_url, now_ms)
+            .await
     }
 
-    async fn install_staged_locked(
+    async fn acquire_bundle_source(
+        &self,
+        source: &ExtensionInstallSource,
+    ) -> Result<(AcquiredBundle, bool, Option<String>)> {
+        match source {
+            ExtensionInstallSource::Blob { blob_id } => {
+                let bytes = self.blobs.get(blob_id).await?.bytes.to_vec();
+                Ok((AcquiredBundle::Blob(bytes), false, None))
+            }
+            ExtensionInstallSource::Url {
+                url,
+                expected_archive_sha256,
+            } => {
+                let archive = fetch::fetch_remote_bundle_to_temp(
+                    url,
+                    expected_archive_sha256,
+                    &self.fetch_policy,
+                )
+                .await?;
+                Ok((AcquiredBundle::RemoteFile(archive), true, Some(url.clone())))
+            }
+        }
+    }
+
+    async fn stage_acquired_bundle(
+        &self,
+        acquired: AcquiredBundle,
+        req: &ExtensionInstallRequest,
+    ) -> Result<StagedBundle> {
+        let disk = self.disk.clone();
+        let requested_id = req.id.clone();
+        let expected_manifest_sha = req.expected_manifest_sha256.clone();
+        tokio::task::spawn_blocking(move || match acquired {
+            AcquiredBundle::Blob(bytes) => disk.stage_from_tar_gz_reader(
+                Cursor::new(bytes),
+                requested_id.as_ref(),
+                expected_manifest_sha.as_deref(),
+            ),
+            AcquiredBundle::RemoteFile(archive) => disk.stage_from_tar_gz_reader(
+                archive.as_file(),
+                requested_id.as_ref(),
+                expected_manifest_sha.as_deref(),
+            ),
+        })
+        .await
+        .map_err(|err| ServerError::Config(format!("extension stage task panicked: {err}")))?
+    }
+
+    async fn commit_and_activate_staged(
         &self,
         staged: StagedBundle,
-        enable: bool,
+        req: &ExtensionInstallRequest,
+        sig_meta: VerifiedSignatureMeta,
+        source_url: Option<String>,
         now_ms: i64,
     ) -> Result<ExtensionInstallResult> {
         let id = staged.id.clone();
-        if self.reserved_external_ids.contains(&id) {
-            return Err(ServerError::InvalidArgument(format!(
-                "extension '{id}' is already reserved by an external sidecar ([[extensions.external]] / --external-extension); remove the external binding or install a distinct extension ID"
-            )));
-        }
         let replaced = staged.existed;
         let new_version = staged.manifest.extension.version.clone();
         let has_upcalls = !staged.manifest.permissions.upcalls.is_empty();
@@ -393,19 +508,37 @@ impl ExtensionHost {
             .and_then(|gw| gw.extension_session_epoch(&id.source_id()))
             .unwrap_or(0);
 
-        // Phase 1.5: stop any existing process BEFORE swapping `<id>/bundle/` (Windows-safe & race-free).
         let prev_ctx = self.suspend_existing_if_present(&id).await?;
         let prev_state = prev_ctx.as_ref().map(|(prev, _)| prev.state.clone());
+        let prev_version = prev_ctx
+            .as_ref()
+            .map(|(prev, _)| prev.manifest.extension.version.clone());
+        let prev_state_entries = if replaced {
+            self.state.scan_all(&id.state_prefix()).await?
+        } else {
+            Vec::new()
+        };
 
-        // Phase 2: atomic swap preserving previous bundle in `.rollback-*`.
         let disk = self.disk.clone();
+        let commit_params = CommitStagedParams {
+            enable: req.enable,
+            now_ms,
+            source_url,
+            key_id: sig_meta.key_id,
+            signature: sig_meta.signature,
+            prev_state,
+            prev_version,
+            prev_state_entries,
+            max_snapshot_bytes: self.max_snapshot_bytes,
+            skip_data_snapshot: req.skip_data_snapshot,
+        };
         let commit_res = tokio::task::spawn_blocking(move || {
-            disk.commit_staged_with_backup(staged, enable, now_ms, prev_state)
+            disk.commit_staged_with_snapshot(staged, commit_params)
         })
         .await
         .map_err(|err| ServerError::Config(format!("extension swap task panicked: {err}")))?;
 
-        let (installed, rollback_backup) = match commit_res {
+        let (installed, rollback_snapshot) = match commit_res {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some((prev_installed, tx)) = prev_ctx {
@@ -414,9 +547,12 @@ impl ExtensionHost {
                         .evaluate_readiness(&id, &prev_installed.manifest.config)
                         .await
                         .unwrap_or_default();
+                    let prev_missing_deps =
+                        self.compute_boot_missing_deps_for_item(&prev_installed);
                     let _ = send_supervisor_command(&id, &tx, |ack| SupervisorCommand::Reload {
                         installed: Box::new(prev_installed),
                         readiness: prev_readiness,
+                        missing_dependencies: prev_missing_deps,
                         ack,
                     })
                     .await;
@@ -430,14 +566,22 @@ impl ExtensionHost {
             .evaluate_readiness(&id, &installed.manifest.config)
             .await?;
         let config_ready = readiness.ready;
+        let missing_dependencies = self.compute_boot_missing_deps_for_item(&installed);
+        let deps_ready = missing_dependencies.is_empty();
 
-        // Phase 3: reload existing supervisor or spawn fresh supervisor.
         let target_generation = self
-            .activate_handle_locked(installed, readiness, prev_ctx.as_ref().map(|(_, tx)| tx))
+            .activate_handle_locked(
+                installed,
+                readiness,
+                missing_dependencies,
+                prev_ctx.as_ref().map(|(_, tx)| tx),
+            )
             .await?;
+        self.sync_lockfile_locked().await;
 
-        if !enable || !config_ready {
-            commit_rollback_backup(rollback_backup).await;
+        if !req.enable || !config_ready || !deps_ready {
+            self.promote_rollback_to_last_good(&id, rollback_snapshot)
+                .await;
             self.emit_extensions_changed();
             return Ok(ExtensionInstallResult {
                 extension: self.summary_for(&id)?,
@@ -445,41 +589,398 @@ impl ExtensionHost {
             });
         }
 
-        // Phase 4: event-driven readiness probe -> commit backup OR auto-rollback upgrade.
+        self.finalize_readiness_or_rollback(
+            &id,
+            &new_version,
+            replaced,
+            prev_epoch,
+            target_generation,
+            has_upcalls,
+            rollback_snapshot,
+            prev_ctx.as_ref().map(|(_, tx)| tx),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_readiness_or_rollback(
+        &self,
+        id: &ExtensionId,
+        new_version: &str,
+        replaced: bool,
+        prev_epoch: u64,
+        target_generation: u64,
+        has_upcalls: bool,
+        rollback_snapshot: Option<RollbackSnapshot>,
+        existing_tx: Option<&mpsc::UnboundedSender<SupervisorCommand>>,
+    ) -> Result<ExtensionInstallResult> {
         match self
-            .wait_for_readiness(&id, prev_epoch, target_generation, has_upcalls)
+            .wait_for_readiness(id, prev_epoch, target_generation, has_upcalls)
             .await
         {
             ReadinessOutcome::Ready => {
-                commit_rollback_backup(rollback_backup).await;
+                self.promote_rollback_to_last_good(id, rollback_snapshot)
+                    .await;
+                reconcile_waiting_dependencies_from(
+                    &self.handles,
+                    self.gateway.upgrade().as_deref(),
+                    &self.signals,
+                )
+                .await;
                 self.emit_extensions_changed();
                 Ok(ExtensionInstallResult {
-                    extension: self.summary_for(&id)?,
+                    extension: self.summary_for(id)?,
                     replaced,
                 })
             }
             failure @ (ReadinessOutcome::Failed(_) | ReadinessOutcome::TimedOut) => {
-                if replaced && let Some(backup) = rollback_backup {
-                    let reason = self.describe_readiness_failure(&id, failure);
+                if replaced && let Some(snapshot) = rollback_snapshot {
+                    let reason = self.describe_readiness_failure(id, failure);
                     let restored_version = self
-                        .rollback_failed_upgrade(&id, backup, prev_ctx.as_ref().map(|(_, tx)| tx))
+                        .rollback_failed_upgrade(id, snapshot, existing_tx)
                         .await?;
+                    self.sync_lockfile_locked().await;
+                    reconcile_waiting_dependencies_from(
+                        &self.handles,
+                        self.gateway.upgrade().as_deref(),
+                        &self.signals,
+                    )
+                    .await;
                     self.emit_extensions_changed();
                     return Err(ServerError::UpgradeRolledBack {
                         id: id.to_string(),
-                        failed_version: new_version,
+                        failed_version: new_version.to_owned(),
                         restored_version,
                         reason,
                     });
                 }
-                commit_rollback_backup(rollback_backup).await;
+                self.promote_rollback_to_last_good(id, rollback_snapshot)
+                    .await;
                 self.emit_extensions_changed();
                 Ok(ExtensionInstallResult {
-                    extension: self.summary_for(&id)?,
+                    extension: self.summary_for(id)?,
                     replaced,
                 })
             }
         }
+    }
+
+    /// Unified pre-commit security, compatibility, dependency, and upgrade policy gate.
+    fn verify_staged_install(
+        &self,
+        staged: &StagedBundle,
+        req: &ExtensionInstallRequest,
+        is_remote: bool,
+    ) -> Result<VerifiedSignatureMeta> {
+        let id = &staged.id;
+        staged
+            .manifest
+            .validate_host_compatibility()
+            .map_err(ServerError::Validation)?;
+        let sig_meta = self.trust.verify_staged_bundle(
+            &staged.manifest,
+            &staged.archive_sha256,
+            &staged.manifest_sha256,
+            staged.embedded_signature.as_ref(),
+            req,
+            is_remote,
+        )?;
+        if self.reserved_external_ids.contains(id) {
+            return Err(ServerError::InvalidArgument(format!(
+                "extension '{id}' is already reserved by an external sidecar ([[extensions.external]] / --external-extension); remove the external binding or mount with --as <distinct-id>"
+            )));
+        }
+        if staged.existed && !req.replace {
+            return Err(ServerError::InvalidArgument(format!(
+                "extension '{id}' is already installed; pass replace=true (--replace) to upgrade or --as <id> for a separate instance"
+            )));
+        }
+
+        let new_perms = staged
+            .manifest
+            .bind_permissions(id)
+            .map_err(ServerError::Validation)?;
+        let existing_installed =
+            self.check_namespace_collisions_and_load_existing(id, &new_perms)?;
+        if let Some(prev) = &existing_installed {
+            self.verify_upgrade_guards(id, prev, staged, &new_perms, req)?;
+        }
+        self.verify_candidate_dependency_graph(staged, req)?;
+        Ok(sig_meta)
+    }
+
+    fn check_namespace_collisions_and_load_existing(
+        &self,
+        id: &ExtensionId,
+        new_perms: &ExtensionPermissions,
+    ) -> Result<Option<InstalledExtension>> {
+        let map = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (other_id, handle) in map.iter() {
+            if other_id == id {
+                continue;
+            }
+            let other_snap = handle
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Ok(other_perms) = other_snap.installed.manifest.bind_permissions(other_id) {
+                for ns in &new_perms.control_provide {
+                    if other_perms.control_provide.contains(ns) {
+                        return Err(ServerError::Validation(format!(
+                            "control namespace '{ns}' for '{id}' collides with installed extension '{other_id}'"
+                        )));
+                    }
+                }
+                for sig_ns in &new_perms.signal_emit {
+                    if other_perms.signal_emit.contains(sig_ns) {
+                        return Err(ServerError::Validation(format!(
+                            "signal namespace '{sig_ns}' for '{id}' collides with installed extension '{other_id}'"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(map.get(id).map(|h| {
+            h.snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .installed
+                .clone()
+        }))
+    }
+
+    fn verify_upgrade_guards(
+        &self,
+        id: &ExtensionId,
+        prev: &InstalledExtension,
+        staged: &StagedBundle,
+        new_perms: &ExtensionPermissions,
+        req: &ExtensionInstallRequest,
+    ) -> Result<()> {
+        let prev_pkg = &prev.manifest.extension.package;
+        let next_pkg = &staged.manifest.extension.package;
+        if prev_pkg != next_pkg && !req.replace_package {
+            return Err(ServerError::Validation(format!(
+                "refusing to replace extension '{id}' package '{prev_pkg}' with different package '{next_pkg}'; pass replace_package=true (--replace-package) to override"
+            )));
+        }
+        if prev_pkg == next_pkg
+            && compare_semver(
+                &staged.manifest.extension.version,
+                &prev.manifest.extension.version,
+            ) == Ordering::Less
+            && !req.allow_downgrade
+        {
+            return Err(ServerError::Validation(format!(
+                "refusing to downgrade extension '{id}' ({prev_pkg}) from v{} to v{}; pass allow_downgrade=true (--allow-downgrade) or use `om ext rollback {id}`",
+                prev.manifest.extension.version, staged.manifest.extension.version
+            )));
+        }
+        let prev_perms = prev
+            .manifest
+            .bind_permissions(id)
+            .unwrap_or_else(|_| ExtensionPermissions::minimal(id.clone()));
+        let diff = PermissionDiff::compute(
+            &prev_perms,
+            &prev.manifest.runtime.pass_env,
+            new_perms,
+            &staged.manifest.runtime.pass_env,
+        );
+        if diff.has_escalation() {
+            if !req.approve_permissions {
+                return Err(ServerError::Validation(format!(
+                    "upgrade of '{id}' requests elevated permissions ({}); re-run with approve_permissions=true (--approve-permissions) and expected_manifest_sha256='{}'",
+                    diff.escalation_summary().join("; "),
+                    staged.manifest_sha256
+                )));
+            }
+            let pinned = req
+                .expected_manifest_sha256
+                .as_deref()
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case(&staged.manifest_sha256));
+            if !pinned {
+                return Err(ServerError::Validation(format!(
+                    "approve_permissions=true requires matching expected_manifest_sha256='{}' to bind permission approval to the reviewed manifest",
+                    staged.manifest_sha256
+                )));
+            }
+        }
+        if !req.force {
+            let current_graph = self.build_dependency_graph();
+            let broken = current_graph
+                .reverse_dependents_if_provides_changed(id, &staged.manifest.contracts.provides);
+            if !broken.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "upgrading '{id}' would break enabled dependent extensions ({}); pass force=true (--force) to proceed anyway",
+                    format_broken_dependents(&broken)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_candidate_dependency_graph(
+        &self,
+        staged: &StagedBundle,
+        req: &ExtensionInstallRequest,
+    ) -> Result<()> {
+        if !req.enable {
+            return Ok(());
+        }
+        let id = &staged.id;
+        let mut candidate_graph = self.build_dependency_graph();
+        candidate_graph.upsert(ExtensionDependencyNode {
+            id: id.clone(),
+            package: Some(staged.manifest.extension.package.clone()),
+            enabled: true,
+            running: false,
+            provides: staged.manifest.contracts.provides.clone(),
+            requires: staged.manifest.contracts.requires.clone(),
+            optional: staged.manifest.contracts.optional.clone(),
+        });
+        if let Some(cycle) = candidate_graph.detect_cycle() {
+            return Err(ServerError::Validation(format!(
+                "dependency cycle detected involving '{id}': {}",
+                format_cycle(&cycle)
+            )));
+        }
+        if !req.allow_missing_deps {
+            let missing = candidate_graph.unsatisfied_requires(id, false);
+            if !missing.is_empty() {
+                let missing_str = missing
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let hints = format_recommended_provider_hints(
+                    &missing,
+                    &staged.manifest.contracts.recommended_providers,
+                );
+                return Err(ServerError::Validation(format!(
+                    "extension '{id}' requires unsatisfied contracts: {missing_str}{hints} (install providers first or pass allow_missing_deps=true / --allow-missing-deps)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Manually rolls back a supervised extension to its committed `.last-good/` 4-in-1 cold-state
+    /// snapshot (`bundle/` + `data/` + `StateStore["ext:<id>:*"]` + metadata).
+    pub async fn rollback_extension(
+        &self,
+        id: &str,
+        force: bool,
+    ) -> Result<ExtensionRollbackResult> {
+        let ext_id = parse_extension_id(id)?;
+        let _guard = self.op_lock.lock().await;
+
+        let (tx, current_version) = {
+            let map = self
+                .handles
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let handle = map.get(&ext_id).ok_or_else(|| {
+                ServerError::InvalidArgument(format!("extension '{ext_id}' not found"))
+            })?;
+            let snap = handle
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                handle.cmd_tx.clone(),
+                snap.installed.manifest.extension.version.clone(),
+            )
+        };
+
+        let disk = self.disk.clone();
+        let ext_id_inspect = ext_id.clone();
+        let (target_manifest, _journal) =
+            tokio::task::spawn_blocking(move || disk.inspect_last_good(&ext_id_inspect))
+                .await
+                .map_err(|err| {
+                    ServerError::Config(format!("extension rollback inspect panicked: {err}"))
+                })??;
+        target_manifest
+            .validate_host_compatibility()
+            .map_err(ServerError::Validation)?;
+
+        if !force {
+            let graph = self.build_dependency_graph();
+            let broken = graph.reverse_dependents_if_provides_changed(
+                &ext_id,
+                &target_manifest.contracts.provides,
+            );
+            if !broken.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "rolling back '{ext_id}' to v{} would break enabled dependent extensions ({}); pass force=true (--force) to proceed anyway",
+                    target_manifest.extension.version,
+                    format_broken_dependents(&broken)
+                )));
+            }
+        }
+
+        // Quiesce active process strictly before restoring disk + StateStore.
+        send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::Suspend { ack }).await?;
+
+        let disk = self.disk.clone();
+        let ext_id_restore = ext_id.clone();
+        let restored = tokio::task::spawn_blocking(move || disk.restore_last_good(&ext_id_restore))
+            .await
+            .map_err(|err| {
+                ServerError::Config(format!("extension rollback task panicked: {err}"))
+            })??;
+
+        let restored_state_keys = self
+            .restore_extension_state_keys(&ext_id, &restored.state_entries)
+            .await?;
+        let restored_version = restored.installed.manifest.extension.version.clone();
+        let restored_enabled = restored.installed.state.enabled;
+        let restored_has_upcalls = !restored.installed.manifest.permissions.upcalls.is_empty();
+        let restored_readiness = self
+            .config_store
+            .evaluate_readiness(&ext_id, &restored.installed.manifest.config)
+            .await?;
+        let restored_ready = restored_readiness.ready;
+        let restored_missing_deps = self.compute_boot_missing_deps_for_item(&restored.installed);
+        let restored_deps_ready = restored_missing_deps.is_empty();
+        let prev_epoch = self
+            .gateway
+            .upgrade()
+            .and_then(|gw| gw.extension_session_epoch(&ext_id.source_id()))
+            .unwrap_or(0);
+
+        let generation = send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::Reload {
+            installed: Box::new(restored.installed),
+            readiness: restored_readiness,
+            missing_dependencies: restored_missing_deps,
+            ack,
+        })
+        .await?;
+
+        if restored_enabled && restored_ready && restored_deps_ready {
+            let _ = self
+                .wait_for_readiness(&ext_id, prev_epoch, generation, restored_has_upcalls)
+                .await;
+        }
+        self.sync_lockfile_locked().await;
+        reconcile_waiting_dependencies_from(
+            &self.handles,
+            self.gateway.upgrade().as_deref(),
+            &self.signals,
+        )
+        .await;
+        self.emit_extensions_changed();
+
+        Ok(ExtensionRollbackResult {
+            extension: self.summary_for(&ext_id)?,
+            previous_version: current_version,
+            restored_version,
+            restored_data: restored.journal.data_included,
+            restored_state_keys,
+        })
     }
 
     async fn suspend_existing_if_present(
@@ -513,19 +1014,27 @@ impl ExtensionHost {
         &self,
         installed: InstalledExtension,
         readiness: ConfigReadiness,
+        missing_dependencies: Vec<ContractId>,
         existing_tx: Option<&mpsc::UnboundedSender<SupervisorCommand>>,
     ) -> Result<u64> {
         let id = installed.id.clone();
-        let will_spawn = installed.state.enabled && readiness.ready;
+        let will_spawn =
+            installed.state.enabled && readiness.ready && missing_dependencies.is_empty();
         if let Some(tx) = existing_tx {
             send_supervisor_command(&id, tx, |ack| SupervisorCommand::Reload {
                 installed: Box::new(installed),
                 readiness,
+                missing_dependencies,
                 ack,
             })
             .await
         } else {
-            let handle = spawn_extension_supervisor(installed, &readiness, self.deps.clone());
+            let handle = spawn_extension_supervisor(
+                installed,
+                &readiness,
+                missing_dependencies,
+                self.deps.clone(),
+            );
             self.handles
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -534,10 +1043,30 @@ impl ExtensionHost {
         }
     }
 
+    async fn promote_rollback_to_last_good(
+        &self,
+        id: &ExtensionId,
+        snapshot: Option<RollbackSnapshot>,
+    ) {
+        let Some(snap) = snapshot else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || snap.commit_to_last_good()).await;
+        let tx = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .map(|h| h.cmd_tx.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send(SupervisorCommand::SetRollbackAvailable { available: true });
+        }
+    }
+
     async fn rollback_failed_upgrade(
         &self,
         id: &ExtensionId,
-        backup: RollbackBackup,
+        snapshot: RollbackSnapshot,
         existing_tx: Option<&mpsc::UnboundedSender<SupervisorCommand>>,
     ) -> Result<String> {
         let tx = match existing_tx {
@@ -553,19 +1082,25 @@ impl ExtensionHost {
             let _ = send_supervisor_command(id, tx, |ack| SupervisorCommand::Suspend { ack }).await;
         }
         let disk = self.disk.clone();
-        let restored = tokio::task::spawn_blocking(move || backup.restore(&disk))
+        let restored = tokio::task::spawn_blocking(move || snapshot.restore(&disk))
             .await
             .map_err(|err| {
                 ServerError::Config(format!("extension rollback task panicked: {err}"))
             })??;
-        let restored_version = restored.manifest.extension.version.clone();
-        let restored_enabled = restored.state.enabled;
-        let restored_has_upcalls = !restored.manifest.permissions.upcalls.is_empty();
+        let _ = self
+            .restore_extension_state_keys(id, &restored.state_entries)
+            .await?;
+
+        let restored_version = restored.installed.manifest.extension.version.clone();
+        let restored_enabled = restored.installed.state.enabled;
+        let restored_has_upcalls = !restored.installed.manifest.permissions.upcalls.is_empty();
         let restored_readiness = self
             .config_store
-            .evaluate_readiness(id, &restored.manifest.config)
+            .evaluate_readiness(id, &restored.installed.manifest.config)
             .await?;
         let restored_ready = restored_readiness.ready;
+        let restored_missing_deps = self.compute_boot_missing_deps_for_item(&restored.installed);
+        let restored_deps_ready = restored_missing_deps.is_empty();
         let prev_epoch = self
             .gateway
             .upgrade()
@@ -574,21 +1109,26 @@ impl ExtensionHost {
 
         let generation = if let Some(tx) = &tx {
             send_supervisor_command(id, tx, |ack| SupervisorCommand::Reload {
-                installed: Box::new(restored),
+                installed: Box::new(restored.installed),
                 readiness: restored_readiness,
+                missing_dependencies: restored_missing_deps,
                 ack,
             })
             .await?
         } else {
-            let handle =
-                spawn_extension_supervisor(restored, &restored_readiness, self.deps.clone());
+            let handle = spawn_extension_supervisor(
+                restored.installed,
+                &restored_readiness,
+                restored_missing_deps,
+                self.deps.clone(),
+            );
             self.handles
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), handle);
-            u64::from(restored_enabled && restored_ready)
+            u64::from(restored_enabled && restored_ready && restored_deps_ready)
         };
-        if restored_enabled && restored_ready {
+        if restored_enabled && restored_ready && restored_deps_ready {
             let _ = self
                 .wait_for_readiness(id, prev_epoch, generation, restored_has_upcalls)
                 .await;
@@ -596,9 +1136,31 @@ impl ExtensionHost {
         warn!(
             extension_id = %id,
             restored_version = %restored_version,
-            "rolled back failed extension upgrade to previous healthy version"
+            restored_data = restored.journal.data_included,
+            restored_state_keys = restored.state_entries.len(),
+            "rolled back failed extension upgrade to previous 4-in-1 healthy state"
         );
         Ok(restored_version)
+    }
+
+    async fn restore_extension_state_keys(
+        &self,
+        id: &ExtensionId,
+        entries: &[(String, Value)],
+    ) -> Result<usize> {
+        let prefix = id.state_prefix();
+        let current = self.state.scan_all(&prefix).await?;
+        for (key, _) in current {
+            self.state.delete(&key).await?;
+        }
+        let mut restored = 0_usize;
+        for (key, value) in entries {
+            if key.starts_with(&prefix) {
+                self.state.set(key, value.clone()).await?;
+                restored = restored.saturating_add(1);
+            }
+        }
+        Ok(restored)
     }
 
     fn describe_readiness_failure(&self, id: &ExtensionId, failure: ReadinessOutcome) -> String {
@@ -631,9 +1193,23 @@ impl ExtensionHost {
 
     /// Stops, uninstalls, and deterministically wipes bundle files, `StateStore` (`ext:<id>:*`),
     /// `StaticSlot`s (`ext:<id>:*`), inference limiter windows, and host `SecretStore` namespace.
-    pub async fn remove_extension(&self, id: &str) -> Result<ExtensionRemoveResult> {
+    ///
+    /// Refuses removal when another enabled extension hard-requires a contract solely provided by
+    /// `id` unless `force == true`.
+    pub async fn remove_extension(&self, id: &str, force: bool) -> Result<ExtensionRemoveResult> {
         let ext_id = parse_extension_id(id)?;
         let _guard = self.op_lock.lock().await;
+
+        if !force {
+            let graph = self.build_dependency_graph();
+            let broken = graph.reverse_dependents_if_removed(&ext_id);
+            if !broken.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "cannot remove '{ext_id}': required by enabled extensions ({}); pass force=true (--force) to remove anyway",
+                    format_broken_dependents(&broken)
+                )));
+            }
+        }
 
         let handle = self
             .handles
@@ -676,6 +1252,7 @@ impl ExtensionHost {
         wiped_state_keys = wiped_state_keys.saturating_add(wiped_cfg_state);
         wiped_secrets = wiped_secrets.saturating_add(wiped_cfg_secrets);
         if had_live || removed_disk || wiped_cfg_state > 0 || wiped_cfg_secrets > 0 {
+            self.sync_lockfile_locked().await;
             self.emit_extensions_changed();
         }
 
@@ -689,10 +1266,19 @@ impl ExtensionHost {
     }
 
     /// Hot-enables or disables an installed extension without removing its files or secrets.
-    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtensionSummary> {
+    ///
+    /// Disabling refuses when another enabled extension hard-requires a contract solely provided by
+    /// `id` unless `force == true`. Enabling checks for cycles and computes live dependency readiness.
+    pub async fn set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        force: bool,
+    ) -> Result<ExtensionSummary> {
         let ext_id = parse_extension_id(id)?;
         let _guard = self.op_lock.lock().await;
-        let (tx, mut disk_state, config_schema, has_upcalls) = {
+
+        let (tx, mut disk_state, installed_clone, has_upcalls) = {
             let map = self
                 .handles
                 .read()
@@ -707,20 +1293,57 @@ impl ExtensionHost {
             (
                 handle.cmd_tx.clone(),
                 snap.installed.state.clone(),
-                snap.installed.manifest.config.clone(),
+                snap.installed.clone(),
                 !snap.installed.manifest.permissions.upcalls.is_empty(),
             )
         };
+
+        if !enabled && !force {
+            let graph = self.build_dependency_graph();
+            let broken = graph.reverse_dependents_if_removed(&ext_id);
+            if !broken.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "cannot disable '{ext_id}': required by enabled extensions ({}); pass force=true (--force) to disable anyway",
+                    format_broken_dependents(&broken)
+                )));
+            }
+        }
+        if enabled {
+            let mut candidate = self.build_dependency_graph();
+            candidate.upsert(ExtensionDependencyNode {
+                id: ext_id.clone(),
+                package: Some(installed_clone.manifest.extension.package.clone()),
+                enabled: true,
+                running: false,
+                provides: installed_clone.manifest.contracts.provides.clone(),
+                requires: installed_clone.manifest.contracts.requires.clone(),
+                optional: installed_clone.manifest.contracts.optional.clone(),
+            });
+            if let Some(cycle) = candidate.detect_cycle() {
+                return Err(ServerError::Validation(format!(
+                    "enabling '{ext_id}' would create a dependency cycle: {}",
+                    format_cycle(&cycle)
+                )));
+            }
+        }
+
         let readiness = self
             .config_store
-            .evaluate_readiness(&ext_id, &config_schema)
+            .evaluate_readiness(&ext_id, &installed_clone.manifest.config)
             .await?;
         let config_ready = readiness.ready;
+        let missing_dependencies = if enabled {
+            self.compute_boot_missing_deps_for_item(&installed_clone)
+        } else {
+            Vec::new()
+        };
+        let deps_ready = missing_dependencies.is_empty();
         let prev_epoch = self
             .gateway
             .upgrade()
             .and_then(|gw| gw.extension_session_epoch(&ext_id.source_id()))
             .unwrap_or(0);
+
         disk_state.enabled = enabled;
         let disk = self.disk.clone();
         let ext_id_disk = ext_id.clone();
@@ -734,13 +1357,23 @@ impl ExtensionHost {
             send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::SetEnabled {
                 enabled,
                 readiness,
+                missing_dependencies,
                 ack,
             })
             .await?;
-        if enabled && config_ready {
+        if enabled && config_ready && deps_ready {
             let _ = self
                 .wait_for_readiness(&ext_id, prev_epoch, generation, has_upcalls)
                 .await;
+        }
+        self.sync_lockfile_locked().await;
+        if enabled {
+            reconcile_waiting_dependencies_from(
+                &self.handles,
+                self.gateway.upgrade().as_deref(),
+                &self.signals,
+            )
+            .await;
         }
         self.emit_extensions_changed();
         self.summary_for(&ext_id)
@@ -764,6 +1397,8 @@ impl ExtensionHost {
             .evaluate_readiness(&ext_id, &installed.manifest.config)
             .await?;
         let config_ready = readiness.ready;
+        let missing_dependencies = self.compute_boot_missing_deps_for_item(&installed);
+        let deps_ready = missing_dependencies.is_empty();
         let prev_epoch = self
             .gateway
             .upgrade()
@@ -781,14 +1416,21 @@ impl ExtensionHost {
         let generation = send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::Reload {
             installed: Box::new(installed),
             readiness,
+            missing_dependencies,
             ack,
         })
         .await?;
-        if enabled && config_ready {
+        if enabled && config_ready && deps_ready {
             let _ = self
                 .wait_for_readiness(&ext_id, prev_epoch, generation, has_upcalls)
                 .await;
         }
+        reconcile_waiting_dependencies_from(
+            &self.handles,
+            self.gateway.upgrade().as_deref(),
+            &self.signals,
+        )
+        .await;
         self.emit_extensions_changed();
         self.summary_for(&ext_id)
     }
@@ -863,6 +1505,12 @@ impl ExtensionHost {
             let _ = self
                 .wait_for_readiness(&ext_id, prev_epoch, reconcile.generation, has_upcalls)
                 .await;
+            reconcile_waiting_dependencies_from(
+                &self.handles,
+                self.gateway.upgrade().as_deref(),
+                &self.signals,
+            )
+            .await;
         }
         self.emit_extensions_changed();
         Ok(ExtensionConfigPatchResult {
@@ -878,7 +1526,8 @@ impl ExtensionHost {
         self.config_store.build_runtime_snapshot(id, &schema).await
     }
 
-    /// Runs an extension's declared `config.test_action` outside `op_lock` (`"ext.config.test"`).
+    /// Runs an extension's declared `config.test_action` (`$self.<action>` resolved against the
+    /// concrete mounted `ExtensionId`) outside `op_lock` (`"ext.config.test"`).
     pub async fn test_extension_config(
         &self,
         id: &str,
@@ -903,8 +1552,14 @@ impl ExtensionHost {
                 proto::ExtensionManagement::Supervised { state, .. } => state,
                 proto::ExtensionManagement::External { .. } => ExtensionRuntimeState::Running,
             };
+            let resolved_action = snap
+                .installed
+                .manifest
+                .config
+                .resolve_test_action(&ext_id)
+                .map_err(KernelError::InvalidArgument)?;
             (
-                snap.installed.manifest.config.test_action.clone(),
+                resolved_action,
                 snap.config_revision,
                 state,
                 summary.connected,
@@ -961,6 +1616,85 @@ impl ExtensionHost {
                 message: err.to_string(),
                 details: None,
             }),
+        }
+    }
+
+    fn build_dependency_graph(&self) -> ExtensionDependencyGraph {
+        build_dependency_graph_from(&self.handles, self.gateway.upgrade().as_deref())
+    }
+
+    fn compute_boot_missing_deps_for_item(&self, item: &InstalledExtension) -> Vec<ContractId> {
+        if item.manifest.contracts.requires.is_empty() {
+            return Vec::new();
+        }
+        let mut graph = self.build_dependency_graph();
+        graph.upsert(ExtensionDependencyNode {
+            id: item.id.clone(),
+            package: Some(item.manifest.extension.package.clone()),
+            enabled: item.state.enabled,
+            running: false,
+            provides: item.manifest.contracts.provides.clone(),
+            requires: item.manifest.contracts.requires.clone(),
+            optional: item.manifest.contracts.optional.clone(),
+        });
+        graph.unsatisfied_requires(&item.id, true)
+    }
+
+    fn ensure_dependency_watcher_started(&self) {
+        let already_running = self
+            .dep_watcher
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if already_running {
+            return;
+        }
+        let rx = self
+            .gateway
+            .upgrade()
+            .map(|gw| gw.subscribe_extension_sessions());
+        self.start_dependency_watcher_with(rx);
+    }
+
+    fn start_dependency_watcher_with(&self, session_rx: Option<watch::Receiver<u64>>) {
+        let Some(mut rx) = session_rx else {
+            return;
+        };
+        let handles = Arc::clone(&self.handles);
+        let gateway = Weak::clone(&self.gateway);
+        let signals = Arc::clone(&self.signals);
+        let task = tokio::spawn(async move {
+            // Immediate pass catches providers that already connected before the loop began.
+            reconcile_waiting_dependencies_from(&handles, gateway.upgrade().as_deref(), &signals)
+                .await;
+            while rx.changed().await.is_ok() {
+                let Some(gw) = gateway.upgrade() else {
+                    break;
+                };
+                reconcile_waiting_dependencies_from(&handles, Some(gw.as_ref()), &signals).await;
+            }
+        });
+        let prev = self
+            .dep_watcher
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(task);
+        if let Some(old) = prev {
+            old.abort();
+        }
+    }
+
+    async fn sync_lockfile_locked(&self) {
+        let lockfile = self.build_lockfile();
+        let disk = self.disk.clone();
+        match tokio::task::spawn_blocking(move || disk.write_lockfile(&lockfile)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, "failed to write extensions.lock");
+            }
+            Err(err) => {
+                warn!(error = %err, "extensions.lock write task panicked");
+            }
         }
     }
 
@@ -1090,6 +1824,246 @@ impl ExtensionHost {
     }
 }
 
+fn emit_extensions_changed_via(signals: &RwLock<Weak<SignalBus>>) {
+    let bus = signals
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade();
+    if let Some(bus) = bus {
+        bus.publish_fact_with(|| Signal::RuntimeChanged {
+            kind: RuntimeChangeKind::Extensions,
+        });
+    }
+}
+
+fn build_dependency_graph_from(
+    handles: &RwLock<BTreeMap<ExtensionId, ExtensionHandle>>,
+    gateway: Option<&Gateway>,
+) -> ExtensionDependencyGraph {
+    let mut nodes: BTreeMap<ExtensionId, ExtensionDependencyNode> = BTreeMap::new();
+    {
+        let map = handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, handle) in map.iter() {
+            let snap = handle
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let has_upcalls = !snap.installed.manifest.permissions.upcalls.is_empty();
+            let connected = gateway
+                .and_then(|gw| gw.extension_session_epoch(&id.source_id()))
+                .is_some();
+            let running = if has_upcalls {
+                connected
+            } else {
+                snap.installed.state.enabled
+                    && snap.config_ready
+                    && snap.deps_ready
+                    && matches!(
+                        snap.state,
+                        ExtensionRuntimeState::Starting | ExtensionRuntimeState::Running
+                    )
+            };
+            nodes.insert(
+                id.clone(),
+                ExtensionDependencyNode {
+                    id: id.clone(),
+                    package: Some(snap.installed.manifest.extension.package.clone()),
+                    enabled: snap.installed.state.enabled,
+                    running,
+                    provides: snap.installed.manifest.contracts.provides.clone(),
+                    requires: snap.installed.manifest.contracts.requires.clone(),
+                    optional: snap.installed.manifest.contracts.optional.clone(),
+                },
+            );
+        }
+    }
+
+    if let Some(gw) = gateway {
+        for (peer_id, running, advertised) in gw.extension_peer_contracts() {
+            if let Some(node) = nodes.get_mut(&peer_id) {
+                if running {
+                    node.running = true;
+                }
+                for contract in advertised {
+                    node.provides.insert(contract);
+                }
+            } else {
+                nodes.insert(
+                    peer_id.clone(),
+                    ExtensionDependencyNode {
+                        id: peer_id,
+                        package: None,
+                        enabled: true,
+                        running,
+                        provides: advertised.into_iter().collect(),
+                        requires: BTreeSet::new(),
+                        optional: BTreeSet::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    ExtensionDependencyGraph::build(nodes.into_values())
+}
+
+fn order_installed_topologically(
+    installed: Vec<InstalledExtension>,
+    gateway: Option<&Gateway>,
+) -> Vec<InstalledExtension> {
+    let mut by_id: BTreeMap<ExtensionId, InstalledExtension> = installed
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
+    let mut nodes: Vec<ExtensionDependencyNode> = by_id
+        .values()
+        .map(|item| ExtensionDependencyNode {
+            id: item.id.clone(),
+            package: Some(item.manifest.extension.package.clone()),
+            enabled: item.state.enabled,
+            running: false,
+            provides: item.manifest.contracts.provides.clone(),
+            requires: item.manifest.contracts.requires.clone(),
+            optional: item.manifest.contracts.optional.clone(),
+        })
+        .collect();
+    if let Some(gw) = gateway {
+        for (peer_id, running, advertised) in gw.extension_peer_contracts() {
+            if !by_id.contains_key(&peer_id) {
+                nodes.push(ExtensionDependencyNode {
+                    id: peer_id,
+                    package: None,
+                    enabled: true,
+                    running,
+                    provides: advertised.into_iter().collect(),
+                    requires: BTreeSet::new(),
+                    optional: BTreeSet::new(),
+                });
+            }
+        }
+    }
+
+    let graph = ExtensionDependencyGraph::build(nodes);
+    let mut ordered = Vec::with_capacity(by_id.len());
+    match graph.topological_order() {
+        Ok(topo) => {
+            for id in topo {
+                if let Some(item) = by_id.remove(&id) {
+                    ordered.push(item);
+                }
+            }
+        }
+        Err(cycle) => {
+            warn!(
+                cycle = %format_cycle(&cycle),
+                "detected extension dependency cycle on disk during recovery; falling back to sorted boot order"
+            );
+        }
+    }
+    ordered.extend(by_id.into_values());
+    ordered
+}
+
+async fn reconcile_waiting_dependencies_from(
+    handles: &RwLock<BTreeMap<ExtensionId, ExtensionHandle>>,
+    gateway: Option<&Gateway>,
+    signals: &RwLock<Weak<SignalBus>>,
+) {
+    let graph = build_dependency_graph_from(handles, gateway);
+    let candidates: Vec<(
+        ExtensionId,
+        mpsc::UnboundedSender<SupervisorCommand>,
+        Vec<ContractId>,
+    )> = {
+        let map = handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.iter()
+            .filter_map(|(id, handle)| {
+                let snap = handle
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !snap.installed.state.enabled || !snap.config_ready {
+                    return None;
+                }
+                if snap.installed.manifest.contracts.requires.is_empty() {
+                    return None;
+                }
+                let next_missing = graph.unsatisfied_requires(id, true);
+                let waiting_now = snap.state == ExtensionRuntimeState::NeedsDependencies;
+                if waiting_now && next_missing != snap.missing_dependencies {
+                    Some((id.clone(), handle.cmd_tx.clone(), next_missing))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let mut woke_any = false;
+    for (id, tx, missing) in candidates {
+        let became_ready = missing.is_empty();
+        if send_supervisor_command(&id, &tx, |ack| SupervisorCommand::DepsReconciled {
+            missing_dependencies: missing,
+            ack,
+        })
+        .await
+        .is_ok()
+            && became_ready
+        {
+            woke_any = true;
+            info!(
+                extension_id = %id,
+                "dependencies satisfied; waking extension from NeedsDependencies"
+            );
+        }
+    }
+    if woke_any {
+        emit_extensions_changed_via(signals);
+    }
+}
+
+fn format_broken_dependents(broken: &[(ExtensionId, Vec<ContractId>)]) -> String {
+    broken
+        .iter()
+        .map(|(dep, contracts)| {
+            let list = contracts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{dep} requires [{list}]")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_cycle(cycle: &[ExtensionId]) -> String {
+    cycle
+        .iter()
+        .map(ExtensionId::as_str)
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+fn format_recommended_provider_hints(
+    missing: &[ContractId],
+    recommended: &BTreeMap<ContractId, proto::PackageId>,
+) -> String {
+    let hints: Vec<String> = missing
+        .iter()
+        .filter_map(|c| recommended.get(c).map(|pkg| format!("{c} -> {pkg}")))
+        .collect();
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!("; recommended providers: {}", hints.join(", "))
+    }
+}
+
 async fn wait_zero_upcall_stability(
     state_rx: &mut watch::Receiver<SupervisorStatus>,
     target_generation: u64,
@@ -1141,15 +2115,10 @@ fn inspect_supervisor_failure(
             Some(ReadinessOutcome::Failed("extension is disabled".to_owned()))
         }
         ExtensionRuntimeState::NeedsConfig
+        | ExtensionRuntimeState::NeedsDependencies
         | ExtensionRuntimeState::Starting
         | ExtensionRuntimeState::Running
         | ExtensionRuntimeState::Stopped => None,
-    }
-}
-
-async fn commit_rollback_backup(backup: Option<RollbackBackup>) {
-    if let Some(b) = backup {
-        let _ = tokio::task::spawn_blocking(move || b.commit()).await;
     }
 }
 
@@ -1215,15 +2184,20 @@ impl ExtensionSupervisor for ExtensionHost {
             .map_err(|err| map_server_error("install", err))
     }
 
-    async fn remove(&self, id: &ExtensionId) -> KernelResult<ExtensionRemoveResult> {
-        self.remove_extension(id.as_str())
+    async fn remove(&self, id: &ExtensionId, force: bool) -> KernelResult<ExtensionRemoveResult> {
+        self.remove_extension(id.as_str(), force)
             .await
             .map_err(|err| map_server_error("remove", err))
     }
 
-    async fn set_enabled(&self, id: &ExtensionId, enabled: bool) -> KernelResult<ExtensionSummary> {
+    async fn set_enabled(
+        &self,
+        id: &ExtensionId,
+        enabled: bool,
+        force: bool,
+    ) -> KernelResult<ExtensionSummary> {
         let action = if enabled { "enable" } else { "disable" };
-        Self::set_enabled(self, id.as_str(), enabled)
+        Self::set_enabled(self, id.as_str(), enabled, force)
             .await
             .map_err(|err| map_server_error(action, err))
     }
@@ -1232,6 +2206,46 @@ impl ExtensionSupervisor for ExtensionHost {
         self.reload_extension(id.as_str())
             .await
             .map_err(|err| map_server_error("reload", err))
+    }
+
+    async fn rollback(
+        &self,
+        id: &ExtensionId,
+        force: bool,
+    ) -> KernelResult<ExtensionRollbackResult> {
+        self.rollback_extension(id.as_str(), force)
+            .await
+            .map_err(|err| map_server_error("rollback", err))
+    }
+
+    fn dependency_graph(&self) -> KernelResult<ExtensionDependencyGraphView> {
+        Ok(self.dependency_graph_view())
+    }
+
+    fn lockfile(&self) -> KernelResult<ExtensionLockfile> {
+        Ok(self.build_lockfile())
+    }
+
+    fn trust_list(&self) -> KernelResult<ExtensionTrustStore> {
+        Ok(Self::trust_list(self))
+    }
+
+    async fn trust_add(&self, req: ExtensionTrustAddRequest) -> KernelResult<TrustedKeyRecord> {
+        Self::trust_add(self, req)
+            .await
+            .map_err(|err| map_server_error("trust.add", err))
+    }
+
+    async fn trust_remove(&self, key_id: &str) -> KernelResult<bool> {
+        Self::trust_remove(self, key_id)
+            .await
+            .map_err(|err| map_server_error("trust.remove", err))
+    }
+
+    async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> KernelResult<u64> {
+        Self::trust_record_watermark(self, registry_url, sequence)
+            .await
+            .map_err(|err| map_server_error("trust.watermark", err))
     }
 
     async fn config_get(&self, id: &ExtensionId) -> KernelResult<ExtensionConfigView> {

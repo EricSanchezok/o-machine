@@ -26,10 +26,15 @@ use crate::TestResult;
 fn manifest_enforces_least_privilege_and_zero_required_config() -> TestResult {
     let raw = include_str!("../../extension.toml");
     let manifest: ExtensionManifest = toml::from_str(raw)?;
-    assert_eq!(manifest.extension.id.as_str(), "embodied");
-    assert_eq!(manifest.extension.protocol, "om-ext/0-alpha");
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/embodied");
+    assert_eq!(ext_id.as_str(), "embodied");
+    assert_eq!(
+        manifest.extension.protocol,
+        proto::wire::EXTENSION_PROTOCOL_VERSION
+    );
 
-    let perms = manifest.to_permissions();
+    let perms = manifest.bind_permissions(&ext_id)?;
     assert!(perms.syscalls.contains(&SyscallScope::Storage));
     assert!(perms.syscalls.contains(&SyscallScope::Secrets));
     assert!(perms.syscalls.contains(&SyscallScope::BotControl));
@@ -45,7 +50,11 @@ fn manifest_enforces_least_privilege_and_zero_required_config() -> TestResult {
     assert!(perms.upcalls.contains(&UpcallKind::Skill));
 
     let cfg = &manifest.config;
-    assert_eq!(cfg.test_action.as_deref(), Some("embodied.test_config"));
+    assert_eq!(cfg.test_action.as_deref(), Some("$self.test_config"));
+    assert_eq!(
+        cfg.resolve_test_action(&ext_id)?.as_deref(),
+        Some("embodied.test_config")
+    );
     assert!(
         cfg.fields.iter().all(|f| !f.required),
         "no config field should block initial startup"
@@ -308,8 +317,11 @@ fn embodied_registration_declares_metadata_and_control_interface()
     assert_eq!(reg.platform, Some(proto::current_platform_target()));
     assert_eq!(reg.control_services.len(), 1);
     assert_eq!(
-        reg.control_services[0].interface.as_deref(),
-        Some(EMBODIED_CONTROL_NAMESPACE)
+        reg.control_services[0].interface,
+        Some(proto::InterfaceContract::new(
+            EMBODIED_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )?)
     );
     assert_eq!(reg.control_services[0].actions.len(), 24);
     assert_eq!(reg.signal_specs.len(), 7);
@@ -340,7 +352,13 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
 
     let svc = control_service_spec("embodied-lab");
     assert_eq!(svc.namespace, "embodied-lab");
-    assert_eq!(svc.interface.as_deref(), Some(EMBODIED_CONTROL_NAMESPACE));
+    assert_eq!(
+        svc.interface,
+        Some(proto::InterfaceContract::new(
+            EMBODIED_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )?)
+    );
     assert_eq!(svc.actions.len(), 24);
     for action in &svc.actions {
         let schema = action
@@ -360,12 +378,22 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
 
     let sigs = signal_specs("embodied-lab");
     assert_eq!(sigs.len(), 7);
+    let expected_sig_contract = proto::SignalContract::new(
+        EMBODIED_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )?;
     assert_eq!(
         signal_name("embodied-lab", "session.changed"),
         "embodied-lab.session.changed"
     );
     for sig in &sigs {
         assert!(sig.name.starts_with("embodied-lab."));
+        assert_eq!(
+            sig.contract.as_ref(),
+            Some(&expected_sig_contract),
+            "signal '{}' must declare signal:embodied@1.0 contract",
+            sig.name
+        );
         let schema = sig
             .payload_schema
             .as_ref()

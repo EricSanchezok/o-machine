@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "mcp"
+package = "omachine/mcp"
 version = "0.1.0"
 name = "MCP Adapter"
 description = "Hot-pluggable Model Context Protocol adapter (stdio + Streamable HTTP + headless OAuth 2.1)"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["mcp@1.0", "signal:mcp@1.0"]
 
 [runtime]
 command = "bin/oms-ext-mcp"
@@ -15,14 +19,14 @@ pass_env = []
 
 [permissions]
 upcalls = ["capability", "skill", "control"]
-control_provide = ["mcp"]
-signal_emit = ["mcp"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage", "secrets"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "mcp.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "default_pin_policy"

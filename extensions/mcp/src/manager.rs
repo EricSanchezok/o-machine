@@ -112,29 +112,37 @@ impl McpManager {
     /// Declares all 14 self-described `mcp.*` Control Plane actions with JSON Schema inputs.
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
-        vec![
-            ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
-                .with_interface(MCP_CONTROL_NAMESPACE)
-                .with_description(
-                    "MCP server lifecycle, partial patching, redacted export, tool-pinning, and headless OAuth 2.1 management",
-                )
-                .with_actions(build_control_actions()),
-        ]
+        let mut spec = ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
+            .with_description(
+                "MCP server lifecycle, partial patching, redacted export, tool-pinning, and headless OAuth 2.1 management",
+            )
+            .with_actions(build_control_actions());
+        spec.interface =
+            proto::InterfaceContract::new(MCP_CONTROL_NAMESPACE, proto::ContractVersion::new(1, 0))
+                .ok();
+        vec![spec]
     }
 
     /// Declares all 3 custom `mcp.*` signals emitted onto O-Machine's Unified Signal Bus.
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
+        let contract =
+            proto::SignalContract::new(MCP_CONTROL_NAMESPACE, proto::ContractVersion::new(1, 0))
+                .ok();
+        let attach = |mut spec: SignalSpec| {
+            spec.contract.clone_from(&contract);
+            spec
+        };
         vec![
-            SignalSpec::new(SIGNAL_SERVER_CHANGED).with_description(
+            attach(SignalSpec::new(SIGNAL_SERVER_CHANGED).with_description(
                 "Emitted when an MCP server record is created, updated, patched, toggled, or deleted",
-            ),
-            SignalSpec::new(SIGNAL_SERVER_STATE_CHANGED).with_description(
+            )),
+            attach(SignalSpec::new(SIGNAL_SERVER_STATE_CHANGED).with_description(
                 "Emitted when a supervised MCP server transitions operational state (ready, degraded, needs_auth, pin_mismatch, circuit_open, disabled)",
-            ),
-            SignalSpec::new(SIGNAL_CATALOG_CHANGED).with_description(
+            )),
+            attach(SignalSpec::new(SIGNAL_CATALOG_CHANGED).with_description(
                 "Emitted when an MCP server's discovered tool/skill manifest digest or pin status changes",
-            ),
+            )),
         ]
     }
 

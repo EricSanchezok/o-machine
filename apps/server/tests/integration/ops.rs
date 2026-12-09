@@ -305,20 +305,21 @@ async fn external_extensions_enforce_manifest_permissions_preserves_first_boot_q
     fs::write(
         &ws_manifest,
         r#"
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "workspace"
+package = "omachine/workspace"
 version = "0.1.0"
 name = "Workspace Sidecar"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
 
 [runtime]
 command = "bin/oms-ext-workspace"
 
 [permissions]
 upcalls = ["capability", "control", "signal"]
-control_provide = ["workspace"]
+control_provide = ["$self"]
 syscalls = ["storage", "skills"]
 "#,
     )?;

@@ -69,6 +69,7 @@ owo-colors = { version = "4", features = ["supports-colors"] }
 process-wrap = { version = "11", default-features = false }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rand = "0.10"
+reflink-copy = "0.1"
 reqwest = { version = "0.13", features = ["gzip", "brotli"] }
 rmcp = { version = "3.12", default-features = false }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "functions", "backup"] }

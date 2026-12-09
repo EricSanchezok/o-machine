@@ -184,7 +184,10 @@ fn connect_mcp_extension(
     let om = OMachineClient::new(ClientConfig::new(endpoint, ext_token))?;
     let reg = ExtensionRegistration::new(Source::new(source.clone(), "extension"))
         .with_control_services([proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
-            .with_interface(MCP_CONTROL_NAMESPACE)]);
+            .with_interface(proto::InterfaceContract::new(
+                MCP_CONTROL_NAMESPACE,
+                proto::ContractVersion::new(1, 0),
+            )?)]);
     let client = ExtensionClient::connect(om.clone(), reg);
     let host_port = Arc::new(GatewayMcpHostPort::new(source, om, client.sender()));
     let mgr = Arc::new(McpManager::new(
@@ -244,6 +247,7 @@ async fn start_stdio_gateway(
             hook_points: BTreeSet::new(),
             control_provide: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
             control_call: BTreeSet::new(),
+            control_call_interfaces: BTreeSet::new(),
             signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         }),

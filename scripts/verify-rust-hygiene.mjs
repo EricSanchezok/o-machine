@@ -21,10 +21,18 @@
 //      (all client apps and extensions consume O-Machine through `crates/sdk`).
 // 8. O-Machine environment variables declared in production `src/` must use the full `OMACHINE_*`
 //    prefix (never abbreviated `OM_*` env constants or literals).
+// 9. Extension ecosystem invariants (ADR 0028):
+//    - Every first-party `extensions/*/extension.toml` must declare `schema_version = 2`,
+//      `protocol = "om-ext/1"`, `api_level >= 1`, `package = "omachine/<dir>"`, no legacy
+//      `[extension].id`, and strictly `$self`-templated `control_provide`, `signal_emit`, and
+//      `config.test_action`.
+//    - `scripts/build-extension-bundle.mjs` protocol/schema constants must stay 1:1 aligned with
+//      `crates/proto/src/wire.rs` and `crates/proto/src/extension/mod.rs`.
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
+import { parseExtensionManifestToml } from './build-extension-bundle.mjs';
 
 const MPL_HEADER_PREFIX =
   '// This Source Code Form is subject to the terms of the Mozilla Public\n' +
@@ -333,7 +341,109 @@ export async function verifyRustHygiene(repoRoot) {
     }
   }
 
+  errors.push(...(await verifyExtensionEcosystemHygiene(repoRoot)));
+
   return { errors, count: rustFiles.length };
+}
+
+async function verifyExtensionEcosystemHygiene(repoRoot) {
+  const errors = [];
+  const wireSrc = await readFile(path.join(repoRoot, 'crates/proto/src/wire.rs'), 'utf8');
+  const extModSrc = await readFile(
+    path.join(repoRoot, 'crates/proto/src/extension/mod.rs'),
+    'utf8',
+  );
+  const bundlerSrc = await readFile(
+    path.join(repoRoot, 'scripts/build-extension-bundle.mjs'),
+    'utf8',
+  );
+
+  const extractRustConst = (src, name, isString) => {
+    const re = isString
+      ? new RegExp(`pub const ${name}:\\s*&str\\s*=\\s*"([^"]+)"`)
+      : new RegExp(`pub const ${name}:\\s*u32\\s*=\\s*(\\d+)`);
+    const m = src.match(re);
+    return m ? (isString ? m[1] : Number.parseInt(m[1], 10)) : null;
+  };
+  const extractJsConst = (src, name, isString) => {
+    const re = isString
+      ? new RegExp(`const ${name}\\s*=\\s*'([^']+)'`)
+      : new RegExp(`const ${name}\\s*=\\s*(\\d+)`);
+    const m = src.match(re);
+    return m ? (isString ? m[1] : Number.parseInt(m[1], 10)) : null;
+  };
+
+  const expectedProtocol = extractRustConst(wireSrc, 'EXTENSION_PROTOCOL_VERSION', true);
+  const expectedApiLevel = extractRustConst(wireSrc, 'EXTENSION_API_LEVEL', false);
+  const expectedManifestVer = extractRustConst(extModSrc, 'EXTENSION_MANIFEST_SCHEMA_VERSION', false);
+  const expectedRegistryVer = extractRustConst(extModSrc, 'REGISTRY_SCHEMA_VERSION', false);
+
+  for (const [name, expected, isStr] of [
+    ['EXTENSION_PROTOCOL_VERSION', expectedProtocol, true],
+    ['EXTENSION_API_LEVEL', expectedApiLevel, false],
+    ['EXTENSION_MANIFEST_SCHEMA_VERSION', expectedManifestVer, false],
+    ['REGISTRY_SCHEMA_VERSION', expectedRegistryVer, false],
+  ]) {
+    const actual = extractJsConst(bundlerSrc, name, isStr);
+    if (expected === null || actual !== expected) {
+      errors.push(
+        `scripts/build-extension-bundle.mjs: constant ${name} (${String(actual)}) drifted from crates/proto (${String(expected)})`,
+      );
+    }
+  }
+
+  const extRoot = path.join(repoRoot, 'extensions');
+  const manifests = await collectFiles(extRoot, (name) => name === 'extension.toml');
+  const selfTemplateRe = /^\$self(?:-[a-z0-9][a-z0-9-]*)?$/;
+  for (const absManifest of manifests) {
+    const rel = path.relative(repoRoot, absManifest).split(path.sep).join('/');
+    const dirName = path.basename(path.dirname(absManifest));
+    let doc;
+    try {
+      doc = parseExtensionManifestToml(await readFile(absManifest, 'utf8'));
+    } catch (err) {
+      errors.push(`${rel}: failed to parse extension.toml: ${err.message}`);
+      continue;
+    }
+    if (doc.schema_version !== expectedManifestVer) {
+      errors.push(`${rel}: schema_version must be ${expectedManifestVer} (got ${String(doc.schema_version)})`);
+    }
+    const ext = doc.extension ?? {};
+    if (ext.id !== undefined) {
+      errors.push(`${rel}: legacy [extension].id is forbidden; use [extension].package`);
+    }
+    const expectedPkg = `omachine/${dirName}`;
+    if (ext.package !== expectedPkg) {
+      errors.push(`${rel}: [extension].package must be '${expectedPkg}' (got '${String(ext.package)}')`);
+    }
+    if (ext.protocol !== expectedProtocol) {
+      errors.push(`${rel}: [extension].protocol must be '${expectedProtocol}' (got '${String(ext.protocol)}')`);
+    }
+    if (!Number.isInteger(ext.api_level) || ext.api_level < 1 || ext.api_level > expectedApiLevel) {
+      errors.push(`${rel}: [extension].api_level must be in 1..=${expectedApiLevel}`);
+    }
+    const perms = doc.permissions ?? {};
+    for (const field of ['control_provide', 'signal_emit']) {
+      for (const ns of perms[field] ?? []) {
+        if (typeof ns !== 'string' || !selfTemplateRe.test(ns)) {
+          errors.push(
+            `${rel}: [permissions].${field} entry '${String(ns)}' must use '$self' or '$self-<suffix>' template`,
+          );
+        }
+      }
+    }
+    const testAction = doc.config?.test_action;
+    if (testAction !== undefined) {
+      const dot = typeof testAction === 'string' ? testAction.indexOf('.') : -1;
+      const ns = dot > 0 ? testAction.slice(0, dot) : '';
+      if (!selfTemplateRe.test(ns)) {
+        errors.push(
+          `${rel}: [config].test_action '${String(testAction)}' must use '$self.<action>' or '$self-<suffix>.<action>'`,
+        );
+      }
+    }
+  }
+  return errors;
 }
 
 async function main() {

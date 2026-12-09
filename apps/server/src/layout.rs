@@ -37,6 +37,8 @@ pub const WORKSPACE_DIR_NAME: &str = "workspace";
 pub const SECRETS_DIR_NAME: &str = "secrets";
 /// Default subdirectory holding installed out-of-process extensions (`<id>/extension.toml`, `bundle/`, `data/`).
 pub const EXTENSIONS_DIR_NAME: &str = "extensions";
+/// Canonical extension trust ring & registry watermark file inside `<root_dir>/extensions/`.
+pub const EXTENSION_TRUST_FILE_NAME: &str = "trust.json";
 /// Optional `0600` dotenv file holding operator/wizard-persisted static provider API keys.
 pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 
@@ -199,6 +201,20 @@ impl ServerLayout {
     #[must_use]
     pub fn extensions_dir(&self) -> &Path {
         &self.extensions
+    }
+
+    /// Host extension Ed25519 trust ring and registry sequence watermark file
+    /// (`<root_dir>/extensions/trust.json`).
+    #[must_use]
+    pub fn extension_trust_path(&self) -> PathBuf {
+        self.extensions.join(EXTENSION_TRUST_FILE_NAME)
+    }
+
+    /// Host auto-maintained reproducible extension lockfile
+    /// (`<root_dir>/extensions/extensions.lock`).
+    #[must_use]
+    pub fn extension_lockfile_path(&self) -> PathBuf {
+        self.extensions.join(proto::EXTENSION_LOCKFILE_NAME)
     }
 
     /// Lazily created directory holding consistent pre-migration hot backups (`<root_dir>/backups`).

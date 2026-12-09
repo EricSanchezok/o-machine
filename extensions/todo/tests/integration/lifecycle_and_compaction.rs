@@ -138,7 +138,13 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
         .iter()
         .find(|s| s.namespace == TODO_CONTROL_NAMESPACE)
         .ok_or("todo control service not registered")?;
-    assert_eq!(todo_svc.interface.as_deref(), Some(TODO_CONTROL_INTERFACE));
+    assert_eq!(
+        todo_svc.interface,
+        Some(proto::InterfaceContract::new(
+            TODO_CONTROL_INTERFACE,
+            proto::ContractVersion::new(1, 0),
+        )?)
+    );
     assert_eq!(todo_svc.actions.len(), 10);
 
     let status_report = h.admin.todo_status().await?;

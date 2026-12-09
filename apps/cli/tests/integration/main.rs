@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 mod cli_end_to_end;
+mod ecosystem_cli;
 mod ext_cli;
 
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;

@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Client-side static extension registry (`registry.json`) loader, search, version/platform
-//! resolver, and SHA-256-verified companion CLI downloader — zero dependency on `kernel` or `host`.
+//! Client-side static extension registry (`registry.json` v2) loader, Ed25519 signature &
+//! watermark verifier, contract provider resolver, and SHA-256 + Ed25519 verified companion CLI
+//! downloader — zero dependency on `kernel` or `host`.
 
-use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt::{self, Write as _};
 use std::fs::File;
@@ -15,8 +16,12 @@ use std::time::Duration;
 
 use gateway::protocol::is_loopback_endpoint;
 use gateway::{GatewayError, Result, is_secure_or_loopback_endpoint};
+use proto::extension::trust::{
+    RegistryEnvelopeClaim, verify_trusted_cli_signature, verify_trusted_registry_envelope,
+};
 use proto::{
-    ExtensionRegistryIndex, RegistryArtifact, RegistryExtensionEntry, is_valid_sha256_hex,
+    ContractId, ExtensionRegistryIndex, ExtensionTrustStore, OFFICIAL_PUBLISHER, PackageId,
+    RegistryArtifact, RegistryExtensionEntry, compare_semver, is_valid_sha256_hex,
 };
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -41,7 +46,7 @@ impl fmt::Display for InsecureRedirectError {
 
 impl StdError for InsecureRedirectError {}
 
-/// Pure client-side fetcher and resolver for static `registry.json` extension catalogs.
+/// Pure client-side fetcher and resolver for static `registry.json` v2 extension catalogs.
 #[derive(Debug, Clone)]
 pub struct RegistryClient {
     allow_insecure_http: bool,
@@ -83,12 +88,50 @@ impl RegistryClient {
     }
 
     /// Fetches, parses, validates, and resolves relative artifact URLs in `registry.json` from
-    /// an HTTPS URL, loopback HTTP URL, `file://` URL, or local filesystem path.
-    ///
-    /// When `source` is a remote HTTP(S) URL, any artifact attempting to reference `file://`,
-    /// local filesystem paths, or non-HTTP(S) schemes (as well as plaintext HTTP when
-    /// `!allow_insecure_http`) is rejected fail-closed.
+    /// an HTTPS URL, loopback HTTP URL, `file://` URL, or local filesystem path (without signature
+    /// enforcement; prefer [`Self::fetch_verified_index`] for install flows).
     pub async fn fetch_index(&self, source: &str) -> Result<ExtensionRegistryIndex> {
+        let (_, mut index) = self.fetch_raw_index(source).await?;
+        resolve_relative_artifact_urls(&mut index, source.trim(), self.allow_insecure_http)?;
+        index.validate().map_err(GatewayError::InvalidArgument)?;
+        Ok(index)
+    }
+
+    /// Fetches `registry.json`, verifies its Ed25519 envelope signature, anti-rollback `sequence`,
+    /// and anti-freeze `expires_at_ms` against `trust` BEFORE resolving relative URLs, and then
+    /// validates the resolved catalog.
+    ///
+    /// Returns `(resolved_index, verified_sequence)` where `verified_sequence` is `Some(seq)` when
+    /// cryptographically verified and `None` only when unsigned with `allow_unsigned == true`.
+    pub async fn fetch_verified_index(
+        &self,
+        source: &str,
+        trust: &ExtensionTrustStore,
+        min_sequence: Option<u64>,
+        now_ms: i64,
+        allow_unsigned: bool,
+    ) -> Result<(ExtensionRegistryIndex, Option<u64>)> {
+        let (mut raw_value, mut index) = self.fetch_raw_index(source).await?;
+        if let Some(obj) = raw_value.as_object_mut() {
+            obj.remove("signature");
+        }
+        let verified_seq = verify_index_with_unsigned_value(
+            &index,
+            &raw_value,
+            trust,
+            min_sequence.unwrap_or(0),
+            now_ms,
+            allow_unsigned,
+        )?;
+        resolve_relative_artifact_urls(&mut index, source.trim(), self.allow_insecure_http)?;
+        index.validate().map_err(GatewayError::InvalidArgument)?;
+        Ok((index, verified_seq))
+    }
+
+    async fn fetch_raw_index(
+        &self,
+        source: &str,
+    ) -> Result<(serde_json::Value, ExtensionRegistryIndex)> {
         let trimmed = source.trim();
         if trimmed.is_empty() {
             return Err(GatewayError::InvalidArgument(
@@ -101,19 +144,49 @@ impl RegistryClient {
         } else {
             read_local_source_bytes(trimmed, MAX_REGISTRY_INDEX_BYTES)?
         };
-        let mut index: ExtensionRegistryIndex =
-            serde_json::from_slice(&raw_bytes).map_err(|err| {
+        let raw_value: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
+            GatewayError::Codec(format!(
+                "invalid extension registry JSON '{trimmed}': {err}"
+            ))
+        })?;
+        let index: ExtensionRegistryIndex =
+            serde_json::from_value(raw_value.clone()).map_err(|err| {
                 GatewayError::Codec(format!(
                     "invalid extension registry JSON '{trimmed}': {err}"
                 ))
             })?;
-        resolve_relative_artifact_urls(&mut index, trimmed, self.allow_insecure_http)?;
-        index.validate().map_err(GatewayError::InvalidArgument)?;
-        Ok(index)
+        Ok((raw_value, index))
     }
 
-    /// Filters registry entries by optional case-insensitive substring matching `id`, `name`, or
-    /// `description`, returning one entry per matching `(id, version)` sorted by `(id ASC, version DESC)`.
+    /// Verifies a raw (pre-URL-resolution) [`ExtensionRegistryIndex`] against `trust`.
+    ///
+    /// Whenever `key_id` or `signature` is present, strict Ed25519, `min_sequence`, and
+    /// `expires_at_ms` verification is ALWAYS enforced. Unsigned registries are rejected unless
+    /// `allow_unsigned == true`.
+    pub fn verify_index_signature(
+        index: &ExtensionRegistryIndex,
+        trust: &ExtensionTrustStore,
+        min_sequence: Option<u64>,
+        now_ms: i64,
+        allow_unsigned: bool,
+    ) -> Result<Option<u64>> {
+        let mut unsigned = index.clone();
+        unsigned.signature = None;
+        let unsigned_val = serde_json::to_value(&unsigned).map_err(|err| {
+            GatewayError::Codec(format!("failed serializing unsigned registry index: {err}"))
+        })?;
+        verify_index_with_unsigned_value(
+            index,
+            &unsigned_val,
+            trust,
+            min_sequence.unwrap_or(0),
+            now_ms,
+            allow_unsigned,
+        )
+    }
+
+    /// Filters registry entries by optional case-insensitive substring matching `package`, `name`,
+    /// `description`, or `provides` contracts, sorted by `(package ASC, SemVer DESC)`.
     #[must_use]
     pub fn search<'a>(
         index: &'a ExtensionRegistryIndex,
@@ -130,7 +203,7 @@ impl RegistryClient {
                 let Some(q) = needle.as_deref() else {
                     return true;
                 };
-                entry.id.as_str().to_ascii_lowercase().contains(q)
+                entry.package.as_str().to_ascii_lowercase().contains(q)
                     || entry
                         .name
                         .as_deref()
@@ -139,41 +212,49 @@ impl RegistryClient {
                         .description
                         .as_deref()
                         .is_some_and(|d| d.to_ascii_lowercase().contains(q))
+                    || entry
+                        .contracts
+                        .provides
+                        .iter()
+                        .any(|c| c.to_string().to_ascii_lowercase().contains(q))
             })
             .collect();
         matches.sort_by(|a, b| {
-            a.id.as_str()
-                .cmp(b.id.as_str())
-                .then_with(|| compare_versions(&b.version, &a.version))
+            a.package
+                .cmp(&b.package)
+                .then_with(|| compare_semver(&b.version, &a.version))
         });
         matches
     }
 
-    /// Resolves `<id>` (picking highest version) or `<id>@<version>` (exact version match) from `index`.
+    /// Resolves `<package>` / `<name>` (defaulting to `omachine/<name>`, picking highest `SemVer`)
+    /// or `<package>@<version>` / `<name>@<version>` (exact version match) from `index`.
     pub fn resolve_entry<'a>(
         index: &'a ExtensionRegistryIndex,
         spec: &str,
     ) -> Result<&'a RegistryExtensionEntry> {
         let trimmed = spec.trim();
-        let (id_str, wanted_ver) = match trimmed.split_once('@') {
-            Some((id, ver)) => {
-                if id.is_empty() || ver.is_empty() {
+        let (pkg_str, wanted_ver) = match trimmed.split_once('@') {
+            Some((pkg, ver)) => {
+                if pkg.is_empty() || ver.is_empty() {
                     return Err(GatewayError::InvalidArgument(format!(
-                        "invalid extension specifier '{spec}' (expected '<id>' or '<id>@<version>')"
+                        "invalid extension specifier '{spec}' (expected '<package>' or '<package>@<version>')"
                     )));
                 }
-                (id, Some(ver))
+                (pkg, Some(ver))
             }
             None => (trimmed, None),
         };
+        let package = PackageId::parse_or_official_shorthand(pkg_str)
+            .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
         let mut candidates: Vec<&RegistryExtensionEntry> = index
             .extensions
             .iter()
-            .filter(|entry| entry.id.as_str() == id_str)
+            .filter(|entry| entry.package == package)
             .collect();
         if candidates.is_empty() {
             return Err(GatewayError::NotFound(format!(
-                "extension '{id_str}' not found in registry"
+                "extension package '{package}' not found in registry"
             )));
         }
         if let Some(ver) = wanted_ver {
@@ -182,18 +263,57 @@ impl RegistryClient {
                 .find(|entry| entry.version == ver)
                 .ok_or_else(|| {
                     GatewayError::NotFound(format!(
-                        "extension '{id_str}@{ver}' not found in registry"
+                        "extension '{package}@{ver}' not found in registry"
                     ))
                 });
         }
-        candidates.sort_by(|a, b| compare_versions(&b.version, &a.version));
+        candidates.sort_by(|a, b| compare_semver(&b.version, &a.version));
         candidates.into_iter().next().ok_or_else(|| {
-            GatewayError::NotFound(format!("extension '{id_str}' not found in registry"))
+            GatewayError::NotFound(format!(
+                "extension package '{package}' not found in registry"
+            ))
         })
     }
 
-    /// Downloads a single [`RegistryArtifact`] (such as a standalone `om-<id>` companion CLI)
-    /// enforcing `max_bytes` and exact SHA-256 verification before returning bytes.
+    /// Finds the highest-version entry per distinct [`PackageId`] in `index` whose `provides` set
+    /// satisfies `required_contract`. Official `omachine/*` providers are ordered ahead of
+    /// third-party packages.
+    #[must_use]
+    pub fn find_providers<'a>(
+        index: &'a ExtensionRegistryIndex,
+        required_contract: &ContractId,
+    ) -> Vec<&'a RegistryExtensionEntry> {
+        let mut best_by_pkg: BTreeMap<&PackageId, &RegistryExtensionEntry> = BTreeMap::new();
+        for entry in &index.extensions {
+            if !entry
+                .contracts
+                .provides
+                .iter()
+                .any(|provided| provided.satisfies(required_contract))
+            {
+                continue;
+            }
+            match best_by_pkg.get(&entry.package) {
+                Some(existing)
+                    if compare_semver(&entry.version, &existing.version)
+                        != std::cmp::Ordering::Greater => {}
+                _ => {
+                    best_by_pkg.insert(&entry.package, entry);
+                }
+            }
+        }
+        let mut out: Vec<&RegistryExtensionEntry> = best_by_pkg.into_values().collect();
+        out.sort_by(|a, b| {
+            let a_official = a.package.publisher() == OFFICIAL_PUBLISHER;
+            let b_official = b.package.publisher() == OFFICIAL_PUBLISHER;
+            b_official
+                .cmp(&a_official)
+                .then_with(|| a.package.cmp(&b.package))
+        });
+        out
+    }
+
+    /// Downloads a single [`RegistryArtifact`] enforcing `max_bytes` and exact SHA-256 verification.
     pub async fn download_verified_artifact(
         &self,
         artifact: &RegistryArtifact,
@@ -219,6 +339,53 @@ impl RegistryClient {
             )));
         }
         Ok(bytes)
+    }
+
+    /// Verifies the Ed25519 signature of a companion CLI artifact against `trust` and downloads
+    /// its SHA-256-verified binary payload.
+    pub async fn download_verified_cli_artifact(
+        &self,
+        entry: &RegistryExtensionEntry,
+        platform: &str,
+        trust: &ExtensionTrustStore,
+        allow_unsigned: bool,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        let artifact = entry.cli.get(platform).ok_or_else(|| {
+            GatewayError::NotFound(format!(
+                "companion CLI for '{}@{}' is not available on platform '{platform}'",
+                entry.package, entry.version
+            ))
+        })?;
+        match (&artifact.key_id, &artifact.signature) {
+            (Some(key_id), Some(signature)) => {
+                verify_trusted_cli_signature(
+                    trust,
+                    &entry.package,
+                    &entry.version,
+                    platform,
+                    &artifact.sha256,
+                    key_id,
+                    signature,
+                )
+                .map_err(GatewayError::InvalidArgument)?;
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(GatewayError::InvalidArgument(format!(
+                    "companion CLI artifact for '{}@{}' ({platform}) has partial signature metadata",
+                    entry.package, entry.version
+                )));
+            }
+            (None, None) => {
+                if !allow_unsigned {
+                    return Err(GatewayError::InvalidArgument(format!(
+                        "unsigned companion CLI artifact for '{}@{}' ({platform}) rejected (pass --allow-unsigned for local dev builds)",
+                        entry.package, entry.version
+                    )));
+                }
+            }
+        }
+        self.download_verified_artifact(artifact, max_bytes).await
     }
 
     async fn fetch_http_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
@@ -267,6 +434,48 @@ impl RegistryClient {
             out.extend_from_slice(&chunk);
         }
         Ok(out)
+    }
+}
+
+fn verify_index_with_unsigned_value(
+    index: &ExtensionRegistryIndex,
+    unsigned_index: &serde_json::Value,
+    trust: &ExtensionTrustStore,
+    min_sequence: u64,
+    now_ms: i64,
+    allow_unsigned: bool,
+) -> Result<Option<u64>> {
+    match (&index.key_id, &index.signature) {
+        (Some(key_id), Some(signature)) => {
+            verify_trusted_registry_envelope(
+                trust,
+                &RegistryEnvelopeClaim {
+                    unsigned_index,
+                    sequence: index.sequence,
+                    expires_at_ms: index.expires_at_ms,
+                    key_id,
+                    signature,
+                    min_sequence,
+                    now_ms,
+                },
+            )
+            .map_err(GatewayError::InvalidArgument)?;
+            Ok(Some(index.sequence))
+        }
+        (Some(_), None) | (None, Some(_)) => Err(GatewayError::InvalidArgument(
+            "registry.json has partial signature metadata (requires both key_id and signature)"
+                .to_owned(),
+        )),
+        (None, None) => {
+            if allow_unsigned {
+                Ok(None)
+            } else {
+                Err(GatewayError::InvalidArgument(
+                    "unsigned extension registry rejected (trust a registry key or pass --allow-unsigned for local dev registries)"
+                        .to_owned(),
+                ))
+            }
+        }
     }
 }
 
@@ -410,79 +619,6 @@ fn resolve_relative_artifact_urls(
         }
     }
     Ok(())
-}
-
-struct ParsedSemver<'a> {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Option<&'a str>,
-}
-
-fn compare_versions(a: &str, b: &str) -> Ordering {
-    match (parse_semver_core(a), parse_semver_core(b)) {
-        (Some(va), Some(vb)) => (va.major, va.minor, va.patch)
-            .cmp(&(vb.major, vb.minor, vb.patch))
-            .then_with(|| compare_prerelease(va.pre, vb.pre))
-            .then_with(|| a.cmp(b)),
-        // Strict total order: valid SemVer versions always sort higher than non-SemVer strings.
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => a.cmp(b),
-    }
-}
-
-fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(pa), Some(pb)) => {
-            for (ia, ib) in pa.split('.').zip(pb.split('.')) {
-                let ord = match (parse_numeric_ident(ia), parse_numeric_ident(ib)) {
-                    (Some(na), Some(nb)) => na.cmp(&nb),
-                    // Per SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence
-                    // than non-numeric identifiers.
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => ia.cmp(ib),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            pa.split('.').count().cmp(&pb.split('.').count())
-        }
-    }
-}
-
-fn parse_numeric_ident(ident: &str) -> Option<u64> {
-    if ident.is_empty() || !ident.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    ident.parse::<u64>().ok()
-}
-
-fn parse_semver_core(raw: &str) -> Option<ParsedSemver<'_>> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let without_build = trimmed.split('+').next()?;
-    let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (without_build, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(ParsedSemver {
-        major,
-        minor,
-        patch,
-        pre,
-    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

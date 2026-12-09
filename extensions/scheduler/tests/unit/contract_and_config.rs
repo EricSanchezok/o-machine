@@ -31,9 +31,11 @@ type TestResult = Result<(), Box<dyn Error>>;
 fn extension_manifest_is_valid_and_strictly_least_privilege() -> TestResult {
     let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
     manifest.validate()?;
-    assert_eq!(manifest.extension.id.as_str(), "scheduler");
+    let ext_id = manifest.default_extension_id()?;
+    assert_eq!(manifest.extension.package.as_str(), "omachine/scheduler");
+    assert_eq!(ext_id.as_str(), "scheduler");
 
-    let perms = manifest.to_permissions();
+    let perms = manifest.bind_permissions(&ext_id)?;
     assert!(perms.allows_upcall(UpcallKind::Capability));
     assert!(perms.allows_upcall(UpcallKind::Hook));
     assert!(perms.allows_upcall(UpcallKind::Signal));
@@ -52,7 +54,11 @@ fn extension_manifest_is_valid_and_strictly_least_privilege() -> TestResult {
 
     // Zero unsatisfied required config fields so `om ext install scheduler` starts immediately.
     let cfg = &manifest.config;
-    assert_eq!(cfg.test_action.as_deref(), Some("scheduler.test_config"));
+    assert_eq!(cfg.test_action.as_deref(), Some("$self.test_config"));
+    assert_eq!(
+        cfg.resolve_test_action(&ext_id)?.as_deref(),
+        Some("scheduler.test_config")
+    );
     assert!(cfg.fields.iter().all(|f| !f.required));
     Ok(())
 }

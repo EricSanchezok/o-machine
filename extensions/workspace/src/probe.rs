@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Lightweight, read-only startup workspace and `PATH` environment probe.
+//! Lightweight, read-only workspace and `PATH` environment probe.
 //!
-//! Runs once per mounted workspace during [`crate::WorkspaceManager::new`] (`< 2ms`, zero
-//! subprocess spawns) to populate static `Zone 0B` claims and `Zone B0C` instructions without
-//! introducing per-turn KV-cache churn.
+//! Runs once per `Ready` logical workspace at boot or hot-upsert (`< 2ms`, zero subprocess
+//! spawns) to populate per-project metadata surfaced via `<workspace_context>` `BeforeInfer`
+//! hooks and `<ns>.status` / `<ns>.workspace.list` Control Plane RPCs without invalidating static
+//! `Zone 0` / `Zone B0` prompt KV caches.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

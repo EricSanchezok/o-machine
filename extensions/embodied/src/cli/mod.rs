@@ -48,14 +48,9 @@ pub struct EmbodiedCli {
     /// Server connection & output flags injected by `om embodied ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
-    /// Target embodied Control Plane namespace (for multi-instance setups, e.g. `embodied-lab`).
-    #[arg(
-        long,
-        global = true,
-        env = OMACHINE_EMBODIED_CONTROL_NAMESPACE,
-        default_value = EMBODIED_CONTROL_NAMESPACE
-    )]
-    pub namespace: String,
+    /// Target embodied Control Plane namespace (defaults to injected `OMACHINE_EXT_ID` or `"embodied"`).
+    #[arg(long, global = true, env = OMACHINE_EMBODIED_CONTROL_NAMESPACE)]
+    pub namespace: Option<String>,
     /// Embodied operation to execute.
     #[command(subcommand)]
     pub command: EmbodiedCommand,
@@ -234,7 +229,7 @@ pub struct BodySenseArgs {
     #[arg(long = "stream")]
     pub streams: Vec<String>,
     /// Optional directory to download captured media blobs into (requires `--media`).
-    #[arg(long)]
+    #[arg(long, requires = "media")]
     pub out: Option<PathBuf>,
 }
 
@@ -699,7 +694,10 @@ pub async fn dispatch(cli: EmbodiedCli) -> Result<()> {
         .target
         .build_client()
         .map_err(EmbodiedError::Transport)?;
-    let handle = EmbodiedControlHandle::new(&client, &cli.namespace).map_err(map_gw)?;
+    let namespace = cli
+        .target
+        .resolve_control_namespace(cli.namespace.as_deref(), EMBODIED_CONTROL_NAMESPACE);
+    let handle = EmbodiedControlHandle::new(&client, namespace).map_err(map_gw)?;
 
     match cli.command {
         EmbodiedCommand::Status => {
@@ -820,7 +818,8 @@ async fn run_watch(
         .map_err(map_gw)?;
 
     let mut recent: VecDeque<String> = VecDeque::with_capacity(MAX_WATCH_RECENT_EVENTS);
-    let mut ticker = tokio::time::interval(Duration::from_secs(args.interval_secs.max(1)));
+    let period = Duration::from_secs(args.interval_secs.max(1));
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let is_tty = std::io::stdout().is_terminal();
@@ -859,36 +858,42 @@ async fn run_watch(
         }
         render_once(&status, &sessions, &recent)?;
 
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                stream.close().await;
-                break;
-            }
-            _ = ticker.tick() => {}
-            maybe_frame = stream.recv() => {
-                let Some(frame_res) = maybe_frame else {
-                    break;
-                };
-                if let SignalServerFrame::Signal { signal: Signal::Custom(custom) } =
-                    frame_res.map_err(map_gw)?
-                {
-                    if let Some(ref filter_body) = args.body
-                        && !signal_matches_body(&custom.name, &custom.payload, filter_body)
+        let should_exit = loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    stream.close().await;
+                    break true;
+                }
+                _ = ticker.tick() => break false,
+                maybe_frame = stream.recv() => {
+                    let Some(frame_res) = maybe_frame else {
+                        break true;
+                    };
+                    if let SignalServerFrame::Signal { signal: Signal::Custom(custom) } =
+                        frame_res.map_err(map_gw)?
                     {
-                        continue;
+                        if let Some(ref filter_body) = args.body
+                            && !signal_matches_body(&custom.name, &custom.payload, filter_body)
+                        {
+                            continue;
+                        }
+                        let line = ui::render_signal_event_line(
+                            custom.ts_ms,
+                            &custom.name,
+                            &custom.payload,
+                            color,
+                        );
+                        if recent.len() == MAX_WATCH_RECENT_EVENTS {
+                            recent.pop_front();
+                        }
+                        recent.push_back(line);
+                        break false;
                     }
-                    let line = ui::render_signal_event_line(
-                        custom.ts_ms,
-                        &custom.name,
-                        &custom.payload,
-                        color,
-                    );
-                    if recent.len() == MAX_WATCH_RECENT_EVENTS {
-                        recent.pop_front();
-                    }
-                    recent.push_back(line);
                 }
             }
+        };
+        if should_exit {
+            break;
         }
     }
     Ok(())
@@ -1266,8 +1271,9 @@ async fn dispatch_session(
                     );
                     printed_any = true;
                 }
-                if trace.latest_step_sequence > 0 {
-                    cursor = Some(trace.latest_step_sequence.max(cursor.unwrap_or(0)));
+                cursor = next_trace_follow_cursor(cursor, &trace);
+                if trace.has_more && !trace.entries.is_empty() {
+                    continue;
                 }
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break,
@@ -1433,6 +1439,24 @@ fn print_or_render<T: Serialize>(
         println!("{}", render());
     }
     Ok(())
+}
+
+/// Computes the next `after_step_sequence` cursor for `om embodied session trace --follow`.
+///
+/// Advances strictly to the last returned entry's `step_sequence` (never jumping ahead to
+/// `latest_step_sequence` when `has_more == true`) so bounded pages never drop intermediate ticks.
+#[must_use]
+pub fn next_trace_follow_cursor(
+    current: Option<u64>,
+    trace: &crate::contract::SessionTraceResponse,
+) -> Option<u64> {
+    if let Some(last) = trace.entries.last() {
+        return Some(last.step_sequence.max(current.unwrap_or(0)));
+    }
+    if current.is_none() && trace.latest_step_sequence > 0 {
+        return Some(trace.latest_step_sequence);
+    }
+    current
 }
 
 #[allow(clippy::needless_pass_by_value)]

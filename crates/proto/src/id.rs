@@ -540,3 +540,220 @@ impl<'de> Deserialize<'de> for ExtensionId {
         }))
     }
 }
+
+/// Official first-party publisher namespace (`"omachine"`).
+///
+/// Packages published under `"omachine/<name>"` derive the short local mount ID `"<name>"` by
+/// default, whereas third-party packages `"<publisher>/<name>"` default to `"<publisher>-<name>"`
+/// (or an explicit `--as <id>` mount ID).
+pub const OFFICIAL_PUBLISHER: &str = "omachine";
+
+/// Maximum ASCII length of a [`PackageId`] publisher segment (`1..=30`).
+pub const MAX_PUBLISHER_ID_LEN: usize = 30;
+
+/// Returns `true` when `publisher` is a valid global extension publisher identifier
+/// (`1..=30` lowercase ASCII `[a-z0-9-]`, starting with `[a-z]`, ending with `[a-z0-9]`, no `--`).
+#[inline]
+#[must_use]
+pub fn is_valid_publisher_id(publisher: &str) -> bool {
+    let bytes = publisher.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PUBLISHER_ID_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    let last = bytes[bytes.len() - 1];
+    if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
+        return false;
+    }
+    if publisher.contains("--") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn validate_package_id_str(raw: &str) -> Result<(), IdError> {
+    if raw.trim().is_empty() {
+        return Err(IdError::Empty);
+    }
+    if raw.trim() != raw {
+        return Err(IdError::InvalidFormat(
+            "package_id must not contain leading or trailing whitespace",
+        ));
+    }
+    let Some((publisher, name)) = raw.split_once('/') else {
+        return Err(IdError::InvalidFormat(
+            "package_id must have canonical form '<publisher>/<name>' (e.g. 'omachine/realtime')",
+        ));
+    };
+    if name.contains('/') {
+        return Err(IdError::InvalidFormat(
+            "package_id must contain exactly one '/' separating '<publisher>/<name>'",
+        ));
+    }
+    if !is_valid_publisher_id(publisher) {
+        return Err(IdError::InvalidFormat(
+            "package_id publisher must be 1..=30 lowercase ASCII [a-z0-9-] starting with [a-z] and without '--'",
+        ));
+    }
+    if !crate::permissions::is_valid_extension_id(name) {
+        return Err(IdError::InvalidFormat(
+            "package_id name must be a valid non-reserved ExtensionId (1..=30 lowercase [a-z0-9-])",
+        ));
+    }
+    Ok(())
+}
+
+/// Global publisher-scoped extension package identifier (`"<publisher>/<name>"`, e.g.
+/// `"omachine/workspace"`, `"acme/slack-bridge"`).
+///
+/// Decouples global ecosystem identity (used in `extension.toml`, `registry.json`, Ed25519 signing
+/// payloads, and `extensions.lock`) from the host-local flat mount [`ExtensionId`] (`1..=30`
+/// `[a-z0-9-]`, required by 64-char LLM wire tool names, `SourceId`, `StateStore`, and `om-<id>`).
+#[repr(transparent)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct PackageId(Arc<str>);
+
+impl PackageId {
+    /// Validates and constructs a canonical `<publisher>/<name>` [`PackageId`].
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, IdError> {
+        let s = raw.as_ref();
+        validate_package_id_str(s)?;
+        Ok(Self(Arc::from(s)))
+    }
+
+    /// Parses `<publisher>/<name>`, or expands bare `<name>` shorthand into `omachine/<name>`.
+    pub fn parse_or_official_shorthand(raw: &str) -> Result<Self, IdError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(IdError::Empty);
+        }
+        if trimmed.contains('/') {
+            Self::new(trimmed)
+        } else {
+            Self::new(format!("{OFFICIAL_PUBLISHER}/{trimmed}"))
+        }
+    }
+
+    /// Returns the underlying `"<publisher>/<name>"` slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the `<publisher>` segment.
+    #[inline]
+    #[must_use]
+    pub fn publisher(&self) -> &str {
+        self.0.split_once('/').map_or("", |(p, _)| p)
+    }
+
+    /// Returns the `<name>` segment.
+    #[inline]
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.split_once('/').map_or("", |(_, n)| n)
+    }
+
+    /// Returns `true` when this package belongs to the official [`OFFICIAL_PUBLISHER`] namespace.
+    #[inline]
+    #[must_use]
+    pub fn is_official(&self) -> bool {
+        self.publisher() == OFFICIAL_PUBLISHER
+    }
+
+    /// Derives the default host-local mount [`ExtensionId`]:
+    /// - `omachine/<name>` -> `<name>`
+    /// - `<publisher>/<name>` -> `<publisher>-<name>` (errors when exceeding 30 chars, instructing `--as <id>`).
+    pub fn default_extension_id(&self) -> Result<ExtensionId, String> {
+        if self.is_official() {
+            ExtensionId::new(self.name())
+                .map_err(|err| format!("failed to derive extension id for '{}': {err}", self.0))
+        } else {
+            let combined = format!("{}-{}", self.publisher(), self.name());
+            ExtensionId::new(&combined).map_err(|_| {
+                format!(
+                    "default local mount id '{combined}' for package '{}' exceeds 30 characters or is reserved; pass an explicit mount id via --as <id>",
+                    self.0
+                )
+            })
+        }
+    }
+}
+
+impl fmt::Debug for PackageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PackageId({:?})", self.as_str())
+    }
+}
+
+impl fmt::Display for PackageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for PackageId {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for PackageId {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Borrow<str> for PackageId {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for PackageId {
+    type Error = IdError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for PackageId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_package_id_str(&value)?;
+        Ok(Self(Arc::from(value)))
+    }
+}
+
+impl From<PackageId> for Arc<str> {
+    fn from(id: PackageId) -> Self {
+        id.0
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let cow = Cow::<'de, str>::deserialize(deserializer)?;
+        validate_package_id_str(&cow).map_err(de::Error::custom)?;
+        Ok(Self(match cow {
+            Cow::Borrowed(s) => Arc::from(s),
+            Cow::Owned(s) => Arc::from(s),
+        }))
+    }
+}

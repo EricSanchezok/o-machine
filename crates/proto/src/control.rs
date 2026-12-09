@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
 use crate::capability::{AgentExposure, CapabilityGroupSummary, CapabilitySpec, GroupClaim};
+use crate::contract::InterfaceContract;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::HookMeta;
 use crate::id::{BlobId, BotId, MachineId, SourceId};
@@ -72,10 +73,10 @@ impl ControlActionSpec {
 pub struct ControlServiceSpec {
     /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`, `"my-mac"`).
     pub namespace: String,
-    /// Optional protocol interface family orthogonal to instance routing `namespace`
-    /// (e.g. `"workspace"`, `"browser"`, `"mcp"`, `"memory"`, `"scheduler"`).
+    /// Optional versioned Control Plane interface contract orthogonal to instance routing
+    /// `namespace` (e.g. `"workspace@1.0"`, `"browser@1.0"`, `"realtime@1.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface: Option<String>,
+    pub interface: Option<InterfaceContract>,
     /// Optional concise service summary shown in `status` and `control.list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -96,10 +97,10 @@ impl ControlServiceSpec {
         }
     }
 
-    /// Declares the orthogonal protocol interface family served under `namespace`.
+    /// Declares the orthogonal versioned protocol interface contract served under `namespace`.
     #[must_use]
-    pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
-        self.interface = Some(interface.into());
+    pub fn with_interface(mut self, interface: InterfaceContract) -> Self {
+        self.interface = Some(interface);
         self
     }
 
@@ -135,9 +136,9 @@ impl From<String> for ControlServiceSpec {
 pub struct ControlServiceSummary {
     /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
     pub namespace: String,
-    /// Optional protocol interface family orthogonal to instance routing `namespace`.
+    /// Optional versioned protocol interface contract orthogonal to instance routing `namespace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface: Option<String>,
+    pub interface: Option<InterfaceContract>,
     /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,

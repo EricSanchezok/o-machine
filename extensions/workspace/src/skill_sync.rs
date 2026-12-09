@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, watch};
 use tracing::{debug, info, warn};
 
-use crate::contract::{DEFAULT_WORKSPACE_CONTROL_NAMESPACE, Result, WorkspaceError};
+use crate::contract::{
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, Result, SIGNAL_SUFFIX_SKILLS_SYNCED, WorkspaceError,
+};
 
 const MAX_CONCURRENT_BLOB_DOWNLOADS: usize = 8;
 const RETRY_BACKOFFS: &[Duration] = &[
@@ -382,7 +384,7 @@ fn emit_skills_synced_signal(
     let Some(ns) = signal_namespace else {
         return;
     };
-    let signal_name = format!("{ns}.skills.synced");
+    let signal_name = format!("{ns}.{SIGNAL_SUFFIX_SKILLS_SYNCED}");
     let client = omachine.clone();
     let payload = serde_json::json!({
         "synced_skills": synced_skills,

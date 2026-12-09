@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "memory"
+package = "omachine/memory"
 version = "0.1.0"
 name = "Cognitive Long-Term Memory"
 description = "Tape-native bi-temporal cognitive long-term memory with semantic-free ACL banks, multi-channel hybrid recall, and declarative hot-reloadable configuration"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["memory@1.0", "signal:memory@1.0"]
 
 [runtime]
 command = "bin/oms-ext-memory"
@@ -16,14 +20,14 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_infer"]
-control_provide = ["memory"]
-signal_emit = ["memory"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["storage", "timeline_read", "prompt", "inference"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "memory.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "mode"

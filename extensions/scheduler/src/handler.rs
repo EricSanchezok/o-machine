@@ -362,32 +362,39 @@ impl SchedulerManager {
     /// Declares the 4 custom `SignalSpec`s emitted by `oms-ext-scheduler`.
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
+        let contract = proto::SignalContract::new(
+            SCHEDULER_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        let attach = |mut spec: SignalSpec| {
+            spec.contract.clone_from(&contract);
+            spec
+        };
         vec![
-            SignalSpec::new(SIGNAL_JOB_CHANGED).with_description(
+            attach(SignalSpec::new(SIGNAL_JOB_CHANGED).with_description(
                 "Emitted whenever a scheduled job is created, updated, paused, resumed, completed, or cancelled",
-            ),
-            SignalSpec::new(SIGNAL_RUN_FIRED).with_description(
+            )),
+            attach(SignalSpec::new(SIGNAL_RUN_FIRED).with_description(
                 "Emitted whenever a scheduled trigger dispatches onto Foreground, a Bot, an ephemeral Bot, or SignalBus",
-            ),
-            SignalSpec::new(SIGNAL_RUN_SKIPPED).with_description(
+            )),
+            attach(SignalSpec::new(SIGNAL_RUN_SKIPPED).with_description(
                 "Emitted whenever a scheduled occurrence is skipped (overlap, misfire, idle-inactive) or deferred by quiet hours",
-            ),
-            SignalSpec::new(SIGNAL_RUN_FAILED).with_description(
+            )),
+            attach(SignalSpec::new(SIGNAL_RUN_FAILED).with_description(
                 "Emitted whenever a scheduled dispatch fails (including circuit_opened=true auto-pause notifications)",
-            ),
+            )),
         ]
     }
 
     /// Declares the self-described `scheduler.*` Control Plane service (`15` actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
-        vec![
-            ControlServiceSpec::new(SCHEDULER_CONTROL_NAMESPACE)
-                .with_interface(SCHEDULER_CONTROL_NAMESPACE)
-                .with_description(
-                    "Persistent time & event scheduling, calendar projection, dry-run preview, proactive Heartbeat management, and execution audit logs",
-                )
-                .with_actions(vec![
+        let mut spec = ControlServiceSpec::new(SCHEDULER_CONTROL_NAMESPACE)
+            .with_description(
+                "Persistent time & event scheduling, calendar projection, dry-run preview, proactive Heartbeat management, and execution audit logs",
+            )
+            .with_actions(vec![
                     ControlActionSpec::new(
                         CONTROL_STATUS,
                         "Return live timezone, local time, quiet-hours status, managed Heartbeat status, job counts, and SQLite health",
@@ -475,8 +482,13 @@ impl SchedulerManager {
                         CONTROL_RUN_GET,
                         "Inspect one full job execution audit record by run_id",
                     ),
-                ]),
-        ]
+                ]);
+        spec.interface = proto::InterfaceContract::new(
+            SCHEDULER_CONTROL_NAMESPACE,
+            proto::ContractVersion::new(1, 0),
+        )
+        .ok();
+        vec![spec]
     }
 
     // -----------------------------------------------------------------------

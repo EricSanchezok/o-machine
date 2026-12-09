@@ -2431,7 +2431,10 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
         .iter()
         .find(|s| s.namespace == "embodied")
         .ok_or("embodied control service missing from control.list")?;
-    assert_eq!(embodied_svc.interface.as_deref(), Some("embodied"));
+    assert_eq!(
+        embodied_svc.interface,
+        Some(proto::InterfaceContract::parse("embodied@1.0")?)
+    );
 
     // Register and connect one Body (`label_arm`).
     harness
@@ -2841,11 +2844,12 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
     let rt_manifest: proto::ExtensionManifest =
         toml::from_str(include_str!("../../../realtime/extension.toml"))?;
     rt_manifest.validate()?;
-    let rt_source = rt_manifest.extension.id.source_id();
+    let rt_id = rt_manifest.default_extension_id()?;
+    let rt_source = rt_id.source_id();
     let rt_token = "tok_ext_realtime_dual_e2e";
     harness.kernel.gateway().set_memory_token(
         rt_token,
-        kernel::gateway::TokenPolicy::extension(rt_manifest.to_permissions()),
+        kernel::gateway::TokenPolicy::extension(rt_manifest.bind_permissions(&rt_id)?),
     )?;
     let rt_omachine =
         sdk::OMachineClient::new(sdk::ClientConfig::new(&harness.endpoint, rt_token))?;
@@ -3232,13 +3236,38 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         .iter()
         .find(|s| s.namespace == "embodied")
         .ok_or("embodied control service missing from control.list")?;
-    assert_eq!(embodied_svc.interface.as_deref(), Some("embodied"));
+    let expected_embodied_iface = proto::InterfaceContract::new(
+        om_ext_embodied::EMBODIED_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )?;
+    let expected_embodied_sig = proto::SignalContract::new(
+        om_ext_embodied::EMBODIED_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )?;
+    assert_eq!(
+        embodied_svc.interface,
+        Some(expected_embodied_iface.clone())
+    );
     assert_eq!(embodied_svc.actions.len(), 24);
     for act in &embodied_svc.actions {
         assert!(
             act.input_schema.is_some(),
             "action '{}' must advertise input_schema in control.list",
             act.name
+        );
+    }
+    let reg_signals = harness.admin.signals().list().await?;
+    let embodied_signals: Vec<_> = reg_signals
+        .iter()
+        .filter(|s| s.name.starts_with("embodied."))
+        .collect();
+    assert_eq!(embodied_signals.len(), 7);
+    for sig in &embodied_signals {
+        assert_eq!(
+            sig.contract.as_ref(),
+            Some(&expected_embodied_sig),
+            "signal '{}' must declare signal:embodied@1.0",
+            sig.name
         );
     }
     let doctor = harness.admin.embodied_test_config().await?;
@@ -3311,13 +3340,46 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             max_tokens: Some(128),
             reasoning_effort: None,
             fallback_id: None,
-            api_key: None,
+            api_key: Some("sk-keep-me-across-failed-patch".to_owned()),
             clear_api_key: false,
             auth_header_name: None,
             extra: init_extra,
             set_default_for_mode: None,
         })
         .await?;
+
+    // Regression: failed cerebellum.patch must NOT delete/mutate the stored EmbodiedVault secret.
+    assert!(
+        harness
+            .admin
+            .embodied_cerebellum_patch(&CerebellumPatchRequest {
+                id: "oai_s1".to_owned(),
+                timeout_ms: FieldPatch::Set(1), // below 50ms minimum -> validation error
+                clear_api_key: true,
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        "invalid timeout_ms patch must fail validation"
+    );
+    assert!(
+        harness
+            .admin
+            .embodied_cerebellum_patch(&CerebellumPatchRequest {
+                id: "oai_s1".to_owned(),
+                api_key: Some("sk-conflicting".to_owned()),
+                clear_api_key: true,
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        "contradictory api_key + clear_api_key must be rejected"
+    );
+    let intact = harness.admin.embodied_cerebellum_get("oai_s1").await?;
+    assert!(
+        intact.spec.auth_secret_ref.is_some(),
+        "failed cerebellum.patch must preserve existing EmbodiedVault secret"
+    );
 
     let patched_cereb = harness
         .admin
@@ -3329,6 +3391,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
                 ("temperature".to_owned(), Some(json!(0.1))),
                 ("drop_me".to_owned(), None),
                 ("nested".to_owned(), Some(json!({ "a": 1 }))),
+                ("stream".to_owned(), Some(json!(true))),
             ]),
             ..Default::default()
         })
@@ -3424,6 +3487,19 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
     assert_eq!(
         patched_body.spec.default_cerebellum_id.as_deref(),
         Some("oai_s1")
+    );
+    assert!(
+        harness
+            .admin
+            .embodied_body_patch(&BodyPatchRequest {
+                body_id: "sense_arm".to_owned(),
+                cerebellum_disabled: Some(true),
+                default_cerebellum_id: FieldPatch::Set("oai_s1".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        "contradictory cerebellum_disabled=true + default_cerebellum_id must be rejected"
     );
     assert_eq!(patched_body.spec.max_rate_hz_override, Some(15));
 
@@ -3548,6 +3624,10 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         assert_eq!(first_req.get("keep_me"), Some(&json!(true)));
         assert!(first_req.get("drop_me").is_none());
         assert_eq!(first_req.get("nested"), Some(&json!({ "a": 1 })));
+        assert!(
+            first_req.get("stream").is_none(),
+            "protected 'stream' key must not be merged from extra"
+        );
     }
 
     // Verify `after_step_sequence` cursor returns strictly newer ticks (`step_sequence > 1`).
@@ -3678,12 +3758,8 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
     // 7. Concurrent multi-instance node (`ext:embodied-lab` -> namespace `embodied-lab`) on the SAME Gateway!
     let lab_tmp = tempdir()?;
     let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
-    let mut lab_perms = manifest.to_permissions();
-    lab_perms.extension_id = ExtensionId::new("embodied-lab")?;
-    lab_perms.control_provide.clear();
-    lab_perms.control_provide.insert("embodied-lab".to_owned());
-    lab_perms.signal_emit.clear();
-    lab_perms.signal_emit.insert("embodied-lab".to_owned());
+    let lab_id = ExtensionId::new("embodied-lab")?;
+    let lab_perms = manifest.bind_permissions(&lab_id)?;
     let lab_source = lab_perms.extension_id.source_id();
     let lab_token = "tok_ext_embodied_lab_s13";
     harness
@@ -3726,11 +3802,11 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         "second embodied-lab instance failed to register alongside default embodied"
     );
 
-    // Both `embodied` and `embodied-lab` coexist under `interface == Some("embodied")`!
+    // Both `embodied` and `embodied-lab` coexist under typed `interface == Some(embodied@1.0)`!
     let all_services = harness.admin.runtime().controls().await?;
     let embodied_instances: Vec<&str> = all_services
         .iter()
-        .filter(|s| s.interface.as_deref() == Some("embodied"))
+        .filter(|s| s.interface.as_ref() == Some(&expected_embodied_iface))
         .map(|s| s.namespace.as_str())
         .collect();
     assert!(embodied_instances.contains(&"embodied"));

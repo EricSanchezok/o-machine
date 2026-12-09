@@ -28,7 +28,7 @@ use tracing::warn;
 use crate::blob_bridge::detect_mime;
 use crate::contract::{Result, TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL, WorkspaceError};
 use crate::env::OMACHINE_SKILLS_DIR;
-use crate::path::WorkspaceDir;
+use crate::path::WorkspaceDirs;
 use crate::skill_sync::SkillSyncer;
 
 /// Parsed input arguments for `install_skill`.
@@ -89,7 +89,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Workspace-relative skill directory (containing SKILL.md) or single markdown file" },
+                    "path": { "type": "string", "description": "Skill directory (containing SKILL.md) or single markdown file, relative to workspace root or an absolute path inside the workspace" },
                     "name": { "type": "string", "description": "Optional skill name override (defaults to SKILL.md frontmatter name, then path basename)" },
                     "description": { "type": "string", "description": "Optional one-line description override (defaults to SKILL.md frontmatter description)" }
                 },
@@ -119,11 +119,11 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
     ]
 }
 
-/// Walks `req.path` inside `workspace_dir`, resolves canonical `SKILL.md` metadata, incrementally
+/// Walks `req.path` inside `workspace_dirs`, resolves canonical `SKILL.md` metadata, incrementally
 /// publishes the skill to OMS via [`sdk::SkillsApi::put_tree`], and immediately reconciles
 /// `skill_sync` for read-your-own-writes consistency.
 pub async fn install_skill(
-    workspace_dir: Arc<WorkspaceDir>,
+    workspace_dirs: Arc<WorkspaceDirs>,
     omachine: &OMachineClient,
     skill_sync: Option<&Arc<SkillSyncer>>,
     req: InstallSkillRequest,
@@ -136,13 +136,13 @@ pub async fn install_skill(
     let raw_path = req.path.trim().to_owned();
     if raw_path.is_empty() {
         return Err(WorkspaceError::InvalidArgument(
-            "install_skill requires a non-empty workspace-relative 'path'".to_owned(),
+            "install_skill requires a non-empty 'path'".to_owned(),
         ));
     }
 
     let path_for_walk = raw_path.clone();
     let collected = tokio::task::spawn_blocking(move || {
-        workspace_dir.collect_skill_tree(&path_for_walk, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES)
+        workspace_dirs.collect_skill_tree(&path_for_walk, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES)
     })
     .await
     .map_err(|err| WorkspaceError::Process(format!("skill directory walk panicked: {err}")))??;

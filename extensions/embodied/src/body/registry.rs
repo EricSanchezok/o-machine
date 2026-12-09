@@ -425,35 +425,11 @@ impl BodyRegistry {
         } else {
             false
         };
-        if let Some(disabled) = req.cerebellum_disabled {
-            spec.cerebellum_disabled = disabled;
-            if disabled {
-                spec.default_cerebellum_id = None;
-            }
-        }
-        match req.default_cerebellum_id {
-            FieldPatch::Unchanged => {}
-            FieldPatch::Clear => spec.default_cerebellum_id = None,
-            FieldPatch::Set(cid) => {
-                let trimmed = cid.trim().to_owned();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-                    spec.default_cerebellum_id = None;
-                    spec.cerebellum_disabled = true;
-                } else {
-                    validate_identifier(&trimmed, "cerebellum")?;
-                    if self.cerebellums.get_spec(&trimmed).is_none() {
-                        return Err(EmbodiedError::NotFound(format!(
-                            "default_cerebellum_id '{trimmed}' is not registered"
-                        )));
-                    }
-                    if let Some(hs) = self.handshake(&req.body_id) {
-                        let _ = self.cerebellums.validate_binding(&hs, &trimmed)?;
-                    }
-                    spec.default_cerebellum_id = Some(trimmed);
-                    spec.cerebellum_disabled = false;
-                }
-            }
-        }
+        self.apply_cerebellum_binding_patch(
+            &mut spec,
+            req.cerebellum_disabled,
+            req.default_cerebellum_id,
+        )?;
         if let Some(force) = req.force_require_safety_unlock {
             spec.force_require_safety_unlock = force;
         }
@@ -501,6 +477,55 @@ impl BodyRegistry {
         )
         .await;
         Ok(spec)
+    }
+
+    fn apply_cerebellum_binding_patch(
+        &self,
+        spec: &mut BodySpec,
+        cerebellum_disabled: Option<bool>,
+        default_cerebellum_id: FieldPatch<String>,
+    ) -> Result<()> {
+        if cerebellum_disabled == Some(true)
+            && let FieldPatch::Set(ref cid) = default_cerebellum_id
+        {
+            let trimmed = cid.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                return Err(EmbodiedError::InvalidArgument(
+                    "cannot set 'cerebellum_disabled=true' together with a non-empty 'default_cerebellum_id'"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(disabled) = cerebellum_disabled {
+            spec.cerebellum_disabled = disabled;
+            if disabled {
+                spec.default_cerebellum_id = None;
+            }
+        }
+        match default_cerebellum_id {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => spec.default_cerebellum_id = None,
+            FieldPatch::Set(cid) => {
+                let trimmed = cid.trim().to_owned();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    spec.default_cerebellum_id = None;
+                    spec.cerebellum_disabled = true;
+                } else {
+                    validate_identifier(&trimmed, "cerebellum")?;
+                    if self.cerebellums.get_spec(&trimmed).is_none() {
+                        return Err(EmbodiedError::NotFound(format!(
+                            "default_cerebellum_id '{trimmed}' is not registered"
+                        )));
+                    }
+                    if let Some(hs) = self.handshake(&spec.id) {
+                        let _ = self.cerebellums.validate_binding(&hs, &trimmed)?;
+                    }
+                    spec.default_cerebellum_id = Some(trimmed);
+                    spec.cerebellum_disabled = false;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Binds (or clears to Brain-only `none`) the default remote Cerebellum for `body_id`,

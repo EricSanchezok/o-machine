@@ -150,13 +150,12 @@ fn list_filter_schema() -> Value {
     })
 }
 
-/// Builds the complete self-described [`ControlServiceSpec`] (24 actions, `interface = "embodied"`)
+/// Builds the complete self-described [`ControlServiceSpec`] (24 actions, `interface = "embodied@1.0"`)
 /// for the given Control Plane `namespace`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
-    ControlServiceSpec::new(namespace)
-        .with_interface(EMBODIED_CONTROL_NAMESPACE)
+    let mut spec = ControlServiceSpec::new(namespace)
         .with_description(
             "Universal real-time embodied dual-brain runtime: remote Cerebellum registry, external Body lifecycle, visual sensing, safety lock, and live session telemetry/emergency stop",
         )
@@ -206,14 +205,14 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "action_space_id": { "type": "string", "description": "Optional continuous action space identifier." },
                     "observation_space_id": { "type": "string", "description": "Optional continuous observation space identifier." },
                     "stateful_session": { "type": "boolean", "default": false, "description": "Whether the endpoint maintains stateful session_id + /reset." },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "description": "Optional per-request HTTP timeout override in milliseconds." },
+                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "description": "Optional per-request HTTP timeout override in milliseconds (50..=60000)." },
                     "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional max_tokens cap for open_ai_structured." },
                     "reasoning_effort": { "type": "string", "enum": reasoning_effort_enum(), "description": "Optional normalized reasoning_effort hint." },
                     "fallback_id": id_prop("Optional registered fallback Cerebellum ID."),
                     "api_key": { "type": "string", "description": "Write-only API key stored encrypted in EmbodiedVault (never echoed)." },
                     "clear_api_key": { "type": "boolean", "default": false, "description": "Delete any stored API key from EmbodiedVault." },
                     "auth_header_name": { "type": "string", "description": "Optional custom auth header name (defaults to Authorization: Bearer)." },
-                    "extra": { "type": "object", "description": "Optional non-secret driver options (deep-merged into open_ai_structured request body)." },
+                    "extra": { "type": "object", "description": "Optional non-secret driver options (deep-merged into open_ai_structured request body; top-level model/messages/stream are protected)." },
                     "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to bind this Cerebellum as global default for." }
                 },
                 "additionalProperties": false
@@ -235,14 +234,14 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "action_space_id": nullable_string_prop("Replace or clear (null) action_space_id."),
                     "observation_space_id": nullable_string_prop("Replace or clear (null) observation_space_id."),
                     "stateful_session": { "type": "boolean", "description": "Update stateful_session toggle." },
-                    "timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "Replace or clear (null) per-request timeout_ms." },
+                    "timeout_ms": { "type": ["integer", "null"], "minimum": 50, "maximum": 60000, "description": "Replace or clear (null) per-request timeout_ms (50..=60000)." },
                     "max_tokens": { "type": ["integer", "null"], "minimum": 1, "description": "Replace or clear (null) max_tokens cap." },
                     "reasoning_effort": { "type": ["string", "null"], "enum": ["off", "low", "medium", "high", "max", null], "description": "Replace or clear (null) normalized reasoning_effort." },
                     "fallback_id": nullable_string_prop("Replace or clear (null) fallback Cerebellum ID."),
                     "api_key": { "type": "string", "description": "Write-only replacement API key stored in EmbodiedVault." },
                     "clear_api_key": { "type": "boolean", "default": false, "description": "Clear any stored API key from EmbodiedVault." },
                     "auth_header_name": nullable_string_prop("Replace or clear (null) custom auth header name."),
-                    "extra": { "type": "object", "description": "Partial extra key updates (non-null upserts key, null deletes key)." },
+                    "extra": { "type": "object", "description": "Partial extra key updates (non-null upserts key, null deletes key; top-level model/messages/stream are protected)." },
                     "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to promote this Cerebellum as global default for." }
                 },
                 "additionalProperties": false
@@ -406,133 +405,163 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                 },
                 "additionalProperties": false
             })),
-        ])
+        ]);
+    spec.interface = proto::InterfaceContract::new(
+        EMBODIED_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )
+    .ok();
+    spec
 }
 
-/// Builds the complete self-described custom [`SignalSpec`] catalog (7 signals) for `namespace`.
+/// Builds the complete self-described custom [`SignalSpec`] catalog (7 signals, all tagged with
+/// `SignalContract` `signal:embodied@1.0`) for `namespace`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn signal_specs(namespace: &str) -> Vec<SignalSpec> {
+    let contract = proto::SignalContract::new(
+        EMBODIED_CONTROL_NAMESPACE,
+        proto::ContractVersion::new(1, 0),
+    )
+    .ok();
+    let attach = |mut spec: SignalSpec| {
+        spec.contract.clone_from(&contract);
+        spec
+    };
     vec![
-        SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_BODY_ONLINE))
+        attach(
+            SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_BODY_ONLINE))
+                .with_description(
+                    "Emitted when an external Body Adapter authenticates and completes body.handshake",
+                )
+                .with_payload_schema(json!({
+                    "type": "object",
+                    "required": ["body_id", "display_name", "require_safety_unlock", "domain_tool_count", "connected_at_ms"],
+                    "properties": {
+                        "body_id": id_prop("Connected Body identifier."),
+                        "display_name": { "type": "string" },
+                        "kind_label": nullable_string_prop("Optional pure display category label."),
+                        "require_safety_unlock": { "type": "boolean" },
+                        "domain_tool_count": { "type": "integer", "minimum": 0 },
+                        "media_stream_ids": { "type": "array", "items": { "type": "string" } },
+                        "connected_at_ms": { "type": "integer" }
+                    }
+                })),
+        ),
+        attach(
+            SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_BODY_OFFLINE))
+                .with_description("Emitted when a connected Body Adapter disconnects")
+                .with_payload_schema(json!({
+                    "type": "object",
+                    "required": ["body_id", "reason", "grace_secs", "disconnected_at_ms"],
+                    "properties": {
+                        "body_id": id_prop("Disconnected Body identifier."),
+                        "reason": { "type": "string" },
+                        "grace_secs": { "type": "integer", "minimum": 0 },
+                        "disconnected_at_ms": { "type": "integer" }
+                    }
+                })),
+        ),
+        attach(
+            SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_SESSION_CHANGED))
+                .with_description(
+                    "Emitted on every session lease, directive, stop, human takeover, or disconnect state transition",
+                )
+                .with_payload_schema(json!({
+                    "type": "object",
+                    "required": ["body_id", "change", "state", "safety_locked", "directive_revision", "changed_at_ms"],
+                    "properties": {
+                        "body_id": id_prop("Target Body identifier."),
+                        "change": {
+                            "type": "string",
+                            "enum": ["attached", "detached", "directive_updated", "stopped", "human_takeover", "human_released", "disconnected"]
+                        },
+                        "state": { "type": "string", "enum": session_state_enum() },
+                        "bound_bot_id": nullable_string_prop("Bound specialist BotId, if attached."),
+                        "safety_locked": { "type": "boolean" },
+                        "directive_revision": { "type": "integer", "minimum": 0 },
+                        "directive_intent": nullable_string_prop("Active directive intent preview, if set."),
+                        "active_cerebellum_id": nullable_string_prop("Active remote Cerebellum ID, if any."),
+                        "hold_reason": nullable_string_prop("Optional hold or transition reason."),
+                        "changed_at_ms": { "type": "integer" }
+                    }
+                })),
+        ),
+        attach(
+            SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_SESSION_ESCALATED))
+                .with_description(
+                    "Emitted when EscalationGate dispatches a non-urgent escalation to a bound specialist Bot",
+                )
+                .with_payload_schema(json!({
+                    "type": "object",
+                    "required": ["body_id", "code", "urgency", "halt_cerebellum", "reason", "directive_revision", "escalated_at_ms"],
+                    "properties": {
+                        "body_id": id_prop("Target Body identifier."),
+                        "bound_bot_id": nullable_string_prop("Notified specialist BotId, if attached."),
+                        "code": { "type": "string" },
+                        "urgency": { "type": "string", "enum": ["normal", "high", "urgent"] },
+                        "halt_cerebellum": { "type": "boolean" },
+                        "reason": { "type": "string" },
+                        "directive_revision": { "type": "integer", "minimum": 0 },
+                        "escalated_at_ms": { "type": "integer" }
+                    }
+                })),
+        ),
+        attach(
+            SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_SESSION_EMERGENCY))
+                .with_description(
+                    "Emitted with one canonical schema whenever a Body hazard, urgent escalation, or operator kill-switch triggers EmergencyHold/PausedByHuman",
+                )
+                .with_payload_schema(json!({
+                    "type": "object",
+                    "required": ["body_id", "source", "code", "urgency", "halt_cerebellum", "reason", "directive_revision", "triggered_at_ms"],
+                    "properties": {
+                        "body_id": id_prop("Target Body identifier."),
+                        "source": { "type": "string", "enum": ["operator", "body", "escalation"] },
+                        "code": { "type": "string" },
+                        "urgency": { "type": "string", "enum": ["normal", "high", "urgent"] },
+                        "halt_cerebellum": { "type": "boolean" },
+                        "reason": { "type": "string" },
+                        "directive_revision": { "type": "integer", "minimum": 0 },
+                        "triggered_at_ms": { "type": "integer" }
+                    }
+                })),
+        ),
+        attach(
+            SignalSpec::new(signal_name(
+                namespace,
+                SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
+            ))
             .with_description(
-                "Emitted when an external Body Adapter authenticates and completes body.handshake",
+                "Emitted when a Body's explicit safety lock transitions between locked and unlocked",
             )
             .with_payload_schema(json!({
                 "type": "object",
-                "required": ["body_id", "display_name", "require_safety_unlock", "domain_tool_count", "connected_at_ms"],
-                "properties": {
-                    "body_id": id_prop("Connected Body identifier."),
-                    "display_name": { "type": "string" },
-                    "kind_label": nullable_string_prop("Optional pure display category label."),
-                    "require_safety_unlock": { "type": "boolean" },
-                    "domain_tool_count": { "type": "integer", "minimum": 0 },
-                    "media_stream_ids": { "type": "array", "items": { "type": "string" } },
-                    "connected_at_ms": { "type": "integer" }
-                }
-            })),
-        SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_BODY_OFFLINE))
-            .with_description("Emitted when a connected Body Adapter disconnects")
-            .with_payload_schema(json!({
-                "type": "object",
-                "required": ["body_id", "reason", "grace_secs", "disconnected_at_ms"],
-                "properties": {
-                    "body_id": id_prop("Disconnected Body identifier."),
-                    "reason": { "type": "string" },
-                    "grace_secs": { "type": "integer", "minimum": 0 },
-                    "disconnected_at_ms": { "type": "integer" }
-                }
-            })),
-        SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_SESSION_CHANGED))
-            .with_description(
-                "Emitted on every session lease, directive, stop, human takeover, or disconnect state transition",
-            )
-            .with_payload_schema(json!({
-                "type": "object",
-                "required": ["body_id", "change", "state", "safety_locked", "directive_revision", "changed_at_ms"],
+                "required": ["body_id", "locked", "state", "reason", "changed_at_ms"],
                 "properties": {
                     "body_id": id_prop("Target Body identifier."),
-                    "change": {
-                        "type": "string",
-                        "enum": ["attached", "detached", "directive_updated", "stopped", "human_takeover", "human_released", "disconnected"]
-                    },
+                    "locked": { "type": "boolean" },
                     "state": { "type": "string", "enum": session_state_enum() },
-                    "bound_bot_id": nullable_string_prop("Bound specialist BotId, if attached."),
-                    "safety_locked": { "type": "boolean" },
-                    "directive_revision": { "type": "integer", "minimum": 0 },
-                    "directive_intent": nullable_string_prop("Active directive intent preview, if set."),
-                    "active_cerebellum_id": nullable_string_prop("Active remote Cerebellum ID, if any."),
-                    "hold_reason": nullable_string_prop("Optional hold or transition reason."),
+                    "reason": { "type": "string" },
                     "changed_at_ms": { "type": "integer" }
                 }
             })),
-        SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_SESSION_ESCALATED))
-            .with_description(
-                "Emitted when EscalationGate dispatches a non-urgent escalation to a bound specialist Bot",
-            )
-            .with_payload_schema(json!({
-                "type": "object",
-                "required": ["body_id", "code", "urgency", "halt_cerebellum", "reason", "directive_revision", "escalated_at_ms"],
-                "properties": {
-                    "body_id": id_prop("Target Body identifier."),
-                    "bound_bot_id": nullable_string_prop("Notified specialist BotId, if attached."),
-                    "code": { "type": "string" },
-                    "urgency": { "type": "string", "enum": ["normal", "high", "urgent"] },
-                    "halt_cerebellum": { "type": "boolean" },
-                    "reason": { "type": "string" },
-                    "directive_revision": { "type": "integer", "minimum": 0 },
-                    "escalated_at_ms": { "type": "integer" }
-                }
-            })),
-        SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_SESSION_EMERGENCY))
-            .with_description(
-                "Emitted with one canonical schema whenever a Body hazard, urgent escalation, or operator kill-switch triggers EmergencyHold/PausedByHuman",
-            )
-            .with_payload_schema(json!({
-                "type": "object",
-                "required": ["body_id", "source", "code", "urgency", "halt_cerebellum", "reason", "directive_revision", "triggered_at_ms"],
-                "properties": {
-                    "body_id": id_prop("Target Body identifier."),
-                    "source": { "type": "string", "enum": ["operator", "body", "escalation"] },
-                    "code": { "type": "string" },
-                    "urgency": { "type": "string", "enum": ["normal", "high", "urgent"] },
-                    "halt_cerebellum": { "type": "boolean" },
-                    "reason": { "type": "string" },
-                    "directive_revision": { "type": "integer", "minimum": 0 },
-                    "triggered_at_ms": { "type": "integer" }
-                }
-            })),
-        SignalSpec::new(signal_name(
-            namespace,
-            SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
-        ))
-        .with_description(
-            "Emitted when a Body's explicit safety lock transitions between locked and unlocked",
-        )
-        .with_payload_schema(json!({
-            "type": "object",
-            "required": ["body_id", "locked", "state", "reason", "changed_at_ms"],
-            "properties": {
-                "body_id": id_prop("Target Body identifier."),
-                "locked": { "type": "boolean" },
-                "state": { "type": "string", "enum": session_state_enum() },
-                "reason": { "type": "string" },
-                "changed_at_ms": { "type": "integer" }
-            }
-        })),
-        SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_REGISTRY_CHANGED))
-            .with_description(
-                "Emitted whenever a Cerebellum or Body registry record is created, patched, removed, bound, or has its token rotated/revoked",
-            )
-            .with_payload_schema(json!({
-                "type": "object",
-                "required": ["entity", "id", "action", "changed_at_ms"],
-                "properties": {
-                    "entity": { "type": "string", "enum": ["cerebellum", "body"] },
-                    "id": id_prop("Mutated Cerebellum or Body identifier."),
-                    "action": { "type": "string", "enum": ["upserted", "patched", "removed", "bound", "token_created", "token_revoked"] },
-                    "changed_at_ms": { "type": "integer" }
-                }
-            })),
+        ),
+        attach(
+            SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_REGISTRY_CHANGED))
+                .with_description(
+                    "Emitted whenever a Cerebellum or Body registry record is created, patched, removed, bound, or has its token rotated/revoked",
+                )
+                .with_payload_schema(json!({
+                    "type": "object",
+                    "required": ["entity", "id", "action", "changed_at_ms"],
+                    "properties": {
+                        "entity": { "type": "string", "enum": ["cerebellum", "body"] },
+                        "id": id_prop("Mutated Cerebellum or Body identifier."),
+                        "action": { "type": "string", "enum": ["upserted", "patched", "removed", "bound", "token_created", "token_revoked"] },
+                        "changed_at_ms": { "type": "integer" }
+                    }
+                })),
+        ),
     ]
 }

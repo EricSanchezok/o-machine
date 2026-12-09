@@ -4,11 +4,12 @@
 
 //! Control Plane handlers for Channel 2 (`signal.emit` & `signal.list`).
 
-use proto::Value;
 use proto::permissions::is_valid_signal_name;
 use proto::signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, SignalEmitReceipt, SignalEmitRequest,
 };
+use proto::{SignalContractFilter, Value};
+use serde::Deserialize;
 use serde_json::json;
 
 use super::signal_guard::json_serialized_len_bounded;
@@ -20,6 +21,13 @@ use crate::gateway::auth::TokenPolicy;
 /// preventing accidental runaway scripts from evicting the causal tracker ring.
 const OPERATOR_SIGNAL_LIMIT_MULTIPLIER: u32 = 10;
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalListFilter {
+    #[serde(default)]
+    contract: Option<String>,
+}
+
 pub(super) fn dispatch(
     gw: &Gateway,
     policy: &TokenPolicy,
@@ -28,12 +36,33 @@ pub(super) fn dispatch(
     inherited_parent_signal_id: Option<&str>,
 ) -> Result<Value> {
     match op {
-        "signal.list" => Ok(json!({ "signals": gw.list_signal_specs() })),
+        "signal.list" => handle_list(gw, payload),
         "signal.emit" => handle_emit(gw, policy, payload, inherited_parent_signal_id),
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown signal control operation '{op}'"
         ))),
     }
+}
+
+fn handle_list(gw: &Gateway, payload: Value) -> Result<Value> {
+    let filter: SignalListFilter = if payload.is_null() {
+        SignalListFilter::default()
+    } else {
+        serde_json::from_value(payload).map_err(|err| {
+            KernelError::InvalidArgument(format!("invalid signal.list payload: {err}"))
+        })?
+    };
+    let contract_filter = filter
+        .contract
+        .as_deref()
+        .map(SignalContractFilter::parse)
+        .transpose()
+        .map_err(KernelError::InvalidArgument)?;
+    let mut signals = gw.list_signal_specs();
+    if let Some(req) = &contract_filter {
+        signals.retain(|sig| sig.contract.as_ref().is_some_and(|c| req.matches(c)));
+    }
+    Ok(json!({ "signals": signals }))
 }
 
 fn handle_emit(

@@ -224,14 +224,6 @@ impl CerebellumRegistry {
             )));
         }
 
-        // Update vault secret atomically before persisting metadata.
-        if req.clear_api_key {
-            let _ = self.vault.delete_cerebellum_secret(&req.id)?;
-        } else if let Some(api_key) = req.api_key {
-            self.vault.set_cerebellum_secret(&req.id, api_key)?;
-        }
-        let has_secret = self.vault.has_cerebellum_secret(&req.id);
-
         let spec = CerebellumSpec {
             id: req.id.clone(),
             display_name: req.display_name,
@@ -250,13 +242,59 @@ impl CerebellumRegistry {
             max_tokens: req.max_tokens,
             reasoning_effort: req.reasoning_effort,
             fallback_id: req.fallback_id,
-            auth_secret_ref: has_secret.then(|| format!("cerebellum:{}", req.id)),
+            auth_secret_ref: None,
             auth_header_name: req.auth_header_name,
             extra: req.extra,
             created_at_ms: existing.as_ref().map_or(now_ms, |e| e.created_at_ms),
             updated_at_ms: now_ms,
         };
+        self.commit_validated_spec(
+            spec,
+            req.api_key,
+            req.clear_api_key,
+            req.set_default_for_mode,
+            EmbodiedRegistryAction::Upserted,
+        )
+        .await
+    }
+
+    async fn commit_validated_spec(
+        &self,
+        mut spec: CerebellumSpec,
+        api_key: Option<String>,
+        clear_api_key: bool,
+        set_default_for_mode: Option<ActionMode>,
+        action: EmbodiedRegistryAction,
+    ) -> Result<CerebellumSummary> {
+        if clear_api_key && api_key.is_some() {
+            return Err(EmbodiedError::InvalidArgument(
+                "cannot specify both 'api_key' and 'clear_api_key=true'".to_owned(),
+            ));
+        }
+        let next_has_secret = if clear_api_key {
+            false
+        } else if api_key.is_some() {
+            true
+        } else {
+            self.vault.has_cerebellum_secret(&spec.id)
+        };
+        spec.auth_secret_ref = next_has_secret.then(|| format!("cerebellum:{}", spec.id));
         validate_cerebellum_spec(&spec)?;
+        if let Some(mode) = set_default_for_mode
+            && !spec.supported_action_modes.contains(&mode)
+        {
+            return Err(EmbodiedError::Incompatible(format!(
+                "cerebellum '{}' does not support mode '{mode}'",
+                spec.id
+            )));
+        }
+
+        // Mutate vault secret only after all spec and mode validations pass.
+        if clear_api_key {
+            let _ = self.vault.delete_cerebellum_secret(&spec.id)?;
+        } else if let Some(secret) = api_key {
+            self.vault.set_cerebellum_secret(&spec.id, secret)?;
+        }
 
         let serialized = serde_json::to_value(&spec)
             .map_err(|err| EmbodiedError::Internal(format!("serialize CerebellumSpec: {err}")))?;
@@ -264,13 +302,7 @@ impl CerebellumRegistry {
             .state_set(&format!("{STATE_PREFIX_CEREBELLUM}{}", spec.id), serialized)
             .await?;
 
-        if let Some(mode) = req.set_default_for_mode {
-            if !spec.supported_action_modes.contains(&mode) {
-                return Err(EmbodiedError::Incompatible(format!(
-                    "cerebellum '{}' does not support mode '{mode}'",
-                    spec.id
-                )));
-            }
+        if let Some(mode) = set_default_for_mode {
             self.host
                 .state_set(
                     &format!("{STATE_PREFIX_MODE_DEFAULT}{}", mode.as_str()),
@@ -299,8 +331,8 @@ impl CerebellumRegistry {
             &EmbodiedRegistryChangedSignal {
                 entity: EmbodiedRegistryEntity::Cerebellum,
                 id: spec.id.clone(),
-                action: EmbodiedRegistryAction::Upserted,
-                changed_at_ms: now_ms,
+                action,
+                changed_at_ms: spec.updated_at_ms,
             },
         )
         .await;
@@ -403,66 +435,15 @@ impl CerebellumRegistry {
             }
         }
 
-        if req.clear_api_key {
-            let _ = self.vault.delete_cerebellum_secret(&spec.id)?;
-        } else if let Some(api_key) = req.api_key {
-            self.vault.set_cerebellum_secret(&spec.id, api_key)?;
-        }
-        let has_secret = self.vault.has_cerebellum_secret(&spec.id);
-        spec.auth_secret_ref = has_secret.then(|| format!("cerebellum:{}", spec.id));
-        let now_ms = self.host.now_ms();
-        spec.updated_at_ms = now_ms;
-        validate_cerebellum_spec(&spec)?;
-
-        if let Some(mode) = req.set_default_for_mode
-            && !spec.supported_action_modes.contains(&mode)
-        {
-            return Err(EmbodiedError::Incompatible(format!(
-                "cerebellum '{}' does not support mode '{mode}'",
-                spec.id
-            )));
-        }
-
-        let serialized = serde_json::to_value(&spec)
-            .map_err(|err| EmbodiedError::Internal(format!("serialize CerebellumSpec: {err}")))?;
-        self.host
-            .state_set(&format!("{STATE_PREFIX_CEREBELLUM}{}", spec.id), serialized)
-            .await?;
-
-        if let Some(mode) = req.set_default_for_mode {
-            self.host
-                .state_set(
-                    &format!("{STATE_PREFIX_MODE_DEFAULT}{}", mode.as_str()),
-                    Value::String(spec.id.clone()),
-                )
-                .await?;
-            self.mode_defaults
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(mode, spec.id.clone());
-        }
-
-        self.specs
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(spec.id.clone(), spec.clone());
-        self.health
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(spec.id.clone(), CerebellumHealth::default());
-
-        emit_typed_signal(
-            &*self.host,
-            SIGNAL_SUFFIX_REGISTRY_CHANGED,
-            &EmbodiedRegistryChangedSignal {
-                entity: EmbodiedRegistryEntity::Cerebellum,
-                id: spec.id.clone(),
-                action: EmbodiedRegistryAction::Patched,
-                changed_at_ms: now_ms,
-            },
+        spec.updated_at_ms = self.host.now_ms();
+        self.commit_validated_spec(
+            spec,
+            req.api_key,
+            req.clear_api_key,
+            req.set_default_for_mode,
+            EmbodiedRegistryAction::Patched,
         )
-        .await;
-        Ok(self.to_summary(&spec, None))
+        .await
     }
 
     /// Removes a Cerebellum from `StateStore`, `EmbodiedVault`, and mode defaults.

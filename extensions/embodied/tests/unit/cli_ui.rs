@@ -89,8 +89,31 @@ mod client_ui_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let doc =
             EmbodiedCli::try_parse_from(["om-embodied", "--namespace", "embodied-lab", "doctor"])?;
-        assert_eq!(doc.namespace, "embodied-lab");
+        assert_eq!(doc.namespace.as_deref(), Some("embodied-lab"));
         assert!(matches!(doc.command, EmbodiedCommand::Doctor));
+
+        let mut injected = EmbodiedCli::try_parse_from(["om-embodied", "status"])?;
+        assert_eq!(injected.namespace, None);
+        injected.target.extension_id = Some("embodied-lab".to_owned());
+        assert_eq!(
+            injected.target.resolve_control_namespace(
+                injected.namespace.as_deref(),
+                om_ext_embodied::EMBODIED_CONTROL_NAMESPACE,
+            ),
+            "embodied-lab"
+        );
+        assert!(
+            EmbodiedCli::try_parse_from([
+                "om-embodied",
+                "body",
+                "sense",
+                "arm_1",
+                "--out",
+                "/tmp/frames",
+            ])
+            .is_err(),
+            "body sense --out must require --media"
+        );
 
         let ev = EmbodiedCli::try_parse_from([
             "om-embodied",
@@ -408,5 +431,48 @@ mod client_ui_tests {
         );
         assert!(watch.contains("Embodied Watch"));
         assert!(watch.contains("Recent Signals"));
+
+        // Regression: `next_trace_follow_cursor` must advance by the last returned entry when
+        // `has_more == true` instead of jumping to `latest_step_sequence` and skipping pages.
+        let paged = SessionTraceResponse {
+            body_id: "b1".to_owned(),
+            entries: vec![SessionTraceEntry {
+                timestamp_ms: 1_796_738_000_000,
+                body_id: "b1".to_owned(),
+                directive_revision: 1,
+                step_sequence: 10,
+                perception_sequence: 10,
+                cerebellum_id: "c1".to_owned(),
+                latency_ms: 20,
+                option_count: 2,
+                selected_option_id: None,
+                top1_probability: None,
+                normalized_entropy: None,
+                disposition: HysteresisDecisionKind::HeldByCommitWindow,
+                execute_sequence: Some(10),
+                escalation_code: None,
+                note: None,
+            }],
+            latest_step_sequence: 100,
+            has_more: true,
+        };
+        assert_eq!(
+            om_ext_embodied::cli::next_trace_follow_cursor(Some(0), &paged),
+            Some(10)
+        );
+        let empty_initial = SessionTraceResponse {
+            body_id: "b1".to_owned(),
+            entries: Vec::new(),
+            latest_step_sequence: 42,
+            has_more: false,
+        };
+        assert_eq!(
+            om_ext_embodied::cli::next_trace_follow_cursor(None, &empty_initial),
+            Some(42)
+        );
+        assert_eq!(
+            om_ext_embodied::cli::next_trace_follow_cursor(Some(10), &empty_initial),
+            Some(10)
+        );
     }
 }

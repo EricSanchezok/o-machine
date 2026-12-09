@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "scheduler"
+package = "omachine/scheduler"
 version = "0.1.0"
 name = "Persistent Scheduler & Proactive Wake"
 description = "Durable event-driven cron, reminder, idle, signal-watch, adaptive Bot self-wakeup, and default-ON proactive Heartbeat engine with client-ready calendar and preview APIs"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["scheduler@1.0", "signal:scheduler@1.0"]
 
 [runtime]
 command = "bin/oms-ext-scheduler"
@@ -16,14 +20,14 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_infer"]
-control_provide = ["scheduler"]
-signal_emit = ["scheduler"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
 syscalls = ["timeline_submit", "bot_control"]
 
 [config]
 schema_version = 1
 reload = "hot"
-test_action = "scheduler.test_config"
+test_action = "$self.test_config"
 
 [[config.fields]]
 key = "default_timezone"

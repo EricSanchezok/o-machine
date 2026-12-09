@@ -19,7 +19,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-proto.workspace = true
+proto = { workspace = true, features = ["verify"] }
 kernel.workspace = true
 storage = { workspace = true, features = ["in-memory", "sqlite-fs"] }
 oracle.workspace = true

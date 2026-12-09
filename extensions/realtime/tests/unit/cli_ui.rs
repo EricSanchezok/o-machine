@@ -288,7 +288,7 @@ fn cli_parser_supports_new_flags_and_subcommands() -> TestResult {
         "--agent",
         "voice-bot={\"lang\":\"zh\"}",
     ])?;
-    assert_eq!(open.namespace, "realtime-eu");
+    assert_eq!(open.namespace.as_deref(), Some("realtime-eu"));
     assert!(matches!(
         open.command,
         RealtimeCommand::Session { action: SessionCommand::Open(ref a) }

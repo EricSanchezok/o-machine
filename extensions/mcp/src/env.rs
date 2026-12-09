@@ -33,16 +33,36 @@ use crate::contract::{McpError, Result};
 use crate::vault::McpEnvSnapshot;
 
 #[cfg(all(feature = "host", feature = "client"))]
-const COMBINED_ENV_SPECS: [EnvVarSpec; DAEMON_ENV_SPECS.len() + CLI_ENV_SPECS.len()] = {
-    let mut out = [DAEMON_ENV_SPECS[0]; DAEMON_ENV_SPECS.len() + CLI_ENV_SPECS.len()];
+const COMBINED_ENV_SPECS: [EnvVarSpec; DAEMON_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1] = {
+    const fn str_eq(a: &str, b: &str) -> bool {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < ab.len() {
+            if ab[i] != bb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut out = [DAEMON_ENV_SPECS[0]; DAEMON_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1];
+    let mut idx = 0;
     let mut i = 0;
     while i < DAEMON_ENV_SPECS.len() {
-        out[i] = DAEMON_ENV_SPECS[i];
+        out[idx] = DAEMON_ENV_SPECS[i];
+        idx += 1;
         i += 1;
     }
     let mut j = 0;
     while j < CLI_ENV_SPECS.len() {
-        out[DAEMON_ENV_SPECS.len() + j] = CLI_ENV_SPECS[j];
+        if !str_eq(CLI_ENV_SPECS[j].name, host::extension::OMACHINE_EXT_ID) {
+            out[idx] = CLI_ENV_SPECS[j];
+            idx += 1;
+        }
         j += 1;
     }
     out

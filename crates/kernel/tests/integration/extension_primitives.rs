@@ -2029,7 +2029,11 @@ impl kernel::gateway::ExtensionSupervisor for StubSupervisor {
         Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
     }
 
-    async fn remove(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+    async fn remove(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionRemoveResult> {
         Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
     }
 
@@ -2037,12 +2041,54 @@ impl kernel::gateway::ExtensionSupervisor for StubSupervisor {
         &self,
         _: &ExtensionId,
         _: bool,
+        _: bool,
     ) -> kernel::Result<proto::ExtensionSummary> {
         Ok(self.sample_summary())
     }
 
     async fn reload(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
         Ok(self.sample_summary())
+    }
+
+    async fn rollback(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionRollbackResult> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    fn dependency_graph(&self) -> kernel::Result<proto::ExtensionDependencyGraphView> {
+        Ok(proto::ExtensionDependencyGraph::default().to_view())
+    }
+
+    fn lockfile(&self) -> kernel::Result<proto::ExtensionLockfile> {
+        Ok(proto::ExtensionLockfile {
+            schema_version: proto::EXTENSION_LOCKFILE_SCHEMA_VERSION,
+            generated_at_ms: 0,
+            api_level: proto::wire::EXTENSION_API_LEVEL,
+            platform: proto::current_platform_target(),
+            extensions: Vec::new(),
+        })
+    }
+
+    fn trust_list(&self) -> kernel::Result<proto::ExtensionTrustStore> {
+        Ok(proto::ExtensionTrustStore::default())
+    }
+
+    async fn trust_add(
+        &self,
+        _: proto::ExtensionTrustAddRequest,
+    ) -> kernel::Result<proto::TrustedKeyRecord> {
+        Err(kernel::KernelError::InvalidArgument("stub".to_owned()))
+    }
+
+    async fn trust_remove(&self, _: &str) -> kernel::Result<bool> {
+        Ok(false)
+    }
+
+    async fn trust_record_watermark(&self, _: &str, sequence: u64) -> kernel::Result<u64> {
+        Ok(sequence)
     }
 
     async fn config_get(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionConfigView> {
@@ -2073,14 +2119,19 @@ impl StubSupervisor {
     fn sample_summary(&self) -> proto::ExtensionSummary {
         proto::ExtensionSummary {
             id: self.supervised_id.clone(),
+            package: None,
             name: Some("Local Supervised".to_owned()),
             version: Some("0.1.0".to_owned()),
             platform: None,
+            api_level: Some(proto::wire::EXTENSION_API_LEVEL),
             connected: false,
             epoch: None,
             last_seen_at: None,
             control_namespaces: Vec::new(),
             interfaces: Vec::new(),
+            signal_contracts: Vec::new(),
+            provides: Vec::new(),
+            requires: Vec::new(),
             permissions: ExtensionPermissions::minimal(self.supervised_id.clone()),
             management: proto::ExtensionManagement::Supervised {
                 enabled: true,
@@ -2089,6 +2140,8 @@ impl StubSupervisor {
                 restarts: 0,
                 config_revision: 0,
                 missing_config: Vec::new(),
+                missing_dependencies: Vec::new(),
+                rollback_available: false,
                 last_error: None,
             },
         }
@@ -2102,12 +2155,15 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
     gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
 
     // 1. Even with NO ExtensionSupervisor attached, `control.list` advertises `ext`.
-    let services = gw.list_control_services();
-    let ext_svc = services
-        .iter()
+    let ext_svc = gw
+        .list_control_services()
+        .into_iter()
         .find(|s| s.namespace == proto::EXT_CONTROL_NAMESPACE)
         .ok_or("expected native ext service in control.list")?;
-    assert_eq!(ext_svc.interface.as_deref(), Some("ext"));
+    assert_eq!(
+        ext_svc.interface,
+        Some(proto::InterfaceContract::parse("ext@1.0")?)
+    );
 
     // 2. Minting a persisted external extension token surfaces it immediately BEFORE first connect.
     let mut mac_perms = ExtensionPermissions::minimal(ExtensionId::new("mac-ws")?);
@@ -2145,6 +2201,7 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
     ));
 
     // 3. Handshake persists self-description + interface; filters and `control.list` reflect it.
+    let ws_iface = proto::InterfaceContract::parse("workspace@1.0")?;
     let reg = ExtensionRegistration::new(proto::event::Source::new(
         SourceId::new("ext:mac-ws")?,
         "extension",
@@ -2153,7 +2210,7 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
     .with_version("0.2.0")
     .with_platform("macos-aarch64")
     .with_control_services([proto::ControlServiceSpec::new("mac-ws-exec")
-        .with_interface("workspace")
+        .with_interface(ws_iface.clone())
         .with_description("Remote Mac workspace")]);
     let (sess, mut rx, _) = gw.connect_extension(&created.token, reg).await?;
     let _ = rx.recv().await;
@@ -2163,7 +2220,7 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
         .into_iter()
         .find(|s| s.namespace == "mac-ws-exec")
         .ok_or("expected mac-ws-exec control service")?;
-    assert_eq!(work_svc.interface.as_deref(), Some("workspace"));
+    assert_eq!(work_svc.interface, Some(ws_iface.clone()));
 
     let filtered = control_on(
         gw,
@@ -2180,7 +2237,7 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
     assert_eq!(ws_list[0].version.as_deref(), Some("0.2.0"));
     assert_eq!(ws_list[0].platform.as_deref(), Some("macos-aarch64"));
     assert_eq!(ws_list[0].control_namespaces, vec!["mac-ws-exec"]);
-    assert_eq!(ws_list[0].interfaces, vec!["workspace"]);
+    assert_eq!(ws_list[0].interfaces, vec![ws_iface.clone()]);
     assert!(ws_list[0].connected && ws_list[0].last_seen_at.is_some());
 
     let no_match = control_on(gw, "tok-op", "ext.list", json!({ "interface": "browser" })).await;
@@ -2196,6 +2253,15 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
 
     // 4. Disconnect retains offline peer metadata in RAM & StateStore.
     sess.disconnect();
+    verify_offline_peer_redaction_and_gc(&h, &created.summary.id, &ws_iface).await
+}
+
+async fn verify_offline_peer_redaction_and_gc(
+    h: &TestHarness,
+    mac_token_id: &str,
+    ws_iface: &proto::InterfaceContract,
+) -> TestResult {
+    let gw = h.kernel.gateway();
     let offline_detail: proto::ExtensionDetail = serde_json::from_value(
         control_on(gw, "tok-op", "ext.get", json!({ "id": "mac-ws" }))
             .await
@@ -2203,14 +2269,9 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
             .clone(),
     )?;
     assert!(!offline_detail.summary.connected && offline_detail.summary.epoch.is_none());
-    assert_eq!(offline_detail.summary.interfaces, vec!["workspace"]);
+    assert_eq!(offline_detail.summary.interfaces, vec![ws_iface.clone()]);
     assert!(offline_detail.manifest.is_none() && offline_detail.installed_at_ms.is_none());
 
-    verify_supervisor_redaction_and_gc(&h, &created.summary.id).await
-}
-
-async fn verify_supervisor_redaction_and_gc(h: &TestHarness, mac_token_id: &str) -> TestResult {
-    let gw = h.kernel.gateway();
     // 5. With supervisor attached: extension caller can read `ext.list`/`ext.get` with `stderr_tail`
     //    redacted, cannot mutate, and supervision ops on External return explicit invalid_argument.
     let stub: Arc<dyn kernel::gateway::ExtensionSupervisor> = Arc::new(StubSupervisor {

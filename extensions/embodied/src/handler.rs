@@ -792,20 +792,30 @@ impl EmbodiedManager {
             .unwrap_or(EMBODIED_CONTROL_NAMESPACE);
         match control_access_tier(action) {
             ControlAccessTier::ReadOnly | ControlAccessTier::SafetyTighten => match ctx.actor() {
-                Some(Actor::Control { .. } | Actor::Extension { .. }) | None => {}
+                Some(Actor::Control { .. } | Actor::Extension { .. }) => {}
                 Some(other) => {
                     return Err(EmbodiedError::Unauthorized(format!(
                         "control action '{ns_label}.{action}' requires Control or Extension actor (got {})",
                         other.label()
                     )));
                 }
+                None => {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "control action '{ns_label}.{action}' requires an authenticated Control or Extension actor"
+                    )));
+                }
             },
             ControlAccessTier::OperatorOnly => match ctx.actor() {
-                Some(Actor::Control { .. }) | None => {}
+                Some(Actor::Control { .. }) => {}
                 Some(other) => {
                     return Err(EmbodiedError::Unauthorized(format!(
                         "operator control action '{ns_label}.{action}' requires operator Control actor (got {})",
                         other.label()
+                    )));
+                }
+                None => {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "operator control action '{ns_label}.{action}' requires an authenticated operator Control actor"
                     )));
                 }
             },

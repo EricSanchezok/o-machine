@@ -23,7 +23,10 @@ mod bundle_io {
     use flate2::Compression;
     use flate2::read::GzDecoder;
     use flate2::write::GzEncoder;
-    use proto::{EXTENSION_MANIFEST_FILE, ExtensionManifest, current_platform_target};
+    use proto::{
+        BUNDLE_SIGNATURE_FILE, BundleSignature, EXTENSION_MANIFEST_FILE, ExtensionManifest,
+        current_platform_target,
+    };
     use sha2::{Digest as _, Sha256};
 
     use crate::error::{HostError, Result};
@@ -438,6 +441,123 @@ mod bundle_io {
         Ok(clean)
     }
 
+    /// Summary statistics produced by [`snapshot_dir_cow_or_copy`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SnapshotCopyStats {
+        /// Total logical bytes snapshotted across all regular files.
+        pub total_bytes: u64,
+        /// Number of regular files snapshotted.
+        pub files_copied: usize,
+        /// `true` when at least one file used OS copy-on-write reflink (`clonefile` / `FICLONE`).
+        pub cow_used: bool,
+        /// Number of bytes written via non-CoW regular copy fallback.
+        pub non_cow_bytes: u64,
+    }
+
+    /// Reads an optional embedded `SIGNATURE.json` from an extracted bundle directory.
+    pub fn read_bundle_signature_from_dir(bundle_dir: &Path) -> Result<Option<BundleSignature>> {
+        let path = bundle_dir.join(BUNDLE_SIGNATURE_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)?;
+        let sig: BundleSignature = serde_json::from_str(&raw).map_err(|err| {
+            HostError::Serialization(format!("invalid {BUNDLE_SIGNATURE_FILE}: {err}"))
+        })?;
+        Ok(Some(sig))
+    }
+
+    /// Reads an optional embedded `SIGNATURE.json` directly from a `.tar.gz` bundle archive.
+    pub fn read_bundle_signature_from_tar_gz(
+        archive_bytes: &[u8],
+    ) -> Result<Option<BundleSignature>> {
+        match extract_file_from_tar_gz(archive_bytes, BUNDLE_SIGNATURE_FILE, MAX_MANIFEST_BYTES) {
+            Ok(bytes) => {
+                let sig: BundleSignature = serde_json::from_slice(&bytes).map_err(|err| {
+                    HostError::Serialization(format!("invalid {BUNDLE_SIGNATURE_FILE}: {err}"))
+                })?;
+                Ok(Some(sig))
+            }
+            Err(HostError::Serialization(msg)) if msg.contains("not found") => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Recursively snapshots directory `src` into a fresh `0700` directory `dst` using OS
+    /// copy-on-write reflinks (`clonefile` on macOS APFS, `FICLONE` on Linux Btrfs/XFS via
+    /// `reflink-copy`) whenever supported, falling back to regular `fs::copy` + `sync_all` when
+    /// the filesystem lacks `CoW` support.
+    ///
+    /// Non-CoW fallback enforces `max_non_cow_bytes` strictly so snapshotting a large `data/`
+    /// directory on a non-CoW filesystem fails closed before exhausting host disk space.
+    // Source: reflink-copy (`clonefile` / `FICLONE`) — https://docs.rs/reflink-copy/
+    // Derived: zero-`unsafe` per-file CoW reflink with bounded non-CoW copy+fsync fallback.
+    pub fn snapshot_dir_cow_or_copy(
+        src: &Path,
+        dst: &Path,
+        max_non_cow_bytes: u64,
+    ) -> Result<SnapshotCopyStats> {
+        ensure_secure_dir(dst)?;
+        let mut stats = SnapshotCopyStats {
+            total_bytes: 0,
+            files_copied: 0,
+            cow_used: false,
+            non_cow_bytes: 0,
+        };
+        if !src.exists() {
+            return Ok(stats);
+        }
+        snapshot_dir_recursive(src, dst, max_non_cow_bytes, &mut stats)?;
+        Ok(stats)
+    }
+
+    fn snapshot_dir_recursive(
+        src: &Path,
+        dst: &Path,
+        max_non_cow_bytes: u64,
+        stats: &mut SnapshotCopyStats,
+    ) -> Result<()> {
+        let mut entries: Vec<fs::DirEntry> =
+            fs::read_dir(src)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if file_type.is_symlink() {
+                return Err(HostError::Serialization(format!(
+                    "refusing to snapshot symlink '{}' inside extension data directory",
+                    src_path.display()
+                )));
+            }
+            if file_type.is_dir() {
+                ensure_secure_dir(&dst_path)?;
+                snapshot_dir_recursive(&src_path, &dst_path, max_non_cow_bytes, stats)?;
+            } else if file_type.is_file() {
+                let file_len = entry.metadata()?.len();
+                stats.total_bytes = stats.total_bytes.saturating_add(file_len);
+                stats.files_copied += 1;
+                if reflink_copy::reflink(&src_path, &dst_path).is_ok() {
+                    stats.cow_used = true;
+                } else {
+                    stats.non_cow_bytes = stats.non_cow_bytes.saturating_add(file_len);
+                    if stats.non_cow_bytes > max_non_cow_bytes {
+                        let _ = fs::remove_dir_all(dst);
+                        return Err(HostError::Serialization(format!(
+                            "extension data snapshot exceeds non-CoW limit ({} bytes > {max_non_cow_bytes} bytes); raise OMACHINE_EXT_MAX_SNAPSHOT_MB or pass --skip-data-snapshot",
+                            stats.non_cow_bytes
+                        )));
+                    }
+                    fs::copy(&src_path, &dst_path)?;
+                    let dst_file = File::open(&dst_path)?;
+                    dst_file.sync_all()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn set_executable_0700(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
@@ -448,12 +568,13 @@ mod bundle_io {
 
 #[cfg(feature = "bundle")]
 pub use bundle_io::{
-    BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz,
+    BundleLimits, MAX_MANIFEST_BYTES, SnapshotCopyStats, extract_extension_bundle_tar_gz,
     extract_extension_bundle_tar_gz_reader, extract_file_from_tar_gz,
     load_extension_manifest_from_dir, load_extension_manifest_from_file,
     load_extension_manifest_with_sha256_from_dir, load_extension_manifest_with_sha256_from_file,
-    pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_with_sha256_from_tar_gz,
-    sha256_hex,
+    pack_extension_bundle_tar_gz, parse_extension_manifest, read_bundle_signature_from_dir,
+    read_bundle_signature_from_tar_gz, read_manifest_with_sha256_from_tar_gz, sha256_hex,
+    snapshot_dir_cow_or_copy,
 };
 
 /// Shared environment variable prefix reserved for O-Machine runtime controls (`"OMACHINE_"`).

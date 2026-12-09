@@ -59,7 +59,8 @@ jobs:
       - name: Build release binaries
         run: |
           cargo build --release --locked --workspace --bins
-          # Rebuild the companion `om-memory`, `om-browser`, `om-scheduler`, `om-todo`, `om-realtime`, and `om-embodied` CLIs client-only (zero host runtime bloat).
+          # Rebuild the companion `om-workspace`, `om-memory`, `om-browser`, `om-scheduler`, `om-todo`, `om-realtime`, and `om-embodied` CLIs client-only (zero host runtime bloat).
+          cargo build --release --locked --package om-ext-workspace --no-default-features --features client --bin om-workspace
           cargo build --release --locked --package om-ext-memory --no-default-features --features client --bin om-memory
           cargo build --release --locked --package om-ext-browser --no-default-features --features client --bin om-browser
           cargo build --release --locked --package om-ext-scheduler --no-default-features --features client --bin om-scheduler
@@ -129,16 +130,23 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'v0.1.0-dev' }}
+          OMACHINE_RELEASE_SIGNING_KEY: ${{ secrets.OMACHINE_RELEASE_SIGNING_KEY }}
+          OMACHINE_RELEASE_KEY_ID: ${{ vars.OMACHINE_RELEASE_KEY_ID || 'omachine-release-v1' }}
         run: |
           set -euo pipefail
           mkdir -p release-files
           find staged-artifacts -type f ! -name '*.meta.json' -exec cp {} release-files/ \;
 
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          SIGN_ARGS=()
+          if [ -n "${OMACHINE_RELEASE_SIGNING_KEY:-}" ]; then
+            SIGN_ARGS+=(--key-id "${OMACHINE_RELEASE_KEY_ID}" --signing-key-env OMACHINE_RELEASE_SIGNING_KEY)
+          fi
           node scripts/build-extension-bundle.mjs index \
             --input-dir staged-artifacts \
             --base-url "${BASE_URL}" \
-            --out release-files/registry.json
+            --out release-files/registry.json \
+            "${SIGN_ARGS[@]}"
 
           # Compute SHA256SUMS across the exact flat release-files directory (including registry.json)
           (cd release-files && sha256sum * > SHA256SUMS)

@@ -53,6 +53,15 @@ pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
     }
     cmd.env("HOME", &spec.home_dir);
     cmd.env("TMPDIR", &spec.temp_dir);
+    #[cfg(target_os = "macos")]
+    if !spec.env.contains_key("RUSTUP_HOME")
+        && let Some(host_home) = &spec.host_home
+    {
+        let host_rustup = host_home.join(".rustup");
+        if host_rustup.is_dir() {
+            cmd.env("RUSTUP_HOME", host_rustup);
+        }
+    }
     if let Some(skills_dir) = &spec.skills_dir {
         cmd.env(crate::env::OMACHINE_SKILLS_DIR, skills_dir);
     }
@@ -86,11 +95,17 @@ pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
     })
 }
 
-#[allow(clippy::unnecessary_wraps)] // Linux `build_self_reexec_command` is fallible.
+#[allow(clippy::unnecessary_wraps)] // Linux/macOS command builders are fallible.
 fn build_base_command(spec: &LaunchSpec) -> Result<Command> {
     #[cfg(target_os = "linux")]
     {
         if let Some(cmd) = linux::build_self_reexec_command(spec)? {
+            return Ok(cmd);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(cmd) = macos::build_seatbelt_command(spec)? {
             return Ok(cmd);
         }
     }

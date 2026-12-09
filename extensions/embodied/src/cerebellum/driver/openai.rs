@@ -402,7 +402,7 @@ fn deep_merge_extra(body: &mut Value, extra: &Map<String, Value>) {
 
 fn deep_merge_map(target: &mut Map<String, Value>, extra: &Map<String, Value>, top_level: bool) {
     for (key, val) in extra {
-        if top_level && matches!(key.as_str(), "model" | "messages") {
+        if top_level && matches!(key.as_str(), "model" | "messages" | "stream") {
             continue;
         }
         if let (Some(existing_obj), Some(extra_obj)) = (

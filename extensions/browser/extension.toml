@@ -1,11 +1,15 @@
-schema_version = 1
+schema_version = 2
 
 [extension]
-id = "browser"
+package = "omachine/browser"
 version = "0.1.0"
 name = "Browser Automation"
 description = "Hot-pluggable headless Chromium automation extension with multi-tab scheduling, KV-cache-safe tab awareness, domain-locked encrypted credentials, human handoff, and BlobStore media offload"
-protocol = "om-ext/0-alpha"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["browser@1.0"]
 
 [runtime]
 command = "bin/oms-ext-browser"
@@ -16,5 +20,5 @@ pass_env = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
 [permissions]
 upcalls = ["capability", "hook", "control", "signal"]
 hook_points = ["before_infer"]
-control_provide = ["browser"]
+control_provide = ["$self"]
 syscalls = ["storage"]

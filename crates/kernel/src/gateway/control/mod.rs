@@ -125,7 +125,7 @@ pub(super) async fn dispatch_control_op(
     parent_signal_id: Option<&str>,
 ) -> Result<Value> {
     let policy = &caller.policy;
-    authorize::authorize_control_op(policy, op)?;
+    authorize::authorize_control_op(gw, policy, op)?;
 
     match op {
         "status" | "config.get" | "config.patch" | "model.list" | "capability.list"
@@ -184,32 +184,7 @@ pub(super) async fn dispatch_control_op(
         | "pair.list"
         | "pair.revoke" => auth::dispatch(gw, caller, op, payload).await,
 
-        "ext.list" | "ext.get" | "ext.install" | "ext.remove" | "ext.enable" | "ext.disable"
-        | "ext.reload" | "ext.config.get" | "ext.config.patch" | "ext.config.self"
-        | "ext.config.test" => {
-            let effective_cancel = cancel.child();
-            let session_revoked = policy
-                .extension
-                .as_ref()
-                .and_then(|_| gw.extension_session_revoked(&policy.source_id));
-            if caller.revoked.is_cancelled()
-                || session_revoked
-                    .as_ref()
-                    .is_some_and(CancelToken::is_cancelled)
-            {
-                effective_cancel.cancel();
-                return Err(KernelError::Cancelled);
-            }
-            let ctx = ControlContext::new(policy.to_actor(), effective_cancel.clone());
-            run_with_linked_cancel(
-                &effective_cancel,
-                &caller.revoked,
-                session_revoked.as_ref(),
-                None,
-                ext::dispatch(gw, policy, op, payload, ctx),
-            )
-            .await
-        }
+        op if op.starts_with("ext.") => dispatch_ext_op(gw, caller, cancel, op, payload).await,
 
         other => {
             dispatch_control_service_op(
@@ -224,6 +199,38 @@ pub(super) async fn dispatch_control_op(
             .await
         }
     }
+}
+
+async fn dispatch_ext_op(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    cancel: &CancelToken,
+    op: &str,
+    payload: Value,
+) -> Result<Value> {
+    let policy = &caller.policy;
+    let effective_cancel = cancel.child();
+    let session_revoked = policy
+        .extension
+        .as_ref()
+        .and_then(|_| gw.extension_session_revoked(&policy.source_id));
+    if caller.revoked.is_cancelled()
+        || session_revoked
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    {
+        effective_cancel.cancel();
+        return Err(KernelError::Cancelled);
+    }
+    let ctx = ControlContext::new(policy.to_actor(), effective_cancel.clone());
+    run_with_linked_cancel(
+        &effective_cancel,
+        &caller.revoked,
+        session_revoked.as_ref(),
+        None,
+        ext::dispatch(gw, policy, op, payload, ctx),
+    )
+    .await
 }
 
 async fn dispatch_control_service_op(

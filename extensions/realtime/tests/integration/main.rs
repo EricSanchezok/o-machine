@@ -420,8 +420,9 @@ impl RealtimeGatewayHarness {
     ) -> Result<Self, Box<dyn Error>> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
-        let ext_perms = manifest.to_permissions();
-        let ext_source = manifest.extension.id.source_id();
+        let ext_id = manifest.default_extension_id()?;
+        let ext_perms = manifest.bind_permissions(&ext_id)?;
+        let ext_source = ext_id.source_id();
 
         let bundle = StorageBundle::in_memory();
         let kernel = Arc::new(Kernel::with_clock(
@@ -463,6 +464,7 @@ impl RealtimeGatewayHarness {
             hook_points: std::collections::BTreeSet::new(),
             control_provide: std::collections::BTreeSet::new(),
             control_call: std::collections::BTreeSet::from(["realtime.*".to_owned()]),
+            control_call_interfaces: std::collections::BTreeSet::new(),
             signal_emit: std::collections::BTreeSet::new(),
             inference_models: std::collections::BTreeSet::new(),
         };
