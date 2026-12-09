@@ -1,7 +1,7 @@
 # Extension Ecosystem Foundation: Core ABI Evolution, Versioned Contracts, Dependency Supervision, Two-Layer Identity, Supply Chain Trust, and 4-in-1 Atomic Rollback
 
 Artifact-Version: 1
-Status: Approved
+Status: Implemented
 
 ## Intent
 
@@ -20,7 +20,7 @@ Non-goals:
 ## Contract
 
 1. **Pure Protocol Contracts (`crates/proto`, `crates/host`)**:
-   - `PackageId` (`<publisher>/<name>`, `OFFICIAL_PUBLISHER = "omachine"`), `SemVer`, `ContractVersion`, `InterfaceContract`, `SignalContract`, `ContractId`, `InterfaceFilter`, `ExtensionFeature`, `ExtensionContractsSection`, `PermissionDiff`, `ExtensionDependencyGraph`, `ExtensionDependencyGraphView`, `ExtensionTrustPolicy`, `TrustedKeyRole`, `TrustedKeyRecord`, `ExtensionTrustStore`, `BundleSignature`, `ExtensionLockfile`, `LockedExtensionEntry`, and `ExtensionRollbackResult`.
+   - `PackageId` (`<publisher>/<name>`, `OFFICIAL_PUBLISHER = "omachine"`), `SemVer`, `ContractVersion`, `InterfaceContract`, `SignalContract`, `ContractId`, `InterfaceFilter`, `SignalContractFilter`, `ExtensionFeature`, `ExtensionContractsSection`, `PermissionDiff`, `ExtensionDependencyGraph`, `ExtensionDependencyGraphView`, `ExtensionTrustPolicy`, `TrustedKeyRole`, `TrustedKeyRecord`, `ExtensionTrustStore`, `BundleSignature`, `ExtensionLockfile`, `LockedExtensionEntry`, and `ExtensionRollbackResult`.
    - `EXTENSION_PROTOCOL_VERSION = "om-ext/1"`, `EXTENSION_API_LEVEL = 1`, `MIN_SUPPORTED_EXTENSION_API_LEVEL = 1`, `EXTENSION_MANIFEST_SCHEMA_VERSION = 2`, `REGISTRY_SCHEMA_VERSION = 2`, `EXTENSION_LOCKFILE_SCHEMA_VERSION = 1`.
    - `ExtensionMetaSection` and `RegistryExtensionEntry` carry `package: PackageId` and `api_level: u32` (removing legacy `id`). `extension.toml` `[permissions].{control_provide, signal_emit}` and `[config].test_action` accept only `"$self"` / `"$self-<suffix>"` templates resolved by `resolve_self_namespace_template(template, instance_id)`.
    - `ControlServiceSpec.interface: Option<InterfaceContract>` and `SignalSpec.contract: Option<SignalContract>`; compatibility law is `provider.major == req.major && provider.minor >= req.minor`.
@@ -57,4 +57,9 @@ Non-goals:
 
 ## Evidence
 
-Pending until implementation.
+- Pure contracts, SemVer strict total order, `$self` templates, `PermissionDiff`, `ExtensionDependencyGraph`, Ed25519 trust ring & watermarks, and lockfile validation: [crates/proto/tests/unit/ecosystem.rs](../../crates/proto/tests/unit/ecosystem.rs), [crates/proto/tests/unit/extension.rs](../../crates/proto/tests/unit/extension.rs).
+- Safe CoW (`reflink-copy`) / recursive copy snapshot engine and embedded bundle signature inspection: [crates/host/tests/unit/extension.rs](../../crates/host/tests/unit/extension.rs).
+- `WS /v1/extension` `api_level` window + forward-compatible `features` handshake negotiation, `control_call_interfaces` dynamic ACL enforcement, and `signal.list` `SignalContractFilter` filtering: [crates/kernel/tests/integration/extension_ecosystem.rs](../../crates/kernel/tests/integration/extension_ecosystem.rs).
+- Live `ServerDaemon` DAG `NeedsDependencies` wakeup, runtime fault isolation, reverse-dep guards, cycle rejection, `--as` multi-instance & diamond major-version coexistence, `ExtensionTrustPolicy::Enforced` + Ed25519 verification + `PermissionDiff`/hijack/downgrade gates, and 4-in-1 cold-state auto-rollback / manual `ext.rollback` / crash recovery: [apps/server/tests/integration/extension_ecosystem.rs](../../apps/server/tests/integration/extension_ecosystem.rs), [apps/server/tests/integration/remote_install.rs](../../apps/server/tests/integration/remote_install.rs).
+- Cross-language Node.js (`scripts/build-extension-bundle.mjs` `keygen`/`pack`/`index`) ↔ Rust Ed25519 signature verification, transitive registry dependency install, `--as` + `OMACHINE_EXT_ID` dispatch, `om ext tree`, `om ext rollback`, and `om ext lock export`/`sync --prune`: [apps/cli/tests/integration/ecosystem_cli.rs](../../apps/cli/tests/integration/ecosystem_cli.rs), [apps/cli/tests/integration/ext_cli.rs](../../apps/cli/tests/integration/ext_cli.rs).
+- Permanent CI anti-drift gate (Rule #9 verifying Manifest v2, `"$self"` templates across all `extensions/**/extension.toml`, and `crates/proto` ↔ `scripts/build-extension-bundle.mjs` constant parity): [scripts/verify-rust-hygiene.mjs](../../scripts/verify-rust-hygiene.mjs).
