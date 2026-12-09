@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Homie",
+  "version": "0.1.0",
+  "identifier": "dev.omachine.homie",
+  "build": {
+    "beforeDevCommand": "pnpm --dir ../web dev",
+    "beforeBuildCommand": "pnpm --dir ../web build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../web/dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "pet",
+        "title": "Homie",
+        "url": "index.html",
+        "width": 240,
+        "height": 260,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": true
+      },
+      {
+        "label": "panel",
+        "title": "Homie",
+        "url": "index.html",
+        "width": 440,
+        "height": 620,
+        "minWidth": 380,
+        "minHeight": 480,
+        "resizable": true,
+        "decorations": true,
+        "transparent": true,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}
