@@ -11,11 +11,11 @@ use std::error::Error as StdError;
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gateway::protocol::is_loopback_endpoint;
-use gateway::{GatewayError, Result, is_secure_or_loopback_endpoint};
+use gateway::{GatewayError, Result};
 use proto::extension::trust::{
     RegistryEnvelopeClaim, verify_trusted_cli_signature, verify_trusted_registry_envelope,
 };
@@ -389,12 +389,12 @@ impl RegistryClient {
     }
 
     async fn fetch_http_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
-        if !self.allow_insecure_http && !is_secure_or_loopback_endpoint(url) {
+        if !self.allow_insecure_http && !is_secure_or_loopback_download_url(url) {
             return Err(GatewayError::InsecureEndpoint(format!(
                 "refusing plaintext HTTP registry/artifact URL '{url}' (HTTPS required)"
             )));
         }
-        let client = if is_loopback_endpoint(url) {
+        let client = if is_loopback_download_url(url) {
             &self.loopback_client
         } else {
             &self.remote_client
@@ -490,7 +490,7 @@ fn build_redirect_policy(allow_insecure_http: bool) -> reqwest::redirect::Policy
                 "refusing redirect to non-HTTP(S) URL '{target}'"
             )));
         }
-        if !allow_insecure_http && !is_secure_or_loopback_endpoint(&target) {
+        if !allow_insecure_http && !is_secure_or_loopback_download_url(&target) {
             return attempt.error(InsecureRedirectError(format!(
                 "refusing insecure redirect to plaintext HTTP URL '{target}' (HTTPS required)"
             )));
@@ -516,6 +516,45 @@ fn map_registry_reqwest_err(url: &str, err: &reqwest::Error) -> GatewayError {
 fn is_http_url(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// Returns `true` when `raw` is a valid HTTP(S) download URL targeting a local loopback interface
+/// (supporting query strings such as `?sig=...` used by signed artifact redirects).
+fn is_loopback_download_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.")
+        }
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6).to_canonical().is_loopback(),
+        None => false,
+    }
+}
+
+/// Returns `true` when `raw` is a valid HTTP(S) download/redirect URL (including presigned URLs
+/// with query strings such as GitHub Release `release-assets.githubusercontent.com?...`) using
+/// encrypted `https://` OR targeting a local loopback interface. Rejects embedded credentials.
+fn is_secure_or_loopback_download_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_download_url(raw),
+        _ => false,
+    }
 }
 
 fn read_local_source_bytes(raw: &str, max_bytes: u64) -> Result<Vec<u8>> {
@@ -600,7 +639,7 @@ fn resolve_relative_artifact_urls(
                     )));
                 }
                 let resolved_str = resolved.to_string();
-                if !allow_insecure_http && !is_secure_or_loopback_endpoint(&resolved_str) {
+                if !allow_insecure_http && !is_secure_or_loopback_download_url(&resolved_str) {
                     return Err(GatewayError::InsecureEndpoint(format!(
                         "remote registry artifact URL '{resolved_str}' uses plaintext HTTP (HTTPS required)"
                     )));
