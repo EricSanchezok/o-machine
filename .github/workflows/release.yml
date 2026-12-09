@@ -34,7 +34,7 @@ jobs:
             archive_ext: tar.gz
             exe_ext: ""
           - platform: macos-aarch64
-            runner: macos-14
+            runner: macos-15
             archive_ext: tar.gz
             exe_ext: ""
           - platform: windows-x86_64
@@ -176,9 +176,9 @@ jobs:
           fi
 
   publish-containers:
-    name: Build & Push Multi-Arch Containers (${{ matrix.name }}${{ matrix.tag_suffix }})
+    name: Build Native Container (${{ matrix.name }}${{ matrix.tag_suffix }} · ${{ matrix.arch }})
     needs: build-artifacts
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -190,18 +190,58 @@ jobs:
             dockerfile: deploy/Dockerfile.oms
             target: runtime
             tag_suffix: ""
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+          - name: o-machine-server
+            dockerfile: deploy/Dockerfile.oms
+            target: runtime
+            tag_suffix: ""
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
             target: runtime
             tag_suffix: ""
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+          - name: o-machine-workspace
+            dockerfile: deploy/Dockerfile.workspace
+            target: runtime
+            tag_suffix: ""
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
             target: slim
             tag_suffix: "-slim"
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+          - name: o-machine-workspace
+            dockerfile: deploy/Dockerfile.workspace
+            target: slim
+            tag_suffix: "-slim"
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
           - name: o-machine-browser
             dockerfile: deploy/Dockerfile.browser
             target: runtime
             tag_suffix: ""
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+          - name: o-machine-browser
+            dockerfile: deploy/Dockerfile.browser
+            target: runtime
+            tag_suffix: ""
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -212,24 +252,12 @@ jobs:
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${OWNER_LOWER}/${{ matrix.name }}"
-          SUFFIX="${{ matrix.tag_suffix }}"
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
             echo "push=true" >> "$GITHUB_OUTPUT"
-            if [[ -n "${SUFFIX}" ]]; then
-              ALIAS="${SUFFIX#-}"
-              echo "tags=${IMAGE}:${VER}${SUFFIX},${IMAGE}:${ALIAS}" >> "$GITHUB_OUTPUT"
-            else
-              echo "tags=${IMAGE}:${VER},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            fi
           else
             echo "push=false" >> "$GITHUB_OUTPUT"
-            echo "tags=${IMAGE}:dev${SUFFIX}" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -242,14 +270,85 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-arch OCI image
+      - name: Build native OCI image (push by digest on tags)
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ steps.meta.outputs.push == 'true' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha,scope=${{ matrix.name }}${{ matrix.tag_suffix }}
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          outputs: ${{ steps.meta.outputs.push == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.meta.outputs.image) || '' }}
+          cache-from: type=gha,scope=${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
+
+      - name: Export image digest for multi-arch manifest merge
+        if: steps.meta.outputs.push == 'true'
+        shell: bash
+        run: |
+          mkdir -p "digests/${{ matrix.name }}${{ matrix.tag_suffix }}"
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.name }}${{ matrix.tag_suffix }}/${{ matrix.arch }}"
+
+      - name: Upload digest artifact
+        if: steps.meta.outputs.push == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
+
+  merge-containers:
+    name: Merge Multi-Arch Container Manifests
+    needs: publish-containers
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          VER="${GITHUB_REF_NAME#v}"
+
+          merge_image() {
+            local name="$1"
+            local suffix="$2"
+            local alias_tag="$3"
+            local image="ghcr.io/${OWNER_LOWER}/${name}"
+            local amd64_digest arm64_digest
+            amd64_digest="$(tr -d '[:space:]' < "digests/${name}${suffix}/amd64")"
+            arm64_digest="$(tr -d '[:space:]' < "digests/${name}${suffix}/arm64")"
+            docker buildx imagetools create \
+              -t "${image}:${VER}${suffix}" \
+              -t "${image}:${alias_tag}" \
+              "${image}@${amd64_digest}" \
+              "${image}@${arm64_digest}"
+            docker buildx imagetools inspect "${image}:${VER}${suffix}"
+          }
+
+          merge_image o-machine-server "" latest
+          merge_image o-machine-workspace "" latest
+          merge_image o-machine-workspace "-slim" slim
+          merge_image o-machine-browser "" latest
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}${{ matrix.tag_suffix }}
