@@ -7,7 +7,7 @@
 pub mod ui;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use host::theme::{ColorMode, print_json, terminal_width};
+use host::theme::{ColorMode, print_json, terminal_width, warning_badge};
 use proto::BotId;
 use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::wire::SignalServerFrame;
@@ -173,7 +173,7 @@ pub struct MarkArgs {
     #[arg(long = "ref")]
     pub refs: Vec<String>,
     /// Explicitly clear existing artifact references on this item.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "refs")]
     pub clear_refs: bool,
     /// Optional optimistic concurrency revision guard.
     #[arg(long)]
@@ -519,6 +519,11 @@ async fn run_mark(
     color: ColorMode,
 ) -> Result<()> {
     let bot_id = parse_bot_id(&args.bot_id)?;
+    if args.clear_refs && !args.refs.is_empty() {
+        return Err(TodoError::InvalidArgument(
+            "cannot combine --clear-refs with --ref".to_owned(),
+        ));
+    }
     let refs = if args.clear_refs {
         Some(Vec::new())
     } else if args.refs.is_empty() {
@@ -571,6 +576,12 @@ async fn run_watch(
                 match frame {
                     Some(Ok(SignalServerFrame::Signal { signal: Signal::Custom(custom), .. })) => {
                         render_watch_frame(&custom.name, custom.ts_ms, &custom.payload, target_bot.as_ref(), json_mode, color)?;
+                    }
+                    Some(Ok(SignalServerFrame::Lagged { channel, skipped })) if !json_mode => {
+                        eprintln!(
+                            "{} lagged on signal channel '{channel}' (skipped {skipped} events)",
+                            warning_badge("LAGGED", color)
+                        );
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => return Err(map_gw_err(err)),
@@ -733,7 +744,25 @@ fn parse_bot_id(raw: &str) -> Result<BotId> {
         .map_err(|err| TodoError::InvalidArgument(format!("invalid bot_id '{raw}': {err}")))
 }
 
-#[allow(clippy::needless_pass_by_value)]
 fn map_gw_err(err: sdk::GatewayError) -> TodoError {
-    TodoError::Transport(err.to_string())
+    match err {
+        sdk::GatewayError::Control { code, message, .. } => match code.as_str() {
+            "conflict" => TodoError::Conflict(message),
+            "not_found" => TodoError::NotFound(message),
+            "invalid_argument" => TodoError::InvalidArgument(message),
+            "unauthorized" | "forbidden" => TodoError::Unauthorized(message),
+            "storage_error" => TodoError::Storage(message),
+            "control_failed" if message.contains("revision conflict") => {
+                TodoError::Conflict(message)
+            }
+            "control_failed" if message.contains("storage error") => TodoError::Storage(message),
+            _ => TodoError::Transport(format!("{code}: {message}")),
+        },
+        sdk::GatewayError::Unauthorized(msg) | sdk::GatewayError::Forbidden(msg) => {
+            TodoError::Unauthorized(msg)
+        }
+        sdk::GatewayError::InvalidArgument(msg) => TodoError::InvalidArgument(msg),
+        sdk::GatewayError::NotFound(msg) => TodoError::NotFound(msg),
+        other => TodoError::Transport(other.to_string()),
+    }
 }

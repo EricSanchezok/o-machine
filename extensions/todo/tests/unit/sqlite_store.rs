@@ -122,7 +122,7 @@ async fn sqlite_store_crud_cas_filters_and_archival_roundtrip() -> TestResult {
         Some(prev.archive_id.clone())
     );
 
-    // 4. Transition Active -> Paused preserves revision and updates state + updated_by.
+    // 4. Transition Active -> Paused advances monotonic revision and updates state + updated_by.
     let paused = store
         .transition_live_state(
             &bot_a,
@@ -134,13 +134,13 @@ async fn sqlite_store_crud_cas_filters_and_archival_roundtrip() -> TestResult {
         .await?
         .ok_or("expected paused list")?;
     assert_eq!(paused.state, TodoListState::Paused);
-    assert_eq!(paused.revision, 3);
+    assert_eq!(paused.revision, 4);
     assert_eq!(paused.updated_by, "system:lifecycle");
 
-    // 5. Archiving respects CAS and clears live list; next list starts at rev=4 (monotonic!).
+    // 5. Archiving respects CAS and clears live list; next list starts at rev=5 (monotonic!).
     assert_eq!(
         store
-            .archive_and_delete_live(&bot_a, ArchiveReason::Cleared, "bot:bot-a", Some(2), 5000)
+            .archive_and_delete_live(&bot_a, ArchiveReason::Cleared, "bot:bot-a", Some(3), 5000)
             .await
             .err()
             .ok_or("expected CAS conflict on archive")?
@@ -148,9 +148,9 @@ async fn sqlite_store_crud_cas_filters_and_archival_roundtrip() -> TestResult {
         "conflict"
     );
     let cleared = store
-        .archive_and_delete_live(&bot_a, ArchiveReason::Cleared, "bot:bot-a", Some(3), 5000)
+        .archive_and_delete_live(&bot_a, ArchiveReason::Cleared, "bot:bot-a", Some(4), 5000)
         .await?;
-    assert!(cleared.archived.is_some());
+    assert!(cleared.is_some());
     assert!(store.get_live(&bot_a).await?.is_none());
 
     let saved4 = store
@@ -160,7 +160,7 @@ async fn sqlite_store_crud_cas_filters_and_archival_roundtrip() -> TestResult {
             6000,
         )
         .await?;
-    assert_eq!(saved4.list.revision, 4);
+    assert_eq!(saved4.list.revision, 5);
 
     // 6. Multi-bot batch `bot_ids`, `has_blocked`, pagination, counts, and pruning.
     store
@@ -248,7 +248,7 @@ async fn sqlite_store_crud_cas_filters_and_archival_roundtrip() -> TestResult {
             9000,
         )
         .await?;
-    assert_eq!(saved5.list.revision, 5);
+    assert_eq!(saved5.list.revision, 6);
     reopened.close().await?;
     Ok(())
 }

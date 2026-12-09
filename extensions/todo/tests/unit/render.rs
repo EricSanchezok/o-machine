@@ -126,12 +126,30 @@ fn before_infer_budget_preserves_unfinished_steps_and_cjk_boundaries() -> TestRe
     assert!(block.starts_with("<todo_list "));
     assert!(block.ends_with("</todo_list>"));
     assert!(block.contains("正在执行的核心中文步骤"));
+
+    // Tier-3 ultra-tight budget must still prioritize unfinished items over finished items.
+    list.items[0].title = "Completed preamble with long title".repeat(4);
+    list.items[1].title = "Second completed step with long title".repeat(4);
+    list.items[2].title = "ACTIVE_FOCUS_STEP".to_owned();
+    let tier3 =
+        render_before_infer_block(&list, 220, "ext_todo_todo__update", "ext_todo_todo__set")
+            .ok_or("expected tier-3 block")?;
+    assert!(tier3.len() <= 220);
+    assert!(tier3.contains("ACTIVE_FOCUS_STEP"));
+    assert!(tier3.ends_with("</todo_list>"));
+
+    // Budget smaller than XML + truncation overhead returns None cleanly.
+    assert!(
+        render_before_infer_block(&list, 60, "ext_todo_todo__update", "ext_todo_todo__set")
+            .is_none()
+    );
     Ok(())
 }
 
 #[test]
-fn markdown_export_renders_live_and_archived_sections() -> TestResult {
-    let live = sample_list(TodoListState::Active)?;
+fn markdown_export_renders_live_and_archived_sections_without_xml_escaping() -> TestResult {
+    let mut live = sample_list(TodoListState::Active)?;
+    live.items[0].title = "Inspect <todo_list> tag formatting".to_owned();
     let archive = TodoArchiveRecord {
         archive_id: "tda_0123456789abcdef".to_owned(),
         bot_id: live.bot_id.clone(),
@@ -150,5 +168,7 @@ fn markdown_export_renders_live_and_archived_sections() -> TestResult {
     assert!(md.contains("## Archived History"));
     assert!(md.contains("tda_0123456789abcdef"));
     assert!(md.contains("2023-11-14T22:13:30Z"));
+    assert!(md.contains("Inspect <todo_list> tag formatting"));
+    assert!(!md.contains("&lt;todo_list>"));
     Ok(())
 }

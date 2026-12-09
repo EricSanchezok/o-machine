@@ -14,11 +14,6 @@ use crate::contract::{Result, TodoError};
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 const MIGRATION_0001_INITIAL: &str = r"
-CREATE TABLE IF NOT EXISTS todo_meta (
-    key   TEXT PRIMARY KEY NOT NULL,
-    value TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS bot_revisions (
     bot_id        TEXT PRIMARY KEY NOT NULL,
     last_revision INTEGER NOT NULL

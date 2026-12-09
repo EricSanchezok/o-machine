@@ -45,13 +45,6 @@ pub struct StoreDiagnostics {
     pub db_size_bytes: u64,
 }
 
-/// Outcome of atomically archiving and removing a Bot's live todo list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchiveLiveOutcome {
-    /// Archived record written to `todo_history`, or `None` if no live list existed.
-    pub archived: Option<TodoArchiveRecord>,
-}
-
 /// Outcome of atomically saving a newly created/replaced list while archiving any predecessor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplaceLiveOutcome {
@@ -85,8 +78,9 @@ pub trait TodoStore: Send + Sync {
     async fn update_live(&self, list: TodoList, expected_revision: Option<u64>)
     -> Result<TodoList>;
 
-    /// Transitions a live list's `state` (e.g. `Active -> Paused`) without bumping `revision` or
-    /// mutating items, returning the updated list if the transition applied.
+    /// Transitions a live list's `state` (e.g. `Active -> Paused`) without mutating items,
+    /// advancing per-Bot `revision` monotonically so signal subscribers deduplicating on
+    /// `revision` never drop state transitions. Returns the updated list if the transition applied.
     async fn transition_live_state(
         &self,
         bot_id: &BotId,
@@ -105,7 +99,7 @@ pub trait TodoStore: Send + Sync {
         updated_by: &str,
         expected_revision: Option<u64>,
         now_ms: i64,
-    ) -> Result<ArchiveLiveOutcome>;
+    ) -> Result<Option<TodoArchiveRecord>>;
 
     /// Queries live lists with filtering (`state`, `bot_id`, `bot_ids`, `has_blocked`) and cursor pagination.
     async fn list_live(&self, req: &TodoListRequest) -> Result<TodoListPage>;

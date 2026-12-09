@@ -49,7 +49,7 @@ impl TodoService {
         let (cfg, _) = self.config_snapshot();
         if input.items.len() > cfg.max_items {
             return Err(TodoError::InvalidArgument(format!(
-                "todo list cannot exceed {} items (got {}; adjust max_items if needed)",
+                "todo list cannot exceed {} items (got {}); consolidate related steps or replace the list",
                 cfg.max_items,
                 input.items.len()
             )));
@@ -121,7 +121,7 @@ impl TodoService {
     ) -> Result<TodoSetOutcome> {
         let lock = self.bot_lock(bot_id);
         let guard = lock.lock().await;
-        let outcome = self
+        let archived = self
             .store
             .archive_and_delete_live(
                 bot_id,
@@ -133,8 +133,10 @@ impl TodoService {
             .await?;
         self.cache_remove(bot_id);
         drop(guard);
+        drop(lock);
+        self.evict_bot_lock(bot_id);
 
-        let (archived_revision, archived_id) = if let Some(archive) = outcome.archived {
+        let (archived_revision, archived_id) = if let Some(archive) = archived {
             let rev = archive.revision;
             let id = archive.archive_id.clone();
             self.emit_archived_signal(&archive).await;
@@ -149,13 +151,34 @@ impl TodoService {
     }
 
     /// Updates existing items in place (preserving omitted fields) and optionally inserts or
-    /// appends new items with optional atomic CAS.
+    /// appends new items with optional atomic CAS (Bot capability path).
     pub async fn update_list(
         &self,
         bot_id: &BotId,
         input: TodoUpdateInput,
         updated_by: &str,
         expected_revision: Option<u64>,
+    ) -> Result<TodoList> {
+        let wire_set = self.wire_tool_name(TOOL_SET);
+        self.update_list_inner(
+            bot_id,
+            input,
+            updated_by,
+            expected_revision,
+            &wire_set,
+            false,
+        )
+        .await
+    }
+
+    async fn update_list_inner(
+        &self,
+        bot_id: &BotId,
+        input: TodoUpdateInput,
+        updated_by: &str,
+        expected_revision: Option<u64>,
+        set_action_hint: &str,
+        preserve_paused: bool,
     ) -> Result<TodoList> {
         if input.goal.is_none() && input.updates.is_empty() && input.add.is_empty() {
             return Err(TodoError::InvalidArgument(
@@ -164,7 +187,6 @@ impl TodoService {
         }
 
         let (cfg, _) = self.config_snapshot();
-        let wire_set = self.wire_tool_name(TOOL_SET);
         let now = now_ms();
 
         let lock = self.bot_lock(bot_id);
@@ -172,7 +194,7 @@ impl TodoService {
 
         let mut list = self.store.get_live(bot_id).await?.ok_or_else(|| {
             TodoError::NotFound(format!(
-                "no active todo list exists yet; call `{wire_set}` first to create one"
+                "no active todo list exists yet; call `{set_action_hint}` first to create one"
             ))
         })?;
 
@@ -185,8 +207,18 @@ impl TodoService {
             )));
         }
 
-        let changed_ids = apply_update_input(&mut list, input, cfg.max_items, &wire_set, now)?;
-        list.state = derive_active_state(&list.items);
+        let prior_state = list.state;
+        let changed_ids =
+            apply_update_input(&mut list, input, cfg.max_items, set_action_hint, now)?;
+        let next_state = derive_active_state(&list.items);
+        list.state = if preserve_paused
+            && prior_state == TodoListState::Paused
+            && next_state == TodoListState::Active
+        {
+            TodoListState::Paused
+        } else {
+            next_state
+        };
         list.updated_by = updated_by.to_owned();
         list.updated_at_ms = now;
 
@@ -247,7 +279,14 @@ impl TodoService {
             add: req.add,
         };
         let list = self
-            .update_list(&req.bot_id, input, updated_by, req.expected_revision)
+            .update_list_inner(
+                &req.bot_id,
+                input,
+                updated_by,
+                req.expected_revision,
+                "todo.set",
+                true,
+            )
             .await?;
         Ok(TodoUpdateResponse { list })
     }
@@ -262,7 +301,7 @@ impl TodoService {
         let guard = lock.lock().await;
         let now = now_ms();
 
-        let outcome = self
+        let archived = self
             .store
             .archive_and_delete_live(
                 &req.bot_id,
@@ -274,8 +313,10 @@ impl TodoService {
             .await?;
         self.cache_remove(&req.bot_id);
         drop(guard);
+        drop(lock);
+        self.evict_bot_lock(&req.bot_id);
 
-        let (cleared, archive_id) = if let Some(archive) = outcome.archived {
+        let (cleared, archive_id) = if let Some(archive) = archived {
             let id = archive.archive_id.clone();
             self.emit_archived_signal(&archive).await;
             (true, Some(id))
@@ -322,13 +363,13 @@ fn apply_update_input(
     list: &mut TodoList,
     input: TodoUpdateInput,
     max_items: usize,
-    wire_set: &str,
+    set_action_hint: &str,
     now: i64,
 ) -> Result<Vec<u32>> {
-    validate_patch_targets(&list.items, &input.updates, wire_set)?;
+    validate_patch_targets(&list.items, &input.updates, set_action_hint)?;
     if list.items.len() + input.add.len() > max_items {
         return Err(TodoError::InvalidArgument(format!(
-            "adding {} item(s) to {} existing item(s) exceeds max_items ({max_items})",
+            "adding {} item(s) to {} existing item(s) exceeds the {max_items}-item limit; consolidate related steps or replace the list",
             input.add.len(),
             list.items.len(),
         )));

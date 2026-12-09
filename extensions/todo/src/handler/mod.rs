@@ -128,6 +128,108 @@ impl TodoManager {
     pub fn control_services() -> Vec<ControlServiceSpec> {
         schema::build_control_services()
     }
+
+    /// Dispatches one Control Plane action with explicit allowlist actor enforcement
+    /// (`Actor::Control` or `Actor::Extension` only).
+    pub async fn handle_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        actor: Option<&Actor>,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if namespace != TODO_CONTROL_NAMESPACE {
+            return Err(ExtensionHandlerError::not_found(format!(
+                "unknown control namespace '{namespace}'"
+            )));
+        }
+        let Some(actor @ (Actor::Control { .. } | Actor::Extension { .. })) = actor else {
+            return Err(ExtensionHandlerError::unauthorized(
+                "todo.* Control Plane RPCs require an authenticated control or extension actor",
+            ));
+        };
+        let caller_label = actor.label();
+
+        let res = match action {
+            CONTROL_STATUS => self.service.status().await.and_then(|r| encode_json(&r)),
+            CONTROL_TEST_CONFIG => self
+                .service
+                .test_config(&payload)
+                .await
+                .and_then(|r| encode_json(&r)),
+            CONTROL_LIST => {
+                let req: TodoListRequest =
+                    decode_args(CONTROL_LIST, payload).map_err(into_handler_error)?;
+                self.service
+                    .list_live(&req)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_GET => {
+                let req: TodoGetRequest =
+                    decode_args(CONTROL_GET, payload).map_err(into_handler_error)?;
+                self.service
+                    .get_live(&req)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_SET => {
+                let req: TodoSetRequest =
+                    decode_args(CONTROL_SET, payload).map_err(into_handler_error)?;
+                self.service
+                    .control_set(req, &caller_label)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_UPDATE => {
+                let req: TodoUpdateRequest =
+                    decode_args(CONTROL_UPDATE, payload).map_err(into_handler_error)?;
+                self.service
+                    .control_update(req, &caller_label)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_CLEAR => {
+                let req: TodoClearRequest =
+                    decode_args(CONTROL_CLEAR, payload).map_err(into_handler_error)?;
+                self.service
+                    .clear_live(&req, &caller_label)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_HISTORY_LIST => {
+                let req: TodoHistoryListRequest =
+                    decode_args(CONTROL_HISTORY_LIST, payload).map_err(into_handler_error)?;
+                self.service
+                    .list_history(&req)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_HISTORY_GET => {
+                let req: TodoHistoryGetRequest =
+                    decode_args(CONTROL_HISTORY_GET, payload).map_err(into_handler_error)?;
+                self.service
+                    .get_history(&req)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            CONTROL_EXPORT => {
+                let req: TodoExportRequest =
+                    decode_args(CONTROL_EXPORT, payload).map_err(into_handler_error)?;
+                self.service
+                    .export(&req)
+                    .await
+                    .and_then(|r| encode_json(&r))
+            }
+            _ => {
+                return Err(ExtensionHandlerError::not_found(format!(
+                    "unknown todo control action '{namespace}.{action}'"
+                )));
+            }
+        };
+
+        res.map_err(into_handler_error)
+    }
 }
 
 #[async_trait]
@@ -265,99 +367,8 @@ impl ExtensionHandler for TodoManager {
         payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
-        if namespace != TODO_CONTROL_NAMESPACE {
-            return Err(ExtensionHandlerError::not_found(format!(
-                "unknown control namespace '{namespace}'"
-            )));
-        }
-        if matches!(ctx.actor(), Some(Actor::Bot { .. })) {
-            return Err(ExtensionHandlerError::unauthorized(
-                "specialist Bots cannot invoke todo.* Control Plane RPCs directly",
-            ));
-        }
-        let caller_label = ctx
-            .actor()
-            .map_or_else(|| "control:unknown".to_owned(), Actor::label);
-
-        let res = match action {
-            CONTROL_STATUS => self.service.status().await.and_then(|r| encode_json(&r)),
-            CONTROL_TEST_CONFIG => self
-                .service
-                .test_config(&payload)
-                .await
-                .and_then(|r| encode_json(&r)),
-            CONTROL_LIST => {
-                let req: TodoListRequest =
-                    decode_args(CONTROL_LIST, payload).map_err(into_handler_error)?;
-                self.service
-                    .list_live(&req)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_GET => {
-                let req: TodoGetRequest =
-                    decode_args(CONTROL_GET, payload).map_err(into_handler_error)?;
-                self.service
-                    .get_live(&req)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_SET => {
-                let req: TodoSetRequest =
-                    decode_args(CONTROL_SET, payload).map_err(into_handler_error)?;
-                self.service
-                    .control_set(req, &caller_label)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_UPDATE => {
-                let req: TodoUpdateRequest =
-                    decode_args(CONTROL_UPDATE, payload).map_err(into_handler_error)?;
-                self.service
-                    .control_update(req, &caller_label)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_CLEAR => {
-                let req: TodoClearRequest =
-                    decode_args(CONTROL_CLEAR, payload).map_err(into_handler_error)?;
-                self.service
-                    .clear_live(&req, &caller_label)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_HISTORY_LIST => {
-                let req: TodoHistoryListRequest =
-                    decode_args(CONTROL_HISTORY_LIST, payload).map_err(into_handler_error)?;
-                self.service
-                    .list_history(&req)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_HISTORY_GET => {
-                let req: TodoHistoryGetRequest =
-                    decode_args(CONTROL_HISTORY_GET, payload).map_err(into_handler_error)?;
-                self.service
-                    .get_history(&req)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            CONTROL_EXPORT => {
-                let req: TodoExportRequest =
-                    decode_args(CONTROL_EXPORT, payload).map_err(into_handler_error)?;
-                self.service
-                    .export(&req)
-                    .await
-                    .and_then(|r| encode_json(&r))
-            }
-            _ => {
-                return Err(ExtensionHandlerError::not_found(format!(
-                    "unknown todo control action '{namespace}.{action}'"
-                )));
-            }
-        };
-
-        res.map_err(into_handler_error)
+        self.handle_control(namespace, action, payload, ctx.actor())
+            .await
     }
 }
 

@@ -87,7 +87,7 @@ pub fn render_markdown_export(
             }
             out.push('\n');
             for item in &list.items {
-                append_item_lines(&mut out, item, true);
+                append_item_lines(&mut out, item, true, false);
             }
         }
     }
@@ -115,7 +115,7 @@ pub fn render_markdown_export(
                 }
                 out.push('\n');
                 for item in &rec.items {
-                    append_item_lines(&mut out, item, true);
+                    append_item_lines(&mut out, item, true, false);
                 }
             }
         }
@@ -186,16 +186,32 @@ fn render_todo_envelope(list: &TodoList, max_bytes: usize, footer: Option<&str>)
     }
 
     // Tier 3: hard UTF-8 safe truncation inside the XML envelope when budget is very tight.
+    // Prioritize unfinished items over finished items so active steps are never crowded out.
     let overhead = open_tag.len() + close_tag.len() + "\n... (truncated)\n".len();
-    if max_bytes <= open_tag.len() + close_tag.len() {
+    if max_bytes < overhead {
         return String::new();
     }
     let body_budget = max_bytes.saturating_sub(overhead);
-    let inner_end = compact_terminal
+    let tier3_source = if unfinished.is_empty() {
+        compact_terminal
+    } else {
+        let omitted = (!terminal.is_empty())
+            .then(|| format!("... ({} finished item(s) omitted)", terminal.len()));
+        assemble_envelope(
+            &open_tag,
+            close_tag,
+            list,
+            &unfinished,
+            false,
+            omitted.as_deref(),
+            footer,
+        )
+    };
+    let inner_end = tier3_source
         .len()
         .saturating_sub(close_tag.len())
         .max(open_tag.len());
-    let inner = &compact_terminal[open_tag.len()..inner_end];
+    let inner = &tier3_source[open_tag.len()..inner_end];
     let cut = floor_char_boundary(inner, body_budget);
     let mut out = String::with_capacity(max_bytes);
     out.push_str(&open_tag);
@@ -224,7 +240,7 @@ fn assemble_envelope(
     }
     for item in items {
         let include_details = include_terminal_details || !item.status.is_terminal();
-        append_item_lines(&mut out, item, include_details);
+        append_item_lines(&mut out, item, include_details, true);
     }
     if let Some(note) = footer {
         let _ = writeln!(out, "{note}");
@@ -233,42 +249,49 @@ fn assemble_envelope(
     out
 }
 
-fn append_item_lines(out: &mut String, item: &TodoItem, include_details: bool) {
+fn append_item_lines(out: &mut String, item: &TodoItem, include_details: bool, escape_xml: bool) {
+    let format_text = |s: &str| {
+        if escape_xml {
+            escape_xml_text(s)
+        } else {
+            s.to_owned()
+        }
+    };
     let _ = writeln!(
         out,
         "{} #{} {}",
         item.status.glyph(),
         item.id,
-        escape_xml_text(&item.title),
+        format_text(&item.title),
     );
     if !include_details {
         return;
     }
     match (item.note.as_deref(), item.refs.is_empty()) {
         (Some(note), false) => {
-            let escaped_refs = item
+            let formatted_refs = item
                 .refs
                 .iter()
-                .map(|r| escape_xml_text(r))
+                .map(|r| format_text(r))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(
                 out,
-                "    note: {} | refs: {escaped_refs}",
-                escape_xml_text(note)
+                "    note: {} | refs: {formatted_refs}",
+                format_text(note)
             );
         }
         (Some(note), true) => {
-            let _ = writeln!(out, "    note: {}", escape_xml_text(note));
+            let _ = writeln!(out, "    note: {}", format_text(note));
         }
         (None, false) => {
-            let escaped_refs = item
+            let formatted_refs = item
                 .refs
                 .iter()
-                .map(|r| escape_xml_text(r))
+                .map(|r| format_text(r))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let _ = writeln!(out, "    refs: {escaped_refs}");
+            let _ = writeln!(out, "    refs: {formatted_refs}");
         }
         (None, true) => {}
     }

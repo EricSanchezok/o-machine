@@ -22,8 +22,7 @@ use crate::contract::{
 };
 use crate::store::migrations::apply_migrations;
 use crate::store::{
-    ArchiveLiveOutcome, ReplaceLiveOutcome, StoreDiagnostics, TodoHistoryPage, TodoListPage,
-    TodoStore,
+    ReplaceLiveOutcome, StoreDiagnostics, TodoHistoryPage, TodoListPage, TodoStore,
 };
 
 const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -31,7 +30,7 @@ const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 const WRITER_CACHE_KB: i64 = -4_000;
 const READER_CACHE_KB: i64 = -2_000;
 
-/// SWMR WAL SQLite store persisting `todo_meta`, `bot_revisions`, `todo_lists`, and `todo_history`.
+/// SWMR WAL SQLite store persisting `bot_revisions`, `todo_lists`, and `todo_history`.
 #[derive(Clone)]
 pub struct SqliteTodoStore {
     db_path: PathBuf,
@@ -251,12 +250,24 @@ impl TodoStore for SqliteTodoStore {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
-                let changed = tx
-                    .execute(
-                        "UPDATE todo_lists SET state = ?1, updated_by = ?2, updated_at_ms = ?3
-                         WHERE bot_id = ?4 AND state = ?5",
+                let matches_expected: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM todo_lists WHERE bot_id = ?1 AND state = ?2",
+                        params![bot_id_str, expected.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_err)?;
+                let updated = if matches_expected.is_some() {
+                    let next_rev = bump_bot_revision(&tx, &bot_id_str)?;
+                    let next_rev_i64 = i64::try_from(next_rev).unwrap_or(i64::MAX);
+                    tx.execute(
+                        "UPDATE todo_lists
+                         SET state = ?1, revision = ?2, updated_by = ?3, updated_at_ms = ?4
+                         WHERE bot_id = ?5 AND state = ?6",
                         params![
                             next.as_str(),
+                            next_rev_i64,
                             updated_by,
                             now_ms,
                             bot_id_str,
@@ -264,7 +275,6 @@ impl TodoStore for SqliteTodoStore {
                         ],
                     )
                     .map_err(map_sql_err)?;
-                let updated = if changed > 0 {
                     load_live_row(&tx, &bot_id_str)?
                 } else {
                     None
@@ -283,12 +293,12 @@ impl TodoStore for SqliteTodoStore {
         updated_by: &str,
         expected_revision: Option<u64>,
         now_ms: i64,
-    ) -> Result<ArchiveLiveOutcome> {
+    ) -> Result<Option<TodoArchiveRecord>> {
         let bot_id_clone = bot_id.clone();
         let bot_id_str = bot_id.as_str().to_owned();
         let updated_by = updated_by.to_owned();
         self.writer
-            .call(move |conn| -> Result<ArchiveLiveOutcome> {
+            .call(move |conn| -> Result<Option<TodoArchiveRecord>> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
@@ -311,7 +321,7 @@ impl TodoStore for SqliteTodoStore {
                     None
                 };
                 tx.commit().map_err(map_sql_err)?;
-                Ok(ArchiveLiveOutcome { archived })
+                Ok(archived)
             })
             .await
             .map_err(map_writer_err)

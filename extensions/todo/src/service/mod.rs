@@ -192,17 +192,7 @@ impl TodoService {
     /// - `Active` → transitions list state to `Paused` without mutating individual item statuses.
     /// - `Paused` / absent → no-op.
     pub async fn on_bot_turn_ended(&self, bot_id: &BotId) {
-        let quick_state = {
-            let guard = self
-                .live_cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.get(bot_id).map(|l| l.state)
-        };
-        if !matches!(
-            quick_state,
-            Some(TodoListState::Active | TodoListState::Completed)
-        ) {
+        if self.can_skip_turn_end(bot_id) {
             return;
         }
 
@@ -214,6 +204,9 @@ impl TodoService {
             Ok(Some(list)) => list,
             Ok(None) => {
                 self.cache_remove(bot_id);
+                drop(guard);
+                drop(lock);
+                self.evict_bot_lock(bot_id);
                 return;
             }
             Err(err) => {
@@ -224,6 +217,7 @@ impl TodoService {
 
         let mut archived_to_emit = None;
         let mut paused_to_emit = None;
+        let mut should_evict_lock = false;
 
         match current.state {
             TodoListState::Completed => {
@@ -238,9 +232,10 @@ impl TodoService {
                     )
                     .await
                 {
-                    Ok(outcome) => {
+                    Ok(archived) => {
                         self.cache_remove(bot_id);
-                        archived_to_emit = outcome.archived;
+                        archived_to_emit = archived;
+                        should_evict_lock = true;
                     }
                     Err(err) => {
                         warn!(bot_id = %bot_id, error = %err, "failed to archive completed todo list");
@@ -272,8 +267,12 @@ impl TodoService {
             TodoListState::Paused => {}
         }
 
-        // Release per-Bot mutex BEFORE performing outbound HTTP signal emission.
+        // Release per-Bot mutex BEFORE evicting idle lock or emitting outbound HTTP signals.
         drop(guard);
+        drop(lock);
+        if should_evict_lock {
+            self.evict_bot_lock(bot_id);
+        }
 
         if let Some(archive) = archived_to_emit {
             self.emit_archived_signal(&archive).await;
@@ -282,6 +281,27 @@ impl TodoService {
             self.emit_changed_signal(&paused, TodoChangeKind::Paused, Vec::new())
                 .await;
         }
+    }
+
+    /// Fast-path skip only when neither the live cache nor an in-flight per-Bot lock exists,
+    /// avoiding a race where a concurrent `set_list` has not yet populated `live_cache`.
+    fn can_skip_turn_end(&self, bot_id: &BotId) -> bool {
+        let quick_state = self
+            .live_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(bot_id)
+            .map(|l| l.state);
+        let has_lock = self
+            .bot_locks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(bot_id);
+        !has_lock
+            && !matches!(
+                quick_state,
+                Some(TodoListState::Active | TodoListState::Completed)
+            )
     }
 
     /// Handles `Signal::BotStatusChanged` lifecycle transitions (`Idle`, `Failed`, `Cancelled`, `Closed`).
@@ -313,9 +333,9 @@ impl TodoService {
             )
             .await
         {
-            Ok(outcome) => {
+            Ok(archived) => {
                 self.cache_remove(bot_id);
-                outcome.archived
+                archived
             }
             Err(err) => {
                 warn!(bot_id = %bot_id, error = %err, "failed to reap closed bot todo list");
@@ -324,11 +344,21 @@ impl TodoService {
         };
 
         drop(guard);
+        drop(lock);
         self.evict_bot_lock(bot_id);
 
         if let Some(archive) = archived_to_emit {
             self.emit_archived_signal(&archive).await;
         }
+    }
+
+    /// Returns the number of per-Bot mutex entries currently retained in memory.
+    #[must_use]
+    pub fn tracked_lock_count(&self) -> usize {
+        self.bot_locks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Prunes archived snapshots older than the configured `archive_retention_days`.
@@ -368,7 +398,7 @@ impl TodoService {
         )
     }
 
-    fn evict_bot_lock(&self, bot_id: &BotId) {
+    pub(super) fn evict_bot_lock(&self, bot_id: &BotId) {
         let mut guard = self
             .bot_locks
             .write()

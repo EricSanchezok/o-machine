@@ -26,7 +26,7 @@ pub mod client;
 #[cfg(feature = "host")]
 mod handler;
 #[cfg(feature = "host")]
-pub mod service;
+mod service;
 #[cfg(feature = "host")]
 pub mod store;
 
@@ -61,6 +61,5 @@ pub use handler::TodoManager;
 pub use service::{TodoService, TodoSetOutcome, build_archived_signal, build_changed_signal};
 #[cfg(feature = "host")]
 pub use store::{
-    ArchiveLiveOutcome, ReplaceLiveOutcome, SqliteTodoStore, StoreDiagnostics, TodoHistoryPage,
-    TodoListPage, TodoStore,
+    ReplaceLiveOutcome, SqliteTodoStore, StoreDiagnostics, TodoHistoryPage, TodoListPage, TodoStore,
 };

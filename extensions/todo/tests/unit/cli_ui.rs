@@ -181,3 +181,24 @@ fn cli_ui_renders_all_views_including_last_archive_inline_items_and_watch() -> T
     assert!(watch_archived.contains("tda_aaaabbbbccccdddd"));
     Ok(())
 }
+
+#[test]
+fn mark_cli_rejects_conflicting_clear_refs_and_ref_flags() {
+    use clap::Parser as _;
+    use om_ext_todo::cli::TodoCli;
+
+    let parsed = TodoCli::try_parse_from([
+        "om-todo",
+        "mark",
+        "bot-ui",
+        "1",
+        "done",
+        "--clear-refs",
+        "--ref",
+        "blob:b_1",
+    ]);
+    assert!(
+        parsed.is_err(),
+        "combining --clear-refs and --ref must fail clap validation"
+    );
+}

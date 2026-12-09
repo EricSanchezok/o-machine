@@ -46,7 +46,7 @@ impl TodoService {
         let diag = self.store.diagnostics().await?;
         Ok(TodoConfigTestReport {
             ok: true,
-            summary: format!(
+            message: format!(
                 "todo.db v{} healthy; max_items={}, max_inject_bytes={}, archive_retention_days={}d",
                 diag.schema_version,
                 candidate.max_items,

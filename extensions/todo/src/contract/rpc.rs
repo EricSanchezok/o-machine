@@ -95,7 +95,7 @@ pub struct TodoConfigTestReport {
     /// Whether configuration and SQLite storage passed all checks.
     pub ok: bool,
     /// Concise summary suitable for `om ext config todo test`.
-    pub summary: String,
+    pub message: String,
     /// Validated `max_items` value.
     pub max_items: usize,
     /// Validated `max_inject_bytes` value.

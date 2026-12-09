@@ -210,10 +210,34 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_exposes_last_archive
         )
         .await?;
 
-    // Turn ends while unfinished -> state becomes Paused, item #1 stays InProgress.
+    // Turn ends while unfinished -> state becomes Paused (bumping rev), item #1 stays InProgress.
     service.on_bot_turn_ended(&bot).await;
     // Duplicate Idle signal is idempotent.
     service.on_bot_status_changed(&bot, BotStatus::Idle).await;
+
+    let paused_live = service
+        .get_live(&TodoGetRequest::new(bot.clone()))
+        .await?
+        .list
+        .ok_or("expected paused list")?;
+    assert_eq!(paused_live.state, TodoListState::Paused);
+    assert_eq!(paused_live.revision, 2);
+
+    // Control Plane update on a Paused list with unfinished items preserves Paused state.
+    let ctrl_paused = service
+        .control_update(
+            TodoUpdateRequest {
+                bot_id: bot.clone(),
+                expected_revision: Some(2),
+                goal: Some("Long task (edited)".to_owned()),
+                updates: Vec::new(),
+                add: Vec::new(),
+            },
+            "control:cli:admin",
+        )
+        .await?;
+    assert_eq!(ctrl_paused.list.state, TodoListState::Paused);
+    assert_eq!(ctrl_paused.list.revision, 3);
 
     let awareness = service
         .render_bot_awareness(&bot, 4_096)
@@ -302,6 +326,11 @@ async fn lifecycle_pauses_unfinished_archives_completed_and_exposes_last_archive
         .await?;
     service.on_bot_status_changed(&bot, BotStatus::Closed).await;
     assert!(service.render_bot_awareness(&bot, 4_096).is_none());
+    assert_eq!(
+        service.tracked_lock_count(),
+        0,
+        "closing a Bot must evict its per-Bot mutex without leaking memory"
+    );
 
     let closed_hist = service
         .list_history(&TodoHistoryListRequest {
@@ -323,7 +352,8 @@ async fn control_writes_cas_errors_hot_config_and_export_work() -> TestResult {
     let (service, _dir) = build_service().await?;
     let bot = BotId::new("bot-err")?;
 
-    // Updating without an active list gives actionable guidance naming ext_todo_todo__set.
+    // Updating without an active list gives actionable guidance naming `ext_todo_todo__set` for Bots
+    // and `todo.set` for Control Plane callers.
     let missing_err = service
         .update_list(
             &bot,
@@ -340,6 +370,29 @@ async fn control_writes_cas_errors_hot_config_and_export_work() -> TestResult {
         .ok_or("expected not_found error")?;
     assert_eq!(missing_err.code(), "not_found");
     assert!(missing_err.to_string().contains("ext_todo_todo__set"));
+
+    let ctrl_missing_err = service
+        .control_update(
+            TodoUpdateRequest {
+                bot_id: bot.clone(),
+                expected_revision: None,
+                goal: Some("x".to_owned()),
+                updates: Vec::new(),
+                add: Vec::new(),
+            },
+            "control:cli:admin",
+        )
+        .await
+        .err()
+        .ok_or("expected control not_found error")?;
+    assert_eq!(ctrl_missing_err.code(), "not_found");
+    assert!(ctrl_missing_err.to_string().contains("todo.set"));
+    assert!(!ctrl_missing_err.to_string().contains("ext_todo_todo__set"));
+
+    // `test_config` returns host-expected `message` field.
+    let test_report = service.test_config(&json!({})).await?;
+    assert!(test_report.ok);
+    assert!(test_report.message.contains("todo.db"));
 
     // Hot config lowers max_items to 2 and takes effect immediately.
     let mut values = std::collections::BTreeMap::new();
@@ -381,8 +434,14 @@ async fn control_writes_cas_errors_hot_config_and_export_work() -> TestResult {
             },
             "control:cli:admin",
         )
-        .await;
-    assert!(too_many.is_err());
+        .await
+        .err()
+        .ok_or("expected too many items error")?;
+    assert_eq!(too_many.code(), "invalid_argument");
+    assert!(
+        !too_many.to_string().contains("max_items"),
+        "error must not leak internal config key name: {too_many}"
+    );
 
     let set_resp = service
         .control_set(
