@@ -215,9 +215,9 @@ fn dependency_graph_topo_sort_diamond_coexistence_cycles_and_reverse_deps() -> T
     assert!(pos(&rt_v2) < pos(&voice_b));
 
     // Running vs static satisfaction: rt_v1 is running, rt_v2 is still starting.
-    assert!(graph.unsatisfied_requires(&voice_a, true).is_empty());
+    assert_eq!(graph.unsatisfied_requires(&voice_a, true), Vec::new());
     assert_eq!(graph.unsatisfied_requires(&voice_b, true), vec![req_v2]);
-    assert!(graph.unsatisfied_requires(&voice_b, false).is_empty());
+    assert_eq!(graph.unsatisfied_requires(&voice_b, false), Vec::new());
 
     // Removing rt_v1 breaks voice_a; dropping major v1 on upgrade also breaks voice_a.
     let broken = graph.reverse_dependents_if_removed(&rt_v1);
