@@ -794,7 +794,7 @@ print_onboarding() {
       || true
   )"
 
-  printf '\n--- Next Steps ---------------------------------------------------------\n'
+  printf '\n%s\n' '--- Next Steps ---------------------------------------------------------'
   if [[ -n "$pair_uri" ]]; then
     printf '1. Pair your local workstation om CLI:\n'
     printf '     om pair join "%s"\n\n' "$pair_uri"
@@ -822,7 +822,7 @@ EOF
   printf '5. Day-2 Compose management (uses deploy/.env COMPOSE_FILE automatically):\n'
   printf '     cd "%s" && docker compose ps\n' "$DEPLOY_DIR"
   printf '     cd "%s" && docker compose logs -f oms\n' "$DEPLOY_DIR"
-  printf '------------------------------------------------------------------------\n'
+  printf '%s\n' '------------------------------------------------------------------------'
 }
 
 main() {
