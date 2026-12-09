@@ -172,7 +172,7 @@ async fn update_preserves_omitted_fields_and_clears_explicit_empty_values() -> T
         .await?;
     assert!(updated3.goal.is_none());
     assert!(updated3.items[0].note.is_none());
-    assert!(updated3.items[0].refs.is_empty());
+    assert_eq!(updated3.items[0].refs, Vec::<String>::new());
 
     service.shutdown().await;
     Ok(())
