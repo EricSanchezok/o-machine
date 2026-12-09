@@ -113,6 +113,26 @@ impl ExtensionTrustManager {
         Ok(removed)
     }
 
+    /// Monotonically advances the recorded anti-rollback sequence watermark for `registry_url`
+    /// and atomically persists `trust.json` when strictly increased.
+    pub(crate) fn advance_registry_watermark(
+        &self,
+        registry_url: &str,
+        sequence: u64,
+    ) -> Result<u64> {
+        let mut guard = self
+            .store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (watermark, changed) = guard
+            .advance_registry_watermark(registry_url, sequence)
+            .map_err(ServerError::Validation)?;
+        if changed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(watermark)
+    }
+
     /// Verifies cryptographic signature provenance for a staged bundle under [`Self::policy`].
     ///
     /// - Whenever a signature is supplied (via request or embedded `SIGNATURE.json`), strict

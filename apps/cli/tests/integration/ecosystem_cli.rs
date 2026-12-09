@@ -367,6 +367,38 @@ async fn node_bundler_ed25519_keygen_pack_index_verifies_end_to_end_in_rust_cli_
             .is_some()
     );
 
+    // Monotonic anti-rollback watermark (sequence = 7) must be persisted in oms `trust.json`,
+    // and replaying a validly signed older registry (sequence = 6) must be rejected fail-closed!
+    let trust_store = admin.extensions().trust_list().await?;
+    assert_eq!(
+        trust_store.registry_watermarks.get(&registry_url),
+        Some(&7),
+        "expected sequence watermark 7 persisted in trust.json"
+    );
+    let dist_dir = tmp.0.join("dist");
+    let _ = run_node_bundler(&[
+        "index",
+        "--input-dir",
+        &dist_dir.to_string_lossy(),
+        "--out",
+        &dist_dir.join("registry.json").to_string_lossy(),
+        "--sequence",
+        "6",
+        "--key-id",
+        "node-rel-v1",
+        "--signing-key",
+        &tmp.0.join("release.seed").to_string_lossy(),
+    ])?;
+    assert!(
+        run_om(
+            &cli_dir,
+            &["ext", "search", "app", "--registry", &registry_url]
+        )
+        .await
+        .is_err(),
+        "replaying validly signed older registry sequence 6 < 7 must be rejected"
+    );
+
     daemon.shutdown().await?;
     reg_task.abort();
     Ok(())

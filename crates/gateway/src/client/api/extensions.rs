@@ -151,6 +151,19 @@ impl ExtensionsApi<'_> {
         decode_field("ext.trust.remove", payload, "removed")
     }
 
+    /// Monotonically advances the persisted anti-rollback sequence watermark for `registry_url`
+    /// (`"ext.trust.watermark"`).
+    pub async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> Result<u64> {
+        let payload = self
+            .0
+            .control_ok(
+                "ext.trust.watermark",
+                json!({ "registry_url": registry_url, "sequence": sequence }),
+            )
+            .await?;
+        decode_field("ext.trust.watermark", payload, "sequence")
+    }
+
     /// Fetches the schema, redacted secret status, stored values, missing required fields, and
     /// live suggestion sources for an installed extension (`"ext.config.get"`).
     pub async fn config_get(&self, id: &str) -> Result<ExtensionConfigView> {

@@ -69,7 +69,7 @@ const CONNECT_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Stability grace window for zero-upcall extensions that never open `WS /v1/extension`.
 /// Sized above first-launch OS executable verification latency (e.g. macOS AMFI/XProtect scans
 /// on freshly extracted bundles) so immediate crashes are reliably caught and rolled back.
-const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_millis(2_500);
+const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_millis(4_000);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Wiring configuration for [`ExtensionHost`].
@@ -400,6 +400,14 @@ impl ExtensionHost {
     pub async fn trust_remove(&self, key_id: &str) -> Result<bool> {
         let _guard = self.op_lock.lock().await;
         self.trust.remove_key(key_id)
+    }
+
+    /// Monotonically advances a verified `registry.json` anti-rollback sequence watermark in
+    /// `<data-dir>/extensions/trust.json`.
+    pub async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> Result<u64> {
+        let _guard = self.op_lock.lock().await;
+        self.trust
+            .advance_registry_watermark(registry_url, sequence)
     }
 
     /// Unified transactional installer for both uploaded [`BlobStore`] bundles and server-fetched
@@ -2232,6 +2240,12 @@ impl ExtensionSupervisor for ExtensionHost {
         Self::trust_remove(self, key_id)
             .await
             .map_err(|err| map_server_error("trust.remove", err))
+    }
+
+    async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> KernelResult<u64> {
+        Self::trust_record_watermark(self, registry_url, sequence)
+            .await
+            .map_err(|err| map_server_error("trust.watermark", err))
     }
 
     async fn config_get(&self, id: &ExtensionId) -> KernelResult<ExtensionConfigView> {

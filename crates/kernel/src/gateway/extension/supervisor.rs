@@ -104,6 +104,9 @@ pub trait ExtensionSupervisor: Send + Sync {
     /// Removes a trusted Ed25519 key by `key_id`, returning `true` when one existed.
     async fn trust_remove(&self, key_id: &str) -> Result<bool>;
 
+    /// Monotonically records a verified `registry.json` sequence watermark in `trust.json`.
+    async fn trust_record_watermark(&self, registry_url: &str, sequence: u64) -> Result<u64>;
+
     /// Fetches redacted operator configuration schema, values, secret status, and suggestions.
     async fn config_get(&self, id: &ExtensionId) -> Result<ExtensionConfigView>;
 

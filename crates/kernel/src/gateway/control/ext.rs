@@ -45,6 +45,13 @@ struct KeyIdPayload {
     key_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryWatermarkPayload {
+    registry_url: String,
+    sequence: u64,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtListFilter {
@@ -113,6 +120,10 @@ pub(crate) fn ext_control_service_summary() -> ControlServiceSummary {
                 "Add or update a trusted Ed25519 publisher or registry key",
             ),
             ControlActionSpec::new("trust.remove", "Remove a trusted Ed25519 key by key_id"),
+            ControlActionSpec::new(
+                "trust.watermark",
+                "Monotonically advance the anti-rollback sequence watermark for a verified registry URL",
+            ),
             ControlActionSpec::new(
                 "config.get",
                 "Inspect a supervised extension's config schema, stored values, redacted secrets, and suggestions",
@@ -203,6 +214,13 @@ pub(super) async fn dispatch(
             let req: KeyIdPayload = decode_payload(action, payload)?;
             let removed = sup.trust_remove(req.key_id.trim()).await?;
             Ok(json!({ "key_id": req.key_id.trim(), "removed": removed }))
+        }
+        "trust.watermark" => {
+            let sup = require_supervisor(gw, action)?;
+            let req: RegistryWatermarkPayload = decode_payload(action, payload)?;
+            let url = req.registry_url.trim();
+            let sequence = sup.trust_record_watermark(url, req.sequence).await?;
+            Ok(json!({ "registry_url": url, "sequence": sequence }))
         }
         "config.get" => {
             let sup = require_supervisor(gw, action)?;

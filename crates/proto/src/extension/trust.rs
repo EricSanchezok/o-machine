@@ -300,6 +300,36 @@ impl ExtensionTrustStore {
         self.keys.retain(|k| k.key_id != key_id);
         self.keys.len() < before
     }
+
+    /// Monotonically advances the anti-rollback sequence watermark for `registry_url`.
+    ///
+    /// Rejects empty/oversized URLs, `sequence == 0`, and any attempt to lower an already recorded
+    /// watermark; returns `(watermark, changed)`.
+    pub fn advance_registry_watermark(
+        &mut self,
+        registry_url: &str,
+        sequence: u64,
+    ) -> Result<(u64, bool), String> {
+        let url = registry_url.trim();
+        if url.is_empty() || url.len() > 2_048 {
+            return Err("registry_url must be 1..=2048 non-empty characters".to_owned());
+        }
+        if sequence == 0 {
+            return Err("registry sequence watermark must be >= 1".to_owned());
+        }
+        if let Some(&prev) = self.registry_watermarks.get(url) {
+            if sequence < prev {
+                return Err(format!(
+                    "registry watermark rollback rejected for '{url}': sequence {sequence} < recorded {prev}"
+                ));
+            }
+            if sequence == prev {
+                return Ok((prev, false));
+            }
+        }
+        self.registry_watermarks.insert(url.to_owned(), sequence);
+        Ok((sequence, true))
+    }
 }
 
 /// Embedded or detached cryptographic signature descriptor (`SIGNATURE.json`) for offline bundles.

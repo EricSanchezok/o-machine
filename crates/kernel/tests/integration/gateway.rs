@@ -2204,6 +2204,10 @@ impl kernel::gateway::ExtensionSupervisor for MockExtHost {
         Ok(false)
     }
 
+    async fn trust_record_watermark(&self, _: &str, sequence: u64) -> kernel::Result<u64> {
+        Ok(sequence)
+    }
+
     async fn config_get(
         &self,
         id: &proto::ExtensionId,

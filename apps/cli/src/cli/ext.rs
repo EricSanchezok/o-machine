@@ -53,6 +53,9 @@ pub struct ExtSearchArgs {
     /// Static `registry.json` URL or local file path (defaults to official release registry).
     #[arg(long, env = OMACHINE_EXT_REGISTRY, default_value = DEFAULT_REGISTRY_URL)]
     pub registry: String,
+    /// Explicitly allow unsigned local dev registries when connected to a paired server.
+    #[arg(long)]
+    pub allow_unsigned: bool,
 }
 
 /// Arguments for `om ext install`.
@@ -374,7 +377,20 @@ async fn run_search(
     json_out: bool,
 ) -> Result<()> {
     let client = RegistryClient::with_insecure_http(target_opts.allow_insecure_http);
-    let index = client.fetch_index(&args.registry).await?;
+    let index = if let Ok(target) = ConnectionTarget::resolve(target_opts)
+        && let Ok(trust) = target.client.extensions().trust_list().await
+    {
+        fetch_and_record_verified_registry_index(
+            &client,
+            &target,
+            &args.registry,
+            &trust,
+            args.allow_unsigned,
+        )
+        .await?
+    } else {
+        client.fetch_index(&args.registry).await?
+    };
     let matches = RegistryClient::search(&index, args.query.as_deref());
     if json_out {
         print_json(&json!({
@@ -656,6 +672,7 @@ async fn run_lock_sync(
             let index = ensure_verified_registry_index(
                 &mut cached_index,
                 &registry_client,
+                &target,
                 registry_url,
                 &trust,
                 allow_unsigned,
@@ -801,24 +818,50 @@ fn order_lockfile_entries(lockfile: &ExtensionLockfile) -> Vec<proto::LockedExte
     ordered
 }
 
+async fn fetch_and_record_verified_registry_index(
+    client: &RegistryClient,
+    target: &ConnectionTarget,
+    registry_url: &str,
+    trust: &ExtensionTrustStore,
+    allow_unsigned: bool,
+) -> Result<ExtensionRegistryIndex> {
+    let min_seq = trust.registry_watermarks.get(registry_url).copied();
+    let (index, _) = client
+        .fetch_verified_index(
+            registry_url,
+            trust,
+            min_seq,
+            current_unix_ms(),
+            allow_unsigned,
+        )
+        .await?;
+    if index.signature.is_some() && index.sequence > min_seq.unwrap_or(0) {
+        let _ = target
+            .client
+            .extensions()
+            .trust_record_watermark(registry_url, index.sequence)
+            .await?;
+    }
+    Ok(index)
+}
+
 async fn ensure_verified_registry_index<'a>(
     cache: &'a mut Option<ExtensionRegistryIndex>,
     client: &RegistryClient,
+    target: &ConnectionTarget,
     registry_url: &str,
     trust: &ExtensionTrustStore,
     allow_unsigned: bool,
 ) -> Result<&'a ExtensionRegistryIndex> {
     if cache.is_none() {
-        let min_seq = trust.registry_watermarks.get(registry_url).copied();
-        let (index, _) = client
-            .fetch_verified_index(
-                registry_url,
-                trust,
-                min_seq,
-                current_unix_ms(),
-                allow_unsigned,
-            )
-            .await?;
+        let index = fetch_and_record_verified_registry_index(
+            client,
+            target,
+            registry_url,
+            trust,
+            allow_unsigned,
+        )
+        .await?;
         *cache = Some(index);
     }
     cache
@@ -1122,18 +1165,15 @@ async fn install_from_registry(
         )
     })?;
     let trust = target.client.extensions().trust_list().await?;
-    let min_seq = trust.registry_watermarks.get(&args.registry).copied();
-
     let registry_client = RegistryClient::with_insecure_http(target_opts.allow_insecure_http);
-    let (index, _) = registry_client
-        .fetch_verified_index(
-            &args.registry,
-            &trust,
-            min_seq,
-            current_unix_ms(),
-            args.allow_unsigned,
-        )
-        .await?;
+    let index = fetch_and_record_verified_registry_index(
+        &registry_client,
+        &target,
+        &args.registry,
+        &trust,
+        args.allow_unsigned,
+    )
+    .await?;
     let entry: &RegistryExtensionEntry = RegistryClient::resolve_entry(&index, spec)?;
     let instance_id = resolve_target_extension_id(args.as_id.as_deref(), &entry.package)?;
 

@@ -195,7 +195,7 @@ async fn wait_for_state(
     id: &str,
     want: ExtensionRuntimeState,
 ) -> Result<Option<u32>, Box<dyn std::error::Error>> {
-    for _ in 0..50 {
+    for _ in 0..160 {
         let detail = admin.extensions().get(id).await?;
         if let ExtensionManagement::Supervised { state, pid, .. } = detail.summary.management
             && state == want
