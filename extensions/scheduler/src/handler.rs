@@ -504,7 +504,7 @@ impl SchedulerManager {
             "next_fire_at": resp.job.next_fire_at,
             "next_fire_in_secs": resp.job.next_fire_in_secs,
         });
-        Ok(CapabilityOutput::text(pretty_json(&summary)?))
+        Ok(CapabilityOutput::text(compact_json(&summary)?))
     }
 
     async fn handle_jobs_list(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -524,13 +524,13 @@ impl SchedulerManager {
             "jobs": jobs,
             "has_more": resp.has_more,
         });
-        Ok(CapabilityOutput::text(pretty_json(&summary)?))
+        Ok(CapabilityOutput::text(compact_json(&summary)?))
     }
 
     async fn handle_jobs_update(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let req: JobUpdateRequest = decode_args(TOOL_JOBS_UPDATE, args)?;
         let resp = self.engine.update_job(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&project_job_summary(
+        Ok(CapabilityOutput::text(compact_json(&project_job_summary(
             &resp.job,
         ))?))
     }
@@ -538,7 +538,7 @@ impl SchedulerManager {
     async fn handle_jobs_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let req: JobCancelRequest = decode_args(TOOL_JOBS_CANCEL, args)?;
         let resp = self.engine.cancel_job(actor, &req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        Ok(CapabilityOutput::text(compact_json(&resp)?))
     }
 
     async fn handle_wake_set(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -628,7 +628,7 @@ impl SchedulerManager {
             "next_fire_at": resp.job.next_fire_at,
             "next_fire_in_secs": resp.job.next_fire_in_secs,
         });
-        Ok(CapabilityOutput::text(pretty_json(&summary)?))
+        Ok(CapabilityOutput::text(compact_json(&summary)?))
     }
 
     async fn handle_wake_list(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -657,7 +657,7 @@ impl SchedulerManager {
             "jobs": jobs,
             "has_more": resp.has_more,
         });
-        Ok(CapabilityOutput::text(pretty_json(&summary)?))
+        Ok(CapabilityOutput::text(compact_json(&summary)?))
     }
 
     async fn handle_wake_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -683,7 +683,7 @@ impl SchedulerManager {
             owner_scope: None,
         };
         let resp = self.engine.cancel_job(actor, &req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        Ok(CapabilityOutput::text(compact_json(&resp)?))
     }
 }
 
@@ -1027,8 +1027,8 @@ fn encode_json<T: serde::Serialize>(val: &T) -> Result<Value> {
         .map_err(|err| SchedulerError::Storage(format!("encode response JSON: {err}")))
 }
 
-fn pretty_json<T: serde::Serialize>(val: &T) -> Result<String> {
-    serde_json::to_string_pretty(val)
+fn compact_json<T: serde::Serialize>(val: &T) -> Result<String> {
+    serde_json::to_string(val)
         .map_err(|err| SchedulerError::Storage(format!("serialize JSON response: {err}")))
 }
 

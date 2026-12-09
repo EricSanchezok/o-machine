@@ -75,18 +75,25 @@ pub fn build_entity_merge_request(
          1. Set `same_entity: true` ONLY when confident both refer to the exact same person, project, tool, or concept (e.g. \"O-Machine\" and \"O-Machine kernel\").\n\
          2. When `same_entity` is `true`, set `canonical_id` to the cleaner, more standard entity's ID.";
 
+    let fmt_aliases = |aliases: &[String]| {
+        if aliases.is_empty() {
+            "none".to_owned()
+        } else {
+            aliases.join(", ")
+        }
+    };
     let user = format!(
         "KIND: {}\n\
-         ENTITY_A: id={} name=\"{}\" aliases={:?} mentions={}\n\
-         ENTITY_B: id={} name=\"{}\" aliases={:?} mentions={}",
+         ENTITY_A: id={} name=\"{}\" aliases={} mentions={}\n\
+         ENTITY_B: id={} name=\"{}\" aliases={} mentions={}",
         a.kind,
         a.id,
         a.canonical_name,
-        a.aliases,
+        fmt_aliases(&a.aliases),
         a.mention_count,
         b.id,
         b.canonical_name,
-        b.aliases,
+        fmt_aliases(&b.aliases),
         b.mention_count
     );
 

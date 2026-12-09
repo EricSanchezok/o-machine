@@ -469,8 +469,7 @@ fn summarize_tool_params(tool: &McpToolSummary) -> String {
     let required: Vec<&str> = schema
         .get("required")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
     let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
     keys.sort_unstable();
     let preview: Vec<String> = keys

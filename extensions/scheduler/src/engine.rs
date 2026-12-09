@@ -2431,10 +2431,18 @@ impl SchedulerEngine {
             .await?;
 
         if let Some(ref managed) = job.managed_by {
-            return Err(SchedulerError::Unauthorized(format!(
-                "job '{}' is managed by '{managed}'; modify it via 'om ext config scheduler set ...' or 'om scheduler heartbeat disable|enable'",
-                job.id
-            )));
+            let msg = if matches!(actor, Actor::Control { .. }) {
+                format!(
+                    "job '{}' is managed by '{managed}'; modify it via 'om ext config scheduler set ...' or 'om scheduler heartbeat disable|enable'",
+                    job.id
+                )
+            } else {
+                format!(
+                    "job '{}' is operator-managed ('{managed}') and cannot be modified by agent tools; ask the operator to update its scheduler configuration",
+                    job.id
+                )
+            };
+            return Err(SchedulerError::Unauthorized(msg));
         }
         if !job.status.is_live() {
             return Err(SchedulerError::InvalidArgument(format!(
@@ -2592,10 +2600,18 @@ impl SchedulerEngine {
             .await?;
 
         if let Some(ref managed) = job.managed_by {
-            return Err(SchedulerError::Unauthorized(format!(
-                "job '{}' is managed by '{managed}'; disable it via 'om scheduler heartbeat disable' or 'om ext config scheduler set heartbeat_enabled=false'",
-                job.id
-            )));
+            let msg = if matches!(actor, Actor::Control { .. }) {
+                format!(
+                    "job '{}' is managed by '{managed}'; disable it via 'om scheduler heartbeat disable' or 'om ext config scheduler set heartbeat_enabled=false'",
+                    job.id
+                )
+            } else {
+                format!(
+                    "job '{}' is operator-managed ('{managed}') and cannot be cancelled by agent tools; ask the operator to disable it in scheduler configuration",
+                    job.id
+                )
+            };
+            return Err(SchedulerError::Unauthorized(msg));
         }
 
         job.status = JobStatus::Cancelled;
@@ -3174,7 +3190,7 @@ fn build_signal_summary(custom: &CustomSignal) -> Value {
 }
 
 fn truncate_json_for_prompt(val: &Value, max_bytes: usize) -> String {
-    let mut encoded = serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_owned());
+    let mut encoded = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
     if encoded.len() <= max_bytes {
         return encoded;
     }

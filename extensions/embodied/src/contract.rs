@@ -2069,12 +2069,21 @@ pub fn resolve_compatible_action_mode(
         .copied()
         .find(|mode| cerebellum.supported_action_modes.contains(mode))
         .ok_or_else(|| {
+            let body_modes = body
+                .supported_action_modes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cereb_modes = cerebellum
+                .supported_action_modes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
             EmbodiedError::Incompatible(format!(
-                "body '{}' modes {:?} have no overlap with cerebellum '{}' modes {:?}",
-                body.body_id,
-                body.supported_action_modes,
-                cerebellum.id,
-                cerebellum.supported_action_modes
+                "body '{}' modes ({body_modes}) have no overlap with cerebellum '{}' modes ({cereb_modes})",
+                body.body_id, cerebellum.id
             ))
         })?;
 

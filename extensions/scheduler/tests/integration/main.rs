@@ -759,7 +759,7 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
         seen.iter().any(|(_, u, _)| {
             u.contains("signal_matched demo.proc.exited")
                 && u.contains("<trigger_signal_payload>")
-                && u.contains("\"proc_id\": \"p1\"")
+                && u.contains("\"proc_id\":\"p1\"")
         }),
         "matching custom signal must wake Bot with <trigger_signal_payload>"
     );
