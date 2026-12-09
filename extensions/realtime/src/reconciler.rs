@@ -17,11 +17,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::contract::{
-    ROOM_NAME_PREFIX, RealtimeCloseReason, RealtimeFloorChangedSignal,
-    RealtimeRoomMetadataEnvelope, RealtimeSessionClosedSignal, RealtimeSessionRecord,
-    RealtimeSessionStatus, Result, SIGNAL_FLOOR_CHANGED, SIGNAL_SESSION_CLOSED,
+    ROOM_NAME_PREFIX, RealtimeCloseReason, RealtimeRoomMetadataEnvelope,
+    RealtimeSessionClosedSignal, RealtimeSessionRecord, RealtimeSessionStatus, Result,
+    SIGNAL_FLOOR_CHANGED, SIGNAL_SESSION_CLOSED,
 };
-use crate::floor::FloorController;
+use crate::floor::{FloorController, FloorTransition};
 use crate::provider::{ProviderRoomInfo, RealtimeProvider};
 use crate::state::{MAX_CLOSED_SESSION_HISTORY, RealtimeClock, RealtimeSignalSink, SessionStore};
 
@@ -458,12 +458,7 @@ impl SessionReconciler {
             {
                 reaped_floor = true;
                 report.expired_floors_reaped += 1;
-                self.emit_floor_changed(
-                    &transition.session_id,
-                    &transition.room,
-                    &transition.floor,
-                )
-                .await;
+                self.emit_floor_changed(&transition).await;
             }
             if !reaped_floor
                 && session.floor.holder_participant_identity.is_some()
@@ -563,9 +558,7 @@ impl SessionReconciler {
                 if !room_name.starts_with(ROOM_NAME_PREFIX) {
                     continue;
                 }
-                let Ok(meta) =
-                    serde_json::from_str::<RealtimeRoomMetadataEnvelope>(&room_info.metadata)
-                else {
+                let Ok(meta) = RealtimeRoomMetadataEnvelope::parse(&room_info.metadata) else {
                     debug!(
                         room = %room_name,
                         "ignoring non-O-Machine or unparseable room metadata during reconciliation"
@@ -676,7 +669,12 @@ impl SessionReconciler {
                         "re-evicting previously revoked participant that reconnected with cached JWT"
                     );
                     if let Err(err) = provider
-                        .remove_participant(&session.room, &participant.identity, now_ms, cancel)
+                        .remove_participant(
+                            &session.room,
+                            &participant.identity,
+                            Some(now_ms),
+                            cancel,
+                        )
                         .await
                     {
                         warn!(
@@ -802,7 +800,10 @@ impl SessionReconciler {
             room: closed_session.room.clone(),
             kind: closed_session.kind,
             owner_source_id: closed_session.owner_source_id.clone(),
+            resource_key: closed_session.resource_key.clone(),
+            metadata: closed_session.metadata.clone(),
             reason,
+            closed_at_ms: now_ms,
         })
         .unwrap_or_default();
         if let Err(err) = self.signals.emit(SIGNAL_SESSION_CLOSED, payload).await {
@@ -815,21 +816,11 @@ impl SessionReconciler {
         Ok(true)
     }
 
-    async fn emit_floor_changed(
-        &self,
-        session_id: &str,
-        room: &str,
-        floor: &crate::contract::RealtimeFloorLease,
-    ) {
-        let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
-            session_id: session_id.to_owned(),
-            room: room.to_owned(),
-            floor: floor.clone(),
-        })
-        .unwrap_or_default();
+    async fn emit_floor_changed(&self, transition: &FloorTransition) {
+        let payload = serde_json::to_value(transition.to_signal()).unwrap_or_default();
         if let Err(err) = self.signals.emit(SIGNAL_FLOOR_CHANGED, payload).await {
             warn!(
-                session_id = %session_id,
+                session_id = %transition.session_id,
                 error = %err,
                 "failed to emit realtime.floor.changed signal after lease expiry"
             );
