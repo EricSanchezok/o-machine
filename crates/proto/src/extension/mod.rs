@@ -7,6 +7,9 @@
 //! and `om`.
 
 pub mod config;
+pub mod graph;
+pub mod lockfile;
+pub mod trust;
 
 pub use config::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
@@ -17,6 +20,28 @@ pub use config::{
     MAX_EXT_CONFIG_LIST_ITEM_BYTES, MAX_EXT_CONFIG_LIST_ITEMS, MAX_EXT_CONFIG_META_BYTES,
     MAX_EXT_CONFIG_OPTIONS, MAX_EXT_CONFIG_SECRET_BYTES, MAX_EXT_CONFIG_STRING_BYTES,
     MAX_EXT_CONFIG_SUGGESTIONS, SecretFieldStatus, ValidatedConfigPatch, is_valid_config_field_key,
+};
+pub use graph::{
+    ExtensionDependencyEdge, ExtensionDependencyGraph, ExtensionDependencyGraphView,
+    ExtensionDependencyNode,
+};
+pub use lockfile::{
+    EXTENSION_LOCKFILE_NAME, EXTENSION_LOCKFILE_SCHEMA_VERSION, ExtensionLockfile,
+    LockedExtensionEntry,
+};
+pub use trust::{
+    BUNDLE_SIGNATURE_FILE, BUNDLE_SIGNATURE_SCHEMA_VERSION, BundleSignature, BundleSignatureClaim,
+    EXTENSION_TRUST_STORE_SCHEMA_VERSION, ExtensionTrustAddRequest, ExtensionTrustPolicy,
+    ExtensionTrustStore, MAX_TRUST_KEY_ID_LEN, RegistryEnvelopeClaim, TrustedKeyRecord,
+    TrustedKeyRole, bundle_signing_payload, canonical_json_bytes, cli_signing_payload,
+    decode_ed25519_public_key_b64, decode_ed25519_signature_b64, is_valid_trust_key_id,
+    registry_signing_payload,
+};
+#[cfg(feature = "verify")]
+pub use trust::{
+    ed25519_public_key_b64, sign_ed25519_payload, verify_ed25519_signature,
+    verify_trusted_bundle_signature, verify_trusted_cli_signature,
+    verify_trusted_registry_envelope,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

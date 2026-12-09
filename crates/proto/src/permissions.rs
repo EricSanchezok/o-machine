@@ -243,6 +243,124 @@ pub fn is_valid_control_call_pattern(pattern: &str) -> bool {
     action == "*" || is_valid_control_action(action)
 }
 
+/// Canonical manifest template token representing an extension's host-assigned local mount
+/// [`ExtensionId`] (`"$self"` or `"$self-<suffix>"`).
+pub const SELF_NAMESPACE_TOKEN: &str = "$self";
+
+/// Returns `true` when `template` is a valid instance-relative self-owned namespace template in
+/// `extension.toml` (`"$self"` or `"$self-<suffix>"`).
+///
+/// Enforcing template-only self namespaces inside manifests guarantees every extension is safe
+/// under multi-instance `--as <id>` mounting by construction.
+#[must_use]
+pub fn is_valid_self_namespace_template(template: &str) -> bool {
+    if template == SELF_NAMESPACE_TOKEN {
+        return true;
+    }
+    let Some(suffix) = template.strip_prefix("$self-") else {
+        return false;
+    };
+    let bytes = suffix.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CONTROL_NAMESPACE_LEN.saturating_sub(2) {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    let last = bytes[bytes.len() - 1];
+    if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
+        return false;
+    }
+    if suffix.contains("--") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Resolves an instance-relative `"$self"` / `"$self-<suffix>"` namespace template against a
+/// concrete mounted `instance_id`, validating that the bound namespace stays non-reserved and
+/// within [`MAX_CONTROL_NAMESPACE_LEN`].
+pub fn resolve_self_namespace_template(
+    template: &str,
+    instance_id: &ExtensionId,
+) -> Result<String, String> {
+    if !is_valid_self_namespace_template(template) {
+        return Err(format!(
+            "invalid self-namespace template '{template}' (expected '$self' or '$self-<suffix>')"
+        ));
+    }
+    let bound = if template == SELF_NAMESPACE_TOKEN {
+        instance_id.as_str().to_owned()
+    } else {
+        let suffix = template.strip_prefix("$self-").unwrap_or("");
+        format!("{instance_id}-{suffix}")
+    };
+    if !is_valid_control_namespace(&bound) {
+        return Err(format!(
+            "resolved namespace '{bound}' from template '{template}' for extension '{instance_id}' exceeds {MAX_CONTROL_NAMESPACE_LEN} characters or is reserved"
+        ));
+    }
+    Ok(bound)
+}
+
+/// Parses a cross-extension interface-level Control Plane call grant:
+/// - `"<interface>@<major>"` -> `(interface, major, None)` (all actions on that interface major)
+/// - `"<interface>@<major>.<action>"` -> `(interface, major, Some(action))` (one exact action)
+pub fn parse_control_call_interface_pattern(
+    pattern: &str,
+) -> Result<(&str, u32, Option<&str>), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed != pattern {
+        return Err("control_call_interfaces entry must be non-empty and trimmed".to_owned());
+    }
+    let Some((iface, rest)) = trimmed.split_once('@') else {
+        return Err(format!(
+            "invalid control_call_interfaces pattern '{pattern}' (expected '<interface>@<major>' or '<interface>@<major>.<action>')"
+        ));
+    };
+    if !is_valid_control_interface(iface) || RESERVED_CONTROL_NAMESPACES.contains(&iface) {
+        return Err(format!(
+            "invalid or reserved interface name '{iface}' in control_call_interfaces pattern '{pattern}'"
+        ));
+    }
+    let (major_s, action) = match rest.split_once('.') {
+        Some((m, a)) => (m, Some(a)),
+        None => (rest, None),
+    };
+    if major_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || (major_s.len() > 1 && major_s.starts_with('0'))
+    {
+        return Err(format!(
+            "invalid major version '{major_s}' in control_call_interfaces pattern '{pattern}'"
+        ));
+    }
+    let major = major_s.parse::<u32>().map_err(|_| {
+        format!(
+            "major version '{major_s}' overflows u32 in control_call_interfaces pattern '{pattern}'"
+        )
+    })?;
+    if let Some(act) = action
+        && (!is_valid_control_action(act)
+            || !act.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+    {
+        return Err(format!(
+            "invalid action '{act}' in control_call_interfaces pattern '{pattern}' (use '<interface>@<major>' without minor version, or '<interface>@<major>.<action>' starting with [a-z])"
+        ));
+    }
+    Ok((iface, major, action))
+}
+
+/// Returns `true` when `pattern` is a valid `control_call_interfaces` grant
+/// (`"<interface>@<major>"` or `"<interface>@<major>.<action>"`).
+#[inline]
+#[must_use]
+pub fn is_valid_control_call_interface_pattern(pattern: &str) -> bool {
+    parse_control_call_interface_pattern(pattern).is_ok()
+}
+
 /// Returns `true` when `namespace` is a valid non-reserved custom Signal Bus namespace
 /// (same syntax as [`is_valid_control_namespace`] and never colliding with [`RESERVED_SYSTEM_IDS`]).
 #[inline]

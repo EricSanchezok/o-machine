@@ -15,7 +15,7 @@ test = false
 default = []
 tui = ["dep:comfy-table", "dep:owo-colors", "dep:qrcode", "dep:base64", "dep:flate2"]
 migrate = ["dep:toml"]
-bundle = ["dep:proto", "dep:flate2", "dep:tar", "dep:toml", "dep:sha2"]
+bundle = ["dep:proto", "dep:flate2", "dep:reflink-copy", "dep:tar", "dep:toml", "dep:sha2"]
 process = ["dep:tokio", "dep:rand", "dep:tracing"]
 
 [dependencies]
@@ -31,6 +31,7 @@ owo-colors = { workspace = true, optional = true }
 proto = { workspace = true, optional = true }
 qrcode = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+reflink-copy = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["io-util", "rt", "signal", "time"] }
