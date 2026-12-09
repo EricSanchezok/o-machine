@@ -33,9 +33,11 @@ pub const CONTROL_TEST_CONFIG: &str = "test_config";
 pub const CONTROL_SESSION_OPEN: &str = "session.open";
 /// Canonical Control Plane action (`realtime.session.join`): join a session with a unique multi-window composite identity.
 pub const CONTROL_SESSION_JOIN: &str = "session.join";
+/// Canonical Control Plane action (`realtime.session.leave`): gracefully remove a caller-owned participant join and release any held Floor Control lease.
+pub const CONTROL_SESSION_LEAVE: &str = "session.leave";
 /// Canonical Control Plane action (`realtime.session.refresh_token`): re-mint a short-lived JWT for an existing participant identity.
 pub const CONTROL_SESSION_REFRESH_TOKEN: &str = "session.refresh_token";
-/// Canonical Control Plane action (`realtime.session.list`): list sessions with optional filters.
+/// Canonical Control Plane action (`realtime.session.list`): list sessions with optional filters and keyset cursor pagination.
 pub const CONTROL_SESSION_LIST: &str = "session.list";
 /// Canonical Control Plane action (`realtime.session.get`): fetch one session with optional live SFU track snapshot.
 pub const CONTROL_SESSION_GET: &str = "session.get";
@@ -64,6 +66,8 @@ pub const CONTROL_DISPATCH_DELETE: &str = "dispatch.delete";
 
 /// Canonical `SignalBus` custom event emitted when a session opens.
 pub const SIGNAL_SESSION_OPENED: &str = "realtime.session.opened";
+/// Canonical `SignalBus` custom event emitted when a session's title, tracks, or metadata changes.
+pub const SIGNAL_SESSION_UPDATED: &str = "realtime.session.updated";
 /// Canonical `SignalBus` custom event emitted when a session closes.
 pub const SIGNAL_SESSION_CLOSED: &str = "realtime.session.closed";
 /// Canonical `SignalBus` custom event emitted on every Floor Control transition.
@@ -121,6 +125,10 @@ pub const MAX_RESOURCE_KEY_BYTES: usize = 128;
 pub const MAX_TITLE_BYTES: usize = 256;
 /// Maximum byte length of serialized custom `metadata` in Room Metadata.
 pub const MAX_APP_METADATA_BYTES: usize = 32_768;
+/// Default page size for `realtime.session.list` when `limit` is omitted.
+pub const DEFAULT_SESSION_LIST_LIMIT: usize = 50;
+/// Maximum permitted page size for `realtime.session.list`.
+pub const MAX_SESSION_LIST_LIMIT: usize = 200;
 
 /// Convenience result alias for `om-ext-realtime`.
 pub type Result<T> = std::result::Result<T, RealtimeError>;
@@ -398,6 +406,37 @@ pub enum RealtimeTrackPriority {
     Auxiliary,
 }
 
+impl RealtimeTrackPriority {
+    /// Canonical lowercase label.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Normal => "normal",
+            Self::Auxiliary => "auxiliary",
+        }
+    }
+
+    /// Parses a track priority label.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" => Ok(Self::Critical),
+            "normal" => Ok(Self::Normal),
+            "auxiliary" => Ok(Self::Auxiliary),
+            other => Err(RealtimeError::InvalidArgument(format!(
+                "invalid track priority '{other}' (expected critical, normal, or auxiliary)"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for RealtimeTrackPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Declarative descriptor of a track expected in a real-time session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeTrackSpec {
@@ -427,6 +466,24 @@ pub enum RealtimeDataDelivery {
     Reliable,
     /// Unreliable unordered SCTP delivery (`<= 1_300 B`, zero `HoL` blocking).
     Lossy,
+}
+
+impl RealtimeDataDelivery {
+    /// Canonical lowercase label.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reliable => "reliable",
+            Self::Lossy => "lossy",
+        }
+    }
+}
+
+impl fmt::Display for RealtimeDataDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Idempotency policy when `realtime.session.open` encounters an active `resource_key`.
@@ -496,6 +553,58 @@ pub struct RealtimeFloorLease {
     pub updated_at_ms: i64,
 }
 
+impl RealtimeFloorLease {
+    /// Returns `true` when this lease carries an expiration timestamp at or before `now_ms`.
+    #[inline]
+    #[must_use]
+    pub fn is_expired_at(&self, now_ms: i64) -> bool {
+        self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+    }
+
+    /// Canonical four-point consumer-side Floor Control security check for incoming side-effecting
+    /// `DataChannel` commands (`om.ctrl.reliable` / `om.rt.lossy`).
+    ///
+    /// Verifies that:
+    /// 1. Floor state is [`RealtimeFloorState::HumanOwned`].
+    /// 2. The lease has not expired at `now_ms`.
+    /// 3. `sender_identity` matches `holder_participant_identity`.
+    /// 4. `lease_epoch` matches `self.lease_epoch`.
+    pub fn verify_command(
+        &self,
+        sender_identity: &str,
+        lease_epoch: Option<u64>,
+        now_ms: i64,
+    ) -> Result<()> {
+        if self.state != RealtimeFloorState::HumanOwned {
+            return Err(RealtimeError::Unauthorized(format!(
+                "floor is currently '{}' (requires 'human_owned')",
+                self.state
+            )));
+        }
+        if self.is_expired_at(now_ms) {
+            return Err(RealtimeError::Conflict(
+                "floor control lease has expired".to_owned(),
+            ));
+        }
+        if self.holder_participant_identity.as_deref() != Some(sender_identity) {
+            return Err(RealtimeError::Unauthorized(format!(
+                "participant '{sender_identity}' does not hold active floor control"
+            )));
+        }
+        match lease_epoch {
+            Some(epoch) if epoch == self.lease_epoch => Ok(()),
+            Some(stale) => Err(RealtimeError::Conflict(format!(
+                "stale floor lease_epoch {stale} (expected {})",
+                self.lease_epoch
+            ))),
+            None => Err(RealtimeError::InvalidArgument(format!(
+                "missing floor lease_epoch (expected {})",
+                self.lease_epoch
+            ))),
+        }
+    }
+}
+
 /// Structured reason why a real-time session closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -514,6 +623,28 @@ pub enum RealtimeCloseReason {
     ConfigDrain,
 }
 
+impl RealtimeCloseReason {
+    /// Canonical lowercase label matching the JSON wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClosedByOwner => "closed_by_owner",
+            Self::ClosedByOperator => "closed_by_operator",
+            Self::Expired => "expired",
+            Self::SfuGone => "sfu_gone",
+            Self::OwnerLeft => "owner_left",
+            Self::ConfigDrain => "config_drain",
+        }
+    }
+}
+
+impl fmt::Display for RealtimeCloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured reason why a participant was evicted from a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -522,6 +653,24 @@ pub enum RealtimeEvictionReason {
     TokenRevoked,
     /// Explicitly kicked via `realtime.participant.kick`.
     Kicked,
+}
+
+impl RealtimeEvictionReason {
+    /// Canonical lowercase label matching the JSON wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenRevoked => "token_revoked",
+            Self::Kicked => "kicked",
+        }
+    }
+}
+
+impl fmt::Display for RealtimeEvictionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Optional explicit `LiveKit` agent dispatch requested on `realtime.session.open`.
@@ -685,6 +834,15 @@ pub struct RealtimeJoinOffer {
     pub room: String,
     /// O-Machine session identifier.
     pub session_id: String,
+    /// Session domain category (`voice`, `browser`, `device`, `robot`, `custom`).
+    #[serde(default)]
+    pub kind: RealtimeSessionKind,
+    /// Optional human-readable session title for immediate client header rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional session resource binding key (e.g. `"tab:42"`, `"body:arm_01"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
     /// Unique composite participant identity (`"<source_id>#<join_id>"`).
     pub participant_identity: String,
     /// Short-lived signed SFU access token (JWT).
@@ -693,6 +851,12 @@ pub struct RealtimeJoinOffer {
     pub expires_at_ms: i64,
     /// Assigned join role.
     pub role: RealtimeJoinRole,
+    /// Effective SFU permissions granted to this participant (allows client UIs to enable/disable
+    /// mic, camera, screen share, and control buttons without decoding the JWT).
+    pub permissions: RealtimeParticipantPermissions,
+    /// Effective custom non-reserved participant attributes attached to this join.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
     /// Current Floor Control snapshot at join time.
     pub floor: RealtimeFloorLease,
     /// Standard room `DataChannel` topic and size conventions.
@@ -706,10 +870,15 @@ impl fmt::Debug for RealtimeJoinOffer {
             .field("url", &self.url)
             .field("room", &self.room)
             .field("session_id", &self.session_id)
+            .field("kind", &self.kind)
+            .field("title", &self.title)
+            .field("resource_key", &self.resource_key)
             .field("participant_identity", &self.participant_identity)
             .field("token", &"[REDACTED]")
             .field("expires_at_ms", &self.expires_at_ms)
             .field("role", &self.role)
+            .field("permissions", &self.permissions)
+            .field("attributes", &self.attributes)
             .field("floor", &self.floor)
             .field("data_channels", &self.data_channels)
             .finish()
@@ -722,6 +891,22 @@ impl fmt::Debug for RealtimeJoinOffer {
 pub struct RealtimeRoomMetadataEnvelope {
     /// Reserved O-Machine metadata block.
     pub om: RealtimeRoomMetadata,
+}
+
+impl RealtimeRoomMetadataEnvelope {
+    /// Parses and validates an authoritative O-Machine `Room.metadata` JSON payload.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let envelope: Self = serde_json::from_str(raw).map_err(|err| {
+            RealtimeError::InvalidArgument(format!("invalid realtime room metadata JSON: {err}"))
+        })?;
+        if envelope.om.schema != ROOM_METADATA_SCHEMA_VERSION {
+            return Err(RealtimeError::InvalidArgument(format!(
+                "unsupported realtime room metadata schema version {} (expected {ROOM_METADATA_SCHEMA_VERSION})",
+                envelope.om.schema
+            )));
+        }
+        Ok(envelope)
+    }
 }
 
 /// Structured O-Machine room metadata persisted inside `LiveKit` `Room.metadata`.
@@ -761,6 +946,36 @@ pub struct RealtimeControlEnvelope {
     pub payload: Value,
 }
 
+impl RealtimeControlEnvelope {
+    /// Serializes this reliable control envelope to compact UTF-8 JSON bytes while enforcing the
+    /// `15 KiB` [`MAX_RELIABLE_DATA_BYTES`] cap prior to SFU transmission.
+    pub fn encode_checked(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|err| {
+            RealtimeError::InvalidArgument(format!("encode reliable control envelope: {err}"))
+        })?;
+        if bytes.len() > MAX_RELIABLE_DATA_BYTES {
+            return Err(RealtimeError::InvalidArgument(format!(
+                "reliable control envelope is {} bytes (maximum {MAX_RELIABLE_DATA_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes a reliable control envelope received from `om.ctrl.reliable`, enforcing size bounds.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_RELIABLE_DATA_BYTES {
+            return Err(RealtimeError::InvalidArgument(format!(
+                "reliable control envelope is {} bytes (maximum {MAX_RELIABLE_DATA_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
+        serde_json::from_slice(bytes).map_err(|err| {
+            RealtimeError::InvalidArgument(format!("decode reliable control envelope: {err}"))
+        })
+    }
+}
+
 /// Standard unreliable `DataChannel` application envelope for `om.rt.lossy` (`<= 1_300 B`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeLossyEnvelope {
@@ -775,6 +990,36 @@ pub struct RealtimeLossyEnvelope {
     pub kind: String,
     /// Compact structured payload.
     pub payload: Value,
+}
+
+impl RealtimeLossyEnvelope {
+    /// Serializes this lossy frame to compact UTF-8 JSON bytes while enforcing the path-MTU-safe
+    /// `1_300 B` [`MAX_LOSSY_DATA_BYTES`] cap prior to SFU transmission.
+    pub fn encode_checked(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|err| {
+            RealtimeError::InvalidArgument(format!("encode lossy realtime envelope: {err}"))
+        })?;
+        if bytes.len() > MAX_LOSSY_DATA_BYTES {
+            return Err(RealtimeError::InvalidArgument(format!(
+                "lossy realtime envelope is {} bytes (maximum {MAX_LOSSY_DATA_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes an unreliable frame received from `om.rt.lossy`, enforcing size bounds.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_LOSSY_DATA_BYTES {
+            return Err(RealtimeError::InvalidArgument(format!(
+                "lossy realtime envelope is {} bytes (maximum {MAX_LOSSY_DATA_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
+        serde_json::from_slice(bytes).map_err(|err| {
+            RealtimeError::InvalidArgument(format!("decode lossy realtime envelope: {err}"))
+        })
+    }
 }
 
 /// Live published media track snapshot merged from SFU `ListParticipants`.
@@ -843,7 +1088,7 @@ pub struct RealtimeDispatchSummary {
 }
 
 // ============================================================================
-// Control Plane Request & Response DTOs (18 Canonical Actions)
+// Control Plane Request & Response DTOs (19 Canonical Actions)
 // ============================================================================
 
 /// Response payload for `realtime.status`.
@@ -994,6 +1239,88 @@ impl Default for RealtimeSessionOpenRequest {
     }
 }
 
+impl RealtimeSessionOpenRequest {
+    /// Creates a minimal `session.open` request for `kind` with sensible defaults.
+    #[must_use]
+    pub fn new(kind: RealtimeSessionKind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
+    /// Sets a human-readable session title.
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Sets a caller-scoped idempotency resource binding key (e.g. `"tab:42"`, `"body:arm_01"`).
+    #[must_use]
+    pub fn with_resource_key(mut self, key: impl Into<String>) -> Self {
+        self.resource_key = Some(key.into());
+        self
+    }
+
+    /// Sets conflict policy when `resource_key` already maps to an active session.
+    #[must_use]
+    pub const fn with_if_exists(mut self, policy: RealtimeIfExistsPolicy) -> Self {
+        self.if_exists = policy;
+        self
+    }
+
+    /// Sets low-frequency application metadata mirrored to `Room.metadata` (`om.app_meta`) and
+    /// carried in `realtime.*` signals for client/extension routing.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Value) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Declares expected session tracks.
+    #[must_use]
+    pub fn with_tracks(mut self, tracks: Vec<RealtimeTrackSpec>) -> Self {
+        self.tracks = tracks;
+        self
+    }
+
+    /// Sets initial Floor Control ownership (`agent_owned` or `released`).
+    #[must_use]
+    pub const fn with_initial_floor(mut self, state: RealtimeFloorState) -> Self {
+        self.initial_floor = Some(state);
+        self
+    }
+
+    /// Controls whether the session closes automatically once its owning producer departs.
+    #[must_use]
+    pub const fn with_close_when_owner_leaves(mut self, close: bool) -> Self {
+        self.close_when_owner_leaves = close;
+        self
+    }
+
+    /// Overrides the join role for the opener's initial [`RealtimeJoinOffer`].
+    #[must_use]
+    pub const fn with_join_role(mut self, role: RealtimeJoinRole) -> Self {
+        self.join_role = Some(role);
+        self
+    }
+
+    /// Sets display name for the opener's initial [`RealtimeJoinOffer`].
+    #[must_use]
+    pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = Some(name.into());
+        self
+    }
+
+    /// Opens the session room without minting an initial [`RealtimeJoinOffer`].
+    #[must_use]
+    pub const fn without_join(mut self) -> Self {
+        self.join = false;
+        self
+    }
+}
+
 /// Response payload for `realtime.session.open`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeSessionOpenResponse {
@@ -1034,6 +1361,55 @@ pub struct RealtimeSessionJoinRequest {
     pub hidden: bool,
 }
 
+impl RealtimeSessionJoinRequest {
+    /// Creates a minimal `session.join` request targeting `session_id` with `role`.
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, role: RealtimeJoinRole) -> Self {
+        Self {
+            session_id: session_id.into(),
+            role,
+            display_name: None,
+            allowed_sources: Vec::new(),
+            ttl_secs: None,
+            attributes: BTreeMap::new(),
+            hidden: false,
+        }
+    }
+
+    /// Sets an optional display name for this join.
+    #[must_use]
+    pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = Some(name.into());
+        self
+    }
+}
+
+/// Request payload for `realtime.session.leave`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeSessionLeaveRequest {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Composite participant identity leaving the session (`"<source_id>#<join_id>"`).
+    pub participant_identity: String,
+}
+
+/// Response payload for `realtime.session.leave`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeSessionLeaveResponse {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Composite participant identity that left (or was already absent).
+    pub participant_identity: String,
+    /// `true` when this call removed an active tracked join; `false` on idempotent replay.
+    pub left_now: bool,
+    /// `true` when departing atomically released a Floor Control lease held by this participant.
+    pub floor_released: bool,
+    /// `true` when departing closed the session immediately (`close_when_owner_leaves = true`).
+    pub session_closed: bool,
+    /// Current Floor Control snapshot after leaving.
+    pub floor: RealtimeFloorLease,
+}
+
 /// Request payload for `realtime.session.refresh_token`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeSessionRefreshTokenRequest {
@@ -1064,13 +1440,28 @@ pub struct RealtimeSessionListRequest {
     /// Include closed historical sessions when `status` is unset.
     #[serde(default)]
     pub include_closed: bool,
+    /// Maximum number of sessions to return per page (`1..=200`, default `50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Opaque keyset pagination cursor returned by a previous `realtime.session.list` call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Response payload for `realtime.session.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeSessionListResponse {
-    /// Matching sessions ordered newest-first.
+    /// Matching sessions for this page ordered newest-first.
     pub sessions: Vec<RealtimeSessionRecord>,
+    /// Total number of sessions matching the filter criteria across all pages.
+    #[serde(default)]
+    pub total: usize,
+    /// `true` when additional matching sessions follow `next_cursor`.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Opaque keyset pagination cursor to pass as `cursor` on the next page request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Request payload for `realtime.session.get`.
@@ -1314,7 +1705,7 @@ pub struct RealtimeDispatchDeleteResponse {
 }
 
 // ============================================================================
-// SignalBus Payload DTOs (4 Custom Signals)
+// SignalBus Payload DTOs (5 Custom Signals)
 // ============================================================================
 
 /// Payload emitted on [`SIGNAL_SESSION_OPENED`].
@@ -1331,12 +1722,53 @@ pub struct RealtimeSessionOpenedSignal {
     /// Optional human-readable title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Optional resource binding key.
+    /// Optional resource binding key (e.g. `"tab:42"`, `"body:arm_01"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_key: Option<String>,
     /// Declared tracks.
     #[serde(default)]
     pub tracks: Vec<RealtimeTrackSpec>,
+    /// Optional low-frequency application metadata mirrored in `om.app_meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// Initial authoritative Floor Control lease snapshot.
+    pub floor: RealtimeFloorLease,
+    /// Public SFU WebSocket URL for clients.
+    pub server_url: String,
+    /// Hard maximum duration in seconds enforced by the reconciler.
+    pub max_duration_secs: u64,
+    /// Whether the session closes automatically when the owning producer leaves.
+    #[serde(default)]
+    pub close_when_owner_leaves: bool,
+    /// Unix epoch milliseconds when the session was opened.
+    pub created_at_ms: i64,
+}
+
+/// Payload emitted on [`SIGNAL_SESSION_UPDATED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeSessionUpdatedSignal {
+    /// Updated session identifier.
+    pub session_id: String,
+    /// SFU room name.
+    pub room: String,
+    /// Session domain kind.
+    pub kind: RealtimeSessionKind,
+    /// Owning creator `SourceId`.
+    pub owner_source_id: SourceId,
+    /// Updated human-readable title, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional resource binding key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    /// Updated declared tracks.
+    #[serde(default)]
+    pub tracks: Vec<RealtimeTrackSpec>,
+    /// Updated application metadata (`om.app_meta`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// Unix epoch milliseconds when this update occurred.
+    pub updated_at_ms: i64,
 }
 
 /// Payload emitted on [`SIGNAL_SESSION_CLOSED`].
@@ -1350,8 +1782,16 @@ pub struct RealtimeSessionClosedSignal {
     pub kind: RealtimeSessionKind,
     /// Owning creator `SourceId`.
     pub owner_source_id: SourceId,
+    /// Optional resource binding key for O(1) client/extension routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    /// Optional application metadata (`om.app_meta`) for O(1) client/extension routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     /// Structured close reason.
     pub reason: RealtimeCloseReason,
+    /// Unix epoch milliseconds when the session closed.
+    pub closed_at_ms: i64,
 }
 
 /// Payload emitted on [`SIGNAL_FLOOR_CHANGED`].
@@ -1361,6 +1801,16 @@ pub struct RealtimeFloorChangedSignal {
     pub session_id: String,
     /// SFU room name.
     pub room: String,
+    /// Session domain kind (lets downstream extensions filter e.g. `kind == "robot"`).
+    pub kind: RealtimeSessionKind,
+    /// Owning creator `SourceId`.
+    pub owner_source_id: SourceId,
+    /// Optional resource binding key (e.g. `"tab:42"`, `"body:arm_01"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    /// Optional application metadata (`om.app_meta`, e.g. `{ "body_id": "arm_01" }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     /// Updated Floor Control lease snapshot.
     pub floor: RealtimeFloorLease,
 }
@@ -1372,6 +1822,14 @@ pub struct RealtimeParticipantEvictedSignal {
     pub session_id: String,
     /// SFU room name.
     pub room: String,
+    /// Session domain kind.
+    pub kind: RealtimeSessionKind,
+    /// Optional resource binding key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    /// Optional application metadata (`om.app_meta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     /// Evicted participant's owning `SourceId`.
     pub source_id: SourceId,
     /// Evicted composite `participant_identity`.
@@ -1464,6 +1922,7 @@ pub fn default_permissions_for_role(
 
 /// Builds the complete `ControlServiceSpec` published on `WS /v1/extension` (`control.list`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn control_service_spec() -> ControlServiceSpec {
     ControlServiceSpec {
         namespace: REALTIME_CONTROL_NAMESPACE.to_owned(),
@@ -1473,24 +1932,101 @@ pub fn control_service_spec() -> ControlServiceSpec {
                 .to_owned(),
         ),
         actions: vec![
-            action_spec(CONTROL_STATUS, "Return active provider health, config revision, session/join counts, and reconciler status", json!({"type": "object"})),
-            action_spec(CONTROL_TEST_CONFIG, "Probe SFU connectivity, credentials, and host-to-SFU clock skew", json!({"type": "object"})),
-            action_spec(CONTROL_SESSION_OPEN, "Explicitly create (or idempotently reuse via resource_key) a real-time SFU session", json!({"type": "object", "properties": {"kind": {"type": "string"}, "title": {"type": "string"}, "resource_key": {"type": "string"}, "if_exists": {"type": "string", "enum": ["reuse", "error"]}}})),
-            action_spec(CONTROL_SESSION_JOIN, "Join an active session with a multi-window composite identity and least-privilege JoinOffer", json!({"type": "object", "required": ["session_id"], "properties": {"session_id": {"type": "string"}, "role": {"type": "string"}}})),
-            action_spec(CONTROL_SESSION_REFRESH_TOKEN, "Re-mint a short-lived JWT in place for an existing participant_identity owned by the caller", json!({"type": "object", "required": ["session_id", "participant_identity"]})),
-            action_spec(CONTROL_SESSION_LIST, "List real-time sessions filtered by kind, owner, resource_key, or status", json!({"type": "object"})),
-            action_spec(CONTROL_SESSION_GET, "Inspect one session record with optional live SFU participant and track snapshot (include_live)", json!({"type": "object", "required": ["session_id"], "properties": {"session_id": {"type": "string"}, "include_live": {"type": "boolean"}}})),
-            action_spec(CONTROL_SESSION_UPDATE, "Update low-frequency title, track declarations, or app metadata and mirror to Room Metadata", json!({"type": "object", "required": ["session_id"]})),
-            action_spec(CONTROL_SESSION_CLOSE, "Close a session and delete its SFU room idempotently", json!({"type": "object", "required": ["session_id"]})),
-            action_spec(CONTROL_SESSION_SEND_DATA, "Inject a server-authoritative DataChannel message (<=15 KiB reliable / <=1300 B lossy) without a WebRTC client", json!({"type": "object", "required": ["session_id", "topic", "payload"], "properties": {"session_id": {"type": "string"}, "delivery": {"type": "string", "enum": ["reliable", "lossy"]}, "topic": {"type": "string"}, "payload": {}, "destination_identities": {"type": "array", "items": {"type": "string"}}}})),
-            action_spec(CONTROL_TRACK_MUTE, "Mute or unmute a participant's published track without kicking the participant", json!({"type": "object", "required": ["session_id", "participant_identity", "track_sid", "muted"]})),
-            action_spec(CONTROL_PARTICIPANT_KICK, "Evict a participant or all joins of a SourceId using revoke_token_ts to invalidate prior JWTs", json!({"type": "object", "required": ["session_id"]})),
-            action_spec(CONTROL_FLOOR_ACQUIRE, "Atomically acquire exclusive Floor Control via CAS, updating SFU permissions and Room Metadata", json!({"type": "object", "required": ["session_id", "participant_identity"]})),
-            action_spec(CONTROL_FLOOR_RENEW, "Extend TTL of an active Floor Control lease matching lease_epoch", json!({"type": "object", "required": ["session_id", "lease_epoch"]})),
-            action_spec(CONTROL_FLOOR_RELEASE, "Release Floor Control back to the session default owner and revoke human data write permission", json!({"type": "object", "required": ["session_id"]})),
-            action_spec(CONTROL_DISPATCH_CREATE, "Dispatch an external livekit-agents worker into the session room", json!({"type": "object", "required": ["session_id", "agent_name"]})),
-            action_spec(CONTROL_DISPATCH_LIST, "List active livekit-agents dispatches for the session room", json!({"type": "object", "required": ["session_id"]})),
-            action_spec(CONTROL_DISPATCH_DELETE, "Delete an active livekit-agents dispatch from the session room", json!({"type": "object", "required": ["session_id", "dispatch_id"]})),
+            action_spec(
+                CONTROL_STATUS,
+                "Read-only: return active provider health, config revision, session/join counts, and reconciler status",
+                empty_object_schema(),
+            ),
+            action_spec(
+                CONTROL_TEST_CONFIG,
+                "Read-only: probe SFU connectivity, credentials, and host-to-SFU clock skew",
+                empty_object_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_OPEN,
+                "Mutating: explicitly create (or idempotently reuse via resource_key) a real-time SFU session and optionally mint an initial JoinOffer",
+                session_open_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_JOIN,
+                "Mutating: join an active session with a unique multi-window composite identity and least-privilege JoinOffer",
+                session_join_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_LEAVE,
+                "Mutating/idempotent: gracefully remove a caller-owned participant join, releasing any held Floor Control lease and auto-closing when the last owner producer departs",
+                session_leave_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_REFRESH_TOKEN,
+                "Mutating: re-mint a short-lived JWT in place for an existing participant_identity owned by the caller",
+                session_refresh_token_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_LIST,
+                "Read-only: list real-time sessions filtered by kind, owner, resource_key, or status with keyset cursor pagination",
+                session_list_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_GET,
+                "Read-only: inspect one session record with optional live SFU participant and track snapshot (include_live)",
+                session_get_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_UPDATE,
+                "Mutating: update low-frequency title, track declarations, or application metadata, mirroring to Room Metadata and emitting realtime.session.updated",
+                session_update_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_CLOSE,
+                "Mutating/irreversible/idempotent: close a session, release its resource_key, and delete its SFU room",
+                session_close_schema(),
+            ),
+            action_spec(
+                CONTROL_SESSION_SEND_DATA,
+                "Mutating: inject a server-authoritative DataChannel message (<=15 KiB reliable / <=1300 B lossy) without opening a WebRTC connection",
+                session_send_data_schema(),
+            ),
+            action_spec(
+                CONTROL_TRACK_MUTE,
+                "Mutating: mute or unmute a participant's published SFU track without disconnecting the participant",
+                track_mute_schema(),
+            ),
+            action_spec(
+                CONTROL_PARTICIPANT_KICK,
+                "Mutating: evict a participant or all joins of a SourceId with revoke_token_ts token invalidation and OSS reconnect guard",
+                participant_kick_schema(),
+            ),
+            action_spec(
+                CONTROL_FLOOR_ACQUIRE,
+                "Mutating: atomically acquire exclusive human Floor Control via CAS, updating SFU permissions, Room Metadata, and realtime.floor.changed",
+                floor_acquire_schema(),
+            ),
+            action_spec(
+                CONTROL_FLOOR_RENEW,
+                "Mutating: extend TTL of an active Floor Control lease matching lease_epoch without advancing the epoch",
+                floor_renew_schema(),
+            ),
+            action_spec(
+                CONTROL_FLOOR_RELEASE,
+                "Mutating/idempotent: release Floor Control back to the session default owner and revoke temporary human data write permission",
+                floor_release_schema(),
+            ),
+            action_spec(
+                CONTROL_DISPATCH_CREATE,
+                "Mutating: dispatch an external livekit-agents worker into the session room",
+                dispatch_create_schema(),
+            ),
+            action_spec(
+                CONTROL_DISPATCH_LIST,
+                "Read-only: list active livekit-agents dispatches for the session room",
+                dispatch_list_schema(),
+            ),
+            action_spec(
+                CONTROL_DISPATCH_DELETE,
+                "Mutating: delete an active livekit-agents dispatch from the session room",
+                dispatch_delete_schema(),
+            ),
         ],
     }
 }
@@ -1503,6 +2039,300 @@ fn action_spec(name: &str, description: &str, input_schema: Value) -> ControlAct
     }
 }
 
+fn empty_object_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
+fn track_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["role"],
+        "properties": {
+            "role": { "type": "string", "minLength": 1, "description": "Semantic track role (e.g. 'primary_view', 'cam_head', 'mic_human')." },
+            "priority": { "type": "string", "enum": ["critical", "normal", "auxiliary"], "default": "normal", "description": "Congestion-control priority hint." },
+            "codec_hint": { "type": "string", "description": "Optional preferred codec guidance (e.g. 'h264_no_bframes', 'opus')." },
+            "dynacast": { "type": "boolean", "default": true, "description": "Whether Dynacast zero-subscriber pause is recommended." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn floor_lease_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["state", "lease_epoch", "updated_at_ms"],
+        "properties": {
+            "state": { "type": "string", "enum": ["agent_owned", "human_owned", "released"], "description": "Current Floor Control ownership state." },
+            "lease_epoch": { "type": "integer", "minimum": 0, "description": "Monotonically increasing epoch incremented on every ownership transition." },
+            "default_state": { "type": "string", "enum": ["agent_owned", "released"], "description": "Fallback state restored when a human lease releases or expires." },
+            "holder_source_id": { "type": "string", "description": "Owning SourceId of the current floor holder, if human_owned." },
+            "holder_participant_identity": { "type": "string", "description": "Composite participant_identity (<source_id>#<join_id>) holding the floor, if human_owned." },
+            "expires_at_ms": { "type": "integer", "description": "Unix epoch milliseconds when the active lease expires." },
+            "updated_at_ms": { "type": "integer", "description": "Unix epoch milliseconds of the last floor transition." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_open_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "default": "custom", "description": "Domain category of the real-time session." },
+            "title": { "type": "string", "maxLength": MAX_TITLE_BYTES, "description": "Optional human-readable session title." },
+            "resource_key": { "type": "string", "minLength": 1, "maxLength": MAX_RESOURCE_KEY_BYTES, "description": "Optional caller-scoped idempotency key (e.g. 'tab:42', 'body:arm_01')." },
+            "if_exists": { "type": "string", "enum": ["reuse", "error"], "default": "reuse", "description": "Conflict policy when resource_key is already bound to an active session." },
+            "tracks": { "type": "array", "items": track_spec_schema(), "description": "Optional declared media track descriptors." },
+            "metadata": { "description": "Optional low-frequency JSON application metadata mirrored to Room Metadata (om.app_meta) and emitted on realtime.* signals." },
+            "initial_floor": { "type": "string", "enum": ["released", "agent_owned"], "description": "Initial Floor Control default state (defaults to 'released')." },
+            "empty_timeout_secs": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Optional SFU empty_timeout override in seconds." },
+            "departure_timeout_secs": { "type": "integer", "minimum": 5, "maximum": 600, "description": "Optional SFU departure_timeout override in seconds." },
+            "max_duration_secs": { "type": "integer", "minimum": 60, "maximum": 86400, "description": "Optional hard maximum session lifetime in seconds." },
+            "max_participants": { "type": "integer", "minimum": 1, "description": "Optional maximum concurrent participants permitted by the SFU." },
+            "min_playout_delay_ms": { "type": "integer", "minimum": 0, "description": "Optional minimum subscriber playout delay in milliseconds." },
+            "max_playout_delay_ms": { "type": "integer", "minimum": 0, "description": "Optional maximum subscriber playout delay in milliseconds." },
+            "close_when_owner_leaves": { "type": "boolean", "default": false, "description": "Close the session automatically when the owning producer departs." },
+            "agents": {
+                "type": "array",
+                "description": "Optional livekit-agents workers to dispatch immediately after room creation.",
+                "items": {
+                    "type": "object",
+                    "required": ["agent_name"],
+                    "properties": {
+                        "agent_name": { "type": "string", "minLength": 1, "description": "Registered livekit-agents worker name." },
+                        "metadata": { "type": "string", "description": "Optional initialization metadata passed to the agent worker." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "join": { "type": "boolean", "default": true, "description": "When true, also mint an initial JoinOffer for the caller." },
+            "join_role": { "type": "string", "enum": ["viewer", "controller", "publisher", "participant", "agent"], "description": "Optional role override for the opener's initial JoinOffer." },
+            "display_name": { "type": "string", "description": "Optional display name for the opener's initial join." },
+            "allowed_sources": { "type": "array", "items": { "type": "string", "enum": ["camera", "microphone", "screen_share", "screen_share_audio"] }, "description": "Optional publish source allowlist for the opener's initial join." },
+            "attributes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional non-reserved custom participant attributes (keys starting with 'om.' are rejected)." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_join_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target active session identifier." },
+            "role": { "type": "string", "enum": ["viewer", "controller", "publisher", "participant", "agent"], "default": "viewer", "description": "Participant role preset (non-owner extensions are limited to viewer/controller)." },
+            "display_name": { "type": "string", "description": "Optional human-readable display name shown to room peers." },
+            "allowed_sources": { "type": "array", "items": { "type": "string", "enum": ["camera", "microphone", "screen_share", "screen_share_audio"] }, "description": "Optional publish source allowlist (only valid for publishing roles)." },
+            "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 600, "description": "Optional short-lived JWT TTL override in seconds." },
+            "attributes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional non-reserved participant attributes (keys starting with 'om.' are rejected)." },
+            "hidden": { "type": "boolean", "default": false, "description": "Join as a hidden observer (restricted to session owner or operator)." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_leave_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "participant_identity"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target session identifier." },
+            "participant_identity": { "type": "string", "minLength": 1, "description": "Composite participant identity (<source_id>#<join_id>) leaving the session." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_refresh_token_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "participant_identity"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "participant_identity": { "type": "string", "minLength": 1, "description": "Existing composite participant identity owned by the caller." },
+            "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 600, "description": "Optional short-lived JWT TTL override in seconds." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_list_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "description": "Optional session kind filter." },
+            "owner": { "type": "string", "description": "Optional owning SourceId filter (e.g. 'ext:browser')." },
+            "resource_key": { "type": "string", "description": "Optional resource_key exact filter." },
+            "status": { "type": "string", "enum": ["active", "draining", "closed"], "description": "Optional lifecycle status filter." },
+            "include_closed": { "type": "boolean", "default": false, "description": "Include archived closed sessions when status is omitted." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SESSION_LIST_LIMIT, "default": DEFAULT_SESSION_LIST_LIMIT, "description": "Maximum sessions returned per page." },
+            "cursor": { "type": "string", "minLength": 1, "description": "Opaque keyset pagination cursor returned by the previous page." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_get_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target session identifier." },
+            "include_live": { "type": "boolean", "default": false, "description": "Query live SFU participants and published tracks." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_update_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "title": { "type": "string", "maxLength": MAX_TITLE_BYTES, "description": "Optional updated human-readable title." },
+            "tracks": { "type": "array", "items": track_spec_schema(), "description": "Optional replacement track declarations." },
+            "metadata": { "description": "Optional replacement low-frequency JSON application metadata (om.app_meta)." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_close_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target session identifier." },
+            "reason": { "type": "string", "description": "Optional human-readable close note." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn session_send_data_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "topic", "payload"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "delivery": { "type": "string", "enum": ["reliable", "lossy"], "default": "reliable", "description": "SCTP delivery class (reliable <= 15 KiB, lossy <= 1300 B)." },
+            "topic": { "type": "string", "minLength": 1, "description": "DataChannel topic (e.g. 'om.ctrl.reliable' or 'om.rt.lossy')." },
+            "payload": { "description": "JSON payload serialized to compact UTF-8 bytes before transmission." },
+            "destination_identities": { "type": "array", "items": { "type": "string" }, "description": "Optional recipient participant identities (empty broadcasts room-wide)." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn track_mute_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "participant_identity", "track_sid", "muted"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "participant_identity": { "type": "string", "minLength": 1, "description": "Composite participant identity owning the track." },
+            "track_sid": { "type": "string", "minLength": 1, "description": "SFU track SID discovered via session.get(include_live = true)." },
+            "muted": { "type": "boolean", "description": "Set true to mute or false to unmute the track." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn participant_kick_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "participant_identity": { "type": "string", "minLength": 1, "description": "Specific composite participant identity to evict (provide participant_identity or source_id)." },
+            "source_id": { "type": "string", "minLength": 1, "description": "Evict every tracked join belonging to this SourceId in the session." },
+            "reason": { "type": "string", "description": "Optional audit reason for eviction." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn floor_acquire_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "participant_identity"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "participant_identity": { "type": "string", "minLength": 1, "description": "Composite participant identity acquiring exclusive Floor Control." },
+            "lease_secs": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Optional lease duration in seconds." },
+            "force": { "type": "boolean", "default": false, "description": "Operator-only override to preempt an unexpired human holder." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn floor_renew_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "lease_epoch"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "lease_epoch": { "type": "integer", "minimum": 1, "description": "Expected current lease_epoch (rejects stale renewals after preemption)." },
+            "lease_secs": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Optional new lease duration in seconds." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn floor_release_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target non-closed session identifier." },
+            "lease_epoch": { "type": "integer", "minimum": 0, "description": "Optional expected lease_epoch for compare-and-release safety." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn dispatch_create_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "agent_name"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target active session identifier." },
+            "agent_name": { "type": "string", "minLength": 1, "description": "Registered livekit-agents worker name." },
+            "metadata": { "type": "string", "description": "Optional initialization metadata passed to the agent worker." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn dispatch_list_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target session identifier." }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn dispatch_delete_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "dispatch_id"],
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Target session identifier." },
+            "dispatch_id": { "type": "string", "minLength": 1, "description": "Dispatch identifier returned by realtime.dispatch.create or list." }
+        },
+        "additionalProperties": false
+    })
+}
+
 /// Builds the declarative custom [`SignalSpec`] catalog published on `WS /v1/extension` (`signal.list`).
 #[must_use]
 pub fn signal_specs() -> Vec<SignalSpec> {
@@ -1511,19 +2341,70 @@ pub fn signal_specs() -> Vec<SignalSpec> {
             .with_description("Emitted when a real-time SFU session is opened")
             .with_payload_schema(json!({
                 "type": "object",
-                "required": ["session_id", "room", "kind", "owner_source_id"]
+                "required": ["session_id", "room", "kind", "owner_source_id", "floor", "server_url", "max_duration_secs", "created_at_ms"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Opened session identifier." },
+                    "room": { "type": "string", "description": "SFU room name." },
+                    "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "description": "Session domain category." },
+                    "owner_source_id": { "type": "string", "description": "Owning creator SourceId." },
+                    "title": { "type": "string", "description": "Optional human-readable title." },
+                    "resource_key": { "type": "string", "description": "Optional caller-scoped resource binding key." },
+                    "tracks": { "type": "array", "items": track_spec_schema(), "description": "Declared session tracks." },
+                    "metadata": { "description": "Optional application metadata (om.app_meta) for O(1) client/extension routing." },
+                    "floor": floor_lease_schema(),
+                    "server_url": { "type": "string", "description": "Public SFU WebSocket URL for clients." },
+                    "max_duration_secs": { "type": "integer", "description": "Hard maximum duration in seconds." },
+                    "close_when_owner_leaves": { "type": "boolean", "description": "Whether the session auto-closes when the owning producer departs." },
+                    "created_at_ms": { "type": "integer", "description": "Unix epoch milliseconds when opened." }
+                }
+            })),
+        SignalSpec::new(SIGNAL_SESSION_UPDATED)
+            .with_description("Emitted when a session's title, tracks, or application metadata is updated")
+            .with_payload_schema(json!({
+                "type": "object",
+                "required": ["session_id", "room", "kind", "owner_source_id", "updated_at_ms"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Updated session identifier." },
+                    "room": { "type": "string", "description": "SFU room name." },
+                    "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "description": "Session domain category." },
+                    "owner_source_id": { "type": "string", "description": "Owning creator SourceId." },
+                    "title": { "type": "string", "description": "Updated human-readable title, if any." },
+                    "resource_key": { "type": "string", "description": "Optional resource binding key." },
+                    "tracks": { "type": "array", "items": track_spec_schema(), "description": "Updated declared tracks." },
+                    "metadata": { "description": "Updated application metadata (om.app_meta), if any." },
+                    "updated_at_ms": { "type": "integer", "description": "Unix epoch milliseconds of the update." }
+                }
             })),
         SignalSpec::new(SIGNAL_SESSION_CLOSED)
             .with_description("Emitted when a real-time SFU session closes or is reaped")
             .with_payload_schema(json!({
                 "type": "object",
-                "required": ["session_id", "room", "kind", "owner_source_id", "reason"]
+                "required": ["session_id", "room", "kind", "owner_source_id", "reason", "closed_at_ms"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Closed session identifier." },
+                    "room": { "type": "string", "description": "SFU room name." },
+                    "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "description": "Session domain category." },
+                    "owner_source_id": { "type": "string", "description": "Owning creator SourceId." },
+                    "resource_key": { "type": "string", "description": "Optional resource binding key." },
+                    "metadata": { "description": "Optional application metadata (om.app_meta)." },
+                    "reason": { "type": "string", "enum": ["closed_by_owner", "closed_by_operator", "expired", "sfu_gone", "owner_left", "config_drain"], "description": "Structured session close reason." },
+                    "closed_at_ms": { "type": "integer", "description": "Unix epoch milliseconds when closed." }
+                }
             })),
         SignalSpec::new(SIGNAL_FLOOR_CHANGED)
-            .with_description("Emitted on every Floor Control ownership transition or lease expiry")
+            .with_description("Emitted on every Floor Control ownership transition, participant leave release, eviction release, or lease expiry")
             .with_payload_schema(json!({
                 "type": "object",
-                "required": ["session_id", "room", "floor"]
+                "required": ["session_id", "room", "kind", "owner_source_id", "floor"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Target session identifier." },
+                    "room": { "type": "string", "description": "SFU room name." },
+                    "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "description": "Session domain category for O(1) extension filtering (e.g. 'robot' for embodied)." },
+                    "owner_source_id": { "type": "string", "description": "Owning creator SourceId." },
+                    "resource_key": { "type": "string", "description": "Optional resource binding key (e.g. 'body:arm_01', 'tab:42')." },
+                    "metadata": { "description": "Optional application metadata (e.g. { \"body_id\": \"arm_01\" })." },
+                    "floor": floor_lease_schema()
+                }
             })),
         SignalSpec::new(SIGNAL_PARTICIPANT_EVICTED)
             .with_description(
@@ -1531,7 +2412,17 @@ pub fn signal_specs() -> Vec<SignalSpec> {
             )
             .with_payload_schema(json!({
                 "type": "object",
-                "required": ["session_id", "room", "source_id", "participant_identity", "reason"]
+                "required": ["session_id", "room", "kind", "source_id", "participant_identity", "reason"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Target session identifier." },
+                    "room": { "type": "string", "description": "SFU room name." },
+                    "kind": { "type": "string", "enum": ["voice", "browser", "device", "robot", "custom"], "description": "Session domain category." },
+                    "resource_key": { "type": "string", "description": "Optional resource binding key." },
+                    "metadata": { "description": "Optional application metadata (om.app_meta)." },
+                    "source_id": { "type": "string", "description": "Evicted participant's owning SourceId." },
+                    "participant_identity": { "type": "string", "description": "Evicted composite participant identity." },
+                    "reason": { "type": "string", "enum": ["token_revoked", "kicked"], "description": "Structured eviction reason." }
+                }
             })),
     ]
 }

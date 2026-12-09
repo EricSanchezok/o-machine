@@ -186,13 +186,14 @@ pub trait RealtimeProvider: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<()>;
 
-    /// Removes a participant from `room` and invalidates tokens issued before `revoke_token_ts_ms`
-    /// (`NOT_FOUND` treated as idempotent `Ok(())`).
+    /// Removes a participant from `room`. When `revoke_token_ts_ms` is `Some(ts_ms)`, invalidates
+    /// tokens issued before that cutoff (`revoke_token_ts`); when `None`, disconnects gracefully
+    /// without token revocation (`NOT_FOUND` treated as idempotent `Ok(())`).
     async fn remove_participant(
         &self,
         room: &str,
         identity: &str,
-        revoke_token_ts_ms: i64,
+        revoke_token_ts_ms: Option<i64>,
         cancel: &CancelToken,
     ) -> Result<()>;
 

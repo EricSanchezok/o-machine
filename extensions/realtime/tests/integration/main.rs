@@ -37,18 +37,19 @@ use om_ext_realtime::provider::{
 };
 use om_ext_realtime::{
     GatewaySignalSink, GatewayStateBackend, REALTIME_CONTROL_NAMESPACE, RealtimeControlClient as _,
-    RealtimeDataDelivery, RealtimeDispatchCreateRequest, RealtimeDispatchDeleteRequest,
-    RealtimeDispatchListRequest, RealtimeDispatchSummary, RealtimeError,
-    RealtimeFloorAcquireRequest, RealtimeFloorReleaseRequest, RealtimeFloorRenewRequest,
-    RealtimeFloorState, RealtimeJoinRole, RealtimeLiveParticipant, RealtimeLiveTrack,
-    RealtimeManager, RealtimeManagerInit, RealtimeParticipantKickRequest, RealtimeProviderKind,
-    RealtimeRuntimeConfig, RealtimeSessionCloseRequest, RealtimeSessionGetRequest,
-    RealtimeSessionJoinRequest, RealtimeSessionKind, RealtimeSessionListRequest,
-    RealtimeSessionOpenRequest, RealtimeSessionRefreshTokenRequest, RealtimeSessionSendDataRequest,
-    RealtimeSessionStatus, RealtimeSessionUpdateRequest, RealtimeSignalSink, RealtimeStateBackend,
+    RealtimeControlHandle, RealtimeDataDelivery, RealtimeDispatchCreateRequest,
+    RealtimeDispatchDeleteRequest, RealtimeDispatchListRequest, RealtimeDispatchSummary,
+    RealtimeError, RealtimeFloorAcquireRequest, RealtimeFloorReleaseRequest,
+    RealtimeFloorRenewRequest, RealtimeFloorState, RealtimeJoinRole, RealtimeLiveParticipant,
+    RealtimeLiveTrack, RealtimeManager, RealtimeManagerInit, RealtimeParticipantKickRequest,
+    RealtimeProviderKind, RealtimeRuntimeConfig, RealtimeSessionCloseRequest,
+    RealtimeSessionGetRequest, RealtimeSessionJoinRequest, RealtimeSessionKind,
+    RealtimeSessionLeaveRequest, RealtimeSessionListRequest, RealtimeSessionOpenRequest,
+    RealtimeSessionRefreshTokenRequest, RealtimeSessionSendDataRequest, RealtimeSessionStatus,
+    RealtimeSessionUpdateRequest, RealtimeSignalSink, RealtimeStateBackend,
     RealtimeTrackMuteRequest, Result as RealtimeResult, RevocationRetryPolicy,
     SIGNAL_FLOOR_CHANGED, SIGNAL_PARTICIPANT_EVICTED, SIGNAL_SESSION_CLOSED, SIGNAL_SESSION_OPENED,
-    SystemRealtimeClock, TOPIC_CONTROL_RELIABLE,
+    SIGNAL_SESSION_UPDATED, SystemRealtimeClock, TOPIC_CONTROL_RELIABLE,
 };
 use proto::event::{AssistantTurn, Part, Source};
 use proto::permissions::{CreateTokenRequest, ExtensionPermissions, RotateTokenRequest};
@@ -109,7 +110,7 @@ impl Oracle for StubOracle {
 pub(crate) struct RecordedEviction {
     pub(crate) room: String,
     pub(crate) identity: String,
-    pub(crate) revoke_token_ts_ms: i64,
+    pub(crate) revoke_token_ts_ms: Option<i64>,
 }
 
 pub(crate) struct RecordingMockProvider {
@@ -254,7 +255,7 @@ impl RealtimeProvider for RecordingMockProvider {
         &self,
         room: &str,
         identity: &str,
-        revoke_token_ts_ms: i64,
+        revoke_token_ts_ms: Option<i64>,
         _cancel: &CancelToken,
     ) -> RealtimeResult<()> {
         self.evictions
@@ -559,7 +560,7 @@ impl RealtimeGatewayHarness {
 }
 
 #[tokio::test]
-async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> TestResult {
+async fn gateway_manifest_least_privilege_and_full_19_rpc_signal_roundtrip() -> TestResult {
     let h = RealtimeGatewayHarness::start_with_mock().await?;
 
     // 1. Verify least-privilege manifest enforcement: `ext:realtime` has ZERO `TimelineRead`!
@@ -572,8 +573,8 @@ async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> 
         "realtime extension must be denied timeline.events (zero TimelineRead)"
     );
 
-    // 2. Verify `control.list` exposes `realtime` namespace with all 18 actions, and `signal.list`
-    //    exposes all 4 `realtime.*` custom signals.
+    // 2. Verify `control.list` exposes `realtime` namespace with all 19 actions, and `signal.list`
+    //    exposes all 5 `realtime.*` custom signals.
     let control_list = h.admin.control_ok("control.list", json!({})).await?;
     let services = control_list["services"]
         .as_array()
@@ -587,12 +588,13 @@ async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> 
             .as_array()
             .ok_or("actions array missing")?
             .len(),
-        18
+        19
     );
 
     let signal_list = h.admin.signals().list().await?;
     for expected in [
         SIGNAL_SESSION_OPENED,
+        SIGNAL_SESSION_UPDATED,
         SIGNAL_SESSION_CLOSED,
         SIGNAL_FLOOR_CHANGED,
         SIGNAL_PARTICIPANT_EVICTED,
@@ -688,14 +690,16 @@ async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> 
 
     // 7. `session.list`, `session.get(include_live)`, `session.update`, `session.send_data`,
     //    `track.mute`, `dispatch.{create,list,delete}`, `participant.kick`, `session.close`.
-    let listed = h
-        .admin
-        .realtime_session_list(&RealtimeSessionListRequest {
+    let listed = RealtimeControlHandle::new(&h.admin, REALTIME_CONTROL_NAMESPACE)?
+        .session_list(&RealtimeSessionListRequest {
             kind: Some(RealtimeSessionKind::Browser),
+            limit: Some(10),
             ..Default::default()
         })
         .await?;
     assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.total, 1);
+    assert!(!listed.has_more);
 
     let got = h
         .admin
@@ -763,6 +767,26 @@ async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> 
         })
         .await?;
 
+    // Join a second window and verify graceful `realtime.session.leave` (no kick / no revoke).
+    let second_offer = h
+        .admin
+        .realtime_session_join(&RealtimeSessionJoinRequest::new(
+            &sid,
+            RealtimeJoinRole::Viewer,
+        ))
+        .await?;
+    assert_eq!(second_offer.kind, RealtimeSessionKind::Browser);
+    assert!(!second_offer.permissions.can_publish);
+    let left = h
+        .admin
+        .realtime_session_leave(&RealtimeSessionLeaveRequest {
+            session_id: sid.clone(),
+            participant_identity: second_offer.participant_identity,
+        })
+        .await?;
+    assert!(left.left_now);
+    assert!(!left.session_closed);
+
     let kicked = h
         .admin
         .realtime_participant_kick(&RealtimeParticipantKickRequest {
@@ -784,10 +808,10 @@ async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> 
     assert!(closed.closed_now);
     assert_eq!(closed.session.status, RealtimeSessionStatus::Closed);
 
-    // 8. Verify all 4 custom signals arrived over live `WS /v1/signal`.
+    // 8. Verify all 5 custom signals arrived over live `WS /v1/signal`.
     let mut seen = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && seen.len() < 5 {
+    while tokio::time::Instant::now() < deadline && seen.len() < 7 {
         match tokio::time::timeout(Duration::from_millis(200), sig_sub.recv()).await {
             Ok(Some(Ok(SignalServerFrame::Signal {
                 signal: Signal::Custom(custom),
@@ -799,6 +823,10 @@ async fn gateway_manifest_least_privilege_and_full_18_rpc_signal_roundtrip() -> 
     }
     assert!(
         seen.iter().any(|n| n == SIGNAL_SESSION_OPENED),
+        "seen: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|n| n == SIGNAL_SESSION_UPDATED),
         "seen: {seen:?}"
     );
     assert!(
@@ -937,7 +965,7 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
     assert!(
         evictions
             .iter()
-            .all(|e| e.room == opened.session.room && e.revoke_token_ts_ms > 0)
+            .all(|e| e.room == opened.session.room && e.revoke_token_ts_ms.is_some_and(|ts| ts > 0))
     );
     assert!(
         evictions
@@ -960,6 +988,134 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
         .await?;
     assert_eq!(after.session.floor.state, RealtimeFloorState::AgentOwned);
 
+    h.shutdown().await;
+    Ok(())
+}
+
+/// Verifies that a sibling extension invoking `ctx.realtime_*` directly on `ExtensionCallContext`
+/// (and via `RealtimeControlHandle::new(&ctx, ...)`) routes cleanly across `oms` with automatic
+/// `parent_call_id` causal propagation and least-privilege `ext:<id>` ownership.
+#[tokio::test]
+async fn sibling_extension_call_context_invokes_realtime_with_causal_propagation() -> TestResult {
+    struct SiblingHelperExt {
+        registered: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl sdk::ExtensionHandler for SiblingHelperExt {
+        async fn on_registered(&self, _epoch: u64, _reconnected: bool) {
+            self.registered
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        async fn invoke_control(
+            &self,
+            _namespace: &str,
+            action: &str,
+            _payload: proto::Value,
+            ctx: sdk::ExtensionCallContext,
+        ) -> std::result::Result<proto::Value, sdk::ExtensionHandlerError> {
+            if action != "open_and_leave" {
+                return Err(sdk::ExtensionHandlerError::not_found("unknown action"));
+            }
+            let opened = ctx
+                .realtime_session_open(
+                    &RealtimeSessionOpenRequest::new(RealtimeSessionKind::Device)
+                        .with_title("Sibling Causal Hop")
+                        .with_resource_key("screen:main")
+                        .with_close_when_owner_leaves(true),
+                )
+                .await
+                .map_err(|err| sdk::ExtensionHandlerError::internal(err.to_string()))?;
+            let offer = opened
+                .join_offer
+                .ok_or_else(|| sdk::ExtensionHandlerError::internal("missing join offer"))?;
+            let handle = RealtimeControlHandle::new(&ctx, REALTIME_CONTROL_NAMESPACE)
+                .map_err(|err| sdk::ExtensionHandlerError::invalid_argument(err.to_string()))?;
+            let left = handle
+                .session_leave(&RealtimeSessionLeaveRequest {
+                    session_id: opened.session.session_id.clone(),
+                    participant_identity: offer.participant_identity,
+                })
+                .await
+                .map_err(|err| sdk::ExtensionHandlerError::internal(err.to_string()))?;
+            Ok(json!({
+                "session_id": opened.session.session_id,
+                "owner": opened.session.owner_source_id,
+                "left_now": left.left_now,
+                "session_closed": left.session_closed,
+            }))
+        }
+    }
+
+    let h = RealtimeGatewayHarness::start_with_mock().await?;
+
+    let helper_id = ExtensionId::new("helper")?;
+    let mut perms = ExtensionPermissions::minimal(helper_id.clone());
+    perms.upcalls.insert(proto::UpcallKind::Control);
+    perms.control_provide.insert("helper".to_owned());
+    perms.control_call.insert("realtime.*".to_owned());
+    let helper_token = "tok_ext_helper_causal";
+    h.kernel
+        .gateway()
+        .set_memory_token(helper_token, TokenPolicy::extension(perms))?;
+    let helper_omachine = OMachineClient::new(ClientConfig::new(&h.endpoint, helper_token))?;
+    let helper_reg =
+        proto::wire::ExtensionRegistration::new(Source::new(helper_id.source_id(), "extension"))
+            .with_control_services(vec![proto::ControlServiceSpec::new("helper").with_actions(
+                vec![proto::ControlActionSpec::new(
+                    "open_and_leave",
+                    "Open a realtime session via ExtensionCallContext and leave cleanly",
+                )],
+            )]);
+    let helper_handler = Arc::new(SiblingHelperExt {
+        registered: std::sync::atomic::AtomicBool::new(false),
+    });
+    let helper_client = ExtensionClient::connect(helper_omachine, helper_reg);
+    let helper_shutdown = CancelToken::new();
+    let helper_shutdown_bg = helper_shutdown.clone();
+    let helper_handler_bg = Arc::clone(&helper_handler);
+    let helper_task = tokio::spawn(async move {
+        helper_client
+            .run(helper_handler_bg, helper_shutdown_bg)
+            .await;
+    });
+    for _ in 0..200 {
+        if helper_handler
+            .registered
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        helper_handler
+            .registered
+            .load(std::sync::atomic::Ordering::Acquire),
+        "helper extension failed to register"
+    );
+
+    let res = h
+        .admin
+        .control_ok("helper.open_and_leave", json!({}))
+        .await?;
+    assert_eq!(res["owner"], "ext:helper");
+    assert_eq!(res["left_now"], true);
+    assert_eq!(res["session_closed"], true);
+
+    let sid = res["session_id"].as_str().ok_or("missing session_id")?;
+    let got = h
+        .admin
+        .realtime_session_get(&RealtimeSessionGetRequest {
+            session_id: sid.to_owned(),
+            include_live: false,
+        })
+        .await?;
+    assert_eq!(got.session.status, RealtimeSessionStatus::Closed);
+
+    helper_shutdown.cancel();
+    let _ = helper_task.await;
     h.shutdown().await;
     Ok(())
 }

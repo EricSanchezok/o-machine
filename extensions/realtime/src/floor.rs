@@ -9,14 +9,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use proto::{Actor, SourceId};
+use proto::{Actor, SourceId, Value};
 use sdk::CancelToken;
 use tracing::{debug, warn};
 
 use crate::config::{MAX_FLOOR_LEASE_SECS, MIN_FLOOR_LEASE_SECS};
 use crate::contract::{
-    RealtimeError, RealtimeFloorLease, RealtimeFloorState, RealtimeJoinRole,
-    RealtimeParticipantPermissions, RealtimeSessionRecord, RealtimeSessionStatus, Result,
+    RealtimeError, RealtimeFloorChangedSignal, RealtimeFloorLease, RealtimeFloorState,
+    RealtimeJoinRole, RealtimeParticipantPermissions, RealtimeSessionKind, RealtimeSessionRecord,
+    RealtimeSessionStatus, Result,
 };
 use crate::provider::{ParticipantUpdateSpec, RealtimeProvider};
 use crate::state::{RealtimeClock, SessionStore, build_room_metadata_json};
@@ -26,8 +27,41 @@ use crate::state::{RealtimeClock, SessionStore, build_room_metadata_json};
 pub(crate) struct FloorTransition {
     pub(crate) session_id: String,
     pub(crate) room: String,
+    pub(crate) kind: RealtimeSessionKind,
+    pub(crate) owner_source_id: SourceId,
+    pub(crate) resource_key: Option<String>,
+    pub(crate) metadata: Option<Value>,
     pub(crate) floor: RealtimeFloorLease,
     pub(crate) changed: bool,
+}
+
+impl FloorTransition {
+    #[must_use]
+    pub(crate) fn from_session(session: &RealtimeSessionRecord, changed: bool) -> Self {
+        Self {
+            session_id: session.session_id.clone(),
+            room: session.room.clone(),
+            kind: session.kind,
+            owner_source_id: session.owner_source_id.clone(),
+            resource_key: session.resource_key.clone(),
+            metadata: session.metadata.clone(),
+            floor: session.floor.clone(),
+            changed,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn to_signal(&self) -> RealtimeFloorChangedSignal {
+        RealtimeFloorChangedSignal {
+            session_id: self.session_id.clone(),
+            room: self.room.clone(),
+            kind: self.kind,
+            owner_source_id: self.owner_source_id.clone(),
+            resource_key: self.resource_key.clone(),
+            metadata: self.metadata.clone(),
+            floor: self.floor.clone(),
+        }
+    }
 }
 
 /// Authoritative identity derived from `ExtensionCallContext::actor()`.
@@ -63,7 +97,7 @@ impl CallerIdentity {
     }
 }
 
-struct PendingParticipantSync {
+pub(crate) struct PendingParticipantSync {
     identity: String,
     permissions: RealtimeParticipantPermissions,
     display_name: Option<String>,
@@ -116,12 +150,7 @@ impl FloorController {
             .await?;
 
         sync_floor_to_sfu(provider, &updated_session, &syncs, cancel).await?;
-        Ok(FloorTransition {
-            session_id: updated_session.session_id,
-            room: updated_session.room,
-            floor: updated_session.floor,
-            changed,
-        })
+        Ok(FloorTransition::from_session(&updated_session, changed))
     }
 
     /// Extends the active floor lease matching `lease_epoch` without bumping `lease_epoch`.
@@ -181,12 +210,7 @@ impl FloorController {
             .await?;
 
         sync_floor_to_sfu(provider, &updated_session, &[], cancel).await?;
-        Ok(FloorTransition {
-            session_id: updated_session.session_id,
-            room: updated_session.room,
-            floor: updated_session.floor,
-            changed: false,
-        })
+        Ok(FloorTransition::from_session(&updated_session, false))
     }
 
     /// Releases `HumanOwned` floor control back to `default_state` and revokes the holder's
@@ -234,12 +258,7 @@ impl FloorController {
         if changed {
             sync_floor_to_sfu(provider, &updated_session, &syncs, cancel).await?;
         }
-        Ok(FloorTransition {
-            session_id: updated_session.session_id,
-            room: updated_session.room,
-            floor: updated_session.floor,
-            changed,
-        })
+        Ok(FloorTransition::from_session(&updated_session, changed))
     }
 
     /// Reaps an expired `HumanOwned` lease back to `default_state` (called by `SessionReconciler`).
@@ -272,12 +291,7 @@ impl FloorController {
                 "failed to sync expired floor lease to SFU"
             );
         }
-        Ok(Some(FloorTransition {
-            session_id: updated_session.session_id,
-            room: updated_session.room,
-            floor: updated_session.floor,
-            changed: true,
-        }))
+        Ok(Some(FloorTransition::from_session(&updated_session, true)))
     }
 
     /// Releases floor control if any participant in `evicted_identities` currently holds the floor.
@@ -320,12 +334,7 @@ impl FloorController {
                 "failed to sync evicted floor holder reset to SFU"
             );
         }
-        Ok(Some(FloorTransition {
-            session_id: updated_session.session_id,
-            room: updated_session.room,
-            floor: updated_session.floor,
-            changed: true,
-        }))
+        Ok(Some(FloorTransition::from_session(&updated_session, true)))
     }
 }
 
@@ -429,7 +438,7 @@ fn apply_floor_acquire(
     Ok((syncs, changed))
 }
 
-fn reset_floor_to_default(
+pub(crate) fn reset_floor_to_default(
     session: &mut RealtimeSessionRecord,
     now_ms: i64,
 ) -> (Vec<PendingParticipantSync>, bool) {
@@ -465,7 +474,7 @@ fn reset_floor_to_default(
     (syncs, true)
 }
 
-async fn sync_floor_to_sfu(
+pub(crate) async fn sync_floor_to_sfu(
     provider: &dyn RealtimeProvider,
     session: &RealtimeSessionRecord,
     syncs: &[PendingParticipantSync],
@@ -514,8 +523,7 @@ async fn sync_floor_to_sfu(
 
 #[must_use]
 pub(crate) fn is_lease_expired(floor: &RealtimeFloorLease, now_ms: i64) -> bool {
-    floor.holder_participant_identity.is_some()
-        && floor.expires_at_ms.is_some_and(|exp| exp <= now_ms)
+    floor.holder_participant_identity.is_some() && floor.is_expired_at(now_ms)
 }
 
 #[must_use]

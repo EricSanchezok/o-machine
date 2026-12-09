@@ -247,23 +247,29 @@ impl RealtimeProvider for LiveKitProvider {
         &self,
         room: &str,
         identity: &str,
-        revoke_token_ts_ms: i64,
+        revoke_token_ts_ms: Option<i64>,
         cancel: &CancelToken,
     ) -> Result<()> {
-        // LiveKit `revoke_token_ts` compares against JWT `nbf` in Unix seconds (not milliseconds).
-        // Add 1 second so a JWT minted in the same wall-clock second is strictly invalidated.
-        let revoke_token_ts_secs = revoke_token_ts_ms.div_euclid(1_000).saturating_add(1);
-        let options = RemoveParticipantOptions {
-            revoke_token_ts: revoke_token_ts_secs,
+        let outcome = if let Some(ts_ms) = revoke_token_ts_ms {
+            // LiveKit `revoke_token_ts` compares against JWT `nbf` in Unix seconds (not milliseconds).
+            // Add 1 second so a JWT minted in the same wall-clock second is strictly invalidated.
+            let revoke_token_ts_secs = ts_ms.div_euclid(1_000).saturating_add(1);
+            let options = RemoveParticipantOptions {
+                revoke_token_ts: revoke_token_ts_secs,
+            };
+            cancel
+                .run_until_cancelled(
+                    self.api
+                        .room()
+                        .remove_participant_with_options(room, identity, options),
+                )
+                .await
+        } else {
+            cancel
+                .run_until_cancelled(self.api.room().remove_participant(room, identity))
+                .await
         };
-        match cancel
-            .run_until_cancelled(
-                self.api
-                    .room()
-                    .remove_participant_with_options(room, identity, options),
-            )
-            .await
-        {
+        match outcome {
             None => Err(RealtimeError::Cancelled(
                 "remove_participant cancelled".to_owned(),
             )),

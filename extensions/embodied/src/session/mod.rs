@@ -1355,33 +1355,36 @@ impl SessionCoordinator {
         }
     }
 
-    /// Consumes sibling `om-ext-realtime` Floor Control signals (`realtime.floor.acquired` /
-    /// `realtime.floor.released`) to yield or return control cleanly (`PausedByHuman`).
+    /// Consumes sibling `om-ext-realtime` Floor Control and room lifecycle signals
+    /// (`realtime.floor.changed` and `realtime.session.closed`) to yield or return control cleanly
+    /// (`PausedByHuman`).
     pub(crate) async fn on_realtime_floor_signal(&self, name: &str, payload: &Value) {
-        let active = match name {
-            "realtime.floor.acquired" | "realtime.teleop.started" => true,
-            "realtime.floor.released" | "realtime.teleop.stopped" => false,
+        let (active, holder) = match name {
+            "realtime.floor.changed" => {
+                let Some(floor) = payload.get("floor") else {
+                    return;
+                };
+                let Some(state) = floor.get("state").and_then(Value::as_str) else {
+                    return;
+                };
+                match state {
+                    "human_owned" => {
+                        let holder = floor
+                            .get("holder_participant_identity")
+                            .or_else(|| floor.get("holder_source_id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        (true, holder)
+                    }
+                    "agent_owned" | "released" => (false, None),
+                    _ => return,
+                }
+            }
+            "realtime.session.closed" => (false, None),
             _ => return,
         };
-        let target = payload
-            .get("body_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let holder = payload
-            .get("holder")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
 
-        let body_ids: Vec<String> = if let Some(id) = target {
-            vec![id]
-        } else {
-            self.sessions
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .keys()
-                .cloned()
-                .collect()
-        };
+        let body_ids = self.resolve_realtime_target_bodies(payload);
         for body_id in body_ids {
             self.on_body_event(
                 &body_id,
@@ -1392,6 +1395,53 @@ impl SessionCoordinator {
             )
             .await;
         }
+    }
+
+    fn resolve_realtime_target_bodies(&self, payload: &Value) -> Vec<String> {
+        if let Some(id) = payload
+            .get("metadata")
+            .and_then(|meta| meta.get("body_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![id.to_owned()];
+        }
+
+        let kind = payload.get("kind").and_then(Value::as_str);
+        if kind != Some("robot") {
+            return Vec::new();
+        }
+
+        if let Some(rk) = payload
+            .get("resource_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(id) = rk
+                .strip_prefix("body:")
+                .or_else(|| rk.strip_prefix("robot:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return vec![id.to_owned()];
+            }
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sessions.contains_key(rk) {
+                return vec![rk.to_owned()];
+            }
+        }
+
+        self.sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Deterministically stops and detaches every Body leased to a `Closed` specialist Bot.

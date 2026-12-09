@@ -163,7 +163,7 @@ async fn token_revoked_matrix_protects_graceful_rotation_and_evicts_emergency_re
     assert!(
         removals
             .iter()
-            .all(|r| r.revoke_token_ts_ms == 1_760_000_000_000)
+            .all(|r| r.revoke_token_ts_ms == Some(1_760_000_000_000))
     );
 
     let signals = h.signals.snapshot();

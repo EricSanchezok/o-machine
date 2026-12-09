@@ -35,6 +35,9 @@ required-features = ["host", "client"]
 
 [features]
 default = ["host", "client"]
+ext-client = [
+    "sdk/ext",
+]
 client = [
     "dep:clap",
     "dep:tokio",
@@ -42,6 +45,7 @@ client = [
     "host/tui",
 ]
 host = [
+    "ext-client",
     "dep:async-trait",
     "dep:clap",
     "dep:httpdate",

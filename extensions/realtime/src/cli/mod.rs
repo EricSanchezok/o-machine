@@ -6,29 +6,34 @@
 
 pub mod ui;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use host::theme::{ColorMode, print_json, terminal_width};
+use host::theme::{ColorMode, muted, print_json, terminal_width, warning_badge};
+use proto::signal::{Signal, SignalFilter};
+use proto::wire::SignalServerFrame;
 use proto::{SourceId, Value};
 use sdk::cli::ExtensionCliTarget;
 use sdk::{GatewayError, OMachineClient};
 use serde::Serialize;
 
-use crate::client::RealtimeControlClient as _;
+use crate::client::RealtimeControlHandle;
 use crate::contract::{
-    RealtimeAgentDispatchSpec, RealtimeDataDelivery, RealtimeDispatchCreateRequest,
-    RealtimeDispatchDeleteRequest, RealtimeDispatchListRequest, RealtimeError,
-    RealtimeFloorAcquireRequest, RealtimeFloorReleaseRequest, RealtimeFloorRenewRequest,
-    RealtimeFloorState, RealtimeIfExistsPolicy, RealtimeJoinRole, RealtimeParticipantKickRequest,
-    RealtimePublishSource, RealtimeSessionCloseRequest, RealtimeSessionGetRequest,
-    RealtimeSessionJoinRequest, RealtimeSessionKind, RealtimeSessionListRequest,
-    RealtimeSessionOpenRequest, RealtimeSessionRefreshTokenRequest, RealtimeSessionSendDataRequest,
-    RealtimeSessionStatus, RealtimeSessionUpdateRequest, RealtimeTrackMuteRequest, Result,
-    TOPIC_CONTROL_RELIABLE, TOPIC_REALTIME_LOSSY,
+    REALTIME_CONTROL_NAMESPACE, RealtimeAgentDispatchSpec, RealtimeDataDelivery,
+    RealtimeDispatchCreateRequest, RealtimeDispatchDeleteRequest, RealtimeDispatchListRequest,
+    RealtimeError, RealtimeFloorAcquireRequest, RealtimeFloorReleaseRequest,
+    RealtimeFloorRenewRequest, RealtimeFloorState, RealtimeIfExistsPolicy, RealtimeJoinRole,
+    RealtimeParticipantKickRequest, RealtimePublishSource, RealtimeSessionCloseRequest,
+    RealtimeSessionGetRequest, RealtimeSessionJoinRequest, RealtimeSessionKind,
+    RealtimeSessionLeaveRequest, RealtimeSessionListRequest, RealtimeSessionOpenRequest,
+    RealtimeSessionRefreshTokenRequest, RealtimeSessionSendDataRequest, RealtimeSessionStatus,
+    RealtimeSessionUpdateRequest, RealtimeTrackMuteRequest, RealtimeTrackPriority,
+    RealtimeTrackSpec, Result, TOPIC_CONTROL_RELIABLE, TOPIC_REALTIME_LOSSY,
 };
 use crate::env::{detect_cli_color_mode, is_json_env_set};
+
+const MAX_WATCH_RECENT_EVENTS: usize = 5;
 
 /// Top-level `om-realtime` companion CLI parser.
 #[derive(Debug, Parser)]
@@ -41,12 +46,15 @@ pub struct RealtimeCli {
     /// Server connection & output flags injected by `om realtime ...`.
     #[command(flatten)]
     pub target: ExtensionCliTarget,
+    /// Target realtime Control Plane namespace (default `"realtime"`).
+    #[arg(long, global = true, default_value = REALTIME_CONTROL_NAMESPACE)]
+    pub namespace: String,
     /// Realtime operation to execute.
     #[command(subcommand)]
     pub command: RealtimeCommand,
 }
 
-/// Supported subcommands under `om realtime`.
+/// Supported top-level commands under `om realtime`.
 #[derive(Debug, Subcommand)]
 pub enum RealtimeCommand {
     /// Show SFU provider health, config revision, active/draining session counts, and reconciler status.
@@ -55,11 +63,13 @@ pub enum RealtimeCommand {
     Doctor,
     /// Open a short-lived demo room, mint a `JoinOffer`, and print clickable `LiveKit` Meet & Connection Test URLs.
     Demo(DemoArgs),
-    /// Poll active realtime sessions in a live terminal view (Ctrl-C to exit).
+    /// Watch active realtime sessions with live `WS /v1/signal` event triggers and periodic fallback refresh.
     Watch(WatchArgs),
-    /// Inspect one session record together with live SFU participants and tracks (`session get --live`).
+    /// Stream live `realtime.*` custom signals over `WS /v1/signal` (NDJSON under `--json`).
+    Events(EventsArgs),
+    /// Inspect one session record together with live SFU participants, tracks, and active agent dispatches.
     Inspect(InspectArgs),
-    /// Manage real-time SFU sessions (`open`, `join`, `refresh-token`, `list`, `get`, `update`, `close`, `send-data`).
+    /// Manage real-time SFU sessions (`open`, `join`, `leave`, `refresh-token`, `list`, `get`, `update`, `close`, `send-data`).
     Session {
         /// Session operation to execute.
         #[command(subcommand)]
@@ -106,20 +116,52 @@ pub struct DemoArgs {
     /// Print raw JWT and tokenized `LiveKit` Meet URL in human terminal output.
     #[arg(long, default_value_t = false)]
     pub show_token: bool,
+    /// Stream live events for the demo session until Ctrl-C, then automatically close the room.
+    #[arg(long, default_value_t = false)]
+    pub wait: bool,
 }
 
 /// Arguments for `om realtime watch`.
 #[derive(Debug, Args)]
 pub struct WatchArgs {
-    /// Polling cadence in seconds (minimum `1`).
+    /// Fallback refresh cadence in seconds (minimum `1`).
     #[arg(long, default_value_t = 2)]
     pub interval_secs: u64,
     /// Optional finite refresh count (runs until Ctrl-C when omitted).
     #[arg(long)]
     pub iterations: Option<usize>,
+    /// Optional session kind filter (`voice`, `browser`, `device`, `robot`, `custom`).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Optional owner `SourceId` filter.
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Optional `resource_key` filter.
+    #[arg(long)]
+    pub resource_key: Option<String>,
     /// Include closed historical sessions in the table.
     #[arg(long, default_value_t = false)]
     pub include_closed: bool,
+    /// Maximum sessions displayed per refresh (`1..=200`).
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Disable `WS /v1/signal` event-driven refreshes and use timer polling only.
+    #[arg(long, default_value_t = false)]
+    pub poll_only: bool,
+}
+
+/// Arguments for `om realtime events`.
+#[derive(Debug, Args)]
+pub struct EventsArgs {
+    /// Restrict output to events targeting one `session_id`.
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Restrict output to one session kind (`voice`, `browser`, `device`, `robot`, `custom`).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Exit cleanly after receiving at most `N` matching events (useful for scripts/CI).
+    #[arg(long)]
+    pub limit: Option<usize>,
 }
 
 /// Arguments for `om realtime inspect`.
@@ -127,25 +169,27 @@ pub struct WatchArgs {
 pub struct InspectArgs {
     /// Target session identifier.
     pub session_id: String,
-    /// Query live SFU participants and published media tracks (defaults to `true`).
-    #[arg(long, default_value_t = true)]
-    pub live: bool,
+    /// Skip querying live SFU participants, tracks, and agent dispatches (inspect stored record only).
+    #[arg(long = "no-live", default_value_t = false)]
+    pub no_live: bool,
 }
 
 /// Subcommands under `om realtime session`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
     /// Explicitly create (or idempotently reuse via `--resource-key`) a real-time SFU session.
-    Open(SessionOpenArgs),
+    Open(Box<SessionOpenArgs>),
     /// Join an active session with a unique multi-window composite identity.
     Join(SessionJoinArgs),
+    /// Gracefully leave a session, releasing any held Floor Control lease automatically.
+    Leave(SessionLeaveArgs),
     /// Re-mint a short-lived JWT in place for an existing `participant_identity`.
     RefreshToken(SessionRefreshTokenArgs),
-    /// List real-time sessions matching optional filters.
+    /// List real-time sessions matching optional filters with cursor pagination.
     List(SessionListArgs),
     /// Inspect one session record with optional `--live` SFU snapshot.
     Get(SessionGetArgs),
-    /// Update low-frequency session title or application metadata.
+    /// Update low-frequency session title, track declarations, or application metadata.
     Update(SessionUpdateArgs),
     /// Close a session and delete its SFU room idempotently.
     Close(SessionCloseArgs),
@@ -162,12 +206,15 @@ pub struct SessionOpenArgs {
     /// Optional human-readable session title.
     #[arg(long)]
     pub title: Option<String>,
-    /// Optional caller-scoped idempotency binding key (e.g. `tab:42`).
+    /// Optional caller-scoped idempotency binding key (e.g. `tab:42`, `body:arm_01`).
     #[arg(long)]
     pub resource_key: Option<String>,
     /// Conflict policy when `resource_key` already exists (`reuse` or `error`).
     #[arg(long, default_value = "reuse")]
     pub if_exists: String,
+    /// Declared track descriptor(s) (`<role>[:<priority>[:<codec_hint>]]`, repeatable).
+    #[arg(long = "track")]
+    pub tracks: Vec<String>,
     /// Initial Floor Control state (`released` or `agent_owned`).
     #[arg(long)]
     pub initial_floor: Option<String>,
@@ -183,10 +230,16 @@ pub struct SessionOpenArgs {
     /// Optional maximum concurrent participants permitted by the SFU.
     #[arg(long)]
     pub max_participants: Option<u32>,
+    /// Optional minimum subscriber playout delay in milliseconds.
+    #[arg(long)]
+    pub min_playout_delay_ms: Option<u32>,
+    /// Optional maximum subscriber playout delay in milliseconds.
+    #[arg(long)]
+    pub max_playout_delay_ms: Option<u32>,
     /// Close automatically when the owning producer leaves the SFU.
     #[arg(long, default_value_t = false)]
     pub close_when_owner_leaves: bool,
-    /// Optional `livekit-agents` worker name(s) to dispatch immediately (repeatable).
+    /// Optional `livekit-agents` worker spec (`<agent_name>` or `<agent_name>=<metadata>`, repeatable).
     #[arg(long = "agent")]
     pub agents: Vec<String>,
     /// Skip minting an initial `JoinOffer` on open.
@@ -198,6 +251,12 @@ pub struct SessionOpenArgs {
     /// Optional display name for the initial join.
     #[arg(long)]
     pub display_name: Option<String>,
+    /// Optional publish source allowlist for the initial join (repeatable).
+    #[arg(long = "allow-source")]
+    pub allowed_sources: Vec<String>,
+    /// Custom non-reserved participant attributes in `key=value` format for the initial join (repeatable).
+    #[arg(long = "attr")]
+    pub attributes: Vec<String>,
     /// Optional JSON application metadata (`om.app_meta`).
     #[arg(long)]
     pub metadata: Option<String>,
@@ -234,6 +293,15 @@ pub struct SessionJoinArgs {
     pub show_token: bool,
 }
 
+/// Arguments for `om realtime session leave`.
+#[derive(Debug, Args)]
+pub struct SessionLeaveArgs {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Composite participant identity (`<source_id>#<join_id>`) leaving the session.
+    pub participant_identity: String,
+}
+
 /// Arguments for `om realtime session refresh-token`.
 #[derive(Debug, Args)]
 pub struct SessionRefreshTokenArgs {
@@ -267,6 +335,12 @@ pub struct SessionListArgs {
     /// Include closed historical sessions when `--status` is omitted.
     #[arg(long, default_value_t = false)]
     pub include_closed: bool,
+    /// Maximum sessions to return per page (`1..=200`, default `50`).
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Opaque keyset pagination cursor returned by a previous `session list` call.
+    #[arg(long)]
+    pub cursor: Option<String>,
 }
 
 /// Arguments for `om realtime session get`.
@@ -287,6 +361,12 @@ pub struct SessionUpdateArgs {
     /// Optional updated title.
     #[arg(long)]
     pub title: Option<String>,
+    /// Replacement declared track descriptor(s) (`<role>[:<priority>[:<codec_hint>]]`, repeatable).
+    #[arg(long = "track", conflicts_with = "clear_tracks")]
+    pub tracks: Vec<String>,
+    /// Explicitly clear all declared tracks on the session.
+    #[arg(long, default_value_t = false, conflicts_with = "tracks")]
+    pub clear_tracks: bool,
     /// Optional updated JSON application metadata (`om.app_meta`).
     #[arg(long)]
     pub metadata: Option<String>,
@@ -380,15 +460,15 @@ pub enum ParticipantCommand {
 /// Subcommands under `om realtime track`.
 #[derive(Debug, Subcommand)]
 pub enum TrackCommand {
-    /// Mute or unmute a participant's published media track without kicking them.
+    /// Mute (or `--unmute`) a participant's published SFU track without kicking.
     Mute {
         /// Target session identifier.
         session_id: String,
-        /// Target composite `participant_identity`.
+        /// Composite `participant_identity`.
         participant_identity: String,
-        /// SFU track SID (from `om realtime inspect <session_id> --live`).
+        /// SFU track SID (from `om realtime inspect <session_id>`).
         track_sid: String,
-        /// Unmute instead of muting (requires `room.enable_remote_unmute: true` on the SFU).
+        /// Unmute instead of muting.
         #[arg(long, default_value_t = false)]
         unmute: bool,
     },
@@ -397,70 +477,71 @@ pub enum TrackCommand {
 /// Subcommands under `om realtime dispatch`.
 #[derive(Debug, Subcommand)]
 pub enum DispatchCommand {
-    /// Dispatch a `livekit-agents` worker into the session room.
+    /// Dispatch an external `livekit-agents` worker into a session room.
     Create {
         /// Target session identifier.
         session_id: String,
         /// Registered `livekit-agents` worker name.
         agent_name: String,
-        /// Optional initialization metadata passed to the agent worker.
+        /// Optional initialization metadata string passed to the agent worker.
         #[arg(long)]
         metadata: Option<String>,
     },
-    /// List active `livekit-agents` dispatches on the session room.
+    /// List active `livekit-agents` dispatches on a session room.
     List {
         /// Target session identifier.
         session_id: String,
     },
-    /// Delete an active `livekit-agents` dispatch from the session room.
+    /// Delete an active `livekit-agents` dispatch from a session room.
     Delete {
         /// Target session identifier.
         session_id: String,
-        /// Dispatch identifier to remove.
+        /// Dispatch ID returned by `dispatch create` / `list`.
         dispatch_id: String,
     },
 }
 
-/// Executes a parsed [`RealtimeCli`] command against the connected O-Machine server.
+/// Executes a parsed [`RealtimeCli`] invocation.
 pub async fn dispatch(cli: RealtimeCli) -> Result<()> {
-    let json_mode = cli.target.is_json(is_json_env_set());
-    let color = detect_cli_color_mode();
+    let json_mode = cli.target.json || is_json_env_set();
+    let color = if json_mode {
+        ColorMode::Plain
+    } else {
+        detect_cli_color_mode()
+    };
     let client = cli
         .target
         .build_client()
         .map_err(RealtimeError::Transport)?;
+    let handle = RealtimeControlHandle::new(&client, &cli.namespace).map_err(map_gateway_err)?;
 
     match cli.command {
-        RealtimeCommand::Status => run_status(&client, json_mode, color).await,
-        RealtimeCommand::Doctor => run_doctor(&client, json_mode, color).await,
-        RealtimeCommand::Demo(args) => run_demo(&client, &args, json_mode, color).await,
-        RealtimeCommand::Watch(args) => run_watch(&client, &args, json_mode, color).await,
-        RealtimeCommand::Inspect(args) => {
-            run_session_get(
-                &client,
-                &SessionGetArgs {
-                    session_id: args.session_id,
-                    live: args.live,
-                },
-                json_mode,
-                color,
-            )
-            .await
+        RealtimeCommand::Status => run_status(&handle, json_mode, color).await,
+        RealtimeCommand::Doctor => run_doctor(&handle, json_mode, color).await,
+        RealtimeCommand::Demo(args) => run_demo(&client, &handle, &args, json_mode, color).await,
+        RealtimeCommand::Watch(args) => run_watch(&client, &handle, &args, json_mode, color).await,
+        RealtimeCommand::Events(args) => {
+            run_events(&client, handle.namespace(), &args, json_mode, color).await
         }
-        RealtimeCommand::Session { action } => run_session(&client, action, json_mode, color).await,
-        RealtimeCommand::Floor { action } => run_floor(&client, action, json_mode, color).await,
+        RealtimeCommand::Inspect(args) => run_inspect(&handle, &args, json_mode, color).await,
+        RealtimeCommand::Session { action } => run_session(&handle, action, json_mode, color).await,
+        RealtimeCommand::Floor { action } => run_floor(&handle, action, json_mode, color).await,
         RealtimeCommand::Participant { action } => {
-            run_participant(&client, action, json_mode, color).await
+            run_participant(&handle, action, json_mode, color).await
         }
-        RealtimeCommand::Track { action } => run_track(&client, action, json_mode, color).await,
+        RealtimeCommand::Track { action } => run_track(&handle, action, json_mode, color).await,
         RealtimeCommand::Dispatch { action } => {
-            run_dispatch(&client, action, json_mode, color).await
+            run_dispatch(&handle, action, json_mode, color).await
         }
     }
 }
 
-async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let report = client.realtime_status().await.map_err(map_gateway_err)?;
+async fn run_status(
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let report = handle.status().await.map_err(map_gateway_err)?;
     if json_mode {
         return emit_json(&report);
     }
@@ -468,11 +549,12 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
     Ok(())
 }
 
-async fn run_doctor(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let report = client
-        .realtime_test_config()
-        .await
-        .map_err(map_gateway_err)?;
+async fn run_doctor(
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let report = handle.test_config().await.map_err(map_gateway_err)?;
     if json_mode {
         emit_json(&report)?;
     } else {
@@ -486,6 +568,7 @@ async fn run_doctor(client: &OMachineClient, json_mode: bool, color: ColorMode) 
 
 async fn run_demo(
     client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: &DemoArgs,
     json_mode: bool,
     color: ColorMode,
@@ -499,34 +582,211 @@ async fn run_demo(
         display_name: Some(args.display_name.clone()),
         ..Default::default()
     };
-    let resp = client
-        .realtime_session_open(&req)
+    let resp = handle.session_open(&req).await.map_err(map_gateway_err)?;
+    if json_mode {
+        emit_json(&resp)?;
+    } else {
+        println!(
+            "{}",
+            ui::render_demo(&resp, args.show_token, color, terminal_width())
+        );
+    }
+    if !args.wait {
+        return Ok(());
+    }
+
+    let session_id = resp.session.session_id.clone();
+    if !json_mode {
+        println!(
+            "\n{}",
+            muted(
+                "Watching live events for demo session (press Ctrl-C to close room and exit)...",
+                color,
+            )
+        );
+    }
+
+    let filter = SignalFilter::custom([format!("{}.*", handle.namespace())]);
+    if let Ok(mut stream) = client.connect_signals(filter).await {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    stream.close().await;
+                    break;
+                }
+                maybe_frame = stream.recv() => {
+                    let Some(Ok(SignalServerFrame::Signal { signal: Signal::Custom(custom) })) = maybe_frame else {
+                        break;
+                    };
+                    if custom.payload.get("session_id").and_then(Value::as_str) != Some(session_id.as_str()) {
+                        continue;
+                    }
+                    if json_mode {
+                        emit_json_line(&custom)?;
+                    } else {
+                        println!(
+                            "{}",
+                            ui::render_signal_event_line(custom.ts_ms, &custom.name, &custom.payload, color)
+                        );
+                    }
+                    if custom.name.ends_with(".session.closed") {
+                        stream.close().await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    let close_resp = handle
+        .session_close(&RealtimeSessionCloseRequest {
+            session_id,
+            reason: Some("demo ended via Ctrl-C".to_owned()),
+        })
         .await
         .map_err(map_gateway_err)?;
     if json_mode {
-        return emit_json(&resp);
+        emit_json(&close_resp)?;
+    } else {
+        println!(
+            "\n{}",
+            ui::render_session_close(&close_resp, color, terminal_width())
+        );
     }
-    println!(
-        "{}",
-        ui::render_demo(&resp, args.show_token, color, terminal_width())
-    );
+    Ok(())
+}
+
+async fn run_events(
+    client: &OMachineClient,
+    namespace: &str,
+    args: &EventsArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let kind_filter = args
+        .kind
+        .as_deref()
+        .map(RealtimeSessionKind::parse)
+        .transpose()?;
+    let pattern = format!("{namespace}.*");
+    let mut stream = client
+        .connect_signals(SignalFilter::custom([pattern.clone()]))
+        .await
+        .map_err(map_gateway_err)?;
+
+    if !json_mode {
+        println!(
+            "{}",
+            muted(
+                &format!("Subscribed to WS /v1/signal ({pattern}); press Ctrl-C to stop."),
+                color,
+            )
+        );
+    }
+    if args.limit == Some(0) {
+        stream.close().await;
+        return Ok(());
+    }
+
+    let mut seen = 0usize;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                stream.close().await;
+                break;
+            }
+            maybe_frame = stream.recv() => {
+                let Some(frame_res) = maybe_frame else {
+                    break;
+                };
+                match frame_res.map_err(map_gateway_err)? {
+                    SignalServerFrame::Signal { signal: Signal::Custom(custom) } => {
+                        if let Some(ref sid) = args.session
+                            && custom.payload.get("session_id").and_then(Value::as_str) != Some(sid.as_str())
+                        {
+                            continue;
+                        }
+                        if let Some(kind) = kind_filter
+                            && custom.payload.get("kind").and_then(Value::as_str) != Some(kind.as_str())
+                        {
+                            continue;
+                        }
+                        if json_mode {
+                            emit_json_line(&custom)?;
+                        } else {
+                            println!(
+                                "{}",
+                                ui::render_signal_event_line(custom.ts_ms, &custom.name, &custom.payload, color)
+                            );
+                        }
+                        seen += 1;
+                        if let Some(limit) = args.limit
+                            && seen >= limit
+                        {
+                            stream.close().await;
+                            break;
+                        }
+                    }
+                    SignalServerFrame::Lagged { channel, skipped } if !json_mode => {
+                        eprintln!(
+                            "{} lagged on signal channel '{channel}' (skipped {skipped} events)",
+                            warning_badge("LAGGED", color)
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     Ok(())
 }
 
 async fn run_watch(
     client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: &WatchArgs,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
+    let kind = args
+        .kind
+        .as_deref()
+        .map(RealtimeSessionKind::parse)
+        .transpose()?;
+    let owner = args
+        .owner
+        .as_deref()
+        .map(|s| {
+            SourceId::new(s).map_err(|err| {
+                RealtimeError::InvalidArgument(format!("invalid owner source_id '{s}': {err}"))
+            })
+        })
+        .transpose()?;
     let interval = Duration::from_secs(args.interval_secs.max(1));
+
+    let mut signal_stream = if args.poll_only {
+        None
+    } else {
+        let filter = SignalFilter::custom([format!("{}.*", handle.namespace())]);
+        client.connect_signals(filter).await.ok()
+    };
+
+    let mut recent_events: VecDeque<String> = VecDeque::with_capacity(MAX_WATCH_RECENT_EVENTS);
     let mut step = 0usize;
+
     loop {
-        let status = client.realtime_status().await.map_err(map_gateway_err)?;
-        let sessions = client
-            .realtime_session_list(&RealtimeSessionListRequest {
+        let status = handle.status().await.map_err(map_gateway_err)?;
+        let sessions = handle
+            .session_list(&RealtimeSessionListRequest {
+                kind,
+                owner: owner.clone(),
+                resource_key: args.resource_key.clone(),
+                status: None,
                 include_closed: args.include_closed,
-                ..Default::default()
+                limit: args.limit,
+                cursor: None,
             })
             .await
             .map_err(map_gateway_err)?;
@@ -535,14 +795,24 @@ async fn run_watch(
             emit_json(&serde_json::json!({
                 "status": status,
                 "sessions": sessions.sessions,
+                "total": sessions.total,
+                "has_more": sessions.has_more,
+                "next_cursor": sessions.next_cursor,
             }))?;
         } else {
             if step > 0 {
                 println!();
             }
+            let events_slice: Vec<String> = recent_events.iter().cloned().collect();
             println!(
                 "{}",
-                ui::render_watch_snapshot(&status, &sessions, color, terminal_width())
+                ui::render_watch_snapshot(
+                    &status,
+                    &sessions,
+                    &events_slice,
+                    color,
+                    terminal_width()
+                )
             );
         }
 
@@ -552,38 +822,123 @@ async fn run_watch(
         {
             break;
         }
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {}
-            _ = tokio::signal::ctrl_c() => break,
+
+        if !wait_watch_tick(&mut signal_stream, interval, &mut recent_events, color).await {
+            break;
         }
     }
     Ok(())
 }
 
+async fn wait_watch_tick(
+    signal_stream: &mut Option<sdk::SignalConnection>,
+    interval: Duration,
+    recent_events: &mut VecDeque<String>,
+    color: ColorMode,
+) -> bool {
+    if let Some(stream) = signal_stream.as_mut() {
+        tokio::select! {
+            () = tokio::time::sleep(interval) => true,
+            _ = tokio::signal::ctrl_c() => {
+                stream.close().await;
+                false
+            }
+            maybe_frame = stream.recv() => {
+                match maybe_frame {
+                    Some(Ok(SignalServerFrame::Signal { signal: Signal::Custom(custom) })) => {
+                        let line = ui::render_signal_event_line(
+                            custom.ts_ms,
+                            &custom.name,
+                            &custom.payload,
+                            color,
+                        );
+                        if recent_events.len() == MAX_WATCH_RECENT_EVENTS {
+                            recent_events.pop_front();
+                        }
+                        recent_events.push_back(line);
+                    }
+                    None | Some(Err(_)) => {
+                        *signal_stream = None;
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+    } else {
+        tokio::select! {
+            () = tokio::time::sleep(interval) => true,
+            _ = tokio::signal::ctrl_c() => false,
+        }
+    }
+}
+
+async fn run_inspect(
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
+    args: &InspectArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let include_live = !args.no_live;
+    let resp = handle
+        .session_get(&RealtimeSessionGetRequest {
+            session_id: args.session_id.clone(),
+            include_live,
+        })
+        .await
+        .map_err(map_gateway_err)?;
+
+    let dispatches = if include_live && resp.session.status != RealtimeSessionStatus::Closed {
+        handle
+            .dispatch_list(&RealtimeDispatchListRequest {
+                session_id: args.session_id.clone(),
+            })
+            .await
+            .ok()
+            .map(|r| r.dispatches)
+    } else {
+        None
+    };
+
+    if json_mode {
+        return emit_json(&serde_json::json!({
+            "session": resp.session,
+            "live_participants": resp.live_participants,
+            "dispatches": dispatches,
+        }));
+    }
+    println!(
+        "{}",
+        ui::render_session_inspect(&resp, dispatches.as_deref(), color, terminal_width())
+    );
+    Ok(())
+}
+
 async fn run_session(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     action: SessionCommand,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     match action {
-        SessionCommand::Open(args) => run_session_open(client, args, json_mode, color).await,
-        SessionCommand::Join(args) => run_session_join(client, args, json_mode, color).await,
+        SessionCommand::Open(args) => run_session_open(handle, *args, json_mode, color).await,
+        SessionCommand::Join(args) => run_session_join(handle, args, json_mode, color).await,
+        SessionCommand::Leave(args) => run_session_leave(handle, args, json_mode, color).await,
         SessionCommand::RefreshToken(args) => {
-            run_session_refresh_token(client, args, json_mode, color).await
+            run_session_refresh_token(handle, args, json_mode, color).await
         }
-        SessionCommand::List(args) => run_session_list(client, args, json_mode, color).await,
-        SessionCommand::Get(args) => run_session_get(client, &args, json_mode, color).await,
-        SessionCommand::Update(args) => run_session_update(client, args, json_mode, color).await,
-        SessionCommand::Close(args) => run_session_close(client, args, json_mode, color).await,
+        SessionCommand::List(args) => run_session_list(handle, args, json_mode, color).await,
+        SessionCommand::Get(args) => run_session_get(handle, &args, json_mode, color).await,
+        SessionCommand::Update(args) => run_session_update(handle, args, json_mode, color).await,
+        SessionCommand::Close(args) => run_session_close(handle, args, json_mode, color).await,
         SessionCommand::SendData(args) => {
-            run_session_send_data(client, args, json_mode, color).await
+            run_session_send_data(handle, args, json_mode, color).await
         }
     }
 }
 
 async fn run_session_open(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionOpenArgs,
     json_mode: bool,
     color: ColorMode,
@@ -600,42 +955,47 @@ async fn run_session_open(
         .as_deref()
         .map(RealtimeJoinRole::parse)
         .transpose()?;
+    let tracks = args
+        .tracks
+        .iter()
+        .map(|raw| parse_track_spec(raw))
+        .collect::<Result<Vec<_>>>()?;
+    let allowed_sources = args
+        .allowed_sources
+        .iter()
+        .map(|s| RealtimePublishSource::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+    let attributes = parse_kv_pairs(&args.attributes)?;
     let metadata = args.metadata.as_deref().map(parse_json_value).transpose()?;
     let agents = args
         .agents
-        .into_iter()
-        .map(|agent_name| RealtimeAgentDispatchSpec {
-            agent_name,
-            metadata: None,
-        })
-        .collect();
+        .iter()
+        .map(|raw| parse_agent_spec(raw))
+        .collect::<Result<Vec<_>>>()?;
 
     let req = RealtimeSessionOpenRequest {
         kind,
         title: args.title,
         resource_key: args.resource_key,
         if_exists,
-        tracks: Vec::new(),
+        tracks,
         metadata,
         initial_floor,
         empty_timeout_secs: args.empty_timeout_secs,
         departure_timeout_secs: args.departure_timeout_secs,
         max_duration_secs: args.max_duration_secs,
         max_participants: args.max_participants,
-        min_playout_delay_ms: None,
-        max_playout_delay_ms: None,
+        min_playout_delay_ms: args.min_playout_delay_ms,
+        max_playout_delay_ms: args.max_playout_delay_ms,
         close_when_owner_leaves: args.close_when_owner_leaves,
         agents,
         join: !args.no_join,
         join_role,
         display_name: args.display_name,
-        allowed_sources: Vec::new(),
-        attributes: BTreeMap::new(),
+        allowed_sources,
+        attributes,
     };
-    let resp = client
-        .realtime_session_open(&req)
-        .await
-        .map_err(map_gateway_err)?;
+    let resp = handle.session_open(&req).await.map_err(map_gateway_err)?;
     if json_mode {
         return emit_json(&resp);
     }
@@ -647,7 +1007,7 @@ async fn run_session_open(
 }
 
 async fn run_session_join(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionJoinArgs,
     json_mode: bool,
     color: ColorMode,
@@ -659,8 +1019,8 @@ async fn run_session_join(
         .map(|s| RealtimePublishSource::parse(s))
         .collect::<Result<Vec<_>>>()?;
     let attributes = parse_kv_pairs(&args.attributes)?;
-    let offer = client
-        .realtime_session_join(&RealtimeSessionJoinRequest {
+    let resp = handle
+        .session_join(&RealtimeSessionJoinRequest {
             session_id: args.session_id,
             role,
             display_name: args.display_name,
@@ -672,23 +1032,46 @@ async fn run_session_join(
         .await
         .map_err(map_gateway_err)?;
     if json_mode {
-        return emit_json(&offer);
+        return emit_json(&resp);
     }
     println!(
         "{}",
-        ui::render_join_offer(&offer, args.show_token, color, terminal_width())
+        ui::render_join_offer(&resp, args.show_token, color, terminal_width())
+    );
+    Ok(())
+}
+
+async fn run_session_leave(
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
+    args: SessionLeaveArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let resp = handle
+        .session_leave(&RealtimeSessionLeaveRequest {
+            session_id: args.session_id,
+            participant_identity: args.participant_identity,
+        })
+        .await
+        .map_err(map_gateway_err)?;
+    if json_mode {
+        return emit_json(&resp);
+    }
+    println!(
+        "{}",
+        ui::render_session_leave(&resp, color, terminal_width())
     );
     Ok(())
 }
 
 async fn run_session_refresh_token(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionRefreshTokenArgs,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
-    let offer = client
-        .realtime_session_refresh_token(&RealtimeSessionRefreshTokenRequest {
+    let resp = handle
+        .session_refresh_token(&RealtimeSessionRefreshTokenRequest {
             session_id: args.session_id,
             participant_identity: args.participant_identity,
             ttl_secs: args.ttl_secs,
@@ -696,17 +1079,17 @@ async fn run_session_refresh_token(
         .await
         .map_err(map_gateway_err)?;
     if json_mode {
-        return emit_json(&offer);
+        return emit_json(&resp);
     }
     println!(
         "{}",
-        ui::render_join_offer(&offer, args.show_token, color, terminal_width())
+        ui::render_join_offer(&resp, args.show_token, color, terminal_width())
     );
     Ok(())
 }
 
 async fn run_session_list(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionListArgs,
     json_mode: bool,
     color: ColorMode,
@@ -730,13 +1113,15 @@ async fn run_session_list(
         .as_deref()
         .map(parse_session_status)
         .transpose()?;
-    let resp = client
-        .realtime_session_list(&RealtimeSessionListRequest {
+    let resp = handle
+        .session_list(&RealtimeSessionListRequest {
             kind,
             owner,
             resource_key: args.resource_key,
             status,
             include_closed: args.include_closed,
+            limit: args.limit,
+            cursor: args.cursor,
         })
         .await
         .map_err(map_gateway_err)?;
@@ -750,18 +1135,50 @@ async fn run_session_list(
     Ok(())
 }
 
+async fn run_session_get(
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
+    args: &SessionGetArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let resp = handle
+        .session_get(&RealtimeSessionGetRequest {
+            session_id: args.session_id.clone(),
+            include_live: args.live,
+        })
+        .await
+        .map_err(map_gateway_err)?;
+    if json_mode {
+        return emit_json(&resp);
+    }
+    println!("{}", ui::render_session_get(&resp, color, terminal_width()));
+    Ok(())
+}
+
 async fn run_session_update(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionUpdateArgs,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
     let metadata = args.metadata.as_deref().map(parse_json_value).transpose()?;
-    let resp = client
-        .realtime_session_update(&RealtimeSessionUpdateRequest {
+    let tracks = if args.clear_tracks {
+        Some(Vec::new())
+    } else if !args.tracks.is_empty() {
+        Some(
+            args.tracks
+                .iter()
+                .map(|raw| parse_track_spec(raw))
+                .collect::<Result<Vec<_>>>()?,
+        )
+    } else {
+        None
+    };
+    let resp = handle
+        .session_update(&RealtimeSessionUpdateRequest {
             session_id: args.session_id,
             title: args.title,
-            tracks: None,
+            tracks,
             metadata,
         })
         .await
@@ -777,13 +1194,13 @@ async fn run_session_update(
 }
 
 async fn run_session_close(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionCloseArgs,
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
-    let resp = client
-        .realtime_session_close(&RealtimeSessionCloseRequest {
+    let resp = handle
+        .session_close(&RealtimeSessionCloseRequest {
             session_id: args.session_id,
             reason: args.reason,
         })
@@ -800,7 +1217,7 @@ async fn run_session_close(
 }
 
 async fn run_session_send_data(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     args: SessionSendDataArgs,
     json_mode: bool,
     color: ColorMode,
@@ -811,8 +1228,8 @@ async fn run_session_send_data(
         RealtimeDataDelivery::Lossy => TOPIC_REALTIME_LOSSY.to_owned(),
     });
     let payload = parse_json_value(&args.payload)?;
-    let resp = client
-        .realtime_session_send_data(&RealtimeSessionSendDataRequest {
+    let resp = handle
+        .session_send_data(&RealtimeSessionSendDataRequest {
             session_id: args.session_id,
             delivery,
             topic,
@@ -828,28 +1245,8 @@ async fn run_session_send_data(
     Ok(())
 }
 
-async fn run_session_get(
-    client: &OMachineClient,
-    args: &SessionGetArgs,
-    json_mode: bool,
-    color: ColorMode,
-) -> Result<()> {
-    let resp = client
-        .realtime_session_get(&RealtimeSessionGetRequest {
-            session_id: args.session_id.clone(),
-            include_live: args.live,
-        })
-        .await
-        .map_err(map_gateway_err)?;
-    if json_mode {
-        return emit_json(&resp);
-    }
-    println!("{}", ui::render_session_get(&resp, color, terminal_width()));
-    Ok(())
-}
-
 async fn run_floor(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     action: FloorCommand,
     json_mode: bool,
     color: ColorMode,
@@ -861,8 +1258,8 @@ async fn run_floor(
             lease_secs,
             force,
         } => {
-            let resp = client
-                .realtime_floor_acquire(&RealtimeFloorAcquireRequest {
+            let resp = handle
+                .floor_acquire(&RealtimeFloorAcquireRequest {
                     session_id,
                     participant_identity,
                     lease_secs,
@@ -884,8 +1281,8 @@ async fn run_floor(
             epoch,
             lease_secs,
         } => {
-            let resp = client
-                .realtime_floor_renew(&RealtimeFloorRenewRequest {
+            let resp = handle
+                .floor_renew(&RealtimeFloorRenewRequest {
                     session_id,
                     lease_epoch: epoch,
                     lease_secs,
@@ -902,8 +1299,8 @@ async fn run_floor(
             Ok(())
         }
         FloorCommand::Release { session_id, epoch } => {
-            let resp = client
-                .realtime_floor_release(&RealtimeFloorReleaseRequest {
+            let resp = handle
+                .floor_release(&RealtimeFloorReleaseRequest {
                     session_id,
                     lease_epoch: epoch,
                 })
@@ -922,7 +1319,7 @@ async fn run_floor(
 }
 
 async fn run_participant(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     action: ParticipantCommand,
     json_mode: bool,
     color: ColorMode,
@@ -942,8 +1339,8 @@ async fn run_participant(
                     })
                 })
                 .transpose()?;
-            let resp = client
-                .realtime_participant_kick(&RealtimeParticipantKickRequest {
+            let resp = handle
+                .participant_kick(&RealtimeParticipantKickRequest {
                     session_id,
                     participant_identity: identity,
                     source_id,
@@ -961,7 +1358,7 @@ async fn run_participant(
 }
 
 async fn run_track(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     action: TrackCommand,
     json_mode: bool,
     color: ColorMode,
@@ -973,8 +1370,8 @@ async fn run_track(
             track_sid,
             unmute,
         } => {
-            let resp = client
-                .realtime_track_mute(&RealtimeTrackMuteRequest {
+            let resp = handle
+                .track_mute(&RealtimeTrackMuteRequest {
                     session_id,
                     participant_identity,
                     track_sid,
@@ -992,7 +1389,7 @@ async fn run_track(
 }
 
 async fn run_dispatch(
-    client: &OMachineClient,
+    handle: &RealtimeControlHandle<'_, OMachineClient>,
     action: DispatchCommand,
     json_mode: bool,
     color: ColorMode,
@@ -1003,8 +1400,8 @@ async fn run_dispatch(
             agent_name,
             metadata,
         } => {
-            let resp = client
-                .realtime_dispatch_create(&RealtimeDispatchCreateRequest {
+            let resp = handle
+                .dispatch_create(&RealtimeDispatchCreateRequest {
                     session_id,
                     agent_name,
                     metadata,
@@ -1021,8 +1418,8 @@ async fn run_dispatch(
             Ok(())
         }
         DispatchCommand::List { session_id } => {
-            let resp = client
-                .realtime_dispatch_list(&RealtimeDispatchListRequest { session_id })
+            let resp = handle
+                .dispatch_list(&RealtimeDispatchListRequest { session_id })
                 .await
                 .map_err(map_gateway_err)?;
             if json_mode {
@@ -1038,8 +1435,8 @@ async fn run_dispatch(
             session_id,
             dispatch_id,
         } => {
-            let resp = client
-                .realtime_dispatch_delete(&RealtimeDispatchDeleteRequest {
+            let resp = handle
+                .dispatch_delete(&RealtimeDispatchDeleteRequest {
                     session_id,
                     dispatch_id,
                 })
@@ -1055,6 +1452,47 @@ async fn run_dispatch(
             Ok(())
         }
     }
+}
+
+fn parse_track_spec(raw: &str) -> Result<RealtimeTrackSpec> {
+    let mut parts = raw.splitn(3, ':');
+    let role = parts.next().unwrap_or_default().trim();
+    if role.is_empty() {
+        return Err(RealtimeError::InvalidArgument(format!(
+            "invalid track spec '{raw}' (expected <role>[:<priority>[:<codec_hint>]])"
+        )));
+    }
+    let priority = match parts.next() {
+        Some(p) if !p.trim().is_empty() => RealtimeTrackPriority::parse(p)?,
+        _ => RealtimeTrackPriority::Normal,
+    };
+    let codec_hint = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(RealtimeTrackSpec {
+        role: role.to_owned(),
+        priority,
+        codec_hint,
+        dynacast: true,
+    })
+}
+
+fn parse_agent_spec(raw: &str) -> Result<RealtimeAgentDispatchSpec> {
+    let (name, metadata) = match raw.split_once('=') {
+        Some((n, m)) => (n.trim(), Some(m.to_owned())),
+        None => (raw.trim(), None),
+    };
+    if name.is_empty() {
+        return Err(RealtimeError::InvalidArgument(format!(
+            "invalid agent spec '{raw}' (expected <agent_name>[=<metadata>])"
+        )));
+    }
+    Ok(RealtimeAgentDispatchSpec {
+        agent_name: name.to_owned(),
+        metadata,
+    })
 }
 
 fn parse_if_exists(raw: &str) -> Result<RealtimeIfExistsPolicy> {
@@ -1139,4 +1577,11 @@ fn map_gateway_err(err: GatewayError) -> RealtimeError {
 
 fn emit_json<T: Serialize>(value: &T) -> Result<()> {
     print_json(value).map_err(|err| RealtimeError::Transport(format!("write JSON output: {err}")))
+}
+
+fn emit_json_line<T: Serialize>(value: &T) -> Result<()> {
+    let line = serde_json::to_string(value)
+        .map_err(|err| RealtimeError::Transport(format!("encode NDJSON event: {err}")))?;
+    println!("{line}");
+    Ok(())
 }

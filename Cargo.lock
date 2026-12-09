@@ -3155,6 +3155,7 @@ dependencies = [
  "jsonschema",
  "kernel",
  "libc",
+ "om-ext-realtime",
  "process-wrap",
  "proto",
  "rand 0.10.4",
