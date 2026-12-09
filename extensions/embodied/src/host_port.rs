@@ -21,13 +21,29 @@ use proto::{BlobId, BotId, SourceId, Value};
 use sdk::{CancelToken, ExtensionSender, OMachineClient};
 
 use crate::blob_bridge::{BlobBridge, UploadedBlob};
-use crate::contract::{EmbodiedError, LABEL_EMBODIED_BODY, Result};
+use crate::contract::{EmbodiedError, LABEL_EMBODIED_BODY, Result, signal_name};
+
+/// Serializes `event` and emits it onto `SignalBus` under `<host.signal_prefix()>.<suffix>`.
+pub(crate) async fn emit_typed_signal<T: serde::Serialize + Sync>(
+    host: &dyn EmbodiedHostPort,
+    suffix: &str,
+    event: &T,
+) {
+    let Ok(payload) = serde_json::to_value(event) else {
+        return;
+    };
+    let name = signal_name(host.signal_prefix(), suffix);
+    let _ = host.emit_signal(&name, payload).await;
+}
 
 /// Async host-boundary port used by all `om-ext-embodied` subsystems.
 #[async_trait]
 pub(crate) trait EmbodiedHostPort: Send + Sync + 'static {
     /// Returns the authoritative `SourceId` assigned to this extension (e.g. `"ext:embodied"`).
     fn source_id(&self) -> &SourceId;
+
+    /// Returns the active custom `SignalBus` prefix (e.g. `"embodied"` or `"embodied-lab"`).
+    fn signal_prefix(&self) -> &str;
 
     /// Returns current Unix wall-clock milliseconds.
     fn now_ms(&self) -> i64 {
@@ -80,6 +96,7 @@ pub(crate) trait EmbodiedHostPort: Send + Sync + 'static {
 /// Production [`EmbodiedHostPort`] backed by [`OMachineClient`] + dynamic [`ExtensionSender`].
 pub(crate) struct GatewayEmbodiedHostPort {
     source_id: SourceId,
+    signal_prefix: String,
     omachine: OMachineClient,
     sender: RwLock<Option<ExtensionSender>>,
 }
@@ -88,20 +105,23 @@ impl std::fmt::Debug for GatewayEmbodiedHostPort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayEmbodiedHostPort")
             .field("source_id", &self.source_id)
+            .field("signal_prefix", &self.signal_prefix)
             .finish_non_exhaustive()
     }
 }
 
 impl GatewayEmbodiedHostPort {
-    /// Creates a host port backed by `omachine` and an optional initial `ExtensionSender`.
+    /// Creates a host port backed by `omachine`, `signal_prefix`, and an optional initial `ExtensionSender`.
     #[must_use]
     pub(crate) fn new(
         source_id: SourceId,
+        signal_prefix: String,
         omachine: OMachineClient,
         sender: Option<ExtensionSender>,
     ) -> Self {
         Self {
             source_id,
+            signal_prefix,
             omachine,
             sender: RwLock::new(sender),
         }
@@ -128,6 +148,10 @@ impl GatewayEmbodiedHostPort {
 impl EmbodiedHostPort for GatewayEmbodiedHostPort {
     fn source_id(&self) -> &SourceId {
         &self.source_id
+    }
+
+    fn signal_prefix(&self) -> &str {
+        &self.signal_prefix
     }
 
     async fn state_set(&self, key: &str, value: Value) -> Result<()> {

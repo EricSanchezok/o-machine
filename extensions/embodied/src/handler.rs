@@ -9,8 +9,8 @@
 //! - Upcall #2 (`Skill`): Body-declared operational manuals synced via `SkillsSync`.
 //! - Upcall #3 (`Hook`): `< 1 ms` KV-cache-safe `BeforeInfer` hook (`embodied_state`).
 //! - Upcall #4 (`Signal`): `Bots` (`BotStatus::Closed`), `Auth` (`TokenRevoked`), `Custom`
-//!   (`realtime` Floor Control), plus emitting `embodied.*`.
-//! - Upcall #5 (`Control`): 21 symmetrical `embodied.*` RPCs.
+//!   (`realtime` Floor Control), plus emitting `<namespace>.*`.
+//! - Upcall #5 (`Control`): 24 symmetrical `<namespace>.*` RPCs with 3-tier authorization.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -21,18 +21,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use proto::actor::Actor;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::control::{DoctorCheck, DoctorStatus};
 use proto::event::{Part, Source};
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::signal::{Signal, SignalFilter, SignalSpec, SignalTopic};
+use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::store::BotStatus;
 use proto::time::format_utc_rfc3339;
 use proto::wire::ExtensionRegistration;
-use proto::{
-    CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, SourceId,
-    Value,
-};
+use proto::{CapabilityOutput, ExtensionConfigSnapshot, SourceId, Value};
 use sdk::{
     CancelToken, ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSender,
     ExtensionSignalContext, OMachineClient,
@@ -48,23 +46,24 @@ use crate::body::{BodyRegistry, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    AttachToolArgs, BodyBindCerebellumRequest, BodyIdRequest, BodyListResponse,
-    BodySafetyLockRequest, BodySummary, BodyTokenCreateResponse, BodyUpsertRequest,
-    CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK,
-    CONTROL_BODY_REMOVE, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK,
-    CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST,
-    CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT,
-    CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT,
-    CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    CerebellumIdRequest, CerebellumUpsertRequest, DEFAULT_BEFORE_INFER_TIMEOUT_MS,
-    DEFAULT_EMBODIED_GROUP, DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport,
-    EmbodiedError, EmbodiedStatusReport, HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY,
-    ListBodiesToolArgs, ObserveToolArgs, RemoveResponse, Result, SIGNAL_BODY_OFFLINE,
-    SIGNAL_BODY_ONLINE, SIGNAL_SESSION_EMERGENCY, SIGNAL_SESSION_ESCALATED,
-    SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
-    SessionListResponse, SessionSnapshot, SessionTraceRequest, SessionTraceResponse,
-    SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE,
-    TOOL_SET_DIRECTIVE, TOOL_STOP,
+    AttachToolArgs, BodyBindCerebellumRequest, BodyIdRequest, BodyListRequest, BodyListResponse,
+    BodyPatchRequest, BodySafetyLockRequest, BodySenseRpcRequest, BodySummary,
+    BodyTokenCreateResponse, BodyTransportSpec, BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM,
+    CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK, CONTROL_BODY_PATCH,
+    CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE,
+    CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST,
+    CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST,
+    CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP,
+    CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, CerebellumIdRequest, CerebellumListRequest, CerebellumPatchRequest,
+    CerebellumUpsertRequest, DEFAULT_BEFORE_INFER_TIMEOUT_MS, DEFAULT_EMBODIED_GROUP,
+    DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport, EmbodiedError,
+    EmbodiedStatusReport, HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY, ListBodiesToolArgs,
+    ObserveToolArgs, RemoveResponse, Result, SessionDetachRequest, SessionEmergencyStopRequest,
+    SessionEmergencyStopResponse, SessionListRequest, SessionListResponse, SessionSnapshot,
+    SessionTraceRequest, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
+    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, control_service_spec,
+    signal_specs,
 };
 use crate::host_port::{EmbodiedHostPort, GatewayEmbodiedHostPort};
 use crate::layout::EmbodiedLayout;
@@ -74,9 +73,58 @@ use crate::vault::EmbodiedVault;
 const TRANSPORT_EVENT_QUEUE_CAP: usize = 512;
 const GRACE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Authorization tier enforced per Control Plane action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlAccessTier {
+    /// Read-only inspection or sensory capture (`Actor::Control` or `Actor::Extension`).
+    ReadOnly,
+    /// Safety-tightening emergency / lock / detach (`Actor::Control` or authorized `Actor::Extension`).
+    SafetyTighten,
+    /// Security-sensitive mutation, unlocking, or credential minting (strictly `Actor::Control`).
+    OperatorOnly,
+}
+
+fn control_access_tier(action: &str) -> ControlAccessTier {
+    match action {
+        CONTROL_STATUS
+        | CONTROL_TEST_CONFIG
+        | CONTROL_CEREBELLUM_LIST
+        | CONTROL_CEREBELLUM_GET
+        | CONTROL_BODY_LIST
+        | CONTROL_BODY_GET
+        | CONTROL_BODY_SENSE
+        | CONTROL_SESSION_LIST
+        | CONTROL_SESSION_INSPECT
+        | CONTROL_SESSION_TRACE => ControlAccessTier::ReadOnly,
+        CONTROL_BODY_LOCK | CONTROL_SESSION_DETACH | CONTROL_SESSION_EMERGENCY_STOP => {
+            ControlAccessTier::SafetyTighten
+        }
+        _ => ControlAccessTier::OperatorOnly,
+    }
+}
+
+fn derive_signal_prefix(source_id: &SourceId, control_namespace: Option<&str>) -> String {
+    control_namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                source_id
+                    .as_str()
+                    .strip_prefix("ext:")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(EMBODIED_CONTROL_NAMESPACE)
+                    .to_owned()
+            },
+            str::to_owned,
+        )
+}
+
 /// Top-level universal real-time embodied dual-brain extension runtime (`oms-ext-embodied`).
 pub struct EmbodiedManager {
     gateway_port: Arc<GatewayEmbodiedHostPort>,
+    control_namespace: Option<String>,
+    config_revision: AtomicU64,
     vault: Arc<EmbodiedVault>,
     cerebellums: Arc<CerebellumRegistry>,
     bodies: Arc<BodyRegistry>,
@@ -96,6 +144,11 @@ impl std::fmt::Debug for EmbodiedManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmbodiedManager")
             .field("source_id", self.gateway_port.source_id())
+            .field("control_namespace", &self.control_namespace)
+            .field(
+                "config_revision",
+                &self.config_revision.load(Ordering::Relaxed),
+            )
             .field("cerebellum_count", &self.cerebellums.count())
             .field("body_count", &self.bodies.body_count())
             .field("online_body_count", &self.bodies.online_body_count())
@@ -113,6 +166,7 @@ impl EmbodiedManager {
     pub async fn start(
         omachine: OMachineClient,
         source_id: SourceId,
+        control_namespace: Option<String>,
         layout: EmbodiedLayout,
         master_key_file: Option<&Path>,
         fallback_config: EmbodiedRuntimeConfig,
@@ -120,7 +174,16 @@ impl EmbodiedManager {
     ) -> Result<Arc<Self>> {
         fallback_config.validate()?;
         let vault = Arc::new(EmbodiedVault::open(&layout, master_key_file)?);
-        let gateway_port = Arc::new(GatewayEmbodiedHostPort::new(source_id, omachine, sender));
+        let control_namespace = control_namespace
+            .map(|ns| ns.trim().to_owned())
+            .filter(|ns| !ns.is_empty());
+        let signal_prefix = derive_signal_prefix(&source_id, control_namespace.as_deref());
+        let gateway_port = Arc::new(GatewayEmbodiedHostPort::new(
+            source_id,
+            signal_prefix,
+            omachine,
+            sender,
+        ));
         let host: Arc<dyn EmbodiedHostPort> =
             Arc::clone(&gateway_port) as Arc<dyn EmbodiedHostPort>;
 
@@ -173,6 +236,8 @@ impl EmbodiedManager {
 
         let manager = Arc::new(Self {
             gateway_port,
+            control_namespace,
+            config_revision: AtomicU64::new(0),
             vault,
             cerebellums,
             bodies,
@@ -266,8 +331,16 @@ impl EmbodiedManager {
     }
 
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
+    ///
+    /// Pass `control_namespace = None` when `--no-control-namespace` is active (disables Control
+    /// Plane registration while keeping `<source-suffix>.*` signal specs and capabilities).
     #[must_use]
-    pub fn registration(source: Source) -> ExtensionRegistration {
+    pub fn registration(source: Source, control_namespace: Option<&str>) -> ExtensionRegistration {
+        let signal_prefix = derive_signal_prefix(&source.id, control_namespace);
+        let control_services = control_namespace
+            .map(str::trim)
+            .filter(|ns| !ns.is_empty())
+            .map_or_default(|ns| vec![control_service_spec(ns)]);
         ExtensionRegistration::new(source)
             .with_name("Embodied Dual-Brain")
             .with_version(env!("CARGO_PKG_VERSION"))
@@ -278,8 +351,8 @@ impl EmbodiedManager {
                 SignalFilter::topics([SignalTopic::Bots, SignalTopic::Auth, SignalTopic::Custom])
                     .with_exclude_self(true),
             )
-            .with_signal_specs(Self::signal_specs())
-            .with_control_services(Self::control_services())
+            .with_signal_specs(signal_specs(&signal_prefix))
+            .with_control_services(control_services)
     }
 
     /// Builds the base `AgentExposure::Bot` capability group (`ext_embodied_body__*`).
@@ -411,70 +484,6 @@ impl EmbodiedManager {
                 .with_timeout_ms(DEFAULT_BEFORE_INFER_TIMEOUT_MS)
                 .with_on_error(HookFailurePolicy::FailOpen),
         ]
-    }
-
-    /// Declares all 5 custom `embodied.*` `SignalSpec`s.
-    #[must_use]
-    pub fn signal_specs() -> Vec<SignalSpec> {
-        let contract = proto::SignalContract::new(
-            EMBODIED_CONTROL_NAMESPACE,
-            proto::ContractVersion::new(1, 0),
-        )
-        .ok();
-        let attach = |mut spec: SignalSpec| {
-            spec.contract.clone_from(&contract);
-            spec
-        };
-        vec![
-            attach(SignalSpec::new(SIGNAL_BODY_ONLINE)
-                .with_description("Emitted when an external Body Adapter authenticates and completes body.handshake")),
-            attach(SignalSpec::new(SIGNAL_BODY_OFFLINE)
-                .with_description("Emitted when a connected Body Adapter disconnects")),
-            attach(SignalSpec::new(SIGNAL_SESSION_ESCALATED)
-                .with_description("Emitted when EscalationGate dispatches an escalation to a bound specialist Bot")),
-            attach(SignalSpec::new(SIGNAL_SESSION_EMERGENCY)
-                .with_description("Emitted when a Body hazard or operator kill-switch triggers EmergencyHold/PausedByHuman")),
-            attach(SignalSpec::new(SIGNAL_SESSION_SAFETY_LOCK_CHANGED)
-                .with_description("Emitted when a Body's explicit safety lock transitions between locked and unlocked")),
-        ]
-    }
-
-    /// Declares the 21 symmetrical `embodied.*` Control Plane actions.
-    #[must_use]
-    pub fn control_services() -> Vec<ControlServiceSpec> {
-        let mut spec = ControlServiceSpec::new(EMBODIED_CONTROL_NAMESPACE)
-            .with_description(
-                "Universal real-time embodied dual-brain runtime: remote Cerebellum registry, external Body lifecycle & safety lock, and live session telemetry/emergency stop",
-            )
-            .with_actions(vec![
-                    ControlActionSpec::new(CONTROL_STATUS, "Inspect embodied runtime health, listener address, and counts"),
-                    ControlActionSpec::new(CONTROL_TEST_CONFIG, "Validate declarative embodied runtime configuration"),
-                    ControlActionSpec::new(CONTROL_CEREBELLUM_LIST, "List registered remote Cerebellum endpoints and mode defaults"),
-                    ControlActionSpec::new(CONTROL_CEREBELLUM_GET, "Inspect one registered remote Cerebellum by id"),
-                    ControlActionSpec::new(CONTROL_CEREBELLUM_UPSERT, "Register or update a remote Cerebellum API endpoint"),
-                    ControlActionSpec::new(CONTROL_CEREBELLUM_REMOVE, "Remove a registered remote Cerebellum and its vault secret"),
-                    ControlActionSpec::new(CONTROL_CEREBELLUM_TEST, "Probe connectivity and inference latency of a remote Cerebellum"),
-                    ControlActionSpec::new(CONTROL_BODY_LIST, "List registered Bodies together with live status and session state"),
-                    ControlActionSpec::new(CONTROL_BODY_GET, "Inspect one Body by body_id"),
-                    ControlActionSpec::new(CONTROL_BODY_UPSERT, "Register or update an external Body Adapter entry"),
-                    ControlActionSpec::new(CONTROL_BODY_REMOVE, "Remove a Body, revoke its token, and unmount its dynamic tools"),
-                    ControlActionSpec::new(CONTROL_BODY_BIND_CEREBELLUM, "Bind a Body to a remote Cerebellum (or null/'none' for Brain-only)"),
-                    ControlActionSpec::new(CONTROL_BODY_TOKEN_CREATE, "Mint a fresh Reverse-WS Bearer token for a Body (shown once)"),
-                    ControlActionSpec::new(CONTROL_BODY_TOKEN_REVOKE, "Revoke a Body's Reverse-WS Bearer token and close live connection"),
-                    ControlActionSpec::new(CONTROL_BODY_UNLOCK, "Explicitly unlock a Body's safety lock (SafetyLocked -> ReadyIdle)"),
-                    ControlActionSpec::new(CONTROL_BODY_LOCK, "Explicitly lock a Body's safety lock and stop motion"),
-                    ControlActionSpec::new(CONTROL_SESSION_LIST, "List all active Body sessions"),
-                    ControlActionSpec::new(CONTROL_SESSION_INSPECT, "Inspect one Body session snapshot"),
-                    ControlActionSpec::new(CONTROL_SESSION_TRACE, "Export recent black-box ticks from SessionRecorder"),
-                    ControlActionSpec::new(CONTROL_SESSION_DETACH, "Forcefully detach a Body session from its bound Bot"),
-                    ControlActionSpec::new(CONTROL_SESSION_EMERGENCY_STOP, "Operator kill-switch: EmergencyHold and PausedByHuman on one or all Bodies"),
-                ]);
-        spec.interface = proto::InterfaceContract::new(
-            EMBODIED_CONTROL_NAMESPACE,
-            proto::ContractVersion::new(1, 0),
-        )
-        .ok();
-        vec![spec]
     }
 
     async fn spawn_background_tasks(
@@ -777,30 +786,45 @@ impl EmbodiedManager {
         payload: Value,
         ctx: &ExtensionCallContext,
     ) -> Result<Value> {
-        // Read-only actions allow Actor::Control or sibling Actor::Extension; mutating actions require Actor::Control.
-        let is_read_only = matches!(
-            action,
-            CONTROL_STATUS
-                | CONTROL_TEST_CONFIG
-                | CONTROL_CEREBELLUM_LIST
-                | CONTROL_CEREBELLUM_GET
-                | CONTROL_BODY_LIST
-                | CONTROL_BODY_GET
-                | CONTROL_SESSION_LIST
-                | CONTROL_SESSION_INSPECT
-                | CONTROL_SESSION_TRACE
-        );
-        if !is_read_only {
-            match ctx.actor() {
-                Some(Actor::Control { .. }) | None => {}
+        let ns_label = self
+            .control_namespace
+            .as_deref()
+            .unwrap_or(EMBODIED_CONTROL_NAMESPACE);
+        match control_access_tier(action) {
+            ControlAccessTier::ReadOnly | ControlAccessTier::SafetyTighten => match ctx.actor() {
+                Some(Actor::Control { .. } | Actor::Extension { .. }) => {}
                 Some(other) => {
                     return Err(EmbodiedError::Unauthorized(format!(
-                        "mutating control action 'embodied.{action}' requires operator Control actor (got {})",
+                        "control action '{ns_label}.{action}' requires Control or Extension actor (got {})",
                         other.label()
                     )));
                 }
-            }
+                None => {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "control action '{ns_label}.{action}' requires an authenticated Control or Extension actor"
+                    )));
+                }
+            },
+            ControlAccessTier::OperatorOnly => match ctx.actor() {
+                Some(Actor::Control { .. }) => {}
+                Some(other) => {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "operator control action '{ns_label}.{action}' requires operator Control actor (got {})",
+                        other.label()
+                    )));
+                }
+                None => {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "operator control action '{ns_label}.{action}' requires an authenticated operator Control actor"
+                    )));
+                }
+            },
         }
+
+        let caller_ext_id = match ctx.actor() {
+            Some(Actor::Extension { id, .. }) => Some(id.as_str()),
+            _ => None,
+        };
 
         match action {
             CONTROL_STATUS => {
@@ -812,6 +836,8 @@ impl EmbodiedManager {
                 let ws_addr = self.ws_bound_addr().await.map(|a| a.to_string());
                 let report = EmbodiedStatusReport {
                     source_id: self.gateway_port.source_id().to_string(),
+                    control_namespace: self.control_namespace.clone(),
+                    config_revision: self.config_revision.load(Ordering::Acquire),
                     ws_listen_addr: ws_addr,
                     base_group: DEFAULT_EMBODIED_GROUP.to_owned(),
                     cerebellum_count: self.cerebellums.count(),
@@ -833,26 +859,148 @@ impl EmbodiedManager {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let ws_addr = self.ws_bound_addr().await.map(|a| a.to_string());
-                match cfg.validate() {
-                    Ok(()) => encode_value(EmbodiedConfigTestReport {
-                        ok: true,
-                        ws_listen_addr: ws_addr.clone(),
-                        message: format!(
-                            "embodied runtime configuration valid (ws_listen={}, grace={}s, cerebellums={}, bodies={})",
-                            ws_addr.as_deref().unwrap_or("disabled"),
-                            cfg.disconnect_grace_secs,
-                            self.cerebellums.count(),
-                            self.bodies.body_count()
+                let mut checks = Vec::with_capacity(4);
+
+                let config_res = cfg.validate();
+                checks.push(match &config_res {
+                    Ok(()) => DoctorCheck {
+                        name: "runtime_config".to_owned(),
+                        status: DoctorStatus::Pass,
+                        summary: format!(
+                            "Runtime config valid (grace={}s, default_max_rate_hz={})",
+                            cfg.disconnect_grace_secs, cfg.default_max_rate_hz
                         ),
-                    }),
-                    Err(err) => encode_value(EmbodiedConfigTestReport {
-                        ok: false,
-                        ws_listen_addr: ws_addr,
-                        message: err.to_string(),
-                    }),
-                }
+                        details: None,
+                    },
+                    Err(err) => DoctorCheck {
+                        name: "runtime_config".to_owned(),
+                        status: DoctorStatus::Fail,
+                        summary: "Invalid embodied runtime configuration".to_owned(),
+                        details: Some(err.to_string()),
+                    },
+                });
+
+                let configured_ws = cfg
+                    .ws_listen_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                checks.push(match (&ws_addr, configured_ws) {
+                    (Some(bound), _) => DoctorCheck {
+                        name: "reverse_ws_listener".to_owned(),
+                        status: DoctorStatus::Pass,
+                        summary: format!("Bound on {bound}"),
+                        details: None,
+                    },
+                    (None, Some(wanted)) => DoctorCheck {
+                        name: "reverse_ws_listener".to_owned(),
+                        status: DoctorStatus::Fail,
+                        summary: "Configured reverse-WS listener is not bound".to_owned(),
+                        details: Some(format!("configured ws_listen_addr: {wanted}")),
+                    },
+                    (None, None) => DoctorCheck {
+                        name: "reverse_ws_listener".to_owned(),
+                        status: DoctorStatus::Warn,
+                        summary: "Reverse-WS listener disabled (outbound transports only)"
+                            .to_owned(),
+                        details: None,
+                    },
+                });
+
+                let cereb_list = self.cerebellums.list(&CerebellumListRequest::default());
+                let open_circuits: Vec<String> = cereb_list
+                    .cerebellums
+                    .iter()
+                    .filter(|c| c.circuit_open)
+                    .map(|c| c.spec.id.clone())
+                    .collect();
+                checks.push(if cereb_list.cerebellums.is_empty() {
+                    DoctorCheck {
+                        name: "cerebellums".to_owned(),
+                        status: DoctorStatus::Warn,
+                        summary: "0 cerebellums registered (Brain-only mode)".to_owned(),
+                        details: None,
+                    }
+                } else if !open_circuits.is_empty() {
+                    DoctorCheck {
+                        name: "cerebellums".to_owned(),
+                        status: DoctorStatus::Warn,
+                        summary: format!(
+                            "{} registered ({} circuit open)",
+                            cereb_list.cerebellums.len(),
+                            open_circuits.len()
+                        ),
+                        details: Some(format!("circuit open: {}", open_circuits.join(", "))),
+                    }
+                } else {
+                    DoctorCheck {
+                        name: "cerebellums".to_owned(),
+                        status: DoctorStatus::Pass,
+                        summary: format!(
+                            "{} registered, all circuits closed",
+                            cereb_list.cerebellums.len()
+                        ),
+                        details: None,
+                    }
+                });
+
+                let specs = self.bodies.list_specs();
+                let missing_tokens: Vec<String> = specs
+                    .iter()
+                    .filter(|s| {
+                        matches!(s.transport, BodyTransportSpec::ReverseWs)
+                            && !self.vault.has_body_token(&s.id)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                let online = self.bodies.online_body_count();
+                let active = self.sessions.active_session_count();
+                checks.push(if missing_tokens.is_empty() {
+                    DoctorCheck {
+                        name: "bodies".to_owned(),
+                        status: DoctorStatus::Pass,
+                        summary: format!(
+                            "{online}/{} online, {active} active sessions",
+                            specs.len()
+                        ),
+                        details: None,
+                    }
+                } else {
+                    DoctorCheck {
+                        name: "bodies".to_owned(),
+                        status: DoctorStatus::Warn,
+                        summary: format!(
+                            "{online}/{} online, {active} active ({} missing reverse-WS token)",
+                            specs.len(),
+                            missing_tokens.len()
+                        ),
+                        details: Some(format!("missing tokens: {}", missing_tokens.join(", "))),
+                    }
+                });
+
+                let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
+                let message = match config_res {
+                    Ok(()) if ok => format!(
+                        "embodied runtime configuration valid (ws_listen={}, grace={}s, cerebellums={}, bodies={})",
+                        ws_addr.as_deref().unwrap_or("disabled"),
+                        cfg.disconnect_grace_secs,
+                        cereb_list.cerebellums.len(),
+                        specs.len()
+                    ),
+                    Ok(()) => "embodied runtime checks reported failure (see checks)".to_owned(),
+                    Err(err) => err.to_string(),
+                };
+                encode_value(EmbodiedConfigTestReport {
+                    ok,
+                    ws_listen_addr: ws_addr,
+                    message,
+                    checks,
+                })
             }
-            CONTROL_CEREBELLUM_LIST => encode_value(self.cerebellums.list()),
+            CONTROL_CEREBELLUM_LIST => {
+                let req: CerebellumListRequest = decode_args(payload)?;
+                encode_value(self.cerebellums.list(&req))
+            }
             CONTROL_CEREBELLUM_GET => {
                 let req: CerebellumIdRequest = decode_args(payload)?;
                 encode_value(self.cerebellums.get(&req.id)?)
@@ -860,6 +1008,10 @@ impl EmbodiedManager {
             CONTROL_CEREBELLUM_UPSERT => {
                 let req: CerebellumUpsertRequest = decode_args(payload)?;
                 encode_value(self.cerebellums.upsert(req).await?)
+            }
+            CONTROL_CEREBELLUM_PATCH => {
+                let req: CerebellumPatchRequest = decode_args(payload)?;
+                encode_value(self.cerebellums.patch(req).await?)
             }
             CONTROL_CEREBELLUM_REMOVE => {
                 let req: CerebellumIdRequest = decode_args(payload)?;
@@ -883,10 +1035,25 @@ impl EmbodiedManager {
                 encode_value(report)
             }
             CONTROL_BODY_LIST => {
+                let req: BodyListRequest = decode_args(payload)?;
                 let specs = self.bodies.list_specs();
                 let mut bodies = Vec::with_capacity(specs.len());
                 for s in specs {
-                    bodies.push(self.build_body_summary(&s.id)?);
+                    let summary = self.build_body_summary(&s.id)?;
+                    if req.online.is_some_and(|o| summary.online != o) {
+                        continue;
+                    }
+                    if req.state.is_some_and(|st| summary.session.state != st) {
+                        continue;
+                    }
+                    if req
+                        .bot_id
+                        .as_ref()
+                        .is_some_and(|b| summary.session.bound_bot_id.as_ref() != Some(b))
+                    {
+                        continue;
+                    }
+                    bodies.push(summary);
                 }
                 encode_value(BodyListResponse { bodies })
             }
@@ -897,6 +1064,11 @@ impl EmbodiedManager {
             CONTROL_BODY_UPSERT => {
                 let req: BodyUpsertRequest = decode_args(payload)?;
                 let spec = self.bodies.upsert(req).await?;
+                encode_value(self.build_body_summary(&spec.id)?)
+            }
+            CONTROL_BODY_PATCH => {
+                let req: BodyPatchRequest = decode_args(payload)?;
+                let spec = self.bodies.patch(req).await?;
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_REMOVE => {
@@ -922,7 +1094,7 @@ impl EmbodiedManager {
             }
             CONTROL_BODY_TOKEN_CREATE => {
                 let req: BodyIdRequest = decode_args(payload)?;
-                let raw_token = self.bodies.create_token(&req.body_id)?;
+                let raw_token = self.bodies.create_token(&req.body_id).await?;
                 let ws_url = self
                     .ws_bound_addr()
                     .await
@@ -947,11 +1119,30 @@ impl EmbodiedManager {
             }
             CONTROL_BODY_LOCK => {
                 let req: BodySafetyLockRequest = decode_args(payload)?;
-                encode_value(self.sessions.lock_body(&req.body_id, req.reason).await?)
+                let reason = req.reason.or_else(|| {
+                    caller_ext_id.map(|ext| format!("safety lock by extension '{ext}'"))
+                });
+                encode_value(self.sessions.lock_body(&req.body_id, reason).await?)
             }
-            CONTROL_SESSION_LIST => encode_value(SessionListResponse {
-                sessions: self.sessions.list_snapshots(),
-            }),
+            CONTROL_BODY_SENSE => {
+                let req: BodySenseRpcRequest = decode_args(payload)?;
+                let resp = self
+                    .sessions
+                    .sense_body(
+                        &req.body_id,
+                        req.include_media,
+                        req.stream_ids,
+                        ctx.cancel(),
+                    )
+                    .await?;
+                encode_value(resp)
+            }
+            CONTROL_SESSION_LIST => {
+                let req: SessionListRequest = decode_args(payload)?;
+                encode_value(SessionListResponse {
+                    sessions: self.sessions.list_snapshots(&req),
+                })
+            }
             CONTROL_SESSION_INSPECT => {
                 let req: BodyIdRequest = decode_args(payload)?;
                 if self.bodies.get_spec(&req.body_id).is_none() {
@@ -964,27 +1155,35 @@ impl EmbodiedManager {
             }
             CONTROL_SESSION_TRACE => {
                 let req: SessionTraceRequest = decode_args(payload)?;
-                let entries = self
-                    .sessions
-                    .session_trace(&req.body_id, req.limit.unwrap_or(50))?;
-                encode_value(SessionTraceResponse {
-                    body_id: req.body_id,
-                    entries,
-                })
+                let trace = self.sessions.session_trace(
+                    &req.body_id,
+                    req.limit.unwrap_or(50),
+                    req.after_step_sequence,
+                )?;
+                encode_value(trace)
             }
             CONTROL_SESSION_DETACH => {
-                let req: BodyIdRequest = decode_args(payload)?;
+                let req: SessionDetachRequest = decode_args(payload)?;
+                let reason = req.reason.unwrap_or_else(|| {
+                    caller_ext_id.map_or_else(
+                        || "operator detach".to_owned(),
+                        |ext| format!("detach by extension '{ext}'"),
+                    )
+                });
                 let snap = self
                     .sessions
-                    .detach(None, Some(&req.body_id), None, "operator detach")
+                    .detach(None, Some(&req.body_id), None, &reason)
                     .await?;
                 encode_value(snap)
             }
             CONTROL_SESSION_EMERGENCY_STOP => {
                 let req: SessionEmergencyStopRequest = decode_args(payload)?;
+                let reason = req.reason.or_else(|| {
+                    caller_ext_id.map(|ext| format!("emergency stop by extension '{ext}'"))
+                });
                 let stopped_bodies = self
                     .sessions
-                    .operator_emergency_stop(req.body_id.as_deref(), req.reason)
+                    .operator_emergency_stop(req.body_id.as_deref(), reason)
                     .await?;
                 encode_value(SessionEmergencyStopResponse { stopped_bodies })
             }
@@ -1022,6 +1221,8 @@ impl ExtensionHandler for EmbodiedManager {
                         .await;
                 }
                 self.sessions.on_config_reloaded();
+                self.config_revision
+                    .store(config.revision, Ordering::Release);
                 info!(
                     revision = config.revision,
                     "embodied runtime config reloaded"
@@ -1140,7 +1341,7 @@ impl ExtensionHandler for EmbodiedManager {
         payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
-        if namespace != EMBODIED_CONTROL_NAMESPACE {
+        if self.control_namespace.as_deref() != Some(namespace) {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unhandled control namespace '{namespace}'"
             )));

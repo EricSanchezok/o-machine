@@ -2,20 +2,25 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Terminal table, status card, and session trace renderers for `om-embodied`, built exclusively
-//! on [`host::theme`] for visual parity with O-Machine's core `om` and companion CLIs.
+//! Terminal table, status card, doctor report, media sense, live signal, and session trace
+//! renderers for `om-embodied`, built exclusively on [`host::theme`] for visual parity with
+//! O-Machine's core `om` and companion CLIs.
 
 use std::fmt::Write as _;
 
 use host::theme::{
-    ColorMode, error_badge, muted, render_header, render_kv_table_for_width,
+    ColorMode, accent, error_badge, muted, render_header, render_kv_table_for_width,
     render_table_for_width, success_badge, terminal_width, warning_badge,
 };
+use proto::Value;
+use proto::control::DoctorStatus;
+use proto::time::format_utc_rfc3339;
 
 use crate::contract::{
-    BodyListResponse, BodySummary, BodyTokenCreateResponse, CerebellumListResponse,
-    CerebellumSummary, CerebellumTestReport, EmbodiedStatusReport, SessionListResponse,
-    SessionSnapshot, SessionTraceResponse,
+    BodyListResponse, BodySenseRpcResponse, BodySummary, BodyTokenCreateResponse,
+    BodyTransportSpec, CerebellumListResponse, CerebellumSummary, CerebellumTestReport,
+    EmbodiedConfigTestReport, EmbodiedStatusReport, SessionListResponse, SessionSnapshot,
+    SessionState, SessionTraceResponse,
 };
 
 /// Renders the `om embodied status` overview card.
@@ -23,6 +28,15 @@ use crate::contract::{
 pub fn render_status(report: &EmbodiedStatusReport, color: ColorMode) -> String {
     let mut rows: Vec<(&str, String)> = vec![
         ("Source ID", report.source_id.clone()),
+        (
+            "Control Namespace",
+            report
+                .control_namespace
+                .as_deref()
+                .unwrap_or("disabled")
+                .to_owned(),
+        ),
+        ("Config Revision", report.config_revision.to_string()),
         (
             "Reverse-WS Listen",
             report
@@ -73,6 +87,47 @@ pub fn render_status(report: &EmbodiedStatusReport, color: ColorMode) -> String 
     out
 }
 
+/// Renders the `om embodied doctor` structured readiness report.
+#[must_use]
+pub fn render_doctor(report: &EmbodiedConfigTestReport, color: ColorMode) -> String {
+    let overall = if report.ok {
+        success_badge("PASS", color)
+    } else {
+        error_badge("FAIL", color)
+    };
+    let mut out = format!("{}  {overall}\n", render_header("Embodied Doctor", color));
+    if !report.checks.is_empty() {
+        let rows: Vec<Vec<String>> = report
+            .checks
+            .iter()
+            .map(|c| {
+                let badge = match c.status {
+                    DoctorStatus::Pass => success_badge("PASS", color),
+                    DoctorStatus::Warn => warning_badge("WARN", color),
+                    DoctorStatus::Fail => error_badge("FAIL", color),
+                };
+                let summary = match c.details.as_deref() {
+                    Some(detail) if !detail.trim().is_empty() => {
+                        format!("{} ({})", c.summary, detail)
+                    }
+                    _ => c.summary.clone(),
+                };
+                vec![badge, c.name.clone(), summary]
+            })
+            .collect();
+        out.push_str(&render_table_for_width(
+            &["Status", "Check", "Summary"],
+            &rows,
+            &[2],
+            color,
+            terminal_width(),
+        ));
+        out.push('\n');
+    }
+    let _ = write!(out, "{}", muted(&report.message, color));
+    out
+}
+
 /// Renders the `om embodied cerebellum list` table.
 #[must_use]
 pub fn render_cerebellum_list(list: &CerebellumListResponse, color: ColorMode) -> String {
@@ -90,11 +145,14 @@ pub fn render_cerebellum_list(list: &CerebellumListResponse, color: ColorMode) -
                 .map(|m| m.as_str())
                 .collect();
             let health = if c.circuit_open {
-                format!("circuit_open ({} fails)", c.consecutive_failures)
+                error_badge(
+                    &format!("circuit_open ({} fails)", c.consecutive_failures),
+                    color,
+                )
             } else if let Some(ms) = c.last_latency_ms {
-                format!("ok ({ms}ms)")
+                success_badge(&format!("ok ({ms}ms)"), color)
             } else {
-                "ready".to_owned()
+                muted("ready", color)
             };
             vec![
                 c.spec.id.clone(),
@@ -118,7 +176,7 @@ pub fn render_cerebellum_list(list: &CerebellumListResponse, color: ColorMode) -
     )
 }
 
-/// Renders a single [`CerebellumSummary`].
+/// Renders a single [`CerebellumSummary`] with all configured parameters.
 #[must_use]
 pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> String {
     let modes: Vec<&str> = c
@@ -128,12 +186,18 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
         .map(|m| m.as_str())
         .collect();
     let health = if c.circuit_open {
-        "circuit_open".to_owned()
+        error_badge(
+            &format!("circuit_open ({} fails)", c.consecutive_failures),
+            color,
+        )
     } else {
-        "healthy".to_owned()
+        success_badge("healthy", color)
     };
-    let mut rows: Vec<(&str, String)> = vec![
-        ("ID", c.spec.id.clone()),
+    let mut rows: Vec<(&str, String)> = vec![("ID", c.spec.id.clone())];
+    if let Some(ref name) = c.spec.display_name {
+        rows.push(("Display Name", name.clone()));
+    }
+    rows.extend([
         ("Protocol", c.spec.protocol.as_str().to_owned()),
         ("Endpoint", c.spec.endpoint.clone()),
         ("Model", c.spec.model.as_deref().unwrap_or("-").to_owned()),
@@ -147,6 +211,44 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
             if c.spec.stateful_session { "yes" } else { "no" }.to_owned(),
         ),
         (
+            "Action Space",
+            c.spec.action_space_id.as_deref().unwrap_or("-").to_owned(),
+        ),
+        (
+            "Observation Space",
+            c.spec
+                .observation_space_id
+                .as_deref()
+                .unwrap_or("-")
+                .to_owned(),
+        ),
+        (
+            "Timeout",
+            c.spec
+                .timeout_ms
+                .map_or_else(|| "default".to_owned(), |ms| format!("{ms} ms")),
+        ),
+        (
+            "Max Tokens",
+            c.spec
+                .max_tokens
+                .map_or_else(|| "-".to_owned(), |t| t.to_string()),
+        ),
+        (
+            "Reasoning Effort",
+            c.spec
+                .reasoning_effort
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+        ),
+        (
+            "Auth Header",
+            c.spec
+                .auth_header_name
+                .as_deref()
+                .unwrap_or("Authorization (Bearer)")
+                .to_owned(),
+        ),
+        (
             "Vault Secret",
             if c.has_secret { "configured" } else { "none" }.to_owned(),
         ),
@@ -154,8 +256,18 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
             "Fallback ID",
             c.spec.fallback_id.as_deref().unwrap_or("-").to_owned(),
         ),
+        (
+            "Last Latency",
+            c.last_latency_ms
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms")),
+        ),
         ("Circuit", health),
-    ];
+    ]);
+    if !c.spec.extra.is_empty() {
+        let mut keys: Vec<&str> = c.spec.extra.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        rows.push(("Extra Keys", keys.join(", ")));
+    }
     if let Some(ref err) = c.last_error {
         rows.push(("Last Error", err.clone()));
     }
@@ -186,17 +298,20 @@ pub fn render_body_list(list: &BodyListResponse, color: ColorMode) -> String {
         .bodies
         .iter()
         .map(|b| {
-            let online = if b.online { "online" } else { "offline" }.to_owned();
-            let lock = if b.session.safety_locked {
-                "locked"
+            let online = if b.online {
+                success_badge("online", color)
             } else {
-                "unlocked"
-            }
-            .to_owned();
+                muted("offline", color)
+            };
+            let lock = if b.session.safety_locked {
+                warning_badge("locked", color)
+            } else {
+                muted("unlocked", color)
+            };
             vec![
                 b.spec.id.clone(),
                 online,
-                b.session.state.as_str().to_owned(),
+                format_session_state_badge(b.session.state, color),
                 b.session
                     .bound_bot_id
                     .as_ref()
@@ -233,15 +348,31 @@ pub fn render_body_list(list: &BodyListResponse, color: ColorMode) -> String {
     )
 }
 
-/// Renders a single [`BodySummary`].
+/// Renders a single [`BodySummary`] with full transport and handshake details.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn render_body_detail(b: &BodySummary, color: ColorMode) -> String {
-    let online = if b.online { "online" } else { "offline" }.to_owned();
-    let rows: Vec<(&str, String)> = vec![
+    let online = if b.online {
+        success_badge("online", color)
+    } else {
+        muted("offline", color)
+    };
+    let transport = match &b.spec.transport {
+        BodyTransportSpec::ReverseWs => "reverse_ws".to_owned(),
+        BodyTransportSpec::Stdio { command, .. } => format!("stdio ({command})"),
+        BodyTransportSpec::ForwardWs { url } => format!("forward_ws ({url})"),
+    };
+    let mut rows: Vec<(&str, String)> = vec![
         ("Body ID", b.spec.id.clone()),
         ("Display Name", b.session.display_name.clone()),
+    ];
+    if let Some(ref kind) = b.session.kind_label {
+        rows.push(("Kind", kind.clone()));
+    }
+    rows.extend([
+        ("Transport", transport),
         ("Online", online),
-        ("State", b.session.state.as_str().to_owned()),
+        ("State", format_session_state_badge(b.session.state, color)),
         (
             "Bound Bot",
             b.session
@@ -261,7 +392,11 @@ pub fn render_body_detail(b: &BodySummary, color: ColorMode) -> String {
         ),
         (
             "Safety Locked",
-            if b.session.safety_locked { "yes" } else { "no" }.to_owned(),
+            if b.session.safety_locked {
+                warning_badge("yes", color)
+            } else {
+                "no".to_owned()
+            },
         ),
         (
             "Cerebellum",
@@ -283,7 +418,49 @@ pub fn render_body_detail(b: &BodySummary, color: ColorMode) -> String {
                 .unwrap_or("-")
                 .to_owned(),
         ),
-    ];
+    ]);
+    if let Some(ref hs) = b.handshake {
+        let modes: Vec<&str> = hs
+            .supported_action_modes
+            .iter()
+            .map(|m| m.as_str())
+            .collect();
+        rows.push(("Action Modes", modes.join(", ")));
+        if let Some(ref space) = hs.action_space_spec {
+            rows.push((
+                "Action Space",
+                format!(
+                    "{} ({}D, dt={}ms, H={})",
+                    space.action_space_id,
+                    space.dimensions.len(),
+                    space.dt_ms,
+                    space.horizon
+                ),
+            ));
+        }
+        rows.push(("Max Rate", format!("{} Hz", hs.max_rate_hz)));
+        if !hs.media_streams.is_empty() {
+            let streams: Vec<&str> = hs
+                .media_streams
+                .iter()
+                .map(|m| m.stream_id.as_str())
+                .collect();
+            rows.push(("Media Streams", streams.join(", ")));
+        }
+        let tool_summary = if hs.domain_tools.is_empty() {
+            "0".to_owned()
+        } else if hs.domain_tools.len() <= 5 {
+            let names: Vec<&str> = hs.domain_tools.iter().map(|t| t.name.as_str()).collect();
+            format!("{} ({})", hs.domain_tools.len(), names.join(", "))
+        } else {
+            hs.domain_tools.len().to_string()
+        };
+        rows.push(("Domain Tools", tool_summary));
+        rows.push(("Skills", hs.skills.len().to_string()));
+    }
+    if let Some(grace_ms) = b.grace_expires_at_ms {
+        rows.push(("Grace Expires", format_utc_rfc3339(grace_ms)));
+    }
     render_kv_table_for_width(&rows, color, terminal_width())
 }
 
@@ -307,6 +484,92 @@ pub fn render_body_token(resp: &BodyTokenCreateResponse, color: ColorMode) -> St
     out
 }
 
+/// Renders `om embodied body sense` telemetry and any uploaded/saved media frames.
+#[must_use]
+pub fn render_body_sense(
+    resp: &BodySenseRpcResponse,
+    saved_files: &[(String, String)],
+    color: ColorMode,
+) -> String {
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Body ID", resp.body_id.clone()),
+        ("Sequence", resp.sequence.to_string()),
+        ("Observed UTC", format_utc_rfc3339(resp.timestamp_ms)),
+        ("Tensors", resp.tensors.len().to_string()),
+        ("Frames", resp.frames.len().to_string()),
+        ("Cues", resp.cues.len().to_string()),
+        ("Options", resp.options.len().to_string()),
+    ];
+    if !resp.summary_text.trim().is_empty() {
+        rows.push(("Summary", resp.summary_text.clone()));
+    }
+    if let Some(ref active) = resp.active_execution {
+        rows.push((
+            "Active Execution",
+            format!("{} (elapsed {}ms)", active.action_id, active.elapsed_ms),
+        ));
+    }
+    if !resp.state.is_null()
+        && !resp
+            .state
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && let Ok(compact) = serde_json::to_string(&resp.state)
+    {
+        rows.push(("State", compact));
+    }
+
+    let mut out = render_header("Body Sense", color);
+    out.push('\n');
+    out.push_str(&render_kv_table_for_width(&rows, color, terminal_width()));
+
+    if !resp.frames.is_empty() {
+        let frame_rows: Vec<Vec<String>> = resp
+            .frames
+            .iter()
+            .map(|f| {
+                let dims = match (f.width, f.height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                    _ => "-".to_owned(),
+                };
+                let saved = saved_files
+                    .iter()
+                    .find(|(fid, _)| fid == &f.frame_id)
+                    .map_or("-", |(_, path)| path.as_str())
+                    .to_owned();
+                vec![
+                    f.stream_id.clone(),
+                    f.frame_id.clone(),
+                    f.blob_id.to_string(),
+                    f.mime.clone(),
+                    dims,
+                    format!("{} B", f.size_bytes),
+                    saved,
+                ]
+            })
+            .collect();
+        let _ = write!(out, "\n\n{}\n", accent("Captured Media Frames", color));
+        out.push_str(&render_table_for_width(
+            &[
+                "Stream", "Frame ID", "Blob ID", "MIME", "Dims", "Size", "Saved",
+            ],
+            &frame_rows,
+            &[2, 6],
+            color,
+            terminal_width(),
+        ));
+    }
+    if !resp.missing_frames.is_empty() {
+        let _ = write!(
+            out,
+            "\n\n{} missing frames: {}",
+            warning_badge("WARN", color),
+            resp.missing_frames.join(", ")
+        );
+    }
+    out
+}
+
 /// Renders the `om embodied session list` table.
 #[must_use]
 pub fn render_session_list(list: &SessionListResponse, color: ColorMode) -> String {
@@ -320,7 +583,7 @@ pub fn render_session_list(list: &SessionListResponse, color: ColorMode) -> Stri
             let intent = s.directive.as_ref().map_or("-", |d| d.intent.as_str());
             vec![
                 s.body_id.clone(),
-                s.state.as_str().to_owned(),
+                format_session_state_badge(s.state, color),
                 s.bound_bot_id
                     .as_ref()
                     .map_or("-", |id| id.as_str())
@@ -356,8 +619,15 @@ pub fn render_session_list(list: &SessionListResponse, color: ColorMode) -> Stri
 pub fn render_session_detail(s: &SessionSnapshot, color: ColorMode) -> String {
     let mut rows: Vec<(&str, String)> = vec![
         ("Body ID", s.body_id.clone()),
-        ("Online", if s.online { "yes" } else { "no" }.to_owned()),
-        ("State", s.state.as_str().to_owned()),
+        (
+            "Online",
+            if s.online {
+                success_badge("yes", color)
+            } else {
+                muted("no", color)
+            },
+        ),
+        ("State", format_session_state_badge(s.state, color)),
         (
             "Bound Bot",
             s.bound_bot_id
@@ -367,7 +637,11 @@ pub fn render_session_detail(s: &SessionSnapshot, color: ColorMode) -> String {
         ),
         (
             "Safety Locked",
-            if s.safety_locked { "yes" } else { "no" }.to_owned(),
+            if s.safety_locked {
+                warning_badge("yes", color)
+            } else {
+                "no".to_owned()
+            },
         ),
         (
             "Cerebellum",
@@ -382,6 +656,11 @@ pub fn render_session_detail(s: &SessionSnapshot, color: ColorMode) -> String {
             s.last_perception_sequence.to_string(),
         ),
         (
+            "Last Perception UTC",
+            s.last_perception_at_ms
+                .map_or_else(|| "-".to_owned(), format_utc_rfc3339),
+        ),
+        (
             "Steps (total / stale / escalations)",
             format!(
                 "{} / {} / {}",
@@ -391,6 +670,9 @@ pub fn render_session_detail(s: &SessionSnapshot, color: ColorMode) -> String {
     ];
     if let Some(ref d) = s.directive {
         rows.push(("Directive Intent", d.intent.clone()));
+        if let Some(exp_ms) = d.expires_at_ms {
+            rows.push(("Directive Expires", format_utc_rfc3339(exp_ms)));
+        }
     }
     if let Some(ref preview) = s.last_summary_preview {
         rows.push(("Latest Summary", preview.clone()));
@@ -401,7 +683,8 @@ pub fn render_session_detail(s: &SessionSnapshot, color: ColorMode) -> String {
     render_kv_table_for_width(&rows, color, terminal_width())
 }
 
-/// Renders the `om embodied session trace` ring buffer table.
+/// Renders the `om embodied session trace` ring buffer table with UTC timestamps, canonical
+/// `snake_case` dispositions, and diagnostic notes.
 #[must_use]
 pub fn render_session_trace(trace: &SessionTraceResponse, color: ColorMode) -> String {
     if trace.entries.is_empty() {
@@ -416,20 +699,23 @@ pub fn render_session_trace(trace: &SessionTraceResponse, color: ColorMode) -> S
                 .map_or_else(|| "-".to_owned(), |p| format!("{p:.2}"));
             vec![
                 e.step_sequence.to_string(),
+                format_utc_rfc3339(e.timestamp_ms),
                 e.directive_revision.to_string(),
                 e.perception_sequence.to_string(),
                 e.cerebellum_id.clone(),
                 e.latency_ms.to_string(),
                 e.selected_option_id.as_deref().unwrap_or("-").to_owned(),
                 top1,
-                format!("{:?}", e.disposition),
+                e.disposition.as_str().to_owned(),
                 e.escalation_code.as_deref().unwrap_or("-").to_owned(),
+                e.note.as_deref().unwrap_or("-").to_owned(),
             ]
         })
         .collect();
-    render_table_for_width(
+    let mut out = render_table_for_width(
         &[
             "Step",
+            "Time (UTC)",
             "Rev",
             "PSeq",
             "Cerebellum",
@@ -438,10 +724,154 @@ pub fn render_session_trace(trace: &SessionTraceResponse, color: ColorMode) -> S
             "Top1",
             "Disposition",
             "Escalation",
+            "Note",
         ],
         &rows,
-        &[8],
+        &[10],
         color,
         terminal_width(),
-    )
+    );
+    if trace.has_more {
+        let _ = write!(
+            out,
+            "\n{}",
+            muted(
+                &format!(
+                    "... more entries available (latest step_sequence={})",
+                    trace.latest_step_sequence
+                ),
+                color,
+            )
+        );
+    }
+    out
+}
+
+/// Renders one live custom signal line for `om embodied events` and `om embodied watch`.
+#[must_use]
+pub fn render_signal_event_line(
+    ts_ms: i64,
+    name: &str,
+    payload: &Value,
+    color: ColorMode,
+) -> String {
+    let ts = format_utc_rfc3339(ts_ms);
+    let tag = if name.ends_with(".session.emergency") {
+        error_badge(name, color)
+    } else if name.ends_with(".session.escalated") || name.ends_with(".session.safety_lock_changed")
+    {
+        warning_badge(name, color)
+    } else if name.ends_with(".body.online") {
+        success_badge(name, color)
+    } else if name.ends_with(".body.offline") {
+        muted(name, color)
+    } else {
+        accent(name, color)
+    };
+
+    let detail = if name.ends_with(".body.online") {
+        let body = str_field(payload, "body_id");
+        let tools = payload
+            .get("domain_tool_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let unlock = payload
+            .get("require_safety_unlock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        format!("body={body} tools={tools} require_unlock={unlock}")
+    } else if name.ends_with(".body.offline") {
+        let body = str_field(payload, "body_id");
+        let reason = str_field(payload, "reason");
+        format!("body={body} reason={reason}")
+    } else if name.ends_with(".session.changed") {
+        let body = str_field(payload, "body_id");
+        let change = str_field(payload, "change");
+        let state = str_field(payload, "state");
+        let rev = payload
+            .get("directive_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        format!("body={body} change={change} state={state} rev={rev}")
+    } else if name.ends_with(".session.escalated") {
+        let body = str_field(payload, "body_id");
+        let code = str_field(payload, "code");
+        let urgency = str_field(payload, "urgency");
+        let reason = str_field(payload, "reason");
+        format!("body={body} code={code} urgency={urgency} reason={reason}")
+    } else if name.ends_with(".session.emergency") {
+        let body = str_field(payload, "body_id");
+        let source = str_field(payload, "source");
+        let code = str_field(payload, "code");
+        let reason = str_field(payload, "reason");
+        format!("body={body} source={source} code={code} reason={reason}")
+    } else if name.ends_with(".session.safety_lock_changed") {
+        let body = str_field(payload, "body_id");
+        let locked = payload
+            .get("locked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state = str_field(payload, "state");
+        let reason = str_field(payload, "reason");
+        format!("body={body} locked={locked} state={state} reason={reason}")
+    } else if name.ends_with(".registry.changed") {
+        let entity = str_field(payload, "entity");
+        let id = str_field(payload, "id");
+        let action = str_field(payload, "action");
+        format!("{entity}={id} action={action}")
+    } else {
+        serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned())
+    };
+
+    format!("{}  {tag}  {detail}", muted(&ts, color))
+}
+
+/// Renders one snapshot frame for `om embodied watch`.
+#[must_use]
+pub fn render_watch_snapshot(
+    status: &EmbodiedStatusReport,
+    sessions: &SessionListResponse,
+    recent_events: &[String],
+    color: ColorMode,
+) -> String {
+    let summary = format!(
+        "ns={} bodies={}/{} active={} cerebellums={} rev={}",
+        status.control_namespace.as_deref().unwrap_or("-"),
+        status.online_body_count,
+        status.body_count,
+        status.active_session_count,
+        status.cerebellum_count,
+        status.config_revision,
+    );
+    let mut out = format!(
+        "{}\n{}\n\n{}",
+        render_header("Embodied Watch", color),
+        muted(&summary, color),
+        render_session_list(sessions, color)
+    );
+    if !recent_events.is_empty() {
+        let _ = write!(out, "\n\n{}", accent("Recent Signals", color));
+        for line in recent_events {
+            let _ = write!(out, "\n  {line}");
+        }
+    }
+    out
+}
+
+fn format_session_state_badge(state: SessionState, color: ColorMode) -> String {
+    match state {
+        SessionState::CerebellumActive | SessionState::BrainToolActive => {
+            success_badge(state.as_str(), color)
+        }
+        SessionState::ReadyIdle => accent(state.as_str(), color),
+        SessionState::SafetyLocked | SessionState::PausedByHuman => {
+            warning_badge(state.as_str(), color)
+        }
+        SessionState::EmergencyHold => error_badge(state.as_str(), color),
+        SessionState::Detached => muted(state.as_str(), color),
+    }
+}
+
+fn str_field<'a>(payload: &'a Value, key: &str) -> &'a str {
+    payload.get(key).and_then(Value::as_str).unwrap_or("-")
 }

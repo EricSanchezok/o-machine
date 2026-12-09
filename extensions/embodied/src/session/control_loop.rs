@@ -22,8 +22,8 @@ use tracing::{debug, warn};
 use crate::contract::{
     ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyPerceptionFrame, BodyStopCommand,
     BodyStopMode, CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
-    CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedError, EscalationUrgency,
-    HysteresisDecisionKind, SessionState, SessionTraceEntry,
+    CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
+    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SessionState, SessionTraceEntry,
 };
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
@@ -344,7 +344,9 @@ async fn process_single_tick(
         );
 
         if let Some(decision) = urgent_esc {
-            coordinator.dispatch_escalation(body_id, decision).await;
+            coordinator
+                .dispatch_escalation(body_id, decision, EmbodiedEmergencySource::Escalation)
+                .await;
         }
         return;
     }
@@ -503,7 +505,9 @@ async fn process_single_tick(
                 })
                 .await;
         }
-        coordinator.dispatch_escalation(body_id, decision).await;
+        coordinator
+            .dispatch_escalation(body_id, decision, EmbodiedEmergencySource::Escalation)
+            .await;
     }
 }
 

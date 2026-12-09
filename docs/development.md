@@ -77,7 +77,7 @@ Every first-party and third-party extension conforms to O-Machine's five-pillar 
 O-Machine separates first-party extensions into two deployment classes based on where their authoritative state lives:
 
 - **Singleton cloud-hub services** (`memory`, `scheduler`, `todo`, `mcp`) maintain a single cloud-authoritative database or registry per `oms` instance and bind one canonical Control Plane namespace (`memory.*`, `scheduler.*`, `todo.*`, `mcp.*`).
-- **Multi-instance node-bound extensions** (`workspace`, `browser`, `realtime`, and future machine/environment-bound nodes such as `desktop`, `device`, or `robot`) bind to a specific host filesystem, GPU, browser profile, SFU cluster, or local peripheral and MUST run concurrently across distinct `ExtensionId`s (`ext:<id>`, mounted via `om ext install <pkg> --as <id>` or sidecar `[[extensions.external]]` `manifest_file` + `extension_id`, e.g. `ext:workspace` + `ext:workspace-macbook` + `ext:workspace-gpu`) against one `oms` without colliding on capabilities, hooks, signals, or Control Plane namespaces.
+- **Multi-instance node-bound extensions** (`workspace`, `browser`, `realtime`, `embodied`, and future machine/environment-bound nodes such as `desktop`, `device`, or `robot`) bind to a specific host filesystem, GPU, browser profile, SFU cluster, or local peripheral/body fleet and MUST run concurrently across distinct `ExtensionId`s (`ext:<id>`, mounted via `om ext install <pkg> --as <id>` or sidecar `[[extensions.external]]` `manifest_file` + `extension_id`, e.g. `ext:workspace` + `ext:workspace-macbook` + `ext:embodied-lab`) against one `oms` without colliding on capabilities, hooks, signals, or Control Plane namespaces.
 
 Every multi-instance node-bound extension must uphold five invariants:
 

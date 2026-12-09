@@ -35,15 +35,18 @@ required-features = ["host", "client"]
 
 [features]
 default = ["host", "client"]
+ext-client = [
+    "sdk/ext",
+]
 client = [
     "dep:clap",
-    "dep:cliclack",
     "dep:tokio",
     "dep:zeroize",
     "sdk/ext-cli",
     "host/tui",
 ]
 host = [
+    "ext-client",
     "dep:async-trait",
     "dep:base64",
     "dep:bytes",
@@ -76,7 +79,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 clap = { workspace = true, optional = true }
-cliclack = { workspace = true, optional = true }
 
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }

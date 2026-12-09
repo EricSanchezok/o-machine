@@ -28,7 +28,6 @@ use proto::event::Part;
 use proto::time::format_utc_rfc3339;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
-use serde_json::json;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -37,16 +36,19 @@ use crate::body::{BodyConnectionHandle, BodyRegistry, ToolProgressSender};
 use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame, BodySpec, BodyStopCommand,
-    BodyStopMode, CerebellumConfidence, CerebellumEscalation, CerebellumMediaFrame,
-    CerebellumStepRequest, CerebellumStepResponse, DEFAULT_EMBODIED_GROUP, Directive,
-    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES,
-    MAX_UNTRUSTED_TEXT_BYTES, Result, SIGNAL_SESSION_EMERGENCY, SIGNAL_SESSION_ESCALATED,
-    SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SessionSnapshot, SessionState, SessionTraceEntry,
-    SetDirectiveToolArgs, TOOL_ATTACH, sanitize_untrusted_text, validate_identifier,
-    wrap_untrusted_body_telemetry,
+    BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame, BodySenseRpcResponse, BodySpec,
+    BodyStopCommand, BodyStopMode, CerebellumConfidence, CerebellumEscalation,
+    CerebellumMediaFrame, CerebellumStepRequest, CerebellumStepResponse, DEFAULT_EMBODIED_GROUP,
+    Directive, EMBODIED_CONTROL_NAMESPACE, EmbodiedEmergencySource, EmbodiedError,
+    EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
+    EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal, EmbodiedSessionEscalatedSignal,
+    EscalationUrgency, HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES,
+    Result, SIGNAL_SUFFIX_SESSION_CHANGED, SIGNAL_SUFFIX_SESSION_EMERGENCY,
+    SIGNAL_SUFFIX_SESSION_ESCALATED, SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, SessionListRequest,
+    SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceResponse, SetDirectiveToolArgs,
+    TOOL_ATTACH, sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
 };
-use crate::host_port::EmbodiedHostPort;
+use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::session::control_loop::{LatestPerceptionSlot, spawn_body_control_loop};
 use crate::session::escalation::{EscalationDecision, EscalationGate, EscalationGateConfig};
 use crate::session::hysteresis::HysteresisPolicy;
@@ -302,6 +304,13 @@ fn apply_human_takeover_release(
     Some((true, None, session.bound_bot_id.clone(), session.state))
 }
 
+struct CapturedBodySense {
+    perception: BodyPerceptionFrame,
+    frames: Vec<EmbodiedSenseFrame>,
+    media_parts: Vec<Part>,
+    missing_frames: Vec<String>,
+}
+
 struct LoopTaskHandle {
     cancel: CancelToken,
     join: JoinHandle<()>,
@@ -516,7 +525,7 @@ impl SessionCoordinator {
     /// Handles Body disconnect: cancels any in-flight step and resets remote stateful session,
     /// pausing active Cerebellum execution cleanly while preserving lease for transient reconnect.
     pub(crate) async fn on_body_disconnected(&self, body_id: &str) {
-        let reset_info = {
+        let (existed, reset_info) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -530,16 +539,21 @@ impl SessionCoordinator {
                 ) {
                     session.state = session.idle_or_locked_state();
                 }
-                session
+                let reset = session
                     .last_used_cerebellum_id
                     .clone()
-                    .map(|cid| (cid, session.remote_session_id.clone()))
+                    .map(|cid| (cid, session.remote_session_id.clone()));
+                (true, reset)
             } else {
-                None
+                (false, None)
             }
         };
         self.clear_execute_acks_for_body(body_id).await;
         self.finalize_halt(body_id, None, reset_info).await;
+        if existed {
+            self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Disconnected)
+                .await;
+        }
     }
 
     /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`).
@@ -648,6 +662,8 @@ impl SessionCoordinator {
 
         self.sync_bot_body_label(bot_id, KnownLabel::Observed(label_body_id))
             .await;
+        self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Attached)
+            .await;
 
         info!(bot_id = %bot_id, body_id = %body_id, require_safety_unlock = require_unlock, "Bot attached to Body");
         Ok(self.snapshot_for_body(body_id))
@@ -724,6 +740,8 @@ impl SessionCoordinator {
             reset_pair,
         )
         .await;
+        self.emit_session_changed(&body_id, EmbodiedSessionChangeKind::Detached)
+            .await;
 
         info!(body_id = %body_id, reason = %reason, "Body session detached");
         Ok(self.snapshot_for_body(&body_id))
@@ -858,6 +876,8 @@ impl SessionCoordinator {
             self.cerebellums.reset_session(&old_cid, &old_sid).await;
         }
         slot.wake();
+        self.emit_session_changed(&body_id, EmbodiedSessionChangeKind::DirectiveUpdated)
+            .await;
         Ok(self.snapshot_for_body(&body_id))
     }
 
@@ -924,6 +944,8 @@ impl SessionCoordinator {
             reset_pair,
         )
         .await;
+        self.emit_session_changed(&body_id, EmbodiedSessionChangeKind::Stopped)
+            .await;
         Ok(self.snapshot_for_body(&body_id))
     }
 
@@ -969,18 +991,20 @@ impl SessionCoordinator {
                 };
             }
         }
-        let _ = self
-            .host
-            .emit_signal(
-                SIGNAL_SESSION_SAFETY_LOCK_CHANGED,
-                json!({
-                    "body_id": body_id,
-                    "locked": false,
-                    "reason": reason_str,
-                }),
-            )
-            .await;
-        Ok(self.snapshot_for_body(body_id))
+        let snap = self.snapshot_for_body(body_id);
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
+            &EmbodiedSafetyLockChangedSignal {
+                body_id: body_id.to_owned(),
+                locked: false,
+                state: snap.state,
+                reason: sanitize_untrusted_text(&reason_str, 256),
+                changed_at_ms: self.now_ms(),
+            },
+        )
+        .await;
+        Ok(snap)
     }
 
     /// Operator explicit safety lock (`-> SafetyLocked` + `body.stop(SoftPause)`).
@@ -1026,18 +1050,20 @@ impl SessionCoordinator {
             None,
         )
         .await;
-        let _ = self
-            .host
-            .emit_signal(
-                SIGNAL_SESSION_SAFETY_LOCK_CHANGED,
-                json!({
-                    "body_id": body_id,
-                    "locked": true,
-                    "reason": reason_str,
-                }),
-            )
-            .await;
-        Ok(self.snapshot_for_body(body_id))
+        let snap = self.snapshot_for_body(body_id);
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
+            &EmbodiedSafetyLockChangedSignal {
+                body_id: body_id.to_owned(),
+                locked: true,
+                state: snap.state,
+                reason: sanitize_untrusted_text(&reason_str, 256),
+                changed_at_ms: self.now_ms(),
+            },
+        )
+        .await;
+        Ok(snap)
     }
 
     /// Operator kill-switch (`PausedByHuman` + `body.stop(EmergencyHold)` + cancel in-flight S1/S2).
@@ -1099,17 +1125,21 @@ impl SessionCoordinator {
                 None,
             )
             .await;
-            let _ = self
-                .host
-                .emit_signal(
-                    SIGNAL_SESSION_EMERGENCY,
-                    json!({
-                        "body_id": body_id,
-                        "source": "operator",
-                        "reason": reason_str,
-                    }),
-                )
-                .await;
+            emit_typed_signal(
+                &*self.host,
+                SIGNAL_SUFFIX_SESSION_EMERGENCY,
+                &EmbodiedSessionEmergencySignal {
+                    body_id: body_id.clone(),
+                    source: EmbodiedEmergencySource::Operator,
+                    code: "operator_emergency_stop".to_owned(),
+                    urgency: EscalationUrgency::Urgent,
+                    halt_cerebellum: true,
+                    reason: sanitize_untrusted_text(&reason_str, 256),
+                    directive_revision: rev,
+                    triggered_at_ms: self.now_ms(),
+                },
+            )
+            .await;
             if let Some(bot_id) = bound_bot {
                 let msg = format!(
                     "[Embodied Operator Emergency Stop]\nbody_id: {body_id}\nstate: paused_by_human\nreason: {reason_str}"
@@ -1129,6 +1159,107 @@ impl SessionCoordinator {
         Ok(stopped)
     }
 
+    async fn capture_body_sense(
+        &self,
+        body_id: &str,
+        include_media: bool,
+        stream_ids: Vec<String>,
+        cancel: &CancelToken,
+    ) -> Result<CapturedBodySense> {
+        let perception = self
+            .bodies
+            .sense(body_id, include_media, stream_ids, cancel)
+            .await?;
+
+        // Update lightweight preview cache with fresh sense snapshot.
+        {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(s) = sessions.get_mut(body_id) {
+                s.last_perception_sequence = perception.sequence;
+                s.last_perception_at_ms = Some(perception.timestamp_ms);
+                s.last_summary_preview =
+                    Some(sanitize_untrusted_text(&perception.summary_text, 240));
+            }
+        }
+
+        let mut frames = Vec::new();
+        let mut media_parts = Vec::new();
+        let mut missing_frames = Vec::new();
+
+        if include_media {
+            for fref in &perception.frames {
+                match self
+                    .bodies
+                    .upload_media_ref_to_blob(body_id, fref, cancel)
+                    .await
+                {
+                    Ok((uploaded, width, height)) => {
+                        frames.push(EmbodiedSenseFrame {
+                            stream_id: fref.stream_id.clone(),
+                            frame_id: fref.frame_id.clone(),
+                            blob_id: uploaded.blob_id,
+                            mime: uploaded.mime,
+                            width,
+                            height,
+                            size_bytes: uploaded.size_bytes,
+                            timestamp_ms: perception.timestamp_ms,
+                        });
+                        media_parts.push(uploaded.part);
+                    }
+                    Err(err) => {
+                        missing_frames.push(fref.frame_id.clone());
+                        media_parts.push(Part::text(format!(
+                            "[media frame '{}' unavailable: {err}]",
+                            fref.frame_id
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(CapturedBodySense {
+            perception,
+            frames,
+            media_parts,
+            missing_frames,
+        })
+    }
+
+    /// Executes an on-demand read-only `body.sense` pull for Control Plane clients and sibling
+    /// extensions, returning structured telemetry plus uploaded `/v1/blobs` frame metadata.
+    pub(crate) async fn sense_body(
+        &self,
+        body_id: &str,
+        include_media: bool,
+        stream_ids: Vec<String>,
+        cancel: &CancelToken,
+    ) -> Result<BodySenseRpcResponse> {
+        validate_identifier(body_id, "body")?;
+        if self.bodies.get_spec(body_id).is_none() {
+            return Err(EmbodiedError::NotFound(format!("unknown body '{body_id}'")));
+        }
+        let captured = self
+            .capture_body_sense(body_id, include_media, stream_ids, cancel)
+            .await?;
+        let p = captured.perception;
+        Ok(BodySenseRpcResponse {
+            body_id: body_id.to_owned(),
+            sequence: p.sequence,
+            timestamp_ms: p.timestamp_ms,
+            summary_text: p.summary_text,
+            state: p.state,
+            tensors: p.tensors,
+            frames: captured.frames,
+            missing_frames: captured.missing_frames,
+            cues: p.cues,
+            active_execution: p.active_execution,
+            options: p.options,
+        })
+    }
+
     /// Executes an on-demand `body.sense` pull for `bot_id` (optionally uploading captured media
     /// frames to `/v1/blobs` as `Part::Blob`).
     pub(crate) async fn observe(
@@ -1141,24 +1272,10 @@ impl SessionCoordinator {
         cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
         let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id, label_body_id)?;
-        let perception = self
-            .bodies
-            .sense(&body_id, include_media, stream_ids, cancel)
+        let captured = self
+            .capture_body_sense(&body_id, include_media, stream_ids, cancel)
             .await?;
-
-        // Update lightweight preview cache with fresh sense snapshot.
-        {
-            let mut sessions = self
-                .sessions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(s) = sessions.get_mut(&body_id) {
-                s.last_perception_sequence = perception.sequence;
-                s.last_perception_at_ms = Some(perception.timestamp_ms);
-                s.last_summary_preview =
-                    Some(sanitize_untrusted_text(&perception.summary_text, 240));
-            }
-        }
+        let perception = &captured.perception;
 
         let mut rendered = format!(
             "seq={} observed_utc={} frames={} tensors={}",
@@ -1197,24 +1314,7 @@ impl SessionCoordinator {
         let mut parts = vec![Part::text(wrap_untrusted_body_telemetry(
             &body_id, &rendered, 16_384,
         ))];
-
-        if include_media {
-            for fref in &perception.frames {
-                match self
-                    .bodies
-                    .upload_media_ref_to_blob(&body_id, fref, cancel)
-                    .await
-                {
-                    Ok(blob_part) => parts.push(blob_part),
-                    Err(err) => {
-                        parts.push(Part::text(format!(
-                            "[media frame '{}' unavailable: {err}]",
-                            fref.frame_id
-                        )));
-                    }
-                }
-            }
-        }
+        parts.extend(captured.media_parts);
 
         Ok(CapabilityOutput::ok(parts))
     }
@@ -1354,17 +1454,19 @@ impl SessionCoordinator {
                         }
                     }
                 }
-                let _ = self
-                    .host
-                    .emit_signal(
-                        SIGNAL_SESSION_SAFETY_LOCK_CHANGED,
-                        json!({
-                            "body_id": body_id,
-                            "locked": locked,
-                            "reason": reason,
-                        }),
-                    )
-                    .await;
+                let snap = self.snapshot_for_body(body_id);
+                emit_typed_signal(
+                    &*self.host,
+                    SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
+                    &EmbodiedSafetyLockChangedSignal {
+                        body_id: body_id.to_owned(),
+                        locked: *locked,
+                        state: snap.state,
+                        reason: sanitize_untrusted_text(reason, 256),
+                        changed_at_ms: self.now_ms(),
+                    },
+                )
+                .await;
                 return;
             }
             BodyEvent::Alert { .. } | BodyEvent::ExecutionStuck { .. } => {}
@@ -1401,7 +1503,13 @@ impl SessionCoordinator {
                     })
                     .await;
             }
-            self.dispatch_escalation(body_id, esc).await;
+            let emergency_source = if matches!(event, BodyEvent::Emergency { .. }) {
+                EmbodiedEmergencySource::Body
+            } else {
+                EmbodiedEmergencySource::Escalation
+            };
+            self.dispatch_escalation(body_id, esc, emergency_source)
+                .await;
         }
     }
 
@@ -1437,23 +1545,31 @@ impl SessionCoordinator {
         if let Some(cmd) = stop_cmd {
             self.finalize_halt(body_id, Some(cmd), None).await;
         }
-        if transitioned && let Some(bot_id) = bound_bot {
-            let msg = format!(
-                "[Embodied Human Takeover]\nbody_id: {body_id}\nactive: {active}\nstate: {new_state}"
-            );
-            let _ = self
-                .host
-                .bot_talk(
-                    &bot_id,
-                    vec![Part::text(msg)],
-                    if active {
-                        EscalationUrgency::Urgent.to_priority()
-                    } else {
-                        EscalationUrgency::Normal.to_priority()
-                    },
-                    None,
-                )
-                .await;
+        if transitioned {
+            let change = if active {
+                EmbodiedSessionChangeKind::HumanTakeover
+            } else {
+                EmbodiedSessionChangeKind::HumanReleased
+            };
+            self.emit_session_changed(body_id, change).await;
+            if let Some(bot_id) = bound_bot {
+                let msg = format!(
+                    "[Embodied Human Takeover]\nbody_id: {body_id}\nactive: {active}\nstate: {new_state}"
+                );
+                let _ = self
+                    .host
+                    .bot_talk(
+                        &bot_id,
+                        vec![Part::text(msg)],
+                        if active {
+                            EscalationUrgency::Urgent.to_priority()
+                        } else {
+                            EscalationUrgency::Normal.to_priority()
+                        },
+                        None,
+                    )
+                    .await;
+            }
         }
     }
 
@@ -1615,6 +1731,8 @@ impl SessionCoordinator {
         let per_body_budget = (MAX_BEFORE_INFER_BYTES / body_ids.len()).max(256);
         let mut out = Vec::with_capacity(body_ids.len());
         let source_id = self.host.source_id();
+        let signal_prefix = self.host.signal_prefix();
+        let custom_node = (signal_prefix != EMBODIED_CONTROL_NAMESPACE).then_some(signal_prefix);
 
         for body_id in body_ids {
             let Some(session) = sessions.get(&body_id) else {
@@ -1627,6 +1745,9 @@ impl SessionCoordinator {
                 .map(|g| namespace_remote_group(source_id, g));
 
             let mut body_text = String::new();
+            if let Some(node) = custom_node {
+                let _ = writeln!(body_text, "node={node}");
+            }
             let _ = writeln!(
                 body_text,
                 "online={} state={} safety_locked={} directive_rev={} cerebellum={}",
@@ -1671,9 +1792,9 @@ impl SessionCoordinator {
         out
     }
 
-    /// Returns snapshots for all registered or tracked Bodies.
+    /// Returns snapshots for all registered or tracked Bodies matching optional `filter`.
     #[must_use]
-    pub(crate) fn list_snapshots(&self) -> Vec<SessionSnapshot> {
+    pub(crate) fn list_snapshots(&self, filter: &SessionListRequest) -> Vec<SessionSnapshot> {
         let mut ids = BTreeSet::new();
         for spec in self.bodies.list_specs() {
             ids.insert(spec.id);
@@ -1688,6 +1809,14 @@ impl SessionCoordinator {
         }
         ids.into_iter()
             .map(|id| self.snapshot_for_body(&id))
+            .filter(|snap| {
+                filter.online.is_none_or(|o| snap.online == o)
+                    && filter.state.is_none_or(|st| snap.state == st)
+                    && filter
+                        .bot_id
+                        .as_ref()
+                        .is_none_or(|b| snap.bound_bot_id.as_ref() == Some(b))
+            })
             .collect()
     }
 
@@ -1793,12 +1922,14 @@ impl SessionCoordinator {
         }
     }
 
-    /// Exports up to `limit` recent black-box trace ticks from `SessionRecorder`.
+    /// Exports up to `limit` black-box trace ticks from `SessionRecorder`, optionally after
+    /// `after_step_sequence` for cursor-based live tailing.
     pub(crate) fn session_trace(
         &self,
         body_id: &str,
         limit: usize,
-    ) -> Result<Vec<SessionTraceEntry>> {
+        after_step_sequence: Option<u64>,
+    ) -> Result<SessionTraceResponse> {
         validate_identifier(body_id, "body")?;
         let sessions = self
             .sessions
@@ -1806,11 +1937,24 @@ impl SessionCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(session) = sessions.get(body_id) else {
             if self.bodies.get_spec(body_id).is_some() {
-                return Ok(Vec::new());
+                return Ok(SessionTraceResponse {
+                    body_id: body_id.to_owned(),
+                    entries: Vec::new(),
+                    latest_step_sequence: 0,
+                    has_more: false,
+                });
             }
             return Err(EmbodiedError::NotFound(format!("unknown body '{body_id}'")));
         };
-        Ok(session.recorder.recent(limit.clamp(1, 4_096)))
+        let (entries, latest_step_sequence, has_more) = session
+            .recorder
+            .query(limit.clamp(1, 4_096), after_step_sequence);
+        Ok(SessionTraceResponse {
+            body_id: body_id.to_owned(),
+            entries,
+            latest_step_sequence,
+            has_more,
+        })
     }
 
     /// Stops all per-Body control loops cleanly on daemon shutdown.
@@ -2148,6 +2292,8 @@ impl SessionCoordinator {
             None,
         )
         .await;
+        self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
+            .await;
         self.dispatch_escalation(
             body_id,
             EscalationDecision {
@@ -2157,11 +2303,18 @@ impl SessionCoordinator {
                 reason: "active directive TTL expired".to_owned(),
                 frame_id: None,
             },
+            EmbodiedEmergencySource::Escalation,
         )
         .await;
     }
 
-    pub(crate) async fn dispatch_escalation(&self, body_id: &str, decision: EscalationDecision) {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn dispatch_escalation(
+        &self,
+        body_id: &str,
+        decision: EscalationDecision,
+        emergency_source: EmbodiedEmergencySource,
+    ) {
         let (bound_bot, rev, summary_preview) = {
             let mut sessions = self
                 .sessions
@@ -2193,25 +2346,40 @@ impl SessionCoordinator {
             )
         };
 
-        let signal_name = if decision.urgency == EscalationUrgency::Urgent {
-            SIGNAL_SESSION_EMERGENCY
-        } else {
-            SIGNAL_SESSION_ESCALATED
-        };
-        let _ = self
-            .host
-            .emit_signal(
-                signal_name,
-                json!({
-                    "body_id": body_id,
-                    "code": decision.code,
-                    "urgency": decision.urgency,
-                    "halt_cerebellum": decision.halt_cerebellum,
-                    "reason": sanitize_untrusted_text(&decision.reason, 256),
-                    "directive_revision": rev,
-                }),
+        let sanitized_reason = sanitize_untrusted_text(&decision.reason, 256);
+        if decision.urgency == EscalationUrgency::Urgent {
+            emit_typed_signal(
+                &*self.host,
+                SIGNAL_SUFFIX_SESSION_EMERGENCY,
+                &EmbodiedSessionEmergencySignal {
+                    body_id: body_id.to_owned(),
+                    source: emergency_source,
+                    code: decision.code.clone(),
+                    urgency: decision.urgency,
+                    halt_cerebellum: decision.halt_cerebellum,
+                    reason: sanitized_reason,
+                    directive_revision: rev,
+                    triggered_at_ms: self.now_ms(),
+                },
             )
             .await;
+        } else {
+            emit_typed_signal(
+                &*self.host,
+                SIGNAL_SUFFIX_SESSION_ESCALATED,
+                &EmbodiedSessionEscalatedSignal {
+                    body_id: body_id.to_owned(),
+                    bound_bot_id: bound_bot.clone(),
+                    code: decision.code.clone(),
+                    urgency: decision.urgency,
+                    halt_cerebellum: decision.halt_cerebellum,
+                    reason: sanitized_reason,
+                    directive_revision: rev,
+                    escalated_at_ms: self.now_ms(),
+                },
+            )
+            .await;
+        }
 
         let Some(bot_id) = bound_bot else {
             return;
@@ -2285,6 +2453,8 @@ impl SessionCoordinator {
             None,
         )
         .await;
+        self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
+            .await;
         self.dispatch_escalation(
             body_id,
             EscalationDecision {
@@ -2294,8 +2464,32 @@ impl SessionCoordinator {
                 reason: format!("remote cerebellum failed or circuit open: {err_detail}"),
                 frame_id: None,
             },
+            EmbodiedEmergencySource::Escalation,
         )
         .await;
+    }
+
+    async fn emit_session_changed(&self, body_id: &str, change: EmbodiedSessionChangeKind) {
+        let snap = self.snapshot_for_body(body_id);
+        let event = EmbodiedSessionChangedSignal {
+            body_id: snap.body_id,
+            change,
+            state: snap.state,
+            bound_bot_id: snap.bound_bot_id,
+            safety_locked: snap.safety_locked,
+            directive_revision: snap.directive_revision,
+            directive_intent: snap
+                .directive
+                .as_ref()
+                .map(|d| sanitize_untrusted_text(&d.intent, 180)),
+            active_cerebellum_id: snap.active_cerebellum_id,
+            hold_reason: snap
+                .hold_reason
+                .as_deref()
+                .map(|r| sanitize_untrusted_text(r, 180)),
+            changed_at_ms: self.now_ms(),
+        };
+        emit_typed_signal(&*self.host, SIGNAL_SUFFIX_SESSION_CHANGED, &event).await;
     }
 
     async fn finalize_halt(
