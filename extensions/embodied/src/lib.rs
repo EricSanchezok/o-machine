@@ -4,8 +4,8 @@
 
 //! Universal real-time embodied dual-brain runtime extension (`om-ext-embodied`) for O-Machine.
 //!
-//! Architecture & governance: [ADR 0022](../../docs/decisions/0022-embodied-extension-architecture.md)
-//! and [Spec 0023](../../docs/specs/0023-embodied-extension.md).
+//! Architecture & governance: [ADR 0025](../../docs/decisions/0025-embodied-extension-architecture.md)
+//! and [Spec 0025](../../docs/specs/0025-embodied-extension.md).
 //!
 //! Minimal public API surface:
 //! - [`contract`]: Pure serializable Body Protocol (`om-body/0-alpha`), Cerebellum Policy

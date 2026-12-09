@@ -36,7 +36,7 @@ use crate::oracle::{
 };
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
+    TurnSurface, format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
@@ -1045,17 +1045,18 @@ impl BotPool {
         }
         host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
         host.turn_user_events = initial_events;
+        let surface =
+            TurnSurface::for_bot(&host.record.policy, &self.capabilities, &self.skills, &cfg);
         let mut ctx = self
-            .prepare_bot_context(bot_id, &mut host, &cfg, &model_spec, turn_abort)
+            .prepare_bot_context(bot_id, &mut host, &cfg, &model_spec, &surface, turn_abort)
             .await?;
 
-        let bot_specs = self.capabilities.bot_capabilities_for(&host.record.policy);
         let bot_policy = host.record.policy.clone();
         let bot_labels = Arc::clone(&host.bot_labels);
         let deps = TurnDeps {
             model: &effective_model,
             reasoning_effort: effective_effort,
-            capability_specs: &bot_specs,
+            capability_specs: &surface.capabilities,
             bot_policy: Some(&bot_policy),
             bot_labels: Some(&bot_labels),
             budget: cfg.bot_default_budget.clone(),
@@ -1082,21 +1083,15 @@ impl BotPool {
         host: &mut BotTurnHost<'_>,
         cfg: &LiveConfigSnapshot,
         model_spec: &ModelSpec,
+        surface: &TurnSurface,
         turn_abort: &CancelToken,
     ) -> Result<crate::oracle::Context> {
-        let group_instructions = self
-            .capabilities
-            .bot_group_instructions_for(&host.record.policy);
-        let skills = self.skills.summaries_for_policy(Some(&host.record.policy));
         let (ctx, next_media_watermark) = build_bot_context(BotContextBuild {
             record: &host.record,
             bot_labels: &host.bot_labels,
             actor: host.actor(),
             model: model_spec,
-            group_instructions: &group_instructions,
-            skills: &skills,
-            static_slots: &cfg.static_slots,
-            max_static_bytes: cfg.max_static_slot_bytes,
+            surface,
             hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             media_pruned_through_id: self.media_watermark(bot_id),

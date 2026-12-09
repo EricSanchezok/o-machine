@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Provide a domain-neutral, first-party hot-pluggable real-time embodiment runtime extension (`extensions/embodied`, package `om-ext-embodied`: `extension.toml` + `oms-ext-embodied` + `om-embodied`) over O-Machine's existing `om-ext/0-alpha` `ExtensionPlane` (`WS /v1/extension`, [ADR 0022](../decisions/0022-embodied-extension-architecture.md)) with **zero modifications to `crates/*`, `apps/server`, or `apps/cli`**.
+Provide a domain-neutral, first-party hot-pluggable real-time embodiment runtime extension (`extensions/embodied`, package `om-ext-embodied`: `extension.toml` + `oms-ext-embodied` + `om-embodied`) over O-Machine's existing `om-ext/0-alpha` `ExtensionPlane` (`WS /v1/extension`, [ADR 0025](../decisions/0025-embodied-extension-architecture.md)) with **zero modifications to `crates/*`, `apps/server`, or `apps/cli`**.
 
 Core design principles ("mechanism, not policy"):
 
@@ -43,17 +43,17 @@ Non-goals:
    - Transports: `ReverseWsTransport` (primary for NAT-behind robots/clients, Text JSON + zero-Base64 Binary media frames `OMBF` via `MediaFrameCodec`), `StdioTransport` (local managed subprocesses), and optional `ForwardWsTransport`.
    - Six atomic primitives using full domain field names (`sequence`, `timestamp_ms`, `directive_revision`, `media_streams`, `stream_id`): `body.handshake`, atomic same-tick `body.perception` (push) / `body.sense` (pull) unifying `summary_text`, `state`, named `tensors`, Binary `frames`, read-only `cues`, `active_execution`, and discrete `options`, `body.execute` (monotonic `sequence` + `valid_until_ms`), `body.stop`, `body.invoke_tool`, and `body.event`.
    - Symmetrical Control Plane RPCs (`ControlServiceSpec.interface = "embodied"`): `embodied.body.{list, get, upsert, remove, bind_cerebellum, token_create, token_revoke, unlock, lock}`, `embodied.session.{list, inspect, trace, detach, emergency_stop}`, `embodied.status`, and `embodied.test_config`.
-5. **Minimal Bot Capability Surface & Dynamic Per-Body Tool Groups ([Spec 0020](0020-semantic-capability-error-architecture.md))**:
-   - Base `body` group (`ext_embodied_body__*`, `AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe`.
-   - Body `domain_tools` register dynamically via `BodyRegistry` as isolated per-Body `CapabilityGroup`s (`ext_embodied_b_<slug>__*`) gaining kernel `jsonschema` validation and `BotPolicy` scoping, protected by a configurable disconnect grace window (`300s` default) returning `[temporarily_unavailable]` instead of thrashing Prompt KV-Caches.
+5. **Minimal Agent-Native Bot Capability Surface & Dynamic Per-Body Tool Groups ([Spec 0020](0020-semantic-capability-error-architecture.md), [Spec 0023](0023-dynamic-capability-linking-and-surface-driven-prompts.md), [ADR 0023](../decisions/0023-agent-native-tool-surface-and-output-projections.md))**:
+   - Base `body` group (`ext_embodied_body__*`, `AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe` — using link-time symbolic references (`{{group}}`, `{{tool:*}}`, `{{builtin:talk}}`), compact Agent mutation receipts (keeping full `SessionSnapshot` exclusively on Control Plane RPCs), hybrid `observe` output (`observed_utc` via `proto::time::format_utc_rfc3339` + raw unescaped `summary_text` inside `<untrusted_body_telemetry>`), and zero operator CLI commands or internal jargon in model-facing strings.
+   - Body `domain_tools` register dynamically via `BodyRegistry` as isolated per-Body `CapabilityGroup`s (`ext_embodied_b_<slug>__*`, deriving `attach` references dynamically from `SourceId` via `encode_remote_capability_name`) gaining kernel `jsonschema` validation and `BotPolicy` scoping, protected by a configurable disconnect grace window (`300s` default) returning `[temporarily_unavailable]` instead of thrashing Prompt KV-Caches.
 
 ## Plan
 
-1. Record [ADR 0022](../decisions/0022-embodied-extension-architecture.md) and promote this spec to `0023-embodied-extension.md` (`Status: Approved`).
+1. Record [ADR 0025](../decisions/0025-embodied-extension-architecture.md) and promote this spec to `0025-embodied-extension.md` (`Status: Approved`).
 2. Implement `extensions/embodied` (`om-ext-embodied`) core contracts, config, env, layout, `EmbodiedVault`, `BlobBridge`, and `HostPort`.
 3. Implement `cerebellum/` (`CerebellumRegistry` + `DjevDriver`, `OpenAiStructuredDriver`, `ActionChunkDriver`, `CustomHttpDriver`), `body/` (`BodyRegistry` + `ReverseWsTransport`, `ForwardWsTransport`, `StdioTransport`, `MediaFrameCodec`), and `session/` (`SessionCoordinator`, `control_loop`, `HysteresisEvaluator`, `EscalationGate`, `SessionRecorder`).
 4. Wire `EmbodiedManager`, `ExtensionHandler`, `EmbodiedControlClient`, `om-embodied` CLI, and `oms-ext-embodied` / `om-embodied` binaries.
-5. Verify with modular unit tests, real loopback `GatewayServer` + Mock Body + Mock Cerebellum integration tests, live end-to-end DeepSeek API validation, bundle packaging, and full workspace lint/test/governance gates before promoting ADR 0022 to `Accepted` and this spec to `Implemented`.
+5. Verify with modular unit tests, real loopback `GatewayServer` + Mock Body + Mock Cerebellum integration tests, live end-to-end DeepSeek API validation, bundle packaging, and full workspace lint/test/governance gates before promoting ADR 0025 to `Accepted` and this spec to `Implemented`.
 
 ## Verification
 

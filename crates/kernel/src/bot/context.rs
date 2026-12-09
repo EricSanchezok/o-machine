@@ -8,24 +8,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proto::event::{Event, EventKind, Part};
-use proto::skill::SkillSummary;
+use serde_json::json;
 
+use crate::bot::prompt::compose_bot_system;
 use crate::cancel::CancelToken;
-use crate::capability::GroupInstructions;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::hook::{Actor, BeforeInferParams, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    StaticSlot, advance_cold_media_watermark, align_context_items, append_static_slots,
-    archived_summary_event, prune_event_media,
+    TurnSurface, advance_cold_media_watermark, align_context_items, archived_summary_event,
+    prune_event_media,
 };
 use crate::store::{BlobStore, BotRecord, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
-
-/// Compile-time neutral execution protocol anchored in `Bot Zone B0A`.
-pub(crate) const BOT_KERNEL_PROTOCOL: &str =
-    include_str!("../../prompts/bot_kernel_protocol.md").trim_ascii();
 
 /// Dependencies used when projecting a `Bot`'s full [`Context`] at Turn start.
 pub(crate) struct BotContextBuild<'a> {
@@ -33,10 +29,7 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) actor: Actor,
     pub(crate) model: &'a ModelSpec,
-    pub(crate) group_instructions: &'a [GroupInstructions],
-    pub(crate) skills: &'a [SkillSummary],
-    pub(crate) static_slots: &'a [StaticSlot],
-    pub(crate) max_static_bytes: usize,
+    pub(crate) surface: &'a TurnSurface,
     pub(crate) hooks: &'a HookRegistry,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) media_pruned_through_id: u64,
@@ -73,25 +66,9 @@ pub(crate) struct BotItemsProjection<'a> {
 }
 
 /// Assembles a `Bot`'s 4-zone [`Context`] (`Zone B0` in `ctx.system`, `Zone B1..B3` in `ctx.items`)
-/// and returns the updated monotonic `media_pruned_through_id` watermark.
+/// from `params.surface` and returns the updated monotonic `media_pruned_through_id` watermark.
 pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Context, u64)> {
-    let unrestricted = params.record.policy.is_unrestricted_static_slots();
-    let filtered_slots: Vec<StaticSlot> = params
-        .static_slots
-        .iter()
-        .filter(|slot| {
-            slot.exposure.allows_bot()
-                && (unrestricted || params.record.policy.allows_static_slot(&slot.slot_id))
-        })
-        .cloned()
-        .collect();
-    let system = build_bot_system_zone(
-        params.record,
-        params.group_instructions,
-        params.skills,
-        &filtered_slots,
-        params.max_static_bytes,
-    );
+    let system = compose_bot_system(params.record, params.surface);
 
     let uncompacted = load_uncompacted_events(
         params.events,
@@ -173,6 +150,15 @@ pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<Eve
         });
     }
 
+    let snapshot_json = json!({
+        "now_utc": proto::time::format_utc_rfc3339_with_weekday(params.now_ms),
+    });
+    items.push(EventKind::User {
+        parts: vec![Part::text(format!(
+            "<runtime_snapshot>\n{snapshot_json}\n</runtime_snapshot>"
+        ))],
+    });
+
     for ev in from_turn {
         let prune = params.media_pruned_through_id > 0
             && ev.id <= params.media_pruned_through_id
@@ -197,62 +183,20 @@ fn push_bot_zone_b1(items: &mut Vec<EventKind>, record: &BotRecord) {
         && !anchor.parts.is_empty()
     {
         items.push(EventKind::User {
-            parts: anchor.parts.clone(),
+            parts: wrap_task_anchor_parts(&anchor.parts),
         });
     }
 }
 
-fn build_bot_system_zone(
-    record: &BotRecord,
-    group_instructions: &[GroupInstructions],
-    skills: &[SkillSummary],
-    static_slots: &[StaticSlot],
-    max_static_bytes: usize,
-) -> Vec<Part> {
-    let mut system = vec![Part::text(BOT_KERNEL_PROTOCOL)];
-
-    let mut identity = format!(
-        "# Bot Identity\n- id: {}\n- name: {}\n- role: {}",
-        record.id, record.name, record.role
-    );
-    if let Some(extra) = record
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        identity.push_str("\n\n## Instructions\n");
-        identity.push_str(extra);
+fn wrap_task_anchor_parts(parts: &[Part]) -> Vec<Part> {
+    if let [Part::Text { text }] = parts {
+        return vec![Part::text(format!("<task_anchor>\n{text}\n</task_anchor>"))];
     }
-    system.push(Part::text(identity));
-
-    if !group_instructions.is_empty() {
-        let mut manual = String::from("# Capability Group Instructions");
-        for item in group_instructions {
-            manual.push_str("\n## Group: ");
-            manual.push_str(&item.group);
-            manual.push('\n');
-            manual.push_str(&item.instructions);
-        }
-        system.push(Part::text(manual));
-    }
-
-    if !skills.is_empty() {
-        let mut block = String::from(
-            "# Available Skills\nWhen workspace is available, synced skill files live under `$OMACHINE_SKILLS_DIR/<name>/`; otherwise call `read_skill` to inspect `SKILL.md` or nested files.",
-        );
-        for item in skills {
-            block.push_str("\n- ");
-            block.push_str(&item.name);
-            block.push_str(": ");
-            block.push_str(&item.description);
-        }
-        system.push(Part::text(block));
-    }
-
-    append_static_slots(&mut system, static_slots, max_static_bytes);
-
-    system
+    let mut wrapped = Vec::with_capacity(parts.len() + 2);
+    wrapped.push(Part::text("<task_anchor>"));
+    wrapped.extend(parts.iter().cloned());
+    wrapped.push(Part::text("</task_anchor>"));
+    wrapped
 }
 
 async fn project_bot_event(ev: Event, prune_media: bool, blobs: &dyn BlobStore) -> EventKind {

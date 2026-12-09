@@ -11,6 +11,7 @@
 //!   `Skill`, and `Control` `"mcp.*"`) backed by `state.*`, `secret.*`, and `/v1/blobs`.
 //! - `om-mcp` (`client` feature): companion CLI automatically dispatched by `om mcp ...`.
 
+pub mod config;
 pub mod contract;
 pub mod env;
 
@@ -38,13 +39,20 @@ pub mod vault;
 
 #[cfg(feature = "client")]
 pub use client::McpControlClient;
+pub use config::McpRuntimeConfig;
 pub use contract::{
-    MCP_CONTROL_NAMESPACE, MCP_STATE_PREFIX, McpAuthBeginRequest, McpAuthBeginResult,
-    McpAuthCompleteRequest, McpAuthCompleteResult, McpDeleteResult, McpError, McpImportEntry,
-    McpOAuthSpec, McpPinPolicy, McpPinStatus, McpPutResult, McpRevokeAuthResult, McpSecretUpdate,
-    McpServerDetail, McpServerSpec, McpServerState, McpServerSummary, McpSkillMountStatus,
-    McpSkillSummary, McpToolSummary, McpTransportSpec, Result, parse_import_manifest,
-    validate_server_spec,
+    CONTROL_AUTH_BEGIN, CONTROL_AUTH_COMPLETE, CONTROL_AUTH_REVOKE, CONTROL_DELETE, CONTROL_EXPORT,
+    CONTROL_GET, CONTROL_LIST, CONTROL_PATCH, CONTROL_PIN_ACCEPT, CONTROL_PUT, CONTROL_RECONNECT,
+    CONTROL_SET_ENABLED, CONTROL_STATUS, CONTROL_TEST_CONFIG, MCP_CONTROL_NAMESPACE,
+    MCP_STATE_PREFIX, McpAttentionItem, McpAuthBeginRequest, McpAuthBeginResult,
+    McpAuthCompleteRequest, McpAuthCompleteResult, McpConfigTestReport, McpDeleteResult, McpError,
+    McpExportEntry, McpExportFormat, McpExportRequest, McpExportResponse, McpImportEntry,
+    McpLogEntry, McpOAuthPatch, McpOAuthSpec, McpPinPolicy, McpPinStatus, McpPutResult,
+    McpRevokeAuthResult, McpSecretUpdate, McpServerDetail, McpServerPatchRequest, McpServerSpec,
+    McpServerState, McpServerSummary, McpSkillMountStatus, McpSkillSummary, McpStatusCounts,
+    McpStatusReport, McpToolSummary, McpTransportPatch, McpTransportSpec, PatchValue, Result,
+    SIGNAL_CATALOG_CHANGED, SIGNAL_SERVER_CHANGED, SIGNAL_SERVER_STATE_CHANGED, apply_server_patch,
+    parse_import_manifest, render_export_manifest, validate_secret_update, validate_server_spec,
 };
 #[cfg(feature = "host")]
 pub use host_port::{GatewayMcpHostPort, SecretVaultStore};

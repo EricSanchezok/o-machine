@@ -173,7 +173,7 @@ fn pure_validators_and_payload_matcher_enforce_bounds() -> TestResult {
     assert!(validate_tick_slug("a.b").is_err());
     assert!(validate_tick_slug("").is_err());
 
-    assert!(validate_signal_trigger_pattern("workspace.proc.exited").is_ok());
+    assert!(validate_signal_trigger_pattern("ci.build.finished").is_ok());
     assert!(validate_signal_trigger_pattern("scheduler.run.fired").is_err());
     assert!(validate_signal_trigger_pattern("scheduler.*").is_err());
 
@@ -208,5 +208,123 @@ fn pure_validators_and_payload_matcher_enforce_bounds() -> TestResult {
     assert!(payload_matches(&payload, Some(&ok_filter)));
     assert!(!payload_matches(&payload, Some(&bad_filter)));
     assert!(payload_matches(&payload, None));
+    Ok(())
+}
+
+#[test]
+fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_ext_hardcodes()
+-> TestResult {
+    use om_ext_scheduler::{
+        DEFAULT_HEARTBEAT_PROMPT, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SchedulerManager,
+        TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_SET,
+    };
+    use proto::capability::{
+        KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_TALK,
+        encode_remote_capability_name, link_capability_template, link_schema_descriptions,
+        namespace_remote_group,
+    };
+
+    for raw_source in ["ext:scheduler", "ext:scheduler-work"] {
+        let source_id = SourceId::new(raw_source)?;
+        for group in SchedulerManager::capability_groups() {
+            let namespaced = namespace_remote_group(&source_id, &group.name);
+            let raw_names: Vec<&str> = group.entries.iter().map(|e| e.name.as_str()).collect();
+
+            if let Some(claim) = &group.claim {
+                let linked = link_capability_template(claim, &namespaced, &raw_names);
+                assert_eq!(linked.unresolved, Vec::<String>::new());
+                assert!(!linked.text.contains("sleep Idle"));
+            }
+            let inst = group
+                .instructions
+                .as_deref()
+                .ok_or("missing instructions")?;
+            let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
+            assert!(
+                linked_inst.unresolved.is_empty(),
+                "group '{}' unresolved: {:?}",
+                group.name,
+                linked_inst.unresolved
+            );
+            assert!(!linked_inst.text.contains("sleep Idle"));
+            if group.name == SCHEDULER_JOBS_GROUP {
+                let create_wire = encode_remote_capability_name(
+                    &source_id,
+                    SCHEDULER_JOBS_GROUP,
+                    TOOL_JOBS_CREATE,
+                );
+                assert!(linked_inst.text.contains(&create_wire));
+                assert!(linked_inst.text.contains(KERNEL_CAPABILITY_SEND));
+            } else if group.name == SCHEDULER_WAKE_GROUP {
+                let set_wire =
+                    encode_remote_capability_name(&source_id, SCHEDULER_WAKE_GROUP, TOOL_WAKE_SET);
+                assert!(linked_inst.text.contains(&set_wire));
+                assert!(linked_inst.text.contains(KERNEL_CAPABILITY_TALK));
+                assert!(!linked_inst.text.contains("[source: ext:scheduler]"));
+            }
+
+            for entry in &group.entries {
+                let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
+                assert_eq!(desc.unresolved, Vec::<String>::new());
+                let mut schema = entry.params_schema.clone();
+                let schema_unresolved =
+                    link_schema_descriptions(&mut schema, &namespaced, &raw_names);
+                assert_eq!(schema_unresolved, Vec::<String>::new());
+                assert_all_schema_properties_described(&schema, &entry.name)?;
+                assert!(!schema.to_string().contains("config.min_interval_secs"));
+            }
+        }
+
+        let jobs_ns = namespace_remote_group(&source_id, SCHEDULER_JOBS_GROUP);
+        let linked_hb = link_capability_template(
+            DEFAULT_HEARTBEAT_PROMPT,
+            &jobs_ns,
+            &[
+                TOOL_JOBS_CREATE,
+                TOOL_JOBS_LIST,
+                TOOL_JOBS_UPDATE,
+                TOOL_JOBS_CANCEL,
+            ],
+        );
+        assert!(
+            linked_hb.unresolved.is_empty(),
+            "heartbeat unresolved: {:?}",
+            linked_hb.unresolved
+        );
+        let create_wire =
+            encode_remote_capability_name(&source_id, SCHEDULER_JOBS_GROUP, TOOL_JOBS_CREATE);
+        assert!(linked_hb.text.contains(&create_wire));
+        assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SEND));
+        assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SPAWN));
+        // Zero cross-extension hardcodes!
+        for forbidden in ["self_private", "memory__recall", "`browser`", "`workspace`"] {
+            assert!(
+                !linked_hb.text.contains(forbidden),
+                "heartbeat prompt must not hardcode '{forbidden}': {}",
+                linked_hb.text
+            );
+        }
+    }
+    Ok(())
+}
+
+fn assert_all_schema_properties_described(schema: &serde_json::Value, path: &str) -> TestResult {
+    let Some(props) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    for (name, prop) in props {
+        let field_path = format!("{path}.{name}");
+        let desc = prop
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if desc.trim().is_empty() {
+            return Err(format!("schema property '{field_path}' is missing a description").into());
+        }
+        assert_all_schema_properties_described(prop, &field_path)?;
+    }
     Ok(())
 }

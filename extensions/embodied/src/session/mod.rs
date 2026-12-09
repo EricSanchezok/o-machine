@@ -23,8 +23,9 @@ use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
 use proto::actor::Actor;
-use proto::capability::namespace_remote_group;
+use proto::capability::{encode_remote_capability_name, namespace_remote_group};
 use proto::event::Part;
+use proto::time::format_utc_rfc3339;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
 use serde_json::json;
@@ -38,11 +39,12 @@ use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
     BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame, BodySpec, BodyStopCommand,
     BodyStopMode, CerebellumConfidence, CerebellumEscalation, CerebellumMediaFrame,
-    CerebellumStepRequest, CerebellumStepResponse, Directive, EmbodiedError, EscalationUrgency,
-    HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES, Result,
-    SIGNAL_SESSION_EMERGENCY, SIGNAL_SESSION_ESCALATED, SIGNAL_SESSION_SAFETY_LOCK_CHANGED,
-    SessionSnapshot, SessionState, SessionTraceEntry, SetDirectiveToolArgs,
-    sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
+    CerebellumStepRequest, CerebellumStepResponse, DEFAULT_EMBODIED_GROUP, Directive,
+    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES,
+    MAX_UNTRUSTED_TEXT_BYTES, Result, SIGNAL_SESSION_EMERGENCY, SIGNAL_SESSION_ESCALATED,
+    SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SessionSnapshot, SessionState, SessionTraceEntry,
+    SetDirectiveToolArgs, TOOL_ATTACH, sanitize_untrusted_text, validate_identifier,
+    wrap_untrusted_body_telemetry,
 };
 use crate::host_port::EmbodiedHostPort;
 use crate::session::control_loop::{LatestPerceptionSlot, spawn_body_control_loop};
@@ -698,7 +700,7 @@ impl SessionCoordinator {
             }
             if session.state == SessionState::SafetyLocked || session.safety_locked {
                 return Err(EmbodiedError::SafetyLocked(format!(
-                    "body '{body_id}' is SafetyLocked; ask operator to run 'om embodied body unlock {body_id}' before starting motion"
+                    "body '{body_id}' is safety-locked; ask Foreground or an operator to unlock it before starting motion"
                 )));
             }
             if session.state == SessionState::PausedByHuman {
@@ -1057,19 +1059,40 @@ impl SessionCoordinator {
             }
         }
 
-        let summary_payload = json!({
-            "body_id": body_id,
-            "sequence": perception.sequence,
-            "timestamp_ms": perception.timestamp_ms,
-            "summary_text": perception.summary_text,
-            "state": perception.state,
-            "tensors_count": perception.tensors.len(),
-            "cues": perception.cues,
-            "active_execution": perception.active_execution,
-            "options": perception.options,
-            "frames_count": perception.frames.len(),
-        });
-        let rendered = serde_json::to_string_pretty(&summary_payload).unwrap_or_default();
+        let mut rendered = format!(
+            "seq={} observed_utc={} frames={} tensors={}",
+            perception.sequence,
+            format_utc_rfc3339(perception.timestamp_ms),
+            perception.frames.len(),
+            perception.tensors.len(),
+        );
+        if !perception.summary_text.trim().is_empty() {
+            let _ = write!(rendered, "\n{}", perception.summary_text);
+        }
+        if !perception.state.is_null()
+            && !perception
+                .state
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+            && let Ok(compact) = serde_json::to_string(&perception.state)
+        {
+            let _ = write!(rendered, "\nstate: {compact}");
+        }
+        if let Some(ref active) = perception.active_execution
+            && let Ok(compact) = serde_json::to_string(active)
+        {
+            let _ = write!(rendered, "\nactive_execution: {compact}");
+        }
+        if !perception.cues.is_empty()
+            && let Ok(compact) = serde_json::to_string(&perception.cues)
+        {
+            let _ = write!(rendered, "\ncues: {compact}");
+        }
+        if !perception.options.is_empty()
+            && let Ok(compact) = serde_json::to_string(&perception.options)
+        {
+            let _ = write!(rendered, "\noptions: {compact}");
+        }
         let mut parts = vec![Part::text(wrap_untrusted_body_telemetry(
             &body_id, &rendered, 16_384,
         ))];
@@ -1114,8 +1137,13 @@ impl SessionCoordinator {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let session = sessions.get_mut(body_id).ok_or_else(|| {
+                let attach_tool = encode_remote_capability_name(
+                    self.host.source_id(),
+                    DEFAULT_EMBODIED_GROUP,
+                    TOOL_ATTACH,
+                );
                 EmbodiedError::Conflict(format!(
-                    "body '{body_id}' is not attached; call ext_embodied_body__attach first"
+                    "body '{body_id}' is not attached; call {attach_tool} first"
                 ))
             })?;
             if session.bound_bot_id.as_ref() != Some(bot_id) {
@@ -1125,7 +1153,7 @@ impl SessionCoordinator {
             }
             if session.state == SessionState::SafetyLocked || session.safety_locked {
                 return Err(EmbodiedError::SafetyLocked(format!(
-                    "body '{body_id}' is SafetyLocked; ask operator to unlock before calling '{tool_name}'"
+                    "body '{body_id}' is safety-locked; ask Foreground or an operator to unlock it before calling '{tool_name}'"
                 )));
             }
             if matches!(
@@ -1723,15 +1751,18 @@ impl SessionCoordinator {
             }
         };
 
-        // Track active cerebellum ID for inspection & stateful reset.
+        // Track active cerebellum ID for inspection & stateful reset — bail out if a newer
+        // directive landed while resolving so a stale tick can never clobber `last_used_cerebellum_id`.
         {
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(s) = sessions.get_mut(body_id) {
-                s.last_used_cerebellum_id = Some(resolved.spec.id.clone());
+            let s = sessions.get_mut(body_id)?;
+            if s.directive_revision != directive.directive_revision {
+                return None;
             }
+            s.last_used_cerebellum_id = Some(resolved.spec.id.clone());
         }
 
         let hysteresis = HysteresisPolicy::resolve(
@@ -2196,13 +2227,19 @@ impl SessionCoordinator {
                     validate_identifier(raw, "body")?;
                     return Ok(raw.to_owned());
                 }
+                let attach_tool = encode_remote_capability_name(
+                    self.host.source_id(),
+                    DEFAULT_EMBODIED_GROUP,
+                    TOOL_ATTACH,
+                );
                 Err(EmbodiedError::Conflict(format!(
-                    "bot '{bot}' is not attached to any Body; call ext_embodied_body__attach first"
+                    "bot '{bot}' is not attached to any Body; call {attach_tool} first"
                 )))
             }
             many => Err(EmbodiedError::InvalidArgument(format!(
-                "bot '{bot}' is attached to {} Bodies ({many:?}); specify body_id explicitly",
-                many.len()
+                "bot '{bot}' is attached to {} Bodies ({}); specify body_id explicitly",
+                many.len(),
+                many.join(", ")
             ))),
         }
     }

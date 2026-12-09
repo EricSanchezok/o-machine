@@ -26,32 +26,36 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use gateway::{GatewayServer, ServerConfig};
 use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::signal::SignalRecv;
 use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_mcp::{
-    GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpAuthBeginRequest, McpAuthCompleteRequest,
-    McpControlClient as _, McpEnvSnapshot, McpManager, McpManagerConfig, McpPinPolicy,
-    McpPinStatus, McpSecretUpdate, McpServerSpec, McpServerState, McpSkillMountStatus,
-    McpTransportSpec,
+    GatewayMcpHostPort, McpAuthBeginRequest, McpAuthCompleteRequest, McpControlClient as _,
+    McpEnvSnapshot, McpExportFormat, McpExportRequest, McpManager, McpManagerConfig, McpPinPolicy,
+    McpPinStatus, McpSecretUpdate, McpServerPatchRequest, McpServerSpec, McpServerState,
+    McpSkillMountStatus, McpTransportPatch, McpTransportSpec, PatchValue, SIGNAL_CATALOG_CHANGED,
+    SIGNAL_SERVER_CHANGED, SIGNAL_SERVER_STATE_CHANGED,
 };
 use proto::capability::{AgentExposure, CapabilityCall};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::wire::ExtensionRegistration;
-use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
+use proto::{ExtensionConfigSnapshot, Signal, SignalFilter, SignalTopic, SourceId};
 use rmcp::ServerHandler;
+#[allow(deprecated)]
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     GetSkillRequestParams, GetSkillResult, Implementation, ListSkillsResult, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, ResourceContents, ServerCapabilities,
-    ServerConfig as McpServerConfig, Skill, SkillFrontmatter, SkillResource, SkillResources, Tool,
+    LoggingMessageNotificationParam, PaginatedRequestParams, ProgressNotificationParam,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
+    ServerCapabilities, ServerConfig as McpServerConfig, Skill, SkillFrontmatter, SkillResource,
+    SkillResources, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
+use sdk::{CancelToken, ClientConfig, ExtensionClient, ExtensionHandler as _, OMachineClient};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use storage::StorageBundle;
@@ -312,22 +316,10 @@ impl ExtensionHarness {
             .gateway()
             .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:e2e")?))?;
 
-        let mcp_id = ExtensionId::new("mcp")?;
-        let mcp_source = mcp_id.source_id();
-        let mcp_perms = ExtensionPermissions {
-            extension_id: mcp_id,
-            upcalls: BTreeSet::from([
-                UpcallKind::Capability,
-                UpcallKind::Skill,
-                UpcallKind::Control,
-            ]),
-            syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
-            hook_points: BTreeSet::new(),
-            control_provide: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
-            control_call: BTreeSet::new(),
-            signal_emit: BTreeSet::new(),
-            inference_models: BTreeSet::new(),
-        };
+        let manifest =
+            host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+        let mcp_perms = manifest.to_permissions();
+        let mcp_source = mcp_perms.extension_id.source_id();
         let ext_token = "tok_ext_mcp_e2e";
         kernel
             .gateway()
@@ -343,8 +335,11 @@ impl ExtensionHarness {
         let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
         let ext_om = OMachineClient::new(ClientConfig::new(&endpoint, ext_token))?;
         let registration = ExtensionRegistration::new(Source::new(mcp_source.clone(), "extension"))
-            .with_control_services([proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
-                .with_interface(MCP_CONTROL_NAMESPACE)]);
+            .with_name("MCP Bridge")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_signal_specs(McpManager::signal_specs())
+            .with_control_services(McpManager::control_services());
         let ext_client = ExtensionClient::connect(ext_om.clone(), registration);
         let host_port = Arc::new(GatewayMcpHostPort::new(
             mcp_source.clone(),
@@ -1547,6 +1542,18 @@ async fn mcp_tool_is_error_preserves_multimodal_parts_and_maps_invalid_params() 
     let put = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert_eq!(put.server.state, McpServerState::Ready);
     wait_for_capability(&h.kernel, "ext_mcp_errsrv__rich_err", true).await;
+    let errsrv_claim = h
+        .kernel
+        .capabilities()
+        .bot_group_claims()
+        .iter()
+        .find(|c| c.group == "ext_mcp_errsrv")
+        .map(|c| c.claim.clone())
+        .ok_or("missing synthesized claim for ext_mcp_errsrv")?;
+    assert!(
+        errsrv_claim.contains("rich_err") && errsrv_claim.contains("bad_params"),
+        "zero-config MCP claim should surface representative tool names: {errsrv_claim}"
+    );
 
     let spawn_payload = h
         .admin
@@ -1599,6 +1606,456 @@ async fn mcp_tool_is_error_preserves_multimodal_parts_and_maps_invalid_params() 
     assert!(
         bad_text.starts_with("[invalid_argument]") && bad_text.contains("range must be positive"),
         "expected [invalid_argument] from JSON-RPC -32602, got: {bad_text}"
+    );
+
+    h.shutdown().await;
+    server_ct.cancel();
+    Ok(())
+}
+
+const OPS_GUIDE_MD: &str =
+    "---\nname: ops-guide\ndescription: Operations runbook skill\n---\n# Ops Guide\n";
+
+#[derive(Clone)]
+struct MockObservabilityMcpServer;
+
+impl MockObservabilityMcpServer {
+    fn ops_skill() -> Skill {
+        Skill::new(
+            "skill://ops-guide/SKILL.md",
+            SkillFrontmatter::new("ops-guide", "Operations runbook skill"),
+            SkillResources::Files(vec![SkillResource::from_bytes(
+                "skill://ops-guide/SKILL.md",
+                OPS_GUIDE_MD.as_bytes(),
+            )]),
+        )
+    }
+}
+
+#[allow(deprecated)]
+impl ServerHandler for MockObservabilityMcpServer {
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_logging()
+                .enable_skills()
+                .build(),
+        )
+        .with_server_info(Implementation::new("mock-obs-mcp", "2.1.0"))
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        let schema: Arc<Map<String, Value>> = Arc::new(
+            json!({
+                "type": "object",
+                "properties": { "note": { "type": "string" } },
+                "required": ["note"]
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        );
+        let tools = vec![
+            Tool::new(
+                "emit_log",
+                "Emits upstream notifications/message",
+                Arc::clone(&schema),
+            ),
+            Tool::new("safe_echo", "Mounted echo tool", Arc::clone(&schema)),
+            Tool::new("denied_tool", "Filtered out by deny_tools", schema),
+        ];
+        std::future::ready(Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        }))
+    }
+
+    fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListSkillsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(ListSkillsResult::with_all_items(
+            vec![Self::ops_skill()],
+        )))
+    }
+
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<GetSkillResult, ErrorData>> + Send + '_ {
+        if request.uri == "skill://ops-guide/SKILL.md" {
+            std::future::ready(Ok(GetSkillResult::new(Self::ops_skill())))
+        } else {
+            std::future::ready(Err(ErrorData::invalid_params("unknown skill", None)))
+        }
+    }
+
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ReadResourceResponse, ErrorData>> + Send + '_
+    {
+        if request.uri == "skill://ops-guide/SKILL.md" {
+            let contents = vec![ResourceContents::text(OPS_GUIDE_MD, request.uri)];
+            std::future::ready(Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                contents,
+            ))))
+        } else {
+            std::future::ready(Err(ErrorData::invalid_params("unknown resource", None)))
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        match request.name.as_ref() {
+            "emit_log" => {
+                if let Ok(param) =
+                    serde_json::from_value::<LoggingMessageNotificationParam>(json!({
+                        "level": "warning",
+                        "logger": "mock-logger",
+                        "data": "upstream diagnostic from streamable http"
+                    }))
+                {
+                    let _ = context.peer.notify_logging_message(param).await;
+                }
+                Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text("logged"),
+                ])))
+            }
+            "safe_echo" => Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text("safe_ok"),
+            ]))),
+            other => Err(ErrorData::invalid_params(format!("unknown {other}"), None)),
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn client_control_plane_status_patch_export_signals_logs_and_skill_delete_cleanup()
+-> TestResult {
+    let dir = tempdir()?;
+    let server_ct = CancelToken::new();
+    let service: StreamableHttpService<MockObservabilityMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(MockObservabilityMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+    let router = Router::new().route_service("/mcp", service);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown_ct = server_ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled().await })
+            .await;
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let oracle = Arc::new(ScriptedOracle::new(vec![
+        vec![CapabilityCall::new(
+            "call_log",
+            "ext_mcp_obs__emit_log",
+            json!({ "note": "check" }),
+        )],
+        vec![],
+    ]));
+    let h = ExtensionHarness::start(dir.path(), oracle, KernelConfig::default()).await?;
+
+    // 1. Verify self-described Control Plane (14 actions + schemas) and Signal Bus specs (3 signals).
+    let controls = h.admin.runtime().controls().await?;
+    let mcp_ctrl = controls
+        .iter()
+        .find(|s| s.namespace == "mcp")
+        .ok_or("missing mcp control service")?;
+    assert_eq!(mcp_ctrl.actions.len(), 14);
+    for expected in [
+        "status",
+        "test_config",
+        "list",
+        "get",
+        "put",
+        "patch",
+        "export",
+        "delete",
+        "set_enabled",
+        "reconnect",
+        "pin_accept",
+        "auth.begin",
+        "auth.complete",
+        "auth.revoke",
+    ] {
+        let act = mcp_ctrl
+            .actions
+            .iter()
+            .find(|a| a.name == expected)
+            .ok_or_else(|| format!("missing mcp.{expected}"))?;
+        if !matches!(expected, "status" | "test_config" | "list") {
+            assert!(
+                act.input_schema.is_some(),
+                "mcp.{expected} must declare JSON Schema input_schema"
+            );
+        }
+    }
+
+    let declared_signals = h.admin.signals().list().await?;
+    for sig_name in [
+        SIGNAL_SERVER_CHANGED,
+        SIGNAL_SERVER_STATE_CHANGED,
+        SIGNAL_CATALOG_CHANGED,
+    ] {
+        assert!(
+            declared_signals.iter().any(|s| s.name == sig_name),
+            "missing declared signal '{sig_name}'"
+        );
+    }
+
+    // Unknown action must return `not_found` (not legacy `invalid_argument`).
+    let Err(unknown_err) = h
+        .admin
+        .control_ok("mcp.nonexistent_action", json!({}))
+        .await
+    else {
+        return Err("expected unknown mcp control action to fail".into());
+    };
+    assert!(
+        matches!(unknown_err, sdk::GatewayError::NotFound(_)),
+        "expected NotFound for unknown action, got: {unknown_err:?}"
+    );
+
+    // Subscribe to all `mcp.*` signals on the Unified Signal Bus.
+    let mut sig_rx = h.kernel.signals().subscribe(SignalFilter {
+        topics: vec![SignalTopic::Custom],
+        custom_patterns: vec!["mcp.*".to_owned()],
+        ..SignalFilter::default()
+    });
+
+    // 2. Add server with a denied tool, secret headers, and SEP-2640 skill mounting enabled.
+    let spec = McpServerSpec {
+        name: "obs".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url,
+            headers: BTreeMap::from([("X-Mode".to_owned(), "initial".to_owned())]),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Bot,
+        claim: Some("Initial observability server".to_owned()),
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: vec!["denied_tool".to_owned()],
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    let mut secrets = McpSecretUpdate::default();
+    secrets.secret_headers = Some(BTreeMap::from([
+        ("X-Keep-Secret".to_owned(), "keep_secret_val_999".to_owned()),
+        ("X-Drop-Secret".to_owned(), "drop_secret_val_888".to_owned()),
+    ]));
+    let put = h.admin.mcp_put(&spec, &secrets).await?;
+    assert!(put.created);
+    assert_eq!(
+        put.server.state,
+        McpServerState::Ready,
+        "unexpected non-ready state: {:?}",
+        put.server.last_error
+    );
+    assert_eq!(put.server.tools_count, 2);
+    assert_eq!(put.server.filtered_tools_count, 1);
+    assert_eq!(put.server.skills_count, 1);
+    assert!(put.server.connected_since_ms.is_some());
+    assert!(put.server.last_transition_ms.is_some());
+    wait_for_capability(&h.kernel, "ext_mcp_obs__emit_log", true).await;
+
+    // Confirm SEP-2640 skill is mounted in kernel SkillsRegistry.
+    wait_for_skill(&h.kernel, "ops-guide", true).await;
+    assert!(h.admin.skills().get("ops-guide").await?.is_some());
+
+    // 3. Hot-reload declarative [config] snapshot and inspect via `mcp.status` + `mcp.test_config`.
+    let mut cfg_snap = ExtensionConfigSnapshot::default();
+    cfg_snap.revision = 7;
+    cfg_snap
+        .values
+        .insert("default_pin_policy".to_owned(), json!("strict"));
+    cfg_snap
+        .values
+        .insert("handshake_timeout_secs".to_owned(), json!(15));
+    cfg_snap
+        .values
+        .insert("circuit_breaker_threshold".to_owned(), json!(3));
+    h.manager.on_config_changed(Arc::new(cfg_snap)).await;
+
+    let status = h.admin.mcp_status().await?;
+    assert_eq!(status.config_revision, 7);
+    assert_eq!(status.defaults.default_pin_policy, McpPinPolicy::Strict);
+    assert_eq!(status.defaults.handshake_timeout_secs, 15);
+    assert_eq!(status.defaults.circuit_breaker_threshold, 3);
+    assert_eq!(status.counts.total, 1);
+    assert_eq!(status.counts.ready, 1);
+    assert_eq!(status.total_tools, 2);
+    assert_eq!(status.total_filtered_tools, 1);
+    assert_eq!(status.total_skills, 1);
+    assert_eq!(status.attention.len(), 0);
+
+    let probe = h.admin.mcp_test_config().await?;
+    assert!(probe.ok);
+    assert!(probe.state_store_ok);
+    assert!(probe.secret_store_ok);
+    assert_eq!(probe.config_revision, 7);
+    assert_eq!(probe.servers_ready, 1);
+
+    // 4. Invoke `emit_log` via Bot so upstream `notifications/message` populates `detail.recent_logs`.
+    let spawn_payload = h
+        .admin
+        .control_ok(
+            "bot.spawn",
+            json!({
+                "name": "obs-log-bot",
+                "role": "Trigger upstream MCP log notification",
+                "parts": [{ "type": "text", "text": "run emit_log" }]
+            }),
+        )
+        .await?;
+    let bot_id = proto::BotId::new(
+        spawn_payload["bot"]["id"]
+            .as_str()
+            .ok_or("missing bot id")?,
+    )?;
+    assert_eq!(wait_bot_settled(&h.bundle, &bot_id).await?, BotStatus::Idle);
+
+    let detail = h.admin.mcp_get("obs").await?;
+    assert_eq!(detail.tools.len(), 3);
+    let emit_tool = detail
+        .tools
+        .iter()
+        .find(|t| t.raw_name == "emit_log")
+        .ok_or("missing emit_log")?;
+    assert!(emit_tool.mounted);
+    assert!(emit_tool.input_schema.is_some());
+    let denied = detail
+        .tools
+        .iter()
+        .find(|t| t.raw_name == "denied_tool")
+        .ok_or("missing denied_tool")?;
+    assert!(!denied.mounted);
+    assert_eq!(
+        denied.filter_reason.as_deref(),
+        Some("denied by deny_tools")
+    );
+    assert!(
+        detail.recent_logs.iter().any(|entry| {
+            entry.level == "warning"
+                && entry.logger.as_deref() == Some("mock-logger")
+                && entry.message.contains("upstream diagnostic")
+        }),
+        "expected captured upstream MCP notifications/message log, got: {:?}",
+        detail.recent_logs
+    );
+
+    // 5. Partial update (`mcp.patch`) preserves untouched fields and selectively updates secrets.
+    let mut patch_secrets = McpSecretUpdate::default();
+    patch_secrets.secret_headers = Some(BTreeMap::from([(
+        "X-Added-Secret".to_owned(),
+        "added_secret_val_777".to_owned(),
+    )]));
+    patch_secrets.unset_secret_headers = vec!["X-Drop-Secret".to_owned()];
+    let patch_req = McpServerPatchRequest {
+        name: "obs".to_owned(),
+        claim: PatchValue::Set("Patched claim".to_owned()),
+        transport: Some(McpTransportPatch::Http {
+            url: None,
+            headers: BTreeMap::from([("X-Extra".to_owned(), "yes".to_owned())]),
+            unset_headers: Vec::new(),
+            oauth: PatchValue::Unchanged,
+            allow_private_oauth_addresses: None,
+        }),
+        secrets: patch_secrets,
+        ..McpServerPatchRequest::default()
+    };
+    let patched = h.admin.mcp_patch(&patch_req).await?;
+    assert_eq!(patched.state, McpServerState::Ready);
+
+    let after_patch = h.admin.mcp_get("obs").await?;
+    assert_eq!(after_patch.spec.claim.as_deref(), Some("Patched claim"));
+    assert_eq!(after_patch.spec.deny_tools, vec!["denied_tool".to_owned()]);
+    assert!(after_patch.spec.mount_skills);
+    assert_eq!(
+        after_patch.secret_header_keys,
+        vec!["X-Added-Secret".to_owned(), "X-Keep-Secret".to_owned()]
+    );
+
+    // 6. Export across all 3 formats must never leak any secret values.
+    for fmt in [
+        McpExportFormat::McpServersJson,
+        McpExportFormat::NativeJson,
+        McpExportFormat::Toml,
+    ] {
+        let exported = h
+            .admin
+            .mcp_export(&McpExportRequest {
+                format: fmt,
+                names: Vec::new(),
+                include_disabled: false,
+            })
+            .await?;
+        assert_eq!(exported.server_count, 1);
+        assert!(!exported.content.contains("keep_secret_val_999"));
+        assert!(!exported.content.contains("added_secret_val_777"));
+        assert!(!exported.content.contains("drop_secret_val_888"));
+    }
+
+    // 7. Deleting server must unmount BOTH capabilities AND SEP-2640 skills (`mounted_skills` fix).
+    let deleted = h.admin.mcp_delete("obs").await?;
+    assert!(deleted.removed);
+    wait_for_capability(&h.kernel, "ext_mcp_obs__emit_log", false).await;
+    wait_for_skill(&h.kernel, "ops-guide", false).await;
+    assert!(
+        h.admin.skills().get("ops-guide").await?.is_none(),
+        "delete_server must remove mounted SEP-2640 skills cleanly"
+    );
+
+    // 8. Verify Signal Bus received all 3 custom signal kinds (`changed`, `state_changed`, `catalog_changed`).
+    let mut seen_signals = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while seen_signals.len() < 3 && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), sig_rx.recv()).await {
+            Ok(SignalRecv::Signal(sig)) => {
+                if let Signal::Custom(custom) = sig.as_ref() {
+                    seen_signals.insert(custom.name.clone());
+                }
+            }
+            Ok(SignalRecv::Lagged { .. }) => {}
+            Ok(SignalRecv::Closed) | Err(_) => break,
+        }
+    }
+    assert!(
+        seen_signals.contains(SIGNAL_SERVER_CHANGED),
+        "expected {SIGNAL_SERVER_CHANGED}, saw: {seen_signals:?}"
+    );
+    assert!(
+        seen_signals.contains(SIGNAL_SERVER_STATE_CHANGED),
+        "expected {SIGNAL_SERVER_STATE_CHANGED}, saw: {seen_signals:?}"
+    );
+    assert!(
+        seen_signals.contains(SIGNAL_CATALOG_CHANGED),
+        "expected {SIGNAL_CATALOG_CHANGED}, saw: {seen_signals:?}"
     );
 
     h.shutdown().await;

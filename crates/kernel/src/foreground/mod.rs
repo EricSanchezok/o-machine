@@ -7,6 +7,7 @@
 mod compactor;
 mod context;
 mod driver;
+mod prompt;
 
 pub use compactor::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 

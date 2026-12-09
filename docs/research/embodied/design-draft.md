@@ -1,6 +1,6 @@
 # O-Machine 通用实时具身扩展（`extensions/embodied`）架构与双接口设计稿（v3）
 
-> 状态：Implemented Baseline（v3 对称化与安装生命周期实现定型稿）｜对应 ADR：[ADR 0022](../../decisions/0022-embodied-extension-architecture.md)｜对应 Spec：[Spec 0023](../../specs/0023-embodied-extension.md)
+> 状态：Implemented Baseline（v3 对称化与安装生命周期实现定型稿）｜对应 ADR：[ADR 0025](../../decisions/0025-embodied-extension-architecture.md)｜对应 Spec：[Spec 0025](../../specs/0025-embodied-extension.md)
 
 本文档定义 O-Machine 第一方通用实时具身大小脑扩展（包名 `om-ext-embodied`，守护进程 `oms-ext-embodied`，伴生 CLI `om-embodied`）的底座架构、对称模块分层、安装与持久化模型，以及两大核心通用接口：**小脑推理接口（Cerebellum Policy Interface）** 与 **本体接入协议（Body Protocol `om-body/0-alpha`）**。
 

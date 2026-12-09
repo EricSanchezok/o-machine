@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, watch};
 use tracing::{debug, info, warn};
 
-use crate::contract::{Result, WorkspaceError};
+use crate::contract::{DEFAULT_WORKSPACE_CONTROL_NAMESPACE, Result, WorkspaceError};
 
 const MAX_CONCURRENT_BLOB_DOWNLOADS: usize = 8;
 const RETRY_BACKOFFS: &[Duration] = &[
@@ -76,6 +76,7 @@ pub struct SkillSyncer {
     state_path: PathBuf,
     staging_dir: PathBuf,
     omachine: OMachineClient,
+    signal_namespace: Option<String>,
     state_lock: Mutex<LocalSyncState>,
     dirty: AtomicBool,
     notify: Notify,
@@ -95,8 +96,22 @@ impl std::fmt::Debug for SkillSyncer {
 
 impl SkillSyncer {
     /// Initializes `skills_dir`, loads persisted sync state from its parent directory, and spawns
-    /// the background single-flight reconcile worker.
+    /// the background single-flight reconcile worker using the default `"workspace"` signal namespace.
     pub fn start(skills_dir: &Path, omachine: OMachineClient) -> Result<Arc<Self>> {
+        Self::start_with_signal_namespace(
+            skills_dir,
+            omachine,
+            Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
+        )
+    }
+
+    /// Initializes `skills_dir` with an explicit optional custom signal namespace (`None` disables
+    /// custom `*.skills.synced` emits for capability-only nodes).
+    pub fn start_with_signal_namespace(
+        skills_dir: &Path,
+        omachine: OMachineClient,
+        signal_namespace: Option<String>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(skills_dir)?;
         let canonical = skills_dir.canonicalize()?;
         if !canonical.is_dir() {
@@ -138,6 +153,7 @@ impl SkillSyncer {
             state_path,
             staging_dir,
             omachine,
+            signal_namespace,
             state_lock: Mutex::new(initial_state),
             dirty: AtomicBool::new(false),
             notify: Notify::new(),
@@ -191,7 +207,7 @@ impl SkillSyncer {
             Ok(snap) => Ok(snap),
             Err(err) => {
                 if !matches!(err, WorkspaceError::Cancelled) {
-                    self.record_error(err.to_string());
+                    self.record_error(&err.to_string());
                 }
                 Err(err)
             }
@@ -208,10 +224,27 @@ impl SkillSyncer {
         }
     }
 
-    fn record_error(&self, message: String) {
+    fn record_error(&self, message: &str) {
+        let mut changed = false;
+        let mut synced_skills = 0_usize;
+        let mut root_sha256 = None;
         self.snapshot_tx.send_modify(|snap| {
-            snap.last_error = Some(message);
+            if snap.last_error.as_deref() != Some(message) {
+                snap.last_error = Some(message.to_owned());
+                changed = true;
+            }
+            synced_skills = snap.synced_skills;
+            root_sha256.clone_from(&snap.root_sha256);
         });
+        if changed {
+            emit_skills_synced_signal(
+                &self.omachine,
+                self.signal_namespace.as_deref(),
+                synced_skills,
+                root_sha256.as_deref(),
+                Some(message),
+            );
+        }
     }
 
     async fn reconcile_with_cancel(&self, cancel: &CancelToken) -> Result<SkillSyncSnapshot> {
@@ -307,7 +340,7 @@ impl SkillSyncer {
             synced_skills: state.skills.len(),
             last_error: None,
         };
-        self.snapshot_tx.send_replace(snap.clone());
+        self.publish_snapshot_and_signal(&snap);
         info!(
             skills_dir = %self.skills_dir.display(),
             synced_skills = snap.synced_skills,
@@ -320,6 +353,47 @@ impl SkillSyncer {
         }
         Ok(snap)
     }
+
+    fn publish_snapshot_and_signal(&self, snap: &SkillSyncSnapshot) {
+        let prev = self.snapshot_tx.borrow().clone();
+        self.snapshot_tx.send_replace(snap.clone());
+        if prev.root_sha256 != snap.root_sha256
+            || prev.synced_skills != snap.synced_skills
+            || prev.last_error.is_some()
+        {
+            emit_skills_synced_signal(
+                &self.omachine,
+                self.signal_namespace.as_deref(),
+                snap.synced_skills,
+                snap.root_sha256.as_deref(),
+                None,
+            );
+        }
+    }
+}
+
+fn emit_skills_synced_signal(
+    omachine: &OMachineClient,
+    signal_namespace: Option<&str>,
+    synced_skills: usize,
+    root_sha256: Option<&str>,
+    error: Option<&str>,
+) {
+    let Some(ns) = signal_namespace else {
+        return;
+    };
+    let signal_name = format!("{ns}.skills.synced");
+    let client = omachine.clone();
+    let payload = serde_json::json!({
+        "synced_skills": synced_skills,
+        "root_sha256": root_sha256,
+        "error": error,
+    });
+    tokio::spawn(async move {
+        if let Err(err) = client.signals().emit_simple(&signal_name, payload).await {
+            debug!(signal = %signal_name, error = %err, "best-effort skill sync signal skipped");
+        }
+    });
 }
 
 async fn run_sync_worker(syncer: Arc<SkillSyncer>) {
@@ -350,7 +424,7 @@ async fn run_sync_worker(syncer: Arc<SkillSyncer>) {
             Err(err) => {
                 let msg = err.to_string();
                 warn!(error = %msg, retry_idx, "background OMS skill sync failed");
-                syncer.record_error(msg);
+                syncer.record_error(&msg);
 
                 let Some(&delay) = RETRY_BACKOFFS.get(retry_idx) else {
                     retry_idx = 0;

@@ -30,7 +30,7 @@ use om_ext_workspace::env::{
 use om_ext_workspace::{
     DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP, MirrorMode, Result, SandboxMode,
     WorkspaceConfig, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
-    apply_mirror_defaults, resolve_mirror_profile,
+    resolve_mirror_profile,
 };
 use proto::SourceId;
 use proto::event::Source;
@@ -275,8 +275,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
 
     let mirror_mode: MirrorMode = args.mirror_mode.into();
     let mirror_profile = resolve_mirror_profile(mirror_mode).await;
-    let mut child_env = capture_sanitized_child_env(&args.pass_env);
-    apply_mirror_defaults(&mut child_env, mirror_profile);
+    let child_env = capture_sanitized_child_env(&args.pass_env);
 
     let config = WorkspaceConfig {
         mounts: resolved.mounts,
@@ -299,25 +298,19 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     };
 
     let manager = Arc::new(WorkspaceManager::new(config)?);
-    let sandbox = manager.sandbox_report().clone();
+    let sandbox = manager.sandbox_report();
     let control_services = manager.control_services();
-    let mut signal_topics = vec![SignalTopic::Skills];
-    if args.reap_on_bot_close {
-        signal_topics.push(SignalTopic::Bots);
-    }
-    let signal_filter = Some(SignalFilter::topics(signal_topics));
+    let signal_specs = manager.signal_specs();
+    let signal_filter = SignalFilter::topics(vec![SignalTopic::Skills, SignalTopic::Bots]);
 
     let registration = ExtensionRegistration::new(resolved.source.clone())
         .with_name("Workspace Sandbox")
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_platform(proto::current_platform_target())
         .with_capability_groups(manager.capability_groups())
+        .with_signal_filter(signal_filter)
+        .with_signal_specs(signal_specs)
         .with_control_services(control_services);
-    let registration = if let Some(filter) = signal_filter {
-        registration.with_signal_filter(filter)
-    } else {
-        registration
-    };
 
     let ext_client = ExtensionClient::connect_with_config(
         resolved.omachine,
@@ -327,6 +320,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
             ..ExtensionClientConfig::default()
         },
     );
+    manager.set_extension_sender(ext_client.sender());
 
     info!(
         source_id = %resolved.source.id,

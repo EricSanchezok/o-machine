@@ -183,10 +183,28 @@ impl SchedulerHarness {
         seed_jobs: Vec<JobRecord>,
         seed_meta: Vec<(&str, String)>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::start_with_extension_id(root, None, fallback_config, seed_jobs, seed_meta).await
+    }
+
+    async fn start_with_extension_id(
+        root: &std::path::Path,
+        custom_extension_id: Option<&str>,
+        fallback_config: SchedulerRuntimeConfig,
+        seed_jobs: Vec<JobRecord>,
+        seed_meta: Vec<(&str, String)>,
+    ) -> Result<Self, Box<dyn Error>> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
-        let ext_perms = manifest.to_permissions();
-        let ext_source = manifest.extension.id.source_id();
+        let mut ext_perms = manifest.to_permissions();
+        let has_control = custom_extension_id.is_none();
+        if let Some(custom_id) = custom_extension_id {
+            ext_perms.extension_id = ExtensionId::new(custom_id)?;
+            ext_perms.upcalls.remove(&proto::UpcallKind::Control);
+            ext_perms.control_provide.clear();
+            ext_perms.signal_emit.clear();
+            ext_perms.signal_emit.insert(custom_id.to_owned());
+        }
+        let ext_source = ext_perms.extension_id.source_id();
 
         let bundle = StorageBundle::in_memory();
         let oracle = Arc::new(RecordingOracle::new());
@@ -242,8 +260,12 @@ impl SchedulerHarness {
             .await?,
         );
 
-        let registration =
+        let mut registration =
             SchedulerManager::registration(Source::new(ext_source.clone(), "extension"));
+        if !has_control {
+            registration.control_services.clear();
+            registration.signal_specs.clear();
+        }
         let ext_client = ExtensionClient::connect(ext_omachine, registration);
         let ext_shutdown = CancelToken::new();
         let shutdown_bg = ext_shutdown.clone();
@@ -625,8 +647,12 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
     );
     let (err4, out4) = find_cap_result(&evs2, "b4").ok_or("missing b4 result")?;
     assert!(
-        !err4 && out4.contains("Wake B replacement"),
-        "wake list: {out4}"
+        !err4
+            && out4.contains("Wake B replacement")
+            && !out4.contains("owner_scope")
+            && !out4.contains("created_by_actor")
+            && !out4.contains("\"prompt\""),
+        "wake list should return compact job summary without DTO noise: {out4}"
     );
 
     // Closing the Bot automatically cancels its pending wakes!
@@ -1746,6 +1772,264 @@ async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> Te
         .scheduler_job_list(&JobListRequest::default())
         .await?;
     assert_eq!(listed.jobs, Vec::new());
+
+    h.shutdown().await;
+    Ok(())
+}
+
+fn seed_custom_source_job(
+    id: &str,
+    title: &str,
+    next_fire_at_ms: i64,
+    target: TargetSpec,
+) -> JobRecord {
+    JobRecord {
+        id: id.to_owned(),
+        owner_scope: OWNER_SCOPE_USER.to_owned(),
+        created_by_actor: "foreground".to_owned(),
+        key: Some(format!("custom-{id}")),
+        title: title.to_owned(),
+        status: JobStatus::Active,
+        pause_reason: None,
+        managed_by: None,
+        trigger: TriggerSpec::At {
+            at_ms: next_fire_at_ms,
+        },
+        target,
+        priority: Priority::Normal,
+        quiet_policy: Some(QuietPolicy::Bypass),
+        overlap_policy: OverlapPolicy::Queue,
+        misfire_policy: MisfirePolicy::RunOnce,
+        tags: vec![],
+        metadata: Map::new(),
+        max_runs: None,
+        expires_at_ms: None,
+        next_fire_at_ms: Some(next_fire_at_ms),
+        next_fire_at: None,
+        next_fire_in_secs: None,
+        pending_coalesce: false,
+        active_ephemeral_bot_id: None,
+        run_count: 0,
+        consecutive_failures: 0,
+        last_fired_at_ms: None,
+        created_at_ms: next_fire_at_ms - 10_000,
+        updated_at_ms: next_fire_at_ms - 10_000,
+    }
+}
+
+fn seed_custom_source_suite(now: i64) -> Vec<JobRecord> {
+    let mut seed_jobs: Vec<JobRecord> = (0..6)
+        .map(|idx| {
+            seed_custom_source_job(
+                &format!("job_custom_fg_{idx}"),
+                &format!("Future task {idx}"),
+                now + 3_600_000 + idx * 60_000,
+                TargetSpec::Foreground {
+                    prompt: format!("Run task {idx}"),
+                },
+            )
+        })
+        .collect();
+    seed_jobs.push(seed_custom_source_job(
+        "job_custom_bot_0",
+        "Custom source bot wake",
+        now - 1_000,
+        TargetSpec::EphemeralBot {
+            name: "custom-wake".to_owned(),
+            role: "Verify attribution".to_owned(),
+            instructions: None,
+            prompt: "Report custom source status".to_owned(),
+            groups: None,
+            skills: None,
+        },
+    ));
+    seed_jobs
+}
+
+/// Scenario 9 (ADR 0021 / Spec 0022): a custom `SourceId` (`ext:scheduler-work`) links
+/// `# Capability Group Instructions` into Foreground's static prompt, renders exact wire names in
+/// `<scheduler_context>` overflow hints, links managed Heartbeat prompts without cross-extension
+/// hardcodes, and attributes fired Bot wakeups to the active `SourceId`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_9_custom_source_id_links_awareness_heartbeat_and_bot_wakeup_cleanly() -> TestResult
+{
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: false,
+        heartbeat_enabled: true,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start_with_extension_id(
+        tmp.path(),
+        Some("scheduler-work"),
+        cfg,
+        seed_custom_source_suite(now_ms()),
+        vec![],
+    )
+    .await?;
+
+    // Wait for the overdue ephemeral Bot job to fire and check its recorded prompt.
+    let mut bot_seen = None;
+    for _ in 0..80 {
+        let seen_now = h.oracle.take_seen();
+        if let Some((_, user, _)) = seen_now
+            .into_iter()
+            .find(|(_, u, _)| u.contains("Report custom source status"))
+        {
+            bot_seen = Some(user);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let bot_user = bot_seen.ok_or("expected fired ephemeral Bot wakeup prompt")?;
+    assert!(
+        bot_user.contains("[source: ext:scheduler-work]")
+            && !bot_user.contains("[source: ext:scheduler]"),
+        "Bot wakeup note must reference active SourceId: {bot_user}"
+    );
+
+    // Trigger one Foreground turn and verify linked static instructions + `<scheduler_context>`.
+    h.oracle.push_turn(Vec::new());
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("check custom scheduler context")],
+            priority: Priority::Normal,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: None,
+            meta: Map::new(),
+        })
+        .await?;
+    let _ = h.wait_fg_turns(1).await?;
+    let seen = h.oracle.take_seen();
+    let (fg_sys, fg_user, _) = seen
+        .iter()
+        .find(|(_, u, _)| u.contains("check custom scheduler context"))
+        .ok_or("missing recorded foreground turn")?;
+
+    let expected_create = h.fg_tool(TOOL_JOBS_CREATE);
+    let expected_list = h.fg_tool(TOOL_JOBS_LIST);
+    assert!(
+        fg_sys.contains("# Capability Group Instructions") && fg_sys.contains(&expected_create),
+        "Foreground static system prompt must include linked instructions with '{expected_create}': {fg_sys}"
+    );
+    assert!(
+        fg_user.contains(&expected_list) && !fg_user.contains("ext_scheduler_jobs__list"),
+        "<scheduler_context> overflow hint must use '{expected_list}': {fg_user}"
+    );
+
+    // Managed Heartbeat persisted in SQLite links `{{tool:create}}` to `ext_scheduler-work_jobs__create`
+    // and contains zero cross-extension hardcodes.
+    let hb = h
+        .store
+        .get_live_job_by_key(om_ext_scheduler::OWNER_SCOPE_SYSTEM, HEARTBEAT_JOB_KEY)
+        .await?
+        .ok_or("missing managed Heartbeat job")?;
+    let TargetSpec::Foreground { prompt: hb_prompt } = hb.target else {
+        return Err("expected Foreground Heartbeat target".into());
+    };
+    assert!(
+        hb_prompt.contains(&expected_create)
+            && !hb_prompt.contains("ext_scheduler_jobs__create")
+            && !hb_prompt.contains("self_private")
+            && !hb_prompt.contains("memory__recall"),
+        "unexpected Heartbeat prompt: {hb_prompt}"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn poll_fg_scheduler_context(
+    h: &SchedulerHarness,
+    turns_seen: &mut usize,
+    label: &str,
+    predicate: impl Fn(&str) -> bool,
+) -> Result<Option<String>, Box<dyn Error>> {
+    for attempt in 0..20 {
+        h.oracle.push_turn(Vec::new());
+        let marker = format!("{label} #{attempt}");
+        h.admin
+            .timeline()
+            .submit(&TimelineSubmitRequest {
+                parts: vec![Part::text(marker.clone())],
+                priority: Priority::Normal,
+                source_kind: Some("cli".to_owned()),
+                source_id: None,
+                idempotency_key: None,
+                meta: Map::new(),
+            })
+            .await?;
+        *turns_seen += 1;
+        let _ = h.wait_fg_turns(*turns_seen).await?;
+        let seen = h.oracle.take_seen();
+        if let Some((_, user, _)) = seen.into_iter().find(|(_, u, _)| u.contains(&marker))
+            && predicate(&user)
+        {
+            return Ok(Some(user));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(None)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_10_live_custom_signal_discovery_surfaces_in_scheduler_context() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: false,
+        heartbeat_enabled: false,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+
+    // Connect a peer extension declaring two watchable custom signals; Kernel emits
+    // `Signal::RuntimeChanged { kind: Signals }` and scheduler refreshes via `signal.list`.
+    let peer_id = ExtensionId::new("ci")?;
+    let mut peer_perms = ExtensionPermissions::minimal(peer_id.clone());
+    peer_perms.signal_emit.insert("ci".to_owned());
+    h.kernel
+        .gateway()
+        .set_memory_token("tok_peer_ci", TokenPolicy::extension(peer_perms))?;
+    let peer_reg =
+        proto::wire::ExtensionRegistration::new(Source::new(peer_id.source_id(), "extension"))
+            .with_signal_specs(vec![
+                proto::signal::SignalSpec::new("ci.build.finished")
+                    .with_description("Emitted when a CI pipeline completes"),
+                proto::signal::SignalSpec::new("ci.deploy.completed")
+                    .with_description("Emitted when a deployment finishes"),
+            ]);
+    let (peer_session, _peer_rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension("tok_peer_ci", peer_reg)
+        .await?;
+
+    let mut turns_seen = 0;
+    let user_ctx = poll_fg_scheduler_context(&h, &mut turns_seen, "live-signals", |u| {
+        u.contains("Watchable custom signals:")
+    })
+    .await?
+    .ok_or("expected Watchable custom signals in <scheduler_context>")?;
+    assert!(
+        user_ctx.contains("Watchable custom signals: ci.build.finished, ci.deploy.completed")
+            && !user_ctx.contains("scheduler.run.fired"),
+        "scheduler must list external watchable signals and exclude scheduler.*: {user_ctx}"
+    );
+
+    // Dropping the peer extension removes its signal specs and clears the line cleanly.
+    drop(peer_session);
+    let cleared = poll_fg_scheduler_context(&h, &mut turns_seen, "cleared-signals", |u| {
+        !u.contains("Watchable custom signals:")
+    })
+    .await?;
+    assert!(
+        cleared.is_some(),
+        "disconnecting signal provider must remove stale signals from <scheduler_context>"
+    );
 
     h.shutdown().await;
     Ok(())

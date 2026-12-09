@@ -1617,6 +1617,7 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
             name: "ping".to_owned(),
             description: "Ping".to_owned(),
             params_schema: json!({ "type": "object" }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::default(),
         }],

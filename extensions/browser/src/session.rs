@@ -226,7 +226,7 @@ impl SessionManager {
         }
     }
 
-    /// Renders compact live `[Browser Tabs]` context for `BeforeInfer` (`Zone 3A`) in `< 1 ms`.
+    /// Renders compact live `<browser_tabs>` context for `BeforeInfer` (`Zone 3A`) in `< 1 ms`.
     ///
     /// Returns `None` for `Actor::Foreground` or any `Bot` with zero open tabs so non-browsing
     /// turns suffer zero token overhead.
@@ -240,7 +240,7 @@ impl SessionManager {
             return None;
         }
         let budget = remaining_bytes.min(self.config.limits.max_before_infer_bytes);
-        if budget < 32 {
+        if budget < 64 {
             return None;
         }
 
@@ -250,12 +250,17 @@ impl SessionManager {
             return None;
         }
 
-        let mut out = match self.config.control_namespace.as_deref() {
+        let header = match self.config.control_namespace.as_deref() {
             Some(ns) if ns != DEFAULT_BROWSER_CONTROL_NAMESPACE => {
-                format!("[Browser Tabs ({ns} · {} open)]\n", tabs.len())
+                format!("<browser_tabs instance=\"{ns}\" open=\"{}\">\n", tabs.len())
             }
-            _ => format!("[Browser Tabs ({} open)]\n", tabs.len()),
+            _ => format!("<browser_tabs open=\"{}\">\n", tabs.len()),
         };
+        if header.len() + BROWSER_TABS_TRUNCATED_CLOSE.len() > budget {
+            return None;
+        }
+        let header_len = header.len();
+        let mut out = header;
         for tab in &tabs {
             let active_tag = if tab.active { " [active]" } else { "" };
             let scope_tag = match (&tab.profile, tab.isolated) {
@@ -265,22 +270,27 @@ impl SessionManager {
             };
             let status_tag = match &tab.status {
                 TabStatus::Active => "status=active".to_owned(),
-                TabStatus::PausedHandoff { reason } => format!("status=paused_handoff({reason})"),
+                TabStatus::PausedHandoff { reason } => {
+                    format!(
+                        "status=paused_handoff({})",
+                        sanitize_inline_web_metadata(reason)
+                    )
+                }
             };
             let title = if tab.title.is_empty() {
-                "(untitled)"
+                "(untitled)".to_owned()
             } else {
-                tab.title.as_str()
+                sanitize_inline_web_metadata(&tab.title)
             };
+            let url = sanitize_inline_web_metadata(&tab.url);
             let _ = writeln!(
                 out,
-                "- {}{active_tag} {scope_tag} {status_tag} \"{title}\" {}",
-                tab.tab_id, tab.url
+                "- {}{active_tag} {scope_tag} {status_tag} \"{title}\" {url}",
+                tab.tab_id
             );
         }
-        let trimmed = out.trim_end();
-        let (bounded, _) = truncate_utf8_bytes(trimmed, budget);
-        Some(bounded)
+        out.push_str("</browser_tabs>");
+        Some(clamp_browser_tabs_xml(out, header_len, budget))
     }
 
     // ── Bot Tool Operations ──────────────────────────────────────────────────────────────────
@@ -522,11 +532,18 @@ impl SessionManager {
                         cancel,
                     )
                     .await?;
+                    let field_label = match field {
+                        crate::contract::SecretField::Username => "username",
+                        crate::contract::SecretField::Password => "password",
+                        crate::contract::SecretField::Totp => "totp",
+                    };
                     results.push(ActStepOutcome {
                         index,
                         op: "fill_secret".to_owned(),
                         ok: true,
-                        detail: Some(format!("injected {field:?} for credential '{credential}'")),
+                        detail: Some(format!(
+                            "injected {field_label} for credential '{credential}'"
+                        )),
                     });
                 }
                 ActStep::UploadBlob {
@@ -702,8 +719,7 @@ impl SessionManager {
         }
         if req.kind == InspectKind::Eval && !self.config.allow_eval {
             return Err(BrowserError::Forbidden(
-                "inspect(kind='eval') is disabled (start oms-ext-browser with --allow-eval to enable)"
-                    .to_owned(),
+                "inspect(kind='eval') is disabled on this browser node".to_owned(),
             ));
         }
         if req.kind == InspectKind::Eval
@@ -1527,7 +1543,7 @@ impl SessionManager {
             .and_then(|a| a.active_tab.clone())
             .ok_or_else(|| {
                 BrowserError::NotFound(
-                    "no active browser tab for this actor; call browser__open first".to_owned(),
+                    "no active browser tab for this actor; open a tab first".to_owned(),
                 )
             })
     }
@@ -1559,7 +1575,15 @@ impl SessionManager {
             .instances
             .get(key)
             .map(|e| Arc::clone(&e.op_lock))
-            .ok_or_else(|| BrowserError::Backend(format!("instance {key:?} is no longer running")))
+            .ok_or_else(|| {
+                let label = match key {
+                    InstanceKey::EphemeralPool => "ephemeral pool".to_owned(),
+                    InstanceKey::Isolated(actor) => format!("isolated browser ({actor})"),
+                    InstanceKey::Profile(name) => format!("profile '{name}'"),
+                    InstanceKey::Attached => "attached browser".to_owned(),
+                };
+                BrowserError::Backend(format!("browser instance {label} is no longer running"))
+            })
     }
 
     fn is_tab_tracked(&self, tab_id: &str) -> bool {
@@ -1952,6 +1976,55 @@ fn insert_target(
         obj.insert("selector".to_owned(), json!(s));
     }
     Ok(())
+}
+
+const BROWSER_TABS_TRUNCATED_CLOSE: &str = "\n...</browser_tabs>";
+
+/// Sanitizes untrusted inline webpage metadata (`title`, `url`, `reason`, IDPI notice fields)
+/// before rendering inside `<browser_tabs>` or plain-text `snapshot` headers so embedded newlines,
+/// control characters, quotes, or XML tags cannot break out of runtime envelopes.
+pub(crate) fn sanitize_inline_web_metadata(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() || ch == '\r' || ch == '\n' || ch == '\t' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = ch == ' ';
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn clamp_browser_tabs_xml(mut text: String, header_len: usize, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let keep = max_bytes.saturating_sub(BROWSER_TABS_TRUNCATED_CLOSE.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    if let Some(pos) = text.rfind('\n')
+        && pos >= header_len.saturating_sub(1)
+    {
+        text.truncate(pos);
+    }
+    text.push_str(BROWSER_TABS_TRUNCATED_CLOSE);
+    text
 }
 
 fn unix_now_secs() -> u64 {

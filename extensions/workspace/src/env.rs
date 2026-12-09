@@ -55,7 +55,7 @@ pub const OMACHINE_WORKSPACE_SKILLS_DIR: &str = "OMACHINE_WORKSPACE_SKILLS_DIR";
 /// Optional boolean toggle exposing `install_skill` / `delete_skill` tools (default `true`).
 pub const OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE: &str = "OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE";
 /// Child process environment variable pointing to the synced read-only skills directory.
-pub const OMACHINE_SKILLS_DIR: &str = "OMACHINE_SKILLS_DIR";
+pub use proto::skill::OMACHINE_SKILLS_DIR;
 /// Optional OS sandbox mode (`auto`, `strict`, `none`; default `auto`).
 pub const OMACHINE_WORKSPACE_SANDBOX: &str = "OMACHINE_WORKSPACE_SANDBOX";
 /// Optional package-registry mirror policy (`auto`, `global`, `cn`; default `auto`).

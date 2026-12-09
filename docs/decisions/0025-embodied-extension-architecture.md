@@ -1,4 +1,4 @@
-# 0022 — Standalone `extensions/embodied` Architecture: Remote API-First Cerebellum Registry, Domain-Agnostic Body Protocol (`om-body/0-alpha`), Dynamic Per-Body Capability Groups, and Zero-Prior Dual-Brain Coordination
+# 0025 — Standalone `extensions/embodied` Architecture: Remote API-First Cerebellum Registry, Domain-Agnostic Body Protocol (`om-body/0-alpha`), Dynamic Per-Body Capability Groups, and Zero-Prior Dual-Brain Coordination
 
 ## Status
 
@@ -100,7 +100,7 @@ Chosen option: **Option 1** — implement `extensions/embodied` (`om-ext-embodie
 
 ## Links
 
-- Governing spec: [0023 — Universal Real-Time Embodied Dual-Brain Extension (`extensions/embodied`)](../specs/0023-embodied-extension.md)
+- Governing spec: [0025 — Universal Real-Time Embodied Dual-Brain Extension (`extensions/embodied`)](../specs/0025-embodied-extension.md)
 - Detailed design blueprint: [docs/research/embodied/design-draft.md](../research/embodied/design-draft.md)
 - Related ADRs: [0004 — O-Machine v1.0 microkernel baseline](0004-microkernel-v1-baseline.md), [0007 — First-party MCP adapter (`rmcp 3.12`), single-track dynamic config, and `ControlNamespace` seam](0007-mcp-adapter-and-control-namespaces.md), [0008 — Unified `ExtensionPlane`, `5 Upcalls × 9 Syscalls` contract, and hot-pluggable out-of-process extensions](0008-extension-plane-and-hot-plug-architecture.md), [0011 — Unified `Signal` bus (`Observe` → `Signal`), tri-channel blast-radius isolation, and asynchronous inter-extension Pub/Sub](0011-unified-signal-bus-and-inter-extension-pubsub.md), [0012 — Declarative extension configuration (`[config]` / `[[config.fields]]`), isolated `ext.vault` storage, and `NeedsConfig` lifecycle](0012-declarative-extension-configuration-and-lifecycle.md), [0014 — Multimodal media compilation pipeline, 4-protocol tool-result parity, and cache-aware context media lifecycle](0014-multimodal-media-pipeline-and-context-lifecycle.md), [0016 — Standalone `extensions/browser` sidecar, `PinchTab` HTTP backend behind `BrowserBackend`, zero-plaintext credential injection, and deferred media plane](0016-browser-extension-architecture.md), [0017 — Symmetric least-privilege extension authorization across supervised, sidecar, token, and pairing paths](0017-symmetric-extension-authorization-and-external-sidecars.md), [0018 — Orthogonal `event.append` with Turn-boundary locking and first-class `Signal::TokenRevoked`](0018-passive-event-append-and-token-revocation-signals.md), [0019 — Unified semantic capability error architecture](0019-semantic-capability-error-architecture.md), [0020 — Standalone `extensions/scheduler` architecture](0020-scheduler-extension-architecture.md)
 - External research & design references:

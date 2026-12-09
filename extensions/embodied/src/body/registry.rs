@@ -20,10 +20,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use proto::capability::{AgentExposure, CapabilityGroup, namespace_remote_group};
+use proto::capability::{
+    AgentExposure, CapabilityGroup, encode_remote_capability_name, namespace_remote_group,
+};
 use proto::event::Part;
 use proto::skill::{RemoteSkillSpec, SKILL_ENTRY_FILE, SkillPutFile};
-use proto::{CapabilityOutput, Value};
+use proto::{CapabilityOutput, SourceId, Value};
 use sdk::CancelToken;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
@@ -38,10 +40,10 @@ use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
     BodyHandshake, BodyInvokeToolCommand, BodyPerceptionFrame, BodySenseRequest, BodySpec,
     BodyStopCommand, BodyStopMode, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
-    BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame, EmbodiedError,
-    MediaFrameRef, Result, SIGNAL_BODY_OFFLINE, SIGNAL_BODY_ONLINE, STATE_PREFIX_BODY,
-    body_dynamic_group_name, sanitize_untrusted_text, validate_identifier,
-    wrap_untrusted_body_telemetry,
+    BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame,
+    DEFAULT_EMBODIED_GROUP, EmbodiedError, MediaFrameRef, Result, SIGNAL_BODY_OFFLINE,
+    SIGNAL_BODY_ONLINE, STATE_PREFIX_BODY, TOOL_ATTACH, body_dynamic_group_name,
+    sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
 };
 use crate::host_port::EmbodiedHostPort;
 use crate::vault::EmbodiedVault;
@@ -544,7 +546,12 @@ impl BodyRegistry {
             self.unmount_dynamic_group(body_id)
         } else {
             let raw_group_name = body_dynamic_group_name(body_id);
-            let group = build_dynamic_body_group(body_id, &raw_group_name, &handshake);
+            let group = build_dynamic_body_group(
+                self.host.source_id(),
+                body_id,
+                &raw_group_name,
+                &handshake,
+            );
             let mut groups = self
                 .mounted_groups
                 .write()
@@ -937,7 +944,7 @@ impl BodyRegistry {
                     )));
                 }
                 BodyToolPart::Json { value } => {
-                    let rendered = serde_json::to_string_pretty(&value).unwrap_or_default();
+                    let rendered = serde_json::to_string(&value).unwrap_or_default();
                     parts.push(Part::text(wrap_untrusted_body_telemetry(
                         body_id, &rendered, 8_192,
                     )));
@@ -1118,6 +1125,7 @@ impl BodyRegistry {
 }
 
 fn build_dynamic_body_group(
+    source_id: &SourceId,
     body_id: &str,
     raw_group_name: &str,
     handshake: &BodyHandshake,
@@ -1136,9 +1144,10 @@ fn build_dynamic_body_group(
             handshake.domain_tools.len()
         ),
     };
+    let attach_tool = encode_remote_capability_name(source_id, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
     let instructions = format!(
         "These System-2 domain tools execute directly on embodied Body '{body_id}'. \
-         You MUST hold an active lease on '{body_id}' (via ext_embodied_body__attach) and the Body must be unlocked before calling these tools. \
+         You MUST hold an active lease on '{body_id}' (via `{attach_tool}`) and the Body must be unlocked before calling these tools. \
          While a domain tool runs, normal System-1 Cerebellum actions pause automatically while emergency monitoring stays active."
     );
     CapabilityGroup {

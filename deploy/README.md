@@ -7,6 +7,7 @@ This directory contains production-ready container images, Docker Compose preset
 - **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
 - **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`. Published in two tags: default `:latest` (standard dev & personal-agent environment with `git`, `rg`, `fd`, `jq`, `sqlite3`, `tmux`, `procps`, `python3` + `uv`/`uvx`, `node` 22 + `npm`/`npx`) and `:slim` (minimal shell + search base). Includes zero-config startup mirror detection (`OMACHINE_WORKSPACE_MIRROR=auto`) that automatically switches `uv`/`pip`/`npm`/`go`/`rustup`/`hf` to Mainland China mirrors when global registries are blocked or severely degraded.
 - **Isolated Browser Sidecar (`deploy/Dockerfile.browser`)**: ships `oms-ext-browser` alongside SHA-256-verified pinned `PinchTab` (`v0.15.2`), Debian `chromium`, and `fonts-noto-cjk` in its own unprivileged container (`UID 10001`, `init: true`, `shm_size: "1gb"`, `cap_drop: [ALL]`, `no-new-privileges: true`). Connects with manifest-scoped `TokenPolicy::extension(ExtensionPermissions)` (`ext:browser`, `/run/secrets/browser_token`, `extensions/browser/extension.toml`) and derives its AEAD credential vault & state-snapshot keys from `/run/secrets/browser_master_key`.
+- **Self-Hosted LiveKit SFU Preset (`deploy/docker-compose.livekit.yml` + `deploy/livekit.yaml.example`)**: single-node zero-Redis `livekit/livekit-server` deployment (`network_mode: host`, `room.auto_create: false`, UDP `50000-60000`, TCP `7881`, `sysctl` socket buffer guidance, and TURN SSRF egress hardening checklist) paired with the pure-Rust `realtime` extension (`om-ext-realtime`, installable directly via `om ext install realtime` with zero media-plane bloat inside `oms`).
 - **Dynamic Extension Distribution**: install or hot-upgrade extensions at runtime from any paired device with `om ext search` and `om ext install <id>` — `oms` downloads and SHA-256-verifies bundles directly over HTTPS (anti-SSRF hardened) and performs transactional stop-before-swap upgrades with automatic rollback.
 
 ---
@@ -83,6 +84,35 @@ To run **both** `oms-workspace` and `oms-browser` together, supply a small local
 
 ---
 
+## Quickstart 2c: Real-Time WebRTC SFU (`LiveKit` + `realtime` Extension)
+
+Pairs `om-ext-realtime` (`oms-ext-realtime` + `om-realtime`) with either **LiveKit Cloud** (zero server ops) or a **self-hosted single-node LiveKit SFU** (`deploy/docker-compose.livekit.yml`):
+
+```bash
+# 1. Self-hosted option: copy config template, generate 32+ char credentials, and start LiveKit (`network_mode: host`)
+cp deploy/livekit.yaml.example deploy/livekit.yaml
+# Edit deploy/livekit.yaml to set a freshly generated `keys:` pair (never commit deploy/livekit.yaml)
+docker compose -f deploy/docker-compose.livekit.yml up -d
+
+# 2. Install & configure the `realtime` extension (`api_secret` stored encrypted in `ext.vault`)
+om ext install realtime
+om ext config realtime set \
+  server_url=wss://rtc.example.com \
+  api_key=<your-api-key> \
+  api_secret=<your-api-secret>
+
+# 3. Verify SFU connectivity, NTP clock skew (< 5000 ms), and launch a short-lived demo room
+om realtime doctor
+om realtime demo --show-token
+```
+
+Security & reliability invariants enforced by `deploy/livekit.yaml.example`:
+- `room.auto_create: false` guarantees no client JWT can spontaneously open untracked SFU rooms.
+- `network_mode: host` avoids Docker userland proxy overhead across UDP `50000-60000`.
+- Before enabling embedded TURN on a cloud VM, enforce host `nftables`/`iptables` egress blocks against `127.0.0.0/8`, RFC1918 private ranges, and `169.254.0.0/16` (cloud IMDS SSRF prevention).
+
+---
+
 ## Quickstart 3: Public HTTPS with Automatic Let's Encrypt (`--profile tls`)
 
 Point an `A`/`AAAA` DNS record (e.g. `om.example.com`) to your Alibaba Cloud ECS or AWS EC2 public IP and open TCP ports `80` and `443` in the cloud security group.
@@ -143,6 +173,7 @@ om ext install mcp
 om ext install workspace
 om ext install memory
 om ext install browser
+om ext install realtime
 
 # Hot-upgrade in place (transactional stop-before-swap with automatic rollback on failure)
 om ext install mcp --replace

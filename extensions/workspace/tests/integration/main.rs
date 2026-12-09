@@ -842,6 +842,7 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         .procs(&WorkspaceProcsRequest {
             group: Some("work_b".to_owned()),
             bot_id: Some(bot_a.id.clone()),
+            state: None,
         })
         .await?;
     assert_eq!(procs_a.procs.len(), 1);
@@ -879,6 +880,7 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
             .procs(&WorkspaceProcsRequest {
                 group: Some("work_b".to_owned()),
                 bot_id: Some(primary_bot_id.clone()),
+                state: None,
             })
             .await?;
         if report
@@ -895,6 +897,7 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         .procs(&WorkspaceProcsRequest {
             group: Some("work_b".to_owned()),
             bot_id: Some(primary_bot_id.clone()),
+            state: None,
         })
         .await?;
     assert_eq!(primary_after.procs[0].state, ProcessState::Killed);
@@ -903,6 +906,7 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         .procs(&WorkspaceProcsRequest {
             group: Some("work_b".to_owned()),
             bot_id: Some(secondary_bot.id.clone()),
+            state: None,
         })
         .await?;
     assert_eq!(secondary_after.procs.len(), 1);
@@ -1283,7 +1287,7 @@ impl BotToolDriver {
         })
     }
 
-    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+    async fn call_text(&self, cap_name: &str, args: Value) -> Result<String, Box<dyn Error>> {
         let seq = self
             .next_call
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1336,12 +1340,17 @@ impl BotToolDriver {
                         Part::Text { text } => Some(text.as_str()),
                         Part::Blob { .. } | Part::Data { .. } => None,
                     })
-                    .ok_or("expected JSON text response")?;
-                return Ok(serde_json::from_str(text)?);
+                    .ok_or("expected text response")?;
+                return Ok(text.to_owned());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         Err(format!("timed out waiting for Bot capability '{cap_name}'").into())
+    }
+
+    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+        let text = self.call_text(cap_name, args).await?;
+        Ok(serde_json::from_str(&text)?)
     }
 }
 
@@ -1579,13 +1588,13 @@ async fn verify_workspace_skill_roundtrip(
 
     for cap in [&local_exec, &remote_exec] {
         let out = bot
-            .call_json(
+            .call_text(
                 cap,
                 json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/pre-seeded/scripts/greet.sh\" world" }),
             )
             .await?;
-        assert_eq!(out["exit_code"], 0);
-        assert_eq!(out["output"].as_str().map(str::trim), Some("GREET:world"));
+        assert!(out.starts_with("state=exited exit_code=0 "), "exec: {out}");
+        assert!(out.contains("\n--- output ---\nGREET:world"), "exec: {out}");
     }
 
     let authored = local_work.join("drafts/live-tool");
@@ -1610,23 +1619,29 @@ async fn verify_workspace_skill_roundtrip(
 
     // Immediate read-your-own-writes on local node (zero sleep).
     let local_v1 = bot
-        .call_json(
+        .call_text(
             &local_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
+    assert!(
+        local_v1.contains("\n--- output ---\nV1"),
+        "local_v1: {local_v1}"
+    );
 
     // Scoped remote extension (without `skills` syscall) receives `Signal::SkillsChanged` and syncs live.
     let v1_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v1_root).await?;
     let remote_v1 = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(remote_v1["output"].as_str().map(str::trim), Some("V1"));
+    assert!(
+        remote_v1.contains("\n--- output ---\nV1"),
+        "remote_v1: {remote_v1}"
+    );
 
     // Incremental edit: only 1 file uploaded, 1 reused.
     std::fs::write(authored.join("scripts/calc.sh"), "#!/bin/sh\necho V2\n")?;
@@ -1639,12 +1654,15 @@ async fn verify_workspace_skill_roundtrip(
     let v2_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v2_root).await?;
     let remote_v2 = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(remote_v2["output"].as_str().map(str::trim), Some("V2"));
+    assert!(
+        remote_v2.contains("\n--- output ---\nV2"),
+        "remote_v2: {remote_v2}"
+    );
 
     let status = WorkspaceControlClient::default_namespace(admin)
         .status()
@@ -1727,13 +1745,17 @@ async fn verify_multi_instance_workspace_control_plane(
     // Background process started on `remote-ws` is isolated from `workspace.*` and killed via `remote-ws.kill`.
     let remote_exec = encode_remote_capability_name(remote_source, "ws", "exec");
     let spawned = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "sleep 60", "background": true }),
         )
         .await?;
-    let proc_id = spawned["proc_id"]
-        .as_str()
+    let proc_id = spawned
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
         .ok_or("missing remote proc_id")?
         .to_owned();
 
@@ -1888,17 +1910,9 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
         SystemClock::shared(),
         bundle.into_kernel_deps(oracle),
     ));
-    let ws_ext_id = ExtensionId::new("workspace")?;
-    let source_id = ws_ext_id.source_id();
-    let mut ws_perms = ExtensionPermissions::minimal(ws_ext_id);
-    ws_perms.upcalls.insert(UpcallKind::Capability);
-    ws_perms.upcalls.insert(UpcallKind::Control);
-    ws_perms.upcalls.insert(UpcallKind::Signal);
-    ws_perms
-        .control_provide
-        .insert(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned());
-    ws_perms.syscalls.insert(SyscallScope::Storage);
-    ws_perms.syscalls.insert(SyscallScope::Skills);
+    let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    let ws_perms = manifest.to_permissions();
+    let source_id = ws_perms.extension_id.source_id();
     kernel.gateway().set_memory_token(
         "tok_sidecar_file_auth_secret_999",
         TokenPolicy::extension(ws_perms),
@@ -2054,5 +2068,379 @@ async fn pull_blob_returns_path_violation_before_network_and_maps_missing_blob_t
     );
 
     h.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestResult {
+    use om_ext_workspace::{
+        CONFIG_KEY_ALLOW_SKILL_WRITE, CONFIG_KEY_DEFAULT_YIELD_MS, SIGNAL_PROC_EXITED,
+        SIGNAL_PROC_STARTED, WorkspaceFsExportBlobRequest, WorkspaceFsListRequest,
+        WorkspaceFsReadRequest, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
+        WorkspaceProcLogsRequest,
+    };
+    use proto::ExtensionConfigSnapshot;
+    use proto::signal::Signal;
+    use sdk::ExtensionHandler as _;
+
+    let tmp = tempdir()?;
+    let ws_root = tmp.path().join("workspace");
+    let spool_dir = tmp.path().join("spools");
+    std::fs::create_dir_all(ws_root.join("docs"))?;
+    std::fs::write(ws_root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+    std::fs::write(ws_root.join("docs/report.md"), "line-1\nline-2\nline-3\n")?;
+    std::fs::write(
+        ws_root.join("chart.png"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x2A],
+    )?;
+
+    let bundle = StorageBundle::in_memory();
+    let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
+    let kernel = Arc::new(Kernel::with_clock(
+        KernelConfig::default(),
+        SystemClock::shared(),
+        bundle.clone().into_kernel_deps(oracle.clone()),
+    ));
+
+    let admin_token = "tok_ws_client_e2e_admin";
+    let ext_token = "tok_ws_client_e2e_ext";
+    let ext_source = SourceId::new("ext:workspace")?;
+    kernel
+        .gateway()
+        .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
+    let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    kernel.gateway().set_memory_token(
+        ext_token,
+        TokenPolicy::extension(manifest.to_permissions()).with_label("ws-client-e2e"),
+    )?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+    let server_handle = server.clone();
+    let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+    let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
+    let ext_omachine = OMachineClient::new(ClientConfig::new(&endpoint, ext_token))?;
+
+    let manager = Arc::new(WorkspaceManager::new(WorkspaceConfig {
+        mounts: vec![WorkspaceMount::new("ws", &ws_root, None)?],
+        spool_dir,
+        skills_dir: None,
+        omachine: Some(ext_omachine.clone()),
+        allow_skill_write: true,
+        child_env: capture_sanitized_child_env(&[]),
+        mirror_profile: MirrorProfile::Global,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
+        limits: test_limits(),
+    })?);
+
+    let registration = ExtensionRegistration::new(Source::new(ext_source.clone(), "extension"))
+        .with_name("Workspace Sandbox")
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_platform(proto::current_platform_target())
+        .with_capability_groups(manager.capability_groups())
+        .with_signal_filter(SignalFilter::topics([SignalTopic::Bots]))
+        .with_signal_specs(manager.signal_specs())
+        .with_control_services(manager.control_services());
+    let ext_client = ExtensionClient::connect(ext_omachine, registration);
+    manager.set_extension_sender(ext_client.sender());
+    let ext_shutdown = CancelToken::new();
+    let ext_shutdown_bg = ext_shutdown.clone();
+    let mgr_bg = Arc::clone(&manager);
+    let ext_task = tokio::spawn(async move {
+        ext_client.run(mgr_bg, ext_shutdown_bg).await;
+    });
+
+    for _ in 0..400 {
+        if kernel
+            .gateway()
+            .extension_session_epoch(&ext_source)
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        kernel
+            .gateway()
+            .extension_session_epoch(&ext_source)
+            .is_some()
+    );
+
+    // 1. Self-discovery: 10 Control Plane actions with input schemas + 3 custom SignalSpecs.
+    let services = admin.runtime().controls().await?;
+    let ws_svc = services
+        .iter()
+        .find(|s| s.namespace == DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
+        .ok_or("workspace control service missing")?;
+    assert_eq!(
+        ws_svc.interface.as_deref(),
+        Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE)
+    );
+    assert_eq!(ws_svc.actions.len(), 10);
+    assert!(
+        ws_svc
+            .actions
+            .iter()
+            .find(|a| a.name == "proc.logs")
+            .and_then(|a| a.input_schema.as_ref())
+            .is_some(),
+        "workspace.proc.logs must publish JSON input_schema"
+    );
+    let signals = admin.signals().list().await?;
+    for expected in [SIGNAL_PROC_STARTED, SIGNAL_PROC_EXITED] {
+        assert!(
+            signals.iter().any(|s| s.name == expected),
+            "expected signal '{expected}' in signal.list"
+        );
+    }
+
+    let ws = WorkspaceControlClient::default_namespace(&admin);
+
+    // 2. Enriched status (probe + limits) and test_config probe.
+    let status = ws.status().await?;
+    assert_eq!(status.mounts.len(), 1);
+    let probe = status.mounts[0]
+        .probe
+        .as_ref()
+        .ok_or("workspace.status missing mount probe")?;
+    assert!(probe.manifests.iter().any(|m| m == "Cargo.toml"));
+    assert_ne!(probe.shell, "");
+
+    let health = ws.test_config().await?;
+    assert!(
+        health.ok,
+        "workspace.test_config failed: {}",
+        health.message
+    );
+    assert_eq!(health.mounts_checked, 1);
+
+    // 3. Subscribe to custom signals before spawning an interactive background process via a real Bot.
+    let mut sig_sub = kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Custom]));
+
+    let driver = BotToolDriver::spawn(Arc::clone(&kernel), bundle.clone(), oracle).await?;
+    let exec_cap = encode_remote_capability_name(&ext_source, "ws", "exec");
+    let proc_cap = encode_remote_capability_name(&ext_source, "ws", "proc");
+    let exec_text = driver
+        .call_text(
+            &exec_cap,
+            json!({
+                "cmd": "echo READY; while IFS= read -r line; do echo ECHO:$line; done; echo BYE",
+                "background": true
+            }),
+        )
+        .await?;
+    let proc_id = exec_text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
+        .ok_or_else(|| format!("missing proc_id in exec output: {exec_text:?}"))?
+        .to_owned();
+
+    // Wait for READY via non-destructive workspace.proc.logs (offset=0, wait_ms=1000).
+    let mut logs_cursor = 0_u64;
+    let mut seen_ready = false;
+    for _ in 0..20 {
+        let chunk = ws
+            .proc_logs(&WorkspaceProcLogsRequest {
+                group: None,
+                proc_id: proc_id.clone(),
+                offset: Some(logs_cursor),
+                tail_bytes: None,
+                max_bytes: Some(4096),
+                wait_ms: Some(1_000),
+            })
+            .await?;
+        logs_cursor = chunk.next_offset;
+        if chunk.output.contains("READY") {
+            seen_ready = true;
+            break;
+        }
+    }
+    assert!(seen_ready, "workspace.proc.logs should stream READY output");
+
+    // Send operator stdin via workspace.proc.input and verify echoed output streams cleanly.
+    let input_receipt = ws
+        .proc_input(&WorkspaceProcInputRequest {
+            group: None,
+            proc_id: proc_id.clone(),
+            input: Some("hello-client\n".to_owned()),
+            eof: true,
+        })
+        .await?;
+    assert_eq!(input_receipt.bytes_written, "hello-client\n".len());
+    assert!(input_receipt.stdin_closed);
+
+    let mut streamed = String::new();
+    for _ in 0..20 {
+        let chunk = ws
+            .proc_logs(&WorkspaceProcLogsRequest {
+                group: None,
+                proc_id: proc_id.clone(),
+                offset: Some(logs_cursor),
+                tail_bytes: None,
+                max_bytes: Some(4096),
+                wait_ms: Some(1_000),
+            })
+            .await?;
+        streamed.push_str(&chunk.output);
+        logs_cursor = chunk.next_offset;
+        if chunk.eof {
+            break;
+        }
+    }
+    assert!(
+        streamed.contains("ECHO:hello-client") && streamed.contains("BYE"),
+        "expected streamed stdin echo + BYE, got: {streamed:?}"
+    );
+
+    // Inspect via workspace.proc.get and verify inline tail_preview + full command.
+    let detail = ws
+        .proc_get(&WorkspaceProcGetRequest {
+            group: None,
+            proc_id: proc_id.clone(),
+            tail_bytes: Some(4096),
+        })
+        .await?;
+    assert_eq!(detail.summary.state, ProcessState::Exited);
+    assert!(detail.full_command.contains("ECHO:$line"));
+    assert!(detail.tail_preview.contains("ECHO:hello-client"));
+
+    // Verify Bot's own incremental `proc(id)` cursor was NEVER consumed by operator logs/get calls!
+    let bot_proc_text = driver
+        .call_text(&proc_cap, json!({ "id": proc_id }))
+        .await?;
+    assert!(
+        bot_proc_text.contains("ECHO:hello-client"),
+        "operator readonly log reads must never steal unread bytes from Bot proc(): {bot_proc_text}"
+    );
+
+    // Filter workspace.procs by state=exited vs state=running.
+    let exited_list = ws
+        .procs(&WorkspaceProcsRequest {
+            group: None,
+            bot_id: Some(driver.bot_id.clone()),
+            state: Some(ProcessState::Exited),
+        })
+        .await?;
+    assert_eq!(exited_list.procs.len(), 1);
+    let running_list = ws
+        .procs(&WorkspaceProcsRequest {
+            group: None,
+            bot_id: None,
+            state: Some(ProcessState::Running),
+        })
+        .await?;
+    assert_eq!(running_list.procs.len(), 0);
+
+    // Confirm both custom signals arrived on SignalBus.
+    let mut saw_started = false;
+    let mut saw_exited = false;
+    for _ in 0..16 {
+        let Ok(kernel::signal::SignalRecv::Signal(sig)) =
+            tokio::time::timeout(Duration::from_millis(500), sig_sub.recv()).await
+        else {
+            break;
+        };
+        if let Signal::Custom(custom) = sig.as_ref() {
+            if custom.name == SIGNAL_PROC_STARTED {
+                saw_started = true;
+            } else if custom.name == SIGNAL_PROC_EXITED {
+                saw_exited = true;
+            }
+        }
+        if saw_started && saw_exited {
+            break;
+        }
+    }
+    assert!(saw_started, "expected workspace.proc.started custom signal");
+    assert!(saw_exited, "expected workspace.proc.exited custom signal");
+
+    // 4. Read-only filesystem Control Plane APIs: fs.list, fs.read (text + binary), fs.export_blob.
+    let ls = ws
+        .fs_list(&WorkspaceFsListRequest {
+            group: None,
+            path: None,
+            recursive: true,
+            max_depth: Some(3),
+            include_hidden: false,
+            limit: Some(50),
+        })
+        .await?;
+    assert!(ls.entries.iter().any(|e| e.path == "docs/report.md"));
+
+    let read_txt = ws
+        .fs_read(&WorkspaceFsReadRequest {
+            group: None,
+            path: "docs/report.md".to_owned(),
+            offset_bytes: 0,
+            max_bytes: Some(128),
+        })
+        .await?;
+    assert!(!read_txt.is_binary);
+    assert_eq!(
+        read_txt.content.as_deref(),
+        Some("line-1\nline-2\nline-3\n")
+    );
+
+    let read_bin = ws
+        .fs_read(&WorkspaceFsReadRequest {
+            group: None,
+            path: "chart.png".to_owned(),
+            offset_bytes: 0,
+            max_bytes: Some(128),
+        })
+        .await?;
+    assert!(read_bin.is_binary);
+    assert!(read_bin.content.is_none());
+
+    let exported = ws
+        .fs_export_blob(&WorkspaceFsExportBlobRequest {
+            group: None,
+            path: "chart.png".to_owned(),
+            mime: None,
+            name: None,
+        })
+        .await?;
+    assert_eq!(exported.mime, "image/png");
+    let blob_id = proto::BlobId::new(&exported.blob_id)?;
+    let downloaded = admin.blobs().download(&blob_id).await?;
+    assert_eq!(
+        downloaded.bytes.as_ref(),
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x2A]
+    );
+
+    // 5. Declarative hot config reload updates limits, allow_skill_write, and config_revision live.
+    let mut cfg_snap = ExtensionConfigSnapshot::default();
+    cfg_snap.revision = 4;
+    cfg_snap
+        .values
+        .insert(CONFIG_KEY_ALLOW_SKILL_WRITE.to_owned(), json!(false));
+    cfg_snap
+        .values
+        .insert(CONFIG_KEY_DEFAULT_YIELD_MS.to_owned(), json!(9_500));
+    manager.on_config_changed(Arc::new(cfg_snap)).await;
+
+    let status_after = ws.status().await?;
+    assert_eq!(status_after.config_revision, 4);
+    assert!(!status_after.allow_skill_write);
+    assert_eq!(status_after.limits.default_yield_ms, 9_500);
+
+    ext_shutdown.cancel();
+    let _ = ext_task.await;
+    manager.shutdown().await;
+    server.shutdown();
+    let _ = server_task.await;
     Ok(())
 }

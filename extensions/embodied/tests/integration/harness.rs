@@ -304,6 +304,40 @@ impl EmbodiedHarness {
         Ok(events)
     }
 
+    pub(crate) async fn wait_bot_call_idle(
+        &self,
+        bot_id: &BotId,
+        expected_call_id: &str,
+    ) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
+        for _ in 0..400 {
+            let events = self
+                .bundle
+                .events
+                .list_since(Timeline::Bot(bot_id.as_str()), 0, 200)
+                .await?;
+            let seen_call = events.iter().any(|ev| {
+                matches!(
+                    &ev.kind,
+                    EventKind::CapabilityResult { call_id, .. } if call_id == expected_call_id
+                )
+            });
+            if seen_call
+                && let Some(rec) = self.admin.bots().get(bot_id).await?
+                && matches!(
+                    rec.status,
+                    BotStatus::Idle | BotStatus::Failed | BotStatus::Closed
+                )
+            {
+                return Ok(events);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        Err(format!(
+            "timed out waiting for bot '{bot_id}' to finish call '{expected_call_id}' and return Idle"
+        )
+        .into())
+    }
+
     pub(crate) async fn shutdown(self) {
         self.ext_shutdown.cancel();
         let _ = self.ext_task.await;

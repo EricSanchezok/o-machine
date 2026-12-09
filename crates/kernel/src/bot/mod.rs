@@ -7,6 +7,7 @@
 mod compactor;
 mod context;
 mod pool;
+mod prompt;
 
 pub use pool::{BotConfig, BotPool, BotSender};
 

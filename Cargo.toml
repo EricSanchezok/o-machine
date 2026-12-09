@@ -13,6 +13,7 @@ members = [
     "extensions/scheduler",
     "extensions/workspace",
     "extensions/browser",
+    "extensions/realtime",
     "extensions/embodied",
     "apps/server",
     "apps/cli",
@@ -59,6 +60,8 @@ jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 jsonschema = { version = "0.65", default-features = false }
 landlock = "0.4"
 libc = "0.2"
+livekit-api = { version = "0.12", default-features = false, features = ["services", "access-token", "webhooks", "rustls-tls-webpki-roots"] }
+livekit-protocol = "0.11"
 lopdf = { version = "0.48", default-features = false }
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "tracing", "download-binaries"] }
 owo-colors = { version = "4", features = ["supports-colors"] }
@@ -69,6 +72,7 @@ reqwest = { version = "0.13", features = ["gzip", "brotli"] }
 rmcp = { version = "3.12", default-features = false }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "functions", "backup"] }
 rusqlite_migration = "2.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1.1", default-features = false }
 rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -90,6 +94,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
 url = "2"
+webpki-roots = "1"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]

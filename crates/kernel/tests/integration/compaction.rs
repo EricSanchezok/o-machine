@@ -17,7 +17,7 @@ use kernel::foreground::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 use kernel::hook::{BeforeInferOutput, Hook, HookContext, HookMeta, HookPoint};
 use kernel::oracle::Context;
 use kernel::runtime::trim_context_for_overflow;
-use kernel::store::{EventStore, NewEvent, StateStore};
+use kernel::store::{BlobStore, EventStore, NewEvent, StateStore};
 use kernel::telemetry::Telemetry;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Bytes;
@@ -145,6 +145,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
                     name: "step".to_owned(),
                     description: "step".to_owned(),
                     params_schema: json!({"type": "object"}),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                 },
@@ -155,6 +156,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
                     name: "snap".to_owned(),
                     description: "snap".to_owned(),
                     params_schema: json!({"type": "object"}),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                 },
@@ -181,7 +183,9 @@ fn assert_post_compaction_anchor_preserved(h: &TestHarness) {
         _ => String::new(),
     };
     assert!(item0.contains("Captured initial UI snapshot s1."));
+    assert!(item1.contains("<task_anchor>"));
     assert!(item1.contains("Execute migration v2 end-to-end"));
+    assert!(item1.contains("</task_anchor>"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,6 +426,134 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
     Ok(())
 }
 
+async fn seed_foreground_send_turn(h: &TestHarness) -> TestResult {
+    let blob_id = h
+        .blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("architecture.pdf".to_owned()),
+            Bytes::from_static(b"%PDF-1.4"),
+        ))
+        .await?;
+    h.blobs
+        .pin("kernel:events", std::slice::from_ref(&blob_id))
+        .await?;
+    let events = [
+        (
+            EventKind::User {
+                parts: vec![
+                    // >2 KiB leading text must not truncate away trailing Blob/Data descriptors.
+                    Part::text(format!(
+                        "Please summarize attached doc {}",
+                        "x".repeat(3_000)
+                    )),
+                    Part::blob(
+                        blob_id,
+                        "application/pdf",
+                        Some("architecture.pdf".to_owned()),
+                    ),
+                    Part::Data {
+                        kind: "ticket".to_owned(),
+                        payload: json!({ "ticket_id": "OPS-409", "priority": "p1" }),
+                    },
+                ],
+            },
+            false,
+        ),
+        (
+            EventKind::Assistant(proto::event::AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![proto::capability::CapabilityCall::new(
+                    "call_send_1",
+                    "send",
+                    json!({
+                        "target": "cli:args",
+                        "parts": [{ "type": "text", "text": "Confirmed deployment window 03:00 UTC" }]
+                    }),
+                )],
+            }),
+            false,
+        ),
+        (
+            EventKind::CapabilityResult {
+                call_id: "call_send_1".to_owned(),
+                parts: vec![Part::text("delivered")],
+                is_error: false,
+            },
+            false,
+        ),
+        (EventKind::Assistant(text_turn("partial voice reply")), true),
+    ];
+    for (kind, interrupted) in events {
+        h.events
+            .append(NewEvent::foreground(None, kind, interrupted))
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_transcript_preserves_call_args_blob_names_and_data_previews() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_compaction_watermark_pct = 75;
+    cfg.foreground_min_recent_groups = 1;
+    let h = TestHarness::with_config(cfg);
+    h.oracle.set_max_context_tokens(1_000);
+
+    let (session, _rx) = h.connect_channel("cli:args", "cli", "tok-args")?;
+    seed_foreground_send_turn(&h).await?;
+
+    // Turn 2: Crosses compaction watermark, feeding Turn 1 into `generate:foreground`.
+    send_text_frame(&h, &session, "t2", "proceed").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::with_input_tokens(text_turn("ok"), 850),
+    );
+    h.oracle.push_step(
+        "generate:foreground",
+        ScriptedStep::turn(text_turn(
+            "## Active Threads & Channels\n- cli:args confirmed 03:00 UTC",
+        )),
+    );
+    h.kernel.step().await?;
+    h.kernel.flush_compactor().await;
+
+    let comp_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.is_generate && r.model == "foreground")
+        .ok_or("expected foreground compactor generate request")?;
+    let comp_prompt = comp_req
+        .items
+        .iter()
+        .map(|i| match i {
+            EventKind::User { parts } => concat_parts_text(parts),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        comp_prompt.contains("-> call(call_send_1) send(")
+            && comp_prompt.contains("Confirmed deployment window 03:00 UTC"),
+        "compactor transcript must preserve call.args payloads: {comp_prompt}"
+    );
+    assert!(
+        comp_prompt.contains("name=architecture.pdf"),
+        "compactor transcript must preserve Blob filenames: {comp_prompt}"
+    );
+    assert!(
+        comp_prompt.contains("[data ticket:") && comp_prompt.contains("OPS-409"),
+        "compactor transcript must preserve Part::Data JSON previews: {comp_prompt}"
+    );
+    assert!(
+        comp_prompt.contains("interrupted] partial voice reply"),
+        "compactor transcript must preserve interrupted markers: {comp_prompt}"
+    );
+    Ok(())
+}
+
 struct DynamicBeforeInferHook {
     label: &'static str,
     phase: Arc<AtomicUsize>,
@@ -509,6 +641,7 @@ fn register_phase_hook_and_tool(
                 name: tool_name.to_owned(),
                 description: "mutate hook phase".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -597,15 +730,24 @@ async fn bot_mid_turn_compaction_reruns_before_infer_and_skips_wasted_exit_call(
     assert_eq!(bot_reqs.len(), 3);
     assert_eq!(bot_reqs[0].system, bot_reqs[2].system);
     assert!(user_item_text(&bot_reqs[2].items[0]).contains("Archived step s1."));
-    assert!(user_item_text(&bot_reqs[2].items[1]).contains("Research competitors end-to-end"));
+    assert!(
+        user_item_text(&bot_reqs[2].items[1]).contains("<task_anchor>")
+            && user_item_text(&bot_reqs[2].items[1]).contains("Research competitors end-to-end")
+    );
     assert!(
         user_item_text(&bot_reqs[2].items[2]).contains("[live-tabs=v2 call=2]"),
         "post-compaction Step 3 must receive refreshed Zone 3A after summary+anchor, got: {:?}",
         bot_reqs[2].items
     );
+    assert!(
+        user_item_text(&bot_reqs[2].items[3]).contains("<runtime_snapshot>")
+            && user_item_text(&bot_reqs[2].items[3]).contains("\"now_utc\":"),
+        "post-compaction Step 3 must retain UTC <runtime_snapshot> in Zone B3, got: {:?}",
+        bot_reqs[2].items
+    );
 
     // Stage-2 deterministic overflow trim must preserve the contiguous leading User prefix
-    // [summary, anchor, Zone 3A] intact while shedding older trailing tool steps.
+    // [summary, anchor, Zone 3A, runtime_snapshot] intact while shedding older trailing tool steps.
     let mut trim_ctx = Context {
         system: bot_reqs[2].system.clone(),
         items: bot_reqs[2].items.clone(),
@@ -624,6 +766,7 @@ async fn bot_mid_turn_compaction_reruns_before_infer_and_skips_wasted_exit_call(
     assert!(user_item_text(&trim_ctx.items[0]).contains("Archived step s1."));
     assert!(user_item_text(&trim_ctx.items[1]).contains("Research competitors end-to-end"));
     assert!(user_item_text(&trim_ctx.items[2]).contains("[live-tabs=v2 call=2]"));
+    assert!(user_item_text(&trim_ctx.items[3]).contains("<runtime_snapshot>"));
     Ok(())
 }
 
@@ -700,12 +843,13 @@ async fn foreground_emergency_compaction_reruns_before_infer_and_refreshes_runti
             .any(|t| t.contains("[fg-phase=v2 call=3]")),
         "expected refreshed Zone 3A BeforeInfer output after emergency compaction, got: {user_texts:?}"
     );
-    let expected_now = format!("\"now_ms\":{}", before_bump_ms + 5_000);
+    let expected_now_utc = proto::time::format_utc_rfc3339_with_weekday(before_bump_ms + 5_000);
+    let expected_now = format!("\"now_utc\":\"{expected_now_utc}\"");
     assert!(
-        user_texts
-            .iter()
-            .any(|t| t.contains("<runtime_snapshot>") && t.contains(&expected_now)),
-        "expected refreshed <runtime_snapshot> with advanced now_ms ({expected_now}), got: {user_texts:?}"
+        user_texts.iter().any(|t| t.contains("<runtime_snapshot>")
+            && t.contains(&expected_now)
+            && !t.contains("now_ms")),
+        "expected refreshed <runtime_snapshot> with advanced now_utc ({expected_now}) and no now_ms, got: {user_texts:?}"
     );
     assert!(
         user_texts.iter().any(|t| t.contains("finish beta")),

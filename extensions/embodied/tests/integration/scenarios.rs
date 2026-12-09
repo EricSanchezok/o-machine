@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Comprehensive Spec 0023 end-to-end acceptance scenarios over real loopback `GatewayServer`.
+//! Comprehensive Spec 0025 end-to-end acceptance scenarios over real loopback `GatewayServer`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -675,6 +675,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
             }),
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            exposure: None,
         }],
     );
     hs.skills.push(BodySkillSpec {
@@ -1221,7 +1222,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             idempotency_key: None,
         })
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let _ = harness.wait_bot_call_idle(&bot.id, "c3").await?;
 
     body.send_perception(simple_perception(3, "vla tick", None))
         .await?;
@@ -1253,7 +1254,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             idempotency_key: None,
         })
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let _ = harness.wait_bot_call_idle(&bot.id, "c4").await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
             !vla_cfg.reset_calls.lock().await.is_empty()
@@ -1279,7 +1280,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             idempotency_key: None,
         })
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let _ = harness.wait_bot_call_idle(&bot.id, "c5").await?;
 
     body.disconnect().await;
     vla_srv.shutdown().await;
@@ -1363,8 +1364,10 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
         .await?;
     let events = harness.wait_bot_idle(&bot.id).await?;
 
-    // Verify `observe(include_media=true)` uploaded raw OMBF JPEG into real BlobStore!
+    // Verify `observe(include_media=true)` uploaded raw OMBF JPEG into real BlobStore
+    // and projected compact hybrid telemetry (RFC 3339 observed_utc, zero raw timestamp_ms)!
     let mut uploaded_blob_id = None;
+    let mut observe_text = None;
     for ev in &events {
         if let EventKind::CapabilityResult {
             call_id,
@@ -1375,10 +1378,14 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
             && call_id == "c2"
         {
             for p in parts {
-                if let Part::Blob { id, mime, .. } = p
-                    && mime == "image/jpeg"
-                {
-                    uploaded_blob_id = Some(id.clone());
+                match p {
+                    Part::Blob { id, mime, .. } if mime == "image/jpeg" => {
+                        uploaded_blob_id = Some(id.clone());
+                    }
+                    Part::Text { text } => {
+                        observe_text = Some(text.clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1386,6 +1393,11 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
     let blob_id = uploaded_blob_id.ok_or("observe(include_media=true) must return Part::Blob")?;
     let blob = harness.bundle.blobs.get(&blob_id).await?;
     assert_eq!(blob.bytes.as_ref(), TINY_JPEG);
+    let obs = observe_text.ok_or("observe must return text telemetry")?;
+    assert!(
+        obs.contains("observed_utc=") && !obs.contains("\"timestamp_ms\""),
+        "observe must use RFC 3339 observed_utc instead of raw timestamp_ms: {obs}"
+    );
 
     // Closing Bot (`bot.close`) must deterministically send `body.stop` and detach!
     let _ = harness.admin.bots().close(&bot.id).await?;
@@ -1400,7 +1412,7 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
         .await,
         "BotStatus::Closed must detach leased Body deterministically"
     );
-    assert!(!body.stops.lock().await.is_empty());
+    assert_ne!(body.stops.lock().await.len(), 0);
 
     // Revoking Body Bearer token must drop live connection and reject reconnect!
     let rev = harness.admin.embodied_body_token_revoke("cam_body").await?;
@@ -1799,6 +1811,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
     };
     let hs_a = make_handshake(
         "tool_resume_body",

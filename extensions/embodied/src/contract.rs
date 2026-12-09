@@ -2101,12 +2101,7 @@ pub fn resolve_compatible_action_mode(
 /// external Bodies cannot escape `<untrusted_body_telemetry>`.
 #[must_use]
 pub fn sanitize_untrusted_text(raw: &str, max_bytes: usize) -> String {
-    let neutralized = raw
-        .replace(
-            "</untrusted_body_telemetry>",
-            "< /untrusted_body_telemetry>",
-        )
-        .replace("<untrusted_body_telemetry", "< untrusted_body_telemetry");
+    let neutralized = neutralize_telemetry_tags(raw);
     let mut cleaned = String::with_capacity(neutralized.len().min(max_bytes));
     for ch in neutralized.chars() {
         let mapped = if ch.is_control() && ch != '\n' && ch != '\t' {
@@ -2120,6 +2115,45 @@ pub fn sanitize_untrusted_text(raw: &str, max_bytes: usize) -> String {
         cleaned.push(mapped);
     }
     cleaned
+}
+
+fn neutralize_telemetry_tags(raw: &str) -> String {
+    const CLOSE_TAG: &str = "</untrusted_body_telemetry";
+    const OPEN_TAG: &str = "<untrusted_body_telemetry";
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    let bytes = raw.as_bytes();
+    while cursor < raw.len() {
+        if bytes[cursor] == b'<' {
+            let tail = &raw[cursor..];
+            if tail
+                .get(..CLOSE_TAG.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CLOSE_TAG))
+            {
+                out.push_str("< ");
+                out.push_str(&raw[cursor + 1..cursor + CLOSE_TAG.len()]);
+                cursor += CLOSE_TAG.len();
+                continue;
+            }
+            if tail
+                .get(..OPEN_TAG.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OPEN_TAG))
+            {
+                out.push_str("< ");
+                out.push_str(&raw[cursor + 1..cursor + OPEN_TAG.len()]);
+                cursor += OPEN_TAG.len();
+                continue;
+            }
+        }
+        if let Some(ch) = raw[cursor..].chars().next() {
+            out.push(ch);
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Wraps untrusted external Body text inside explicit prompt-injection boundary tags.

@@ -8,13 +8,19 @@
 use proto::Value;
 use proto::permissions::is_valid_control_namespace;
 use sdk::{GatewayError, OMachineClient};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
-    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceProcsReport, WorkspaceProcsRequest,
-    WorkspaceStatusReport,
+    CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ, CONTROL_KILL, CONTROL_PROC_GET,
+    CONTROL_PROC_INPUT, CONTROL_PROC_LOGS, CONTROL_PROCS, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfigTestReport, WorkspaceFsExportBlobRequest,
+    WorkspaceFsExportBlobResponse, WorkspaceFsListRequest, WorkspaceFsListResponse,
+    WorkspaceFsReadRequest, WorkspaceFsReadResponse, WorkspaceKillReport, WorkspaceKillRequest,
+    WorkspaceProcDetail, WorkspaceProcGetRequest, WorkspaceProcInputRequest,
+    WorkspaceProcInputResponse, WorkspaceProcLogsRequest, WorkspaceProcLogsResponse,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 
 /// Borrowed typed Control Plane client targeting a single workspace extension namespace (e.g.
@@ -42,8 +48,7 @@ impl<'a> WorkspaceControlClient<'a> {
         })
     }
 
-    /// Creates a typed client targeting the default [`DEFAULT_WORKSPACE_CONTROL_NAMESPACE`]
-    /// (`"workspace"`).
+    /// Creates a typed client targeting [`DEFAULT_WORKSPACE_CONTROL_NAMESPACE`] (`"workspace"`).
     #[must_use]
     pub fn default_namespace(client: &'a OMachineClient) -> Self {
         Self {
@@ -59,35 +64,97 @@ impl<'a> WorkspaceControlClient<'a> {
         &self.namespace
     }
 
-    /// Fetches live sandbox status, mounts, and process totals (`"<namespace>.status"`).
+    /// Returns the underlying [`OMachineClient`] (e.g. for blob downloads after `fs_export_blob`).
+    #[inline]
+    #[must_use]
+    pub const fn client(&self) -> &'a OMachineClient {
+        self.client
+    }
+
+    /// Fetches live workspace mounts, environment probes, sandbox posture, and process counts (`"<ns>.status"`).
     pub async fn status(&self) -> sdk::Result<WorkspaceStatusReport> {
-        let op = format!("{}.{CONTROL_STATUS}", self.namespace);
-        let payload = self.client.control_ok(&op, json!({})).await?;
-        decode_value(&op, payload)
+        self.call_control(CONTROL_STATUS, json!({})).await
     }
 
-    /// Lists active and retained processes matching `req` (`"<namespace>.procs"`).
+    /// Invokes workspace configuration, mount, and sandbox health diagnostics (`"<ns>.test_config"`).
+    pub async fn test_config(&self) -> sdk::Result<WorkspaceConfigTestReport> {
+        self.call_control(CONTROL_TEST_CONFIG, json!({})).await
+    }
+
+    /// Lists active and retained processes matching `req` (`"<ns>.procs"`).
     pub async fn procs(&self, req: &WorkspaceProcsRequest) -> sdk::Result<WorkspaceProcsReport> {
-        let op = format!("{}.{CONTROL_PROCS}", self.namespace);
-        let body = serde_json::to_value(req).map_err(|err| {
-            GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
-        })?;
-        let payload = self.client.control_ok(&op, body).await?;
-        decode_value(&op, payload)
+        self.call_control_req(CONTROL_PROCS, req).await
     }
 
-    /// Terminates running processes matching `req` (`"<namespace>.kill"`).
+    /// Fetches full details and optional trailing output preview for one process (`"<ns>.proc.get"`).
+    pub async fn proc_get(
+        &self,
+        req: &WorkspaceProcGetRequest,
+    ) -> sdk::Result<WorkspaceProcDetail> {
+        self.call_control_req(CONTROL_PROC_GET, req).await
+    }
+
+    /// Reads bounded process output logs non-destructively (`"<ns>.proc.logs"`).
+    pub async fn proc_logs(
+        &self,
+        req: &WorkspaceProcLogsRequest,
+    ) -> sdk::Result<WorkspaceProcLogsResponse> {
+        self.call_control_req(CONTROL_PROC_LOGS, req).await
+    }
+
+    /// Writes operator stdin bytes and/or closes stdin on a running process (`"<ns>.proc.input"`).
+    pub async fn proc_input(
+        &self,
+        req: &WorkspaceProcInputRequest,
+    ) -> sdk::Result<WorkspaceProcInputResponse> {
+        self.call_control_req(CONTROL_PROC_INPUT, req).await
+    }
+
+    /// Terminates matching running workspace processes (`"<ns>.kill"`).
     pub async fn kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport> {
-        let op = format!("{}.{CONTROL_KILL}", self.namespace);
+        self.call_control_req(CONTROL_KILL, req).await
+    }
+
+    /// Lists entries inside a confined workspace directory (`"<ns>.fs.list"`).
+    pub async fn fs_list(
+        &self,
+        req: &WorkspaceFsListRequest,
+    ) -> sdk::Result<WorkspaceFsListResponse> {
+        self.call_control_req(CONTROL_FS_LIST, req).await
+    }
+
+    /// Reads a bounded UTF-8 text preview slice of a confined workspace file (`"<ns>.fs.read"`).
+    pub async fn fs_read(
+        &self,
+        req: &WorkspaceFsReadRequest,
+    ) -> sdk::Result<WorkspaceFsReadResponse> {
+        self.call_control_req(CONTROL_FS_READ, req).await
+    }
+
+    /// Exports a confined workspace file into `BlobStore` (`"<ns>.fs.export_blob"`).
+    pub async fn fs_export_blob(
+        &self,
+        req: &WorkspaceFsExportBlobRequest,
+    ) -> sdk::Result<WorkspaceFsExportBlobResponse> {
+        self.call_control_req(CONTROL_FS_EXPORT_BLOB, req).await
+    }
+
+    async fn call_control<T: DeserializeOwned>(&self, action: &str, body: Value) -> sdk::Result<T> {
+        let op = format!("{}.{action}", self.namespace);
+        let payload = self.client.control_ok(&op, body).await?;
+        serde_json::from_value(payload)
+            .map_err(|err| GatewayError::Codec(format!("decode '{op}' response failed: {err}")))
+    }
+
+    async fn call_control_req<Req: Serialize, Res: DeserializeOwned>(
+        &self,
+        action: &str,
+        req: &Req,
+    ) -> sdk::Result<Res> {
+        let op = format!("{}.{action}", self.namespace);
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
         })?;
-        let payload = self.client.control_ok(&op, body).await?;
-        decode_value(&op, payload)
+        self.call_control(action, body).await
     }
-}
-
-fn decode_value<T: DeserializeOwned>(op: &str, value: Value) -> sdk::Result<T> {
-    serde_json::from_value(value)
-        .map_err(|err| GatewayError::Codec(format!("decode '{op}' response failed: {err}")))
 }

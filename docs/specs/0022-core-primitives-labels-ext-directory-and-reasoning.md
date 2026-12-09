@@ -33,12 +33,12 @@ Non-goals:
    - `ModelSpec.supports_reasoning: Option<bool>` (`Some(false)` explicitly rejects non-`Off` effort; `None` permits passthrough and `ModelOverride.supports_reasoning` overrides).
    - `KernelConfig` / `RuntimeConfigView` / `RuntimeConfigPatch` carry independent `default_reasoning_effort` and `bot_reasoning_effort`; `BotRecord` / `BotSummary` / `BotSpawnRequest` / `BotPatch` carry `model` and `reasoning_effort`.
    - Bot inference, window sizing, multimodal MIME checks, and step compaction use `effective_model`; compaction and `status_note` distillation always pass `reasoning_effort: None`.
-   - `Oracle::route_aliases(&self) -> Vec<String>` powers `StatusSnapshot.route_aliases`, `model.list`, and Foreground `Zone 0B` `# Available Bot Model Routes` without dumping full catalog models.
+   - `Oracle::route_aliases(&self) -> Vec<String>` powers `StatusSnapshot.route_aliases`, `model.list`, and Foreground's `# Available Bot Model Routes` via `TurnSurface` / `runtime/prompt.rs` without dumping full catalog models.
 4. **K1 — `Bot.labels`, `ctx.bot_labels()`, & `Signal::BotUpdated`**:
    - `MAX_BOT_LABELS = 32`, key `1..=64` ASCII `[a-z0-9_.:/-]` (alphanumeric ends, no `..` or `//`), value `1..=128` trimmed non-control UTF-8; `ExtensionId::label_prefix()` returns `"ext:<id>:"`.
    - `BotPool::spawn(&self, sender: &BotSender, req: BotSpawnRequest)` and `BotPool::patch(&self, sender: &BotSender, bot_id: &BotId, patch: BotPatch)` reject `"kernel:*"` for all external callers and `"ext:<other>:"` for extension callers, persist `bots.labels_json` + `bot_labels` index table atomically (SQLite Migration `0002`), and emit `Signal::BotUpdated { bot: Box<BotSummary> }`.
    - `InvokeContext.bot_labels` / `HookContext.bot_labels` (`Arc<BTreeMap<String, String>>`), `ExtensionServerFrame::{CapabilityInvoke, HookInvoke}.bot_labels`, and `sdk::ExtensionCallContext::bot_labels()` deliver read-only Bot labels at `0ms` without polluting `Zone B0` or `Hook*Payload`.
-   - Built-ins `spawn`, `patch_bot`, and `query_bots` plus `foreground_kernel_protocol.md` / `bot_kernel_protocol.md` expose `model`, `reasoning_effort`, and `labels` symmetrically.
+   - Built-ins `spawn`, `patch_bot`, and `query_bots` plus `foreground/prompt.rs` / `bot/prompt.rs` expose `model`, `reasoning_effort`, and `labels` symmetrically.
 
 ## Plan
 

@@ -16,4 +16,85 @@ pass_env = []
 [permissions]
 upcalls = ["capability", "control", "signal"]
 control_provide = ["workspace"]
+signal_emit = ["workspace"]
 syscalls = ["storage", "skills"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "workspace.test_config"
+
+[[config.fields]]
+key = "mirror_mode"
+type = "enum"
+title = "Package Mirror Policy"
+description = "Package-registry mirror selection for spawned workspace commands (auto probes global vs Mainland China mirrors)"
+options = ["auto", "global", "cn"]
+default = "auto"
+
+[[config.fields]]
+key = "sandbox_mode"
+type = "enum"
+title = "OS Sandbox Posture"
+description = "OS-native isolation posture for child commands: auto (strongest available), strict (require OS confinement), or none"
+options = ["auto", "strict", "none"]
+default = "auto"
+
+[[config.fields]]
+key = "allow_skill_write"
+type = "boolean"
+title = "Allow Skill Authoring Tools"
+description = "Expose install_skill and delete_skill workspace tools on each mounted workspace"
+default = true
+
+[[config.fields]]
+key = "reap_on_bot_close"
+type = "boolean"
+title = "Reap Bot Processes on Close"
+description = "Automatically terminate running workspace processes owned by a Bot when it is archived via close (never on Idle)"
+default = true
+
+[[config.fields]]
+key = "default_yield_ms"
+type = "integer"
+title = "Default Sync Yield Window (ms)"
+description = "Default synchronous wait window in milliseconds before exec hands a running command off to background"
+min = 100
+max = 3600000
+default = 20000
+
+[[config.fields]]
+key = "max_concurrent_procs"
+type = "integer"
+title = "Max Concurrent Processes"
+description = "Maximum concurrent running processes per mounted workspace (0 = unlimited)"
+min = 0
+max = 1024
+default = 0
+
+[[config.fields]]
+key = "max_proc_lifetime_secs"
+type = "integer"
+title = "Max Process Lifetime (Seconds)"
+description = "Optional wall-clock lifetime ceiling for background processes in seconds (0 = unlimited)"
+min = 0
+max = 604800
+default = 0
+
+[[config.fields]]
+key = "max_exited_retained"
+type = "integer"
+title = "Max Exited Processes Retained"
+description = "Maximum exited process summaries and log spools retained per mounted workspace (0 = unlimited)"
+min = 0
+max = 10000
+default = 64
+
+[[config.fields]]
+key = "exited_ttl_secs"
+type = "integer"
+title = "Exited Process Retention TTL (Seconds)"
+description = "Retention TTL in seconds for exited process entries and spool logs (0 = retain until shutdown)"
+min = 0
+max = 604800
+default = 3600

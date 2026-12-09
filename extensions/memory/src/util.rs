@@ -14,8 +14,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::contract::Result;
 
-/// Milliseconds in one UTC day (`86_400_000`).
-pub(crate) const MS_PER_DAY: i64 = 86_400_000;
+use proto::time::UtcDateTime;
+pub(crate) use proto::time::{
+    MS_PER_DAY, days_from_civil, format_utc_date, is_valid_civil_date, parse_utc_date_or_rfc3339_ms,
+};
 
 /// Returns the current wall-clock Unix epoch timestamp in milliseconds.
 #[inline]
@@ -27,70 +29,14 @@ pub(crate) fn current_unix_ms() -> i64 {
     i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Formats a Unix epoch ms timestamp as `YYYY-MM-DD` (UTC).
-#[must_use]
-pub(crate) fn format_utc_date(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(MS_PER_DAY);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
 /// Formats a Unix epoch ms timestamp as `YYYY-MM-DD Day HH:MM` (UTC), e.g. `2026-12-07 Mon 14:20`.
 #[must_use]
 pub(crate) fn format_utc_datetime(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(MS_PER_DAY);
-    let rem_ms = epoch_ms.rem_euclid(MS_PER_DAY);
-    let hour = rem_ms / 3_600_000;
-    let minute = (rem_ms % 3_600_000) / 60_000;
-    let (year, month, day) = civil_from_days(days);
-    let dow = weekday_abbrev(days);
-    format!("{year:04}-{month:02}-{day:02} {dow} {hour:02}:{minute:02}")
-}
-
-/// Parses an ISO-8601 UTC date (`YYYY-MM-DD`) or datetime (`YYYY-MM-DDTHH:MM[:SS]...`) into
-/// Unix epoch milliseconds.
-#[must_use]
-pub(crate) fn parse_iso_date_to_ms(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
-        return None;
-    }
-    let date_part = &trimmed[..10];
-    let bytes = date_part.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let year: i32 = date_part[0..4].parse().ok()?;
-    let month: u32 = date_part[5..7].parse().ok()?;
-    let day: u32 = date_part[8..10].parse().ok()?;
-    if !is_valid_civil_date(year, month, day) {
-        return None;
-    }
-    let mut epoch_ms = days_from_civil(year, month, day) * MS_PER_DAY;
-
-    let rest = &trimmed[10..];
-    if let Some(time_part) = rest.strip_prefix('T').or_else(|| rest.strip_prefix(' '))
-        && time_part.len() >= 5
-        && time_part.is_char_boundary(5)
-        && time_part.as_bytes()[2] == b':'
-        && let (Ok(hour), Ok(minute)) = (
-            time_part[0..2].parse::<i64>(),
-            time_part[3..5].parse::<i64>(),
-        )
-        && (0..24).contains(&hour)
-        && (0..60).contains(&minute)
-    {
-        epoch_ms += hour * 3_600_000 + minute * 60_000;
-        if time_part.len() >= 8
-            && time_part.is_char_boundary(8)
-            && time_part.as_bytes()[5] == b':'
-            && let Ok(sec) = time_part[6..8].parse::<i64>()
-            && (0..60).contains(&sec)
-        {
-            epoch_ms += sec * 1_000;
-        }
-    }
-    Some(epoch_ms)
+    let dt = UtcDateTime::from_unix_ms(epoch_ms);
+    format!(
+        "{:04}-{:02}-{:02} {} {:02}:{:02}",
+        dt.year, dt.month, dt.day, dt.weekday, dt.hour, dt.minute
+    )
 }
 
 /// Truncates `s` to at most `max_chars` Unicode scalar values, appending `"..."` when truncated.
@@ -206,63 +152,5 @@ pub(crate) fn enforce_file_0600(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
-    }
-}
-
-/// Validates Gregorian civil date bounds supported by O-Machine (`1970..=2100`).
-pub(crate) const fn is_valid_civil_date(year: i32, month: u32, day: u32) -> bool {
-    if year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 {
-        return false;
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    };
-    day <= max_day
-}
-
-// Howard Hinnant's public-domain Gregorian calendar conversions (exact, zero external crate).
-pub(crate) fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m, d)
-}
-
-const fn weekday_abbrev(days_since_epoch: i64) -> &'static str {
-    // 1970-01-01 was Thursday (4).
-    match (days_since_epoch + 4).rem_euclid(7) {
-        0 => "Sun",
-        1 => "Mon",
-        2 => "Tue",
-        3 => "Wed",
-        4 => "Thu",
-        5 => "Fri",
-        _ => "Sat",
     }
 }

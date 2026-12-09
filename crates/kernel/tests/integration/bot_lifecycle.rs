@@ -44,6 +44,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 name: "query".to_owned(),
                 description: "run sql".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -1084,6 +1085,7 @@ fn static_bot_cap(name: &str, output: &str) -> Arc<dyn kernel::capability::Capab
             name: name.to_owned(),
             description: format!("test tool {name}"),
             params_schema: json!({ "type": "object" }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },
@@ -1641,24 +1643,56 @@ async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
             json!({ "in_roster": false }),
         )),
     );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "qb_single",
+            "query_bots",
+            json!({ "bot_id": hidden_bot.id }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "send_ack",
+            "send",
+            json!({ "target": "cli:fg-q", "parts": [{ "type": "text", "text": "done" }] }),
+        )),
+    );
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("found")));
     h.kernel.step().await?;
 
     let fg_events = h.events.list_since(Timeline::Foreground, 0, 20).await?;
-    let result_text = fg_events
-        .iter()
-        .find_map(|ev| match &ev.kind {
+    let cap_ok = |cid: &str| {
+        fg_events.iter().find_map(|ev| match &ev.kind {
             EventKind::CapabilityResult {
                 call_id,
                 parts,
                 is_error: false,
-            } if call_id == "qb_hidden" => Some(concat_parts_text(parts)),
+            } if call_id == cid => Some(concat_parts_text(parts)),
             _ => None,
         })
-        .ok_or("missing query_bots result")?;
-    assert!(result_text.contains(hidden_bot.id.as_str()));
-    assert!(!result_text.contains(roster_bot.id.as_str()));
+    };
+    let result_text = cap_ok("qb_hidden").ok_or("missing query_bots result")?;
+    assert!(
+        result_text.contains(hidden_bot.id.as_str())
+            && result_text.contains("updated_at_utc")
+            && !result_text.contains(roster_bot.id.as_str())
+    );
+    let single_text = cap_ok("qb_single").ok_or("missing single query_bots result")?;
+    assert!(
+        single_text.contains("\"mounted_groups\":\"all\"")
+            && single_text.contains("\"updated_at_utc\":\"")
+            && !single_text.contains("compacted_through_id")
+            && !single_text.contains("total_usage")
+    );
+    let send_text = cap_ok("send_ack").ok_or("missing send result")?;
+    assert!(
+        send_text.contains("\"status\":\"sent\"")
+            && send_text.contains("\"online_sessions\":")
+            && !send_text.contains("delivered_sessions")
+    );
     Ok(())
 }
 
@@ -1870,6 +1904,166 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn patch_bot_and_stop_emit_compact_receipts_and_bot_receives_utc_runtime_snapshot()
+-> TestResult {
+    let h = TestHarness::new();
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("receipt-bot", "Checks receipts")
+                .with_label("project", "alpha"),
+        )
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:rcpt", "cli", "tok-rcpt")?;
+    send_text_frame(&h, &session, "rcpt-1", "patch and stop idle bot").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                proto::capability::CapabilityCall::new(
+                    "pb_compact",
+                    "patch_bot",
+                    json!({
+                        "bot_id": bot.id.as_str(),
+                        "name": "receipt-bot-v2",
+                        "model": "bot-smart",
+                        "reasoning_effort": "high",
+                        "labels": { "team": "core" },
+                        "instructions": "Super verbose private prompt that should not echo back"
+                    }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "qb_compact",
+                    "query_bots",
+                    json!({ "labels": { "project": "alpha" } }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "stop_idle",
+                    "stop",
+                    json!({ "bot_id": bot.id.as_str() }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let fg_reqs = h.oracle.recorded_requests();
+    let first_fg = fg_reqs.first().ok_or("missing first fg req")?;
+    let fg_snapshot = first_fg
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::User { parts } => {
+                let text = concat_parts_text(parts);
+                text.contains("<runtime_snapshot>").then_some(text)
+            }
+            _ => None,
+        })
+        .ok_or("missing Foreground <runtime_snapshot>")?;
+    assert!(
+        fg_snapshot.contains("\"labels\":{\"project\":\"alpha\"}"),
+        "Foreground <runtime_snapshot> must surface non-empty bot labels: {fg_snapshot}"
+    );
+
+    let fg_req = fg_reqs.last().ok_or("missing final fg req")?;
+    let find_result = |cid: &str| {
+        fg_req.items.iter().find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == cid => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+    };
+    let pb_json: serde_json::Value =
+        serde_json::from_str(&find_result("pb_compact").ok_or("missing pb")?)?;
+    assert_eq!(pb_json["applies_on"], "next_run");
+    assert_eq!(
+        pb_json["updated_fields"],
+        json!([
+            "name",
+            "instructions",
+            "model",
+            "reasoning_effort",
+            "labels"
+        ])
+    );
+    assert_eq!(pb_json["model"], "bot-smart");
+    assert_eq!(pb_json["reasoning_effort"], "high");
+    assert_eq!(
+        pb_json["labels"],
+        json!({ "project": "alpha", "team": "core" })
+    );
+    assert!(pb_json.get("instructions").is_none());
+    assert!(pb_json.get("policy").is_none());
+
+    let qb_json: serde_json::Value =
+        serde_json::from_str(&find_result("qb_compact").ok_or("missing qb")?)?;
+    assert_eq!(qb_json["items"][0]["model"], "bot-smart");
+    assert_eq!(qb_json["items"][0]["reasoning_effort"], "high");
+    assert_eq!(
+        qb_json["items"][0]["labels"],
+        json!({ "project": "alpha", "team": "core" })
+    );
+
+    let stop_json: serde_json::Value =
+        serde_json::from_str(&find_result("stop_idle").ok_or("missing stop")?)?;
+    assert_eq!(stop_json["stopped"], false);
+    assert_eq!(stop_json["note"], "bot was already idle");
+
+    // Wake Bot and confirm it receives a minimal UTC `<runtime_snapshot>` in Zone B3 (zero `now_ms`).
+    h.oracle
+        .push_step("bot-smart", ScriptedStep::turn(text_turn("awake")));
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("check clock")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let bot_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.model == "bot-smart")
+        .ok_or("missing bot req")?;
+    let snapshot_text = bot_req
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::User { parts } => {
+                let text = concat_parts_text(parts);
+                text.contains("<runtime_snapshot>").then_some(text)
+            }
+            _ => None,
+        })
+        .ok_or("expected <runtime_snapshot> in Bot Zone B3")?;
+    assert!(
+        snapshot_text.contains("\"now_utc\":") && snapshot_text.contains("Z ("),
+        "expected weekday-annotated now_utc in Bot runtime_snapshot: {snapshot_text}"
+    );
+    assert!(
+        !snapshot_text.contains("now_ms"),
+        "Bot runtime_snapshot must not leak raw now_ms: {snapshot_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reasoning_effort_validation_and_foreground_route_aliases_zone0b() -> TestResult {
     use kernel::oracle::{ModelSpec, ReasoningEffort};
     use proto::identity::FieldPatch;
@@ -1888,7 +2082,8 @@ async fn reasoning_effort_validation_and_foreground_route_aliases_zone0b() -> Te
         }),
     );
 
-    // 1. Unknown model and non-Off effort on `supports_reasoning == Some(false)` fail fast.
+    // 1. Unknown model and non-Off effort on `supports_reasoning == Some(false)` fail fast
+    // with model-facing diagnostics (never leaking internal `Oracle` naming).
     let bad_model = h
         .kernel
         .bots()
@@ -1900,6 +2095,10 @@ async fn reasoning_effort_validation_and_foreground_route_aliases_zone0b() -> Te
         .err()
         .ok_or("expected unknown model rejection")?;
     assert_eq!(bad_model.code(), "invalid_argument");
+    assert!(
+        !bad_model.to_string().contains("Oracle"),
+        "unknown-model error must not leak internal Oracle name: {bad_model}"
+    );
 
     let bad_effort = h
         .kernel
@@ -1951,8 +2150,26 @@ async fn reasoning_effort_validation_and_foreground_route_aliases_zone0b() -> Te
         .push_step("foreground", ScriptedStep::turn(text_turn("hello")));
     h.kernel.step().await?;
 
-    // Turn 2 with configured route aliases renders ONLY aliases in Zone 0B.
-    h.oracle.set_route_aliases(["smart", "fast"]);
+    // Turn 2 with configured route aliases renders aliases with guidance, omits `(reasoning: unknown)`,
+    // and unknown model errors list those configured routes for model self-correction.
+    h.oracle.set_route_aliases(["smart", "plain-fast"]);
+    let bad_with_routes = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("bad-m2", "r").with_model("missing-model"),
+        )
+        .await
+        .err()
+        .ok_or("expected unknown model rejection with routes hint")?;
+    assert!(
+        bad_with_routes
+            .to_string()
+            .contains("available routes: plain-fast, smart"),
+        "expected available routes hint in error: {bad_with_routes}"
+    );
+
     send_text_frame(&h, &session, "k3-2", "routes?").await?;
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("noted")));
@@ -1964,7 +2181,13 @@ async fn reasoning_effort_validation_and_foreground_route_aliases_zone0b() -> Te
     assert!(!concat_parts_text(&reqs[0].system).contains("# Available Bot Model Routes"));
     let sys2 = concat_parts_text(&reqs[1].system);
     assert!(sys2.contains("# Available Bot Model Routes"));
-    assert!(sys2.contains("- fast") && sys2.contains("- smart"));
+    assert!(sys2.contains("Pass these exact route aliases in `spawn` or `patch_bot` (`model`)"));
+    assert!(sys2.contains("- plain-fast: test-vendor/plain-fast (reasoning: no)"));
+    assert!(sys2.contains("- smart"));
+    assert!(
+        !sys2.contains("reasoning: unknown"),
+        "unknown reasoning capability should be omitted cleanly: {sys2}"
+    );
     Ok(())
 }
 
@@ -1987,13 +2210,11 @@ async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> 
             instructions: None,
         },
         vec![Arc::new(StaticCapability {
-            spec: proto::capability::CapabilitySpec {
-                name: "step".to_owned(),
-                description: "Run one step".to_owned(),
-                params_schema: json!({"type": "object"}),
-                locks: Vec::new(),
-                interrupt_policy: proto::capability::InterruptPolicy::Cancel,
-            },
+            spec: proto::capability::CapabilitySpec::new(
+                "step",
+                "Run one step",
+                json!({"type": "object"}),
+            ),
             output: "step ok".to_owned(),
         })],
     )?;
@@ -2269,6 +2490,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
                 name: "check".to_owned(),
                 description: "Check labels".to_owned(),
                 params_schema: json!({"type": "object"}),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: proto::capability::InterruptPolicy::Cancel,
             },

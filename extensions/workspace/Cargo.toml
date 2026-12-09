@@ -90,6 +90,7 @@ rustix = { workspace = true, optional = true, features = ["process"] }
 
 [dev-dependencies]
 gateway = { workspace = true, features = ["server"] }
+host = { workspace = true, features = ["bundle"] }
 kernel.workspace = true
 storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true
