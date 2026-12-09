@@ -1,7 +1,7 @@
 # First-Party Desktop Companion Scaffold (`apps/homie` Phase 0)
 
 Artifact-Version: 1
-Status: Approved
+Status: Implemented
 
 ## Intent
 
@@ -61,4 +61,8 @@ Non-goals for Phase 0:
 
 ## Evidence
 
-Pending Phase 0 implementation.
+- Decision record: [ADR 0029](../decisions/0029-homie-desktop-companion-architecture.md)
+- Self-contained nested workspace, anti-drift UI gate, and documentation: [apps/homie/Cargo.toml](../../apps/homie/Cargo.toml), [apps/homie/.gitignore](../../apps/homie/.gitignore), [apps/homie/README.md](../../apps/homie/README.md), [apps/homie/scripts/verify-ui.mjs](../../apps/homie/scripts/verify-ui.mjs)
+- Pure-Rust domain core, `ts-rs 12` contracts, reducer, placeholder services, and unit tests: [apps/homie/core/Cargo.toml](../../apps/homie/core/Cargo.toml), [apps/homie/core/src/lib.rs](../../apps/homie/core/src/lib.rs), [apps/homie/core/src/env.rs](../../apps/homie/core/src/env.rs), [apps/homie/core/src/layout.rs](../../apps/homie/core/src/layout.rs), [apps/homie/core/src/error.rs](../../apps/homie/core/src/error.rs), [apps/homie/core/src/contract/mod.rs](../../apps/homie/core/src/contract/mod.rs), [apps/homie/core/src/runtime/mod.rs](../../apps/homie/core/src/runtime/mod.rs), [apps/homie/core/src/runtime/reducer.rs](../../apps/homie/core/src/runtime/reducer.rs), [apps/homie/core/tests/unit/ts_bindings_parity.rs](../../apps/homie/core/tests/unit/ts_bindings_parity.rs)
+- Thin Tauri `2.13` desktop host shell (`window-vibrancy 0.8`, 8 official Tauri v2 plugins, two-window config, tray skeleton, and domain-sliced commands): [apps/homie/desktop/Cargo.toml](../../apps/homie/desktop/Cargo.toml), [apps/homie/desktop/tauri.conf.json](../../apps/homie/desktop/tauri.conf.json), [apps/homie/desktop/capabilities/default.json](../../apps/homie/desktop/capabilities/default.json), [apps/homie/desktop/src/lib.rs](../../apps/homie/desktop/src/lib.rs), [apps/homie/desktop/src/windows.rs](../../apps/homie/desktop/src/windows.rs), [apps/homie/desktop/src/commands/mod.rs](../../apps/homie/desktop/src/commands/mod.rs)
+- Single-entry anti-drift SPA (`@base-ui/react`, `motion`, `streamdown`, `cmdk`, `sonner`, `zustand`, Tailwind v4, Biome v2): [apps/homie/web/package.json](../../apps/homie/web/package.json), [apps/homie/web/index.html](../../apps/homie/web/index.html), [apps/homie/web/src/main.tsx](../../apps/homie/web/src/main.tsx), [apps/homie/web/src/design/tokens.css](../../apps/homie/web/src/design/tokens.css), [apps/homie/web/src/design/primitives/index.ts](../../apps/homie/web/src/design/primitives/index.ts), [apps/homie/web/src/bridge/generated/index.ts](../../apps/homie/web/src/bridge/generated/index.ts), [apps/homie/web/src/surfaces/pet/PetSurface.tsx](../../apps/homie/web/src/surfaces/pet/PetSurface.tsx), [apps/homie/web/src/surfaces/panel/PanelSurface.tsx](../../apps/homie/web/src/surfaces/panel/PanelSurface.tsx)
