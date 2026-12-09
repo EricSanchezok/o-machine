@@ -116,7 +116,7 @@ text: string, } | { "type": "attachment",
 /**
  * Content-addressed blob identifier.
  */
-blob_id: string, 
+blobId: string, 
 /**
  * MIME content type.
  */
@@ -128,7 +128,7 @@ name: string | null,
 /**
  * Optional short-lived presigned URL for native rendering.
  */
-presigned_url: string | null, };
+presignedUrl: string | null, };
 
 export type ChatMessage = { 
 /**

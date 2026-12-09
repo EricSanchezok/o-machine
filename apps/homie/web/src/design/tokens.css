@@ -1,0 +1,152 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * Homie Design System — Single Visual Source of Truth
+ *
+ * All surfaces, primitives, and feature views MUST consume semantic tokens
+ * defined here (enforced deterministically by apps/homie/scripts/verify-ui.mjs).
+ * ============================================================================ */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surface ladder (4 tiers) */
+  --surface-canvas: rgba(248, 249, 252, 0.88);
+  --surface-elevated: rgba(255, 255, 255, 0.94);
+  --surface-subtle: rgba(15, 23, 42, 0.045);
+  --surface-hover: rgba(15, 23, 42, 0.08);
+
+  /* Ink ladder (3 tiers) */
+  --ink-primary: #111827;
+  --ink-secondary: #4b5563;
+  --ink-muted: #6b7280;
+
+  /* Borders (2 tiers) */
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+
+  /* Accent & semantic status (5 roles) */
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-fg: #ffffff;
+  --status-ok: #059669;
+  --status-warn: #d97706;
+  --status-err: #dc2626;
+
+  /* Typography */
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii (3 tiers) */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  /* Elevation */
+  --shadow-panel: 0 12px 32px rgba(15, 23, 42, 0.12);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --surface-canvas: rgba(20, 22, 28, 0.84);
+  --surface-elevated: rgba(30, 33, 42, 0.92);
+  --surface-subtle: rgba(255, 255, 255, 0.06);
+  --surface-hover: rgba(255, 255, 255, 0.11);
+
+  --ink-primary: #f3f4f6;
+  --ink-secondary: #a1a8b8;
+  --ink-muted: #7b8394;
+
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --accent: #818cf8;
+  --accent-hover: #6366f1;
+  --accent-fg: #0b0d14;
+  --status-ok: #34d399;
+  --status-warn: #fbbf24;
+  --status-err: #f87171;
+
+  --shadow-panel: 0 14px 36px rgba(0, 0, 0, 0.42);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    color-scheme: dark;
+
+    --surface-canvas: rgba(20, 22, 28, 0.84);
+    --surface-elevated: rgba(30, 33, 42, 0.92);
+    --surface-subtle: rgba(255, 255, 255, 0.06);
+    --surface-hover: rgba(255, 255, 255, 0.11);
+
+    --ink-primary: #f3f4f6;
+    --ink-secondary: #a1a8b8;
+    --ink-muted: #7b8394;
+
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.18);
+
+    --accent: #818cf8;
+    --accent-hover: #6366f1;
+    --accent-fg: #0b0d14;
+    --status-ok: #34d399;
+    --status-warn: #fbbf24;
+    --status-err: #f87171;
+
+    --shadow-panel: 0 14px 36px rgba(0, 0, 0, 0.42);
+  }
+}
+
+@theme inline {
+  --color-canvas: var(--surface-canvas);
+  --color-elevated: var(--surface-elevated);
+  --color-subtle: var(--surface-subtle);
+  --color-hover: var(--surface-hover);
+
+  --color-primary: var(--ink-primary);
+  --color-secondary: var(--ink-secondary);
+  --color-muted: var(--ink-muted);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-ok: var(--status-ok);
+  --color-warn: var(--status-warn);
+  --color-err: var(--status-err);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+
+  --shadow-panel: var(--shadow-panel);
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}

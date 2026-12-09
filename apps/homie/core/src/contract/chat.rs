@@ -21,7 +21,11 @@ pub enum ChatMessageRole {
 
 /// Renderable content segment inside a [`ChatMessage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ChatPart {
     /// Markdown or plain text body rendered via `streamdown`.
     Text {
