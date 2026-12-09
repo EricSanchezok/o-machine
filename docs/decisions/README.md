@@ -93,3 +93,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0023 — Agent-Native tool surface, per-entry exposure narrowing, and hybrid output projections](0023-agent-native-tool-surface-and-output-projections.md)
 - [0024 — Standalone `extensions/realtime` control broker over official pure-Rust `livekit-api`, dual-sync Floor Control, and zero-media microkernel boundary](0024-realtime-extension-architecture.md)
 - [0025 — Standalone `extensions/embodied` architecture: remote API-first Cerebellum registry, domain-agnostic Body Protocol (`om-body/0-alpha`), dynamic per-Body capability groups, and zero-prior dual-brain coordination](0025-embodied-extension-architecture.md)
+- [0026 — Standalone `extensions/todo` architecture: zero-syscall single-Bot todo list, `set` + `update` surface, per-step notes/refs, and honest `Paused` turn-end semantics](0026-todo-extension-architecture.md)

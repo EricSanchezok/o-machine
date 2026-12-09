@@ -1,0 +1,100 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Strongly typed `todo.*` Control Plane extension trait for [`sdk::OMachineClient`], sharing
+//! exact [`crate::contract`] DTOs with [`crate::TodoManager`].
+
+use proto::Value;
+use sdk::{GatewayError, OMachineClient};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::contract::{
+    CONTROL_CLEAR, CONTROL_EXPORT, CONTROL_GET, CONTROL_HISTORY, CONTROL_LIST, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, TODO_CONTROL_NAMESPACE, TodoClearRequest, TodoClearResponse,
+    TodoConfigTestReport, TodoExportRequest, TodoExportResponse, TodoGetRequest, TodoGetResponse,
+    TodoHistoryRequest, TodoHistoryResponse, TodoListRequest, TodoListResponse, TodoStatusReport,
+};
+
+/// Typed `todo.*` Control Plane operations mounted on [`OMachineClient`].
+#[allow(async_fn_in_trait)]
+pub trait TodoControlClient {
+    /// Fetches live/paused/completed/archived counts, active config, and `todo.db` diagnostics (`"todo.status"`).
+    async fn todo_status(&self) -> sdk::Result<TodoStatusReport>;
+
+    /// Invokes the configuration and SQLite health probe (`"todo.test_config"`).
+    async fn todo_test_config(&self) -> sdk::Result<TodoConfigTestReport>;
+
+    /// Lists live Bot todo lists with optional filters and cursor pagination (`"todo.list"`).
+    async fn todo_list(&self, req: &TodoListRequest) -> sdk::Result<TodoListResponse>;
+
+    /// Fetches the full live todo list (including notes and refs) for one Bot (`"todo.get"`).
+    async fn todo_get(&self, req: &TodoGetRequest) -> sdk::Result<TodoGetResponse>;
+
+    /// Lists immutable archived todo snapshots newest-first (`"todo.history"`).
+    async fn todo_history(&self, req: &TodoHistoryRequest) -> sdk::Result<TodoHistoryResponse>;
+
+    /// Administratively archives and clears one Bot's live todo list (`"todo.clear"`).
+    async fn todo_clear(&self, req: &TodoClearRequest) -> sdk::Result<TodoClearResponse>;
+
+    /// Exports live and optionally archived todo lists as JSON or Markdown (`"todo.export"`).
+    async fn todo_export(&self, req: &TodoExportRequest) -> sdk::Result<TodoExportResponse>;
+}
+
+impl TodoControlClient for OMachineClient {
+    async fn todo_status(&self) -> sdk::Result<TodoStatusReport> {
+        call_empty(self, CONTROL_STATUS).await
+    }
+
+    async fn todo_test_config(&self) -> sdk::Result<TodoConfigTestReport> {
+        call_empty(self, CONTROL_TEST_CONFIG).await
+    }
+
+    async fn todo_list(&self, req: &TodoListRequest) -> sdk::Result<TodoListResponse> {
+        call_typed(self, CONTROL_LIST, req).await
+    }
+
+    async fn todo_get(&self, req: &TodoGetRequest) -> sdk::Result<TodoGetResponse> {
+        call_typed(self, CONTROL_GET, req).await
+    }
+
+    async fn todo_history(&self, req: &TodoHistoryRequest) -> sdk::Result<TodoHistoryResponse> {
+        call_typed(self, CONTROL_HISTORY, req).await
+    }
+
+    async fn todo_clear(&self, req: &TodoClearRequest) -> sdk::Result<TodoClearResponse> {
+        call_typed(self, CONTROL_CLEAR, req).await
+    }
+
+    async fn todo_export(&self, req: &TodoExportRequest) -> sdk::Result<TodoExportResponse> {
+        call_typed(self, CONTROL_EXPORT, req).await
+    }
+}
+
+async fn call_empty<Resp: DeserializeOwned>(
+    client: &OMachineClient,
+    action: &str,
+) -> sdk::Result<Resp> {
+    let op = format!("{TODO_CONTROL_NAMESPACE}.{action}");
+    let raw = client.control_ok(&op, json!({})).await?;
+    decode_response(&op, raw)
+}
+
+async fn call_typed<Req: Serialize, Resp: DeserializeOwned>(
+    client: &OMachineClient,
+    action: &str,
+    req: &Req,
+) -> sdk::Result<Resp> {
+    let op = format!("{TODO_CONTROL_NAMESPACE}.{action}");
+    let body = serde_json::to_value(req)
+        .map_err(|err| GatewayError::Codec(format!("serialize '{op}': {err}")))?;
+    let raw = client.control_ok(&op, body).await?;
+    decode_response(&op, raw)
+}
+
+fn decode_response<Resp: DeserializeOwned>(op: &str, raw: Value) -> sdk::Result<Resp> {
+    serde_json::from_value(raw)
+        .map_err(|err| GatewayError::Codec(format!("decode '{op}' response: {err}")))
+}
