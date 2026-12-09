@@ -1939,17 +1939,22 @@ async fn patch_bot_and_stop_emit_compact_receipts_and_bot_receives_utc_runtime_s
                     }),
                 ),
                 proto::capability::CapabilityCall::new(
-                    "qb_compact",
-                    "query_bots",
-                    json!({ "labels": { "project": "alpha" } }),
-                ),
-                proto::capability::CapabilityCall::new(
                     "stop_idle",
                     "stop",
                     json!({ "bot_id": bot.id.as_str() }),
                 ),
             ],
         }),
+    );
+    // Query strictly in the following step so `patch_bot` has already committed (parallel calls in
+    // one `execute_batch` race with each other on multi-thread runtimes).
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "qb_compact",
+            "query_bots",
+            json!({ "labels": { "project": "alpha" } }),
+        )),
     );
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("done")));
