@@ -1,7 +1,6 @@
 import { motion } from 'motion/react';
-import { type KeyboardEvent, useState } from 'react';
+import { type KeyboardEvent, lazy, Suspense, useState } from 'react';
 import { toast } from 'sonner';
-import { AvatarSkinPicker } from '@/avatar';
 import { formatBridgeError } from '@/bridge/client';
 import type { ThemeMode } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
@@ -22,6 +21,8 @@ import {
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, ScrollArea, SurfaceRow, Switch } from '@/design/primitives';
 import { HOMIE_SKINS, resolveSkinId } from '@/design/skins';
+
+const AvatarSkinPicker = lazy(() => import('@/avatar/boopface/AvatarSkinPicker'));
 
 const THEME_MODES: readonly {
   id: ThemeMode;
@@ -90,7 +91,7 @@ export function SettingsView() {
   }
 
   return (
-    <ScrollArea feathered className="h-full" viewportClassName="px-5 py-4 space-y-2.5">
+    <ScrollArea feathered className="h-full" viewportClassName="px-5 pt-4 pb-6 space-y-2.5">
       {/* Appearance (System / Light / Dark) */}
       <SurfaceRow className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -161,13 +162,17 @@ export function SettingsView() {
           <CompanionIcon className="h-4 w-4 text-secondary" />
           <span className="text-sm font-medium text-primary">桌宠</span>
         </div>
-        <AvatarSkinPicker
-          uiSkin={activeSkin}
-          avatarSkin={preferences.avatarSkin}
-          avatarRoundness={preferences.avatarRoundness}
-          onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}
-          onChangeRoundness={(avatarRoundness) => void applyPatch({ avatarRoundness })}
-        />
+        <Suspense
+          fallback={<span className="inline-flex h-7 w-24 rounded-pill bg-wash" aria-hidden />}
+        >
+          <AvatarSkinPicker
+            uiSkin={activeSkin}
+            avatarSkin={preferences.avatarSkin}
+            avatarRoundness={preferences.avatarRoundness}
+            onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}
+            onChangeRoundness={(avatarRoundness) => void applyPatch({ avatarRoundness })}
+          />
+        </Suspense>
       </SurfaceRow>
 
       {/* Do Not Disturb */}
@@ -217,6 +222,7 @@ export function SettingsView() {
         </div>
         <motion.button
           type="button"
+          data-recording-shortcut={recordingShortcut ? 'true' : undefined}
           whileTap={{ scale: 0.95 }}
           transition={SPRING_SNAPPY}
           onClick={() => setRecordingShortcut((v) => !v)}

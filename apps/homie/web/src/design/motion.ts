@@ -26,7 +26,7 @@ export const EASE_AURA: Transition = {
 export const VIEW_VARIANTS = {
   initial: { opacity: 0, y: 6 },
   animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, y: -4 },
+  exit: { opacity: 0, y: -4, transition: { duration: 0.12, ease: 'easeOut' as const } },
 } as const;
 
 /** Newly inserted message or signal item entrance (suppressed on initial mount via initial={false}). */

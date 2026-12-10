@@ -38,20 +38,22 @@ export function ChatView() {
   }, [unreadCount, dismissBubble]);
 
   // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.
+  // Listen in capture phase so Escape consumes the keystroke before PanelSurface's hide handler.
   useEffect(() => {
     function onKeyDown(ev: KeyboardEvent) {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
         setSearchOpen(true);
       } else if (ev.key === 'Escape' && searchOpen) {
+        ev.preventDefault();
         ev.stopPropagation();
         setSearchOpen(false);
         setMatches(null);
         setQuery('');
       }
     }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [searchOpen]);
 
   async function handleSearch(ev: FormEvent) {

@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PetBubble as PetBubbleData } from '@/bridge/generated';
 import { CloseIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
@@ -18,14 +18,17 @@ const AUTO_DISMISS_MS = 8_000;
  */
 export function PetBubble({ bubble, onOpen, onDismiss }: PetBubbleProps) {
   const [hovered, setHovered] = useState(false);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  const bubbleId = bubble?.id ?? null;
 
   useEffect(() => {
-    if (!bubble || hovered) return;
+    if (!bubbleId || hovered) return;
     const timer = window.setTimeout(() => {
-      onDismiss();
+      onDismissRef.current();
     }, AUTO_DISMISS_MS);
     return () => window.clearTimeout(timer);
-  }, [bubble, hovered, onDismiss]);
+  }, [bubbleId, hovered]);
 
   return (
     <div className="flex h-[62px] w-full items-end justify-center px-3 pb-1">

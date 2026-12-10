@@ -62,6 +62,7 @@ export function ChatComposer() {
 
   // Subscribe to native Tauri file drag-and-drop events via bridge.
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     void homieBridge
       .onFileDrop(
@@ -71,9 +72,16 @@ export function ChatComposer() {
         (hovering) => setDragHover(hovering),
       )
       .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+          return;
+        }
         cleanup = unlisten;
       });
-    return () => cleanup?.();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
   }, []);
 
   // Consume Drop-to-Ask files handed off from Box 1 (`pet`) and focus the composer immediately.

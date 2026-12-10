@@ -75,6 +75,82 @@ function applyAppearanceToDocument(theme: ThemeMode, skin: string): void {
   }
 }
 
+/**
+ * Reuses unchanged nested object references across 20Hz `homie://avatar/changed` payloads so
+ * `useShallow` selectors on `PetSurface` / `PetBubble` experience 0 React re-renders during gaze.
+ */
+function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIntent {
+  const gaze =
+    prev.gaze.dx === next.gaze.dx &&
+    prev.gaze.dy === next.gaze.dy &&
+    prev.gaze.isNear === next.gaze.isNear
+      ? prev.gaze
+      : next.gaze;
+
+  const dock =
+    prev.dock.side === next.dock.side && prev.dock.peeking === next.dock.peeking
+      ? prev.dock
+      : next.dock;
+
+  const cue =
+    prev.cue === next.cue ||
+    (prev.cue !== null &&
+      next.cue !== null &&
+      prev.cue.id === next.cue.id &&
+      prev.cue.kind === next.cue.kind)
+      ? prev.cue
+      : next.cue;
+
+  const bubble =
+    prev.bubble === next.bubble ||
+    (prev.bubble !== null &&
+      next.bubble !== null &&
+      prev.bubble.id === next.bubble.id &&
+      prev.bubble.text === next.bubble.text &&
+      prev.bubble.actionable === next.bubble.actionable)
+      ? prev.bubble
+      : next.bubble;
+
+  const activeBotsSame =
+    prev.activeBots.length === next.activeBots.length &&
+    prev.activeBots.every((bot, idx) => {
+      const other = next.activeBots[idx];
+      return (
+        other !== undefined &&
+        bot.id === other.id &&
+        bot.name === other.name &&
+        bot.status === other.status
+      );
+    });
+  const activeBots = activeBotsSame ? prev.activeBots : next.activeBots;
+
+  if (
+    prev.connection === next.connection &&
+    prev.phase === next.phase &&
+    prev.mood === next.mood &&
+    prev.activeCapability === next.activeCapability &&
+    prev.audioLevel === next.audioLevel &&
+    prev.unreadCount === next.unreadCount &&
+    prev.dnd === next.dnd &&
+    gaze === prev.gaze &&
+    dock === prev.dock &&
+    cue === prev.cue &&
+    bubble === prev.bubble &&
+    activeBots === prev.activeBots
+  ) {
+    return prev;
+  }
+
+  return {
+    ...next,
+    gaze,
+    dock,
+    cue,
+    bubble,
+    activeBots,
+  };
+}
+
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   hydrated: false,
   activeTab: 'chat',
@@ -175,7 +251,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         if (nextBubble && nextBubble.id !== prevBubbleId && !avatar.dnd) {
           void homieBridge.notifyIfHidden('Homie', nextBubble.text);
         }
-        set({ avatar });
+        set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
       }),
       homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
         set({ chat });
@@ -314,17 +390,17 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     const settings = await homieBridge.updateSettings(patch);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
     const avatar = await homieBridge.getAvatarIntent();
-    set({ settings, avatar });
+    set((prev) => ({ settings, avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 
   interactAvatar: async (interaction) => {
     const avatar = await homieBridge.interactAvatar(interaction);
-    set({ avatar });
+    set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 
   dismissBubble: async () => {
     const avatar = await homieBridge.dismissAvatarBubble();
-    set({ avatar });
+    set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 
   syncPetDock: async () => {

@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { cn } from '@/design/cn';
+import { bindPrimaryPointerSession } from '@/design/pointer';
 
 export interface SliderProps {
   value: number;
@@ -24,10 +25,8 @@ function snapValue(raw: number, min: number, max: number, step: number): number 
 
 /**
  * Borderless tactile horizontal slider matching Homie's soft-solid `Switch` language.
- *
- * Uses rising/falling-edge detection on bit 0 (`buttons & 1`) across `pointerdown`, `mousedown`,
- * and chorded `pointermove` events so dragging works smoothly in WKWebView even when a macOS
- * secondary/virtual HID button bit (e.g. `buttons = 16`) is held.
+ * Delegates standard and chorded-button (`buttons & 1`) drag tracking to
+ * `bindPrimaryPointerSession`.
  */
 export function Slider({
   value,
@@ -66,125 +65,45 @@ export function Slider({
   }, []);
 
   useEffect(() => {
-    let leftDown = false;
-    let activeDrag = false;
     let lastDraggedValue = latestRef.current.value;
 
-    const isHitPoint = (clientX: number, clientY: number): boolean => {
-      const hitEl = hitRef.current;
-      if (!hitEl || latestRef.current.disabled) return false;
-      const rect = hitEl.getBoundingClientRect();
-      if (
-        clientX < rect.left ||
-        clientX > rect.right ||
-        clientY < rect.top ||
-        clientY > rect.bottom
-      ) {
-        return false;
-      }
-      const topEl = document.elementFromPoint(clientX, clientY);
-      return topEl === null || hitEl.contains(topEl);
-    };
-
-    const emitValue = (clientX: number) => {
-      const next = computeFromClientX(clientX);
-      if (next !== lastDraggedValue) {
-        lastDraggedValue = next;
-        latestRef.current.onChange(next);
-      }
-    };
-
-    const startDrag = (ev: MouseEvent) => {
-      if (activeDrag || !isHitPoint(ev.clientX, ev.clientY)) return;
-      if (ev.cancelable) ev.preventDefault();
-      activeDrag = true;
-      setDragging(true);
-      lastDraggedValue = computeFromClientX(ev.clientX);
-      latestRef.current.onChange(lastDraggedValue);
-    };
-
-    const endDrag = () => {
-      if (!activeDrag) return;
-      activeDrag = false;
-      setDragging(false);
-      latestRef.current.onCommit?.(lastDraggedValue);
-    };
-
-    const onPointerDown = (ev: PointerEvent) => {
-      if (!ev.isTrusted || ev.button !== 0) return;
-      if (leftDown) return;
-      leftDown = true;
-      startDrag(ev);
-    };
-
-    const onMouseDown = (ev: MouseEvent) => {
-      if (!ev.isTrusted || ev.button !== 0) return;
-      if (leftDown) return;
-      leftDown = true;
-      startDrag(ev);
-    };
-
-    const onPointerMove = (ev: PointerEvent) => {
-      if (!ev.isTrusted) return;
-      const leftNow = (ev.buttons & 1) !== 0;
-      if (!leftDown && leftNow) {
-        leftDown = true;
-        startDrag(ev);
-      } else if (activeDrag) {
-        if (!leftNow) {
-          leftDown = false;
-          endDrag();
-        } else {
-          emitValue(ev.clientX);
+    const session = bindPrimaryPointerSession({
+      cancelOnBlur: true,
+      shouldStart: (ev) => {
+        const hitEl = hitRef.current;
+        if (!hitEl || latestRef.current.disabled) return false;
+        const rect = hitEl.getBoundingClientRect();
+        if (
+          ev.clientX < rect.left ||
+          ev.clientX > rect.right ||
+          ev.clientY < rect.top ||
+          ev.clientY > rect.bottom
+        ) {
+          return false;
         }
-      } else if (leftDown && !leftNow) {
-        leftDown = false;
-      }
-    };
+        const topEl = document.elementFromPoint(ev.clientX, ev.clientY);
+        return topEl === null || hitEl.contains(topEl);
+      },
+      onStart: (ev) => {
+        if (ev.cancelable) ev.preventDefault();
+        setDragging(true);
+        lastDraggedValue = computeFromClientX(ev.clientX);
+        latestRef.current.onChange(lastDraggedValue);
+      },
+      onMove: (ev) => {
+        const next = computeFromClientX(ev.clientX);
+        if (next !== lastDraggedValue) {
+          lastDraggedValue = next;
+          latestRef.current.onChange(next);
+        }
+      },
+      onEnd: () => {
+        setDragging(false);
+        latestRef.current.onCommit?.(lastDraggedValue);
+      },
+    });
 
-    const onMouseMove = (ev: MouseEvent) => {
-      if (!ev.isTrusted || !activeDrag) return;
-      if ((ev.buttons & 1) === 0) {
-        leftDown = false;
-        endDrag();
-        return;
-      }
-      emitValue(ev.clientX);
-    };
-
-    const onRelease = (ev: Event) => {
-      if (!ev.isTrusted) return;
-      if (ev instanceof MouseEvent && ev.type !== 'pointercancel' && (ev.buttons & 1) !== 0) {
-        return;
-      }
-      leftDown = false;
-      endDrag();
-    };
-
-    const onBlur = () => {
-      leftDown = false;
-      endDrag();
-    };
-
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('mousedown', onMouseDown, true);
-    window.addEventListener('pointermove', onPointerMove, true);
-    window.addEventListener('mousemove', onMouseMove, true);
-    window.addEventListener('pointerup', onRelease, true);
-    window.addEventListener('mouseup', onRelease, true);
-    window.addEventListener('pointercancel', onRelease, true);
-    window.addEventListener('blur', onBlur);
-
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('mousedown', onMouseDown, true);
-      window.removeEventListener('pointermove', onPointerMove, true);
-      window.removeEventListener('mousemove', onMouseMove, true);
-      window.removeEventListener('pointerup', onRelease, true);
-      window.removeEventListener('mouseup', onRelease, true);
-      window.removeEventListener('pointercancel', onRelease, true);
-      window.removeEventListener('blur', onBlur);
-    };
+    return () => session.dispose();
   }, [computeFromClientX]);
 
   function handleKeyDown(ev: KeyboardEvent<HTMLDivElement>) {

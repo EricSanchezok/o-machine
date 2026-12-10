@@ -3,20 +3,19 @@ import { type BoopFaceSkin, loadSkins, SKIN_SERIES, SKINS } from 'boopface';
 export interface CuratedAvatarSkin {
   id: 'auto' | BoopFaceSkin;
   label: string;
-  preview: string;
 }
 
 /** Curated tactile presets harmonized with Homie's Warm Ivory & Clear Glass skins. */
 export const CURATED_AVATAR_SKINS: readonly CuratedAvatarSkin[] = [
-  { id: 'auto', label: '跟随皮肤', preview: '' },
-  { id: '1010', label: '磨砂陶土', preview: '#d9997d' },
-  { id: '1009', label: '白瓷', preview: '#f5f4ec' },
-  { id: '1003', label: '墨玉', preview: '#2f6d5b' },
-  { id: '201', label: '冰透蓝', preview: '#bfd2e9' },
-  { id: '801', label: '雾白透银', preview: '#d8e4ea' },
-  { id: '1302', label: '贝壳珍珠', preview: '#ecd8e6' },
-  { id: '105', label: '琥珀橙', preview: '#db762b' },
-  { id: '106', label: '鸢尾紫', preview: '#7846cf' },
+  { id: 'auto', label: '跟随皮肤' },
+  { id: '1010', label: '磨砂陶土' },
+  { id: '1009', label: '白瓷' },
+  { id: '1003', label: '墨玉' },
+  { id: '201', label: '冰透蓝' },
+  { id: '801', label: '雾白透银' },
+  { id: '1302', label: '贝壳珍珠' },
+  { id: '105', label: '琥珀橙' },
+  { id: '106', label: '鸢尾紫' },
 ];
 
 const AUTO_SKIN_BY_UI_SKIN: Record<string, BoopFaceSkin> = {

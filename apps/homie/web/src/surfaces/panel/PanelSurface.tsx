@@ -60,6 +60,19 @@ export function PanelSurface() {
   }, [hydrate, subscribe]);
 
   useEffect(() => {
+    let escapeBlockedByOverlay = false;
+
+    // Capture phase runs BEFORE Base UI popovers/dialogs dismiss on Escape, so we know whether an
+    // active overlay consumed this keystroke instead of hiding the whole Panel window.
+    function handleKeyDownCapture(ev: KeyboardEvent) {
+      if (ev.key !== 'Escape') return;
+      escapeBlockedByOverlay =
+        useHomieStore.getState().commandOpen ||
+        Boolean(
+          document.querySelector('[data-open], [role="dialog"], [data-recording-shortcut="true"]'),
+        );
+    }
+
     function handleKeyDown(ev: KeyboardEvent) {
       const mod = ev.metaKey || ev.ctrlKey;
       if (mod && ev.key.toLowerCase() === 'k') {
@@ -74,12 +87,21 @@ export function PanelSurface() {
         if (target) setActiveTab(target.id);
         return;
       }
-      if (ev.key === 'Escape' && !useHomieStore.getState().commandOpen) {
+      if (ev.key === 'Escape') {
+        const blocked = escapeBlockedByOverlay;
+        escapeBlockedByOverlay = false;
+        if (blocked || ev.defaultPrevented || useHomieStore.getState().commandOpen) {
+          return;
+        }
         void homieBridge.hidePanel();
       }
     }
+    window.addEventListener('keydown', handleKeyDownCapture, true);
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDownCapture, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [setActiveTab, setCommandOpen]);
 
   const commandItems = useMemo<CommandItemSpec[]>(
@@ -148,7 +170,7 @@ export function PanelSurface() {
             <PanelHeader />
 
             <main className="relative z-10 min-h-0 flex-1 overflow-hidden">
-              <AnimatePresence mode="wait" initial={false}>
+              <AnimatePresence mode="popLayout" initial={false}>
                 <motion.div
                   key={activeTab}
                   variants={VIEW_VARIANTS}
@@ -156,7 +178,7 @@ export function PanelSurface() {
                   animate="animate"
                   exit="exit"
                   transition={SPRING_FLUID}
-                  className="h-full"
+                  className="h-full w-full"
                 >
                   {renderTabView(activeTab)}
                 </motion.div>

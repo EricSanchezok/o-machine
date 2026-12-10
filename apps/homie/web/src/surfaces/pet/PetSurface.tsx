@@ -1,8 +1,9 @@
 import { MotionConfig } from 'motion/react';
 import { type MouseEvent, useEffect, useRef, useState } from 'react';
-import { AvatarView, isBoopFaceAntennaHit } from '@/avatar';
+import { useShallow } from 'zustand/react/shallow';
+import { BoopFaceAvatar, isBoopFaceAntennaHit } from '@/avatar/boopface/BoopFaceAvatar';
+import type { AvatarVisualIntent } from '@/avatar/types';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
-import type { AvatarIntent } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { IconContext } from '@/design/icons';
@@ -12,7 +13,26 @@ const CLICK_MAX_HOLD_MS = 320;
 const DOUBLE_CLICK_GUARD_MS = 320;
 
 export function PetSurface() {
-  const storeAvatar = useHomieStore((s) => s.avatar);
+  // Fine-grained non-gaze selector: 20Hz `avatar.gaze` changes are consumed imperatively inside
+  // `useBoopFaceGaze` so `PetSurface`, `PetBubble`, and `BoopFaceAvatar` perform 0 re-renders on
+  // cursor motion.
+  const storeAvatar = useHomieStore(
+    useShallow(
+      (s): AvatarVisualIntent => ({
+        connection: s.avatar.connection,
+        phase: s.avatar.phase,
+        mood: s.avatar.mood,
+        activeBots: s.avatar.activeBots,
+        activeCapability: s.avatar.activeCapability,
+        cue: s.avatar.cue,
+        dock: s.avatar.dock,
+        audioLevel: s.avatar.audioLevel,
+        unreadCount: s.avatar.unreadCount,
+        dnd: s.avatar.dnd,
+        bubble: s.avatar.bubble,
+      }),
+    ),
+  );
   const uiSkin = useHomieStore((s) => s.settings.preferences.skin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
   const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
@@ -27,7 +47,7 @@ export function PetSurface() {
   const [pressActive, setPressActive] = useState(false);
   const [tapNonce, setTapNonce] = useState(0);
   const [dizzyNonce, setDizzyNonce] = useState(0);
-  const [previewOverride, setPreviewOverride] = useState<Partial<AvatarIntent> | null>(null);
+  const [previewOverride, setPreviewOverride] = useState<Partial<AvatarVisualIntent> | null>(null);
 
   useEffect(() => {
     void hydrate();
@@ -79,6 +99,7 @@ export function PetSurface() {
 
   // Native Finder drag-and-drop onto Homie (Drop-to-Ask)
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     void homieBridge
       .onFileDrop(
@@ -90,9 +111,16 @@ export function PetSurface() {
         (hovering) => setFileDropHover(hovering),
       )
       .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+          return;
+        }
         cleanup = unlisten;
       });
-    return () => cleanup?.();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
   }, [interactAvatar]);
 
   // Browser-only keyboard QA shortcuts (`1..9`, `b`, `f`, `l`, `r`, `0`, `p`)
@@ -207,7 +235,7 @@ export function PetSurface() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const avatar: AvatarIntent = previewOverride
+  const avatar: AvatarVisualIntent = previewOverride
     ? { ...storeAvatar, ...previewOverride }
     : storeAvatar;
 
@@ -237,7 +265,7 @@ export function PetSurface() {
             onDismiss={() => void dismissBubble()}
           />
 
-          <AvatarView
+          <BoopFaceAvatar
             intent={avatar}
             uiSkin={uiSkin}
             avatarSkin={avatarSkin}

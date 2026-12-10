@@ -10,7 +10,9 @@ import {
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CheckIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { Popover, ScrollArea, Slider } from '@/design/primitives';
+import { Popover } from '@/design/primitives/Popover';
+import { ScrollArea } from '@/design/primitives/ScrollArea';
+import { Slider } from '@/design/primitives/Slider';
 
 const ROUNDNESS_SYNC_THROTTLE_MS = 75;
 
@@ -243,3 +245,5 @@ export function AvatarSkinPicker({
     </Popover>
   );
 }
+
+export default AvatarSkinPicker;
