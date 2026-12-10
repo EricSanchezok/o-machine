@@ -5,8 +5,8 @@
 //! Shared `tokio-tungstenite` client WebSocket dialer (`rustls` + `TCP_NODELAY`) and split
 //! full-duplex session loop with client-side Ping/Pong dead-peer detection and write timeouts.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
-use tokio_tungstenite::{connect_async_with_config, tungstenite};
+use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite};
 
 use super::ClientConfig;
 use super::endpoints::ensure_endpoint_transport_allowed;
@@ -87,7 +87,8 @@ where
         ws_cfg.max_message_size = Some(config.max_ws_frame_bytes);
         ws_cfg.max_frame_size = Some(config.max_ws_frame_bytes);
 
-        let connect_fut = connect_async_with_config(req, Some(ws_cfg), true);
+        let connector = Connector::Rustls(shared_tls_config()?);
+        let connect_fut = connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector));
         let (ws_stream, resp) =
             match tokio::time::timeout(config.connect_timeout, connect_fut).await {
                 Ok(Ok(pair)) => pair,
@@ -240,6 +241,26 @@ struct ClientWriterConfig {
     origin: Instant,
     last_activity_ms: Arc<AtomicU64>,
     cancel: CancelToken,
+}
+
+fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static TLS_CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+        OnceLock::new();
+    TLS_CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|err| format!("configure rustls TLS versions failed: {err}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
+        .map_err(GatewayError::WebSocket)
 }
 
 fn build_ws_request(

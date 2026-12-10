@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use gateway::{ClientConfig, ReconnectPolicy};
+use gateway::{ClientConfig, GatewayError, OMachineClient, ReconnectPolicy};
+
+use crate::TestResult;
 
 #[test]
 fn reconnect_policy_respects_exponential_ceiling_and_max_attempts() {
@@ -49,4 +51,29 @@ fn client_config_debug_redacts_bearer_secret() {
     let rendered = format!("{cfg:?}");
     assert!(!rendered.contains("om-super-secret-token-xyz"));
     assert!(rendered.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn wss_connect_never_panics_under_dual_rustls_providers() -> TestResult {
+    // Regression guard: when built under `--workspace`, feature unification enables both
+    // `rustls/ring` and `rustls/aws-lc-rs`. Dialing `wss://` via `gateway` must use an explicit
+    // `rustls::ClientConfig` rather than panicking on implicit process CryptoProvider discovery.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let accept_task = tokio::spawn(async move {
+        let _ = listener.accept().await;
+    });
+
+    let mut cfg = ClientConfig::new(format!("https://127.0.0.1:{}", addr.port()), "om1_test");
+    cfg.connect_timeout = Duration::from_secs(3);
+    let client = OMachineClient::new(cfg)?;
+    let Err(err) = client.connect_data("test").await else {
+        return Err("unexpected TLS success against plain TCP socket".into());
+    };
+    let _ = accept_task.await;
+    assert!(
+        matches!(err, GatewayError::WebSocket(_) | GatewayError::Timeout(_)),
+        "expected clean transport error instead of panic, got: {err:?}"
+    );
+    Ok(())
 }
