@@ -1,5 +1,7 @@
 import { Switch as BaseSwitch } from '@base-ui/react/switch';
+import { motion } from 'motion/react';
 import { cn } from '@/design/cn';
+import { SPRING_SNAPPY } from '@/design/motion';
 
 export interface SwitchProps {
   checked: boolean;
@@ -23,16 +25,19 @@ export function Switch({
       disabled={disabled}
       onCheckedChange={onCheckedChange}
       className={cn(
-        'inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-border-subtle p-0.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-50',
-        checked ? 'bg-accent' : 'bg-subtle',
+        'inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-pill p-0.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-45',
+        checked ? 'justify-end bg-accent' : 'justify-start bg-wash-hover',
         className,
       )}
     >
       <BaseSwitch.Thumb
-        className={cn(
-          'block h-3.5 w-3.5 rounded-full bg-elevated shadow-sm transition-transform',
-          checked ? 'translate-x-4' : 'translate-x-0',
-        )}
+        render={
+          <motion.span
+            layout
+            transition={SPRING_SNAPPY}
+            className="block h-5 w-5 rounded-pill bg-thumb shadow-float"
+          />
+        }
       />
     </BaseSwitch.Root>
   );

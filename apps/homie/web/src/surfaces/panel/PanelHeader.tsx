@@ -1,0 +1,71 @@
+import { motion } from 'motion/react';
+import { isMacOsDesktop } from '@/bridge/client';
+import { useHomieStore } from '@/bridge/store';
+import { cn } from '@/design/cn';
+import { SPRING_SNAPPY } from '@/design/motion';
+import { IconButton } from '@/design/primitives';
+import { MachinePopover } from '@/features/machine/MachinePopover';
+import { PANEL_NAV_ITEMS } from '@/surfaces/panel/navigation';
+
+/**
+ * Minimal frameless top bar:
+ * Left: live presence & machine popover | Center: calm open drag zone | Right: 4 soft-solid icons.
+ */
+export function PanelHeader() {
+  const activeTab = useHomieStore((s) => s.activeTab);
+  const setActiveTab = useHomieStore((s) => s.setActiveTab);
+  const runningBots = useHomieStore((s) => s.bots.runningCount);
+  const hasUnreadSignal = useHomieStore((s) => s.hasUnreadSignal);
+  const macOverlay = isMacOsDesktop();
+
+  return (
+    <header
+      data-tauri-drag-region
+      className={cn(
+        'relative z-20 flex h-13 shrink-0 items-center justify-between select-none',
+        macOverlay ? 'pr-4 pl-20' : 'px-4',
+      )}
+    >
+      <div className="flex items-center">
+        <MachinePopover />
+      </div>
+
+      {/* Wide calm center intentionally left open as window drag grip */}
+      <div data-tauri-drag-region className="h-full flex-1" />
+
+      <nav aria-label="视图切换" className="relative flex items-center gap-0.5">
+        {PANEL_NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const isActive = activeTab === item.id;
+          const dotTone =
+            item.id === 'bots' && runningBots > 0
+              ? 'ok'
+              : item.id === 'extensions' && hasUnreadSignal
+                ? 'accent'
+                : undefined;
+
+          return (
+            <div key={item.id} className="relative">
+              {isActive ? (
+                <motion.div
+                  layoutId="homie-nav-puddle"
+                  transition={SPRING_SNAPPY}
+                  className="pointer-events-none absolute inset-0 rounded-pill bg-wash"
+                />
+              ) : null}
+              <IconButton
+                label={`${item.label} ${item.shortcut}`}
+                active={isActive}
+                dotTone={dotTone}
+                tooltipSide="bottom"
+                onClick={() => setActiveTab(item.id)}
+              >
+                <Icon className="relative z-10 h-4 w-4" />
+              </IconButton>
+            </div>
+          );
+        })}
+      </nav>
+    </header>
+  );
+}

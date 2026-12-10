@@ -26,9 +26,25 @@ import {
   type SettingsSnapshot,
   type WorkspaceConfigureInput,
 } from '@/bridge/generated';
+import { DEFAULT_SKIN_ID } from '@/design/skins';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function isMacOsDesktop(): boolean {
+  if (!isTauriRuntime() || typeof navigator === 'undefined') return false;
+  return navigator.userAgent.toLowerCase().includes('mac');
+}
+
+export function formatBridgeError(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim().length > 0) return msg;
+  }
+  return '操作失败';
 }
 
 const DEFAULT_MACHINE: MachineSnapshot = {
@@ -51,22 +67,7 @@ const DEFAULT_AVATAR: AvatarIntent = {
 };
 
 const DEFAULT_CHAT: ChatSnapshot = {
-  messages: [
-    {
-      id: 'scaffold-welcome',
-      eventId: null,
-      role: 'assistant',
-      parts: [
-        {
-          type: 'text',
-          text: 'Hello! I am **Homie** (`apps/homie`).\n\n- Pair with an O-Machine server in **Pairing** to start chatting.\n- Press `Cmd+K` / `Ctrl+K` to open the quick command palette.\n- Switch Light / Dark theme in **Settings**.',
-        },
-      ],
-      timestampMs: 0,
-      pending: false,
-      interrupted: false,
-    },
-  ],
+  messages: [],
   stream: {
     active: false,
     turnId: null,
@@ -102,6 +103,7 @@ const DEFAULT_WORKSPACE: LocalWorkspaceState = {
 let browserSettings: SettingsSnapshot = {
   preferences: {
     theme: 'system',
+    skin: DEFAULT_SKIN_ID,
     wakeShortcut: 'Alt+Space',
     petAlwaysOnTop: true,
     dnd: false,
@@ -119,14 +121,14 @@ export const homieBridge = {
 
   async pairMachine(input: PairMachineInput): Promise<MachineSnapshot> {
     if (!isTauriRuntime()) {
-      throw new Error('Server pairing requires the Tauri desktop runtime.');
+      throw new Error('请在桌面端运行以配对 O-Machine 服务器');
     }
     return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_PAIR, { input });
   },
 
   async connectDirect(input: DirectConnectInput): Promise<MachineSnapshot> {
     if (!isTauriRuntime()) {
-      throw new Error('Direct connection requires the Tauri desktop runtime.');
+      throw new Error('请在桌面端运行以连接 O-Machine 服务器');
     }
     return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_CONNECT_DIRECT, { input });
   },
@@ -154,7 +156,7 @@ export const homieBridge = {
 
   async sendMessage(input: SendMessageInput): Promise<ChatSnapshot> {
     if (!isTauriRuntime()) {
-      throw new Error('Chat transport requires the Tauri desktop runtime.');
+      throw new Error('请先在桌面端配对 O-Machine 服务器');
     }
     return invoke<ChatSnapshot>(HOMIE_COMMANDS.CHAT_SEND, { input });
   },
@@ -227,7 +229,7 @@ export const homieBridge = {
     input: ExtensionControlCallInput,
   ): Promise<ExtensionControlCallOutput> {
     if (!isTauriRuntime()) {
-      throw new Error('Extension Control Plane RPC requires the Tauri desktop runtime.');
+      throw new Error('请在桌面端运行以调用扩展接口');
     }
     return invoke<ExtensionControlCallOutput>(HOMIE_COMMANDS.EXTENSION_CONTROL_CALL, { input });
   },
@@ -245,7 +247,7 @@ export const homieBridge = {
 
   async configureWorkspace(input: WorkspaceConfigureInput): Promise<LocalWorkspaceState> {
     if (!isTauriRuntime()) {
-      throw new Error('Local workspace sidecar requires the Tauri desktop runtime.');
+      throw new Error('请在桌面端运行以启用本地工作区');
     }
     return invoke<LocalWorkspaceState>(HOMIE_COMMANDS.WORKSPACE_CONFIGURE, { input });
   },
@@ -292,6 +294,7 @@ export const homieBridge = {
         preferences: {
           ...browserSettings.preferences,
           ...(patch.theme !== null ? { theme: patch.theme } : {}),
+          ...(patch.skin !== null ? { skin: patch.skin } : {}),
           ...(patch.wakeShortcut !== null ? { wakeShortcut: patch.wakeShortcut } : {}),
           ...(patch.petAlwaysOnTop !== null ? { petAlwaysOnTop: patch.petAlwaysOnTop } : {}),
           ...(patch.dnd !== null ? { dnd: patch.dnd } : {}),
@@ -317,6 +320,67 @@ export const homieBridge = {
   async togglePet(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET);
+  },
+
+  // Native OS plugins (strictly encapsulated in bridge/)
+  async pickFiles(): Promise<string[]> {
+    if (!isTauriRuntime()) return [];
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({ multiple: true, directory: false });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  },
+
+  async pickDirectory(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({ multiple: false, directory: true });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  },
+
+  async onFileDrop(
+    onDrop: (paths: string[]) => void,
+    onHoverChange?: (hovering: boolean) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+    return getCurrentWebviewWindow().onDragDropEvent((event) => {
+      if (event.payload.type === 'enter' || event.payload.type === 'over') {
+        onHoverChange?.(true);
+      } else if (event.payload.type === 'leave') {
+        onHoverChange?.(false);
+      } else if (event.payload.type === 'drop') {
+        onHoverChange?.(false);
+        if (event.payload.paths.length > 0) {
+          onDrop(event.payload.paths);
+        }
+      }
+    });
+  },
+
+  async notifyIfHidden(title: string, body: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      const win = getCurrentWebviewWindow();
+      const [visible, focused] = await Promise.all([win.isVisible(), win.isFocused()]);
+      if (visible && focused) return;
+
+      const { isPermissionGranted, requestPermission, sendNotification } = await import(
+        '@tauri-apps/plugin-notification'
+      );
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        const perm = await requestPermission();
+        granted = perm === 'granted';
+      }
+      if (granted) {
+        sendNotification({ title, body });
+      }
+    } catch {
+      // Non-fatal: desktop notifications are advisory only.
+    }
   },
 
   async onEvent<T>(event: HomieEventName, handler: (payload: T) => void): Promise<UnlistenFn> {

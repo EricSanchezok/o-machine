@@ -1,11 +1,17 @@
 import type { HTMLAttributes, ReactNode } from 'react';
 import { cn } from '@/design/cn';
 
-export function Card({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
+export interface SurfaceRowProps extends HTMLAttributes<HTMLDivElement> {
+  lifted?: boolean;
+}
+
+/** Borderless tonal surface row used consistently across Bots, Extensions, and Settings. */
+export function SurfaceRow({ lifted = false, className, ...props }: SurfaceRowProps) {
   return (
     <div
       className={cn(
-        'rounded-lg border border-border-subtle bg-elevated p-3.5 text-primary',
+        'rounded-md px-4 py-3 text-primary transition-colors',
+        lifted ? 'bg-floating shadow-float' : 'bg-wash',
         className,
       )}
       {...props}
@@ -13,44 +19,24 @@ export function Card({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
   );
 }
 
-export interface SectionProps {
-  title: string;
-  description?: string;
+export interface EmptyStateProps {
+  icon: ReactNode;
+  label: string;
   action?: ReactNode;
-  children: ReactNode;
   className?: string;
 }
 
-export function Section({ title, description, action, children, className }: SectionProps) {
+/** Minimal zero-border, zero-fluff empty state. */
+export function EmptyState({ icon, label, action, className }: EmptyStateProps) {
   return (
-    <section className={cn('space-y-2.5', className)}>
-      <div className="flex items-start justify-between gap-2">
-        <div className="space-y-0.5">
-          <h2 className="text-sm font-semibold text-primary">{title}</h2>
-          {description ? <p className="text-xs text-muted">{description}</p> : null}
-        </div>
-        {action}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-export interface EmptyStateProps {
-  icon: ReactNode;
-  title: string;
-  description: string;
-  action?: ReactNode;
-}
-
-export function EmptyState({ icon, title, description, action }: EmptyStateProps) {
-  return (
-    <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border-strong bg-subtle px-4 py-8 text-center">
-      <div className="text-muted">{icon}</div>
-      <div className="space-y-1">
-        <p className="text-sm font-medium text-primary">{title}</p>
-        <p className="max-w-xs text-xs text-muted">{description}</p>
-      </div>
+    <div
+      className={cn(
+        'flex flex-col items-center justify-center gap-2.5 py-12 text-center select-none',
+        className,
+      )}
+    >
+      <div className="text-muted opacity-55">{icon}</div>
+      <p className="text-sm text-muted">{label}</p>
       {action ? <div className="pt-1">{action}</div> : null}
     </div>
   );

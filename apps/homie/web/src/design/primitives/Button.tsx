@@ -1,25 +1,26 @@
 import { cva, type VariantProps } from 'class-variance-authority';
 import { type HTMLMotionProps, motion } from 'motion/react';
 import { cn } from '@/design/cn';
+import { SPRING_SNAPPY } from '@/design/motion';
 
 const buttonVariants = cva(
-  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md font-medium transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-50',
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-pill font-medium transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-45',
   {
     variants: {
       variant: {
         primary: 'bg-accent text-accent-fg hover:bg-accent-hover',
-        secondary: 'border border-border-subtle bg-elevated text-primary hover:bg-hover',
-        ghost: 'bg-transparent text-secondary hover:bg-hover hover:text-primary',
-        danger: 'border border-border-subtle bg-subtle text-err hover:bg-hover',
+        soft: 'bg-wash text-primary hover:bg-wash-hover',
+        ghost: 'bg-transparent text-secondary hover:bg-wash hover:text-primary',
+        danger: 'bg-err-wash text-err hover:bg-wash-hover',
       },
       size: {
-        sm: 'h-7 px-2.5 text-xs',
-        md: 'h-8 px-3 text-sm',
+        sm: 'h-7 px-3 text-xs',
+        md: 'h-8 px-3.5 text-sm',
         lg: 'h-9 px-4 text-base',
       },
     },
     defaultVariants: {
-      variant: 'secondary',
+      variant: 'soft',
       size: 'md',
     },
   },
@@ -35,8 +36,8 @@ export function Button({ className, variant, size, type = 'button', ...props }: 
   return (
     <motion.button
       type={type}
-      whileTap={{ scale: 0.97 }}
-      transition={{ type: 'spring', stiffness: 520, damping: 32 }}
+      whileTap={{ scale: 0.96 }}
+      transition={SPRING_SNAPPY}
       className={cn(buttonVariants({ variant, size }), className)}
       {...props}
     />

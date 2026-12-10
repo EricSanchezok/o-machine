@@ -4,21 +4,30 @@ import type {
   AvatarIntent,
   AvatarInteraction,
   BotsSnapshot,
+  BotTalkInput,
+  ChatHistoryInput,
   ChatSnapshot,
+  DirectConnectInput,
+  ExtensionSignalEvent,
   ExtensionsSnapshot,
   LocalWorkspaceState,
   MachineSnapshot,
+  PairMachineInput,
+  SendMessageInput,
   SettingsPatchInput,
   SettingsSnapshot,
   ThemeMode,
+  WorkspaceConfigureInput,
 } from '@/bridge/generated';
+import { DEFAULT_SKIN_ID, resolveSkinId } from '@/design/skins';
 
-export type PanelTabId = 'chat' | 'bots' | 'extensions' | 'pairing' | 'settings';
+export type PanelTabId = 'chat' | 'bots' | 'extensions' | 'settings';
 
 interface HomieStoreState {
   hydrated: boolean;
   activeTab: PanelTabId;
   commandOpen: boolean;
+  hasUnreadSignal: boolean;
   machine: MachineSnapshot;
   avatar: AvatarIntent;
   chat: ChatSnapshot;
@@ -26,24 +35,46 @@ interface HomieStoreState {
   extensions: ExtensionsSnapshot;
   workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
+
   setActiveTab: (tab: PanelTabId) => void;
   setCommandOpen: (open: boolean) => void;
   hydrate: () => Promise<void>;
   subscribe: () => Promise<() => void>;
+
+  pairMachine: (input: PairMachineInput) => Promise<MachineSnapshot>;
+  connectDirect: (input: DirectConnectInput) => Promise<MachineSnapshot>;
+  selectMachine: (name: string) => Promise<MachineSnapshot>;
+  removeMachine: (name: string) => Promise<MachineSnapshot>;
+  reconnectMachine: () => Promise<MachineSnapshot>;
+
+  sendMessage: (input: SendMessageInput) => Promise<ChatSnapshot>;
+  cancelTurn: () => Promise<void>;
+  loadHistory: (input: ChatHistoryInput) => Promise<ChatSnapshot>;
+
+  talkBot: (input: BotTalkInput) => Promise<BotsSnapshot>;
+  stopBot: (botId: string) => Promise<boolean>;
+  closeBot: (botId: string) => Promise<BotsSnapshot>;
+
+  refreshExtensions: () => Promise<ExtensionsSnapshot>;
+  configureWorkspace: (input: WorkspaceConfigureInput) => Promise<LocalWorkspaceState>;
+
   updateSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
+  dismissBubble: () => Promise<void>;
 }
 
-function applyThemeToDocument(theme: ThemeMode): void {
+function applyAppearanceToDocument(theme: ThemeMode, skin: string): void {
   if (typeof document !== 'undefined') {
     document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.setAttribute('data-skin', resolveSkinId(skin));
   }
 }
 
-export const useHomieStore = create<HomieStoreState>((set) => ({
+export const useHomieStore = create<HomieStoreState>((set, get) => ({
   hydrated: false,
   activeTab: 'chat',
   commandOpen: false,
+  hasUnreadSignal: false,
   machine: {
     connection: 'unpaired',
     activeMachine: null,
@@ -91,6 +122,7 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
   settings: {
     preferences: {
       theme: 'system',
+      skin: DEFAULT_SKIN_ID,
       wakeShortcut: 'Alt+Space',
       petAlwaysOnTop: true,
       dnd: false,
@@ -99,7 +131,12 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
     dataDir: '~/.o-machine-homie',
   },
 
-  setActiveTab: (activeTab) => set({ activeTab }),
+  setActiveTab: (activeTab) =>
+    set((prev) => ({
+      activeTab,
+      hasUnreadSignal: activeTab === 'extensions' ? false : prev.hasUnreadSignal,
+    })),
+
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
   hydrate: async () => {
@@ -112,7 +149,7 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
       homieBridge.getWorkspaceSnapshot(),
       homieBridge.getSettingsSnapshot(),
     ]);
-    applyThemeToDocument(settings.preferences.theme);
+    applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
     set({ hydrated: true, machine, avatar, chat, bots, extensions, workspace, settings });
   },
 
@@ -122,22 +159,46 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
         set({ machine });
       }),
       homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
+        const prevBubbleId = get().avatar.bubble?.id;
+        const nextBubble = avatar.bubble;
+        if (nextBubble && nextBubble.id !== prevBubbleId && !avatar.dnd) {
+          void homieBridge.notifyIfHidden('Homie', nextBubble.text);
+        }
         set({ avatar });
       }),
       homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
         set({ chat });
       }),
       homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
+        const prevFailedIds = new Set(
+          get()
+            .bots.bots.filter((b) => b.status === 'failed')
+            .map((b) => b.id),
+        );
+        const newlyFailed = bots.bots.find(
+          (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
+        );
+        if (newlyFailed && !get().settings.preferences.dnd) {
+          void homieBridge.notifyIfHidden(
+            newlyFailed.name,
+            newlyFailed.statusNote ?? '任务执行异常',
+          );
+        }
         set({ bots });
       }),
       homieBridge.onEvent<ExtensionsSnapshot>(HOMIE_EVENTS.EXTENSION_CHANGED, (extensions) => {
         set({ extensions });
       }),
+      homieBridge.onEvent<ExtensionSignalEvent>(HOMIE_EVENTS.EXTENSION_SIGNAL, () => {
+        if (get().activeTab !== 'extensions') {
+          set({ hasUnreadSignal: true });
+        }
+      }),
       homieBridge.onEvent<LocalWorkspaceState>(HOMIE_EVENTS.WORKSPACE_CHANGED, (workspace) => {
         set({ workspace });
       }),
       homieBridge.onEvent<SettingsSnapshot>(HOMIE_EVENTS.SETTINGS_CHANGED, (settings) => {
-        applyThemeToDocument(settings.preferences.theme);
+        applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
         set({ settings });
       }),
     ]);
@@ -146,22 +207,100 @@ export const useHomieStore = create<HomieStoreState>((set) => ({
     };
   },
 
+  pairMachine: async (input) => {
+    const machine = await homieBridge.pairMachine(input);
+    set({ machine });
+    return machine;
+  },
+
+  connectDirect: async (input) => {
+    const machine = await homieBridge.connectDirect(input);
+    set({ machine });
+    return machine;
+  },
+
+  selectMachine: async (name) => {
+    const machine = await homieBridge.selectMachine(name);
+    set({ machine });
+    return machine;
+  },
+
+  removeMachine: async (name) => {
+    const machine = await homieBridge.removeMachine(name);
+    set({ machine });
+    return machine;
+  },
+
+  reconnectMachine: async () => {
+    const machine = await homieBridge.reconnectMachine();
+    set({ machine });
+    return machine;
+  },
+
+  sendMessage: async (input) => {
+    const chat = await homieBridge.sendMessage(input);
+    set({ chat });
+    return chat;
+  },
+
+  cancelTurn: async () => {
+    await homieBridge.cancelTurn();
+  },
+
+  loadHistory: async (input) => {
+    const chat = await homieBridge.loadHistory(input);
+    set({ chat });
+    return chat;
+  },
+
+  talkBot: async (input) => {
+    const bots = await homieBridge.talkBot(input);
+    set({ bots });
+    return bots;
+  },
+
+  stopBot: async (botId) => homieBridge.stopBot(botId),
+
+  closeBot: async (botId) => {
+    const bots = await homieBridge.closeBot(botId);
+    set({ bots });
+    return bots;
+  },
+
+  refreshExtensions: async () => {
+    const extensions = await homieBridge.refreshExtensions();
+    set({ extensions });
+    return extensions;
+  },
+
+  configureWorkspace: async (input) => {
+    const workspace = await homieBridge.configureWorkspace(input);
+    set({ workspace });
+    return workspace;
+  },
+
   updateSettings: async (partial) => {
     const patch: SettingsPatchInput = {
       theme: partial.theme ?? null,
+      skin: partial.skin ?? null,
       wakeShortcut: partial.wakeShortcut ?? null,
       petAlwaysOnTop: partial.petAlwaysOnTop ?? null,
       dnd: partial.dnd ?? null,
       launchAtLogin: partial.launchAtLogin ?? null,
     };
     const settings = await homieBridge.updateSettings(patch);
-    applyThemeToDocument(settings.preferences.theme);
+    applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
     const avatar = await homieBridge.getAvatarIntent();
     set({ settings, avatar });
   },
 
   interactAvatar: async (interaction) => {
     const avatar = await homieBridge.interactAvatar(interaction);
+    set({ avatar });
+  },
+
+  dismissBubble: async () => {
+    const avatar = await homieBridge.dismissAvatarBubble();
     set({ avatar });
   },
 }));

@@ -3,15 +3,15 @@ import type { HTMLAttributes } from 'react';
 import { cn } from '@/design/cn';
 
 const badgeVariants = cva(
-  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium',
+  'inline-flex items-center gap-1.5 rounded-pill px-2.5 py-0.5 text-xs font-medium select-none',
   {
     variants: {
       tone: {
-        neutral: 'border-border-subtle bg-subtle text-secondary',
-        accent: 'border-border-subtle bg-subtle text-accent',
-        ok: 'border-border-subtle bg-subtle text-ok',
-        warn: 'border-border-subtle bg-subtle text-warn',
-        err: 'border-border-subtle bg-subtle text-err',
+        neutral: 'bg-wash text-secondary',
+        accent: 'bg-accent-wash text-accent',
+        ok: 'bg-ok-wash text-ok',
+        warn: 'bg-warn-wash text-warn',
+        err: 'bg-err-wash text-err',
       },
     },
     defaultVariants: {

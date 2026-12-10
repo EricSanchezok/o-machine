@@ -1,6 +1,6 @@
-import { Bot, Link2, MessageCircle, Puzzle, Settings } from 'lucide-react';
 import type { ComponentType } from 'react';
 import type { PanelTabId } from '@/bridge/store';
+import { BotsIcon, CapabilitiesIcon, ChatIcon, PreferencesIcon } from '@/design/icons';
 
 export interface PanelNavItem {
   id: PanelTabId;
@@ -9,10 +9,10 @@ export interface PanelNavItem {
   icon: ComponentType<{ className?: string }>;
 }
 
-export const PANEL_NAV_ITEMS: PanelNavItem[] = [
-  { id: 'chat', label: 'Chat', shortcut: '1', icon: MessageCircle },
-  { id: 'bots', label: 'Bots', shortcut: '2', icon: Bot },
-  { id: 'extensions', label: 'Extensions', shortcut: '3', icon: Puzzle },
-  { id: 'pairing', label: 'Pairing', shortcut: '4', icon: Link2 },
-  { id: 'settings', label: 'Settings', shortcut: '5', icon: Settings },
+/** Curated 4-icon navigation cluster using Phosphor soft-solid glyphs (zero AI clichés). */
+export const PANEL_NAV_ITEMS: readonly PanelNavItem[] = [
+  { id: 'chat', label: '对话', shortcut: '⌘1', icon: ChatIcon },
+  { id: 'bots', label: '分身', shortcut: '⌘2', icon: BotsIcon },
+  { id: 'extensions', label: '能力', shortcut: '⌘3', icon: CapabilitiesIcon },
+  { id: 'settings', label: '偏好', shortcut: '⌘4', icon: PreferencesIcon },
 ];

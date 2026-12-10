@@ -12,6 +12,8 @@
 //    `src/main.tsx`.
 // 5. No inline style color/typography overrides (`style={{ color / background / fontFamily /
 //    fontSize }}`) outside `src/design/**` and `src/avatar/**`.
+// 6. Single icon library discipline: only `@phosphor-icons/react` (re-exported via
+//    `src/design/icons.ts`) is permitted; mixed icon libraries (`lucide-react`, etc.) are forbidden.
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -34,6 +36,9 @@ const TAURI_IMPORT_RE =
 
 const INLINE_STYLE_DRIFT_RE =
   /\bstyle\s*=\s*\{\{[^}]*\b(?:color|background|backgroundColor|fontFamily|fontSize)\s*:/g;
+
+const FORBIDDEN_ICON_LIB_RE =
+  /from\s+['"](?:lucide-react|react-icons(?:\/[^'"]*)?|@heroicons\/[^'"]+|@tabler\/icons-react)['"]/g;
 
 async function collectFiles(dir, predicate, out = []) {
   let entries;
@@ -129,6 +134,14 @@ export async function verifyHomieUi(homieRoot) {
       for (const m of text.matchAll(INLINE_STYLE_DRIFT_RE)) {
         errors.push(
           `${rel}:${lineNumberAt(text, m.index)}: inline style color/typography override forbidden outside src/design/ and src/avatar/`,
+        );
+      }
+    }
+
+    if (!isCss) {
+      for (const m of text.matchAll(FORBIDDEN_ICON_LIB_RE)) {
+        errors.push(
+          `${rel}:${lineNumberAt(text, m.index)}: mixed icon library import forbidden (use curated soft-solid icons from '@/design/icons')`,
         );
       }
     }

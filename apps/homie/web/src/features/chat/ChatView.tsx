@@ -1,94 +1,149 @@
-import { Send, Sparkles, Square } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { Streamdown } from 'streamdown';
-import { homieBridge } from '@/bridge/client';
+import { formatBridgeError, homieBridge } from '@/bridge/client';
+import type { ChatMessage, ChatPart } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
-import { Badge, Button, Card, EmptyState, Input, ScrollArea } from '@/design/primitives';
+import { ChatIcon, CloseIcon, SearchIcon } from '@/design/icons';
+import { SPRING_FLUID } from '@/design/motion';
+import { IconButton, Input } from '@/design/primitives';
+import { ChatComposer } from '@/features/chat/ChatComposer';
+import { MessageStream } from '@/features/chat/MessageStream';
+import { MachineConnectForm } from '@/features/machine/MachinePopover';
+
+function messagePreviewText(msg: ChatMessage): string {
+  return msg.parts
+    .filter((p): p is Extract<ChatPart, { type: 'text' }> => p.type === 'text')
+    .map((p) => p.text)
+    .join(' ')
+    .trim();
+}
 
 export function ChatView() {
-  const chat = useHomieStore((s) => s.chat);
-  const [draft, setDraft] = useState('');
+  const connection = useHomieStore((s) => s.machine.connection);
+  const msgCount = useHomieStore((s) => s.chat.messages.length);
+  const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
+  const dismissBubble = useHomieStore((s) => s.dismissBubble);
 
-  async function handleSubmit(ev: FormEvent) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [matches, setMatches] = useState<ChatMessage[] | null>(null);
+  const [searching, setSearching] = useState(false);
+
+  // Clear pending Pet unread indicator once the user is actively viewing Chat.
+  useEffect(() => {
+    if (unreadCount > 0) {
+      void dismissBubble();
+    }
+  }, [unreadCount, dismissBubble]);
+
+  // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.
+  useEffect(() => {
+    function onKeyDown(ev: KeyboardEvent) {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
+        ev.preventDefault();
+        setSearchOpen(true);
+      } else if (ev.key === 'Escape' && searchOpen) {
+        ev.stopPropagation();
+        setSearchOpen(false);
+        setMatches(null);
+        setQuery('');
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [searchOpen]);
+
+  async function handleSearch(ev: FormEvent) {
     ev.preventDefault();
-    const text = draft.trim();
-    if (!text) return;
+    const q = query.trim();
+    if (!q) {
+      setMatches(null);
+      return;
+    }
+    setSearching(true);
     try {
-      await homieBridge.sendMessage({ text, attachmentPaths: [], urgent: false });
-      setDraft('');
+      const res = await homieBridge.searchHistory({ query: q, limit: 25 });
+      setMatches(res.matches);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Phase 0 scaffold placeholder.';
-      toast.info('Chat transport lands in Phase 1', { description: message });
+      toast.error(formatBridgeError(err));
+    } finally {
+      setSearching(false);
     }
   }
 
+  // Serene zero-fluff onboarding when unpaired with no messages.
+  if (connection === 'unpaired' && msgCount === 0) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center px-8 pb-10">
+        <div className="w-full max-w-xs space-y-5 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-pill bg-accent-wash text-accent">
+            <ChatIcon className="h-6 w-6" />
+          </div>
+          <p className="text-md font-medium text-primary">连接你的 O-Machine</p>
+          <div className="rounded-lg bg-floating p-3.5 text-left shadow-float">
+            <MachineConnectForm />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-full flex-col gap-3">
-      <ScrollArea className="min-h-0 flex-1" viewportClassName="space-y-2.5 pr-1">
-        {chat.messages.length === 0 ? (
-          <EmptyState
-            icon={<Sparkles className="h-5 w-5" />}
-            title="Start talking with Homie"
-            description="Your dedicated desktop channel syncs directly with O-Machine Foreground in Phase 1."
-          />
-        ) : (
-          chat.messages.map((msg) => (
-            <Card
-              key={msg.id}
-              className={
-                msg.role === 'user' ? 'ml-6 border-border-strong bg-subtle' : 'mr-4 bg-elevated'
-              }
-            >
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <Badge tone={msg.role === 'assistant' ? 'accent' : 'neutral'}>{msg.role}</Badge>
-                {msg.pending ? <span className="text-xs text-muted">Sending...</span> : null}
+    <div className="flex h-full flex-col">
+      <AnimatePresence initial={false}>
+        {searchOpen ? (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={SPRING_FLUID}
+            className="shrink-0 overflow-hidden px-5 pb-2"
+          >
+            <form onSubmit={handleSearch} className="flex items-center gap-1.5">
+              <div className="relative flex-1">
+                <SearchIcon className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <Input
+                  autoFocus
+                  value={query}
+                  onChange={(ev) => setQuery(ev.target.value)}
+                  placeholder="搜索历史…"
+                  disabled={searching}
+                  className="h-8 rounded-pill pl-8 text-xs"
+                />
               </div>
-              <div className="space-y-1.5 text-sm leading-relaxed text-primary">
-                {msg.parts.map((part) =>
-                  part.type === 'text' ? (
-                    <Streamdown
-                      key={`${msg.id}-text-${part.text.length}-${part.text.slice(0, 16)}`}
-                    >
-                      {part.text}
-                    </Streamdown>
-                  ) : (
-                    <Badge key={`${msg.id}-blob-${part.blobId}`} tone="neutral">
-                      {part.name ?? part.blobId}
-                    </Badge>
-                  ),
+              <IconButton
+                label="关闭搜索"
+                tooltipSide="bottom"
+                onClick={() => {
+                  setSearchOpen(false);
+                  setMatches(null);
+                  setQuery('');
+                }}
+              >
+                <CloseIcon className="h-3.5 w-3.5" />
+              </IconButton>
+            </form>
+
+            {matches !== null ? (
+              <div className="homie-scroll mt-2 max-h-40 space-y-1 overflow-y-auto rounded-md bg-floating p-2 shadow-float">
+                {matches.length === 0 ? (
+                  <p className="py-3 text-center text-xs text-muted">无匹配消息</p>
+                ) : (
+                  matches.map((m) => (
+                    <div key={m.id} className="rounded-sm bg-wash px-3 py-1.5 text-xs text-primary">
+                      <p className="line-clamp-2">{messagePreviewText(m)}</p>
+                    </div>
+                  ))
                 )}
               </div>
-            </Card>
-          ))
-        )}
-      </ScrollArea>
+            ) : null}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
 
-      <form
-        onSubmit={handleSubmit}
-        className="flex items-center gap-2 border-t border-border-subtle pt-2.5"
-      >
-        <Input
-          value={draft}
-          onChange={(ev) => setDraft(ev.target.value)}
-          placeholder="Say hi to Homie... (Cmd+K for commands)"
-          aria-label="Message Homie"
-        />
-        {chat.stream.active ? (
-          <Button
-            variant="danger"
-            size="md"
-            onClick={() => void homieBridge.cancelTurn()}
-            aria-label="Stop generation"
-          >
-            <Square className="h-3.5 w-3.5" />
-          </Button>
-        ) : (
-          <Button variant="primary" size="md" type="submit" aria-label="Send message">
-            <Send className="h-3.5 w-3.5" />
-          </Button>
-        )}
-      </form>
+      <MessageStream />
+      <ChatComposer />
     </div>
   );
 }

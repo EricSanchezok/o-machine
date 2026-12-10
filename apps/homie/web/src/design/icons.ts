@@ -1,0 +1,48 @@
+/**
+ * Curated Phosphor soft-solid (`weight="fill"`) icon barrel for `apps/homie/web`.
+ *
+ * All icons inherit `weight="fill"` from `<IconContext.Provider>` in `PanelSurface`
+ * to maintain a unified iOS / Things-3 solid aesthetic with zero robot-head or sparkle clichés.
+ */
+export {
+  Archive as ArchiveIcon,
+  ArrowClockwise as RefreshIcon,
+  ArrowDown as ArrowDownIcon,
+  ArrowRight as ArrowRightIcon,
+  ArrowUp as ArrowUpIcon,
+  BellSlash as DndIcon,
+  Broadcast as SignalIcon,
+  CaretDown as CaretDownIcon,
+  CaretRight as CaretRightIcon,
+  ChatCircleText as ChatIcon,
+  Check as CheckIcon,
+  CheckCircle as CheckCircleIcon,
+  Command as CommandIcon,
+  Copy as CopyIcon,
+  FadersHorizontal as PreferencesIcon,
+  File as FileIcon,
+  Folder as FolderIcon,
+  FolderOpen as FolderOpenIcon,
+  IconContext,
+  Key as KeyIcon,
+  Lightning as UrgentIcon,
+  LinkSimple as PairIcon,
+  MagnifyingGlass as SearchIcon,
+  Monitor as SystemThemeIcon,
+  Moon as DarkThemeIcon,
+  Palette as SkinIcon,
+  PaperPlaneTilt as SendBotIcon,
+  Play as PlayIcon,
+  Plug as DirectConnectIcon,
+  Plus as PlusIcon,
+  Power as AutostartIcon,
+  PushPin as PinIcon,
+  SlidersHorizontal as ConfigIcon,
+  SquaresFour as CapabilitiesIcon,
+  Stack as BotsIcon,
+  Stop as StopIcon,
+  Sun as LightThemeIcon,
+  TerminalWindow as RpcIcon,
+  Trash as TrashIcon,
+  X as CloseIcon,
+} from '@phosphor-icons/react';
