@@ -19,7 +19,7 @@ use rand::RngExt as _;
 
 use crate::contract::{
     AvatarCueKind, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput,
-    ChatSearchResult, ChatSnapshot, HomieEvent, SendMessageInput, StreamPreview,
+    ChatSearchResult, ChatSnapshot, ConnectionState, HomieEvent, SendMessageInput, StreamPreview,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -206,6 +206,22 @@ impl ChatState {
             StreamFrame::End { .. } => {
                 self.clear_stream();
             }
+        }
+    }
+
+    /// Optimistically activates the `Thinking` stream posture immediately after `send_message`
+    /// succeeds so the Pet bubble displays the `思考中` capsule at `t = 0ms` before TTFT arrives.
+    pub fn begin_pending_turn(&mut self) {
+        if !self.stream.active {
+            self.stream = StreamPreview {
+                active: true,
+                turn_id: None,
+                reasoning_text: String::new(),
+                text_preview: String::new(),
+                active_capability: None,
+                last_error: None,
+            };
+            self.activity = ForegroundActivity::Reasoning;
         }
     }
 
@@ -462,7 +478,68 @@ impl HomieRuntime {
             });
         }
 
-        for raw_path in &input.attachment_paths {
+        self.upload_attachments(
+            &session,
+            &input.attachment_paths,
+            &mut proto_parts,
+            &mut ui_parts,
+        )
+        .await?;
+
+        let idempotency_key = generate_idempotency_key();
+        let (optimistic_snap, cleared_avatar) = {
+            let mut guard = self.shared.write_state();
+            guard.chat.record_pending(idempotency_key.clone(), ui_parts);
+            let cleared = guard.bubble.take().is_some().then(|| guard.avatar_intent());
+            (guard.chat.snapshot(), cleared)
+        };
+        self.shared.emit(HomieEvent::ChatChanged(optimistic_snap));
+        if let Some(avatar_snap) = cleared_avatar {
+            self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
+
+        let priority = if input.urgent {
+            Priority::Urgent
+        } else {
+            Priority::High
+        };
+        let frame = DataClientFrame::Send {
+            idempotency_key: idempotency_key.clone(),
+            parts: proto_parts,
+            priority,
+            meta: Map::new(),
+        };
+        if session.data_tx.send(frame).await.is_err() {
+            let rolled_back = {
+                let mut guard = self.shared.write_state();
+                guard.chat.rollback_pending(&idempotency_key);
+                guard.chat.snapshot()
+            };
+            self.shared.emit(HomieEvent::ChatChanged(rolled_back));
+            return Err(HomieError::NotConnected);
+        }
+
+        let (chat_snap, avatar_snap) = {
+            let mut guard = self.shared.write_state();
+            if guard.connection == ConnectionState::Connected {
+                guard.chat.begin_pending_turn();
+            }
+            (guard.chat.snapshot(), guard.avatar_intent())
+        };
+        self.shared.emit(HomieEvent::ChatChanged(chat_snap.clone()));
+        self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+
+        Ok(chat_snap)
+    }
+
+    async fn upload_attachments(
+        &self,
+        session: &crate::runtime::session::ActiveSession,
+        attachment_paths: &[String],
+        proto_parts: &mut Vec<Part>,
+        ui_parts: &mut Vec<ChatPart>,
+    ) -> Result<()> {
+        for raw_path in attachment_paths {
             let path = Path::new(raw_path);
             let raw_bytes = tokio::fs::read(path).await?;
             let mime = detect_attachment_mime(path, &raw_bytes);
@@ -506,41 +583,7 @@ impl HomieRuntime {
                 presigned_url,
             });
         }
-
-        let idempotency_key = generate_idempotency_key();
-        let (optimistic_snap, cleared_avatar) = {
-            let mut guard = self.shared.write_state();
-            guard.chat.record_pending(idempotency_key.clone(), ui_parts);
-            let cleared = guard.bubble.take().is_some().then(|| guard.avatar_intent());
-            (guard.chat.snapshot(), cleared)
-        };
-        self.shared.emit(HomieEvent::ChatChanged(optimistic_snap));
-        if let Some(avatar_snap) = cleared_avatar {
-            self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
-        }
-
-        let priority = if input.urgent {
-            Priority::Urgent
-        } else {
-            Priority::High
-        };
-        let frame = DataClientFrame::Send {
-            idempotency_key: idempotency_key.clone(),
-            parts: proto_parts,
-            priority,
-            meta: Map::new(),
-        };
-        if session.data_tx.send(frame).await.is_err() {
-            let rolled_back = {
-                let mut guard = self.shared.write_state();
-                guard.chat.rollback_pending(&idempotency_key);
-                guard.chat.snapshot()
-            };
-            self.shared.emit(HomieEvent::ChatChanged(rolled_back));
-            return Err(HomieError::NotConnected);
-        }
-
-        Ok(self.chat_snapshot())
+        Ok(())
     }
 
     /// Cancels the active Foreground turn and purges queued inputs for Homie's channel.

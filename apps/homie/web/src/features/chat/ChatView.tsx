@@ -32,12 +32,20 @@ export function ChatView() {
   const [matches, setMatches] = useState<ChatMessage[] | null>(null);
   const [searching, setSearching] = useState(false);
 
-  // Clear pending Pet unread indicator ONLY while Panel is actually open and viewing Chat
-  // (never dismiss Pet's bubble from the background while Panel is hidden!).
+  // Clear pending Pet unread indicator ONLY when Panel is actually focused and viewing Chat
+  // (never dismiss Pet's reply bubble while the user is interacting with Pet on the side!).
   useEffect(() => {
-    if (panelOpen && unreadCount > 0) {
+    if (panelOpen && unreadCount > 0 && document.hasFocus()) {
       void dismissAvatarBubble();
     }
+    function handleWindowFocus() {
+      const state = useHomieStore.getState();
+      if (state.panelOpen && state.avatar.unreadCount > 0) {
+        void state.dismissAvatarBubble();
+      }
+    }
+    window.addEventListener('focus', handleWindowFocus);
+    return () => window.removeEventListener('focus', handleWindowFocus);
   }, [panelOpen, unreadCount, dismissAvatarBubble]);
 
   // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.

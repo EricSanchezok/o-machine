@@ -11,7 +11,7 @@ use proto::BlobId;
 use proto::actor::Actor;
 use proto::cancel::CancelToken;
 use proto::control::{BlobDisposition, ControlListScope};
-use proto::event::EventKind;
+use proto::event::{EventKind, StreamFrame};
 use proto::signal::{CustomSignal, RuntimeChangeKind, Signal, SignalFilter, SignalTopic};
 use proto::store::BotStatus;
 use proto::wire::{DataClientFrame, DataServerFrame, SignalServerFrame};
@@ -306,22 +306,7 @@ fn handle_data_frame(
             );
         }
         DataServerFrame::Stream { turn_id, frame } => {
-            let (chat_snap, avatar_snap) = {
-                let mut guard = shared.write_state();
-                let prev_activity = guard.chat.activity();
-                let prev_capability = guard.chat.active_capability().map(str::to_owned);
-                guard.chat.apply_stream_frame(turn_id, &frame);
-                let avatar_changed = guard.chat.activity() != prev_activity
-                    || guard.chat.active_capability() != prev_capability.as_deref();
-                (
-                    guard.chat.snapshot(),
-                    avatar_changed.then(|| guard.avatar_intent()),
-                )
-            };
-            shared.emit(HomieEvent::ChatChanged(chat_snap));
-            if let Some(avatar) = avatar_snap {
-                shared.emit(HomieEvent::AvatarChanged(avatar));
-            }
+            handle_stream_frame(shared, turn_id, &frame);
         }
         DataServerFrame::Event { event } => {
             let is_assistant = matches!(event.kind, EventKind::Assistant(_));
@@ -367,6 +352,45 @@ fn handle_data_frame(
                 cancel.clone(),
             );
         }
+    }
+}
+
+fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &StreamFrame) {
+    let stream_error = match frame {
+        StreamFrame::Error { code, message, .. } => {
+            tracing::warn!(%code, %message, turn_id, "foreground stream reported error");
+            Some(message.clone())
+        }
+        _ => None,
+    };
+    let (chat_snap, avatar_snap) = {
+        let mut guard = shared.write_state();
+        let prev_activity = guard.chat.activity();
+        let prev_capability = guard.chat.active_capability().map(str::to_owned);
+        guard.chat.apply_stream_frame(turn_id, frame);
+        let mut avatar_changed = guard.chat.activity() != prev_activity
+            || guard.chat.active_capability() != prev_capability.as_deref();
+        if let Some(err_msg) = stream_error {
+            shared.record_cue(&mut guard, AvatarCueKind::Error);
+            if !guard.preferences.dnd {
+                let seq = shared.next_bubble_id();
+                guard.bubble = Some(PetBubble {
+                    id: seq,
+                    text: format!("出错了：{err_msg}"),
+                    truncated: false,
+                    actionable: false,
+                });
+            }
+            avatar_changed = true;
+        }
+        (
+            guard.chat.snapshot(),
+            avatar_changed.then(|| guard.avatar_intent()),
+        )
+    };
+    shared.emit(HomieEvent::ChatChanged(chat_snap));
+    if let Some(avatar) = avatar_snap {
+        shared.emit(HomieEvent::AvatarChanged(avatar));
     }
 }
 

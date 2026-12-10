@@ -227,7 +227,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
     ));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));
 
-    let _ = runtime
+    let sent_snap = runtime
         .send_message(&SendMessageInput {
             text: "turn 2".to_owned(),
             attachment_paths: Vec::new(),
@@ -235,7 +235,8 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
         })
         .await?;
 
-    // Stale bubble from Turn 1 must be cleared immediately on sending Turn 2.
+    // Stale bubble from Turn 1 clears immediately and optimistic thinking activates at t = 0ms.
+    assert!(sent_snap.stream.active);
     assert!(runtime.avatar_snapshot().bubble.is_none());
 
     let mut speaking_avatar_events = 0_usize;

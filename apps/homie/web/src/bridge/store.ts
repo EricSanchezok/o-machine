@@ -373,7 +373,19 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   sendMessage: async (input) => {
     const chat = await homieBridge.sendMessage(input);
-    set((prev) => (prev.chat.stream.active && !chat.stream.active ? prev : { chat }));
+    set((prev) => {
+      if (
+        prev.chat.stream.active &&
+        prev.chat.stream.turnId !== null &&
+        chat.stream.turnId === null
+      ) {
+        return prev;
+      }
+      if (prev.chat.stream.active && !chat.stream.active) {
+        return prev;
+      }
+      return { chat };
+    });
     return chat;
   },
 
