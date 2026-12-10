@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/mcp"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 name = "MCP Adapter"
 description = "Hot-pluggable Model Context Protocol adapter (stdio + Streamable HTTP + headless OAuth 2.1)"
 protocol = "om-ext/1"
