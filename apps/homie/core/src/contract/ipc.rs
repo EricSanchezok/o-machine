@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symmetrical 8-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
+//! Symmetrical 10-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
 //! `EVENT_<DOMAIN>_<FACT>`) shared 1:1 between `apps/homie/desktop` and `apps/homie/web`.
 
 // ---------------------------------------------------------------------------
@@ -54,6 +54,14 @@ pub const CMD_BOT_CLOSE: &str = "homie_bot_close";
 pub const CMD_EXTENSION_SNAPSHOT: &str = "homie_extension_snapshot";
 /// Force refresh of `ext.list`, `control.list`, and `signal.list`.
 pub const CMD_EXTENSION_REFRESH: &str = "homie_extension_refresh";
+/// Inspect full manifest, permission boundary, contracts, and stderr tail (`ext.get`).
+pub const CMD_EXTENSION_GET: &str = "homie_extension_get";
+/// Enable or disable a supervised extension (`ext.enable` / `ext.disable`).
+pub const CMD_EXTENSION_TOGGLE: &str = "homie_extension_toggle";
+/// Restart an enabled supervised extension (`ext.reload`).
+pub const CMD_EXTENSION_RELOAD: &str = "homie_extension_reload";
+/// Uninstall a supervised extension (`ext.remove`).
+pub const CMD_EXTENSION_REMOVE: &str = "homie_extension_remove";
 /// Fetch an extension's declarative `[config]` schema and redacted state (`ext.config.get`).
 pub const CMD_EXTENSION_CONFIG_GET: &str = "homie_extension_config_get";
 /// Apply a delta patch to an extension's host-managed config (`ext.config.patch`).
@@ -114,6 +122,32 @@ pub const CMD_WINDOW_TRACK_DRAG: &str = "homie_window_track_drag";
 pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 
 // ---------------------------------------------------------------------------
+// Domain 9: telemetry (live OMS status gauges, usage curves & call ledger)
+// ---------------------------------------------------------------------------
+/// Fetch combined live OMS status, aggregated usage, recent calls, and metrics curve.
+pub const CMD_TELEMETRY_OVERVIEW: &str = "homie_telemetry_overview";
+
+// ---------------------------------------------------------------------------
+// Domain 10: oracle (LLM providers, failover routes, models.dev catalog & probe)
+// ---------------------------------------------------------------------------
+/// Fetch configured LLM providers and logical failover routes (`oracle.provider.list` + `oracle.route.list`).
+pub const CMD_ORACLE_SNAPSHOT: &str = "homie_oracle_snapshot";
+/// Create or hot-update an LLM provider and encrypted vault API key (`oracle.provider.put`).
+pub const CMD_ORACLE_PUT_PROVIDER: &str = "homie_oracle_put_provider";
+/// Delete or tombstone a provider (`oracle.provider.delete`).
+pub const CMD_ORACLE_DELETE_PROVIDER: &str = "homie_oracle_delete_provider";
+/// Reset runtime provider overrides back to bootstrap baseline (`oracle.provider.reset`).
+pub const CMD_ORACLE_RESET_PROVIDER: &str = "homie_oracle_reset_provider";
+/// Create or hot-update a logical failover route alias (`oracle.route.put`).
+pub const CMD_ORACLE_PUT_ROUTE: &str = "homie_oracle_put_route";
+/// Delete or tombstone a logical failover route alias (`oracle.route.delete`).
+pub const CMD_ORACLE_DELETE_ROUTE: &str = "homie_oracle_delete_route";
+/// Query known providers and models from the live `models.dev` catalog (`oracle.catalog.*`).
+pub const CMD_ORACLE_CATALOG: &str = "homie_oracle_catalog";
+/// Run a live connectivity probe against a saved route or unsaved draft provider (`oracle.probe`).
+pub const CMD_ORACLE_PROBE: &str = "homie_oracle_probe";
+
+// ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
 // Tauri v2 EventName permits only `[A-Za-z0-9:/_-]` (never `.`), so every
 // canonical channel uses `homie://<domain>/<fact>`.
@@ -160,6 +194,10 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("BOT_CLOSE", CMD_BOT_CLOSE),
     ("EXTENSION_SNAPSHOT", CMD_EXTENSION_SNAPSHOT),
     ("EXTENSION_REFRESH", CMD_EXTENSION_REFRESH),
+    ("EXTENSION_GET", CMD_EXTENSION_GET),
+    ("EXTENSION_TOGGLE", CMD_EXTENSION_TOGGLE),
+    ("EXTENSION_RELOAD", CMD_EXTENSION_RELOAD),
+    ("EXTENSION_REMOVE", CMD_EXTENSION_REMOVE),
     ("EXTENSION_CONFIG_GET", CMD_EXTENSION_CONFIG_GET),
     ("EXTENSION_CONFIG_PATCH", CMD_EXTENSION_CONFIG_PATCH),
     ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
@@ -181,6 +219,15 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
+    ("TELEMETRY_OVERVIEW", CMD_TELEMETRY_OVERVIEW),
+    ("ORACLE_SNAPSHOT", CMD_ORACLE_SNAPSHOT),
+    ("ORACLE_PUT_PROVIDER", CMD_ORACLE_PUT_PROVIDER),
+    ("ORACLE_DELETE_PROVIDER", CMD_ORACLE_DELETE_PROVIDER),
+    ("ORACLE_RESET_PROVIDER", CMD_ORACLE_RESET_PROVIDER),
+    ("ORACLE_PUT_ROUTE", CMD_ORACLE_PUT_ROUTE),
+    ("ORACLE_DELETE_ROUTE", CMD_ORACLE_DELETE_ROUTE),
+    ("ORACLE_CATALOG", CMD_ORACLE_CATALOG),
+    ("ORACLE_PROBE", CMD_ORACLE_PROBE),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.

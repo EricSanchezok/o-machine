@@ -20,7 +20,7 @@ export function SurfaceRow({ lifted = false, className, ...props }: SurfaceRowPr
 }
 
 export interface EmptyStateProps {
-  icon: ReactNode;
+  icon?: ReactNode;
   label: string;
   action?: ReactNode;
   className?: string;
@@ -35,7 +35,7 @@ export function EmptyState({ icon, label, action, className }: EmptyStateProps) 
         className,
       )}
     >
-      <div className="text-muted opacity-55">{icon}</div>
+      {icon ? <div className="text-muted opacity-55">{icon}</div> : null}
       <p className="text-sm text-muted">{label}</p>
       {action ? <div className="pt-1">{action}</div> : null}
     </div>

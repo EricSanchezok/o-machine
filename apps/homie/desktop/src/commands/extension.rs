@@ -7,7 +7,7 @@
 
 use o_machine_homie_core::contract::{
     ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
-    ExtensionSignalEmitInput, ExtensionsSnapshot,
+    ExtensionSignalEmitInput, ExtensionToggleInput, ExtensionsSnapshot,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -30,6 +30,58 @@ pub async fn homie_extension_refresh(
     state
         .runtime()
         .refresh_extensions()
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Inspects full manifest, permissions, contracts, and stderr tail (`ext.get`).
+#[tauri::command]
+pub async fn homie_extension_get(
+    state: State<'_, HomieAppState>,
+    id: String,
+) -> Result<String, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_get(&id)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Enables or disables a host-supervised extension (`ext.enable` / `ext.disable`).
+#[tauri::command]
+pub async fn homie_extension_toggle(
+    state: State<'_, HomieAppState>,
+    input: ExtensionToggleInput,
+) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_toggle(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Restarts an enabled host-supervised extension (`ext.reload`).
+#[tauri::command]
+pub async fn homie_extension_reload(
+    state: State<'_, HomieAppState>,
+    id: String,
+) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_reload(&id)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Uninstalls a host-supervised extension (`ext.remove`).
+#[tauri::command]
+pub async fn homie_extension_remove(
+    state: State<'_, HomieAppState>,
+    id: String,
+) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_remove(&id)
         .await
         .map_err(|err| map_err(&err))
 }

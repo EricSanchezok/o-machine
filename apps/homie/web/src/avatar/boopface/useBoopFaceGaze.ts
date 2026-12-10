@@ -3,11 +3,11 @@ import type { BoopFaceBridgeHandle } from '@/avatar/boopface/useBoopFaceBridge';
 import type { AvatarGaze, PetDockState } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 
-// Optimal synthetic pointer radii for `size = 160px` (`near = 408px` in `boopface-core.js`):
-// keeps `influence >= 0.64` across the entire desktop (even corners) while achieving ~97% of
-// BoopFace's full eye reach (`48 × 34`) without distance falloff pulling eyes back toward center.
-const GAZE_SYNTHETIC_RADIUS_X = 148;
-const GAZE_SYNTHETIC_RADIUS_Y = 114;
+// Reference synthetic pointer radii calibrated at `160px` (`near = 408px` in `boopface-core.js`)
+// and scaled linearly by `avatarSize / 160` so 3D eye-turn reach stays ~97% across `72..160px`.
+const GAZE_SYNTHETIC_REF_SIZE = 160;
+const GAZE_SYNTHETIC_RADIUS_X_REF = 148;
+const GAZE_SYNTHETIC_RADIUS_Y_REF = 114;
 // Refresh synthetic gaze well inside BoopFace's 900ms `pointerFresh` window so steady holds or
 // motion outside `GAZE_RADIUS_PT` never snap eyes back to center.
 const GAZE_KEEPALIVE_MS = 380;
@@ -19,6 +19,7 @@ function dispatchSyntheticPointerMove(clientX: number, clientY: number): void {
 
 export interface UseBoopFaceGazeOptions {
   bridge: BoopFaceBridgeHandle;
+  avatarSize: number;
   dock: PetDockState;
   dnd: boolean;
   sleepy: boolean;
@@ -35,6 +36,7 @@ export interface UseBoopFaceGazeOptions {
  */
 export function useBoopFaceGaze({
   bridge,
+  avatarSize,
   dock,
   dnd,
   sleepy,
@@ -50,8 +52,8 @@ export function useBoopFaceGaze({
     dy: 0,
   });
 
-  const envRef = useRef({ dock, dnd, sleepy, pressActive });
-  envRef.current = { dock, dnd, sleepy, pressActive };
+  const envRef = useRef({ avatarSize, dock, dnd, sleepy, pressActive });
+  envRef.current = { avatarSize, dock, dnd, sleepy, pressActive };
 
   // Apply one remote gaze + posture snapshot imperatively without touching React state.
   const applyRemoteGazeRef = useRef<
@@ -108,9 +110,10 @@ export function useBoopFaceGaze({
 
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+    const scale = envRef.current.avatarSize / GAZE_SYNTHETIC_REF_SIZE;
     dispatchSyntheticPointerMove(
-      rect.left + rect.width * 0.5 + dx * GAZE_SYNTHETIC_RADIUS_X,
-      rect.top + rect.height * 0.5 + dy * GAZE_SYNTHETIC_RADIUS_Y,
+      rect.left + rect.width * 0.5 + dx * GAZE_SYNTHETIC_RADIUS_X_REF * scale,
+      rect.top + rect.height * 0.5 + dy * GAZE_SYNTHETIC_RADIUS_Y_REF * scale,
     );
   };
 
@@ -185,9 +188,10 @@ export function useBoopFaceGaze({
       if (!target.active) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      const scale = envRef.current.avatarSize / GAZE_SYNTHETIC_REF_SIZE;
       dispatchSyntheticPointerMove(
-        rect.left + rect.width * 0.5 + target.dx * GAZE_SYNTHETIC_RADIUS_X,
-        rect.top + rect.height * 0.5 + target.dy * GAZE_SYNTHETIC_RADIUS_Y,
+        rect.left + rect.width * 0.5 + target.dx * GAZE_SYNTHETIC_RADIUS_X_REF * scale,
+        rect.top + rect.height * 0.5 + target.dy * GAZE_SYNTHETIC_RADIUS_Y_REF * scale,
       );
     }, GAZE_KEEPALIVE_MS);
 

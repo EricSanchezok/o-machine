@@ -11,10 +11,20 @@ export {
   CommandMenu,
   type CommandMenuProps,
 } from '@/design/primitives/CommandMenu';
+export { Dialog, type DialogProps } from '@/design/primitives/Dialog';
 export { IconButton, type IconButtonProps } from '@/design/primitives/IconButton';
 export { Input, type InputProps } from '@/design/primitives/Input';
 export { Popover, type PopoverProps } from '@/design/primitives/Popover';
 export { ScrollArea, type ScrollAreaProps } from '@/design/primitives/ScrollArea';
+export {
+  SectionGroup,
+  type SectionGroupProps,
+  SettingRow,
+  type SettingRowProps,
+} from '@/design/primitives/SectionGroup';
+export { Select, type SelectOption, type SelectProps } from '@/design/primitives/Select';
+export { Skeleton, type SkeletonProps } from '@/design/primitives/Skeleton';
 export { Slider, type SliderProps } from '@/design/primitives/Slider';
 export { Switch, type SwitchProps } from '@/design/primitives/Switch';
+export { SegmentedTabs, type SegmentedTabsProps, type TabOption } from '@/design/primitives/Tabs';
 export { HomieToaster } from '@/design/primitives/Toaster';

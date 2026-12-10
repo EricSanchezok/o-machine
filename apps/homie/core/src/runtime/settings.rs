@@ -5,7 +5,10 @@
 //! Domain 7 (`settings`) runtime operations: validated desktop preference updates and atomic
 //! persistence into `settings.toml`.
 
-use crate::contract::{AvatarCueKind, HomieEvent, SettingsPatchInput, SettingsSnapshot};
+use crate::contract::{
+    AvatarCueKind, HomieEvent, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, SettingsPatchInput,
+    SettingsSnapshot,
+};
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
 use crate::store::{PersistedSettings, SETTINGS_SCHEMA_VERSION};
@@ -15,6 +18,16 @@ impl HomieRuntime {
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
         let data_dir = self.shared.store.layout().root_dir().display().to_string();
         self.shared.read_state().settings_snapshot(data_dir)
+    }
+
+    /// Returns the active clamped companion body size in logical CSS pixels (`72..=160`).
+    #[inline]
+    pub fn avatar_size(&self) -> u16 {
+        self.shared
+            .read_state()
+            .preferences
+            .avatar_size
+            .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE)
     }
 
     /// Applies and atomically persists partial desktop preference updates into `settings.toml`.
@@ -41,6 +54,9 @@ impl HomieRuntime {
             }
             if let Some(roundness) = patch.avatar_roundness {
                 guard.preferences.avatar_roundness = roundness.min(100);
+            }
+            if let Some(size) = patch.avatar_size {
+                guard.preferences.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
             }
             if let Some(ref shortcut) = patch.wake_shortcut
                 && !shortcut.trim().is_empty()

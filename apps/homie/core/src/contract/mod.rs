@@ -14,7 +14,9 @@ pub mod chat;
 pub mod extension;
 pub mod ipc;
 pub mod machine;
+pub mod oracle;
 pub mod settings;
+pub mod telemetry;
 pub mod window;
 pub mod workspace;
 
@@ -35,17 +37,21 @@ pub use chat::{
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
     ExtensionControlCallOutput, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
-    ExtensionSignalEmitInput, ExtensionSignalEvent, ExtensionsSnapshot, SignalDescriptor,
+    ExtensionSignalEmitInput, ExtensionSignalEvent, ExtensionToggleInput, ExtensionsSnapshot,
+    SignalDescriptor,
 };
 pub use ipc::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, CMD_AVATAR_DISMISS_BUBBLE, CMD_AVATAR_INTERACT,
     CMD_AVATAR_SNAPSHOT, CMD_BOT_CLOSE, CMD_BOT_SNAPSHOT, CMD_BOT_STOP, CMD_BOT_TALK,
     CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY, CMD_CHAT_SEARCH, CMD_CHAT_SEND, CMD_CHAT_SNAPSHOT,
     CMD_EXTENSION_CONFIG_GET, CMD_EXTENSION_CONFIG_PATCH, CMD_EXTENSION_CONFIG_TEST,
-    CMD_EXTENSION_CONTROL_CALL, CMD_EXTENSION_REFRESH, CMD_EXTENSION_SIGNAL_EMIT,
-    CMD_EXTENSION_SNAPSHOT, CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT,
-    CMD_MACHINE_REMOVE, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_SETTINGS_PATCH,
-    CMD_SETTINGS_SNAPSHOT, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_PANEL_STATE,
+    CMD_EXTENSION_CONTROL_CALL, CMD_EXTENSION_GET, CMD_EXTENSION_REFRESH, CMD_EXTENSION_RELOAD,
+    CMD_EXTENSION_REMOVE, CMD_EXTENSION_SIGNAL_EMIT, CMD_EXTENSION_SNAPSHOT, CMD_EXTENSION_TOGGLE,
+    CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT, CMD_MACHINE_REMOVE,
+    CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_ORACLE_CATALOG, CMD_ORACLE_DELETE_PROVIDER,
+    CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER, CMD_ORACLE_PUT_ROUTE,
+    CMD_ORACLE_RESET_PROVIDER, CMD_ORACLE_SNAPSHOT, CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT,
+    CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_PANEL_STATE,
     CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET,
     CMD_WINDOW_TOGGLE_PET_DOCK, CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE,
     CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_CHANGED,
@@ -56,7 +62,20 @@ pub use ipc::{
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
 };
-pub use settings::{HomiePreferences, SettingsPatchInput, SettingsSnapshot, ThemeMode};
+pub use oracle::{
+    OracleCatalogModel, OracleCatalogProvider, OracleCatalogQueryInput, OracleCatalogSnapshot,
+    OracleOrigin, OracleProbeInput, OracleProbeReport, OracleProviderItem, OracleProviderPutInput,
+    OracleRouteItem, OracleRoutePutInput, OracleRouteTarget, OracleSnapshot, OracleWireProtocol,
+};
+pub use settings::{
+    DEFAULT_AVATAR_ROUNDNESS, DEFAULT_AVATAR_SIZE, DEFAULT_AVATAR_SKIN, DEFAULT_PANEL_SKIN,
+    HomiePreferences, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, SettingsPatchInput, SettingsSnapshot,
+    ThemeMode,
+};
+pub use telemetry::{
+    TelemetryOverview, TelemetryOverviewInput, TelemetrySeriesPoint, TelemetryStatusGauges,
+    TelemetryUsageItem, TelemetryUsageTotals, TelemetryWindow,
+};
 pub use window::{PanelWindowState, PetDragFeedback, WindowDragOutcome};
 pub use workspace::{LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput};
 
@@ -186,6 +205,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<ExtensionControlCallInput>(&mut out, cfg);
     push_decl::<ExtensionControlCallOutput>(&mut out, cfg);
     push_decl::<ExtensionConfigPatchInput>(&mut out, cfg);
+    push_decl::<ExtensionToggleInput>(&mut out, cfg);
     push_decl::<ExtensionSignalEmitInput>(&mut out, cfg);
 
     // Domain 5: workspace
@@ -217,6 +237,31 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<WindowDragOutcome>(&mut out, cfg);
     push_decl::<PetDragFeedback>(&mut out, cfg);
     push_decl::<PanelWindowState>(&mut out, cfg);
+
+    // Domain 9: telemetry
+    push_decl::<TelemetryWindow>(&mut out, cfg);
+    push_decl::<TelemetryOverviewInput>(&mut out, cfg);
+    push_decl::<TelemetryStatusGauges>(&mut out, cfg);
+    push_decl::<TelemetryUsageTotals>(&mut out, cfg);
+    push_decl::<TelemetryUsageItem>(&mut out, cfg);
+    push_decl::<TelemetrySeriesPoint>(&mut out, cfg);
+    push_decl::<TelemetryOverview>(&mut out, cfg);
+
+    // Domain 10: oracle
+    push_decl::<OracleWireProtocol>(&mut out, cfg);
+    push_decl::<OracleOrigin>(&mut out, cfg);
+    push_decl::<OracleProviderItem>(&mut out, cfg);
+    push_decl::<OracleRouteTarget>(&mut out, cfg);
+    push_decl::<OracleRouteItem>(&mut out, cfg);
+    push_decl::<OracleSnapshot>(&mut out, cfg);
+    push_decl::<OracleProviderPutInput>(&mut out, cfg);
+    push_decl::<OracleRoutePutInput>(&mut out, cfg);
+    push_decl::<OracleCatalogQueryInput>(&mut out, cfg);
+    push_decl::<OracleCatalogProvider>(&mut out, cfg);
+    push_decl::<OracleCatalogModel>(&mut out, cfg);
+    push_decl::<OracleCatalogSnapshot>(&mut out, cfg);
+    push_decl::<OracleProbeInput>(&mut out, cfg);
+    push_decl::<OracleProbeReport>(&mut out, cfg);
 
     out
 }

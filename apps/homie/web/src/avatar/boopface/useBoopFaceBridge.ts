@@ -5,7 +5,9 @@ import { ensureBoopFaceSkinsLoaded, resolveBoopFaceSkin } from '@/avatar/boopfac
 import type { AvatarInteraction } from '@/bridge/generated';
 import { bindPrimaryPointerSession, type PrimaryPointerSessionHandle } from '@/design/pointer';
 
-const BOOPFACE_SIZE_PX = 160;
+const DEFAULT_BOOPFACE_SIZE_PX = 108;
+const MIN_BOOPFACE_SIZE_PX = 72;
+const MAX_BOOPFACE_SIZE_PX = 160;
 const CHORD_HIT_PADDING_PX = 18;
 
 /**
@@ -34,7 +36,7 @@ export function isBoopFaceAntennaHit(
     if (ar.width > 0 && ar.height > 0) {
       const cx = ar.left + ar.width * 0.5;
       const cy = ar.top + ar.height * 0.5;
-      const hitRadius = Math.max(18, Math.max(ar.width, ar.height) * 0.65);
+      const hitRadius = Math.max(14, Math.max(ar.width, ar.height) * 0.65);
       if (Math.hypot(clientX - cx, clientY - cy) <= hitRadius) {
         return true;
       }
@@ -62,6 +64,7 @@ export interface UseBoopFaceBridgeOptions {
   panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
+  avatarSize: number;
   dnd: boolean;
   pressActive: boolean;
   lifting: boolean;
@@ -77,6 +80,7 @@ export function useBoopFaceBridge({
   panelSkin,
   avatarSkin,
   avatarRoundness,
+  avatarSize,
   dnd,
   pressActive,
   lifting,
@@ -104,7 +108,7 @@ export function useBoopFaceBridge({
     if (!host) return;
 
     const el = document.createElement('boop-face') as BoopFace;
-    el.setAttribute('size', String(BOOPFACE_SIZE_PX));
+    el.setAttribute('size', String(DEFAULT_BOOPFACE_SIZE_PX));
     el.setAttribute('view', '3d');
     el.setAttribute('auto-sleep', '0');
     // Keep sleep/wake strictly under Homie's semantic DND state machine (`useBoopFaceStateMachine`)
@@ -289,6 +293,18 @@ export function useBoopFaceBridge({
       cancelled = true;
     };
   }, [avatarSkin, panelSkin]);
+
+  // Sync companion size (`72..160px`) live — `boopface-3d.js` scales smoothly at 60fps during
+  // slider drags and debounces its crisp Retina 3D rebuild 150ms after release.
+  useEffect(() => {
+    const el = avatarRef.current;
+    if (!el) return;
+    const clamped = Math.max(
+      MIN_BOOPFACE_SIZE_PX,
+      Math.min(MAX_BOOPFACE_SIZE_PX, Math.round(avatarSize)),
+    );
+    el.setAttribute('size', String(clamped));
+  }, [avatarSize]);
 
   // Sync head roundness (`0..100`) and wake paused sleep frames if needed.
   useEffect(() => {

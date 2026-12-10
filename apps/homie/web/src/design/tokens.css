@@ -38,11 +38,20 @@
   color-scheme: light;
 
   --surface-canvas: rgba(251, 249, 245, 0.88);
+  --surface-sidebar: rgba(244, 239, 231, 0.76);
+  --surface-content: rgba(253, 251, 248, 0.62);
   --surface-floating: rgba(255, 255, 255, 0.94);
   --surface-elevated: rgba(255, 255, 255, 0.86);
   --surface-wash: rgba(38, 30, 22, 0.048);
   --surface-wash-hover: rgba(38, 30, 22, 0.088);
   --surface-scrim: rgba(26, 20, 14, 0.22);
+  --border-hairline: rgba(56, 38, 22, 0.085);
+
+  --chart-1: #c96c3a;
+  --chart-2: #2f926b;
+  --chart-3: #d18d2b;
+  --chart-4: #6a7aa6;
+  --chart-5: #a5648c;
 
   --ink-primary: #1e1914;
   --ink-secondary: #5d5348;
@@ -98,11 +107,20 @@
   color-scheme: dark;
 
   --surface-canvas: rgba(24, 22, 20, 0.86);
+  --surface-sidebar: rgba(20, 18, 16, 0.72);
+  --surface-content: rgba(30, 27, 24, 0.56);
   --surface-floating: rgba(44, 40, 36, 0.95);
   --surface-elevated: rgba(36, 33, 29, 0.84);
   --surface-wash: rgba(255, 244, 228, 0.06);
   --surface-wash-hover: rgba(255, 244, 228, 0.11);
   --surface-scrim: rgba(0, 0, 0, 0.42);
+  --border-hairline: rgba(255, 240, 220, 0.09);
+
+  --chart-1: #e59362;
+  --chart-2: #46c48c;
+  --chart-3: #f0b14b;
+  --chart-4: #8ea1d4;
+  --chart-5: #d28bb5;
 
   --ink-primary: #f4eee5;
   --ink-secondary: #b4a99b;
@@ -158,11 +176,20 @@
     color-scheme: dark;
 
     --surface-canvas: rgba(24, 22, 20, 0.86);
+    --surface-sidebar: rgba(20, 18, 16, 0.72);
+    --surface-content: rgba(30, 27, 24, 0.56);
     --surface-floating: rgba(44, 40, 36, 0.95);
     --surface-elevated: rgba(36, 33, 29, 0.84);
     --surface-wash: rgba(255, 244, 228, 0.06);
     --surface-wash-hover: rgba(255, 244, 228, 0.11);
     --surface-scrim: rgba(0, 0, 0, 0.42);
+    --border-hairline: rgba(255, 240, 220, 0.09);
+
+    --chart-1: #e59362;
+    --chart-2: #46c48c;
+    --chart-3: #f0b14b;
+    --chart-4: #8ea1d4;
+    --chart-5: #d28bb5;
 
     --ink-primary: #f4eee5;
     --ink-secondary: #b4a99b;
@@ -220,11 +247,20 @@
   color-scheme: light;
 
   --surface-canvas: rgba(247, 250, 254, 0.82);
+  --surface-sidebar: rgba(238, 244, 253, 0.74);
+  --surface-content: rgba(251, 253, 255, 0.62);
   --surface-floating: rgba(255, 255, 255, 0.94);
   --surface-elevated: rgba(255, 255, 255, 0.84);
   --surface-wash: rgba(15, 23, 42, 0.048);
   --surface-wash-hover: rgba(15, 23, 42, 0.088);
   --surface-scrim: rgba(15, 23, 42, 0.2);
+  --border-hairline: rgba(15, 28, 60, 0.085);
+
+  --chart-1: #5258e8;
+  --chart-2: #0a9668;
+  --chart-3: #0284c7;
+  --chart-4: #d97706;
+  --chart-5: #9333ea;
 
   --ink-primary: #0f172a;
   --ink-secondary: #475569;
@@ -279,11 +315,20 @@
   color-scheme: dark;
 
   --surface-canvas: rgba(19, 23, 32, 0.84);
+  --surface-sidebar: rgba(15, 19, 28, 0.76);
+  --surface-content: rgba(24, 30, 42, 0.56);
   --surface-floating: rgba(35, 42, 57, 0.95);
   --surface-elevated: rgba(29, 35, 48, 0.84);
   --surface-wash: rgba(255, 255, 255, 0.06);
   --surface-wash-hover: rgba(255, 255, 255, 0.11);
   --surface-scrim: rgba(0, 0, 0, 0.44);
+  --border-hairline: rgba(210, 226, 255, 0.1);
+
+  --chart-1: #8a94ff;
+  --chart-2: #34d399;
+  --chart-3: #38bdf8;
+  --chart-4: #fbbf24;
+  --chart-5: #c084fc;
 
   --ink-primary: #f1f5fb;
   --ink-secondary: #9ba8be;
@@ -338,11 +383,20 @@
     color-scheme: dark;
 
     --surface-canvas: rgba(19, 23, 32, 0.84);
+    --surface-sidebar: rgba(15, 19, 28, 0.76);
+    --surface-content: rgba(24, 30, 42, 0.56);
     --surface-floating: rgba(35, 42, 57, 0.95);
     --surface-elevated: rgba(29, 35, 48, 0.84);
     --surface-wash: rgba(255, 255, 255, 0.06);
     --surface-wash-hover: rgba(255, 255, 255, 0.11);
     --surface-scrim: rgba(0, 0, 0, 0.44);
+    --border-hairline: rgba(210, 226, 255, 0.1);
+
+    --chart-1: #8a94ff;
+    --chart-2: #34d399;
+    --chart-3: #38bdf8;
+    --chart-4: #fbbf24;
+    --chart-5: #c084fc;
 
     --ink-primary: #f1f5fb;
     --ink-secondary: #9ba8be;
@@ -394,12 +448,21 @@
 
 @theme inline {
   --color-canvas: var(--surface-canvas);
+  --color-sidebar: var(--surface-sidebar);
+  --color-content: var(--surface-content);
   --color-floating: var(--surface-floating);
   --color-elevated: var(--surface-elevated);
   --color-wash: var(--surface-wash);
   --color-wash-hover: var(--surface-wash-hover);
   --color-scrim: var(--surface-scrim);
   --color-thumb: var(--surface-thumb);
+  --color-hairline: var(--border-hairline);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
 
   --color-primary: var(--ink-primary);
   --color-secondary: var(--ink-secondary);

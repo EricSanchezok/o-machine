@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symmetrical 8-domain Tauri IPC command wrappers forwarding thinly to
+//! Symmetrical 10-domain Tauri IPC command wrappers forwarding thinly to
 //! [`o_machine_homie_core::HomieRuntime`].
 
 pub mod avatar;
@@ -10,7 +10,9 @@ pub mod bot;
 pub mod chat;
 pub mod extension;
 pub mod machine;
+pub mod oracle;
 pub mod settings;
+pub mod telemetry;
 pub mod window;
 pub mod workspace;
 
@@ -45,6 +47,10 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         // Domain 4: extension
         extension::homie_extension_snapshot,
         extension::homie_extension_refresh,
+        extension::homie_extension_get,
+        extension::homie_extension_toggle,
+        extension::homie_extension_reload,
+        extension::homie_extension_remove,
         extension::homie_extension_config_get,
         extension::homie_extension_config_patch,
         extension::homie_extension_config_test,
@@ -70,5 +76,16 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         window::homie_window_show_pet_menu,
         window::homie_window_track_drag,
         window::homie_window_stop_drag,
+        // Domain 9: telemetry
+        telemetry::homie_telemetry_overview,
+        // Domain 10: oracle
+        oracle::homie_oracle_snapshot,
+        oracle::homie_oracle_put_provider,
+        oracle::homie_oracle_delete_provider,
+        oracle::homie_oracle_reset_provider,
+        oracle::homie_oracle_put_route,
+        oracle::homie_oracle_delete_route,
+        oracle::homie_oracle_catalog,
+        oracle::homie_oracle_probe,
     ]
 }

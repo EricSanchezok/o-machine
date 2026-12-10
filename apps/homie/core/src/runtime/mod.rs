@@ -11,9 +11,11 @@ pub mod bot;
 pub mod chat;
 pub mod extension;
 mod machine;
+mod oracle;
 pub mod reducer;
 pub mod session;
 mod settings;
+mod telemetry;
 pub mod workspace;
 
 use std::path::PathBuf;

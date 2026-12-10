@@ -1,29 +1,73 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, MotionConfig, motion, useAnimationControls } from 'motion/react';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { homieBridge } from '@/bridge/client';
 import { type PanelTabId, useHomieStore } from '@/bridge/store';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY, VIEW_VARIANTS } from '@/design/motion';
-import { type CommandItemSpec, CommandMenu, HomieToaster } from '@/design/primitives';
+import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/design/primitives';
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
 import { ChatView } from '@/features/chat/ChatView';
-import { ExtensionsView } from '@/features/extensions/ExtensionsView';
 import { SettingsView } from '@/features/settings/SettingsView';
 import { AmbientAura } from '@/surfaces/panel/AmbientAura';
 import { PANEL_NAV_ITEMS } from '@/surfaces/panel/navigation';
-import { PanelHeader } from '@/surfaces/panel/PanelHeader';
+import { PanelSidebar } from '@/surfaces/panel/PanelSidebar';
+import { PanelTopBar } from '@/surfaces/panel/PanelTopBar';
+
+const OverviewView = lazy(() => import('@/features/overview/OverviewView'));
+const ModelsView = lazy(() => import('@/features/models/ModelsView'));
+const ExtensionsHubView = lazy(() => import('@/features/extensions/ExtensionsHubView'));
+const ExtensionViewHost = lazy(() => import('@/features/extensions/views/ExtensionViewHost'));
+
+const SIDEBAR_AUTO_COLLAPSE_PX = 680;
+
+function LazyViewFallback() {
+  return (
+    <div className="mx-auto max-w-4xl space-y-4 p-6">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <Skeleton className="h-24 rounded-lg" />
+        <Skeleton className="h-24 rounded-lg" />
+        <Skeleton className="h-24 rounded-lg" />
+        <Skeleton className="h-24 rounded-lg" />
+      </div>
+      <Skeleton className="h-56 rounded-lg" />
+    </div>
+  );
+}
 
 function renderTabView(tab: PanelTabId) {
+  if (tab.startsWith('ext:')) {
+    return (
+      <Suspense fallback={<LazyViewFallback />}>
+        <ExtensionViewHost slotId={tab.slice(4)} />
+      </Suspense>
+    );
+  }
   switch (tab) {
     case 'chat':
       return <ChatView />;
     case 'bots':
       return <BotsView />;
+    case 'overview':
+      return (
+        <Suspense fallback={<LazyViewFallback />}>
+          <OverviewView />
+        </Suspense>
+      );
     case 'extensions':
-      return <ExtensionsView />;
+      return (
+        <Suspense fallback={<LazyViewFallback />}>
+          <ExtensionsHubView />
+        </Suspense>
+      );
+    case 'models':
+      return (
+        <Suspense fallback={<LazyViewFallback />}>
+          <ModelsView />
+        </Suspense>
+      );
     case 'settings':
       return <SettingsView />;
   }
@@ -42,9 +86,23 @@ export function PanelSurface() {
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
 
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < SIDEBAR_AUTO_COLLAPSE_PX : false,
+  );
+  const userToggledSidebarRef = useRef(false);
+
   const surfaceControls = useAnimationControls();
   const hideTimerRef = useRef<number | null>(null);
   const prevPanelOpenRef = useRef(false);
+
+  useEffect(() => {
+    function handleResize() {
+      if (userToggledSidebarRef.current) return;
+      setSidebarCollapsed(window.innerWidth < SIDEBAR_AUTO_COLLAPSE_PX);
+    }
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
   const clearPendingHide = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -62,8 +120,6 @@ export function PanelSurface() {
       surfaceControls.set({ opacity: 1, y: 0, scale: 1 });
       return;
     }
-    // Keep content immediately legible on Frame 0 (never blank-flash to opacity 0) while giving
-    // a crisp, native sheet-like lift as Panel opens.
     surfaceControls.set({ opacity: 0.9, y: 7, scale: 0.988 });
     void surfaceControls.start({
       opacity: 1,
@@ -91,7 +147,6 @@ export function PanelSurface() {
     hideTimerRef.current = window.setTimeout(() => {
       hideTimerRef.current = null;
       void homieBridge.hidePanel().finally(() => {
-        // Restore full opacity while hidden so the next OS window reveal is never blank.
         surfaceControls.set({ opacity: 1, y: 0, scale: 1 });
       });
     }, 120);
@@ -130,8 +185,6 @@ export function PanelSurface() {
   useEffect(() => {
     let escapeBlockedByOverlay = false;
 
-    // Capture phase runs BEFORE Base UI popovers/dialogs dismiss on Escape, so we know whether an
-    // active overlay consumed this keystroke instead of hiding the whole Panel window.
     function handleKeyDownCapture(ev: KeyboardEvent) {
       if (ev.key !== 'Escape') return;
       escapeBlockedByOverlay =
@@ -148,7 +201,13 @@ export function PanelSurface() {
         setCommandOpen(!useHomieStore.getState().commandOpen);
         return;
       }
-      if (mod && ['1', '2', '3', '4'].includes(ev.key)) {
+      if (mod && ev.key.toLowerCase() === 'b') {
+        ev.preventDefault();
+        userToggledSidebarRef.current = true;
+        setSidebarCollapsed((v) => !v);
+        return;
+      }
+      if (mod && ['1', '2', '3', '4', '5', '6'].includes(ev.key)) {
         ev.preventDefault();
         const idx = Number(ev.key) - 1;
         const target = PANEL_NAV_ITEMS[idx];
@@ -228,30 +287,59 @@ export function PanelSurface() {
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <Tooltip.Provider delay={260}>
-          <div className="homie-panel-shell relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
+          <div className="homie-panel-shell relative flex h-full w-full overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
             <motion.div
               initial={{ opacity: 1, y: 0, scale: 1 }}
               animate={surfaceControls}
-              className="relative flex h-full w-full flex-col overflow-hidden"
+              className="relative flex h-full w-full overflow-hidden"
             >
               <AmbientAura />
-              <PanelHeader />
 
-              <main className="relative z-10 min-h-0 flex-1 overflow-hidden">
-                <AnimatePresence mode="popLayout" initial={false}>
+              <AnimatePresence initial={false}>
+                {!sidebarCollapsed ? (
                   <motion.div
-                    key={activeTab}
-                    variants={VIEW_VARIANTS}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
+                    key="sidebar"
+                    initial={{ width: 0, opacity: 0 }}
+                    animate={{ width: 212, opacity: 1 }}
+                    exit={{ width: 0, opacity: 0 }}
                     transition={SPRING_FLUID}
-                    className="h-full w-full"
+                    className="h-full shrink-0 overflow-hidden"
                   >
-                    {renderTabView(activeTab)}
+                    <PanelSidebar
+                      onCollapse={() => {
+                        userToggledSidebarRef.current = true;
+                        setSidebarCollapsed(true);
+                      }}
+                    />
                   </motion.div>
-                </AnimatePresence>
-              </main>
+                ) : null}
+              </AnimatePresence>
+
+              <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden bg-content">
+                <PanelTopBar
+                  sidebarCollapsed={sidebarCollapsed}
+                  onExpandSidebar={() => {
+                    userToggledSidebarRef.current = true;
+                    setSidebarCollapsed(false);
+                  }}
+                />
+
+                <main className="relative min-h-0 flex-1 overflow-hidden">
+                  <AnimatePresence mode="popLayout" initial={false}>
+                    <motion.div
+                      key={activeTab}
+                      variants={VIEW_VARIANTS}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      transition={SPRING_FLUID}
+                      className="h-full w-full"
+                    >
+                      {renderTabView(activeTab)}
+                    </motion.div>
+                  </AnimatePresence>
+                </main>
+              </div>
             </motion.div>
 
             <CommandMenu open={commandOpen} onOpenChange={setCommandOpen} items={commandItems} />

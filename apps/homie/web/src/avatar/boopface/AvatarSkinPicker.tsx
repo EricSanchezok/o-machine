@@ -14,14 +14,18 @@ import { Popover } from '@/design/primitives/Popover';
 import { ScrollArea } from '@/design/primitives/ScrollArea';
 import { Slider } from '@/design/primitives/Slider';
 
-const ROUNDNESS_SYNC_THROTTLE_MS = 75;
+const SLIDER_SYNC_THROTTLE_MS = 75;
+const MIN_AVATAR_SIZE = 72;
+const MAX_AVATAR_SIZE = 160;
 
 export interface AvatarSkinPickerProps {
   panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
+  avatarSize: number;
   onChangeSkin: (skin: string) => void;
   onChangeRoundness: (roundness: number) => void;
+  onChangeSize: (size: number) => void;
 }
 
 function SkinSwatchDot({ skinId, panelSkin }: { skinId: string; panelSkin: string }) {
@@ -40,8 +44,78 @@ function SkinSwatchDot({ skinId, panelSkin }: { skinId: string; panelSkin: strin
   );
 }
 
+function useThrottledSlider(
+  externalValue: number,
+  onSync: (value: number) => void,
+): {
+  value: number;
+  onChange: (next: number) => void;
+  onCommit: (finalValue: number) => void;
+} {
+  const [local, setLocal] = useState<number>(externalValue);
+  const lastSentAtRef = useRef(0);
+  const lastSentValueRef = useRef(externalValue);
+  const pendingRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const onSyncRef = useRef(onSync);
+  onSyncRef.current = onSync;
+
+  useEffect(() => {
+    if (pendingRef.current !== null && externalValue !== pendingRef.current) {
+      return;
+    }
+    pendingRef.current = null;
+    lastSentValueRef.current = externalValue;
+    setLocal(externalValue);
+  }, [externalValue]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  function flush(val: number) {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (val === lastSentValueRef.current) return;
+    lastSentAtRef.current = performance.now();
+    lastSentValueRef.current = val;
+    pendingRef.current = val;
+    onSyncRef.current(val);
+  }
+
+  function onChange(next: number) {
+    setLocal(next);
+    const now = performance.now();
+    const elapsed = now - lastSentAtRef.current;
+    if (elapsed >= SLIDER_SYNC_THROTTLE_MS) {
+      flush(next);
+    } else {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        flush(next);
+      }, SLIDER_SYNC_THROTTLE_MS - elapsed);
+    }
+  }
+
+  function onCommit(finalValue: number) {
+    setLocal(finalValue);
+    flush(finalValue);
+  }
+
+  return { value: local, onChange, onCommit };
+}
+
 /**
- * Compact borderless skin & roundness selector for Homie's 3D BoopFace companion.
+ * Compact borderless skin, size & roundness selector for Homie's 3D BoopFace companion.
  * Lives inside `src/avatar/` so dynamic 188-skin material swatch previews remain cleanly
  * encapsulated inside the avatar visual sandbox.
  */
@@ -49,68 +123,15 @@ export function AvatarSkinPicker({
   panelSkin,
   avatarSkin,
   avatarRoundness,
+  avatarSize,
   onChangeSkin,
   onChangeRoundness,
+  onChangeSize,
 }: AvatarSkinPickerProps) {
   const [open, setOpen] = useState(false);
   const [activeSeriesId, setActiveSeriesId] = useState<string>('curated');
-  const [localRoundness, setLocalRoundness] = useState<number>(avatarRoundness);
-
-  const lastSentAtRef = useRef(0);
-  const lastSentValueRef = useRef(avatarRoundness);
-  const pendingRoundnessRef = useRef<number | null>(null);
-  const trailingTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (pendingRoundnessRef.current !== null && avatarRoundness !== pendingRoundnessRef.current) {
-      return;
-    }
-    pendingRoundnessRef.current = null;
-    lastSentValueRef.current = avatarRoundness;
-    setLocalRoundness(avatarRoundness);
-  }, [avatarRoundness]);
-
-  useEffect(() => {
-    return () => {
-      if (trailingTimerRef.current !== null) {
-        window.clearTimeout(trailingTimerRef.current);
-      }
-    };
-  }, []);
-
-  function flushRoundness(value: number) {
-    if (trailingTimerRef.current !== null) {
-      window.clearTimeout(trailingTimerRef.current);
-      trailingTimerRef.current = null;
-    }
-    if (value === lastSentValueRef.current) return;
-    lastSentAtRef.current = performance.now();
-    lastSentValueRef.current = value;
-    pendingRoundnessRef.current = value;
-    onChangeRoundness(value);
-  }
-
-  function handleRoundnessChange(next: number) {
-    setLocalRoundness(next);
-    const now = performance.now();
-    const elapsed = now - lastSentAtRef.current;
-    if (elapsed >= ROUNDNESS_SYNC_THROTTLE_MS) {
-      flushRoundness(next);
-    } else {
-      if (trailingTimerRef.current !== null) {
-        window.clearTimeout(trailingTimerRef.current);
-      }
-      trailingTimerRef.current = window.setTimeout(() => {
-        trailingTimerRef.current = null;
-        flushRoundness(next);
-      }, ROUNDNESS_SYNC_THROTTLE_MS - elapsed);
-    }
-  }
-
-  function handleRoundnessCommit(finalValue: number) {
-    setLocalRoundness(finalValue);
-    flushRoundness(finalValue);
-  }
+  const sizeSlider = useThrottledSlider(avatarSize, onChangeSize);
+  const roundnessSlider = useThrottledSlider(avatarRoundness, onChangeRoundness);
 
   function handleSeriesWheel(ev: WheelEvent<HTMLDivElement>) {
     const el = ev.currentTarget;
@@ -119,7 +140,6 @@ export function AvatarSkinPicker({
     }
   }
 
-  const displayedRoundness = localRoundness;
   const currentTitle = getAvatarSkinTitle(avatarSkin, panelSkin);
   const activeSeries = SKIN_SERIES.find((s) => s.id === activeSeriesId);
 
@@ -227,20 +247,38 @@ export function AvatarSkinPicker({
         </div>
       </ScrollArea>
 
-      {/* Head roundness tactile slider */}
-      <div className="flex items-center justify-between gap-2 pt-1">
-        <span className="shrink-0 text-2xs text-muted select-none">圆润度</span>
-        <Slider
-          label="桌宠圆润度"
-          min={0}
-          max={100}
-          value={displayedRoundness}
-          onChange={handleRoundnessChange}
-          onCommit={handleRoundnessCommit}
-        />
-        <span className="w-7 shrink-0 text-right font-mono text-2xs text-secondary tabular-nums select-none">
-          {displayedRoundness}
-        </span>
+      {/* Companion size & head roundness tactile sliders */}
+      <div className="space-y-2.5 pt-1">
+        <div className="flex items-center justify-between gap-2">
+          <span className="w-10 shrink-0 text-2xs text-muted select-none">尺寸</span>
+          <Slider
+            label="桌宠尺寸"
+            min={MIN_AVATAR_SIZE}
+            max={MAX_AVATAR_SIZE}
+            step={2}
+            value={sizeSlider.value}
+            onChange={sizeSlider.onChange}
+            onCommit={sizeSlider.onCommit}
+          />
+          <span className="w-8 shrink-0 text-right font-mono text-2xs text-secondary tabular-nums select-none">
+            {sizeSlider.value}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="w-10 shrink-0 text-2xs text-muted select-none">圆润度</span>
+          <Slider
+            label="桌宠圆润度"
+            min={0}
+            max={100}
+            value={roundnessSlider.value}
+            onChange={roundnessSlider.onChange}
+            onCommit={roundnessSlider.onCommit}
+          />
+          <span className="w-8 shrink-0 text-right font-mono text-2xs text-secondary tabular-nums select-none">
+            {roundnessSlider.value}
+          </span>
+        </div>
       </div>
     </Popover>
   );

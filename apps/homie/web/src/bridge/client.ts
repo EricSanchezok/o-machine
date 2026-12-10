@@ -15,16 +15,26 @@ import {
   type ExtensionControlCallOutput,
   type ExtensionSignalEmitInput,
   type ExtensionsSnapshot,
+  type ExtensionToggleInput,
   HOMIE_COMMANDS,
   HOMIE_EVENTS,
   type HomieEventName,
   type LocalWorkspaceState,
   type MachineSnapshot,
+  type OracleCatalogQueryInput,
+  type OracleCatalogSnapshot,
+  type OracleProbeInput,
+  type OracleProbeReport,
+  type OracleProviderPutInput,
+  type OracleRoutePutInput,
+  type OracleSnapshot,
   type PairMachineInput,
   type PanelWindowState,
   type SendMessageInput,
   type SettingsPatchInput,
   type SettingsSnapshot,
+  type TelemetryOverview,
+  type TelemetryOverviewInput,
   type WindowDragOutcome,
   type WorkspaceConfigureInput,
 } from '@/bridge/generated';
@@ -100,12 +110,44 @@ const DEFAULT_WORKSPACE: LocalWorkspaceState = {
   lastError: null,
 };
 
+const DEFAULT_TELEMETRY_OVERVIEW: TelemetryOverview = {
+  window: 'day',
+  status: {
+    foregroundContextTokens: 0,
+    foregroundContextLimit: 0,
+    foregroundBusy: false,
+    activeBots: 0,
+    activeExtensionSessions: 0,
+    inferCallsTotal: 0,
+    inferErrorsTotal: 0,
+    capabilityCallsTotal: 0,
+    platform: null,
+  },
+  summary: {
+    calls: 0,
+    inputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    costUsd: 0,
+  },
+  recentUsage: [],
+  series: [],
+};
+
+const DEFAULT_ORACLE: OracleSnapshot = {
+  providers: [],
+  routes: [],
+};
+
 let browserSettings: SettingsSnapshot = {
   preferences: {
     theme: 'system',
     panelSkin: DEFAULT_SKIN_ID,
     avatarSkin: 'auto',
     avatarRoundness: 50,
+    avatarSize: 108,
     wakeShortcut: 'Alt+Space',
     petAlwaysOnTop: true,
     dnd: false,
@@ -214,6 +256,26 @@ export const homieBridge = {
     return invoke<ExtensionsSnapshot>(HOMIE_COMMANDS.EXTENSION_REFRESH);
   },
 
+  async getExtensionDetail(id: string): Promise<string> {
+    if (!isTauriRuntime()) return '{}';
+    return invoke<string>(HOMIE_COMMANDS.EXTENSION_GET, { id });
+  },
+
+  async toggleExtension(input: ExtensionToggleInput): Promise<ExtensionsSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_EXTENSIONS;
+    return invoke<ExtensionsSnapshot>(HOMIE_COMMANDS.EXTENSION_TOGGLE, { input });
+  },
+
+  async reloadExtension(id: string): Promise<ExtensionsSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_EXTENSIONS;
+    return invoke<ExtensionsSnapshot>(HOMIE_COMMANDS.EXTENSION_RELOAD, { id });
+  },
+
+  async removeExtension(id: string): Promise<ExtensionsSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_EXTENSIONS;
+    return invoke<ExtensionsSnapshot>(HOMIE_COMMANDS.EXTENSION_REMOVE, { id });
+  },
+
   async getExtensionConfig(id: string): Promise<string> {
     if (!isTauriRuntime()) return '{}';
     return invoke<string>(HOMIE_COMMANDS.EXTENSION_CONFIG_GET, { id });
@@ -305,6 +367,7 @@ export const homieBridge = {
           ...(patch.panelSkin !== null ? { panelSkin: patch.panelSkin } : {}),
           ...(patch.avatarSkin !== null ? { avatarSkin: patch.avatarSkin } : {}),
           ...(patch.avatarRoundness !== null ? { avatarRoundness: patch.avatarRoundness } : {}),
+          ...(patch.avatarSize !== null ? { avatarSize: patch.avatarSize } : {}),
           ...(patch.wakeShortcut !== null ? { wakeShortcut: patch.wakeShortcut } : {}),
           ...(patch.petAlwaysOnTop !== null ? { petAlwaysOnTop: patch.petAlwaysOnTop } : {}),
           ...(patch.dnd !== null ? { dnd: patch.dnd } : {}),
@@ -371,6 +434,61 @@ export const homieBridge = {
   async stopWindowDrag(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_STOP_DRAG);
+  },
+
+  // Domain 9: telemetry
+  async getTelemetryOverview(input: TelemetryOverviewInput): Promise<TelemetryOverview> {
+    if (!isTauriRuntime()) {
+      return { ...DEFAULT_TELEMETRY_OVERVIEW, window: input.window };
+    }
+    return invoke<TelemetryOverview>(HOMIE_COMMANDS.TELEMETRY_OVERVIEW, { input });
+  },
+
+  // Domain 10: oracle
+  async getOracleSnapshot(): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_ORACLE;
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_SNAPSHOT);
+  },
+
+  async putOracleProvider(input: OracleProviderPutInput): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后保存模型供应商');
+    }
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_PUT_PROVIDER, { input });
+  },
+
+  async deleteOracleProvider(id: string): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_ORACLE;
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_DELETE_PROVIDER, { id });
+  },
+
+  async resetOracleProvider(id: string): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_ORACLE;
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_RESET_PROVIDER, { id });
+  },
+
+  async putOracleRoute(input: OracleRoutePutInput): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后保存模型路由');
+    }
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_PUT_ROUTE, { input });
+  },
+
+  async deleteOracleRoute(alias: string): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_ORACLE;
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_DELETE_ROUTE, { alias });
+  },
+
+  async queryOracleCatalog(input: OracleCatalogQueryInput): Promise<OracleCatalogSnapshot> {
+    if (!isTauriRuntime()) return { providers: [], models: [] };
+    return invoke<OracleCatalogSnapshot>(HOMIE_COMMANDS.ORACLE_CATALOG, { input });
+  },
+
+  async probeOracle(input: OracleProbeInput): Promise<OracleProbeReport> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后测试模型连通性');
+    }
+    return invoke<OracleProbeReport>(HOMIE_COMMANDS.ORACLE_PROBE, { input });
   },
 
   // Native OS plugins (strictly encapsulated in bridge/)

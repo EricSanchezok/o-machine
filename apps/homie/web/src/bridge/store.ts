@@ -10,6 +10,7 @@ import type {
   DirectConnectInput,
   ExtensionSignalEvent,
   ExtensionsSnapshot,
+  ExtensionToggleInput,
   LocalWorkspaceState,
   MachineSnapshot,
   PairMachineInput,
@@ -22,7 +23,14 @@ import type {
 } from '@/bridge/generated';
 import { DEFAULT_SKIN_ID, resolveSkinId } from '@/design/skins';
 
-export type PanelTabId = 'chat' | 'bots' | 'extensions' | 'settings';
+export type PanelTabId =
+  | 'chat'
+  | 'bots'
+  | 'overview'
+  | 'extensions'
+  | 'models'
+  | 'settings'
+  | `ext:${string}`;
 
 interface HomieStoreState {
   hydrated: boolean;
@@ -58,6 +66,9 @@ interface HomieStoreState {
   closeBot: (botId: string) => Promise<BotsSnapshot>;
 
   refreshExtensions: () => Promise<ExtensionsSnapshot>;
+  toggleExtension: (input: ExtensionToggleInput) => Promise<ExtensionsSnapshot>;
+  reloadExtension: (id: string) => Promise<ExtensionsSnapshot>;
+  removeExtension: (id: string) => Promise<ExtensionsSnapshot>;
   configureWorkspace: (input: WorkspaceConfigureInput) => Promise<LocalWorkspaceState>;
 
   patchSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
@@ -209,6 +220,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       panelSkin: DEFAULT_SKIN_ID,
       avatarSkin: 'auto',
       avatarRoundness: 50,
+      avatarSize: 108,
       wakeShortcut: 'Alt+Space',
       petAlwaysOnTop: true,
       dnd: false,
@@ -220,7 +232,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   setActiveTab: (activeTab) =>
     set((prev) => ({
       activeTab,
-      hasUnreadSignal: activeTab === 'extensions' ? false : prev.hasUnreadSignal,
+      hasUnreadSignal:
+        activeTab === 'extensions' || activeTab.startsWith('ext:') ? false : prev.hasUnreadSignal,
     })),
 
   setCommandOpen: (commandOpen) => set({ commandOpen }),
@@ -320,7 +333,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         set({ extensions });
       }),
       homieBridge.onEvent<ExtensionSignalEvent>(HOMIE_EVENTS.EXTENSION_SIGNAL, () => {
-        if (get().activeTab !== 'extensions') {
+        const cur = get().activeTab;
+        if (cur !== 'extensions' && !cur.startsWith('ext:')) {
           set({ hasUnreadSignal: true });
         }
       }),
@@ -419,6 +433,24 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return extensions;
   },
 
+  toggleExtension: async (input) => {
+    const extensions = await homieBridge.toggleExtension(input);
+    set({ extensions });
+    return extensions;
+  },
+
+  reloadExtension: async (id) => {
+    const extensions = await homieBridge.reloadExtension(id);
+    set({ extensions });
+    return extensions;
+  },
+
+  removeExtension: async (id) => {
+    const extensions = await homieBridge.removeExtension(id);
+    set({ extensions });
+    return extensions;
+  },
+
   configureWorkspace: async (input) => {
     const workspace = await homieBridge.configureWorkspace(input);
     set({ workspace });
@@ -431,6 +463,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       panelSkin: partial.panelSkin ?? null,
       avatarSkin: partial.avatarSkin ?? null,
       avatarRoundness: partial.avatarRoundness ?? null,
+      avatarSize: partial.avatarSize ?? null,
       wakeShortcut: partial.wakeShortcut ?? null,
       petAlwaysOnTop: partial.petAlwaysOnTop ?? null,
       dnd: partial.dnd ?? null,

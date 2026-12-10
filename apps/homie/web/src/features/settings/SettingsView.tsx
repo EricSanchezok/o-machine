@@ -12,6 +12,7 @@ import {
   CopyIcon,
   DarkThemeIcon,
   DndIcon,
+  FolderIcon,
   LightThemeIcon,
   PinIcon,
   ShortcutIcon,
@@ -19,7 +20,7 @@ import {
   SystemThemeIcon,
 } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { IconButton, ScrollArea, SurfaceRow, Switch } from '@/design/primitives';
+import { Button, ScrollArea, SectionGroup, SettingRow, Switch } from '@/design/primitives';
 import { HOMIE_SKINS, resolveSkinId } from '@/design/skins';
 
 const AvatarSkinPicker = lazy(() => import('@/avatar/boopface/AvatarSkinPicker'));
@@ -84,166 +85,173 @@ export function SettingsView() {
   async function handleCopyDataDir() {
     try {
       await navigator.clipboard.writeText(settings.dataDir);
-      toast.success('已复制路径');
+      toast.success('已复制本地数据目录');
     } catch {
       toast(settings.dataDir);
     }
   }
 
   return (
-    <ScrollArea feathered className="h-full" viewportClassName="px-5 pt-4 pb-6 space-y-2.5">
-      {/* Appearance (System / Light / Dark) */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <AppearanceIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">外观</span>
-        </div>
-        <div className="flex items-center gap-0.5 rounded-pill bg-wash p-0.5">
-          {THEME_MODES.map((opt) => {
-            const Icon = opt.icon;
-            const active = preferences.theme === opt.id;
-            return (
-              <motion.button
-                key={opt.id}
-                type="button"
-                aria-label={opt.label}
-                title={opt.label}
-                whileTap={{ scale: 0.92 }}
-                transition={SPRING_SNAPPY}
-                onClick={() => void applyPatch({ theme: opt.id })}
-                className={cn(
-                  'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-all outline-none focus:outline-none',
-                  active ? 'homie-tactile text-primary' : 'text-muted hover:text-primary',
-                )}
-              >
-                <Icon className="h-3.5 w-3.5" />
-              </motion.button>
-            );
-          })}
-        </div>
-      </SurfaceRow>
+    <ScrollArea className="h-full" viewportClassName="px-6 py-5">
+      <div className="mx-auto max-w-2xl space-y-6 pb-4">
+        <SectionGroup title="外观与桌宠" description="实时同步主面板与桌面陪伴体视觉风格">
+          <SettingRow
+            icon={<AppearanceIcon className="h-4 w-4" />}
+            label="色彩模式"
+            description="跟随系统或固定浅色 / 深色"
+          >
+            <div className="flex items-center gap-0.5 rounded-pill bg-wash p-0.5">
+              {THEME_MODES.map((opt) => {
+                const Icon = opt.icon;
+                const active = preferences.theme === opt.id;
+                return (
+                  <motion.button
+                    key={opt.id}
+                    type="button"
+                    aria-label={opt.label}
+                    title={opt.label}
+                    whileTap={{ scale: 0.92 }}
+                    transition={SPRING_SNAPPY}
+                    onClick={() => void applyPatch({ theme: opt.id })}
+                    className={cn(
+                      'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-all outline-none focus:outline-none',
+                      active ? 'homie-tactile text-primary' : 'text-muted hover:text-primary',
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                  </motion.button>
+                );
+              })}
+            </div>
+          </SettingRow>
 
-      {/* Extensible Skin Selector (Warm Ivory / Clear Glass / future skins) */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <SkinIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">皮肤</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {HOMIE_SKINS.map((entry) => {
-            const active = activePanelSkin === entry.id;
-            return (
-              <motion.button
-                key={entry.id}
-                type="button"
-                whileTap={{ scale: 0.94 }}
-                transition={SPRING_SNAPPY}
-                onClick={() => void applyPatch({ panelSkin: entry.id })}
-                className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-all outline-none focus:outline-none',
-                  active ? 'homie-tactile text-primary' : 'bg-wash text-muted hover:text-primary',
-                )}
-              >
-                <span className={cn('h-2.5 w-2.5 rounded-pill', entry.swatchClass)} />
-                <span>{entry.label}</span>
-              </motion.button>
-            );
-          })}
-        </div>
-      </SurfaceRow>
+          <SettingRow
+            icon={<SkinIcon className="h-4 w-4" />}
+            label="面板皮肤"
+            description="统一控制面板材质、强调色与图表色板"
+          >
+            <div className="flex items-center gap-1.5">
+              {HOMIE_SKINS.map((entry) => {
+                const active = activePanelSkin === entry.id;
+                return (
+                  <motion.button
+                    key={entry.id}
+                    type="button"
+                    whileTap={{ scale: 0.94 }}
+                    transition={SPRING_SNAPPY}
+                    onClick={() => void applyPatch({ panelSkin: entry.id })}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-all outline-none focus:outline-none',
+                      active
+                        ? 'homie-tactile text-primary'
+                        : 'bg-wash text-muted hover:text-primary',
+                    )}
+                  >
+                    <span className={cn('h-2.5 w-2.5 rounded-pill', entry.swatchClass)} />
+                    <span>{entry.label}</span>
+                  </motion.button>
+                );
+              })}
+            </div>
+          </SettingRow>
 
-      {/* Companion 3D Skin (188 BoopFace Pointer-Lit Materials) & Roundness */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <CompanionIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">桌宠</span>
-        </div>
-        <Suspense
-          fallback={<span className="inline-flex h-7 w-24 rounded-pill bg-wash" aria-hidden />}
-        >
-          <AvatarSkinPicker
-            panelSkin={activePanelSkin}
-            avatarSkin={preferences.avatarSkin}
-            avatarRoundness={preferences.avatarRoundness}
-            onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}
-            onChangeRoundness={(avatarRoundness) => void applyPatch({ avatarRoundness })}
-          />
-        </Suspense>
-      </SurfaceRow>
+          <SettingRow
+            icon={<CompanionIcon className="h-4 w-4" />}
+            label="桌宠造型"
+            description={`188 款 3D 材质 · 当前 ${preferences.avatarSize}px / 圆润度 ${preferences.avatarRoundness}`}
+          >
+            <Suspense
+              fallback={<span className="inline-flex h-7 w-28 rounded-pill bg-wash" aria-hidden />}
+            >
+              <AvatarSkinPicker
+                panelSkin={activePanelSkin}
+                avatarSkin={preferences.avatarSkin}
+                avatarRoundness={preferences.avatarRoundness}
+                avatarSize={preferences.avatarSize}
+                onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}
+                onChangeRoundness={(avatarRoundness) => void applyPatch({ avatarRoundness })}
+                onChangeSize={(avatarSize) => void applyPatch({ avatarSize })}
+              />
+            </Suspense>
+          </SettingRow>
+        </SectionGroup>
 
-      {/* Do Not Disturb */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <DndIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">勿扰</span>
-        </div>
-        <Switch
-          label="勿扰"
-          checked={preferences.dnd}
-          onCheckedChange={(dnd) => void applyPatch({ dnd })}
-        />
-      </SurfaceRow>
+        <SectionGroup title="陪伴与提醒" description="控制桌宠悬浮层级与消息打扰方式">
+          <SettingRow
+            icon={<DndIcon className="h-4 w-4" />}
+            label="勿扰休眠"
+            description="闭眼休息并静默后台通知，主动在桌宠发消息时自动唤醒"
+          >
+            <Switch
+              label="勿扰"
+              checked={preferences.dnd}
+              onCheckedChange={(dnd) => void applyPatch({ dnd })}
+            />
+          </SettingRow>
 
-      {/* Pet Always on Top */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <PinIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">桌宠置顶</span>
-        </div>
-        <Switch
-          label="桌宠置顶"
-          checked={preferences.petAlwaysOnTop}
-          onCheckedChange={(petAlwaysOnTop) => void applyPatch({ petAlwaysOnTop })}
-        />
-      </SurfaceRow>
+          <SettingRow
+            icon={<PinIcon className="h-4 w-4" />}
+            label="桌宠置顶"
+            description="始终悬浮于其他桌面应用之上"
+          >
+            <Switch
+              label="桌宠置顶"
+              checked={preferences.petAlwaysOnTop}
+              onCheckedChange={(petAlwaysOnTop) => void applyPatch({ petAlwaysOnTop })}
+            />
+          </SettingRow>
+        </SectionGroup>
 
-      {/* Launch at Login */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <AutostartIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">开机启动</span>
-        </div>
-        <Switch
-          label="开机启动"
-          checked={preferences.launchAtLogin}
-          onCheckedChange={(launchAtLogin) => void applyPatch({ launchAtLogin })}
-        />
-      </SurfaceRow>
+        <SectionGroup title="系统与快捷键">
+          <SettingRow
+            icon={<ShortcutIcon className="h-4 w-4" />}
+            label="全局唤醒键"
+            description="随时在桌宠下方唤起快捷输入框"
+          >
+            <motion.button
+              type="button"
+              data-recording-shortcut={recordingShortcut ? 'true' : undefined}
+              whileTap={{ scale: 0.95 }}
+              transition={SPRING_SNAPPY}
+              onClick={() => setRecordingShortcut((v) => !v)}
+              onBlur={() => setRecordingShortcut(false)}
+              onKeyDown={handleShortcutKeyDown}
+              className={cn(
+                'cursor-pointer rounded-pill px-3 py-1 font-mono text-xs transition-all outline-none',
+                recordingShortcut
+                  ? 'homie-tactile-accent text-accent-fg'
+                  : 'homie-tactile text-primary',
+              )}
+            >
+              {recordingShortcut ? '按下组合键…' : preferences.wakeShortcut}
+            </motion.button>
+          </SettingRow>
 
-      {/* Interactive Global Wake Shortcut Recorder */}
-      <SurfaceRow className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <ShortcutIcon className="h-4 w-4 text-secondary" />
-          <span className="text-sm font-medium text-primary">唤醒键</span>
-        </div>
-        <motion.button
-          type="button"
-          data-recording-shortcut={recordingShortcut ? 'true' : undefined}
-          whileTap={{ scale: 0.95 }}
-          transition={SPRING_SNAPPY}
-          onClick={() => setRecordingShortcut((v) => !v)}
-          onBlur={() => setRecordingShortcut(false)}
-          onKeyDown={handleShortcutKeyDown}
-          className={cn(
-            'cursor-pointer rounded-pill px-3 py-1 font-mono text-xs transition-all outline-none',
-            recordingShortcut
-              ? 'homie-tactile-accent text-accent-fg'
-              : 'homie-tactile text-primary',
-          )}
-        >
-          {recordingShortcut ? '按下组合键…' : preferences.wakeShortcut}
-        </motion.button>
-      </SurfaceRow>
+          <SettingRow
+            icon={<AutostartIcon className="h-4 w-4" />}
+            label="开机启动"
+            description="登录系统后自动启动 Homie 桌面陪伴"
+          >
+            <Switch
+              label="开机启动"
+              checked={preferences.launchAtLogin}
+              onCheckedChange={(launchAtLogin) => void applyPatch({ launchAtLogin })}
+            />
+          </SettingRow>
+        </SectionGroup>
 
-      {/* Discreet dataDir copy icon (zero visual noise) */}
-      <div className="flex justify-end pt-2">
-        <IconButton
-          label={settings.dataDir}
-          tooltipSide="left"
-          onClick={() => void handleCopyDataDir()}
-        >
-          <CopyIcon className="h-3.5 w-3.5" />
-        </IconButton>
+        <SectionGroup title="本地存储">
+          <SettingRow
+            icon={<FolderIcon className="h-4 w-4" />}
+            label="配置与令牌目录"
+            description={settings.dataDir}
+          >
+            <Button size="sm" variant="soft" onClick={() => void handleCopyDataDir()}>
+              <CopyIcon className="h-3.5 w-3.5" />
+              <span>复制路径</span>
+            </Button>
+          </SettingRow>
+        </SectionGroup>
       </div>
     </ScrollArea>
   );

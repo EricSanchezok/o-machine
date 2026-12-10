@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction,
-    AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DirectConnectInput, ExtensionsSnapshot,
-    LocalWorkspaceState, MachineSnapshot, PairMachineInput, PanelWindowState, PetDockSide,
-    PetDockState, PetDragFeedback, SendMessageInput, SettingsPatchInput, SettingsSnapshot,
-    ThemeMode,
+    AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DEFAULT_AVATAR_SIZE, DirectConnectInput,
+    ExtensionsSnapshot, LocalWorkspaceState, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, MachineSnapshot,
+    OracleProbeInput, OracleProviderPutInput, OracleSnapshot, OracleWireProtocol, PairMachineInput,
+    PanelWindowState, PetDockSide, PetDockState, PetDragFeedback, SendMessageInput,
+    SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode,
 };
 use o_machine_homie_core::runtime::extract_bubble_preview;
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
@@ -20,7 +21,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 38);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 51);
     assert_eq!(ALL_IPC_EVENTS.len(), 11);
 
     let mut cmd_names = BTreeSet::new();
@@ -75,6 +76,29 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
     let direct_dbg = format!("{direct:?}");
     assert!(!direct_dbg.contains("om1_super_secret_bearer_token"));
     assert!(direct_dbg.contains("[REDACTED]"));
+
+    let provider_put = OracleProviderPutInput {
+        id: "openai".to_owned(),
+        protocol: OracleWireProtocol::OpenAiResponses,
+        base_url: "https://api.openai.com/v1".to_owned(),
+        api_key: Some("sk-proj-super-secret-999".to_owned()),
+        clear_api_key: false,
+        enabled: Some(true),
+    };
+    let provider_dbg = format!("{provider_put:?}");
+    assert!(!provider_dbg.contains("sk-proj-super-secret-999"));
+    assert!(provider_dbg.contains("[REDACTED]"));
+
+    let probe = OracleProbeInput {
+        model: "gpt-5".to_owned(),
+        draft_protocol: Some(OracleWireProtocol::OpenAiResponses),
+        draft_base_url: Some("https://api.openai.com/v1".to_owned()),
+        draft_api_key: Some("sk-draft-secret-777".to_owned()),
+        reuse_secrets_from_provider: None,
+    };
+    let probe_dbg = format!("{probe:?}");
+    assert!(!probe_dbg.contains("sk-draft-secret-777"));
+    assert!(probe_dbg.contains("[REDACTED]"));
 }
 
 #[test]
@@ -124,6 +148,14 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let decoded_panel: PanelWindowState =
         serde_json::from_str(&serde_json::to_string(&panel_state)?)?;
     assert_eq!(decoded_panel, panel_state);
+
+    let telemetry: TelemetryOverview =
+        serde_json::from_str(&serde_json::to_string(&TelemetryOverview::default())?)?;
+    assert_eq!(telemetry, TelemetryOverview::default());
+
+    let oracle: OracleSnapshot =
+        serde_json::from_str(&serde_json::to_string(&OracleSnapshot::default())?)?;
+    assert_eq!(oracle, OracleSnapshot::default());
     Ok(())
 }
 
@@ -131,12 +163,14 @@ fn default_snapshots_round_trip_json() -> TestResult {
 async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> TestResult {
     let dir = TempDir::new()?;
     let runtime = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
+    assert_eq!(runtime.avatar_size(), DEFAULT_AVATAR_SIZE);
 
     let updated = runtime.patch_settings(&SettingsPatchInput {
         theme: Some(ThemeMode::Dark),
         panel_skin: Some("glass".to_owned()),
         avatar_skin: Some("1010".to_owned()),
         avatar_roundness: Some(72),
+        avatar_size: Some(124),
         dnd: Some(true),
         ..SettingsPatchInput::default()
     })?;
@@ -144,8 +178,26 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
     assert_eq!(updated.preferences.panel_skin, "glass");
     assert_eq!(updated.preferences.avatar_skin, "1010");
     assert_eq!(updated.preferences.avatar_roundness, 72);
+    assert_eq!(updated.preferences.avatar_size, 124);
+    assert_eq!(runtime.avatar_size(), 124);
     assert!(updated.preferences.dnd);
     assert!(runtime.avatar_snapshot().dnd);
+
+    // Extreme avatar sizes clamp strictly to MIN_AVATAR_SIZE..=MAX_AVATAR_SIZE.
+    let too_small = runtime.patch_settings(&SettingsPatchInput {
+        avatar_size: Some(24),
+        ..SettingsPatchInput::default()
+    })?;
+    assert_eq!(too_small.preferences.avatar_size, MIN_AVATAR_SIZE);
+    let too_large = runtime.patch_settings(&SettingsPatchInput {
+        avatar_size: Some(400),
+        ..SettingsPatchInput::default()
+    })?;
+    assert_eq!(too_large.preferences.avatar_size, MAX_AVATAR_SIZE);
+    let _ = runtime.patch_settings(&SettingsPatchInput {
+        avatar_size: Some(124),
+        ..SettingsPatchInput::default()
+    })?;
 
     let bad_skin = runtime.patch_settings(&SettingsPatchInput {
         panel_skin: Some("../invalid".to_owned()),
@@ -184,6 +236,7 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
         reloaded.settings_snapshot().preferences.avatar_roundness,
         72
     );
+    assert_eq!(reloaded.settings_snapshot().preferences.avatar_size, 124);
     assert!(!reloaded.settings_snapshot().preferences.dnd);
 
     // Typing interaction drives AvatarPhase::Typing without mutating panel focus.

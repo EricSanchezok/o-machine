@@ -45,6 +45,7 @@ export function PetSurface() {
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
   const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
+  const avatarSize = useHomieStore((s) => s.settings.preferences.avatarSize);
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
   const sendMessage = useHomieStore((s) => s.sendMessage);
@@ -420,6 +421,7 @@ export function PetSurface() {
             panelSkin={panelSkin}
             avatarSkin={avatarSkin}
             avatarRoundness={avatarRoundness}
+            avatarSize={avatarSize}
             fileDropHover={fileDropHover}
             pressActive={pressActive}
             lifting={lifting}

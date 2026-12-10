@@ -108,7 +108,7 @@ export function PetBubble({
   const showFooter = hasCommittedBubble && (hovered || truncated);
 
   return (
-    <div className="flex h-[160px] w-full shrink-0 flex-col items-center justify-end px-3 pt-2 pb-2">
+    <div className="flex min-h-[160px] w-full flex-1 flex-col items-center justify-end px-3 pt-2 pb-1.5">
       <AnimatePresence>
         {visible ? (
           <motion.div

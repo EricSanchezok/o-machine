@@ -54,6 +54,10 @@ pub struct ExtensionItem {
     pub version: String,
     /// Management posture (`supervised` vs `external`).
     pub management: ExtensionManagementKind,
+    /// Whether the extension is enabled (supervised) or active (external).
+    pub enabled: bool,
+    /// Whether the extension currently holds an active live `WS /v1/extension` session.
+    pub connected: bool,
     /// Active Control Plane namespaces registered by this extension (e.g. `["memory"]`).
     pub control_namespaces: Vec<String>,
     /// Versioned `InterfaceContract` and `SignalContract` identifiers provided (e.g. `"memory@1.0"`,
@@ -165,6 +169,16 @@ pub struct ExtensionConfigPatchInput {
     /// Field keys to unset/clear back to default.
     #[serde(default)]
     pub unset: Vec<String>,
+}
+
+/// Request payload for enabling or disabling a supervised extension (`ext.enable` / `ext.disable`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionToggleInput {
+    /// Target mounted `ExtensionId`.
+    pub id: String,
+    /// `true` to enable (`ext.enable`), `false` to disable (`ext.disable`).
+    pub enabled: bool,
 }
 
 /// Request payload for emitting an operator custom signal (`signal.emit`).

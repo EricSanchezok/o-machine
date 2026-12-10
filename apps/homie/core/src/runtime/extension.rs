@@ -18,7 +18,8 @@ use proto::{ExtensionId, Value};
 use crate::contract::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
     ExtensionControlCallOutput, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
-    ExtensionSignalEmitInput, ExtensionSignalEvent, ExtensionsSnapshot, SignalDescriptor,
+    ExtensionSignalEmitInput, ExtensionSignalEvent, ExtensionToggleInput, ExtensionsSnapshot,
+    SignalDescriptor,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -118,7 +119,7 @@ impl ExtensionState {
 }
 
 fn map_extension_summary(summary: &ExtensionSummary) -> ExtensionItem {
-    let (health, management) = match &summary.management {
+    let (health, management, enabled) = match &summary.management {
         ExtensionManagement::Supervised { enabled, state, .. } => {
             let mapped = if *enabled {
                 match state {
@@ -135,7 +136,7 @@ fn map_extension_summary(summary: &ExtensionSummary) -> ExtensionItem {
             } else {
                 ExtensionHealth::Stopped
             };
-            (mapped, ExtensionManagementKind::Supervised)
+            (mapped, ExtensionManagementKind::Supervised, *enabled)
         }
         ExtensionManagement::External { .. } => {
             let mapped = if summary.connected {
@@ -143,7 +144,7 @@ fn map_extension_summary(summary: &ExtensionSummary) -> ExtensionItem {
             } else {
                 ExtensionHealth::Stopped
             };
-            (mapped, ExtensionManagementKind::External)
+            (mapped, ExtensionManagementKind::External, summary.connected)
         }
     };
 
@@ -178,6 +179,8 @@ fn map_extension_summary(summary: &ExtensionSummary) -> ExtensionItem {
             .clone()
             .unwrap_or_else(|| "0.0.0".to_owned()),
         management,
+        enabled,
+        connected: summary.connected,
         control_namespaces: summary.control_namespaces.clone(),
         provides,
     }
@@ -217,6 +220,68 @@ impl HomieRuntime {
     /// Forces a fresh reload of `ext.list`, `control.list(Extensions)`, and `signal.list`.
     pub async fn refresh_extensions(&self) -> Result<ExtensionsSnapshot> {
         let session = self.active_session()?;
+        refresh_extensions_catalog(&self.shared, &session.client, session.generation).await?;
+        Ok(self.extension_snapshot())
+    }
+
+    /// Inspects an extension's full manifest, permissions, contracts, and stderr tail (`ext.get`)
+    /// as serialized JSON.
+    pub async fn extension_get(&self, id: &str) -> Result<String> {
+        let session = self.active_session()?;
+        let valid_id = parse_extension_id(id)?;
+        let detail = session.client.extensions().get(valid_id.as_str()).await?;
+        serde_json::to_string(&detail).map_err(|err| {
+            HomieError::InvalidArgument(format!("encode extension detail failed: {err}"))
+        })
+    }
+
+    /// Enables or disables a host-supervised extension (`ext.enable` / `ext.disable`) and
+    /// refreshes the live catalog.
+    pub async fn extension_toggle(
+        &self,
+        input: &ExtensionToggleInput,
+    ) -> Result<ExtensionsSnapshot> {
+        let session = self.active_session()?;
+        let valid_id = parse_extension_id(&input.id)?;
+        if input.enabled {
+            let _ = session
+                .client
+                .extensions()
+                .enable(valid_id.as_str())
+                .await?;
+        } else {
+            let _ = session
+                .client
+                .extensions()
+                .disable(valid_id.as_str())
+                .await?;
+        }
+        refresh_extensions_catalog(&self.shared, &session.client, session.generation).await?;
+        Ok(self.extension_snapshot())
+    }
+
+    /// Restarts an enabled host-supervised extension (`ext.reload`) and refreshes the live catalog.
+    pub async fn extension_reload(&self, id: &str) -> Result<ExtensionsSnapshot> {
+        let session = self.active_session()?;
+        let valid_id = parse_extension_id(id)?;
+        let _ = session
+            .client
+            .extensions()
+            .reload(valid_id.as_str())
+            .await?;
+        refresh_extensions_catalog(&self.shared, &session.client, session.generation).await?;
+        Ok(self.extension_snapshot())
+    }
+
+    /// Uninstalls a host-supervised extension (`ext.remove`) and refreshes the live catalog.
+    pub async fn extension_remove(&self, id: &str) -> Result<ExtensionsSnapshot> {
+        let session = self.active_session()?;
+        let valid_id = parse_extension_id(id)?;
+        let _ = session
+            .client
+            .extensions()
+            .remove(valid_id.as_str())
+            .await?;
         refresh_extensions_catalog(&self.shared, &session.client, session.generation).await?;
         Ok(self.extension_snapshot())
     }

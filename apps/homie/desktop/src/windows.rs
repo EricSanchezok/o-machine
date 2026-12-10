@@ -21,13 +21,26 @@ pub const WINDOW_PET: &str = "pet";
 /// Canonical Tauri window label for Box 2 (focused companion panel).
 pub const WINDOW_PANEL: &str = "panel";
 
-/// Single fixed dimensions of Box 1 (`pet`): `160pt` elastic scrollable bubble + `176pt` 3D avatar + `88pt` bottom orb/composer slot.
+/// Single fixed dimensions of Box 1 (`pet`): `flex-1` elastic scrollable bubble + dynamic avatar slot + `88pt` bottom orb/composer slot.
 pub(crate) const PET_STAGE_WIDTH_PT: f64 = 312.0;
 pub(crate) const PET_STAGE_HEIGHT_PT: f64 = 424.0;
-/// Vertical offset from window top to Homie's eye/head center (`160 + 88 = 248pt`).
-pub(crate) const PET_AVATAR_CENTER_Y_PT: f64 = 248.0;
+const PET_BOTTOM_SLOT_HEIGHT_PT: f64 = 88.0;
+const PET_AVATAR_SLOT_PAD_PT: f64 = 16.0;
+/// Comfortable default width/height for Box 2 (`panel`) upgraded to a two-column Control Center.
+const PANEL_DEFAULT_WIDTH_PT: f64 = 880.0;
+const PANEL_DEFAULT_HEIGHT_PT: f64 = 640.0;
+const PANEL_MIN_COMFORTABLE_WIDTH_PT: f64 = 520.0;
 /// Unified left/right horizontal edge threshold for both magnetic drag preview and release snap.
 pub(crate) const EDGE_SNAP_THRESHOLD_PT: f64 = 32.0;
+
+/// Computes Homie's vertical head/eye center in logical window points from `avatar_size` (`72..=160`)
+/// under `PetSurface`'s bottom-anchored tight vertical layout.
+#[inline]
+pub(crate) fn pet_avatar_center_y_pt(avatar_size: u16) -> f64 {
+    PET_STAGE_HEIGHT_PT
+        - PET_BOTTOM_SLOT_HEIGHT_PT
+        - f64::midpoint(f64::from(avatar_size), PET_AVATAR_SLOT_PAD_PT)
+}
 
 const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
@@ -90,8 +103,21 @@ pub fn configure_windows(app: &AppHandle) {
 
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         // Keep native window decorations enabled so macOS renders crisp Overlay red/yellow/green
-        // traffic lights aligned to `PanelHeader` (even if an older window-state file hid them).
+        // traffic lights aligned to `PanelSidebar`/`PanelTopBar` (even if an older window-state file hid them).
         let _ = panel.set_decorations(true);
+
+        // Gently widen an older persisted `500×640` single-column panel window once so the new
+        // collapsible two-column Control Center opens with comfortable breathing room.
+        if let Ok(size) = panel.inner_size() {
+            let scale = panel.scale_factor().unwrap_or(1.0).max(0.5);
+            let logical_w = f64::from(size.width) / scale;
+            if logical_w < PANEL_MIN_COMFORTABLE_WIDTH_PT {
+                let _ = panel.set_size(LogicalSize::new(
+                    PANEL_DEFAULT_WIDTH_PT,
+                    PANEL_DEFAULT_HEIGHT_PT,
+                ));
+            }
+        }
 
         let panel_handle = panel.clone();
         let panel_app = app.clone();

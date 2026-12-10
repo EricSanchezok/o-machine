@@ -9,6 +9,8 @@ import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 export { isBoopFaceAntennaHit };
 
 const LIFT_TILT_SPRING = { stiffness: 320, damping: 22, mass: 0.65 };
+const PET_STAGE_WIDTH_PX = 312;
+const AVATAR_SLOT_PADDING_PX = 16;
 
 /**
  * Single-track 3D expressive companion powered by `boopface@0.9.2` (`view="3d"`).
@@ -27,6 +29,7 @@ export function BoopFaceAvatar({
   panelSkin,
   avatarSkin,
   avatarRoundness,
+  avatarSize,
   fileDropHover,
   pressActive,
   lifting,
@@ -36,10 +39,13 @@ export function BoopFaceAvatar({
   dizzyNonce,
   onInteract,
 }: AvatarViewProps) {
+  const clampedSize = Math.max(72, Math.min(160, Math.round(avatarSize)));
+
   const bridge = useBoopFaceBridge({
     panelSkin,
     avatarSkin,
     avatarRoundness,
+    avatarSize: clampedSize,
     dnd: intent.dnd,
     pressActive,
     lifting,
@@ -48,6 +54,7 @@ export function BoopFaceAvatar({
 
   const remoteGazeActiveRef = useBoopFaceGaze({
     bridge,
+    avatarSize: clampedSize,
     dock: intent.dock,
     dnd: intent.dnd,
     sleepy: intent.phase === 'sleepy',
@@ -66,9 +73,11 @@ export function BoopFaceAvatar({
 
   const springTilt = useSpring(tiltDeg, LIFT_TILT_SPRING);
 
-  // Edge-dock half-peek transform (suppressed while actively lifted/dragged)
+  // Edge-dock half-peek transform (proportional to `avatarSize` so ~44% peeks out flush with
+  // the monitor edge at every size from 72px to 160px, with zero air gap).
   const dockTucked = !lifting && intent.dock.side !== 'none' && !intent.dock.peeking;
-  const dockX = !dockTucked ? 0 : intent.dock.side === 'left' ? -76 : 76;
+  const dockOffsetPx = Math.round(PET_STAGE_WIDTH_PX / 2 - clampedSize * 0.22);
+  const dockX = !dockTucked ? 0 : intent.dock.side === 'left' ? -dockOffsetPx : dockOffsetPx;
   const dockRotate = !dockTucked ? 0 : intent.dock.side === 'left' ? 14 : -14;
   const magnetLean = !lifting
     ? dockRotate
@@ -78,13 +87,20 @@ export function BoopFaceAvatar({
         ? 8
         : 0;
 
-  // Orbiting Bot micro-orbs (1..3 calm companion orbs)
+  // Orbiting Bot micro-orbs (1..3 calm companion orbs), shadow & drop halo scaled proportionally.
   const activeBots = !dockTucked ? intent.activeBots.slice(0, 3) : [];
   const showWarn = intent.connection === 'reconnecting' || intent.connection === 'offline';
   const accentColor = panelSkin === 'glass' ? '#5258E8' : '#C96C3A';
+  const slotHeight = clampedSize + AVATAR_SLOT_PADDING_PX;
+  const orbitSize = clampedSize + 18;
+  const haloSize = clampedSize + 4;
+  const shadowWidth = Math.round(clampedSize * 0.62);
 
   return (
-    <div className="relative flex h-[176px] w-full shrink-0 items-center justify-center overflow-visible select-none">
+    <div
+      style={{ height: slotHeight }}
+      className="relative flex w-full shrink-0 items-center justify-center overflow-visible select-none"
+    >
       {/* Pre-release magnetic screen-edge preview ribbon (`<= 32pt` from left or right edge) */}
       <AnimatePresence>
         {lifting && nearEdge !== 'none' ? (
@@ -96,7 +112,7 @@ export function BoopFaceAvatar({
             exit={{ opacity: 0, scaleY: 0.5 }}
             transition={SPRING_SNAPPY}
             className={cn(
-              'pointer-events-none absolute top-6 bottom-6 z-20 w-1.5 rounded-pill bg-accent shadow-glow blur-[1px]',
+              'pointer-events-none absolute top-4 bottom-4 z-20 w-1.5 rounded-pill bg-accent shadow-glow blur-[1px]',
               nearEdge === 'left' ? 'left-1' : 'right-1',
             )}
           />
@@ -106,12 +122,13 @@ export function BoopFaceAvatar({
       {/* Soft translucent floating shadow directly beneath Homie when picked up */}
       <motion.div
         aria-hidden="true"
+        style={{ width: shadowWidth }}
         animate={{
           opacity: lifting ? 0.55 : 0,
           scale: lifting ? 1 : 0.65,
         }}
         transition={SPRING_SNAPPY}
-        className="pointer-events-none absolute bottom-1.5 h-3.5 w-24 rounded-pill bg-scrim blur-md"
+        className="pointer-events-none absolute bottom-1 h-3 rounded-pill bg-scrim blur-md"
       />
 
       <motion.div
@@ -132,8 +149,8 @@ export function BoopFaceAvatar({
           {fileDropHover ? (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute h-40 w-40 rounded-full opacity-35 blur-2xl"
-              style={{ background: accentColor }}
+              className="pointer-events-none absolute rounded-full opacity-35 blur-2xl"
+              style={{ width: haloSize, height: haloSize, background: accentColor }}
             />
           ) : null}
 
@@ -151,7 +168,8 @@ export function BoopFaceAvatar({
                   repeat: Number.POSITIVE_INFINITY,
                   ease: 'linear',
                 }}
-                className="pointer-events-none absolute h-[176px] w-[176px]"
+                style={{ width: orbitSize, height: orbitSize }}
+                className="pointer-events-none absolute"
               >
                 <span
                   className="block rounded-full shadow-sm"

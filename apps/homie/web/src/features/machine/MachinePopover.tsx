@@ -185,7 +185,18 @@ export function MachinePopover() {
   const [open, setOpen] = useState(false);
 
   const activeEntry = machine.machines.find((m) => m.active);
-  const label = activeEntry?.displayName ?? machine.activeMachine ?? '未连接';
+  const rawLabel = activeEntry?.displayName ?? machine.activeMachine ?? '未连接';
+  const label = (() => {
+    if (!rawLabel.startsWith('om1_')) return rawLabel;
+    if (activeEntry?.endpoint) {
+      try {
+        return new URL(activeEntry.endpoint).host;
+      } catch {
+        // Fallback below
+      }
+    }
+    return `O-Machine · ${rawLabel.slice(4, 10)}`;
+  })();
 
   const dotClass =
     machine.connection === 'connected'

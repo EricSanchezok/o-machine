@@ -14,6 +14,12 @@ pub const DEFAULT_PANEL_SKIN: &str = "ivory";
 pub const DEFAULT_AVATAR_SKIN: &str = "auto";
 /// Default avatar head roundness percentage (`0..=100`).
 pub const DEFAULT_AVATAR_ROUNDNESS: u8 = 50;
+/// Default companion body size in logical CSS pixels (`72..=160`).
+pub const DEFAULT_AVATAR_SIZE: u16 = 108;
+/// Minimum allowed companion body size in logical CSS pixels.
+pub const MIN_AVATAR_SIZE: u16 = 72;
+/// Maximum allowed companion body size in logical CSS pixels.
+pub const MAX_AVATAR_SIZE: u16 = 160;
 
 fn default_panel_skin() -> String {
     DEFAULT_PANEL_SKIN.to_owned()
@@ -25,6 +31,10 @@ fn default_avatar_skin() -> String {
 
 const fn default_avatar_roundness() -> u8 {
     DEFAULT_AVATAR_ROUNDNESS
+}
+
+const fn default_avatar_size() -> u16 {
+    DEFAULT_AVATAR_SIZE
 }
 
 /// Supported semantic light/dark theme modes bound to `web/src/design/tokens.css`.
@@ -55,6 +65,9 @@ pub struct HomiePreferences {
     /// Companion head roundness percentage (`0..=100`).
     #[serde(default = "default_avatar_roundness")]
     pub avatar_roundness: u8,
+    /// Companion body size in logical CSS pixels (`72..=160`, default `108`).
+    #[serde(default = "default_avatar_size")]
+    pub avatar_size: u16,
     /// Global wake hotkey accelerator (e.g. `Alt+Space`).
     pub wake_shortcut: String,
     /// Keep the `pet` floating stage visible above other windows.
@@ -72,6 +85,7 @@ impl Default for HomiePreferences {
             panel_skin: default_panel_skin(),
             avatar_skin: default_avatar_skin(),
             avatar_roundness: default_avatar_roundness(),
+            avatar_size: default_avatar_size(),
             wake_shortcut: "Alt+Space".to_owned(),
             pet_always_on_top: true,
             dnd: false,
@@ -102,6 +116,8 @@ pub struct SettingsPatchInput {
     pub avatar_skin: Option<String>,
     /// Optional updated companion head roundness (`0..=100`).
     pub avatar_roundness: Option<u8>,
+    /// Optional updated companion body size (`72..=160`).
+    pub avatar_size: Option<u16>,
     /// Optional updated global wake shortcut.
     pub wake_shortcut: Option<String>,
     /// Optional updated always-on-top toggle.

@@ -322,6 +322,14 @@ version: string,
  */
 management: ExtensionManagementKind, 
 /**
+ * Whether the extension is enabled (supervised) or active (external).
+ */
+enabled: boolean, 
+/**
+ * Whether the extension currently holds an active live `WS /v1/extension` session.
+ */
+connected: boolean, 
+/**
  * Active Control Plane namespaces registered by this extension (e.g. `["memory"]`).
  */
 controlNamespaces: Array<string>, 
@@ -458,6 +466,16 @@ setJson: string,
  * Field keys to unset/clear back to default.
  */
 unset: Array<string>, };
+
+export type ExtensionToggleInput = { 
+/**
+ * Target mounted `ExtensionId`.
+ */
+id: string, 
+/**
+ * `true` to enable (`ext.enable`), `false` to disable (`ext.disable`).
+ */
+enabled: boolean, };
 
 export type ExtensionSignalEmitInput = { 
 /**
@@ -655,6 +673,10 @@ avatarSkin: string,
  */
 avatarRoundness: number, 
 /**
+ * Companion body size in logical CSS pixels (`72..=160`, default `108`).
+ */
+avatarSize: number, 
+/**
  * Global wake hotkey accelerator (e.g. `Alt+Space`).
  */
 wakeShortcut: string, 
@@ -698,6 +720,10 @@ avatarSkin: string | null,
  * Optional updated companion head roundness (`0..=100`).
  */
 avatarRoundness: number | null, 
+/**
+ * Optional updated companion body size (`72..=160`).
+ */
+avatarSize: number | null, 
 /**
  * Optional updated global wake shortcut.
  */
@@ -752,4 +778,410 @@ export type PanelWindowState = {
  * `true` while Box 2 (`panel`) is visible and unminimized on screen.
  */
 open: boolean, };
+
+export type TelemetryWindow = "day" | "week" | "month";
+
+export type TelemetryOverviewInput = { 
+/**
+ * Selected reporting window (`day`, `week`, or `month`).
+ */
+window: TelemetryWindow, };
+
+export type TelemetryStatusGauges = { 
+/**
+ * Latest ground-truth foreground context tokens.
+ */
+foregroundContextTokens: number, 
+/**
+ * Configured `max_context_tokens` of the active foreground model (`0` before first turn).
+ */
+foregroundContextLimit: number, 
+/**
+ * Whether the Foreground single-core turn is currently busy.
+ */
+foregroundBusy: boolean, 
+/**
+ * Currently running specialist Bots.
+ */
+activeBots: number, 
+/**
+ * Currently connected extension sessions.
+ */
+activeExtensionSessions: number, 
+/**
+ * Cumulative inference calls since server boot.
+ */
+inferCallsTotal: number, 
+/**
+ * Cumulative inference errors since server boot.
+ */
+inferErrorsTotal: number, 
+/**
+ * Cumulative capability calls since server boot.
+ */
+capabilityCallsTotal: number, 
+/**
+ * Server host platform target (e.g. `"linux-x86_64"`), if reported.
+ */
+platform: string | null, };
+
+export type TelemetryUsageTotals = { 
+/**
+ * Total inference calls in the window.
+ */
+calls: number, 
+/**
+ * Uncached input tokens.
+ */
+inputTokens: number, 
+/**
+ * Prompt tokens served from KV cache.
+ */
+cachedReadTokens: number, 
+/**
+ * Prompt tokens written into KV cache.
+ */
+cachedWriteTokens: number, 
+/**
+ * Visible output completion tokens.
+ */
+outputTokens: number, 
+/**
+ * Internal reasoning tokens.
+ */
+reasoningTokens: number, 
+/**
+ * Total finite USD cost.
+ */
+costUsd: number, };
+
+export type TelemetryUsageItem = { 
+/**
+ * Creation timestamp in Unix epoch milliseconds.
+ */
+createdAt: number, 
+/**
+ * Caller attribution tag (`"foreground"`, `"bot:..."`, `"ext:..."`).
+ */
+caller: string, 
+/**
+ * Upstream provider/vendor identifier.
+ */
+vendor: string, 
+/**
+ * Concrete upstream model identifier.
+ */
+model: string, 
+/**
+ * Uncached prompt tokens.
+ */
+inputTokens: number, 
+/**
+ * KV-cache read tokens.
+ */
+cachedReadTokens: number, 
+/**
+ * Visible completion tokens.
+ */
+outputTokens: number, 
+/**
+ * Internal reasoning tokens.
+ */
+reasoningTokens: number, 
+/**
+ * Estimated USD cost, when known.
+ */
+costUsd: number | null, 
+/**
+ * Time to first streamed delta in milliseconds, when reported.
+ */
+ttftMs: number | null, 
+/**
+ * End-to-end inference duration in milliseconds.
+ */
+latencyMs: number, };
+
+export type TelemetrySeriesPoint = { 
+/**
+ * Sample timestamp in Unix epoch milliseconds.
+ */
+createdAt: number, 
+/**
+ * Active specialist Bots at sample time.
+ */
+activeBots: number, 
+/**
+ * Active extension sessions at sample time.
+ */
+activeExtensions: number, 
+/**
+ * Foreground context footprint at sample time.
+ */
+contextTokens: number, 
+/**
+ * Cumulative inference calls at sample time.
+ */
+inferCallsTotal: number, };
+
+export type TelemetryOverview = { 
+/**
+ * Reporting window queried.
+ */
+window: TelemetryWindow, 
+/**
+ * Live server gauges from `"status"`.
+ */
+status: TelemetryStatusGauges, 
+/**
+ * Aggregated token & billing totals for `window`.
+ */
+summary: TelemetryUsageTotals, 
+/**
+ * Recent per-call inference records (newest first, bounded).
+ */
+recentUsage: Array<TelemetryUsageItem>, 
+/**
+ * Sampled time-series metrics points for `window`.
+ */
+series: Array<TelemetrySeriesPoint>, };
+
+export type OracleWireProtocol = "open_ai_chat" | "open_ai_responses" | "anthropic" | "gemini";
+
+export type OracleOrigin = "env" | "config" | "managed";
+
+export type OracleProviderItem = { 
+/**
+ * Provider identifier (e.g. `"openai"`, `"anthropic"`, `"deepseek"`).
+ */
+id: string, 
+/**
+ * Upstream wire protocol.
+ */
+protocol: OracleWireProtocol, 
+/**
+ * Provider API base URL.
+ */
+baseUrl: string, 
+/**
+ * Baseline origin (`env`, `config`, or `managed`).
+ */
+origin: OracleOrigin, 
+/**
+ * Whether runtime managed state overrides a bootstrap entry.
+ */
+overridden: boolean, 
+/**
+ * Whether active in `OracleRouter`.
+ */
+enabled: boolean, 
+/**
+ * Whether an API key is configured (never exposes plaintext).
+ */
+hasApiKey: boolean, 
+/**
+ * Explicit per-model override count.
+ */
+modelOverrideCount: number, 
+/**
+ * Catalog model count known for this provider.
+ */
+catalogModelCount: number, };
+
+export type OracleRouteTarget = { 
+/**
+ * Registered provider identifier.
+ */
+provider: string, 
+/**
+ * Upstream model identifier.
+ */
+model: string, };
+
+export type OracleRouteItem = { 
+/**
+ * Logical alias (e.g. `"default"`, `"smart"`).
+ */
+alias: string, 
+/**
+ * Ordered failover targets.
+ */
+targets: Array<OracleRouteTarget>, 
+/**
+ * Baseline origin.
+ */
+origin: OracleOrigin, 
+/**
+ * Whether runtime state overrides a `config.toml` route.
+ */
+overridden: boolean, 
+/**
+ * Whether active in `OracleRouter`.
+ */
+enabled: boolean, };
+
+export type OracleSnapshot = { 
+/**
+ * Configured providers (redacted, zero secrets).
+ */
+providers: Array<OracleProviderItem>, 
+/**
+ * Configured logical failover route aliases.
+ */
+routes: Array<OracleRouteItem>, };
+
+export type OracleProviderPutInput = { 
+/**
+ * Provider identifier (`1..=64` `[a-zA-Z0-9._-]`).
+ */
+id: string, 
+/**
+ * Upstream wire protocol.
+ */
+protocol: OracleWireProtocol, 
+/**
+ * Provider base URL (`http://` or `https://`).
+ */
+baseUrl: string, 
+/**
+ * Optional new API key (`None` leaves existing key unchanged).
+ */
+apiKey: string | null, 
+/**
+ * Explicitly clear any stored API key when `true`.
+ */
+clearApiKey: boolean, 
+/**
+ * Optional enabled state override.
+ */
+enabled: boolean | null, };
+
+export type OracleRoutePutInput = { 
+/**
+ * Logical alias (e.g. `"default"`, `"smart"`).
+ */
+alias: string, 
+/**
+ * Non-empty ordered failover targets.
+ */
+targets: Array<OracleRouteTarget>, };
+
+export type OracleCatalogQueryInput = { 
+/**
+ * Optional provider filter query.
+ */
+query: string | null, 
+/**
+ * Optional specific provider ID to also return its catalog models.
+ */
+providerId: string | null, };
+
+export type OracleCatalogProvider = { 
+/**
+ * Canonical provider ID (e.g. `"openai"`, `"anthropic"`).
+ */
+id: string, 
+/**
+ * Human-readable vendor name.
+ */
+name: string, 
+/**
+ * Default wire protocol.
+ */
+protocol: OracleWireProtocol, 
+/**
+ * Canonical API base URL.
+ */
+baseUrl: string, 
+/**
+ * Known model count in catalog.
+ */
+modelCount: number, 
+/**
+ * Whether currently configured on `oms`.
+ */
+configured: boolean, };
+
+export type OracleCatalogModel = { 
+/**
+ * Raw upstream model identifier.
+ */
+id: string, 
+/**
+ * Canonical vendor ID.
+ */
+vendor: string, 
+/**
+ * Maximum context window tokens.
+ */
+maxContextTokens: number, 
+/**
+ * Maximum output tokens per step.
+ */
+maxOutputTokens: number, 
+/**
+ * Whether reasoning streams are supported.
+ */
+supportsReasoning: boolean, 
+/**
+ * Whether structured tool calls are supported.
+ */
+supportsToolCall: boolean, 
+/**
+ * Whether marked deprecated upstream.
+ */
+deprecated: boolean, };
+
+export type OracleCatalogSnapshot = { 
+/**
+ * Matching catalog providers.
+ */
+providers: Array<OracleCatalogProvider>, 
+/**
+ * Matching catalog models (populated when `provider_id` is supplied).
+ */
+models: Array<OracleCatalogModel>, };
+
+export type OracleProbeInput = { 
+/**
+ * Target route alias, `"provider/model"`, or raw model ID when probing a draft provider.
+ */
+model: string, 
+/**
+ * Optional unsaved draft protocol.
+ */
+draftProtocol: OracleWireProtocol | null, 
+/**
+ * Optional unsaved draft base URL.
+ */
+draftBaseUrl: string | null, 
+/**
+ * Optional unsaved draft API key.
+ */
+draftApiKey: string | null, 
+/**
+ * Optional existing provider ID whose stored encrypted secret should be reused for draft probing.
+ */
+reuseSecretsFromProvider: string | null, };
+
+export type OracleProbeReport = { 
+/**
+ * Resolved upstream provider identifier.
+ */
+provider: string, 
+/**
+ * Resolved upstream model identifier.
+ */
+model: string, 
+/**
+ * Time to first streamed delta in milliseconds, if reported.
+ */
+ttftMs: number | null, 
+/**
+ * End-to-end latency in milliseconds.
+ */
+latencyMs: number, 
+/**
+ * Compact trimmed visible reply preview.
+ */
+replyPreview: string, };
 

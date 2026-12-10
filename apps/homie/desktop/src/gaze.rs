@@ -10,7 +10,7 @@ use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState};
 use tauri::{AppHandle, Manager as _};
 
 use crate::app::HomieAppState;
-use crate::windows::{self, PET_AVATAR_CENTER_Y_PT, WINDOW_PET};
+use crate::windows::{self, WINDOW_PET, pet_avatar_center_y_pt};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAZE_RADIUS_PT: f64 = 480.0;
@@ -101,7 +101,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 AvatarGaze::default()
             } else {
                 let center_x = pet_x + pet_w * 0.5;
-                let center_y = pet_y + PET_AVATAR_CENTER_Y_PT;
+                let center_y = pet_y + pet_avatar_center_y_pt(runtime.avatar_size());
                 let offset_x = cx - center_x;
                 let offset_y = cy - center_y;
                 let dist = offset_x.hypot(offset_y);

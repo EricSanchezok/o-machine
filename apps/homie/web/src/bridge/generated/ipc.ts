@@ -20,6 +20,10 @@ export const HOMIE_COMMANDS = {
   BOT_CLOSE: 'homie_bot_close',
   EXTENSION_SNAPSHOT: 'homie_extension_snapshot',
   EXTENSION_REFRESH: 'homie_extension_refresh',
+  EXTENSION_GET: 'homie_extension_get',
+  EXTENSION_TOGGLE: 'homie_extension_toggle',
+  EXTENSION_RELOAD: 'homie_extension_reload',
+  EXTENSION_REMOVE: 'homie_extension_remove',
   EXTENSION_CONFIG_GET: 'homie_extension_config_get',
   EXTENSION_CONFIG_PATCH: 'homie_extension_config_patch',
   EXTENSION_CONFIG_TEST: 'homie_extension_config_test',
@@ -41,6 +45,15 @@ export const HOMIE_COMMANDS = {
   WINDOW_SHOW_PET_MENU: 'homie_window_show_pet_menu',
   WINDOW_TRACK_DRAG: 'homie_window_track_drag',
   WINDOW_STOP_DRAG: 'homie_window_stop_drag',
+  TELEMETRY_OVERVIEW: 'homie_telemetry_overview',
+  ORACLE_SNAPSHOT: 'homie_oracle_snapshot',
+  ORACLE_PUT_PROVIDER: 'homie_oracle_put_provider',
+  ORACLE_DELETE_PROVIDER: 'homie_oracle_delete_provider',
+  ORACLE_RESET_PROVIDER: 'homie_oracle_reset_provider',
+  ORACLE_PUT_ROUTE: 'homie_oracle_put_route',
+  ORACLE_DELETE_ROUTE: 'homie_oracle_delete_route',
+  ORACLE_CATALOG: 'homie_oracle_catalog',
+  ORACLE_PROBE: 'homie_oracle_probe',
 } as const;
 
 export type HomieCommandName = (typeof HOMIE_COMMANDS)[keyof typeof HOMIE_COMMANDS];

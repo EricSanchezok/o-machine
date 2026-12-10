@@ -13,6 +13,7 @@ export interface AvatarViewProps {
   panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
+  avatarSize: number;
   fileDropHover: boolean;
   pressActive: boolean;
   lifting: boolean;
