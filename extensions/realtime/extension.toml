@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/realtime"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 name = "Realtime Session Broker"
 description = "Pure-Rust real-time session control broker for WebRTC SFUs (LiveKit) with Floor Control leases, Room Metadata sync, AgentDispatch, and millisecond-level auth revocation eviction"
 protocol = "om-ext/1"
