@@ -152,6 +152,38 @@ class _ActiveTrajectory:
             is_structured_read_only=only_structured_read_only,
         )
 
+    def full_ground_truth_footprint(self) -> CompactFootprint:
+        """Return Definition 1 ground-truth footprint across executed AND remaining planned steps."""
+        executed = self.current_footprint()
+        rem_explicit_reads = set(executed.explicit_read_slots)
+        rem_implicit_reads = set(executed.implicit_read_slots)
+        rem_explicit_writes = set(executed.explicit_write_slots)
+        rem_implicit_writes = set(executed.implicit_write_slots)
+        only_ro = executed.is_structured_read_only
+
+        pending_steps = list(self.remaining_steps)
+        if self.waiting_for_barrier_step is not None:
+            pending_steps.append(self.waiting_for_barrier_step)
+        if self.in_flight_step is not None:
+            pending_steps.append(self.in_flight_step)
+
+        for step in pending_steps:
+            bp = step.blueprint
+            rem_explicit_reads.update(bp.explicit_read_slots)
+            rem_implicit_reads.update(bp.implicit_read_slots)
+            rem_explicit_writes.update(bp.explicit_write_slots)
+            rem_implicit_writes.update(bp.implicit_write_slots)
+            if bp.is_write_step or bp.implicit_write_slots:
+                only_ro = False
+
+        return CompactFootprint(
+            explicit_read_slots=frozenset(rem_explicit_reads),
+            explicit_write_slots=frozenset(rem_explicit_writes),
+            implicit_read_slots=frozenset(rem_implicit_reads),
+            implicit_write_slots=frozenset(rem_implicit_writes),
+            is_structured_read_only=only_ro,
+        )
+
     def active_observed_external_versions(self) -> tuple[dict[int, int], dict[int, int]]:
         """Return (observed_read_versions, observed_write_versions) for unpruned work."""
         fp = self.current_footprint()
@@ -670,20 +702,31 @@ class _DiscreteEventProtocolSimulator:
             ) or self._committed_revisions_by_target.get(arrival.arrival_id)
 
             if active_revision is not None:
-                if active_revision.revision_mode == RevisionMode.CANCEL_TARGET:
-                    # Target was cancelled! If revision already committed outside batch, run 1 brief ack step.
+                if (
+                    active_revision.revision_mode == RevisionMode.CANCEL_TARGET
+                    or active_revision.arrival_id not in batch_id_set
+                ):
+                    # Either CANCEL_TARGET, or MODIFY_IN_PLACE already committed separately in H_v
+                    # (meaning the standalone revision already executed the revised workflow!):
+                    # run 1 brief confirmation step if revision was outside this batch, then finish.
                     if active_revision.arrival_id not in batch_id_set:
-                        for suffix_bp in active_revision.coalesced_suffix_steps:
+                        for suffix_bp in active_revision.coalesced_suffix_steps[:1]:
                             steps.append(
                                 _PlannedStepExecution(
                                     source_arrival_id=arrival.arrival_id,
-                                    blueprint=suffix_bp,
+                                    blueprint=replace(
+                                        suffix_bp,
+                                        effect_timing=EffectTiming.READ_ONLY,
+                                        explicit_write_slots=frozenset(),
+                                        implicit_write_slots=frozenset(),
+                                    ),
                                     emitted_under_superseded_intent=False,
                                 )
                             )
                     continue
 
-                # MODIFY_IN_PLACE from scratch (zero cached draft): run all S steps under revised intent!
+                # In-batch MODIFY_IN_PLACE starting/rebasing from scratch (zero cached draft):
+                # run all S steps under revised intent!
                 for step_bp in arrival.steps:
                     steps.append(
                         _PlannedStepExecution(
@@ -910,6 +953,7 @@ class _DiscreteEventProtocolSimulator:
             suffix_footprint=suffix_footprint,
             trajectory_footprint=traj.current_footprint(),
             enable_tier1_filter=self._tier1_filter_enabled,
+            full_ground_truth_trajectory_footprint=traj.full_ground_truth_footprint(),
         )
         self._commit_validation_call_count += 1
         self._total_validator_compute_cost += outcome.compute_cost
@@ -1033,6 +1077,7 @@ class _DiscreteEventProtocolSimulator:
             suffix_footprint=suffix_footprint,
             trajectory_footprint=traj.current_footprint(),
             enable_tier1_filter=self._tier1_filter_enabled,
+            full_ground_truth_trajectory_footprint=traj.full_ground_truth_footprint(),
         )
         self._commit_validation_call_count += 1
         self._total_validator_compute_cost += outcome.compute_cost

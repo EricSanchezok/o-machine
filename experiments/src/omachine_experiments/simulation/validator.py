@@ -196,12 +196,22 @@ class TwoTierValidator:
         suffix_footprint: CompactFootprint,
         trajectory_footprint: CompactFootprint,
         enable_tier1_filter: bool,
+        full_ground_truth_trajectory_footprint: CompactFootprint | None = None,
     ) -> CommitValidationOutcome:
-        """Evaluate validation predicate D_val(Delta_{v_u:v}, u) -> {COMMUTE, CONFLICT}."""
+        """Evaluate validation predicate D_val(Delta_{v_u:v}, u) -> {COMMUTE, CONFLICT}.
+
+        `trajectory_footprint` contains only resource keys executed so far (inspected by Tier 1),
+        whereas `full_ground_truth_trajectory_footprint` reflects the complete trajectory intent
+        X_u (Definition 1) evaluated by Tier 2 when invoked at an early immediate barrier.
+        """
+        gt_traj = (
+            trajectory_footprint
+            if full_ground_truth_trajectory_footprint is None
+            else full_ground_truth_trajectory_footprint
+        )
         # Ground-truth Definition 1 conflict: any write in Delta overlaps any read or write of u.
         ground_truth_conflicted = bool(
-            suffix_footprint.all_write_slots
-            & (trajectory_footprint.all_read_slots | trajectory_footprint.all_write_slots)
+            suffix_footprint.all_write_slots & (gt_traj.all_read_slots | gt_traj.all_write_slots)
         )
 
         # Tier 1 structural filter (zero model cost when explicit keys settle the check).

@@ -131,9 +131,14 @@ def test_modify_in_place_obeys_work_conservation_and_beats_uncoalesced_rebase() 
         validator_seed=1,
     )
 
-    # Work conservation: modifying an uncancelled 10-step task cannot cost less than ideal 1.0x!
-    assert coalesced_metrics.compute_cost_amplification >= 1.0
-    # Yet reusing 85% of the 6 completed draft steps strictly saves compute, makespan, and rollbacks!
+    # Work conservation: raw total compute of executing a modified 10-step task is at least 1 full task!
+    assert coalesced_metrics.total_compute_cost >= workload.arrivals[0].standalone_compute_cost
+    # And coalescing strictly beats uncoalesced execution across latency, compute, makespan,
+    # rollbacks, AND preventing old-intent effects from winning the commit race!
+    assert (
+        coalesced_metrics.mean_latency_amplification
+        < uncoalesced_metrics.mean_latency_amplification
+    )
     assert (
         coalesced_metrics.compute_cost_amplification
         < uncoalesced_metrics.compute_cost_amplification
@@ -141,11 +146,59 @@ def test_modify_in_place_obeys_work_conservation_and_beats_uncoalesced_rebase() 
     assert coalesced_metrics.makespan_seconds < uncoalesced_metrics.makespan_seconds
     assert coalesced_metrics.rebranch_count == 0
     assert uncoalesced_metrics.rebranch_count >= 1
-    # Both maintain zero leakage and zero escaped old-intent effects!
     assert coalesced_metrics.leaked_effect_count == 0
     assert uncoalesced_metrics.leaked_effect_count == 0
     assert coalesced_metrics.unretracted_superseded_effect_count == 0
-    assert uncoalesced_metrics.unretracted_superseded_effect_count == 0
+    assert uncoalesced_metrics.unretracted_superseded_effect_count > 0
+
+
+def test_proposition_2_sound_validator_holds_even_with_early_immediate_actions() -> None:
+    """When p_fn == 0, Proposition 2 guarantees 0 inconsistency even when early steps are IMMEDIATE."""
+    from omachine_experiments.config import ImmediateStepPlacement
+    from omachine_experiments.distributions import ExponentialDist
+
+    cfg = SimulationExperimentConfig(
+        arrival_stream=ArrivalStreamConfig(
+            arrival_count=14,
+            inter_arrival_seconds=ExponentialDist(mean=3.5, low=0.2, high=12.0),
+            long_task_probability=0.6,
+            mid_flight_revision_probability=0.1,
+        ),
+        short_task_profile=TaskProfileConfig(
+            step_count=ConstantDist(2.0),
+            thinking_duration_seconds=ConstantDist(2.0),
+            tool_duration_seconds=ConstantDist(0.1),
+            write_step_ratio=0.8,
+            immediate_fraction_of_writes=0.5,
+            immediate_step_placement=ImmediateStepPlacement.EARLY_STEPS,
+        ),
+        long_task_profile=TaskProfileConfig(
+            step_count=ConstantDist(6.0),
+            thinking_duration_seconds=ConstantDist(4.0),
+            tool_duration_seconds=ConstantDist(0.2),
+            write_step_ratio=0.9,
+            immediate_fraction_of_writes=0.5,
+            immediate_step_placement=ImmediateStepPlacement.EARLY_STEPS,
+        ),
+        state_contention=StateContentionConfig(
+            explicit_pairwise_conflict_probability=0.65,
+            implicit_dependency_probability=0.60,
+        ),
+        validator=ValidatorPredicateConfig(
+            false_negative_rate=0.0,
+            false_positive_rate=0.25,
+        ),
+        protocol=ProtocolRuntimeConfig(
+            strategy=ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            max_rebranch_attempts=2,
+        ),
+    )
+
+    for trial in range(25):
+        workload = generate_episode_workload(cfg, episode_seed=9000 + trial)
+        metrics = run_single_episode(cfg, workload, trial_index=trial, validator_seed=9500 + trial)
+        assert metrics.serializability_violation_rate == 0.0
+        assert metrics.leaked_effect_count == 0
 
 
 def test_asymmetric_arrival_and_commit_thresholds_prevent_false_coalescing_stall() -> None:

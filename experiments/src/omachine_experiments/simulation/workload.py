@@ -407,34 +407,57 @@ def _build_revision_arrival_and_bind_target(
     revision_mode = RevisionMode.CANCEL_TARGET if is_cancellation else RevisionMode.MODIFY_IN_PLACE
     arrival_input_tokens = config.prefix_cache_cost.arrival_input_tokens.sample_int(rng, minimum=1)
 
-    # Standalone steps when the revision runs separately (e.g., under Queueing, Forked, or disabled coalescing).
-    standalone_step_count = config.arrival_stream.standalone_revision_steps.sample_int(
-        rng, minimum=1
-    )
+    # Standalone steps when the revision runs separately without coalescing into `target_arrival`.
     standalone_steps: list[StepBlueprint] = []
-    for step_index in range(standalone_step_count):
-        standalone_steps.append(
-            StepBlueprint(
-                step_index=step_index,
-                thinking_duration_seconds=max(
-                    1e-4, config.short_task_profile.thinking_duration_seconds.sample_float(rng)
-                ),
-                input_observation_tokens=config.short_task_profile.step_input_tokens.sample_int(
-                    rng, minimum=1
-                ),
-                output_generation_tokens=config.short_task_profile.step_output_tokens.sample_int(
-                    rng, minimum=1
-                ),
-                tool_duration_seconds=max(
-                    0.0, config.short_task_profile.tool_duration_seconds.sample_float(rng)
-                ),
-                effect_timing=EffectTiming.DEFERRABLE,
-                explicit_read_slots=frozenset(),
-                explicit_write_slots=frozenset(),
-                implicit_read_slots=frozenset(),
-                implicit_write_slots=frozenset({policy_slot}),
-            )
+    if revision_mode == RevisionMode.CANCEL_TARGET:
+        standalone_step_count = config.arrival_stream.standalone_revision_steps.sample_int(
+            rng, minimum=1
         )
+        for step_index in range(standalone_step_count):
+            standalone_steps.append(
+                StepBlueprint(
+                    step_index=step_index,
+                    thinking_duration_seconds=max(
+                        1e-4, config.short_task_profile.thinking_duration_seconds.sample_float(rng)
+                    ),
+                    input_observation_tokens=config.short_task_profile.step_input_tokens.sample_int(
+                        rng, minimum=1
+                    ),
+                    output_generation_tokens=config.short_task_profile.step_output_tokens.sample_int(
+                        rng, minimum=1
+                    ),
+                    tool_duration_seconds=max(
+                        0.0, config.short_task_profile.tool_duration_seconds.sample_float(rng)
+                    ),
+                    effect_timing=EffectTiming.DEFERRABLE,
+                    explicit_read_slots=frozenset(),
+                    explicit_write_slots=frozenset(),
+                    implicit_read_slots=frozenset(),
+                    implicit_write_slots=frozenset({policy_slot}),
+                )
+            )
+    else:
+        # MODIFY_IN_PLACE running standalone (without reusing target's draft) must execute the
+        # full revised multi-step task itself on the target's state slots plus `policy_slot`.
+        for idx, orig_step in enumerate(target_arrival.steps):
+            standalone_steps.append(
+                StepBlueprint(
+                    step_index=idx,
+                    thinking_duration_seconds=orig_step.thinking_duration_seconds,
+                    input_observation_tokens=orig_step.input_observation_tokens,
+                    output_generation_tokens=orig_step.output_generation_tokens,
+                    tool_duration_seconds=orig_step.tool_duration_seconds,
+                    effect_timing=(
+                        EffectTiming.DEFERRABLE
+                        if orig_step.effect_timing == EffectTiming.IMMEDIATE
+                        else orig_step.effect_timing
+                    ),
+                    explicit_read_slots=orig_step.explicit_read_slots,
+                    explicit_write_slots=orig_step.explicit_write_slots,
+                    implicit_read_slots=orig_step.implicit_read_slots,
+                    implicit_write_slots=orig_step.implicit_write_slots | frozenset({policy_slot}),
+                )
+            )
 
     # Suffix steps when coalesced in place into the target trajectory.
     coalesced_suffix: list[StepBlueprint] = []

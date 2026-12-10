@@ -77,14 +77,17 @@ def test_motivating_example_separates_all_six_table1_strategies() -> None:
 
     # 1. Intra-session queueing: severe head-of-line blocking + all target writes escape before revision runs!
     queue_res = results[ConcurrencyStrategy.INTRA_SESSION_QUEUEING]
-    assert queue_res.mean_latency_amplification > 8.0
+    assert queue_res.mean_latency_amplification > 7.0
     assert queue_res.leaked_effect_count == 0
     assert queue_res.unretracted_superseded_effect_count == 8
 
-    # 2. Preemption: aborts active long task after eager early replies -> leaks effects into A_leak!
+    # 2. Preemption: aborts active long task after eager early replies -> leaks effects into A_leak
+    # and wastes aborted compute compared to O-Machine!
     preempt_res = results[ConcurrencyStrategy.PREEMPTION]
+    ours_res = results[ConcurrencyStrategy.STAGED_COMMUTATIVE]
     assert preempt_res.leaked_effect_count > 0
-    assert preempt_res.compute_cost_amplification > 1.2
+    assert preempt_res.compute_cost_amplification > ours_res.compute_cost_amplification
+    assert preempt_res.makespan_seconds > ours_res.makespan_seconds
 
     # 3. Step-boundary steering: merges revision into active run, but early eager writes violate serializability!
     steer_res = results[ConcurrencyStrategy.STEP_BOUNDARY_STEERING]

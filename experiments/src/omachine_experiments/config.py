@@ -385,9 +385,11 @@ class ValidatorPredicateConfig:
     false_positive_rate: float = 0.05
 
     # Optional separate error rates for arrival classifier D_arr(x, u);
-    # when None, D_arr reuses false_negative_rate / false_positive_rate above.
+    # By default, checking whether a message explicitly revises/cancels an in-flight task has a much
+    # lower false-alarm rate (0.5%) than fail-closed commit-time state-dependency checking (5%).
+    # Set to None to force D_arr to share false_negative_rate / false_positive_rate identically.
     arrival_false_negative_rate: float | None = None
-    arrival_false_positive_rate: float | None = None
+    arrival_false_positive_rate: float | None = 0.005
 
     # --- Parameters used when error_mode == GAUSSIAN_ROC ---
     # Separation d' > 0 between true-conflict score distribution N(d', 1) and commuting N(0, 1).
