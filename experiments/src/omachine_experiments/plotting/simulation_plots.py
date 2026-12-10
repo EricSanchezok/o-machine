@@ -128,6 +128,26 @@ def _apply_clock_log_axis(ax: plt.Axes, axis: str, low_s: float, high_s: float) 
         ax.xaxis.set_minor_locator(mticker.NullLocator())
 
 
+def _apply_clock_symlog_y_axis(
+    ax: plt.Axes,
+    linthresh_s: float,
+    linscale: float,
+    low_s: float,
+    high_s: float,
+    ticks_s: tuple[tuple[float, str], ...],
+) -> None:
+    """Configure a symlog clock Y-axis so near-zero unsafe baselines do not compress 2m-4h curves."""
+    ax.set_yscale("symlog", base=10, linthresh=linthresh_s, linscale=linscale)
+    ax.set_ylim(low_s, high_s)
+    tick_vals = [float(val) for val, _ in ticks_s if low_s <= val <= high_s * 1.05]
+    label_map = {float(val): lbl for val, lbl in ticks_s}
+    ax.yaxis.set_major_locator(mticker.FixedLocator(tick_vals))
+    ax.yaxis.set_major_formatter(
+        mticker.FuncFormatter(lambda val, _: label_map.get(float(val), f"{val:g}s"))
+    )
+    ax.yaxis.set_minor_locator(mticker.NullLocator())
+
+
 def _save_pdf_and_optional_png(
     fig: plt.Figure,
     output_pdf_path: Path,
@@ -208,12 +228,12 @@ def plot_group1_main_comparison(
     ours_cost = float(ensemble_rows["staged_commutative"]["total_cost_usd_mean"])
     ours_resp = float(ensemble_rows["staged_commutative"]["interactive_response_seconds_mean"])
 
-    min_c, max_c = min(costs) * 0.86, max(costs) * 1.15
-    low_y, high_y = min(48.0, max(1.0, min(resps) * 0.45)), max(14400.0, max(resps) * 1.65)
+    min_c, max_c = min(costs) * 0.84, max(costs) * 1.15
+    low_y, high_y = min(48.0, max(1.0, min(resps) * 0.45)), max(14400.0, max(resps) * 1.75)
     ax_pareto.fill_between(
-        [ours_cost * 0.89, ours_cost * 1.14],
-        ours_resp * 0.52,
-        ours_resp * 1.75,
+        [ours_cost * 0.89, ours_cost * 1.10],
+        ours_resp * 0.45,
+        ours_resp * 1.55,
         color="#ECFDF5",
         alpha=0.95,
         zorder=0,
@@ -248,23 +268,23 @@ def plot_group1_main_comparison(
         "forked_sessions": "Forked (unsafe)",
         "staged_commutative": "O-Machine",
     }
-    # Place non-overlapping callouts intelligently relative to each marker
+    # Place non-overlapping callouts in dedicated horizontal/vertical lanes
     for key in ORDERED_STRATEGIES:
         row = ensemble_rows[key]
         cx = float(row["total_cost_usd_mean"])
         cy = float(row["interactive_response_seconds_mean"])
-        if key == "buffered_strict_occ":
-            dx, dy, ha = (0, 8, "center")
+        if key == "step_boundary_steering":
+            dx, dy, ha = (8, -2, "left")
         elif key == "intra_session_queueing":
-            dx, dy, ha = (7, -3, "left")
-        elif key == "step_boundary_steering":
-            dx, dy, ha = (7, -2, "left")
+            dx, dy, ha = (-8, -3, "right")
         elif key == "preemption":
-            dx, dy, ha = (0, 7, "center")
-        elif key == "forked_sessions":
-            dx, dy, ha = (7, 3, "left")
-        else:
-            dx, dy, ha = (8, -4, "left")
+            dx, dy, ha = (8, 1, "left")
+        elif key == "buffered_strict_occ":
+            dx, dy, ha = (8, 0, "left")
+        elif key == "staged_commutative":
+            dx, dy, ha = (0, -14, "center")
+        else:  # forked_sessions
+            dx, dy, ha = (8, -2, "left")
         ax_pareto.annotate(
             short_tags[key],
             xy=(cx, cy),
@@ -508,7 +528,7 @@ def plot_group2_scaling_laws(
     """Render Figure 3: 2x2 Core Physical Scaling & Phase-Transition Boundary Laws (width = 6.0 in)."""
     _configure_publication_style()
     fig, axes = plt.subplots(2, 2, figsize=(6.0, 4.75))
-    fig.subplots_adjust(hspace=0.56, wspace=0.28, top=0.84, bottom=0.12, left=0.10, right=0.98)
+    fig.subplots_adjust(hspace=0.56, wspace=0.31, top=0.84, bottom=0.12, left=0.10, right=0.97)
 
     panel_configs = [
         (
@@ -519,17 +539,25 @@ def plot_group2_scaling_laws(
             "interactive_response_seconds",
             r"Quick-request latency ($\downarrow$)",
             "(a) Arrival Traffic Load Scaling",
-            True,
+            (
+                120.0,
+                0.20,
+                ((0.0, "0s"), (120.0, "2m"), (300.0, "5m"), (900.0, "15m"), (3600.0, "1h")),
+            ),
         ),
         (
             axes[0, 1],
             "deep_thinking_tail_sweep",
             lambda r: float(r["sweep_parameter_value"]),
-            "Step reasoning median (s, up to 600s tail)",
+            "Step reasoning median (s, 600s tail)",
             "interactive_response_seconds",
             r"Quick-request latency ($\downarrow$)",
             "(b) Deep-Thinking Horizon Scaling",
-            True,
+            (
+                180.0,
+                0.24,
+                ((0.0, "0s"), (180.0, "3m"), (900.0, "15m"), (3600.0, "1h"), (14400.0, "4h")),
+            ),
         ),
         (
             axes[1, 0],
@@ -539,7 +567,18 @@ def plot_group2_scaling_laws(
             "mean_extra_wait_seconds",
             r"Extra waiting delay ($\downarrow$)",
             "(c) State Conflict Phase Transition",
-            True,
+            (
+                300.0,
+                0.14,
+                (
+                    (0.0, "0s"),
+                    (300.0, "5m"),
+                    (600.0, "10m"),
+                    (1200.0, "20m"),
+                    (2400.0, "40m"),
+                    (3600.0, "1h"),
+                ),
+            ),
         ),
         (
             axes[1, 1],
@@ -549,17 +588,27 @@ def plot_group2_scaling_laws(
             "mean_extra_wait_seconds",
             r"Extra waiting delay ($\downarrow$)",
             "(d) Immediate-Action Barrier Mix",
-            True,
+            (
+                300.0,
+                0.14,
+                (
+                    (0.0, "0s"),
+                    (300.0, "5m"),
+                    (600.0, "10m"),
+                    (1200.0, "20m"),
+                    (2400.0, "40m"),
+                    (3600.0, "1h"),
+                ),
+            ),
         ),
     ]
 
-    for ax, exp_name, x_fn, x_label, metric_prefix, y_label, title, log_clock_y in panel_configs:
+    for ax, exp_name, x_fn, x_label, metric_prefix, y_label, title, symlog_spec in panel_configs:
         rows = _load_summary_csv(results_dir / exp_name / "summary.csv")
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
             grouped[str(row["strategy_label"])].append(row)
 
-        min_y_seen = 1e9
         max_y_seen = 10.0
         sample_xs: list[float] = []
 
@@ -569,14 +618,13 @@ def plot_group2_scaling_laws(
             pts = sorted(grouped[key], key=x_fn)
             xs = np.array([x_fn(p) for p in pts], dtype=np.float64)
             ys = np.maximum(
-                0.7,
+                0.0,
                 np.array([float(p[f"{metric_prefix}_mean"]) for p in pts], dtype=np.float64),
             )
             ci = np.array([float(p[f"{metric_prefix}_ci95"]) for p in pts], dtype=np.float64)
             if not sample_xs:
                 sample_xs = list(xs)
 
-            min_y_seen = min(min_y_seen, float(np.min(ys)))
             max_y_seen = max(max_y_seen, float(np.max(ys + ci)))
 
             is_ours = key == "staged_commutative"
@@ -600,20 +648,22 @@ def plot_group2_scaling_laws(
             )
             ax.fill_between(
                 xs,
-                np.maximum(0.65, ys - ci),
+                np.maximum(0.0, ys - ci),
                 ys + ci,
                 color=color,
                 alpha=0.14 if is_ours else 0.08,
                 zorder=2,
             )
 
-        if log_clock_y:
-            _apply_clock_log_axis(
-                ax,
-                "y",
-                max(0.6, min_y_seen * 0.65),
-                max(3800.0, max_y_seen * 1.45),
-            )
+        linthresh_s, linscale, ticks_s = symlog_spec
+        _apply_clock_symlog_y_axis(
+            ax=ax,
+            linthresh_s=linthresh_s,
+            linscale=linscale,
+            low_s=-linthresh_s * 0.14,
+            high_s=max(3900.0, max_y_seen * 1.18),
+            ticks_s=ticks_s,
+        )
 
         if exp_name == "arrival_load_sweep":
             ax.set_xscale("log")
