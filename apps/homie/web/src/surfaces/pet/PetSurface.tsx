@@ -30,8 +30,10 @@ export function PetSurface() {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
   const [fileDropHover, setFileDropHover] = useState(false);
+  const [pressActive, setPressActive] = useState(false);
   const [tapNonce, setTapNonce] = useState(0);
   const [dizzyNonce, setDizzyNonce] = useState(0);
+  const [releaseNonce, setReleaseNonce] = useState(0);
   const [previewOverride, setPreviewOverride] = useState<Partial<AvatarIntent> | null>(null);
 
   useEffect(() => {
@@ -191,14 +193,20 @@ export function PetSurface() {
     const dragPromise = beginWindowDrag(ev);
     if (!dragPromise) return;
 
+    setPressActive(true);
     void dragPromise.then((outcome) => {
+      setPressActive(false);
       if (outcome.shook) {
         setDizzyNonce((n) => n + 1);
-      } else if (!outcome.moved && outcome.holdMs < CLICK_MAX_HOLD_MS) {
+      } else if (outcome.moved) {
+        setReleaseNonce((n) => n + 1);
+      } else if (outcome.holdMs < CLICK_MAX_HOLD_MS) {
         setTapNonce((n) => n + 1);
         if (!isTauriRuntime()) {
           void interactAvatar({ kind: 'click' });
         }
+      } else {
+        setReleaseNonce((n) => n + 1);
       }
     });
   }
@@ -236,8 +244,10 @@ export function PetSurface() {
             avatarSkin={avatarSkin}
             avatarRoundness={avatarRoundness}
             fileDropHover={fileDropHover}
+            pressActive={pressActive}
             tapNonce={tapNonce}
             dizzyNonce={dizzyNonce}
+            releaseNonce={releaseNonce}
             onInteract={(interaction) => void interactAvatar(interaction)}
           />
         </div>

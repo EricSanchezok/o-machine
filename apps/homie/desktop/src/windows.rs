@@ -101,7 +101,7 @@ pub fn configure_windows(app: &AppHandle) {
             WindowEvent::Focused(focused) => {
                 record_panel_focus(*focused);
                 if !focused {
-                    crate::drag::cancel_active_drag();
+                    crate::drag::cancel_active_drag_for(WINDOW_PANEL);
                 }
             }
             _ => {}
@@ -137,7 +137,7 @@ pub fn configure_windows(app: &AppHandle) {
             if let WindowEvent::Focused(focused) = event {
                 record_pet_focus(*focused);
                 if !focused {
-                    crate::drag::cancel_active_drag();
+                    crate::drag::cancel_active_drag_for(WINDOW_PET);
                 }
             }
         });

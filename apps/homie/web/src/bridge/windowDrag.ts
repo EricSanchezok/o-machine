@@ -59,34 +59,27 @@ export function beginWindowDrag(
     detach();
     void homieBridge.stopWindowDrag();
   };
-  const onPointerMove = (moveEv: PointerEvent) => {
-    if ((moveEv.buttons & 1) === 0) stop();
-  };
-  const onMouseMove = (moveEv: MouseEvent) => {
-    if ((moveEv.buttons & 1) === 0) stop();
+  const onTrustedRelease = (relEv: Event) => {
+    if (!relEv.isTrusted) return;
+    stop();
   };
   const onKeyDown = (keyEv: KeyboardEvent) => {
     if (keyEv.key === 'Escape') stop();
   };
 
   const detach = () => {
-    window.removeEventListener('pointerup', stop, true);
-    window.removeEventListener('mouseup', stop, true);
-    window.removeEventListener('pointercancel', stop, true);
-    window.removeEventListener('pointermove', onPointerMove, true);
-    window.removeEventListener('mousemove', onMouseMove, true);
-    window.removeEventListener('blur', stop);
+    window.removeEventListener('pointerup', onTrustedRelease, true);
+    window.removeEventListener('mouseup', onTrustedRelease, true);
+    window.removeEventListener('pointercancel', onTrustedRelease, true);
     window.removeEventListener('keydown', onKeyDown, true);
   };
 
-  // Capture-phase window listeners act as a cross-platform belt-and-suspenders release signal
-  // alongside Rust's native macOS `NSEvent::pressedMouseButtons()` hardware polling.
-  window.addEventListener('pointerup', stop, true);
-  window.addEventListener('mouseup', stop, true);
-  window.addEventListener('pointercancel', stop, true);
-  window.addEventListener('pointermove', onPointerMove, true);
-  window.addEventListener('mousemove', onMouseMove, true);
-  window.addEventListener('blur', stop);
+  // Capture-phase trusted release listeners complement Rust's native macOS hardware button
+  // polling (`NSEvent::pressedMouseButtons()`). Synthetic gaze `pointermove` events (`isTrusted:
+  // false`, `buttons: 0`) are ignored so they never abort an active drag.
+  window.addEventListener('pointerup', onTrustedRelease, true);
+  window.addEventListener('mouseup', onTrustedRelease, true);
+  window.addEventListener('pointercancel', onTrustedRelease, true);
   window.addEventListener('keydown', onKeyDown, true);
 
   return homieBridge.trackWindowDrag().finally(() => {

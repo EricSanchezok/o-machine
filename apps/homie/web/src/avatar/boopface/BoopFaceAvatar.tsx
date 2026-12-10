@@ -41,8 +41,10 @@ export function BoopFaceAvatar({
   avatarSkin,
   avatarRoundness,
   fileDropHover,
+  pressActive,
   tapNonce,
   dizzyNonce,
+  releaseNonce,
   onInteract,
 }: AvatarViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -52,6 +54,7 @@ export function BoopFaceAvatar({
   const lastPetEmitRef = useRef<number>(0);
   const lastTapNonceRef = useRef<number>(tapNonce);
   const lastDizzyNonceRef = useRef<number>(dizzyNonce);
+  const lastReleaseNonceRef = useRef<number>(releaseNonce);
   const activeModeRef = useRef<'waiting' | 'typing' | 'sleep' | 'voice' | 'other'>('other');
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
@@ -290,9 +293,26 @@ export function BoopFaceAvatar({
     if (el) void el.play('dizzy');
   }, [dizzyNonce]);
 
+  // After a native OS window drag or long hold finishes, wait for BoopFace's ~450ms mochi
+  // spring-back ripple to complete, then guarantee any lingering internal gesture lock clears
+  // if WebKit dropped `pointerup` (only while idle so active cognitive phases are never disturbed).
+  useEffect(() => {
+    if (releaseNonce === lastReleaseNonceRef.current) return;
+    lastReleaseNonceRef.current = releaseNonce;
+    if (intent.phase !== 'idle' || intent.dnd || pressActive) return;
+    const el = avatarRef.current;
+    if (!el) return;
+    const timer = window.setTimeout(() => {
+      if (avatarRef.current === el) {
+        el.reset();
+      }
+    }, 520);
+    return () => window.clearTimeout(timer);
+  }, [intent.dnd, intent.phase, pressActive, releaseNonce]);
+
   // Global OS cursor gaze bridge (`gaze.rs` -> BoopFace 3D head & pointer-lit skin reflections).
   useEffect(() => {
-    if (localHoverRef.current || intent.dnd || intent.phase === 'sleepy') return;
+    if (pressActive || localHoverRef.current || intent.dnd || intent.phase === 'sleepy') return;
     const el = avatarRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -313,6 +333,7 @@ export function BoopFaceAvatar({
     intent.gaze.dx,
     intent.gaze.dy,
     intent.phase,
+    pressActive,
   ]);
 
   // Edge-dock half-peek transform
