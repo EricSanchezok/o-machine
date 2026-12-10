@@ -1,11 +1,12 @@
-"""Standard preset configurations for Main Comparisons, Controlled Regimes, and Ablations.
+"""Unified continuous preset configurations for Main Comparisons, Scaling Laws, and Ablations.
 
-Organized into three orthogonal groups (zero redundant overlap):
+Organized into three orthogonal, zero-redundancy groups:
   1. Group 1 — End-to-End Main Comparison (`canonical_mixed_stream`, `randomized_ensemble`)
-  2. Group 2 — Controlled Single-Axis Operating Regimes (`orthogonal_interleaving`,
-     `mid_flight_revision`, `shared_state_conflict`, `immediate_barrier_mix`)
-  3. Group 3 — Section 5.3 Ablation & Sensitivity Suites (`component_ablations`,
-     `threshold_theta_sweep`, `judge_discriminability_sweep`, `rebranch_cap_sweep`)
+  2. Group 2 — Four Core Physical Scaling & Boundary Laws (`arrival_load_sweep`,
+     `deep_thinking_tail_sweep`, `zipf_contention_sweep`, `immediate_barrier_sweep`)
+  3. Group 3 — Component Ablations & Judge Robustness (`component_ablations`,
+     `threshold_theta_sweep`, `threshold_theta_coupled_sweep`,
+     `judge_accuracy_sweep`, `judge_accuracy_slow10s_sweep`)
 """
 
 from __future__ import annotations
@@ -16,22 +17,20 @@ from dataclasses import dataclass, replace
 from omachine_experiments.config import (
     ArrivalStreamConfig,
     ConcurrencyStrategy,
-    ImmediateStepPlacement,
     ParameterSweepAxis,
-    PrefixCacheCostConfig,
+    PrefixCachePricingConfig,
     ProtocolRuntimeConfig,
     RandomizedEnsembleConfig,
     SimulationExperimentConfig,
     StateContentionConfig,
-    TaskProfileConfig,
-    ValidatorErrorMode,
+    UnifiedTaskConfig,
     ValidatorPredicateConfig,
 )
 from omachine_experiments.distributions import (
-    ConstantDist,
-    ExponentialDist,
+    BetaInvalidationDist,
     IntegerDist,
-    TruncatedNormalDist,
+    LogNormalDist,
+    WeibullDist,
 )
 
 
@@ -48,314 +47,150 @@ class NamedAblationVariant:
 # ============================================================================
 
 
-def build_canonical_mixed_stream_preset(trials: int = 200) -> SimulationExperimentConfig:
-    """Standard mixed asynchronous stream combining all everyday persistent-agent dynamics."""
+def build_canonical_mixed_stream_preset(trials: int = 500) -> SimulationExperimentConfig:
+    """Canonical frontier persistent-agent stream (128K context, up to 600s thinking & 3000s tools)."""
     return SimulationExperimentConfig(
         experiment_name="canonical_mixed_stream",
         description=(
-            "Group 1 Main Comparison: Canonical mixed stream (N=24) combining multi-step tasks, "
-            "frequent brief queries, mid-flight revisions (15%), moderate contention (p_conf=0.15), "
-            "implicit dependencies (35%), and immediate actions (15%)."
+            "Group 1 Main Comparison: Continuous ReAct stream (N=28, 128K persistent context, "
+            "1s-600s thinking, 0.2s-3000s tools, 1s-10s judge, continuous beta revisions, Zipf skew 1.05)."
         ),
         num_monte_carlo_trials=trials,
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=24,
-            inter_arrival_seconds=ExponentialDist(mean=6.5, low=0.4, high=35.0),
-            long_task_probability=0.30,
-            mid_flight_revision_probability=0.15,
-            full_cancellation_probability=0.35,
-            coalesced_draft_reuse_ratio=0.85,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(1.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.4, std=0.6, low=0.8, high=5.5),
-            tool_duration_seconds=TruncatedNormalDist(mean=0.3, std=0.1, low=0.05, high=1.2),
-            write_step_ratio=0.20,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(
-                TruncatedNormalDist(mean=8.0, std=2.0, low=5.0, high=14.0),
-                min_value=5,
-                max_value=14,
+        task=UnifiedTaskConfig(
+            tool_call_count=IntegerDist(
+                LogNormalDist(median=2.0, sigma=1.05, low=0.0, high=24.0),
+                min_value=0,
+                max_value=24,
             ),
-            thinking_duration_seconds=TruncatedNormalDist(mean=7.0, std=2.2, low=2.5, high=24.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=1.4, std=0.5, low=0.2, high=5.0),
-            write_step_ratio=0.80,
-            immediate_fraction_of_writes=0.15,
-            immediate_step_placement=ImmediateStepPlacement.FINAL_STEP,
+            step_thinking_seconds=LogNormalDist(median=12.0, sigma=1.15, low=1.0, high=600.0),
+            complexity_thinking_correlation=0.35,
+            tool_execution_seconds=LogNormalDist(median=6.0, sigma=1.45, low=0.2, high=3000.0),
+            tool_observation_tokens=LogNormalDist(median=1200.0, sigma=1.0, low=64.0, high=32768.0),
+            write_effect_probability=0.55,
+            immediate_write_fraction=0.18,
+            immediate_positional_tilt=2.20,
+        ),
+        arrival_stream=ArrivalStreamConfig(
+            arrival_count=28,
+            inter_arrival_seconds=WeibullDist(mean=75.0, shape=0.72, low=2.0, high=900.0),
+            mid_flight_revision_probability=0.18,
+            revision_invalidation_ratio=BetaInvalidationDist(
+                cancel_probability=0.30, alpha=2.0, beta=3.0
+            ),
         ),
         state_contention=StateContentionConfig(
-            total_state_slots=32,
-            explicit_pairwise_conflict_probability=0.15,
+            total_state_slots=64,
+            slot_access_skew_zipf_exponent=1.05,
             implicit_dependency_probability=0.35,
         ),
-        prefix_cache_cost=PrefixCacheCostConfig(
-            initial_history_tokens=8192,
+        pricing=PrefixCachePricingConfig(
+            initial_history_tokens=128_000,
+            usd_per_million_uncached_input_tokens=2.50,
             cached_prefill_discount=0.10,
-            output_token_cost_weight=4.0,
+            output_token_cost_weight=4.00,
         ),
         validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.02,
-            false_positive_rate=0.04,
-            arrival_false_positive_rate=0.005,
+            target_judge_accuracy=0.96,
+            commutativity_threshold=0.15,
+            arrival_commutativity_threshold=0.80,
+            tier2_latency_seconds=LogNormalDist(median=2.4, sigma=0.45, low=1.0, high=10.0),
         ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
+        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2, max_concurrent_trajectories=None),
     )
 
 
 def build_randomized_ensemble_preset(trials: int = 2000) -> SimulationExperimentConfig:
-    """2,000-World Latin-Hypercube Ensemble across Normal, heavy-tailed LogNormal, and Bimodal."""
-    return SimulationExperimentConfig(
+    """2,000-World Latin-Hypercube Ensemble spanning 8K-1M context, 600s thinking, 3000s tools."""
+    return replace(
+        build_canonical_mixed_stream_preset(trials=trials),
         experiment_name="randomized_ensemble",
         description=(
-            "Group 1 Main Comparison: 2,000-world Latin-hypercube hyperparameter ensemble "
-            "sampling operating environments and latency distribution families per trial."
+            "Group 1 Main Comparison: 2,000-world Latin-hypercube ensemble across 15 continuous "
+            "hyperparameters (8K-1M context, 1s-600s thinking, 0.2s-3000s tools, 1s-10s judge)."
         ),
-        num_monte_carlo_trials=trials,
         randomized_ensemble=RandomizedEnsembleConfig(enabled=True),
     )
 
 
 # ============================================================================
-# Group 2: Controlled Single-Axis Operating Regimes (Section 5.1 / Figure 3)
+# Group 2: Four Core Physical Scaling & Boundary Sweeps (Figure 3)
 # ============================================================================
 
 
-def build_orthogonal_interleaving_preset(trials: int = 100) -> SimulationExperimentConfig:
-    """Regime 1: One long deferrable task overlapped by K=5 orthogonal brief arrivals.
-
-    Sweeps long-task step count across {6, 10, 14, 18} (tau_1 ~ 43s..130s > K*Delta ~ 21s)
-    so all K brief arrivals genuinely overlap the active long task across every sweep point.
-    """
-    return SimulationExperimentConfig(
-        experiment_name="orthogonal_interleaving",
+def build_arrival_load_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Scaling Law 1: Sweeps incoming event traffic rate from 10 to 160 messages/hour."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    mean_gaps_seconds = (360.0, 180.0, 90.0, 45.0, 22.5)
+    return replace(
+        base,
+        experiment_name="arrival_load_sweep",
         description=(
-            "Regime 1 (Section 5.1): Long deferrable task overlapped by K=5 orthogonal brief "
-            "queries while sweeping long-task step count (latency ratio tau_1 / tau_s)."
+            "Group 2 Scaling (a): Sweeps bursty inter-arrival mean gap from 360s (10 msgs/hr) "
+            "down to 22.5s (160 msgs/hr)."
         ),
-        num_monte_carlo_trials=trials,
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=6,
-            inter_arrival_seconds=TruncatedNormalDist(mean=4.2, std=0.8, low=2.8, high=6.5),
-            force_orthogonal_interleaving_pattern=True,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(1.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.0, std=0.4, low=1.0, high=3.5),
-            step_input_tokens=TruncatedNormalDist(mean=180.0, std=40.0, low=64.0, high=400.0),
-            step_output_tokens=TruncatedNormalDist(mean=120.0, std=30.0, low=32.0, high=300.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=0.25, std=0.08, low=0.05, high=0.6),
-            read_slots_per_step=ConstantDist(1.0),
-            write_slots_per_step=ConstantDist(1.0),
-            write_step_ratio=0.0,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(10.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=6.0, std=1.2, low=3.5, high=12.0),
-            step_input_tokens=TruncatedNormalDist(mean=450.0, std=100.0, low=128.0, high=1200.0),
-            step_output_tokens=TruncatedNormalDist(mean=300.0, std=80.0, low=64.0, high=900.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=1.2, std=0.3, low=0.3, high=3.0),
-            read_slots_per_step=ConstantDist(2.0),
-            write_slots_per_step=ConstantDist(1.0),
-            write_step_ratio=0.75,
-            immediate_fraction_of_writes=0.0,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=64,
-            implicit_dependency_probability=0.0,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.02,
-            false_positive_rate=0.03,
-            arrival_false_negative_rate=0.02,
-            arrival_false_positive_rate=0.005,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
         sweep_axis=ParameterSweepAxis(
-            parameter_path="long_task_profile.step_count",
-            display_label="Long-task step count",
-            values=(ConstantDist(6.0), ConstantDist(10.0), ConstantDist(14.0), ConstantDist(18.0)),
-        ),
-    )
-
-
-def build_mid_flight_revision_preset(trials: int = 100) -> SimulationExperimentConfig:
-    """Regime 2: Long deferrable write task interrupted by a revision/cancellation at progress f."""
-    return SimulationExperimentConfig(
-        experiment_name="mid_flight_revision",
-        description=(
-            "Regime 2 (Section 5.1): Long deferrable write task interrupted at progress fraction "
-            "f in {0.25, 0.50, 0.75} by a conflicting modification or cancellation, plus brief queries."
-        ),
-        num_monte_carlo_trials=trials,
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=4,
-            inter_arrival_seconds=TruncatedNormalDist(mean=14.0, std=3.0, low=6.0, high=24.0),
-            full_cancellation_probability=0.35,
-            revision_arrival_progress_ratio=ConstantDist(0.50),
-            coalesced_draft_reuse_ratio=0.85,
-            coalesced_revision_suffix_steps=IntegerDist(
-                ConstantDist(1.0), min_value=1, max_value=2
-            ),
-            standalone_revision_steps=IntegerDist(ConstantDist(1.0), min_value=1, max_value=2),
-            force_single_target_revision_pattern=True,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(1.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.5, std=0.6, low=1.0, high=5.0),
-            step_input_tokens=TruncatedNormalDist(mean=200.0, std=50.0, low=64.0, high=500.0),
-            step_output_tokens=TruncatedNormalDist(mean=140.0, std=40.0, low=32.0, high=350.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=0.3, std=0.1, low=0.05, high=1.0),
-            write_step_ratio=0.0,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(8.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=7.0, std=1.5, low=3.5, high=14.0),
-            step_input_tokens=TruncatedNormalDist(mean=480.0, std=120.0, low=128.0, high=1200.0),
-            step_output_tokens=TruncatedNormalDist(mean=320.0, std=90.0, low=64.0, high=900.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=1.5, std=0.4, low=0.3, high=4.0),
-            write_step_ratio=0.90,
-            immediate_fraction_of_writes=0.0,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=64,
-            implicit_dependency_probability=0.2,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.02,
-            false_positive_rate=0.04,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
-        sweep_axis=ParameterSweepAxis(
-            parameter_path="arrival_stream.revision_arrival_progress_ratio",
-            display_label="Revision progress fraction f",
-            values=(
-                ConstantDist(0.20),
-                ConstantDist(0.40),
-                ConstantDist(0.60),
-                ConstantDist(0.80),
+            parameter_path="arrival_stream.inter_arrival_seconds",
+            display_label="Mean inter-arrival gap (seconds)",
+            values=tuple(
+                WeibullDist(mean=g, shape=0.72, low=1.5, high=g * 8.0) for g in mean_gaps_seconds
             ),
         ),
     )
 
 
-def build_shared_state_conflict_preset(trials: int = 100) -> SimulationExperimentConfig:
-    """Regime 3: Concurrent arrival stream sweeping pairwise semantic conflict probability p_conf."""
-    return SimulationExperimentConfig(
-        experiment_name="shared_state_conflict",
+def build_deep_thinking_tail_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Scaling Law 2: Sweeps per-step reasoning depth up to heavy 600s deep-thinking workloads."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    medians = (4.0, 12.0, 30.0, 75.0, 150.0)
+    return replace(
+        base,
+        experiment_name="deep_thinking_tail_sweep",
         description=(
-            "Regime 3 (Section 5.1): Concurrent multi-step arrivals sweeping calibrated pairwise "
-            "semantic conflict probability p_conf across [0.0, 1.0]."
+            "Group 2 Scaling (b): Sweeps per-step reasoning duration median from 4s to 150s "
+            "(with heavy tails reaching 600s deep-thinking turns)."
         ),
-        num_monte_carlo_trials=trials,
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=16,
-            inter_arrival_seconds=ExponentialDist(mean=6.0, low=0.5, high=30.0),
-            long_task_probability=0.35,
-            mid_flight_revision_probability=0.0,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(ConstantDist(2.0), min_value=1, max_value=3),
-            thinking_duration_seconds=TruncatedNormalDist(mean=3.0, std=0.8, low=1.0, high=7.0),
-            step_input_tokens=TruncatedNormalDist(mean=260.0, std=70.0, low=64.0, high=700.0),
-            step_output_tokens=TruncatedNormalDist(mean=180.0, std=50.0, low=32.0, high=500.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=0.5, std=0.2, low=0.1, high=2.0),
-            write_step_ratio=0.50,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(
-                TruncatedNormalDist(mean=6.0, std=1.5, low=4.0, high=10.0),
-                min_value=4,
-                max_value=10,
-            ),
-            thinking_duration_seconds=TruncatedNormalDist(mean=6.0, std=2.0, low=2.0, high=16.0),
-            step_input_tokens=TruncatedNormalDist(mean=450.0, std=120.0, low=128.0, high=1200.0),
-            step_output_tokens=TruncatedNormalDist(mean=280.0, std=80.0, low=64.0, high=800.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=1.2, std=0.4, low=0.2, high=4.0),
-            write_step_ratio=0.70,
-            immediate_fraction_of_writes=0.0,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=32,
-            explicit_pairwise_conflict_probability=0.25,
-            implicit_dependency_probability=0.35,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.02,
-            false_positive_rate=0.05,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
         sweep_axis=ParameterSweepAxis(
-            parameter_path="state_contention.explicit_pairwise_conflict_probability",
-            display_label="Pairwise conflict probability p_conf",
-            values=(0.0, 0.1, 0.25, 0.5, 0.75, 1.0),
+            parameter_path="task.step_thinking_seconds",
+            display_label="Step thinking median (seconds)",
+            values=tuple(LogNormalDist(median=m, sigma=1.15, low=1.0, high=600.0) for m in medians),
         ),
     )
 
 
-def build_immediate_barrier_mix_preset(trials: int = 100) -> SimulationExperimentConfig:
-    """Regime 4: Mixed orthogonal & conflicting stream varying immediate-write ratio p_imm."""
-    return SimulationExperimentConfig(
-        experiment_name="immediate_barrier_mix",
+def build_zipf_contention_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Scaling Law 3: Sweeps Zipf resource hot-spot skew zeta from uniform (0.0) to extreme (2.8)."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    return replace(
+        base,
+        experiment_name="zipf_contention_sweep",
         description=(
-            "Regime 4 (Section 5.1): Mixed stream sweeping immediate_fraction_of_writes (p_imm) "
-            "across [0.0, 0.8] with moderate contention."
+            "Group 2 Scaling (c): Sweeps continuous Zipf hot-spot skew exponent across [0.0, 2.8] "
+            "over 24 shared state resources to trace the concurrency phase transition."
         ),
-        num_monte_carlo_trials=trials,
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=16,
-            inter_arrival_seconds=ExponentialDist(mean=6.5, low=0.5, high=30.0),
-            long_task_probability=0.35,
-            mid_flight_revision_probability=0.05,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(1.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.5, std=0.6, low=1.0, high=6.0),
-            step_input_tokens=TruncatedNormalDist(mean=220.0, std=60.0, low=64.0, high=600.0),
-            step_output_tokens=TruncatedNormalDist(mean=140.0, std=40.0, low=32.0, high=400.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=0.4, std=0.15, low=0.05, high=1.5),
-            write_step_ratio=0.25,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(
-                TruncatedNormalDist(mean=7.0, std=1.5, low=4.0, high=12.0),
-                min_value=4,
-                max_value=12,
-            ),
-            thinking_duration_seconds=TruncatedNormalDist(mean=6.0, std=2.0, low=2.0, high=18.0),
-            step_input_tokens=TruncatedNormalDist(mean=450.0, std=120.0, low=128.0, high=1200.0),
-            step_output_tokens=TruncatedNormalDist(mean=280.0, std=80.0, low=64.0, high=800.0),
-            tool_duration_seconds=TruncatedNormalDist(mean=1.2, std=0.4, low=0.2, high=4.0),
-            write_step_ratio=0.75,
-            immediate_fraction_of_writes=0.2,
-            immediate_step_placement=ImmediateStepPlacement.UNIFORM,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=32,
-            explicit_pairwise_conflict_probability=0.20,
-            implicit_dependency_probability=0.30,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.02,
-            false_positive_rate=0.05,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
+        task=replace(base.task, write_effect_probability=0.75),
+        arrival_stream=replace(base.arrival_stream, mid_flight_revision_probability=0.05),
+        state_contention=replace(base.state_contention, total_state_slots=24),
         sweep_axis=ParameterSweepAxis(
-            parameter_path="long_task_profile.immediate_fraction_of_writes",
+            parameter_path="state_contention.slot_access_skew_zipf_exponent",
+            display_label="Zipf hot-spot skew exponent",
+            values=(0.0, 0.9, 1.4, 1.9, 2.5, 3.5),
+        ),
+    )
+
+
+def build_immediate_barrier_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Scaling Law 4: Sweeps non-deferrable immediate write fraction p_imm across [0.0, 1.0]."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    return replace(
+        base,
+        experiment_name="immediate_barrier_sweep",
+        description=(
+            "Group 2 Scaling (d): Sweeps immediate_write_fraction p_imm from 0% (fully stageable) "
+            "to 100% (all external writes require immediate live barriers)."
+        ),
+        task=replace(base.task, immediate_positional_tilt=0.0, write_effect_probability=0.65),
+        sweep_axis=ParameterSweepAxis(
+            parameter_path="task.immediate_write_fraction",
             display_label="Immediate write fraction p_imm",
             values=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
         ),
@@ -363,181 +198,107 @@ def build_immediate_barrier_mix_preset(trials: int = 100) -> SimulationExperimen
 
 
 # ============================================================================
-# Group 3: Section 5.3 Ablation & Sensitivity Suites
+# Group 3: Component Ablations (Table 3) & Judge Robustness (Figure 4)
 # ============================================================================
 
 
-def build_component_ablations_base_config(trials: int = 120) -> SimulationExperimentConfig:
-    """Section 5.3 Component Ablations base workload (mixes revisions, contention, and barriers)."""
-    return SimulationExperimentConfig(
+def build_component_ablations_preset(trials: int = 500) -> SimulationExperimentConfig:
+    """Section 5.3 Component Ablation Table workload (rich revisions, contention, and barriers)."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    return replace(
+        base,
         experiment_name="component_ablations",
         description=(
-            "Section 5.3 Component Ablations: Isolates effect staging, arrival coalescing, "
-            "Tier 1 structural filtering, and early-barrier validation on a rich mixed stream."
+            "Group 3 Table: Isolates effect staging, arrival coalescing, Tier 1 structural "
+            "filtering, and early semantic barriers in seconds, USD ($), violation %, and leaks."
         ),
-        num_monte_carlo_trials=trials,
         compared_strategies=(ConcurrencyStrategy.STAGED_COMMUTATIVE,),
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=18,
-            inter_arrival_seconds=ExponentialDist(mean=5.5, low=0.5, high=24.0),
-            long_task_probability=0.40,
-            mid_flight_revision_probability=0.25,
-            full_cancellation_probability=0.35,
-            coalesced_draft_reuse_ratio=0.85,
+        task=replace(
+            base.task,
+            write_effect_probability=0.65,
+            immediate_write_fraction=0.30,
+            immediate_positional_tilt=0.25,
         ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(1.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.5, std=0.6, low=1.0, high=5.0),
-            write_step_ratio=0.25,
-            immediate_fraction_of_writes=0.0,
+        arrival_stream=replace(base.arrival_stream, mid_flight_revision_probability=0.25),
+        state_contention=replace(
+            base.state_contention,
+            total_state_slots=36,
+            slot_access_skew_zipf_exponent=1.20,
+            implicit_dependency_probability=0.35,
         ),
-        long_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(ConstantDist(7.0), min_value=5, max_value=10),
-            thinking_duration_seconds=TruncatedNormalDist(mean=6.5, std=1.8, low=2.5, high=16.0),
-            write_step_ratio=0.80,
-            immediate_fraction_of_writes=0.35,
-            immediate_step_placement=ImmediateStepPlacement.UNIFORM,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=24,
-            explicit_pairwise_conflict_probability=0.25,
-            implicit_dependency_probability=0.30,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.02,
-            false_positive_rate=0.05,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
     )
 
 
-def build_threshold_theta_sweep_preset(trials: int = 150) -> SimulationExperimentConfig:
-    """Section 5.3 Sweep: Sweeps commit validator fail-closed threshold theta_val in (0, 1)."""
-    return SimulationExperimentConfig(
+def build_threshold_theta_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Group 3 Sensitivity (a): Sweeps commit fail-closed threshold theta_val (decoupled arrival)."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    return replace(
+        base,
         experiment_name="threshold_theta_sweep",
         description=(
-            "Section 5.3 Sensitivity: Sweeps commit validator fail-closed threshold theta under a "
-            "Gaussian ROC judge (d'=2.8) while keeping arrival threshold relaxed (theta_arr=0.40)."
+            "Group 3 Sensitivity (a): Sweeps commit fail-closed threshold theta_val across "
+            "[0.01, 0.90] with decoupled arrival gate (theta_arr=0.80) at 93% judge accuracy."
         ),
-        num_monte_carlo_trials=trials,
         compared_strategies=(ConcurrencyStrategy.STAGED_COMMUTATIVE,),
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=18,
-            inter_arrival_seconds=ExponentialDist(mean=5.5, low=0.5, high=25.0),
-            long_task_probability=0.40,
-            mid_flight_revision_probability=0.10,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(ConstantDist(2.0), min_value=1, max_value=3),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.5, std=0.7, low=1.0, high=6.0),
-            write_step_ratio=0.55,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(ConstantDist(6.0), min_value=4, max_value=10),
-            thinking_duration_seconds=TruncatedNormalDist(mean=6.0, std=2.0, low=2.0, high=15.0),
-            write_step_ratio=0.75,
-            immediate_fraction_of_writes=0.10,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=24,
-            explicit_pairwise_conflict_probability=0.35,
+        state_contention=replace(
+            base.state_contention,
+            total_state_slots=32,
+            slot_access_skew_zipf_exponent=1.35,
             implicit_dependency_probability=0.65,
         ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.GAUSSIAN_ROC,
-            discriminability_d_prime=2.8,
-            commutativity_threshold=0.15,
+        validator=replace(
+            base.validator,
+            target_judge_accuracy=0.93,
             arrival_commutativity_threshold=0.80,
-            roc_prior_conflict_probability=0.5,
         ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
         sweep_axis=ParameterSweepAxis(
             parameter_path="validator.commutativity_threshold",
-            display_label="Commit fail-closed threshold theta",
+            display_label="Commit fail-closed threshold theta_val",
             values=(0.01, 0.05, 0.15, 0.30, 0.50, 0.75, 0.90),
         ),
     )
 
 
-def build_threshold_theta_coupled_sweep_preset(trials: int = 150) -> SimulationExperimentConfig:
-    """Companion Section 5.3 Sweep: Symmetric threshold (theta_arr == theta_val) for comparison."""
+def build_threshold_theta_coupled_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Companion sweep coupling theta_arr == theta_val to demonstrate asymmetric gate necessity."""
     base = build_threshold_theta_sweep_preset(trials=trials)
     return replace(
         base,
         experiment_name="threshold_theta_coupled_sweep",
-        description=(
-            "Section 5.3 Sensitivity Companion: Sweeps symmetric threshold theta_arr = theta_val "
-            "under Gaussian ROC judge (d'=2.8) to contrast against decoupled arrival threshold."
-        ),
+        description="Companion coupled threshold sweep (theta_arr == theta_val).",
         validator=replace(base.validator, arrival_commutativity_threshold=None),
     )
 
 
-def build_judge_discriminability_sweep_preset(trials: int = 150) -> SimulationExperimentConfig:
-    """Section 5.3 Sweep: Sweeps Tier 2 judge model strength d' in [1.5, 4.0] under theta=0.15."""
+def build_judge_accuracy_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Group 3 Sensitivity (b): Sweeps lightweight judge accuracy from 75% to 99% (median 2.4s)."""
+    base = build_threshold_theta_sweep_preset(trials=trials)
     return replace(
-        build_threshold_theta_sweep_preset(trials=trials),
-        experiment_name="judge_discriminability_sweep",
+        base,
+        experiment_name="judge_accuracy_sweep",
         description=(
-            "Section 5.3 Sensitivity: Sweeps Tier 2 lightweight judge discriminability d' across "
-            "[1.5, 4.0] at fixed fail-closed threshold theta=0.15."
+            "Group 3 Sensitivity (b): Sweeps Tier 2 lightweight judge accuracy across "
+            "[75%, 99%] at fixed fail-closed threshold theta_val=0.15 (median 2.4s judge latency)."
         ),
+        validator=replace(base.validator, commutativity_threshold=0.15),
         sweep_axis=ParameterSweepAxis(
-            parameter_path="validator.discriminability_d_prime",
-            display_label="Judge discriminability d'",
-            values=(1.5, 2.0, 2.5, 3.0, 3.5, 4.0),
+            parameter_path="validator.target_judge_accuracy",
+            display_label="Lightweight judge accuracy",
+            values=(0.75, 0.82, 0.88, 0.93, 0.96, 0.99),
         ),
     )
 
 
-def build_rebranch_cap_sweep_preset(trials: int = 150) -> SimulationExperimentConfig:
-    """Section 5.3 Sweep: Sweeps retry cap r_max under high contention and non-zero p_fn."""
-    return SimulationExperimentConfig(
-        experiment_name="rebranch_cap_sweep",
-        description=(
-            "Section 5.3 Sensitivity: Sweeps starvation retry cap r_max in {1, 2, 3, 5, 8} under "
-            "high state contention to verify bounded retries and consistency scaling."
-        ),
-        num_monte_carlo_trials=trials,
-        compared_strategies=(ConcurrencyStrategy.STAGED_COMMUTATIVE,),
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=20,
-            inter_arrival_seconds=ExponentialDist(mean=4.0, low=0.5, high=18.0),
-            long_task_probability=0.50,
-            mid_flight_revision_probability=0.05,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(ConstantDist(2.0), min_value=1, max_value=3),
-            thinking_duration_seconds=TruncatedNormalDist(mean=3.0, std=0.8, low=1.0, high=7.0),
-            write_step_ratio=0.65,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=IntegerDist(ConstantDist(6.0), min_value=4, max_value=10),
-            thinking_duration_seconds=TruncatedNormalDist(mean=6.0, std=2.0, low=2.0, high=15.0),
-            write_step_ratio=0.80,
-            immediate_fraction_of_writes=0.0,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=16,
-            explicit_pairwise_conflict_probability=0.60,
-            implicit_dependency_probability=0.50,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(),
-        validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.05,
-            false_positive_rate=0.10,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
-        sweep_axis=ParameterSweepAxis(
-            parameter_path="protocol.max_rebranch_attempts",
-            display_label="Retry cap r_max",
-            values=(1, 2, 3, 5, 8),
+def build_judge_accuracy_slow10s_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Companion judge accuracy sweep under heavy 7.5s-10s judge network/reasoning latency."""
+    base = build_judge_accuracy_sweep_preset(trials=trials)
+    return replace(
+        base,
+        experiment_name="judge_accuracy_slow10s_sweep",
+        description="Companion judge accuracy sweep under slow 7.5s-median (up to 10s) judge delay.",
+        validator=replace(
+            base.validator,
+            tier2_latency_seconds=LogNormalDist(median=7.5, sigma=0.25, low=4.0, high=10.0),
         ),
     )
 
@@ -545,7 +306,7 @@ def build_rebranch_cap_sweep_preset(trials: int = 150) -> SimulationExperimentCo
 def component_ablation_variants(
     base_protocol: ProtocolRuntimeConfig,
 ) -> tuple[NamedAblationVariant, ...]:
-    """Return the five named protocol configurations compared in Section 5.3."""
+    """Return the five named protocol configurations compared in Table 3."""
     full = replace(base_protocol, strategy=ConcurrencyStrategy.STAGED_COMMUTATIVE)
     return (
         NamedAblationVariant("full_method", full),
@@ -573,15 +334,15 @@ PresetBuilder = Callable[[int], SimulationExperimentConfig]
 PRESET_REGISTRY: dict[str, PresetBuilder] = {
     "canonical_mixed_stream": build_canonical_mixed_stream_preset,
     "randomized_ensemble": build_randomized_ensemble_preset,
-    "orthogonal_interleaving": build_orthogonal_interleaving_preset,
-    "mid_flight_revision": build_mid_flight_revision_preset,
-    "shared_state_conflict": build_shared_state_conflict_preset,
-    "immediate_barrier_mix": build_immediate_barrier_mix_preset,
-    "component_ablations": build_component_ablations_base_config,
+    "arrival_load_sweep": build_arrival_load_sweep_preset,
+    "deep_thinking_tail_sweep": build_deep_thinking_tail_sweep_preset,
+    "zipf_contention_sweep": build_zipf_contention_sweep_preset,
+    "immediate_barrier_sweep": build_immediate_barrier_sweep_preset,
+    "component_ablations": build_component_ablations_preset,
     "threshold_theta_sweep": build_threshold_theta_sweep_preset,
     "threshold_theta_coupled_sweep": build_threshold_theta_coupled_sweep_preset,
-    "judge_discriminability_sweep": build_judge_discriminability_sweep_preset,
-    "rebranch_cap_sweep": build_rebranch_cap_sweep_preset,
+    "judge_accuracy_sweep": build_judge_accuracy_sweep_preset,
+    "judge_accuracy_slow10s_sweep": build_judge_accuracy_slow10s_sweep_preset,
 }
 
 
@@ -589,8 +350,10 @@ def list_preset_names() -> tuple[str, ...]:
     return tuple(PRESET_REGISTRY.keys())
 
 
-def build_preset_config(preset_name: str, trials: int = 100) -> SimulationExperimentConfig:
+def build_preset_config(preset_name: str, trials: int | None = None) -> SimulationExperimentConfig:
     if preset_name not in PRESET_REGISTRY:
         available = ", ".join(list_preset_names())
         raise KeyError(f"Unknown preset {preset_name!r}. Available presets: {available}")
+    if trials is None:
+        return PRESET_REGISTRY[preset_name]()  # type: ignore[call-arg]
     return PRESET_REGISTRY[preset_name](trials)

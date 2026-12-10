@@ -1,4 +1,4 @@
-"""Tests for parametric probability distributions and centralized config serialization."""
+"""Tests for parametric distributions, Gaussian copula correlation, and config serialization."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 
 from omachine_experiments.config import SimulationExperimentConfig
 from omachine_experiments.distributions import (
+    BetaInvalidationDist,
     BimodalDist,
     ConstantDist,
     ExponentialDist,
@@ -16,7 +17,10 @@ from omachine_experiments.distributions import (
     LogNormalDist,
     TruncatedNormalDist,
     UniformDist,
+    WeibullDist,
     distribution_from_dict,
+    sample_float_from_normal_copula,
+    sample_int_from_normal_copula,
     sample_unique_slot_indices,
 )
 from omachine_experiments.simulation.presets import build_preset_config
@@ -38,26 +42,51 @@ def test_distribution_sampling_bounds_and_empirical_means() -> None:
     assert min(trunc_draws) >= 5.0 and max(trunc_draws) <= 60.0
     assert abs(float(np.mean(trunc_draws)) - trunc.expected_value()) < 0.4
 
-    logn = LogNormalDist(median=10.0, sigma=0.4, low=1.0, high=80.0)
+    logn = LogNormalDist(median=12.0, sigma=0.5, low=1.0, high=600.0)
     logn_draws = [logn.sample_float(rng) for _ in range(4000)]
-    assert min(logn_draws) >= 1.0 and max(logn_draws) <= 80.0
-    assert abs(float(np.median(logn_draws)) - 10.0) < 0.4
+    assert min(logn_draws) >= 1.0 and max(logn_draws) <= 600.0
+    assert abs(float(np.median(logn_draws)) - 12.0) < 0.5
 
-    exp = ExponentialDist(mean=5.0, low=0.2, high=40.0)
-    exp_draws = [exp.sample_float(rng) for _ in range(4000)]
-    assert min(exp_draws) >= 0.2 and max(exp_draws) <= 40.0
+    weib = WeibullDist(mean=75.0, shape=0.72, low=0.0)
+    weib_draws = [weib.sample_float(rng) for _ in range(8000)]
+    assert abs(float(np.mean(weib_draws)) - 75.0) < 3.5
+
+    beta_inv = BetaInvalidationDist(cancel_probability=0.30, alpha=2.0, beta=3.0)
+    beta_draws = [beta_inv.sample_float(rng) for _ in range(6000)]
+    assert all(0.05 <= v <= 1.0 for v in beta_draws)
+    assert abs(float(np.mean(beta_draws)) - beta_inv.expected_value()) < 0.03
 
     bimodal = BimodalDist(
         primary=ConstantDist(2.0),
-        secondary=ConstantDist(20.0),
+        secondary=ConstantDist(200.0),
         secondary_probability=0.25,
     )
     bimodal_draws = [bimodal.sample_float(rng) for _ in range(4000)]
-    assert abs(float(np.mean(bimodal_draws)) - 6.5) < 0.35
+    assert abs(float(np.mean(bimodal_draws)) - bimodal.expected_value()) < 3.5
 
-    integer_dist = IntegerDist(UniformDist(3.0, 9.0), min_value=4, max_value=8)
+    integer_dist = IntegerDist(UniformDist(0.0, 9.0), min_value=0, max_value=8)
     int_draws = [integer_dist.sample_int(rng) for _ in range(500)]
-    assert all(isinstance(v, int) and 4 <= v <= 8 for v in int_draws)
+    assert all(isinstance(v, int) and 0 <= v <= 8 for v in int_draws)
+
+
+def test_gaussian_copula_induces_positive_correlation_while_preserving_marginals() -> None:
+    rng = np.random.default_rng(77)
+    tool_dist = IntegerDist(LogNormalDist(median=2.5, sigma=1.0, low=0.0, high=24.0), 0, 24)
+    think_dist = LogNormalDist(median=15.0, sigma=1.1, low=1.0, high=600.0)
+    alpha = 0.65
+    orth = float(np.sqrt(1.0 - alpha * alpha))
+
+    tools: list[int] = []
+    thinks: list[float] = []
+    for _ in range(4000):
+        z_task = float(rng.standard_normal())
+        z_think = alpha * z_task + orth * float(rng.standard_normal())
+        tools.append(sample_int_from_normal_copula(tool_dist, z_task, rng, minimum=0))
+        thinks.append(sample_float_from_normal_copula(think_dist, z_think, rng))
+
+    assert abs(float(np.median(thinks)) - 15.0) < 0.8
+    corr = float(np.corrcoef(tools, np.log(thinks))[0, 1])
+    assert corr > 0.45
 
 
 def test_zipf_slot_sampler_concentrates_on_hotspot_slots() -> None:
@@ -91,9 +120,11 @@ def test_config_yaml_roundtrip_and_dot_path_override(tmp_path: Path) -> None:
         ConstantDist(1.0),
         UniformDist(1.0, 3.0),
         TruncatedNormalDist(10.0, 2.0, 1.0, 20.0),
-        LogNormalDist(5.0, 0.5, 0.5, 50.0),
+        LogNormalDist(5.0, 0.5, 0.5, 500.0),
         ExponentialDist(4.0, 0.1, 30.0),
+        WeibullDist(60.0, 0.72, 1.0, 600.0),
+        BetaInvalidationDist(0.30, 2.0, 3.0),
         BimodalDist(ConstantDist(1.0), ConstantDist(5.0), 0.2),
-        IntegerDist(ConstantDist(4.0), 1, 10),
+        IntegerDist(ConstantDist(4.0), 0, 10),
     ):
         assert distribution_from_dict(dist.to_dict()) == dist

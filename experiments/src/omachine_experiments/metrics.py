@@ -1,7 +1,11 @@
-"""Unified metrics structures and multi-trial statistical aggregation.
+"""Unified physical-unit & dimensionless metrics structures and multi-trial aggregation.
 
-Shared across both the discrete-event simulator (Track 1) and future real-world
-agent benchmark runs (Track 2) so plotting and LaTeX table generation consume one schema.
+Reports both the mathematical ratios in Section 2.3 (Equations 2-3: rho, eps_incons, |A_leak|,
+eta) AND immediately intuitive physical units:
+  - Extra waiting / blocking delay in seconds (actual completion - standalone duration)
+  - Interactive request response time in seconds (naturally emerging short requests <= 30s)
+  - Total, ideal, wasted, and validator API costs in US Dollars ($)
+  - Empirical ground-truth pairwise state conflict rate (%)
 """
 
 from __future__ import annotations
@@ -21,20 +25,26 @@ class EpisodeMetrics:
     trial_index: int
     episode_seed: int
 
-    # --- Four Core Paper Metrics (Equations 2 and 3 in Section 2.3) ---
-    # Mean normalized effective completion latency across all N arrivals: rho(R).
+    # --- Four Core Section 2.3 Paper Metrics ---
     mean_latency_amplification: float
-
-    # Fraction of commits violating semantic serializability: eps_incons(R).
     serializability_violation_rate: float
-
-    # Number of released external effects not belonging to any committed batch: |A_leak(R)|.
     leaked_effect_count: int
-
-    # Ratio of total compute cost (including retries and checks) to ideal cost: eta(R).
     compute_cost_amplification: float
 
+    # --- Human-Intuitive Physical Clock-Time Metrics (seconds) ---
+    mean_response_seconds: float
+    mean_extra_wait_seconds: float
+    p95_extra_wait_seconds: float
+    interactive_response_seconds: float
+
+    # --- Human-Intuitive Physical API Billing Metrics (US Dollars $) ---
+    total_cost_usd: float
+    ideal_cost_usd: float
+    wasted_cost_usd: float
+    validator_cost_usd: float
+
     # --- Detailed Diagnostic Counters ---
+    empirical_pairwise_conflict_rate: float
     total_arrivals: int
     total_commits: int
     inconsistent_commit_count: int
@@ -110,7 +120,17 @@ class AggregatedStrategyReport:
     leaked_effect_count: MetricSummary
     compute_cost_amplification: MetricSummary
 
-    # Key supporting diagnostics
+    mean_response_seconds: MetricSummary
+    mean_extra_wait_seconds: MetricSummary
+    p95_extra_wait_seconds: MetricSummary
+    interactive_response_seconds: MetricSummary
+
+    total_cost_usd: MetricSummary
+    ideal_cost_usd: MetricSummary
+    wasted_cost_usd: MetricSummary
+    validator_cost_usd: MetricSummary
+    empirical_pairwise_conflict_rate: MetricSummary
+
     rebranch_count: MetricSummary
     coalesced_arrival_count: MetricSummary
     commit_validation_call_count: MetricSummary
@@ -129,6 +149,21 @@ class AggregatedStrategyReport:
                 "" if self.sweep_parameter_value is None else self.sweep_parameter_value
             ),
             "trial_count": self.trial_count,
+            "mean_extra_wait_seconds_mean": self.mean_extra_wait_seconds.mean,
+            "mean_extra_wait_seconds_ci95": self.mean_extra_wait_seconds.ci95_half_width,
+            "p95_extra_wait_seconds_mean": self.p95_extra_wait_seconds.mean,
+            "p95_extra_wait_seconds_ci95": self.p95_extra_wait_seconds.ci95_half_width,
+            "interactive_response_seconds_mean": self.interactive_response_seconds.mean,
+            "interactive_response_seconds_ci95": self.interactive_response_seconds.ci95_half_width,
+            "mean_response_seconds_mean": self.mean_response_seconds.mean,
+            "mean_response_seconds_ci95": self.mean_response_seconds.ci95_half_width,
+            "total_cost_usd_mean": self.total_cost_usd.mean,
+            "total_cost_usd_ci95": self.total_cost_usd.ci95_half_width,
+            "ideal_cost_usd_mean": self.ideal_cost_usd.mean,
+            "wasted_cost_usd_mean": self.wasted_cost_usd.mean,
+            "wasted_cost_usd_ci95": self.wasted_cost_usd.ci95_half_width,
+            "validator_cost_usd_mean": self.validator_cost_usd.mean,
+            "empirical_pairwise_conflict_rate_mean": self.empirical_pairwise_conflict_rate.mean,
             "mean_latency_amplification_mean": self.mean_latency_amplification.mean,
             "mean_latency_amplification_ci95": self.mean_latency_amplification.ci95_half_width,
             "serializability_violation_rate_mean": self.serializability_violation_rate.mean,
@@ -158,12 +193,12 @@ def aggregate_episodes(
     sweep_parameter_path: str | None = None,
     sweep_parameter_value: Any = None,
 ) -> AggregatedStrategyReport:
-    """Aggregate a batch of Monte Carlo EpisodeMetrics into one report."""
+    """Aggregate a list of EpisodeMetrics into a single AggregatedStrategyReport."""
     tier1_ratios: list[float] = []
-    for episode in episodes:
-        total_checks = episode.tier1_resolved_check_count + episode.tier2_invoked_check_count
+    for ep in episodes:
+        total_checks = ep.tier1_resolved_check_count + ep.tier2_invoked_check_count
         tier1_ratios.append(
-            episode.tier1_resolved_check_count / total_checks if total_checks > 0 else 0.0
+            (ep.tier1_resolved_check_count / total_checks) if total_checks > 0 else 0.0
         )
 
     return AggregatedStrategyReport(
@@ -173,55 +208,72 @@ def aggregate_episodes(
         sweep_parameter_value=sweep_parameter_value,
         trial_count=len(episodes),
         mean_latency_amplification=summarize_scalar_values(
-            [e.mean_latency_amplification for e in episodes]
+            [ep.mean_latency_amplification for ep in episodes]
         ),
         serializability_violation_rate=summarize_scalar_values(
-            [e.serializability_violation_rate for e in episodes]
+            [ep.serializability_violation_rate for ep in episodes]
         ),
         leaked_effect_count=summarize_scalar_values(
-            [float(e.leaked_effect_count) for e in episodes]
+            [float(ep.leaked_effect_count) for ep in episodes]
         ),
         compute_cost_amplification=summarize_scalar_values(
-            [e.compute_cost_amplification for e in episodes]
+            [ep.compute_cost_amplification for ep in episodes]
         ),
-        rebranch_count=summarize_scalar_values([float(e.rebranch_count) for e in episodes]),
+        mean_response_seconds=summarize_scalar_values(
+            [ep.mean_response_seconds for ep in episodes]
+        ),
+        mean_extra_wait_seconds=summarize_scalar_values(
+            [ep.mean_extra_wait_seconds for ep in episodes]
+        ),
+        p95_extra_wait_seconds=summarize_scalar_values(
+            [ep.p95_extra_wait_seconds for ep in episodes]
+        ),
+        interactive_response_seconds=summarize_scalar_values(
+            [ep.interactive_response_seconds for ep in episodes]
+        ),
+        total_cost_usd=summarize_scalar_values([ep.total_cost_usd for ep in episodes]),
+        ideal_cost_usd=summarize_scalar_values([ep.ideal_cost_usd for ep in episodes]),
+        wasted_cost_usd=summarize_scalar_values([ep.wasted_cost_usd for ep in episodes]),
+        validator_cost_usd=summarize_scalar_values([ep.validator_cost_usd for ep in episodes]),
+        empirical_pairwise_conflict_rate=summarize_scalar_values(
+            [ep.empirical_pairwise_conflict_rate for ep in episodes]
+        ),
+        rebranch_count=summarize_scalar_values([float(ep.rebranch_count) for ep in episodes]),
         coalesced_arrival_count=summarize_scalar_values(
-            [float(e.coalesced_arrival_count) for e in episodes]
+            [float(ep.coalesced_arrival_count) for ep in episodes]
         ),
         commit_validation_call_count=summarize_scalar_values(
-            [float(e.commit_validation_call_count) for e in episodes]
+            [float(ep.commit_validation_call_count) for ep in episodes]
         ),
         tier1_filter_hit_ratio=summarize_scalar_values(tier1_ratios),
         prefix_cache_hit_ratio=summarize_scalar_values(
-            [e.prefix_cache_hit_ratio for e in episodes]
+            [ep.prefix_cache_hit_ratio for ep in episodes]
         ),
         unretracted_superseded_effect_count=summarize_scalar_values(
-            [float(e.unretracted_superseded_effect_count) for e in episodes]
+            [float(ep.unretracted_superseded_effect_count) for ep in episodes]
         ),
         p95_latency_amplification=summarize_scalar_values(
-            [e.p95_latency_amplification for e in episodes]
+            [ep.p95_latency_amplification for ep in episodes]
         ),
     )
 
 
 def format_comparison_table(reports: list[AggregatedStrategyReport]) -> str:
-    """Render a compact, readable console table comparing strategies."""
+    """Format an easy-to-read ASCII summary table in real seconds and US Dollars ($)."""
     header = (
-        f"{'Strategy':<28} | {'Sweep':<10} | {'Latency Amp':>13} | "
-        f"{'Incons Rate':>11} | {'Leaked Eff':>10} | {'Cost Amp':>11} | {'Rebranch':>8}"
+        f"{'Strategy':<26} | {'Sweep':<9} | {'Extra Wait (s)':>16} | "
+        f"{'Quick Resp (s)':>15} | {'Session ($)':>13} | {'Viol %':>7} | {'Leaks':>7}"
     )
     divider = "-" * len(header)
     lines = [header, divider]
-    for report in reports:
-        sweep_text = (
-            "-" if report.sweep_parameter_value is None else f"{report.sweep_parameter_value}"
-        )
+    for r in reports:
+        sweep_val = "-" if r.sweep_parameter_value is None else str(r.sweep_parameter_value)
         lines.append(
-            f"{report.strategy_label:<28} | {sweep_text:<10} | "
-            f"{report.mean_latency_amplification.mean:>7.3f}+/-{report.mean_latency_amplification.ci95_half_width:<4.2f} | "
-            f"{report.serializability_violation_rate.mean:>10.4f}  | "
-            f"{report.leaked_effect_count.mean:>10.3f} | "
-            f"{report.compute_cost_amplification.mean:>6.3f}+/-{report.compute_cost_amplification.ci95_half_width:<3.2f} | "
-            f"{report.rebranch_count.mean:>8.2f}"
+            f"{r.strategy_label:<26} | {sweep_val:<9} | "
+            f"{r.mean_extra_wait_seconds.mean:8.1f}+/-{r.mean_extra_wait_seconds.ci95_half_width:<5.1f} | "
+            f"{r.interactive_response_seconds.mean:7.1f}+/-{r.interactive_response_seconds.ci95_half_width:<5.1f} | "
+            f"${r.total_cost_usd.mean:5.2f}+/-{r.total_cost_usd.ci95_half_width:<4.2f} | "
+            f"{100.0 * r.serializability_violation_rate.mean:6.2f}% | "
+            f"{r.leaked_effect_count.mean:7.2f}"
         )
     return "\n".join(lines)

@@ -2,10 +2,10 @@
 
 Advances simulated physical time t >= 0 via a deterministic min-heap event queue,
 faithfully modeling:
-  - Concurrent speculative trajectories over immutable history snapshots H_{v_u}
-  - Append-only prefix caching and partial mid-step preemption billing
-  - Trajectory sandbox effect buffering (A_def) vs eager emission
-  - Work-conserving mid-flight revision coalescing and footprint pruning
+  - Concurrent speculative trajectories over immutable 8K-1M history snapshots H_{v_u}
+  - Coupled KV-cache prefill TTFT, reasoning decode time, and real USD ($) API billing
+  - Trajectory sandbox effect buffering (A_def) vs. eager emission
+  - Continuous-severity (beta in (0, 1]) mid-flight revision coalescing and draft reuse
   - Exclusive serialization lease L for immediate actions (A_imm) and r_max starvation cap
   - Parallel arrival classification (OnArrive) and atomic commit validation (TryCommit)
   - All five shared-history baselines in Table 1 and all Section 5.3 ablations
@@ -41,7 +41,6 @@ from omachine_experiments.simulation.validator import (
 from omachine_experiments.simulation.workload import (
     EffectTiming,
     EpisodeWorkload,
-    RevisionMode,
     StepBlueprint,
     TaskArrival,
 )
@@ -75,9 +74,10 @@ class _PlannedStepExecution:
 
 @dataclass
 class _ExecutedStepFootprintRecord:
-    """Per-step footprint provenance so cancelled/pruned write actions cleanly retract their writes."""
+    """Per-step footprint provenance so invalidated/cancelled steps cleanly retract writes."""
 
     source_arrival_id: int
+    step_index: int
     is_write_step: bool
     explicit_read_slots: frozenset[int]
     implicit_read_slots: frozenset[int]
@@ -103,21 +103,20 @@ class _ActiveTrajectory:
     executed_step_records: list[_ExecutedStepFootprintRecord] = field(default_factory=list)
     rebranch_count: int = 0
 
-    # Monotonic schedule token incremented on preemption/coalescing/rebase to cancel stale events.
     schedule_token: int = 0
 
-    # Active in-flight step metadata (for exact mid-step preemption billing).
+    # Active in-flight step timing metadata (for exact prefill + decode partial preemption billing).
     in_flight_step: _PlannedStepExecution | None = None
     in_flight_context_blocks: tuple[EventTokenBlock, ...] = ()
     in_flight_step_start_time: float = 0.0
-    in_flight_thinking_duration_seconds: float = 0.0
+    in_flight_prefill_duration_seconds: float = 0.0
+    in_flight_generation_duration_seconds: float = 0.0
+    in_flight_total_llm_duration_seconds: float = 0.0
     in_flight_tool_duration_seconds: float = 0.0
     in_flight_has_started_first_step: bool = False
 
-    # Pending arrivals queued for next step boundary (used by STEP_BOUNDARY_STEERING).
     pending_steered_arrivals: list[TaskArrival] = field(default_factory=list)
 
-    # Validation state stored directly on the trajectory (zero shared simulator-global scratch).
     in_commit_validation: bool = False
     waiting_for_barrier_step: _PlannedStepExecution | None = None
     pending_barrier_decision: CommitDecision | None = None
@@ -133,8 +132,11 @@ class _ActiveTrajectory:
         explicit_writes: set[int] = set()
         implicit_writes: set[int] = set()
         only_structured_read_only = True
+        active_steps = 0
 
         for rec in self.executed_step_records:
+            if not rec.read_footprint_pruned or not rec.write_footprint_pruned:
+                active_steps += 1
             if not rec.read_footprint_pruned:
                 explicit_reads.update(rec.explicit_read_slots)
                 implicit_reads.update(rec.implicit_read_slots)
@@ -150,6 +152,7 @@ class _ActiveTrajectory:
             implicit_read_slots=frozenset(implicit_reads),
             implicit_write_slots=frozenset(implicit_writes),
             is_structured_read_only=only_structured_read_only,
+            summarized_step_count=active_steps,
         )
 
     def full_ground_truth_footprint(self) -> CompactFootprint:
@@ -182,10 +185,10 @@ class _ActiveTrajectory:
             implicit_read_slots=frozenset(rem_implicit_reads),
             implicit_write_slots=frozenset(rem_implicit_writes),
             is_structured_read_only=only_ro,
+            summarized_step_count=executed.summarized_step_count + len(pending_steps),
         )
 
     def active_observed_external_versions(self) -> tuple[dict[int, int], dict[int, int]]:
-        """Return (observed_read_versions, observed_write_versions) for unpruned work."""
         fp = self.current_footprint()
         read_versions = {
             slot: self.snapshot_slot_versions.get(slot, 0) for slot in fp.all_read_slots
@@ -246,18 +249,15 @@ class _DiscreteEventProtocolSimulator:
         self._commit_validation_mode = config.protocol.resolved_commit_validation_mode()
         self._max_rebranch_attempts = config.protocol.max_rebranch_attempts
 
-        # Pre-index which arrivals will eventually receive a mid-flight revision in this episode.
         self._targets_with_future_revision: frozenset[int] = frozenset(
             arr.revision_target_arrival_id
             for arr in workload.arrivals
             if arr.revision_target_arrival_id is not None
         )
-        # Revisions already committed onto H_v (maps target_arrival_id -> revision TaskArrival).
         self._committed_revisions_by_target: dict[int, TaskArrival] = {}
 
-        # Core runtime state: (H_v, v, T, W, L).
         self._prefix_cache = PrefixCacheTree(
-            cost_config=config.prefix_cache_cost,
+            pricing_config=config.pricing,
             initial_history_tokens=workload.initial_history_tokens,
         )
         self._committed_version = 0
@@ -271,6 +271,7 @@ class _DiscreteEventProtocolSimulator:
         self._validator = TwoTierValidator(
             validator_config=config.validator,
             contention_config=config.state_contention,
+            pricing_config=config.pricing,
             rng=np.random.default_rng(validator_seed),
         )
 
@@ -279,26 +280,24 @@ class _DiscreteEventProtocolSimulator:
         self._commit_gate_holder_id: int | None = None
         self._is_waking_waiters = False
 
-        # FIFO wait queues for concurrency caps, lease L, and atomic commit gate.
         self._queued_pending_batches: deque[list[TaskArrival]] = deque()
         self._step_lease_waiters: deque[int] = deque()
         self._barrier_lease_waiters: deque[int] = deque()
         self._commit_waiters: deque[int] = deque()
 
-        # Pending asynchronous OnArrive classification outcomes.
         self._pending_classifications: dict[int, _PendingArrivalClassification] = {}
         self._next_classification_id = 1
         self._next_trajectory_id = 1
 
-        # Event queue and clock.
         self._clock_seconds = 0.0
         self._event_heap: list[_ScheduledEvent] = []
         self._next_event_seq = 1
 
-        # Accounting & diagnostic counters.
         self._arrival_commit_times: dict[int, float] = {}
         self._total_oracle_compute_cost = 0.0
+        self._total_oracle_cost_usd = 0.0
         self._total_validator_compute_cost = 0.0
+        self._total_validator_cost_usd = 0.0
         self._rebranch_count = 0
         self._coalesced_arrival_count = 0
         self._arrival_check_call_count = 0
@@ -306,10 +305,6 @@ class _DiscreteEventProtocolSimulator:
         self._tier1_resolved_check_count = 0
         self._tier2_invoked_check_count = 0
         self._max_concurrent_active_trajectories = 0
-
-    # ========================================================================
-    # Main Event Loop
-    # ========================================================================
 
     def run(self) -> EpisodeMetrics:
         for arrival in self._workload.arrivals:
@@ -373,7 +368,6 @@ class _DiscreteEventProtocolSimulator:
     # ========================================================================
 
     def _handle_arrival_received(self, arrival: TaskArrival) -> None:
-        # 1. Single-trajectory baseline: Intra-session FIFO queueing.
         if self._strategy == ConcurrencyStrategy.INTRA_SESSION_QUEUEING:
             if self._active_trajectories:
                 self._queued_pending_batches.append([arrival])
@@ -381,7 +375,6 @@ class _DiscreteEventProtocolSimulator:
                 self._spawn_trajectory([arrival])
             return
 
-        # 2. Single-trajectory baseline: Preemption (abort active run, run arrival, restart aborted batch).
         if self._strategy == ConcurrencyStrategy.PREEMPTION:
             if self._active_trajectories:
                 active = next(iter(self._active_trajectories.values()))
@@ -390,7 +383,6 @@ class _DiscreteEventProtocolSimulator:
             self._spawn_trajectory([arrival])
             return
 
-        # 3. Single-trajectory baseline: Step-boundary steering (D_arr == COALESCE at step boundary).
         if self._strategy == ConcurrencyStrategy.STEP_BOUNDARY_STEERING:
             if self._active_trajectories:
                 active = next(iter(self._active_trajectories.values()))
@@ -400,12 +392,10 @@ class _DiscreteEventProtocolSimulator:
                 self._spawn_trajectory([arrival])
             return
 
-        # 4. Multi-trajectory strategies (Forked sessions, Buffered strict OCC, Staged Commutative).
         if not self._arrival_coalescing_enabled:
             self._dispatch_or_queue_new_batch([arrival])
             return
 
-        # If bounded concurrency queued the target batch before spawning, coalesce in queue cleanly.
         if arrival.revision_target_arrival_id is not None:
             for queued_batch in self._queued_pending_batches:
                 if any(
@@ -416,7 +406,6 @@ class _DiscreteEventProtocolSimulator:
                     self._coalesced_arrival_count += 1
                     return
 
-        # Check all unlocked, non-committing active trajectories in parallel (Algorithm 1 line 65).
         eligible_trajectories = [
             traj
             for traj in self._active_trajectories.values()
@@ -436,7 +425,8 @@ class _DiscreteEventProtocolSimulator:
                 enable_tier1_filter=self._tier1_filter_enabled,
             )
             self._arrival_check_call_count += 1
-            self._total_validator_compute_cost += outcome.compute_cost
+            self._total_validator_compute_cost += outcome.compute_cost_units
+            self._total_validator_cost_usd += outcome.cost_usd
             if outcome.used_tier2:
                 self._tier2_invoked_check_count += 1
             else:
@@ -471,7 +461,6 @@ class _DiscreteEventProtocolSimulator:
         arrival: TaskArrival,
         candidate_conflicting_ids: list[int],
     ) -> None:
-        # Filter to trajectories that are STILL active, unlocked, and not committing.
         conflicting_trajectories = [
             self._active_trajectories[tid]
             for tid in candidate_conflicting_ids
@@ -480,18 +469,14 @@ class _DiscreteEventProtocolSimulator:
             and not self._active_trajectories[tid].in_commit_validation
         ]
 
-        # Case A: No conflicting unlocked branches -> dispatch speculative trajectory (Line 66-67).
         if not conflicting_trajectories:
             self._dispatch_or_queue_new_batch([arrival])
             return
 
-        # Case B: Exactly one conflicting trajectory u -> coalesce in place (Line 68-69).
         if len(conflicting_trajectories) == 1:
-            target_traj = conflicting_trajectories[0]
-            self._coalesce_arrival_in_place(target_traj, arrival)
+            self._coalesce_arrival_in_place(conflicting_trajectories[0], arrival)
             return
 
-        # Case C: Multiple conflicting trajectories -> merge and rebranch from H_v (Line 70-72).
         merged_arrivals: list[TaskArrival] = []
         for traj in conflicting_trajectories:
             self._cancel_in_flight_step_and_bill_partial(traj)
@@ -505,10 +490,8 @@ class _DiscreteEventProtocolSimulator:
         self._dispatch_or_queue_new_batch(merged_arrivals)
 
     def _coalesce_arrival_in_place(self, traj: _ActiveTrajectory, arrival: TaskArrival) -> None:
-        """Preempt `traj`, prune superseded buffered effects & write footprints, and resume."""
         interrupted_step = self._cancel_in_flight_step_and_bill_partial(traj)
         if interrupted_step is not None:
-            # Put interrupted uncompleted step back at head before applying revision logic!
             traj.remaining_steps.appendleft(interrupted_step)
 
         self._remove_trajectory_from_wait_queues(traj.trajectory_id)
@@ -519,12 +502,9 @@ class _DiscreteEventProtocolSimulator:
 
         pruned_any = self._apply_revision_or_append_steps_in_place(traj, arrival)
 
-        # Append brief revocation note + incoming arrival to delta_u (preserving KV prefix cache!).
-        if pruned_any and self._config.prefix_cache_cost.revocation_note_tokens > 0:
+        if pruned_any and self._config.pricing.revocation_note_tokens > 0:
             traj.local_blocks.append(
-                self._prefix_cache.allocate_block(
-                    self._config.prefix_cache_cost.revocation_note_tokens
-                )
+                self._prefix_cache.allocate_block(self._config.pricing.revocation_note_tokens)
             )
         traj.local_blocks.append(self._prefix_cache.allocate_block(arrival.arrival_input_tokens))
         traj.batch_arrivals.append(arrival)
@@ -538,12 +518,11 @@ class _DiscreteEventProtocolSimulator:
     def _apply_revision_or_append_steps_in_place(
         self, traj: _ActiveTrajectory, arrival: TaskArrival
     ) -> bool:
-        """Shared work-conserving in-place revision handler for OnArrive and Steering."""
+        """Continuous-severity (beta in (0, 1]) work-conserving in-place revision handler."""
         if (
             arrival.revision_target_arrival_id is None
             or arrival.revision_target_arrival_id not in traj.batch_arrival_ids
         ):
-            # Independent or false-positive merge: append arrival's normal steps.
             under_old = arrival.arrival_id in self._targets_with_future_revision
             for step_bp in arrival.steps:
                 traj.remaining_steps.append(
@@ -557,35 +536,13 @@ class _DiscreteEventProtocolSimulator:
 
         target_id = arrival.revision_target_arrival_id
         target_arrival = self._workload.arrival_by_id(target_id)
-        is_cancellation = arrival.revision_mode == RevisionMode.CANCEL_TARGET
-        pruned_any = False
+        beta = (
+            1.0
+            if arrival.revision_invalidation_ratio is None
+            else arrival.revision_invalidation_ratio
+        )
+        is_cancellation = arrival.is_full_cancellation
 
-        if self._effect_staging_enabled:
-            # Prune superseded buffered effects from B_u AND retract their write footprints!
-            before_len = len(traj.buffered_effects)
-            traj.buffered_effects = [
-                eff for eff in traj.buffered_effects if eff.source_arrival_id != target_id
-            ]
-            pruned_any = len(traj.buffered_effects) < before_len
-            for rec in traj.executed_step_records:
-                if rec.source_arrival_id == target_id:
-                    rec.write_footprint_pruned = True
-                    if is_cancellation:
-                        rec.read_footprint_pruned = True
-        else:
-            # Eager effects already escaped into W_R and cannot be retracted!
-            updated_eager: list[ActionEffectRecord] = []
-            superseded_ids: set[int] = set()
-            for eff in traj.eagerly_released_effects:
-                if eff.source_arrival_id == target_id:
-                    updated_eager.append(replace(eff, superseded_by_revision=True))
-                    superseded_ids.add(eff.effect_id)
-                else:
-                    updated_eager.append(eff)
-            traj.eagerly_released_effects = updated_eager
-            self._verifier.mark_released_effects_superseded(superseded_ids)
-
-        # Partition remaining steps into target vs other batch members.
         unexecuted_target_steps = [
             step for step in traj.remaining_steps if step.source_arrival_id == target_id
         ]
@@ -593,6 +550,43 @@ class _DiscreteEventProtocolSimulator:
             step for step in traj.remaining_steps if step.source_arrival_id != target_id
         ]
         completed_target_count = max(0, len(target_arrival.steps) - len(unexecuted_target_steps))
+        rework_count = (
+            completed_target_count
+            if is_cancellation
+            else int(math.ceil(beta * completed_target_count))
+        )
+        kept_step_cutoff = max(0, completed_target_count - rework_count)
+
+        pruned_any = False
+        if self._effect_staging_enabled:
+            # Retract buffered effects emitted by invalidated steps (`step_index >= kept_step_cutoff`).
+            retained_effects: list[ActionEffectRecord] = []
+            for eff in traj.buffered_effects:
+                if eff.source_arrival_id == target_id and eff.step_index >= kept_step_cutoff:
+                    pruned_any = True
+                elif eff.source_arrival_id == target_id:
+                    retained_effects.append(replace(eff, emitted_under_superseded_intent=False))
+                else:
+                    retained_effects.append(eff)
+            traj.buffered_effects = retained_effects
+
+            for rec in traj.executed_step_records:
+                if rec.source_arrival_id == target_id and rec.step_index >= kept_step_cutoff:
+                    rec.write_footprint_pruned = True
+                    if is_cancellation:
+                        rec.read_footprint_pruned = True
+        else:
+            # Eagerly emitted effects on invalidated steps already escaped into W_R!
+            updated_eager: list[ActionEffectRecord] = []
+            superseded_ids: set[int] = set()
+            for eff in traj.eagerly_released_effects:
+                if eff.source_arrival_id == target_id and eff.step_index >= kept_step_cutoff:
+                    updated_eager.append(replace(eff, superseded_by_revision=True))
+                    superseded_ids.add(eff.effect_id)
+                else:
+                    updated_eager.append(eff)
+            traj.eagerly_released_effects = updated_eager
+            self._verifier.mark_released_effects_superseded(superseded_ids)
 
         new_queue: deque[_PlannedStepExecution] = deque(other_remaining_steps)
         if is_cancellation:
@@ -605,12 +599,8 @@ class _DiscreteEventProtocolSimulator:
                     )
                 )
         else:
-            # Work-conserving MODIFY_IN_PLACE:
-            # Reuses `coalesced_draft_reuse_ratio` of completed draft steps, reworks the remainder,
-            # finishes all unexecuted target steps under revised intent, and appends adaptation suffix.
-            reuse_ratio = self._config.arrival_stream.coalesced_draft_reuse_ratio
-            rework_count = int(math.ceil((1.0 - reuse_ratio) * completed_target_count))
-            for rework_bp in target_arrival.steps[:rework_count]:
+            # Re-run the invalidated tail of completed steps + remaining steps + adaptation suffix.
+            for rework_bp in target_arrival.steps[kept_step_cutoff:completed_target_count]:
                 new_queue.append(
                     _PlannedStepExecution(
                         source_arrival_id=target_id,
@@ -683,32 +673,26 @@ class _DiscreteEventProtocolSimulator:
     def _build_planned_steps_for_fresh_batch(
         self, batch: list[TaskArrival]
     ) -> deque[_PlannedStepExecution]:
-        """Construct sequential steps for a fresh or rebased batch X_u starting from H_v."""
         in_batch_revisions: dict[int, TaskArrival] = {}
         batch_id_set = {arrival.arrival_id for arrival in batch}
         for arrival in batch:
             if (
                 arrival.revision_target_arrival_id is not None
-                and arrival.revision_mode != RevisionMode.NONE
                 and arrival.revision_target_arrival_id in batch_id_set
             ):
                 in_batch_revisions[arrival.revision_target_arrival_id] = arrival
 
         steps: deque[_PlannedStepExecution] = deque()
         for arrival in batch:
-            # Check if this arrival has already been revised either in-batch or in committed H_v.
             active_revision = in_batch_revisions.get(
                 arrival.arrival_id
             ) or self._committed_revisions_by_target.get(arrival.arrival_id)
 
             if active_revision is not None:
                 if (
-                    active_revision.revision_mode == RevisionMode.CANCEL_TARGET
+                    active_revision.is_full_cancellation
                     or active_revision.arrival_id not in batch_id_set
                 ):
-                    # Either CANCEL_TARGET, or MODIFY_IN_PLACE already committed separately in H_v
-                    # (meaning the standalone revision already executed the revised workflow!):
-                    # run 1 brief confirmation step if revision was outside this batch, then finish.
                     if active_revision.arrival_id not in batch_id_set:
                         for suffix_bp in active_revision.coalesced_suffix_steps[:1]:
                             steps.append(
@@ -725,8 +709,6 @@ class _DiscreteEventProtocolSimulator:
                             )
                     continue
 
-                # In-batch MODIFY_IN_PLACE starting/rebasing from scratch (zero cached draft):
-                # run all S steps under revised intent!
                 for step_bp in arrival.steps:
                     steps.append(
                         _PlannedStepExecution(
@@ -737,7 +719,6 @@ class _DiscreteEventProtocolSimulator:
                     )
                 continue
 
-            # Is `arrival` itself an in-batch revision arrival?
             if (
                 arrival.revision_target_arrival_id is not None
                 and arrival.revision_target_arrival_id in batch_id_set
@@ -752,7 +733,6 @@ class _DiscreteEventProtocolSimulator:
                     )
                 continue
 
-            # Normal unrevised arrival (or standalone revision whose target is not in this batch).
             under_old_intent = arrival.arrival_id in self._targets_with_future_revision
             for step_bp in arrival.steps:
                 steps.append(
@@ -766,7 +746,6 @@ class _DiscreteEventProtocolSimulator:
         return steps
 
     def _abort_trajectory_for_preemption(self, traj: _ActiveTrajectory) -> list[TaskArrival]:
-        """Abort active trajectory under PREEMPTION baseline; eager effects remain leaked in W_R."""
         self._cancel_in_flight_step_and_bill_partial(traj)
         self._remove_trajectory_from_wait_queues(traj.trajectory_id)
         if self._lease_holder_id == traj.trajectory_id:
@@ -780,7 +759,6 @@ class _DiscreteEventProtocolSimulator:
         traj: _ActiveTrajectory,
         acquire_lease_if_capped: bool,
     ) -> None:
-        """Reset u onto latest committed version H_v (Algorithm 1 lines 81 & 97)."""
         traj.schedule_token += 1
         traj.in_flight_step = None
         traj.in_flight_has_started_first_step = False
@@ -814,31 +792,30 @@ class _DiscreteEventProtocolSimulator:
     def _cancel_in_flight_step_and_bill_partial(
         self, traj: _ActiveTrajectory
     ) -> _PlannedStepExecution | None:
-        """Cancel scheduled STEP_COMPLETED event, charge partial LLM cost, and return interrupted step."""
         traj.schedule_token += 1
         if traj.in_flight_step is None:
             return None
 
         step = traj.in_flight_step
         elapsed_seconds = max(0.0, self._clock_seconds - traj.in_flight_step_start_time)
-        think_duration = traj.in_flight_thinking_duration_seconds
 
-        if think_duration > 0.0 and elapsed_seconds < think_duration:
-            ratio = elapsed_seconds / think_duration
+        if elapsed_seconds < traj.in_flight_total_llm_duration_seconds:
             billing = self._prefix_cache.bill_partial_preempted_step(
                 context_blocks=traj.in_flight_context_blocks,
                 planned_output_tokens=step.blueprint.output_generation_tokens,
-                elapsed_thinking_ratio=ratio,
+                prefill_duration_seconds=traj.in_flight_prefill_duration_seconds,
+                generation_duration_seconds=traj.in_flight_generation_duration_seconds,
+                elapsed_step_seconds=elapsed_seconds,
             )
-            self._total_oracle_compute_cost += billing.compute_cost
         else:
             billing = self._prefix_cache.bill_full_step(
                 context_blocks=traj.in_flight_context_blocks,
                 output_tokens=step.blueprint.output_generation_tokens,
-                sampled_thinking_seconds=think_duration,
+                generation_thinking_seconds=traj.in_flight_generation_duration_seconds,
             )
-            self._total_oracle_compute_cost += billing.compute_cost
 
+        self._total_oracle_compute_cost += billing.compute_cost_units
+        self._total_oracle_cost_usd += billing.cost_usd
         traj.in_flight_step = None
         return step
 
@@ -847,17 +824,14 @@ class _DiscreteEventProtocolSimulator:
     # ========================================================================
 
     def _schedule_next_step_or_wait(self, traj: _ActiveTrajectory) -> None:
-        """Start u's next step if lease permits (L in {bot, u}), else wait on lease queue."""
         if self._lease_holder_id not in (None, traj.trajectory_id):
             if traj.trajectory_id not in self._step_lease_waiters:
                 self._step_lease_waiters.append(traj.trajectory_id)
             return
 
-        # Line 75: Sync snapshot onto latest committed version before starting first step!
         if not traj.in_flight_has_started_first_step:
             traj.snapshot_version = self._committed_version
             traj.snapshot_slot_versions = self._verifier.snapshot_all_slot_versions()
-            # Refresh steps if a target's revision committed while waiting for lease before step 1!
             if any(
                 arr.arrival_id in self._committed_revisions_by_target for arr in traj.batch_arrivals
             ):
@@ -871,21 +845,22 @@ class _DiscreteEventProtocolSimulator:
 
         next_step = traj.remaining_steps.popleft()
         context_blocks = self._assemble_context_blocks(traj)
-        thinking_seconds = self._prefix_cache.preview_thinking_duration_seconds(
+        prefill_s, total_llm_s = self._prefix_cache.preview_step_llm_duration_seconds(
             context_blocks=context_blocks,
-            planned_output_tokens=next_step.blueprint.output_generation_tokens,
-            sampled_thinking_seconds=next_step.blueprint.thinking_duration_seconds,
+            generation_thinking_seconds=next_step.blueprint.thinking_duration_seconds,
         )
         tool_seconds = next_step.blueprint.tool_duration_seconds
 
         traj.in_flight_step = next_step
         traj.in_flight_context_blocks = context_blocks
         traj.in_flight_step_start_time = self._clock_seconds
-        traj.in_flight_thinking_duration_seconds = thinking_seconds
+        traj.in_flight_prefill_duration_seconds = prefill_s
+        traj.in_flight_generation_duration_seconds = next_step.blueprint.thinking_duration_seconds
+        traj.in_flight_total_llm_duration_seconds = total_llm_s
         traj.in_flight_tool_duration_seconds = tool_seconds
 
         self._push_event(
-            timestamp_seconds=self._clock_seconds + thinking_seconds + tool_seconds,
+            timestamp_seconds=self._clock_seconds + total_llm_s + tool_seconds,
             kind=_EventKind.STEP_COMPLETED,
             target_id=traj.trajectory_id,
             expected_token=traj.schedule_token,
@@ -902,13 +877,13 @@ class _DiscreteEventProtocolSimulator:
         billing = self._prefix_cache.bill_full_step(
             context_blocks=traj.in_flight_context_blocks,
             output_tokens=step.blueprint.output_generation_tokens,
-            sampled_thinking_seconds=traj.in_flight_thinking_duration_seconds,
+            generation_thinking_seconds=traj.in_flight_generation_duration_seconds,
         )
-        self._total_oracle_compute_cost += billing.compute_cost
+        self._total_oracle_compute_cost += billing.compute_cost_units
+        self._total_oracle_cost_usd += billing.cost_usd
 
         self._record_executed_step_footprint(traj, step)
 
-        # Check immediate-action early barrier (Algorithm 1 lines 77-85).
         is_immediate_action = (
             step.blueprint.effect_timing == EffectTiming.IMMEDIATE and self._effect_staging_enabled
         )
@@ -923,7 +898,6 @@ class _DiscreteEventProtocolSimulator:
         self._finalize_step_effects_and_continue(traj, step)
 
     def _enter_immediate_barrier(self, traj: _ActiveTrajectory) -> None:
-        """Acquire exclusive lease L at immediate action and validate against Delta_{v_u:v}."""
         self._lease_holder_id = traj.trajectory_id
         step = traj.waiting_for_barrier_step
         assert step is not None
@@ -956,7 +930,8 @@ class _DiscreteEventProtocolSimulator:
             full_ground_truth_trajectory_footprint=traj.full_ground_truth_footprint(),
         )
         self._commit_validation_call_count += 1
-        self._total_validator_compute_cost += outcome.compute_cost
+        self._total_validator_compute_cost += outcome.compute_cost_units
+        self._total_validator_cost_usd += outcome.cost_usd
         if outcome.used_tier2:
             self._tier2_invoked_check_count += 1
         else:
@@ -1033,7 +1008,6 @@ class _DiscreteEventProtocolSimulator:
             self._enter_try_commit(traj)
 
     def _drain_steered_arrivals_at_step_boundary(self, traj: _ActiveTrajectory) -> None:
-        """Inject arrivals buffered during the step under STEP_BOUNDARY_STEERING."""
         pending = list(traj.pending_steered_arrivals)
         traj.pending_steered_arrivals.clear()
 
@@ -1080,7 +1054,8 @@ class _DiscreteEventProtocolSimulator:
             full_ground_truth_trajectory_footprint=traj.full_ground_truth_footprint(),
         )
         self._commit_validation_call_count += 1
-        self._total_validator_compute_cost += outcome.compute_cost
+        self._total_validator_compute_cost += outcome.compute_cost_units
+        self._total_validator_cost_usd += outcome.cost_usd
         if outcome.used_tier2:
             self._tier2_invoked_check_count += 1
         else:
@@ -1121,7 +1096,6 @@ class _DiscreteEventProtocolSimulator:
             self._wake_waiters()
 
     def _execute_commit(self, traj: _ActiveTrajectory) -> None:
-        """Atomically commit trajectory u onto H_v (Algorithm 1 lines 94-95)."""
         self._committed_version += 1
         self._committed_history_blocks.extend(traj.local_blocks)
         self._history_length_at_version[self._committed_version] = len(
@@ -1150,10 +1124,7 @@ class _DiscreteEventProtocolSimulator:
 
         for arrival in traj.batch_arrivals:
             self._arrival_commit_times[arrival.arrival_id] = self._clock_seconds
-            if (
-                arrival.revision_target_arrival_id is not None
-                and arrival.revision_mode != RevisionMode.NONE
-            ):
+            if arrival.revision_target_arrival_id is not None:
                 self._committed_revisions_by_target[arrival.revision_target_arrival_id] = arrival
 
         del self._active_trajectories[traj.trajectory_id]
@@ -1169,7 +1140,6 @@ class _DiscreteEventProtocolSimulator:
         self._wake_waiters()
 
     def _wake_waiters(self) -> None:
-        """Iteratively wake ready commit, immediate-barrier, and step waiters without recursion."""
         if self._is_waking_waiters:
             return
         self._is_waking_waiters = True
@@ -1216,10 +1186,6 @@ class _DiscreteEventProtocolSimulator:
         finally:
             self._is_waking_waiters = False
 
-    # ========================================================================
-    # Internal Helpers & Metrics Assembly
-    # ========================================================================
-
     def _assemble_context_blocks(self, traj: _ActiveTrajectory) -> tuple[EventTokenBlock, ...]:
         base_len = self._history_length_at_version[traj.snapshot_version]
         return tuple(self._committed_history_blocks[:base_len]) + tuple(traj.local_blocks)
@@ -1231,6 +1197,7 @@ class _DiscreteEventProtocolSimulator:
         traj.executed_step_records.append(
             _ExecutedStepFootprintRecord(
                 source_arrival_id=step.source_arrival_id,
+                step_index=bp.step_index,
                 is_write_step=bp.is_write_step,
                 explicit_read_slots=bp.explicit_read_slots,
                 implicit_read_slots=bp.implicit_read_slots,
@@ -1258,22 +1225,56 @@ class _DiscreteEventProtocolSimulator:
 
     def _build_episode_metrics(self) -> EpisodeMetrics:
         normalized_latencies: list[float] = []
+        response_seconds_list: list[float] = []
+        extra_wait_seconds_list: list[float] = []
+        interactive_responses: list[float] = []
         ideal_compute_total = 0.0
+        ideal_usd_total = 0.0
+
         for arrival in self._workload.arrivals:
             commit_time = self._arrival_commit_times[arrival.arrival_id]
-            effective_latency = max(0.0, commit_time - arrival.arrival_time_seconds)
-            normalized_latencies.append(effective_latency / arrival.standalone_latency_seconds)
+            response_s = max(0.0, commit_time - arrival.arrival_time_seconds)
+            extra_wait_s = max(0.0, response_s - arrival.standalone_latency_seconds)
+
+            response_seconds_list.append(response_s)
+            extra_wait_seconds_list.append(extra_wait_s)
+            normalized_latencies.append(response_s / arrival.standalone_latency_seconds)
+            if arrival.standalone_latency_seconds <= 30.0:
+                interactive_responses.append(response_s)
+
             ideal_compute_total += arrival.standalone_compute_cost
+            ideal_usd_total += arrival.standalone_cost_usd
+
+        if not interactive_responses and self._workload.arrivals:
+            # Fallback when every request in a heavy deep-thinking world exceeds 30s standalone:
+            # take the lightest quartile of requests by standalone duration.
+            sorted_by_standalone = sorted(
+                self._workload.arrivals, key=lambda a: a.standalone_latency_seconds
+            )
+            cutoff_count = max(1, len(sorted_by_standalone) // 4)
+            interactive_responses = [
+                max(0.0, self._arrival_commit_times[a.arrival_id] - a.arrival_time_seconds)
+                for a in sorted_by_standalone[:cutoff_count]
+            ]
 
         total_compute_cost = self._total_oracle_compute_cost + self._total_validator_compute_cost
+        total_cost_usd = self._total_oracle_cost_usd + self._total_validator_cost_usd
+        wasted_cost_usd = max(0.0, total_cost_usd - ideal_usd_total)
+
         mean_latency_amp = float(np.mean(normalized_latencies)) if normalized_latencies else 1.0
         p95_latency_amp = (
             float(np.percentile(normalized_latencies, 95)) if normalized_latencies else 1.0
         )
+        mean_response_s = float(np.mean(response_seconds_list)) if response_seconds_list else 0.0
+        mean_extra_wait_s = (
+            float(np.mean(extra_wait_seconds_list)) if extra_wait_seconds_list else 0.0
+        )
+        p95_extra_wait_s = (
+            float(np.percentile(extra_wait_seconds_list, 95)) if extra_wait_seconds_list else 0.0
+        )
+        interactive_resp_s = float(np.mean(interactive_responses)) if interactive_responses else 0.0
         cost_amp = total_compute_cost / max(1e-9, ideal_compute_total)
 
-        # Exact count of released external effects emitted under pre-revision intent whose
-        # revision arrived before the target completed.
         superseded_effect_ids: set[int] = set(self._verifier.direct_superseded_effect_ids)
         for arrival in self._workload.arrivals:
             if arrival.revision_target_arrival_id is not None:
@@ -1292,6 +1293,15 @@ class _DiscreteEventProtocolSimulator:
             serializability_violation_rate=self._verifier.serializability_violation_rate,
             leaked_effect_count=self._verifier.leaked_effect_count,
             compute_cost_amplification=cost_amp,
+            mean_response_seconds=mean_response_s,
+            mean_extra_wait_seconds=mean_extra_wait_s,
+            p95_extra_wait_seconds=p95_extra_wait_s,
+            interactive_response_seconds=interactive_resp_s,
+            total_cost_usd=total_cost_usd,
+            ideal_cost_usd=ideal_usd_total,
+            wasted_cost_usd=wasted_cost_usd,
+            validator_cost_usd=self._total_validator_cost_usd,
+            empirical_pairwise_conflict_rate=self._workload.empirical_pairwise_conflict_rate,
             total_arrivals=len(self._workload.arrivals),
             total_commits=len(self._verifier.commits),
             inconsistent_commit_count=self._verifier.inconsistent_commit_count,

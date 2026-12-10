@@ -1,8 +1,9 @@
-"""Unified parametric probability distributions for domain-agnostic simulation.
+"""Unified parametric probability distributions and Gaussian-copula samplers.
 
-Every stochastic quantity in the simulator (inter-arrival gaps, step counts, LLM thinking
-durations, token counts, tool delays, validator latencies) accepts any DistributionSpec
-below so distribution shapes can be swept purely through configuration.
+Every stochastic quantity in the simulator (bursty inter-arrival gaps, tool-call counts,
+LLM reasoning durations, tool execution delays, observation tokens, revision invalidation
+ratios, and validator latencies) accepts any `DistributionSpec` below so distribution
+shapes and tail heaviness can be varied purely through configuration.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
-from scipy.stats import truncnorm
+from scipy.stats import norm, truncnorm
 
 
 @runtime_checkable
@@ -90,10 +91,7 @@ class UniformDist:
 
 @dataclass(frozen=True)
 class TruncatedNormalDist:
-    """Exact truncated Gaussian distribution over [low, high].
-
-    Example: LLM thinking duration with mean=18s, std=10s, bounded to [5s, 60s].
-    """
+    """Exact truncated Gaussian distribution over [low, high]."""
 
     mean: float
     std: float
@@ -116,8 +114,6 @@ class TruncatedNormalDist:
         lower_z = (self.low - self.mean) / self.std
         upper_z = (self.high - self.mean) / self.std if self.high is not None else float("inf")
 
-        # Fast exact rejection sampling when acceptance probability is non-trivial (~1000x faster
-        # than scalar scipy.stats.truncnorm.rvs while producing the exact same conditional PDF).
         cdf_low = 0.5 * math.erfc(-lower_z / math.sqrt(2.0))
         cdf_high = 1.0 if math.isinf(upper_z) else 0.5 * math.erfc(-upper_z / math.sqrt(2.0))
         if cdf_high - cdf_low >= 0.05:
@@ -195,7 +191,7 @@ class LogNormalDist:
 
 @dataclass(frozen=True)
 class ExponentialDist:
-    """Exponential distribution (Poisson inter-arrival gaps), parameterized by its mean."""
+    """Exponential distribution (memoryless Poisson gaps), parameterized by its mean."""
 
     mean: float
     low: float = 0.0
@@ -229,8 +225,95 @@ class ExponentialDist:
 
 
 @dataclass(frozen=True)
+class WeibullDist:
+    """Weibull distribution parameterized by exact mean and burstiness shape.
+
+    `shape < 1.0` produces bursty clustered arrivals interspersed with long quiet gaps;
+    `shape == 1.0` recovers the memoryless Exponential distribution.
+    """
+
+    mean: float
+    shape: float = 0.75
+    low: float = 0.0
+    high: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.mean <= 0.0:
+            raise ValueError(f"WeibullDist.mean must be > 0, got {self.mean}")
+        if self.shape <= 0.0:
+            raise ValueError(f"WeibullDist.shape must be > 0, got {self.shape}")
+        if self.high is not None and self.low > self.high:
+            raise ValueError(f"WeibullDist requires low <= high, got [{self.low}, {self.high}]")
+
+    @property
+    def scale(self) -> float:
+        return self.mean / math.gamma(1.0 + 1.0 / self.shape)
+
+    def sample_float(self, rng: np.random.Generator) -> float:
+        raw = self.scale * float(rng.weibull(self.shape))
+        clipped = max(self.low, raw)
+        return float(min(clipped, self.high) if self.high is not None else clipped)
+
+    def sample_int(self, rng: np.random.Generator, minimum: int = 0) -> int:
+        return max(minimum, int(round(self.sample_float(rng))))
+
+    def expected_value(self) -> float:
+        clipped = max(self.low, self.mean)
+        return float(min(clipped, self.high) if self.high is not None else clipped)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "weibull",
+            "mean": float(self.mean),
+            "shape": float(self.shape),
+            "low": float(self.low),
+            "high": None if self.high is None else float(self.high),
+        }
+
+
+@dataclass(frozen=True)
+class BetaInvalidationDist:
+    """Continuous revision invalidation severity in (0, 1] with point mass at 1.0 (full cancel).
+
+    Unifies minor edits (beta ~ 0.15), major pivots (beta ~ 0.75), and full task cancellations
+    (beta = 1.0) into one continuous probability distribution without binary hard cuts.
+    """
+
+    cancel_probability: float = 0.30
+    alpha: float = 2.0
+    beta: float = 3.0
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.cancel_probability <= 1.0:
+            raise ValueError("BetaInvalidationDist.cancel_probability must be in [0.0, 1.0]")
+        if self.alpha <= 0.0 or self.beta <= 0.0:
+            raise ValueError("BetaInvalidationDist alpha and beta must be > 0")
+
+    def sample_float(self, rng: np.random.Generator) -> float:
+        if float(rng.random()) < self.cancel_probability:
+            return 1.0
+        draw = float(rng.beta(self.alpha, self.beta))
+        return max(0.05, min(0.98, draw))
+
+    def sample_int(self, rng: np.random.Generator, minimum: int = 0) -> int:
+        return max(minimum, int(round(self.sample_float(rng))))
+
+    def expected_value(self) -> float:
+        beta_mean = self.alpha / (self.alpha + self.beta)
+        return self.cancel_probability * 1.0 + (1.0 - self.cancel_probability) * beta_mean
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "beta_invalidation",
+            "cancel_probability": float(self.cancel_probability),
+            "alpha": float(self.alpha),
+            "beta": float(self.beta),
+        }
+
+
+@dataclass(frozen=True)
 class BimodalDist:
-    """Two-component mixture distribution (e.g., fast queries mixed with slow deep tasks)."""
+    """Two-component mixture distribution (e.g., fast responses mixed with deep reasoning bursts)."""
 
     primary: DistributionSpec
     secondary: DistributionSpec
@@ -271,7 +354,7 @@ class IntegerDist:
     """Discrete integer wrapper around any underlying distribution, clamped to [min_value, max_value]."""
 
     underlying: DistributionSpec
-    min_value: int = 1
+    min_value: int = 0
     max_value: int | None = None
 
     def __post_init__(self) -> None:
@@ -307,6 +390,81 @@ class IntegerDist:
         }
 
 
+def sample_float_from_normal_copula(
+    dist: DistributionSpec,
+    standard_normal_z: float,
+    rng: np.random.Generator,
+) -> float:
+    """Map a standard Gaussian score `z ~ N(0, 1)` to `dist` while preserving exact marginals.
+
+    Enables smooth continuous correlation (Gaussian copula) between task tool-call count M
+    and per-step thinking depth without distorting either variable's marginal distribution.
+    """
+    if isinstance(dist, ConstantDist):
+        return dist.value
+
+    if isinstance(dist, LogNormalDist):
+        raw = dist.median * math.exp(dist.sigma * standard_normal_z)
+        clipped = max(dist.low, raw)
+        return float(min(clipped, dist.high) if dist.high is not None else clipped)
+
+    if isinstance(dist, IntegerDist):
+        inner = sample_float_from_normal_copula(dist.underlying, standard_normal_z, rng)
+        clamped = max(dist.min_value, int(round(inner)))
+        if dist.max_value is not None:
+            clamped = min(clamped, dist.max_value)
+        return float(clamped)
+
+    u = min(1.0 - 1e-12, max(1e-12, 0.5 * math.erfc(-standard_normal_z / math.sqrt(2.0))))
+
+    if isinstance(dist, UniformDist):
+        return float(dist.low + u * (dist.high - dist.low))
+
+    if isinstance(dist, ExponentialDist):
+        raw = -dist.mean * math.log(1.0 - u)
+        clipped = max(dist.low, raw)
+        return float(min(clipped, dist.high) if dist.high is not None else clipped)
+
+    if isinstance(dist, WeibullDist):
+        raw = dist.scale * ((-math.log(1.0 - u)) ** (1.0 / dist.shape))
+        clipped = max(dist.low, raw)
+        return float(min(clipped, dist.high) if dist.high is not None else clipped)
+
+    if isinstance(dist, TruncatedNormalDist):
+        if dist.std == 0.0:
+            clipped = max(dist.low, dist.mean)
+            return float(min(clipped, dist.high) if dist.high is not None else clipped)
+        lower_z = (dist.low - dist.mean) / dist.std
+        upper_z = (dist.high - dist.mean) / dist.std if dist.high is not None else float("inf")
+        cdf_low = 0.5 * math.erfc(-lower_z / math.sqrt(2.0))
+        cdf_high = 1.0 if math.isinf(upper_z) else 0.5 * math.erfc(-upper_z / math.sqrt(2.0))
+        target_p = min(1.0 - 1e-12, max(1e-12, cdf_low + u * max(0.0, cdf_high - cdf_low)))
+        return float(dist.mean + dist.std * float(norm.ppf(target_p)))
+
+    if isinstance(dist, BimodalDist):
+        p_primary = 1.0 - dist.secondary_probability
+        if u < p_primary and p_primary > 0.0:
+            sub_u = min(1.0 - 1e-12, max(1e-12, u / p_primary))
+            return sample_float_from_normal_copula(dist.primary, float(norm.ppf(sub_u)), rng)
+        sub_u = min(
+            1.0 - 1e-12,
+            max(1e-12, (u - p_primary) / max(1e-12, dist.secondary_probability)),
+        )
+        return sample_float_from_normal_copula(dist.secondary, float(norm.ppf(sub_u)), rng)
+
+    return dist.sample_float(rng)
+
+
+def sample_int_from_normal_copula(
+    dist: DistributionSpec,
+    standard_normal_z: float,
+    rng: np.random.Generator,
+    minimum: int = 0,
+) -> int:
+    """Integer counterpart of `sample_float_from_normal_copula`."""
+    return max(minimum, int(round(sample_float_from_normal_copula(dist, standard_normal_z, rng))))
+
+
 def distribution_from_dict(payload: dict[str, Any]) -> DistributionSpec:
     """Deserialize a DistributionSpec from a plain YAML/JSON dictionary."""
     kind = payload.get("kind")
@@ -334,6 +492,19 @@ def distribution_from_dict(payload: dict[str, Any]) -> DistributionSpec:
             low=float(payload.get("low", 0.0)),
             high=None if payload.get("high") is None else float(payload["high"]),
         )
+    if kind == "weibull":
+        return WeibullDist(
+            mean=float(payload["mean"]),
+            shape=float(payload.get("shape", 0.75)),
+            low=float(payload.get("low", 0.0)),
+            high=None if payload.get("high") is None else float(payload["high"]),
+        )
+    if kind == "beta_invalidation":
+        return BetaInvalidationDist(
+            cancel_probability=float(payload.get("cancel_probability", 0.30)),
+            alpha=float(payload.get("alpha", 2.0)),
+            beta=float(payload.get("beta", 3.0)),
+        )
     if kind == "bimodal":
         return BimodalDist(
             primary=distribution_from_dict(payload["primary"]),
@@ -343,7 +514,7 @@ def distribution_from_dict(payload: dict[str, Any]) -> DistributionSpec:
     if kind == "integer":
         return IntegerDist(
             underlying=distribution_from_dict(payload["underlying"]),
-            min_value=int(payload.get("min_value", 1)),
+            min_value=int(payload.get("min_value", 0)),
             max_value=None if payload.get("max_value") is None else int(payload["max_value"]),
         )
     raise ValueError(f"Unsupported distribution kind: {kind!r}")

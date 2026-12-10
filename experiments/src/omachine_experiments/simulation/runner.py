@@ -1,8 +1,8 @@
-"""Batch CRN experiment runner and CLI entrypoint (`om-sim`).
+"""Batch CRN experiment runner, 15-D Latin-Hypercube sampler, and CLI entrypoint (`om-sim`).
 
-Executes single presets, custom YAML configs, randomized parameter ensembles, or all paper
-suites with deterministic Common Random Numbers, writing config snapshots, raw episode JSONL,
-and aggregated summary CSV files into `experiments/results/`.
+Executes single presets, custom YAML configs, 2,000-world Latin-hypercube parameter ensembles,
+or all paper suites with deterministic Common Random Numbers, writing config snapshots, raw
+episode JSONL, and aggregated summary CSV files into `experiments/results/`.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -18,17 +19,16 @@ import numpy as np
 from scipy.stats import qmc
 
 from omachine_experiments.config import (
-    ImmediateStepPlacement,
     RandomizedEnsembleConfig,
     SimulationExperimentConfig,
 )
 from omachine_experiments.distributions import (
     BimodalDist,
     DistributionSpec,
-    ExponentialDist,
     IntegerDist,
     LogNormalDist,
     TruncatedNormalDist,
+    WeibullDist,
 )
 from omachine_experiments.metrics import (
     AggregatedStrategyReport,
@@ -46,45 +46,51 @@ from omachine_experiments.simulation.workload import generate_episode_workload
 
 
 def _format_sweep_value_label(value: Any) -> Any:
-    """Convert DistributionSpec sweep points (e.g. ConstantDist(0.25)) into clean scalar labels."""
+    """Convert DistributionSpec sweep points into clean scalar labels (e.g. median or mean)."""
+    if isinstance(value, LogNormalDist):
+        return round(value.median, 6)
+    if isinstance(value, WeibullDist):
+        return round(value.mean, 6)
     if isinstance(value, DistributionSpec):
         return round(value.expected_value(), 6)
     return value
 
 
 def _build_thinking_distribution(
-    family: str, mean_seconds: float, max_seconds: float
+    family: str,
+    median_seconds: float,
+    max_seconds: float = 600.0,
 ) -> DistributionSpec:
-    """Construct a thinking-duration distribution of the requested family around `mean_seconds`."""
-    if family == "log_normal":
-        # Heavy-tailed right-skewed thinking latency (median below mean, long upper tail).
-        return LogNormalDist(
-            median=max(0.4, 0.80 * mean_seconds),
-            sigma=0.55,
-            low=0.3,
-            high=max_seconds,
-        )
+    """Construct a 1s-600s thinking-duration distribution of the requested family."""
     if family == "bimodal":
-        # Fast conversational response (75%) mixed with deep reasoning spikes (25%).
-        fast = TruncatedNormalDist(
-            mean=max(0.4, 0.55 * mean_seconds),
-            std=0.20 * mean_seconds,
-            low=0.3,
+        # Fast conversational turns (75%) mixed with deep 100s-600s reasoning episodes (25%).
+        fast = LogNormalDist(
+            median=max(1.2, 0.55 * median_seconds),
+            sigma=0.65,
+            low=1.0,
             high=max_seconds,
         )
-        deep = TruncatedNormalDist(
-            mean=min(max_seconds * 0.9, 2.35 * mean_seconds),
-            std=0.45 * mean_seconds,
-            low=0.5,
+        deep = LogNormalDist(
+            median=min(max_seconds * 0.75, max(35.0, 4.2 * median_seconds)),
+            sigma=0.60,
+            low=10.0,
             high=max_seconds,
         )
         return BimodalDist(primary=fast, secondary=deep, secondary_probability=0.25)
 
-    # Default: TruncatedNormalDist
-    return TruncatedNormalDist(
-        mean=mean_seconds,
-        std=0.35 * mean_seconds,
-        low=max(0.3, 0.25 * mean_seconds),
+    if family == "truncated_normal":
+        return TruncatedNormalDist(
+            mean=median_seconds * 1.35,
+            std=0.85 * median_seconds,
+            low=1.0,
+            high=max_seconds,
+        )
+
+    # Default: heavy-tailed right-skewed LogNormal spanning [1s, 600s].
+    return LogNormalDist(
+        median=max(1.0, median_seconds),
+        sigma=1.15,
+        low=1.0,
         high=max_seconds,
     )
 
@@ -95,16 +101,11 @@ def sample_lhs_world_configs(
     num_worlds: int,
     master_seed: int,
 ) -> list[SimulationExperimentConfig]:
-    """Generate `num_worlds` space-filling operating worlds via Latin Hypercube Sampling (LHS).
-
-    Stratifies evenly across `ensemble.thinking_distribution_families` and fills all 13
-    environment hyperparameter dimensions uniformly without clustering or blind spots.
-    """
-    sampler = qmc.LatinHypercube(d=13, seed=master_seed)
+    """Generate `num_worlds` space-filling operating worlds via 15-D Latin Hypercube Sampling."""
+    sampler = qmc.LatinHypercube(d=15, seed=master_seed)
     unit_hypercube = sampler.random(n=num_worlds)
     rng = np.random.default_rng(master_seed)
 
-    # Balanced stratification across thinking-time distribution families, shuffled deterministically.
     num_families = len(ensemble.thinking_distribution_families)
     family_indices = np.arange(num_worlds) % num_families
     rng.shuffle(family_indices)
@@ -113,83 +114,94 @@ def sample_lhs_world_configs(
         low, high = bounds
         return low + unit_hypercube[:, col] * (high - low)
 
+    def _log_scale_int(col: int, bounds: tuple[int, int]) -> np.ndarray:
+        log_low = math.log(max(1, bounds[0]))
+        log_high = math.log(max(1, bounds[1]))
+        return np.round(np.exp(log_low + unit_hypercube[:, col] * (log_high - log_low))).astype(int)
+
     arr_low, arr_high = ensemble.arrival_count_range
     arrival_counts = np.floor(
         arr_low + unit_hypercube[:, 0] * (arr_high - arr_low + 0.999999)
     ).astype(int)
     mean_iats = _scale(1, ensemble.mean_inter_arrival_seconds_range)
-    long_probs = _scale(2, ensemble.long_task_probability_range)
-    long_steps_means = _scale(3, ensemble.long_task_mean_steps_range)
-    long_think_means = _scale(4, ensemble.long_task_mean_thinking_seconds_range)
-    short_think_means = _scale(5, ensemble.short_task_mean_thinking_seconds_range)
-    p_confs = _scale(6, ensemble.pairwise_conflict_probability_range)
-    implicit_probs = _scale(7, ensemble.implicit_dependency_probability_range)
-    rev_probs = _scale(8, ensemble.mid_flight_revision_probability_range)
-    p_imms = _scale(9, ensemble.immediate_write_fraction_range)
-    gammas = _scale(10, ensemble.cached_prefill_discount_range)
-    omegas = _scale(11, ensemble.output_token_cost_weight_range)
-    tier2_lats = _scale(12, ensemble.tier2_mean_latency_seconds_range)
+    tool_medians = _scale(2, ensemble.tool_call_median_range)
+    think_medians = _scale(3, ensemble.step_thinking_median_seconds_range)
+    alphas = _scale(4, ensemble.complexity_correlation_range)
+    tool_exec_medians = _scale(5, ensemble.tool_execution_median_seconds_range)
+    history_tokens = _log_scale_int(6, ensemble.initial_history_tokens_range)
+    zipf_skews = _scale(7, ensemble.zipf_skew_range)
+    implicit_probs = _scale(8, ensemble.implicit_dependency_probability_range)
+    rev_probs = _scale(9, ensemble.mid_flight_revision_probability_range)
+    write_probs = _scale(10, ensemble.write_effect_probability_range)
+    imm_fracs = _scale(11, ensemble.immediate_write_fraction_range)
+    cache_discounts = _scale(12, ensemble.cached_prefill_discount_range)
+    tier2_medians = _scale(13, ensemble.tier2_median_latency_seconds_range)
+    judge_accs = _scale(14, ensemble.target_judge_accuracy_range)
 
     configs: list[SimulationExperimentConfig] = []
     for idx in range(num_worlds):
         family = ensemble.thinking_distribution_families[int(family_indices[idx])]
         mean_iat = float(mean_iats[idx])
-        tier2_mean_lat = float(tier2_lats[idx])
+        tier2_med = float(tier2_medians[idx])
 
         cfg = replace(
             base_config,
+            task=replace(
+                base_config.task,
+                tool_call_count=IntegerDist(
+                    LogNormalDist(
+                        median=float(tool_medians[idx]),
+                        sigma=1.05,
+                        low=0.0,
+                        high=25.0,
+                    ),
+                    min_value=0,
+                    max_value=25,
+                ),
+                step_thinking_seconds=_build_thinking_distribution(
+                    family=family,
+                    median_seconds=float(think_medians[idx]),
+                    max_seconds=600.0,
+                ),
+                complexity_thinking_correlation=float(alphas[idx]),
+                tool_execution_seconds=LogNormalDist(
+                    median=float(tool_exec_medians[idx]),
+                    sigma=1.40,
+                    low=0.2,
+                    high=3000.0,
+                ),
+                write_effect_probability=float(write_probs[idx]),
+                immediate_write_fraction=float(imm_fracs[idx]),
+            ),
             arrival_stream=replace(
                 base_config.arrival_stream,
                 arrival_count=int(arrival_counts[idx]),
-                inter_arrival_seconds=ExponentialDist(mean=mean_iat, low=0.2, high=mean_iat * 6.0),
-                long_task_probability=float(long_probs[idx]),
+                inter_arrival_seconds=WeibullDist(
+                    mean=mean_iat,
+                    shape=0.72,
+                    low=1.5,
+                    high=mean_iat * 8.0,
+                ),
                 mid_flight_revision_probability=float(rev_probs[idx]),
-            ),
-            short_task_profile=replace(
-                base_config.short_task_profile,
-                thinking_duration_seconds=_build_thinking_distribution(
-                    family=family,
-                    mean_seconds=float(short_think_means[idx]),
-                    max_seconds=18.0,
-                ),
-            ),
-            long_task_profile=replace(
-                base_config.long_task_profile,
-                step_count=IntegerDist(
-                    TruncatedNormalDist(
-                        mean=float(long_steps_means[idx]),
-                        std=2.0,
-                        low=3.0,
-                        high=20.0,
-                    ),
-                    min_value=3,
-                    max_value=20,
-                ),
-                thinking_duration_seconds=_build_thinking_distribution(
-                    family=family,
-                    mean_seconds=float(long_think_means[idx]),
-                    max_seconds=60.0,
-                ),
-                immediate_fraction_of_writes=float(p_imms[idx]),
-                immediate_step_placement=ImmediateStepPlacement.FINAL_STEP,
             ),
             state_contention=replace(
                 base_config.state_contention,
-                explicit_pairwise_conflict_probability=float(p_confs[idx]),
+                slot_access_skew_zipf_exponent=float(zipf_skews[idx]),
                 implicit_dependency_probability=float(implicit_probs[idx]),
             ),
-            prefix_cache_cost=replace(
-                base_config.prefix_cache_cost,
-                cached_prefill_discount=float(gammas[idx]),
-                output_token_cost_weight=float(omegas[idx]),
+            pricing=replace(
+                base_config.pricing,
+                initial_history_tokens=int(history_tokens[idx]),
+                cached_prefill_discount=float(cache_discounts[idx]),
             ),
             validator=replace(
                 base_config.validator,
-                tier2_latency_seconds=TruncatedNormalDist(
-                    mean=tier2_mean_lat,
-                    std=0.25 * tier2_mean_lat,
-                    low=0.04,
-                    high=tier2_mean_lat * 2.5,
+                target_judge_accuracy=float(judge_accs[idx]),
+                tier2_latency_seconds=LogNormalDist(
+                    median=tier2_med,
+                    sigma=0.35,
+                    low=1.0,
+                    high=10.0,
                 ),
             ),
         )
@@ -231,7 +243,6 @@ def run_experiment_suite(
         )
         sweep_label_value = _format_sweep_value_label(raw_sweep_value)
 
-        # Spawn independent deterministic seeds per trial: (lhs_master_seed, per-trial workload + validator).
         lhs_child, trials_parent = point_seed_seqs[point_index].spawn(2)
         lhs_master_seed = int(lhs_child.generate_state(1, dtype=np.uint64)[0])
         trial_seqs = trials_parent.spawn(point_config.num_monte_carlo_trials)
@@ -393,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Available simulation presets:")
         for name in list_preset_names():
             cfg = build_preset_config(name, trials=10)
-            print(f"  - {name:<30} {cfg.description}")
+            print(f"  - {name:<32} {cfg.description}")
         return 0
 
     configs_to_run: list[SimulationExperimentConfig] = []

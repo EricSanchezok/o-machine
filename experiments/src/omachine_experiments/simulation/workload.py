@@ -1,8 +1,9 @@
-"""Common-Random-Numbers (CRN) stochastic workload generator.
+"""Continuous probabilistic Common-Random-Numbers (CRN) ReAct workload generator.
 
-Pre-samples a complete, immutable EpisodeWorkload from an isolated RNG stream so every
-concurrency strategy in Table 1 and every Section 5.3 ablation runs on bit-identical
-arrival streams, token volumes, step durations, state-slot dependencies, and revisions.
+Pre-samples an immutable `EpisodeWorkload` from an isolated RNG stream so every compared
+strategy in Table 1 and every Section 5.3 ablation runs on bit-identical arrival timestamps,
+latent task complexities, tool-call sequences, coupled reasoning tokens, Zipfian state-slot
+dependencies, and continuous mid-flight revisions.
 """
 
 from __future__ import annotations
@@ -13,16 +14,14 @@ from enum import StrEnum
 
 import numpy as np
 
-from omachine_experiments.config import (
-    ImmediateStepPlacement,
-    SimulationExperimentConfig,
-    TaskProfileConfig,
+from omachine_experiments.config import SimulationExperimentConfig
+from omachine_experiments.distributions import (
+    sample_float_from_normal_copula,
+    sample_int_from_normal_copula,
+    sample_unique_slot_indices,
 )
-from omachine_experiments.distributions import sample_unique_slot_indices
 from omachine_experiments.simulation.prefix_cache import compute_standalone_reference
 
-# Reserved slot index namespace boundaries so private slots, shared slots, and revision
-# intent-control slots never collide accidentally.
 _PRIVATE_SLOT_NAMESPACE_OFFSET = 100_000
 _REVISION_POLICY_SLOT_OFFSET = 1_000_000
 
@@ -35,17 +34,9 @@ class EffectTiming(StrEnum):
     IMMEDIATE = "immediate"
 
 
-class RevisionMode(StrEnum):
-    """Whether an arrival is independent, modifies an active task in place, or cancels it."""
-
-    NONE = "none"
-    MODIFY_IN_PLACE = "modify_in_place"
-    CANCEL_TARGET = "cancel_target"
-
-
 @dataclass(frozen=True)
 class StepBlueprint:
-    """Pre-sampled deterministic specification of one ReAct step inside a task."""
+    """Pre-sampled physical specification of one ReAct step inside a task."""
 
     step_index: int
     thinking_duration_seconds: float
@@ -54,11 +45,8 @@ class StepBlueprint:
     tool_duration_seconds: float
     effect_timing: EffectTiming
 
-    # Explicit resource keys recorded in sandbox footprints R_u^res / W_u^res (visible to Tier 1).
     explicit_read_slots: frozenset[int]
     explicit_write_slots: frozenset[int]
-
-    # Implicit semantic dependencies omitted from structured keys (bypass Tier 1 -> Tier 2).
     implicit_read_slots: frozenset[int]
     implicit_write_slots: frozenset[int]
 
@@ -77,31 +65,40 @@ class StepBlueprint:
 
 @dataclass(frozen=True)
 class TaskArrival:
-    """One pre-sampled incoming event (x_i, t_i) with its multi-step program and ideal metrics."""
+    """One incoming event `(x_i, t_i)` with its continuous ReAct program and standalone baselines."""
 
     arrival_id: int
     arrival_time_seconds: float
     arrival_input_tokens: int
-    is_long_task: bool
+    tool_call_count: int
 
-    revision_mode: RevisionMode
+    # None for independent tasks; continuous severity beta in (0, 1] for mid-flight revisions
+    # (beta == 1.0 denotes full cancellation; 0 < beta < 1 denotes partial/major modification).
+    revision_invalidation_ratio: float | None
     revision_target_arrival_id: int | None
     revision_policy_slot: int | None
 
-    # Steps executed when this arrival runs normally on its own.
+    # Steps executed when this arrival runs standalone on its own trajectory.
     steps: tuple[StepBlueprint, ...]
 
-    # Steps appended when this arrival coalesces in place into its revision target.
-    # For CANCEL_TARGET, this is empty (pruning buffered effects completes the cancellation).
+    # Adaptation/confirmation suffix steps appended when coalesced in place into its target.
     coalesced_suffix_steps: tuple[StepBlueprint, ...]
 
-    # Exact contention-free standalone latency (tau_i) and compute cost C_ideal(x_i).
+    # Exact contention-free standalone latency (s), Eq. (1) cost units, and USD ($) cost.
     standalone_latency_seconds: float
     standalone_compute_cost: float
+    standalone_cost_usd: float
 
     @property
     def is_revision(self) -> bool:
-        return self.revision_mode != RevisionMode.NONE
+        return self.revision_target_arrival_id is not None
+
+    @property
+    def is_full_cancellation(self) -> bool:
+        return (
+            self.revision_invalidation_ratio is not None
+            and self.revision_invalidation_ratio >= 0.999
+        )
 
 
 @dataclass(frozen=True)
@@ -111,6 +108,7 @@ class EpisodeWorkload:
     episode_seed: int
     initial_history_tokens: int
     arrivals: tuple[TaskArrival, ...]
+    empirical_pairwise_conflict_rate: float
 
     def arrival_by_id(self, arrival_id: int) -> TaskArrival:
         return self.arrivals[arrival_id]
@@ -120,130 +118,12 @@ def generate_episode_workload(
     config: SimulationExperimentConfig,
     episode_seed: int,
 ) -> EpisodeWorkload:
-    """Sample a reproducible EpisodeWorkload using an isolated numpy RNG stream."""
+    """Sample a reproducible continuous EpisodeWorkload using an isolated numpy RNG stream."""
     config.validate()
     rng = np.random.default_rng(episode_seed)
 
-    if config.arrival_stream.force_orthogonal_interleaving_pattern:
-        arrivals = _generate_orthogonal_interleaving_arrivals(config, rng)
-    elif config.arrival_stream.force_single_target_revision_pattern:
-        arrivals = _generate_single_target_revision_arrivals(config, rng)
-    else:
-        arrivals = _generate_general_stochastic_arrivals(config, rng)
-
-    return EpisodeWorkload(
-        episode_seed=episode_seed,
-        initial_history_tokens=config.prefix_cache_cost.initial_history_tokens,
-        arrivals=tuple(arrivals),
-    )
-
-
-# ============================================================================
-# Stream Generators for General Stochastic & Structured Paper Regimes
-# ============================================================================
-
-
-def _generate_orthogonal_interleaving_arrivals(
-    config: SimulationExperimentConfig,
-    rng: np.random.Generator,
-) -> list[TaskArrival]:
-    """Regime 1 / Proposition 3 pattern: one long task at t=0 + K orthogonal brief arrivals."""
     arrivals: list[TaskArrival] = []
-    arrival_count = config.arrival_stream.arrival_count
-
-    # Arrival 0: long deferrable task on strictly private slot namespace.
-    long_arrival = _build_independent_arrival(
-        arrival_id=0,
-        arrival_time_seconds=0.0,
-        is_long_task=True,
-        profile=config.long_task_profile,
-        config=config,
-        rng=rng,
-        force_disjoint_private_slots=True,
-    )
-    arrivals.append(long_arrival)
-
-    current_time = 0.0
-    for arrival_id in range(1, arrival_count):
-        gap_seconds = max(0.0, config.arrival_stream.inter_arrival_seconds.sample_float(rng))
-        current_time += gap_seconds
-        brief_arrival = _build_independent_arrival(
-            arrival_id=arrival_id,
-            arrival_time_seconds=current_time,
-            is_long_task=False,
-            profile=config.short_task_profile,
-            config=config,
-            rng=rng,
-            force_disjoint_private_slots=True,
-        )
-        arrivals.append(brief_arrival)
-
-    return arrivals
-
-
-def _generate_single_target_revision_arrivals(
-    config: SimulationExperimentConfig,
-    rng: np.random.Generator,
-) -> list[TaskArrival]:
-    """Regime 2 pattern: one long task at t=0 interrupted at progress fraction f by a revision."""
-    arrivals: list[TaskArrival] = []
-    arrival_count = config.arrival_stream.arrival_count
-
-    long_target = _build_independent_arrival(
-        arrival_id=0,
-        arrival_time_seconds=0.0,
-        is_long_task=True,
-        profile=config.long_task_profile,
-        config=config,
-        rng=rng,
-        force_disjoint_private_slots=True,
-    )
-    arrivals.append(long_target)
-
-    if arrival_count >= 2:
-        progress_fraction = max(
-            0.05,
-            min(
-                0.95,
-                config.arrival_stream.revision_arrival_progress_ratio.sample_float(rng),
-            ),
-        )
-        revision_time = progress_fraction * long_target.standalone_latency_seconds
-        revision_arrival, updated_target = _build_revision_arrival_and_bind_target(
-            arrival_id=1,
-            arrival_time_seconds=revision_time,
-            target_arrival=long_target,
-            config=config,
-            rng=rng,
-        )
-        arrivals[0] = updated_target
-        arrivals.append(revision_arrival)
-
-        current_time = 0.0
-        for arrival_id in range(2, arrival_count):
-            gap_seconds = max(0.0, config.arrival_stream.inter_arrival_seconds.sample_float(rng))
-            current_time += gap_seconds
-            extra_arrival = _build_independent_arrival(
-                arrival_id=arrival_id,
-                arrival_time_seconds=current_time,
-                is_long_task=False,
-                profile=config.short_task_profile,
-                config=config,
-                rng=rng,
-                force_disjoint_private_slots=True,
-            )
-            arrivals.append(extra_arrival)
-
-    return _sort_and_reindex_arrivals(arrivals)
-
-
-def _generate_general_stochastic_arrivals(
-    config: SimulationExperimentConfig,
-    rng: np.random.Generator,
-) -> list[TaskArrival]:
-    """General parameterized arrival stream supporting mixed long/short tasks, conflicts, and revisions."""
-    arrivals: list[TaskArrival] = []
-    already_revised_targets: set[int] = set()
+    revised_target_ids: set[int] = set()
     current_time = 0.0
 
     for arrival_id in range(config.arrival_stream.arrival_count):
@@ -251,27 +131,32 @@ def _generate_general_stochastic_arrivals(
             gap_seconds = max(0.0, config.arrival_stream.inter_arrival_seconds.sample_float(rng))
             current_time += gap_seconds
 
-        # Find earlier multi-step tasks likely still in-flight at `current_time`.
-        eligible_targets = [
-            prior
-            for prior in arrivals
-            if prior.is_long_task
-            and not prior.is_revision
-            and prior.arrival_id not in already_revised_targets
-            and prior.arrival_time_seconds
-            < current_time
-            < prior.arrival_time_seconds + prior.standalone_latency_seconds
-        ]
+        # Any prior independent task with remaining active execution window at `current_time`
+        # is continuously eligible for revision, weighted by its remaining active duration.
+        candidates: list[TaskArrival] = []
+        candidate_weights: list[float] = []
+        for prior in arrivals:
+            if prior.is_revision or prior.arrival_id in revised_target_ids:
+                continue
+            # Require at least 1 tool step or >5s remaining window to represent an in-flight task.
+            end_time = prior.arrival_time_seconds + prior.standalone_latency_seconds
+            remaining = end_time - current_time
+            if prior.arrival_time_seconds < current_time and remaining > 1.0:
+                weight = remaining * (1.0 + 0.5 * prior.tool_call_count)
+                candidates.append(prior)
+                candidate_weights.append(weight)
 
         should_revise = (
-            bool(eligible_targets)
+            bool(candidates)
             and config.arrival_stream.mid_flight_revision_probability > 0.0
             and float(rng.random()) < config.arrival_stream.mid_flight_revision_probability
         )
 
         if should_revise:
-            target_index = int(rng.integers(0, len(eligible_targets)))
-            target = eligible_targets[target_index]
+            probs = np.asarray(candidate_weights, dtype=np.float64)
+            probs /= np.sum(probs)
+            chosen_idx = int(rng.choice(len(candidates), p=probs))
+            target = candidates[chosen_idx]
             revision_arrival, updated_target = _build_revision_arrival_and_bind_target(
                 arrival_id=arrival_id,
                 arrival_time_seconds=current_time,
@@ -280,93 +165,214 @@ def _generate_general_stochastic_arrivals(
                 rng=rng,
             )
             arrivals[target.arrival_id] = updated_target
-            already_revised_targets.add(target.arrival_id)
+            revised_target_ids.add(target.arrival_id)
             arrivals.append(revision_arrival)
         else:
-            is_long_task = float(rng.random()) < config.arrival_stream.long_task_probability
-            profile = config.long_task_profile if is_long_task else config.short_task_profile
             arrivals.append(
                 _build_independent_arrival(
                     arrival_id=arrival_id,
                     arrival_time_seconds=current_time,
-                    is_long_task=is_long_task,
-                    profile=profile,
                     config=config,
                     rng=rng,
-                    force_disjoint_private_slots=False,
                 )
             )
 
-    return arrivals
+    empirical_conflict = _compute_empirical_pairwise_conflict_rate(arrivals)
+    return EpisodeWorkload(
+        episode_seed=episode_seed,
+        initial_history_tokens=config.pricing.initial_history_tokens,
+        arrivals=tuple(arrivals),
+        empirical_pairwise_conflict_rate=empirical_conflict,
+    )
 
 
 # ============================================================================
-# Task & Step Blueprint Builders
+# Continuous ReAct Task & Revision Builders
 # ============================================================================
+
+
+def _sample_coupled_output_tokens(
+    thinking_seconds: float,
+    config: SimulationExperimentConfig,
+    rng: np.random.Generator,
+) -> int:
+    """Couple generated reasoning + output tokens physically to LLM generation duration."""
+    sigma = config.pricing.output_token_rate_jitter_sigma
+    if sigma > 0.0:
+        jitter = math.exp(sigma * float(rng.standard_normal()) - 0.5 * sigma * sigma)
+    else:
+        jitter = 1.0
+    expected_tokens = thinking_seconds * config.pricing.decode_tokens_per_second * jitter
+    return max(16, int(round(expected_tokens)))
+
+
+def _positional_immediate_probabilities(
+    tool_step_count: int,
+    mean_immediate_fraction: float,
+    tilt_kappa: float,
+) -> list[float]:
+    """Compute smooth per-tool-step immediate-write probabilities preserving mean `p_imm`."""
+    if tool_step_count <= 0 or mean_immediate_fraction <= 0.0:
+        return [0.0] * max(0, tool_step_count)
+    if mean_immediate_fraction >= 1.0:
+        return [1.0] * tool_step_count
+    if abs(tilt_kappa) < 1e-9 or tool_step_count == 1:
+        return [mean_immediate_fraction] * tool_step_count
+
+    raw_weights: list[float] = []
+    for idx in range(tool_step_count):
+        u = (idx + 0.5) / tool_step_count
+        if tilt_kappa >= 0.0:
+            raw_weights.append(u**tilt_kappa)
+        else:
+            raw_weights.append((1.0 - u) ** abs(tilt_kappa))
+
+    # Iterative water-filling normalization so probabilities lie in [0, 1] with exact mean `p_imm`.
+    target_sum = mean_immediate_fraction * tool_step_count
+    probs = [0.0] * tool_step_count
+    active = list(range(tool_step_count))
+    remaining_mass = target_sum
+
+    while active and remaining_mass > 1e-12:
+        weight_sum = sum(raw_weights[i] for i in active)
+        if weight_sum <= 0.0:
+            share = min(1.0, remaining_mass / len(active))
+            for i in active:
+                probs[i] = share
+            break
+        scale = remaining_mass / weight_sum
+        clipped_any = False
+        next_active: list[int] = []
+        for i in active:
+            candidate = raw_weights[i] * scale
+            if candidate >= 1.0:
+                probs[i] = 1.0
+                remaining_mass -= 1.0
+                clipped_any = True
+            else:
+                probs[i] = candidate
+                next_active.append(i)
+        if not clipped_any:
+            break
+        active = next_active
+
+    return [min(1.0, max(0.0, p)) for p in probs]
 
 
 def _build_independent_arrival(
     arrival_id: int,
     arrival_time_seconds: float,
-    is_long_task: bool,
-    profile: TaskProfileConfig,
     config: SimulationExperimentConfig,
     rng: np.random.Generator,
-    force_disjoint_private_slots: bool,
 ) -> TaskArrival:
-    arrival_input_tokens = config.prefix_cache_cost.arrival_input_tokens.sample_int(rng, minimum=1)
-    step_count = profile.step_count.sample_int(rng, minimum=1)
-    effect_timings = _sample_step_effect_timings(step_count=step_count, profile=profile, rng=rng)
+    task_cfg = config.task
+    arrival_input_tokens = config.pricing.arrival_input_tokens.sample_int(rng, minimum=8)
 
-    # Determine calibrated shared-vs-private slot mode once per arrival when p_conf is configured.
-    use_shared_conflict_slot = False
-    if (
-        not force_disjoint_private_slots
-        and config.state_contention.explicit_pairwise_conflict_probability is not None
-    ):
-        p_conf = config.state_contention.explicit_pairwise_conflict_probability
-        use_shared_conflict_slot = float(rng.random()) < math.sqrt(p_conf)
+    # Latent Gaussian complexity score z_task ~ N(0, 1) drives tool-call count M and (via alpha)
+    # smoothly correlates per-step reasoning depth while keeping exact marginal distributions.
+    z_task = float(rng.standard_normal())
+    tool_calls = sample_int_from_normal_copula(
+        task_cfg.tool_call_count,
+        standard_normal_z=z_task,
+        rng=rng,
+        minimum=0,
+    )
+    alpha = task_cfg.complexity_thinking_correlation
+    orth_scale = math.sqrt(max(0.0, 1.0 - alpha * alpha))
+
+    imm_probs = _positional_immediate_probabilities(
+        tool_step_count=tool_calls,
+        mean_immediate_fraction=task_cfg.immediate_write_fraction,
+        tilt_kappa=task_cfg.immediate_positional_tilt,
+    )
+
+    # Sample coherent task-level resource working set once per task from the Zipfian pool
+    # so a multi-step task operates on its target topic/module rather than spraying random slots.
+    task_read_pool, task_write_pool = _sample_task_working_set_slots(
+        arrival_id=arrival_id,
+        has_tools=tool_calls > 0,
+        config=config,
+        rng=rng,
+    )
 
     steps: list[StepBlueprint] = []
-    for step_index in range(step_count):
-        effect_timing = effect_timings[step_index]
-        explicit_reads, implicit_reads, explicit_writes, implicit_writes = _sample_step_slots(
-            arrival_id=arrival_id,
+
+    # 1. Execute `tool_calls` tool-invoking ReAct steps (Think -> Invoke Tool -> Observe).
+    for step_idx in range(tool_calls):
+        z_think = alpha * z_task + orth_scale * float(rng.standard_normal())
+        think_s = max(
+            0.05,
+            sample_float_from_normal_copula(task_cfg.step_thinking_seconds, z_think, rng),
+        )
+        out_tokens = _sample_coupled_output_tokens(think_s, config, rng)
+        tool_s = max(0.0, task_cfg.tool_execution_seconds.sample_float(rng))
+        obs_tokens = task_cfg.tool_observation_tokens.sample_int(rng, minimum=16)
+
+        if float(rng.random()) < task_cfg.write_effect_probability:
+            effect_timing = (
+                EffectTiming.IMMEDIATE
+                if float(rng.random()) < imm_probs[step_idx]
+                else EffectTiming.DEFERRABLE
+            )
+        else:
+            effect_timing = EffectTiming.READ_ONLY
+
+        exp_r, imp_r, exp_w, imp_w = _partition_step_working_set_slots(
+            task_read_pool=task_read_pool,
+            task_write_pool=task_write_pool,
             effect_timing=effect_timing,
-            profile=profile,
-            config=config,
+            implicit_probability=config.state_contention.implicit_dependency_probability,
             rng=rng,
-            force_disjoint_private_slots=force_disjoint_private_slots,
-            use_shared_conflict_slot=use_shared_conflict_slot,
         )
         steps.append(
             StepBlueprint(
-                step_index=step_index,
-                thinking_duration_seconds=max(
-                    1e-4, profile.thinking_duration_seconds.sample_float(rng)
-                ),
-                input_observation_tokens=profile.step_input_tokens.sample_int(rng, minimum=1),
-                output_generation_tokens=profile.step_output_tokens.sample_int(rng, minimum=1),
-                tool_duration_seconds=max(0.0, profile.tool_duration_seconds.sample_float(rng)),
+                step_index=step_idx,
+                thinking_duration_seconds=think_s,
+                input_observation_tokens=obs_tokens,
+                output_generation_tokens=out_tokens,
+                tool_duration_seconds=tool_s,
                 effect_timing=effect_timing,
-                explicit_read_slots=explicit_reads,
-                explicit_write_slots=explicit_writes,
-                implicit_read_slots=implicit_reads,
-                implicit_write_slots=implicit_writes,
+                explicit_read_slots=exp_r,
+                explicit_write_slots=exp_w,
+                implicit_read_slots=imp_r,
+                implicit_write_slots=imp_w,
             )
         )
 
-    standalone_latency, standalone_cost = compute_standalone_reference(
-        cost_config=config.prefix_cache_cost,
+    # 2. Final tool-free ReAct synthesis / reply step (step_index == tool_calls).
+    # For M == 0 tasks, this is the sole step (can still draw deep reasoning up to 600s!).
+    z_final = alpha * z_task + orth_scale * float(rng.standard_normal())
+    final_think_s = max(
+        0.05,
+        sample_float_from_normal_copula(task_cfg.step_thinking_seconds, z_final, rng),
+    )
+    final_out_tokens = _sample_coupled_output_tokens(final_think_s, config, rng)
+    steps.append(
+        StepBlueprint(
+            step_index=tool_calls,
+            thinking_duration_seconds=final_think_s,
+            input_observation_tokens=0,
+            output_generation_tokens=final_out_tokens,
+            tool_duration_seconds=0.0,
+            effect_timing=EffectTiming.READ_ONLY,
+            explicit_read_slots=frozenset(),
+            explicit_write_slots=frozenset(),
+            implicit_read_slots=frozenset(),
+            implicit_write_slots=frozenset(),
+        )
+    )
+
+    standalone_lat, standalone_units, standalone_usd = compute_standalone_reference(
+        pricing_config=config.pricing,
         arrival_input_tokens=arrival_input_tokens,
-        step_triples=[
+        step_quadruples=[
             (
-                step.input_observation_tokens,
-                step.output_generation_tokens,
-                step.thinking_duration_seconds,
-                step.tool_duration_seconds,
+                s.input_observation_tokens,
+                s.output_generation_tokens,
+                s.thinking_duration_seconds,
+                s.tool_duration_seconds,
             )
-            for step in steps
+            for s in steps
         ],
     )
 
@@ -374,14 +380,15 @@ def _build_independent_arrival(
         arrival_id=arrival_id,
         arrival_time_seconds=arrival_time_seconds,
         arrival_input_tokens=arrival_input_tokens,
-        is_long_task=is_long_task,
-        revision_mode=RevisionMode.NONE,
+        tool_call_count=tool_calls,
+        revision_invalidation_ratio=None,
         revision_target_arrival_id=None,
         revision_policy_slot=None,
         steps=tuple(steps),
         coalesced_suffix_steps=(),
-        standalone_latency_seconds=standalone_latency,
-        standalone_compute_cost=standalone_cost,
+        standalone_latency_seconds=standalone_lat,
+        standalone_compute_cost=standalone_units,
+        standalone_cost_usd=standalone_usd,
     )
 
 
@@ -392,143 +399,131 @@ def _build_revision_arrival_and_bind_target(
     config: SimulationExperimentConfig,
     rng: np.random.Generator,
 ) -> tuple[TaskArrival, TaskArrival]:
-    """Create a mid-flight revision/cancellation arrival and attach a shared policy slot to its target."""
+    """Build a continuous-severity mid-flight revision `beta in (0, 1]` and bind `target_arrival`."""
     policy_slot = _REVISION_POLICY_SLOT_OFFSET + target_arrival.arrival_id
 
-    # Bind the target task's steps to implicitly read `policy_slot` so that if the revision
-    # commits separately before the target commits, Definition 1 flags a genuine conflict!
+    # Target task implicitly depends on `policy_slot` so Definition 1 detects uncoalesced ordering!
     updated_target_steps = tuple(
         replace(step, implicit_read_slots=step.implicit_read_slots | frozenset({policy_slot}))
         for step in target_arrival.steps
     )
     updated_target = replace(target_arrival, steps=updated_target_steps)
 
-    is_cancellation = float(rng.random()) < config.arrival_stream.full_cancellation_probability
-    revision_mode = RevisionMode.CANCEL_TARGET if is_cancellation else RevisionMode.MODIFY_IN_PLACE
-    arrival_input_tokens = config.prefix_cache_cost.arrival_input_tokens.sample_int(rng, minimum=1)
+    invalidation_beta = min(
+        1.0,
+        max(0.05, config.arrival_stream.revision_invalidation_ratio.sample_float(rng)),
+    )
+    is_cancel = invalidation_beta >= 0.999
+    arrival_input_tokens = config.pricing.arrival_input_tokens.sample_int(rng, minimum=8)
 
-    # Standalone steps when the revision runs separately without coalescing into `target_arrival`.
+    # Quick acknowledgment / adaptation thinking draw (drawn from lower quantile of unified model).
+    ack_think_s = max(
+        0.2,
+        sample_float_from_normal_copula(config.task.step_thinking_seconds, -0.75, rng),
+    )
+    ack_out_tokens = _sample_coupled_output_tokens(ack_think_s, config, rng)
+
+    coalesced_suffix: list[StepBlueprint] = []
     standalone_steps: list[StepBlueprint] = []
-    if revision_mode == RevisionMode.CANCEL_TARGET:
-        standalone_step_count = config.arrival_stream.standalone_revision_steps.sample_int(
-            rng, minimum=1
+
+    if is_cancel:
+        # Full cancellation (beta == 1.0): 1 brief confirmation step updating `policy_slot`.
+        cancel_step = StepBlueprint(
+            step_index=0,
+            thinking_duration_seconds=ack_think_s,
+            input_observation_tokens=0,
+            output_generation_tokens=ack_out_tokens,
+            tool_duration_seconds=0.0,
+            effect_timing=EffectTiming.READ_ONLY,
+            explicit_read_slots=frozenset(),
+            explicit_write_slots=frozenset(),
+            implicit_read_slots=frozenset(),
+            implicit_write_slots=frozenset({policy_slot}),
         )
-        for step_index in range(standalone_step_count):
-            standalone_steps.append(
+        coalesced_suffix.append(cancel_step)
+        standalone_steps.append(replace(cancel_step, effect_timing=EffectTiming.DEFERRABLE))
+    else:
+        # Partial/major intent modification (0 < beta < 1):
+        target_exp_w = frozenset().union(*(s.explicit_write_slots for s in target_arrival.steps))
+        target_imp_w = frozenset().union(*(s.implicit_write_slots for s in target_arrival.steps))
+        adapt_tools = config.arrival_stream.revision_adaptation_tool_calls.sample_int(
+            rng, minimum=0
+        )
+
+        for idx in range(adapt_tools):
+            t_think = max(
+                0.2,
+                sample_float_from_normal_copula(config.task.step_thinking_seconds, -0.4, rng),
+            )
+            t_out = _sample_coupled_output_tokens(t_think, config, rng)
+            t_tool = max(0.0, config.task.tool_execution_seconds.sample_float(rng))
+            t_obs = config.task.tool_observation_tokens.sample_int(rng, minimum=16)
+            coalesced_suffix.append(
                 StepBlueprint(
-                    step_index=step_index,
-                    thinking_duration_seconds=max(
-                        1e-4, config.short_task_profile.thinking_duration_seconds.sample_float(rng)
-                    ),
-                    input_observation_tokens=config.short_task_profile.step_input_tokens.sample_int(
-                        rng, minimum=1
-                    ),
-                    output_generation_tokens=config.short_task_profile.step_output_tokens.sample_int(
-                        rng, minimum=1
-                    ),
-                    tool_duration_seconds=max(
-                        0.0, config.short_task_profile.tool_duration_seconds.sample_float(rng)
-                    ),
+                    step_index=idx,
+                    thinking_duration_seconds=t_think,
+                    input_observation_tokens=t_obs,
+                    output_generation_tokens=t_out,
+                    tool_duration_seconds=t_tool,
                     effect_timing=EffectTiming.DEFERRABLE,
                     explicit_read_slots=frozenset(),
-                    explicit_write_slots=frozenset(),
+                    explicit_write_slots=target_exp_w,
                     implicit_read_slots=frozenset(),
-                    implicit_write_slots=frozenset({policy_slot}),
+                    implicit_write_slots=target_imp_w | frozenset({policy_slot}),
                 )
             )
-    else:
-        # MODIFY_IN_PLACE running standalone (without reusing target's draft) must execute the
-        # full revised multi-step task itself on the target's state slots plus `policy_slot`.
-        for idx, orig_step in enumerate(target_arrival.steps):
+
+        # Final synthesis/update turn of the coalesced revision:
+        coalesced_suffix.append(
+            StepBlueprint(
+                step_index=adapt_tools,
+                thinking_duration_seconds=ack_think_s,
+                input_observation_tokens=0,
+                output_generation_tokens=ack_out_tokens,
+                tool_duration_seconds=0.0,
+                effect_timing=EffectTiming.DEFERRABLE
+                if (target_exp_w or target_imp_w)
+                else EffectTiming.READ_ONLY,
+                explicit_read_slots=frozenset(),
+                explicit_write_slots=target_exp_w,
+                implicit_read_slots=frozenset(),
+                implicit_write_slots=target_imp_w | frozenset({policy_slot}),
+            )
+        )
+
+        # If NOT coalesced into `target_arrival`, a standalone revision must perform the
+        # modified work itself on the target's state slots plus `policy_slot` (work conservation).
+        for idx, orig in enumerate(target_arrival.steps):
             standalone_steps.append(
                 StepBlueprint(
                     step_index=idx,
-                    thinking_duration_seconds=orig_step.thinking_duration_seconds,
-                    input_observation_tokens=orig_step.input_observation_tokens,
-                    output_generation_tokens=orig_step.output_generation_tokens,
-                    tool_duration_seconds=orig_step.tool_duration_seconds,
+                    thinking_duration_seconds=orig.thinking_duration_seconds,
+                    input_observation_tokens=orig.input_observation_tokens,
+                    output_generation_tokens=orig.output_generation_tokens,
+                    tool_duration_seconds=orig.tool_duration_seconds,
                     effect_timing=(
                         EffectTiming.DEFERRABLE
-                        if orig_step.effect_timing == EffectTiming.IMMEDIATE
-                        else orig_step.effect_timing
+                        if orig.effect_timing == EffectTiming.IMMEDIATE
+                        else orig.effect_timing
                     ),
-                    explicit_read_slots=orig_step.explicit_read_slots,
-                    explicit_write_slots=orig_step.explicit_write_slots,
-                    implicit_read_slots=orig_step.implicit_read_slots,
-                    implicit_write_slots=orig_step.implicit_write_slots | frozenset({policy_slot}),
+                    explicit_read_slots=orig.explicit_read_slots,
+                    explicit_write_slots=orig.explicit_write_slots,
+                    implicit_read_slots=orig.implicit_read_slots,
+                    implicit_write_slots=orig.implicit_write_slots | frozenset({policy_slot}),
                 )
             )
 
-    # Suffix steps when coalesced in place into the target trajectory.
-    coalesced_suffix: list[StepBlueprint] = []
-    if revision_mode == RevisionMode.MODIFY_IN_PLACE:
-        suffix_count = config.arrival_stream.coalesced_revision_suffix_steps.sample_int(
-            rng, minimum=1
-        )
-        # Collect target write slots so revised suffix writes cleanly onto the revised intent.
-        target_explicit_writes: set[int] = set()
-        target_implicit_writes: set[int] = set()
-        for step in target_arrival.steps:
-            target_explicit_writes.update(step.explicit_write_slots)
-            target_implicit_writes.update(step.implicit_write_slots)
-
-        for suffix_index in range(suffix_count):
-            coalesced_suffix.append(
-                StepBlueprint(
-                    step_index=suffix_index,
-                    thinking_duration_seconds=max(
-                        1e-4, config.short_task_profile.thinking_duration_seconds.sample_float(rng)
-                    ),
-                    input_observation_tokens=config.short_task_profile.step_input_tokens.sample_int(
-                        rng, minimum=1
-                    ),
-                    output_generation_tokens=config.short_task_profile.step_output_tokens.sample_int(
-                        rng, minimum=1
-                    ),
-                    tool_duration_seconds=max(
-                        0.0, config.short_task_profile.tool_duration_seconds.sample_float(rng)
-                    ),
-                    effect_timing=EffectTiming.DEFERRABLE,
-                    explicit_read_slots=frozenset(),
-                    explicit_write_slots=frozenset(target_explicit_writes),
-                    implicit_read_slots=frozenset(),
-                    implicit_write_slots=frozenset(target_implicit_writes | {policy_slot}),
-                )
-            )
-    else:
-        # Cancellation requires one brief confirmation step (read-only) after pruning buffered effects.
-        coalesced_suffix.append(
-            StepBlueprint(
-                step_index=0,
-                thinking_duration_seconds=max(
-                    1e-4, config.short_task_profile.thinking_duration_seconds.sample_float(rng)
-                ),
-                input_observation_tokens=config.short_task_profile.step_input_tokens.sample_int(
-                    rng, minimum=1
-                ),
-                output_generation_tokens=config.short_task_profile.step_output_tokens.sample_int(
-                    rng, minimum=1
-                ),
-                tool_duration_seconds=0.0,
-                effect_timing=EffectTiming.READ_ONLY,
-                explicit_read_slots=frozenset(),
-                explicit_write_slots=frozenset(),
-                implicit_read_slots=frozenset(),
-                implicit_write_slots=frozenset({policy_slot}),
-            )
-        )
-
-    standalone_latency, standalone_cost = compute_standalone_reference(
-        cost_config=config.prefix_cache_cost,
+    standalone_lat, standalone_units, standalone_usd = compute_standalone_reference(
+        pricing_config=config.pricing,
         arrival_input_tokens=arrival_input_tokens,
-        step_triples=[
+        step_quadruples=[
             (
-                step.input_observation_tokens,
-                step.output_generation_tokens,
-                step.thinking_duration_seconds,
-                step.tool_duration_seconds,
+                s.input_observation_tokens,
+                s.output_generation_tokens,
+                s.thinking_duration_seconds,
+                s.tool_duration_seconds,
             )
-            for step in standalone_steps
+            for s in standalone_steps
         ],
     )
 
@@ -536,126 +531,62 @@ def _build_revision_arrival_and_bind_target(
         arrival_id=arrival_id,
         arrival_time_seconds=arrival_time_seconds,
         arrival_input_tokens=arrival_input_tokens,
-        is_long_task=False,
-        revision_mode=revision_mode,
+        tool_call_count=len(coalesced_suffix) - 1,
+        revision_invalidation_ratio=invalidation_beta,
         revision_target_arrival_id=target_arrival.arrival_id,
         revision_policy_slot=policy_slot,
         steps=tuple(standalone_steps),
         coalesced_suffix_steps=tuple(coalesced_suffix),
-        standalone_latency_seconds=standalone_latency,
-        standalone_compute_cost=standalone_cost,
+        standalone_latency_seconds=standalone_lat,
+        standalone_compute_cost=standalone_units,
+        standalone_cost_usd=standalone_usd,
     )
     return revision_arrival, updated_target
 
 
-def _sample_step_effect_timings(
-    step_count: int,
-    profile: TaskProfileConfig,
-    rng: np.random.Generator,
-) -> list[EffectTiming]:
-    """Sample per-step effect timings respecting placement bias for immediate actions."""
-    read_only_prob = profile.read_only_step_ratio
-    deferrable_prob = profile.deferrable_write_ratio
-    immediate_prob = profile.immediate_write_ratio
-
-    if (
-        profile.immediate_step_placement == ImmediateStepPlacement.FINAL_STEP
-        and immediate_prob > 0.0
-    ):
-        # Non-final steps draw from read-only vs deferrable; final step becomes immediate with
-        # probability scaled to match expected task-level immediate presence.
-        non_imm_total = read_only_prob + deferrable_prob
-        normalized_ro = (read_only_prob / non_imm_total) if non_imm_total > 0.0 else 0.0
-        timings: list[EffectTiming] = []
-        for idx in range(step_count):
-            if idx == step_count - 1:
-                timings.append(
-                    EffectTiming.IMMEDIATE
-                    if float(rng.random()) < immediate_prob
-                    else (
-                        EffectTiming.READ_ONLY
-                        if float(rng.random()) < normalized_ro
-                        else EffectTiming.DEFERRABLE
-                    )
-                )
-            else:
-                timings.append(
-                    EffectTiming.READ_ONLY
-                    if float(rng.random()) < normalized_ro
-                    else EffectTiming.DEFERRABLE
-                )
-        return timings
-
-    if (
-        profile.immediate_step_placement == ImmediateStepPlacement.EARLY_STEPS
-        and immediate_prob > 0.0
-    ):
-        half_point = max(1, step_count // 2)
-        non_imm_total = read_only_prob + deferrable_prob
-        normalized_ro = (read_only_prob / non_imm_total) if non_imm_total > 0.0 else 0.0
-        boosted_imm = min(1.0, immediate_prob * 2.0)
-        timings = []
-        for idx in range(step_count):
-            if idx < half_point and float(rng.random()) < boosted_imm:
-                timings.append(EffectTiming.IMMEDIATE)
-            else:
-                timings.append(
-                    EffectTiming.READ_ONLY
-                    if float(rng.random()) < normalized_ro
-                    else EffectTiming.DEFERRABLE
-                )
-        return timings
-
-    # Default UNIFORM placement across all steps.
-    timings = []
-    for _ in range(step_count):
-        draw = float(rng.random())
-        if draw < read_only_prob:
-            timings.append(EffectTiming.READ_ONLY)
-        elif draw < read_only_prob + deferrable_prob:
-            timings.append(EffectTiming.DEFERRABLE)
-        else:
-            timings.append(EffectTiming.IMMEDIATE)
-    return timings
-
-
-def _sample_step_slots(
+def _sample_task_working_set_slots(
     arrival_id: int,
-    effect_timing: EffectTiming,
-    profile: TaskProfileConfig,
+    has_tools: bool,
     config: SimulationExperimentConfig,
     rng: np.random.Generator,
-    force_disjoint_private_slots: bool,
-    use_shared_conflict_slot: bool,
-) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int]]:
-    """Sample explicit and implicit read/write state slots for one step."""
-    read_count = profile.read_slots_per_step.sample_int(rng, minimum=0)
-    write_count = (
-        0
-        if effect_timing == EffectTiming.READ_ONLY
-        else profile.write_slots_per_step.sample_int(rng, minimum=1)
-    )
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Sample a coherent task-level working set of state slots from the Zipfian resource pool."""
+    if not has_tools:
+        return (), ()
+    read_count = config.task.read_slots_per_tool_step.sample_int(rng, minimum=0)
+    write_count = config.task.write_slots_per_write_step.sample_int(rng, minimum=1)
+    pool_size = max(read_count, write_count)
+    if pool_size <= 0:
+        return (), ()
 
-    if force_disjoint_private_slots:
+    if config.state_contention.force_disjoint_private_slots:
         private_slot = _PRIVATE_SLOT_NAMESPACE_OFFSET + arrival_id
-        raw_reads = (private_slot,) if read_count > 0 else ()
-        raw_writes = (private_slot,) if write_count > 0 else ()
-    elif config.state_contention.explicit_pairwise_conflict_probability is not None:
-        slot = 0 if use_shared_conflict_slot else (_PRIVATE_SLOT_NAMESPACE_OFFSET + arrival_id)
-        raw_reads = (slot,) if read_count > 0 else ()
-        raw_writes = (slot,) if write_count > 0 else ()
-    else:
-        total_slots = config.state_contention.total_state_slots
-        zipf = config.state_contention.slot_access_skew_zipf_exponent
-        raw_reads = sample_unique_slot_indices(rng, total_slots, read_count, zipf)
-        raw_writes = sample_unique_slot_indices(rng, total_slots, write_count, zipf)
+        return ((private_slot,) if read_count > 0 else ()), (
+            (private_slot,) if write_count > 0 else ()
+        )
 
-    implicit_prob = config.state_contention.implicit_dependency_probability
-    explicit_reads, implicit_reads = _partition_explicit_vs_implicit(raw_reads, implicit_prob, rng)
-    explicit_writes, implicit_writes = _partition_explicit_vs_implicit(
-        raw_writes, implicit_prob, rng
+    sampled = sample_unique_slot_indices(
+        rng=rng,
+        total_slots=config.state_contention.total_state_slots,
+        sample_count=pool_size,
+        zipf_exponent=config.state_contention.slot_access_skew_zipf_exponent,
     )
-    return explicit_reads, implicit_reads, explicit_writes, implicit_writes
+    return sampled[:read_count], sampled[:write_count]
+
+
+def _partition_step_working_set_slots(
+    task_read_pool: tuple[int, ...],
+    task_write_pool: tuple[int, ...],
+    effect_timing: EffectTiming,
+    implicit_probability: float,
+    rng: np.random.Generator,
+) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int]]:
+    """Partition a step's working-set reads and writes into explicit vs. implicit dependencies."""
+    raw_reads = task_read_pool
+    raw_writes = () if effect_timing == EffectTiming.READ_ONLY else task_write_pool
+    exp_reads, imp_reads = _partition_explicit_vs_implicit(raw_reads, implicit_probability, rng)
+    exp_writes, imp_writes = _partition_explicit_vs_implicit(raw_writes, implicit_probability, rng)
+    return exp_reads, imp_reads, exp_writes, imp_writes
 
 
 def _partition_explicit_vs_implicit(
@@ -673,16 +604,27 @@ def _partition_explicit_vs_implicit(
     return frozenset(explicit), frozenset(implicit)
 
 
-def _sort_and_reindex_arrivals(arrivals: list[TaskArrival]) -> list[TaskArrival]:
-    """Ensure arrivals are sorted chronologically while keeping revision_target_arrival_id consistent."""
-    ordered = sorted(arrivals, key=lambda item: (item.arrival_time_seconds, item.arrival_id))
-    id_map = {item.arrival_id: new_idx for new_idx, item in enumerate(ordered)}
-    reindexed: list[TaskArrival] = []
-    for new_idx, item in enumerate(ordered):
-        new_target = (
-            None
-            if item.revision_target_arrival_id is None
-            else id_map[item.revision_target_arrival_id]
-        )
-        reindexed.append(replace(item, arrival_id=new_idx, revision_target_arrival_id=new_target))
-    return reindexed
+def _compute_empirical_pairwise_conflict_rate(arrivals: list[TaskArrival]) -> float:
+    """Compute exact ground-truth pairwise state-conflict fraction among independent tasks."""
+    independent = [a for a in arrivals if not a.is_revision]
+    if len(independent) < 2:
+        return 0.0
+
+    footprints: list[tuple[frozenset[int], frozenset[int]]] = []
+    for arr in independent:
+        reads = frozenset().union(*(s.all_read_slots for s in arr.steps))
+        writes = frozenset().union(*(s.all_write_slots for s in arr.steps))
+        footprints.append((reads, writes))
+
+    conflict_pairs = 0
+    total_pairs = 0
+    for i in range(len(footprints)):
+        r_i, w_i = footprints[i]
+        rw_i = r_i | w_i
+        for j in range(i + 1, len(footprints)):
+            r_j, w_j = footprints[j]
+            total_pairs += 1
+            if (w_i & (r_j | w_j)) or (w_j & rw_i):
+                conflict_pairs += 1
+
+    return conflict_pairs / max(1, total_pairs)

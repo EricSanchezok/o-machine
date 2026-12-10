@@ -1,278 +1,215 @@
 """Centralized Parameter Registry for O-Machine Experiments.
 
 ALL tunable parameters for the discrete-event simulator live in this single file.
-No simulation module should hardcode magic numbers or hidden defaults.
+No simulation module hardcodes magic numbers or hidden defaults, and no artificial
+binary "short vs. long" task classes exist—all task lengths, latencies, contentions,
+and revisions emerge continuously from unified probabilistic and physical laws.
 
 Organization of this file:
-  1. Enums: ConcurrencyStrategy, ImmediateStepPlacement, ValidatorErrorMode
-  2. TaskProfileConfig: Per-step LLM latency, token volume, tool delay, and action effect mix
-  3. ArrivalStreamConfig: Arrival stream timing, long/short mix, and mid-flight revision rules
-  4. StateContentionConfig: Abstract state-slot universe, Zipf hot-spots, and implicit dependencies
-  5. PrefixCacheCostConfig: Context length, KV-cache prefix discount, and token cost weights
-  6. ValidatorPredicateConfig: Two-tier latency, cost, direct error rates, and Gaussian ROC model
-  7. ProtocolRuntimeConfig: Table 1 baseline selectors, retry caps, and Section 5.3 ablation switches
-  8. SimulationExperimentConfig: Top-level experiment container with YAML & dot-path sweep helpers
+  1. Enums: ConcurrencyStrategy, CommitValidationMode
+  2. UnifiedTaskConfig: Continuous tool-call count, correlated thinking depth, heavy-tail tools
+  3. ArrivalStreamConfig: Bursty arrival stream and continuous revision invalidation severity
+  4. StateContentionConfig: Abstract state-slot pool, Zipf hot-spot skew, implicit dependencies
+  5. PrefixCachePricingConfig: 8K-1M context length, TTFT/decode throughput, USD API pricing
+  6. ValidatorPredicateConfig: 1s-10s Tier 2 judge latency, dynamic footprint tokens, accuracy & ROC
+  7. ProtocolRuntimeConfig: Table 1 baseline selectors, retry caps, and ablation switches
+  8. SimulationExperimentConfig: Top-level container with YAML & dot-path sweep helpers
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
 import yaml
+from scipy.stats import norm
 
 from omachine_experiments.distributions import (
+    BetaInvalidationDist,
     ConstantDist,
     DistributionSpec,
-    ExponentialDist,
     IntegerDist,
+    LogNormalDist,
     TruncatedNormalDist,
-    UniformDist,
+    WeibullDist,
     distribution_from_dict,
 )
 
 # ============================================================================
-# 1. Core Strategy & Behavior Enums
+# 1. Core Strategy & Commit Validation Enums
 # ============================================================================
 
 
 class ConcurrencyStrategy(StrEnum):
     """All six shared-history concurrency strategies defined in Table 1 (Section 5.1)."""
 
-    # Single active trajectory, eager effects; new arrivals wait in FIFO order.
     INTRA_SESSION_QUEUEING = "intra_session_queueing"
-
-    # Single active trajectory, eager effects; new arrival aborts active run and restarts it later.
     PREEMPTION = "preemption"
-
-    # Single active trajectory, eager effects; new arrival coalesces at the next step boundary.
     STEP_BOUNDARY_STEERING = "step_boundary_steering"
-
-    # Unbounded parallel trajectories, eager effects, unchecked commits (no commutativity check).
     FORKED_SESSIONS = "forked_sessions"
-
-    # Unbounded parallel trajectories, staged deferrable effects, strict version check (v_u == v).
     BUFFERED_STRICT_OCC = "buffered_strict_occ"
-
-    # Full Algorithm 1: sandboxed staging + arrival coalescing + two-tier commutativity commit.
     STAGED_COMMUTATIVE = "staged_commutative"
-
-
-class ImmediateStepPlacement(StrEnum):
-    """Controls where immediate-effect steps (A_imm) appear along a multi-step trajectory."""
-
-    # Any write step may be immediate with probability determined by immediate_write_ratio.
-    UNIFORM = "uniform"
-
-    # Immediate actions concentrate in the first half of a multi-step task.
-    EARLY_STEPS = "early_steps"
-
-    # Immediate actions concentrate at the final step (e.g., draft locally, commit externally at end).
-    FINAL_STEP = "final_step"
-
-
-class ValidatorErrorMode(StrEnum):
-    """Parameterization mode for Tier 2 semantic judge classification errors."""
-
-    # Directly specify false_negative_rate (p_fn) and false_positive_rate (p_fp).
-    DIRECT_RATES = "direct_rates"
-
-    # Gaussian signal-detection model: discriminability d' + fail-closed threshold theta in (0, 1).
-    # Sweeping commutativity_threshold smoothly traces the precision-recall / ROC trade-off curve.
-    GAUSSIAN_ROC = "gaussian_roc"
 
 
 class CommitValidationMode(StrEnum):
     """Effective commit validation behavior resolved from strategy + ablation overrides."""
 
-    # Commit unconditionally without calling any validator (Forked sessions).
     ALWAYS_COMMUTE = "always_commute"
-
-    # Reject any snapshot lag v_u < v syntactically with zero judge cost (Buffered strict OCC).
     STRICT_VERSION_MATCH = "strict_version_match"
-
-    # Run conservative two-tier commutativity checking (Algorithm 1).
     TWO_TIER_SEMANTIC = "two_tier_semantic"
 
 
 # ============================================================================
-# 2. Task Execution Profile Parameters (Steps, Thinking Time, Tokens, Actions)
+# 2. Unified Continuous ReAct Task Execution Model
 # ============================================================================
 
 
 @dataclass(frozen=True)
-class TaskProfileConfig:
-    """Parameterized stochastic profile describing one class of tasks (brief or multi-step).
+class UnifiedTaskConfig:
+    """Unified continuous generative model for every arriving ReAct task.
 
-    All durations are in seconds; all context sizes are in tokens.
+    Each request draws `M >= 0` tool invocations (`M` tool-calling turns + `1` final
+    tool-free synthesis turn). When `M == 0`, the request completes in a single LLM
+    response turn with zero tool latency and zero external state writes.
     """
 
-    # Number of ReAct reasoning-and-tool steps per task execution.
-    step_count: DistributionSpec = field(default_factory=lambda: ConstantDist(1.0))
-
-    # Per-step LLM wall-clock thinking latency (seconds) when token-coupled latency is disabled.
-    # Supports any distribution, e.g., TruncatedNormalDist(mean=15.0, std=8.0, low=5.0, high=60.0).
-    thinking_duration_seconds: DistributionSpec = field(
-        default_factory=lambda: TruncatedNormalDist(mean=4.0, std=1.5, low=1.0, high=12.0)
+    # Number of tool-calling ReAct turns M >= 0 (total LLM turns = M + 1).
+    tool_call_count: DistributionSpec = field(
+        default_factory=lambda: IntegerDist(
+            LogNormalDist(median=2.0, sigma=1.05, low=0.0, high=24.0),
+            min_value=0,
+            max_value=24,
+        )
     )
 
-    # New observation / prompt tokens appended to the trajectory at each step.
-    step_input_tokens: DistributionSpec = field(
-        default_factory=lambda: TruncatedNormalDist(mean=300.0, std=100.0, low=64.0, high=1500.0)
+    # Per-step LLM reasoning & generation duration (seconds), spanning quick 1s replies
+    # up to 600s (10-minute) deep-thinking episodes.
+    step_thinking_seconds: DistributionSpec = field(
+        default_factory=lambda: LogNormalDist(median=12.0, sigma=1.15, low=1.0, high=600.0)
     )
 
-    # Output tokens generated by the model at each step: l(y) in Eq. (1).
-    step_output_tokens: DistributionSpec = field(
-        default_factory=lambda: TruncatedNormalDist(mean=180.0, std=60.0, low=32.0, high=1000.0)
+    # Continuous Gaussian-copula correlation in [0.0, 1.0] linking latent task complexity
+    # (tool-call count M) with per-step thinking duration while preserving exact marginals.
+    complexity_thinking_correlation: float = 0.35
+
+    # External tool execution latency per tool call (seconds), spanning sub-second reads
+    # up to 3000s (50-minute) builds, test suites, or remote jobs.
+    tool_execution_seconds: DistributionSpec = field(
+        default_factory=lambda: LogNormalDist(median=6.0, sigma=1.45, low=0.2, high=3000.0)
     )
 
-    # External tool call execution latency per step (seconds).
-    tool_duration_seconds: DistributionSpec = field(
-        default_factory=lambda: TruncatedNormalDist(mean=0.8, std=0.4, low=0.05, high=5.0)
+    # Observation tokens returned into context by each tool execution (64 to 32K tokens).
+    tool_observation_tokens: DistributionSpec = field(
+        default_factory=lambda: LogNormalDist(median=1200.0, sigma=1.0, low=64.0, high=32768.0)
     )
 
-    # Number of abstract state slots read during each step.
-    read_slots_per_step: DistributionSpec = field(default_factory=lambda: ConstantDist(1.0))
+    # Number of abstract state slots read during each tool-calling step.
+    read_slots_per_tool_step: DistributionSpec = field(default_factory=lambda: ConstantDist(1.0))
 
-    # Number of abstract state slots written during each write step (ignored on read-only steps).
-    write_slots_per_step: DistributionSpec = field(default_factory=lambda: ConstantDist(1.0))
+    # Number of abstract state slots mutated during each external-write tool step.
+    write_slots_per_write_step: DistributionSpec = field(default_factory=lambda: ConstantDist(1.0))
 
-    # Orthogonal action-effect parameterization (no simplex coupling during parameter sweeps):
-    # - write_step_ratio: probability that a step emits an external write action (otherwise read-only).
-    # - immediate_fraction_of_writes (p_imm in Section 5.1): fraction of external write actions
-    #   falling into A_imm (immediate barrier under lease L); the remainder fall into A_def (staged).
-    write_step_ratio: float = 0.2
-    immediate_fraction_of_writes: float = 0.0
+    # Probability that a tool invocation mutates external state (vs. read-only query).
+    write_effect_probability: float = 0.55
 
-    # Placement bias for immediate actions across multi-step tasks.
-    immediate_step_placement: ImmediateStepPlacement = ImmediateStepPlacement.UNIFORM
+    # Conditional probability that an external write is non-deferrable (A_imm) rather than
+    # stageable inside the Trajectory Sandbox (A_def).
+    immediate_write_fraction: float = 0.18
 
-    @property
-    def read_only_step_ratio(self) -> float:
-        return 1.0 - self.write_step_ratio
+    # Smooth positional tilt kappa in [-3.0, +3.0] governing where immediate writes occur
+    # along normalized step progress u in (0, 1):
+    #   kappa == 0.0 -> uniform across tool steps;
+    #   kappa > 0.0  -> smoothly back-weighted (draft locally first, send/deploy near end);
+    #   kappa < 0.0  -> smoothly front-weighted (early external handshakes).
+    immediate_positional_tilt: float = 2.00
 
-    @property
-    def deferrable_write_ratio(self) -> float:
-        return self.write_step_ratio * (1.0 - self.immediate_fraction_of_writes)
-
-    @property
-    def immediate_write_ratio(self) -> float:
-        return self.write_step_ratio * self.immediate_fraction_of_writes
-
-    def validate(self, label: str = "task_profile") -> None:
+    def validate(self) -> None:
         for name, value in (
-            ("write_step_ratio", self.write_step_ratio),
-            ("immediate_fraction_of_writes", self.immediate_fraction_of_writes),
+            ("complexity_thinking_correlation", self.complexity_thinking_correlation),
+            ("write_effect_probability", self.write_effect_probability),
+            ("immediate_write_fraction", self.immediate_write_fraction),
         ):
             if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{label}.{name} must be in [0.0, 1.0], got {value}")
+                raise ValueError(f"task.{name} must be in [0.0, 1.0], got {value}")
+        if not -3.0 <= self.immediate_positional_tilt <= 3.0:
+            raise ValueError(
+                f"task.immediate_positional_tilt must be in [-3.0, 3.0], "
+                f"got {self.immediate_positional_tilt}"
+            )
 
 
 # ============================================================================
-# 3. Arrival Stream & Mid-Flight Intent Revision Parameters
+# 3. Bursty Asynchronous Arrival Stream & Continuous Intent Revision
 # ============================================================================
 
 
 @dataclass(frozen=True)
 class ArrivalStreamConfig:
-    """Controls the asynchronous arrival stream {(x_i, t_i)} and mid-flight revisions."""
+    """Controls the multi-source arrival stream {(x_i, t_i)} and continuous revisions."""
 
-    # Total number of incoming arrivals N in each simulation episode.
-    arrival_count: int = 24
+    # Total number of incoming requests / triggers N in each simulation episode.
+    arrival_count: int = 28
 
-    # Gap between consecutive arrivals (t_i - t_{i-1}) in seconds.
+    # Gap between consecutive arrivals (seconds). Weibull shape < 1 models realistic
+    # rapid-fire human/event bursts interspersed with multi-minute quiet stretches.
     inter_arrival_seconds: DistributionSpec = field(
-        default_factory=lambda: ExponentialDist(mean=12.0, low=0.2, high=120.0)
+        default_factory=lambda: WeibullDist(mean=75.0, shape=0.72, low=2.0, high=900.0)
     )
 
-    # Probability that an independent arrival uses long_task_profile instead of short_task_profile.
-    long_task_probability: float = 0.25
+    # Conditional probability (when at least one prior task is still in flight) that
+    # the new arrival revises or cancels an in-flight task rather than starting fresh.
+    mid_flight_revision_probability: float = 0.18
 
-    # Probability that a newly generated arrival is a mid-flight revision or cancellation
-    # targeting an earlier multi-step arrival rather than a fresh independent task.
-    mid_flight_revision_probability: float = 0.0
-
-    # Conditional probability that a revision arrival completely cancels its target task
-    # (pruning all buffered actions) rather than modifying intent and appending revised steps.
-    full_cancellation_probability: float = 0.3
-
-    # Progress fraction f in (0, 1) along the target task's standalone duration when a
-    # scheduled mid-flight revision arrives (used by Regime 2 and random revision placement).
-    revision_arrival_progress_ratio: DistributionSpec = field(
-        default_factory=lambda: UniformDist(low=0.25, high=0.75)
+    # Continuous invalidation severity beta in (0, 1] of a revision:
+    #   beta ~ 0.10..0.30 -> minor refinement (preserves 70%-90% of drafted steps);
+    #   beta ~ 0.60..0.90 -> major pivot (reworks most drafted steps);
+    #   beta == 1.0       -> complete cancellation (retracts 100% of buffered actions & steps).
+    revision_invalidation_ratio: DistributionSpec = field(
+        default_factory=lambda: BetaInvalidationDist(cancel_probability=0.30, alpha=2.0, beta=3.0)
     )
 
-    # Fraction of already-completed steps whose drafted context is preserved without rework
-    # when a MODIFY_IN_PLACE revision coalesces into an active trajectory (1.0 = zero rework on
-    # already-completed steps, only finish remaining steps + suffix; 0.0 = redo all completed steps).
-    coalesced_draft_reuse_ratio: float = 0.85
-
-    # Extra adaptation steps appended after in-place modification coalescing (e.g., converting
-    # buffered drafts to the updated format/policy).
-    coalesced_revision_suffix_steps: DistributionSpec = field(
-        default_factory=lambda: IntegerDist(ConstantDist(1.0), min_value=1, max_value=3)
+    # Extra adaptation tool calls appended when a non-cancelling revision (beta < 1) coalesces.
+    revision_adaptation_tool_calls: DistributionSpec = field(
+        default_factory=lambda: IntegerDist(ConstantDist(0.0), min_value=0, max_value=2)
     )
-
-    # Number of steps executed if a revision arrives separately (no coalescing) and commits on its own.
-    standalone_revision_steps: DistributionSpec = field(
-        default_factory=lambda: IntegerDist(ConstantDist(1.0), min_value=1, max_value=2)
-    )
-
-    # Optional structured orthogonal-interleaving override for Regime 1 / Proposition 3:
-    # When True, arrival 0 is always a long task at t=0 followed by (arrival_count - 1) short tasks
-    # spaced by inter_arrival_seconds on strictly disjoint state slots.
-    force_orthogonal_interleaving_pattern: bool = False
-
-    # Optional structured mid-flight-revision override for Regime 2:
-    # When True, arrival 0 is a long deferrable task at t=0 and arrival 1 is a revision arriving at
-    # exact progress fraction sampled from revision_arrival_progress_ratio.
-    force_single_target_revision_pattern: bool = False
 
     def validate(self) -> None:
         if self.arrival_count < 1:
             raise ValueError(f"arrival_stream.arrival_count must be >= 1, got {self.arrival_count}")
-        for name, value in (
-            ("long_task_probability", self.long_task_probability),
-            ("mid_flight_revision_probability", self.mid_flight_revision_probability),
-            ("full_cancellation_probability", self.full_cancellation_probability),
-            ("coalesced_draft_reuse_ratio", self.coalesced_draft_reuse_ratio),
-        ):
-            if not 0.0 <= value <= 1.0:
-                raise ValueError(f"arrival_stream.{name} must be in [0.0, 1.0], got {value}")
+        if not 0.0 <= self.mid_flight_revision_probability <= 1.0:
+            raise ValueError("arrival_stream.mid_flight_revision_probability must be in [0.0, 1.0]")
 
 
 # ============================================================================
-# 4. Abstract State-Slot Space & Semantic Contention Parameters
+# 4. Continuous Zipfian State-Slot Space & Implicit Dependencies
 # ============================================================================
 
 
 @dataclass(frozen=True)
 class StateContentionConfig:
-    """Controls the domain-agnostic abstract state slots and structural vs implicit visibility."""
+    """Controls the abstract external world resources and structural vs. implicit visibility."""
 
-    # Number of discrete abstract state slots {0, ..., total_state_slots - 1} in the world state.
-    total_state_slots: int = 32
+    # Number of shared external state resources {0, ..., total_state_slots - 1}.
+    total_state_slots: int = 64
 
-    # Zipf skew exponent for slot popularity:
-    # 0.0 = uniform low contention; 1.0..1.5 = skewed hot-spot contention.
-    slot_access_skew_zipf_exponent: float = 0.0
+    # Continuous Zipf popularity skew zeta >= 0.0:
+    #   0.0       -> uniform access across all slots (low contention);
+    #   0.8..1.3  -> realistic power-law hot-spot locality;
+    #   1.8..2.6  -> heavy contention concentrated on hot shared resources.
+    slot_access_skew_zipf_exponent: float = 1.05
 
-    # Optional calibrated pairwise semantic conflict probability p_conf in [0.0, 1.0] (Regime 3).
-    # When set, each task accesses a shared contention slot with probability sqrt(p_conf) and
-    # otherwise accesses private disjoint slots, producing exact pairwise conflict rate p_conf.
-    # When None, slots are sampled naturally from [0, total_state_slots - 1] via Zipf/Uniform.
-    explicit_pairwise_conflict_probability: float | None = None
+    # Probability that a state-slot dependency is implicit/conversational (invisible to
+    # Tier 1 explicit resource keys and requiring Tier 2 semantic judging).
+    implicit_dependency_probability: float = 0.35
 
-    # Probability that a state-slot dependency is purely implicit/conversational (omitted from
-    # structured resource keys R_u^res / W_u^res). Implicit dependencies bypass Tier 1 structural
-    # filtering and require Tier 2 semantic judging.
-    implicit_dependency_probability: float = 0.25
-
-    # Whether raw incoming arrivals x_i in OnArrive lack explicit resource keys before tool calls
-    # execute (True matches Section 3.2: free-text arrivals always pass to Tier 2 in D_arr).
+    # Free-text user arrivals lack structured tool resource keys before execution (Section 3.2).
     free_text_arrivals_hide_resource_keys: bool = True
+
+    # Analytical zero-conflict toggle (assigns strictly disjoint private namespaces per task).
+    force_disjoint_private_slots: bool = False
 
     def validate(self) -> None:
         if self.total_state_slots < 1:
@@ -281,12 +218,6 @@ class StateContentionConfig:
             )
         if self.slot_access_skew_zipf_exponent < 0.0:
             raise ValueError("state_contention.slot_access_skew_zipf_exponent must be >= 0.0")
-        if self.explicit_pairwise_conflict_probability is not None and not (
-            0.0 <= self.explicit_pairwise_conflict_probability <= 1.0
-        ):
-            raise ValueError(
-                "state_contention.explicit_pairwise_conflict_probability must be in [0.0, 1.0]"
-            )
         if not 0.0 <= self.implicit_dependency_probability <= 1.0:
             raise ValueError(
                 "state_contention.implicit_dependency_probability must be in [0.0, 1.0]"
@@ -294,140 +225,145 @@ class StateContentionConfig:
 
 
 # ============================================================================
-# 5. Prefix-Cache Tree & Compute Cost Parameters (Equation 1)
+# 5. Persistent Context (8K-1M), Coupled Token Throughput & USD API Pricing
 # ============================================================================
 
 
 @dataclass(frozen=True)
-class PrefixCacheCostConfig:
-    """Controls shared-history token accounting, KV-cache discounting, and optional token-coupled latency."""
+class PrefixCachePricingConfig:
+    """Couples 8K-1M shared prefix caching, prefill TTFT, decode tokens, and USD ($) billing."""
 
-    # Token length of initial shared history H_0 before the first arrival.
-    initial_history_tokens: int = 8192
+    # Initial persistent conversation history H_0 (8K to 1,000,000 tokens).
+    initial_history_tokens: int = 128_000
 
     # Whether H_0 is already warm in the inference engine's KV prefix cache at t = 0.
     initial_history_prewarmed: bool = True
 
-    # Token length of each incoming message / trigger x_i appended to history.
+    # Token length of each incoming user/event prompt x_i appended to history.
     arrival_input_tokens: DistributionSpec = field(
-        default_factory=lambda: TruncatedNormalDist(mean=120.0, std=40.0, low=24.0, high=512.0)
+        default_factory=lambda: TruncatedNormalDist(mean=180.0, std=70.0, low=24.0, high=2048.0)
     )
 
-    # Token length of the append-only revocation note injected when in-place coalescing prunes B_u.
-    revocation_note_tokens: int = 32
+    # Token length of the brief revocation note appended when in-place coalescing prunes B_u.
+    revocation_note_tokens: int = 48
 
-    # Prefix-cache discount factor gamma in (0.0, 1.0] from Eq. (1).
-    # Example: 0.1 means cached prefix reads cost 10% of uncached prefill tokens.
-    cached_prefill_discount: float = 0.1
+    # Frontier Main-Oracle API Pricing (USD per 1,000,000 tokens):
+    #   Uncached input: $2.50 / 1M
+    #   Cached input:   cached_prefill_discount * $2.50 = $0.25 / 1M
+    #   Output & CoT:   output_token_cost_weight * $2.50 = $10.00 / 1M
+    usd_per_million_uncached_input_tokens: float = 2.50
+    cached_prefill_discount: float = 0.10
+    output_token_cost_weight: float = 4.00
 
-    # Relative cost weight omega > 0 for generated output tokens vs uncached input tokens in Eq. (1).
-    # Example: 4.0 matches standard LLM API pricing where output tokens cost 4x input tokens.
-    output_token_cost_weight: float = 4.0
-
-    # Optional token-coupled latency mode:
-    # - False (default): step thinking latency is drawn directly from TaskProfileConfig.thinking_duration_seconds.
-    # - True: step thinking latency is computed from cached/uncached prefill throughput + decode speed,
-    #   letting long-context growth and KV-cache misses directly affect wall-clock time.
-    couple_thinking_time_to_tokens: bool = False
-    uncached_prefill_tokens_per_second: float = 4000.0
-    cached_prefill_tokens_per_second: float = 40000.0
+    # Physical inference engine throughputs coupling tokens <-> wall-clock seconds:
+    uncached_prefill_tokens_per_second: float = 15_000.0
+    cached_prefill_tokens_per_second: float = 150_000.0
     decode_tokens_per_second: float = 60.0
+
+    # Log-normal multiplicative jitter on generated output tokens around (thinking_s * decode_tps).
+    output_token_rate_jitter_sigma: float = 0.12
+
+    @property
+    def usd_per_million_cached_input_tokens(self) -> float:
+        return self.usd_per_million_uncached_input_tokens * self.cached_prefill_discount
+
+    @property
+    def usd_per_million_output_tokens(self) -> float:
+        return self.usd_per_million_uncached_input_tokens * self.output_token_cost_weight
+
+    def token_units_to_usd(self, weighted_uncached_token_units: float) -> float:
+        """Convert Equation (1) weighted token units directly into US Dollars ($)."""
+        return (
+            weighted_uncached_token_units * self.usd_per_million_uncached_input_tokens / 1_000_000.0
+        )
 
     def validate(self) -> None:
         if self.initial_history_tokens < 0:
-            raise ValueError("prefix_cache_cost.initial_history_tokens must be >= 0")
+            raise ValueError("pricing.initial_history_tokens must be >= 0")
         if self.revocation_note_tokens < 0:
-            raise ValueError("prefix_cache_cost.revocation_note_tokens must be >= 0")
+            raise ValueError("pricing.revocation_note_tokens must be >= 0")
+        if self.usd_per_million_uncached_input_tokens <= 0.0:
+            raise ValueError("pricing.usd_per_million_uncached_input_tokens must be > 0.0")
         if not 0.0 < self.cached_prefill_discount <= 1.0:
-            raise ValueError("prefix_cache_cost.cached_prefill_discount must be in (0.0, 1.0]")
+            raise ValueError("pricing.cached_prefill_discount must be in (0.0, 1.0]")
         if self.output_token_cost_weight <= 0.0:
-            raise ValueError("prefix_cache_cost.output_token_cost_weight must be > 0.0")
-        if self.couple_thinking_time_to_tokens:
-            for name, rate in (
-                ("uncached_prefill_tokens_per_second", self.uncached_prefill_tokens_per_second),
-                ("cached_prefill_tokens_per_second", self.cached_prefill_tokens_per_second),
-                ("decode_tokens_per_second", self.decode_tokens_per_second),
-            ):
-                if rate <= 0.0:
-                    raise ValueError(f"prefix_cache_cost.{name} must be > 0.0")
+            raise ValueError("pricing.output_token_cost_weight must be > 0.0")
+        for name, rate in (
+            ("uncached_prefill_tokens_per_second", self.uncached_prefill_tokens_per_second),
+            ("cached_prefill_tokens_per_second", self.cached_prefill_tokens_per_second),
+            ("decode_tokens_per_second", self.decode_tokens_per_second),
+        ):
+            if rate <= 0.0:
+                raise ValueError(f"pricing.{name} must be > 0.0")
+        if self.output_token_rate_jitter_sigma < 0.0:
+            raise ValueError("pricing.output_token_rate_jitter_sigma must be >= 0.0")
 
 
 # ============================================================================
-# 6. Two-Tier Commutativity Validator & ROC Error Model Parameters
+# 6. Two-Tier Commutativity Validator (1s-10s Latency, Dynamic Footprint, ROC)
 # ============================================================================
 
 
 @dataclass(frozen=True)
 class ValidatorPredicateConfig:
-    """Controls latency, compute cost, and error behavior of Tier 1 and Tier 2 predicates."""
+    """Controls Tier 1 structural filtering and Tier 2 lightweight semantic judge behavior."""
 
-    # Tier 1 structural resource-key intersection latency (seconds) and token cost (typically zero).
-    tier1_latency_seconds: float = 0.0
-    tier1_cost_tokens: float = 0.0
+    # Exact deterministic oracle override (used only for zero-error Proposition 2/3 verification).
+    perfect_oracle_mode: bool = False
 
-    # Tier 2 lightweight semantic judge wall-clock latency: tau_chk (seconds).
-    tier2_latency_seconds: DistributionSpec = field(
-        default_factory=lambda: TruncatedNormalDist(mean=0.25, std=0.06, low=0.08, high=0.6)
-    )
+    # Human-readable symmetric judge accuracy in (0.50, 0.9999), analytically mapped to
+    # Gaussian signal-detection discriminability d' = 2 * Phi^{-1}(target_judge_accuracy).
+    target_judge_accuracy: float = 0.96
 
-    # Tier 2 semantic judge equivalent compute cost in Eq. (1) token units: c_chk.
-    # Compact footprints (~300 tokens) run on a lightweight judge model (~10x cheaper than main oracle).
-    tier2_cost_tokens: float = 60.0
-
-    # Error parameterization mode: DIRECT_RATES or GAUSSIAN_ROC.
-    error_mode: ValidatorErrorMode = ValidatorErrorMode.DIRECT_RATES
-
-    # --- Parameters used when error_mode == DIRECT_RATES ---
-    # Probability that Tier 2 misses a true conflict / non-commutative pair (returns COMMUTE): p_fn.
-    false_negative_rate: float = 0.02
-
-    # Probability that Tier 2 falsely flags a genuinely commuting pair as CONFLICT: p_fp.
-    false_positive_rate: float = 0.05
-
-    # Optional separate error rates for arrival classifier D_arr(x, u);
-    # By default, checking whether a message explicitly revises/cancels an in-flight task has a much
-    # lower false-alarm rate (0.5%) than fail-closed commit-time state-dependency checking (5%).
-    # Set to None to force D_arr to share false_negative_rate / false_positive_rate identically.
-    arrival_false_negative_rate: float | None = None
-    arrival_false_positive_rate: float | None = 0.005
-
-    # --- Parameters used when error_mode == GAUSSIAN_ROC ---
-    # Separation d' > 0 between true-conflict score distribution N(d', 1) and commuting N(0, 1).
-    # Higher d' represents a stronger Tier 2 judge model.
-    discriminability_d_prime: float = 3.2
-
-    # Fail-closed decision threshold theta in (0, 1) from Section 3.2 for commit validator D_val:
-    # Tier 2 returns COMMUTE iff estimated conflict probability <= theta (confidence >= 1 - theta).
-    # Smaller theta => safer (lower p_fn, higher p_fp); larger theta => faster (higher p_fn, lower p_fp).
+    # Fail-closed commit decision threshold theta_val in (0, 1) (Section 3.2):
+    # returns COMMUTE iff estimated posterior conflict probability <= commutativity_threshold.
     commutativity_threshold: float = 0.15
 
-    # Optional separate fail-closed threshold theta_arr in (0, 1) for arrival classifier D_arr
-    # under GAUSSIAN_ROC mode. When None, D_arr shares `commutativity_threshold` above.
-    arrival_commutativity_threshold: float | None = None
+    # Decoupled threshold theta_arr in (0, 1) for OnArrive classifier D_arr (or None to couple).
+    arrival_commutativity_threshold: float | None = 0.80
 
-    # Prior conflict probability assumed by the Bayesian posterior score inside GAUSSIAN_ROC mode.
-    roc_prior_conflict_probability: float = 0.5
+    # Prior conflict probability used in the Bayesian posterior transformation.
+    roc_prior_conflict_probability: float = 0.50
+
+    # Tier 1 structural key intersection incurs negligible dictionary-lookup delay and zero API cost.
+    tier1_latency_seconds: float = 0.0
+
+    # Tier 2 lightweight cloud judge wall-clock latency (1s to 10s, including network & reasoning).
+    tier2_latency_seconds: DistributionSpec = field(
+        default_factory=lambda: LogNormalDist(median=2.4, sigma=0.45, low=1.0, high=10.0)
+    )
+
+    # Compact footprint summary sizing (grows linearly with summarized trajectory steps, NOT H_0):
+    footprint_base_tokens: int = 280
+    footprint_tokens_per_step: int = 65
+    judge_output_tokens: int = 48
+
+    # Lightweight Judge Model API Pricing (e.g., Flash / Haiku / DeepSeek tier, USD per 1M tokens):
+    judge_usd_per_million_input_tokens: float = 0.15
+    judge_usd_per_million_output_tokens: float = 0.60
+
+    @property
+    def discriminability_d_prime(self) -> float:
+        """Analytic signal-detection separation d' corresponding to `target_judge_accuracy`."""
+        clamped = min(0.9999, max(0.5001, self.target_judge_accuracy))
+        return max(0.05, 2.0 * float(norm.ppf(clamped)))
+
+    def estimate_tier2_call_usd(self, summarized_step_count: int) -> float:
+        """Compute exact USD API cost of one Tier 2 check over a compact footprint."""
+        input_tokens = self.footprint_base_tokens + self.footprint_tokens_per_step * max(
+            1, summarized_step_count
+        )
+        return (
+            input_tokens * self.judge_usd_per_million_input_tokens
+            + self.judge_output_tokens * self.judge_usd_per_million_output_tokens
+        ) / 1_000_000.0
 
     def validate(self) -> None:
-        if self.tier1_latency_seconds < 0.0 or self.tier1_cost_tokens < 0.0:
-            raise ValueError("Tier 1 latency and cost must be >= 0.0")
-        if self.tier2_cost_tokens < 0.0:
-            raise ValueError("validator.tier2_cost_tokens must be >= 0.0")
-        for name, prob in (
-            ("false_negative_rate", self.false_negative_rate),
-            ("false_positive_rate", self.false_positive_rate),
-            ("roc_prior_conflict_probability", self.roc_prior_conflict_probability),
-        ):
-            if not 0.0 <= prob <= 1.0:
-                raise ValueError(f"validator.{name} must be in [0.0, 1.0], got {prob}")
-        for name, maybe_prob in (
-            ("arrival_false_negative_rate", self.arrival_false_negative_rate),
-            ("arrival_false_positive_rate", self.arrival_false_positive_rate),
-        ):
-            if maybe_prob is not None and not 0.0 <= maybe_prob <= 1.0:
-                raise ValueError(f"validator.{name} must be in [0.0, 1.0], got {maybe_prob}")
-        if self.discriminability_d_prime <= 0.0:
-            raise ValueError("validator.discriminability_d_prime must be > 0.0")
+        if not 0.50 < self.target_judge_accuracy < 1.0:
+            raise ValueError(
+                f"validator.target_judge_accuracy must be in (0.50, 1.0), "
+                f"got {self.target_judge_accuracy}"
+            )
         if not 0.0 < self.commutativity_threshold < 1.0:
             raise ValueError("validator.commutativity_threshold must be strictly inside (0.0, 1.0)")
         if self.arrival_commutativity_threshold is not None and not (
@@ -436,6 +372,21 @@ class ValidatorPredicateConfig:
             raise ValueError(
                 "validator.arrival_commutativity_threshold must be strictly inside (0.0, 1.0)"
             )
+        if not 0.0 < self.roc_prior_conflict_probability < 1.0:
+            raise ValueError("validator.roc_prior_conflict_probability must be in (0.0, 1.0)")
+        if self.tier1_latency_seconds < 0.0:
+            raise ValueError("validator.tier1_latency_seconds must be >= 0.0")
+        if (
+            self.footprint_base_tokens < 0
+            or self.footprint_tokens_per_step < 0
+            or self.judge_output_tokens < 0
+        ):
+            raise ValueError("Validator footprint token counts must be >= 0")
+        if (
+            self.judge_usd_per_million_input_tokens < 0.0
+            or self.judge_usd_per_million_output_tokens < 0.0
+        ):
+            raise ValueError("Validator USD token rates must be >= 0.0")
 
 
 # ============================================================================
@@ -447,36 +398,16 @@ class ValidatorPredicateConfig:
 class ProtocolRuntimeConfig:
     """Selects a concurrency strategy and exposes clean ablation overrides for Section 5.3."""
 
-    # Active concurrency strategy from Table 1.
     strategy: ConcurrencyStrategy = ConcurrencyStrategy.STAGED_COMMUTATIVE
-
-    # Starvation-prevention retry cap r_max >= 1 (Algorithm 1 line 97).
-    # Once rebranch_count >= max_rebranch_attempts, the trajectory acquires exclusive lease L.
     max_rebranch_attempts: int = 2
-
-    # Optional concurrency cap |T| <= max_concurrent_trajectories (None = unbounded for multi-branch
-    # strategies; single-trajectory strategies always enforce 1).
     max_concurrent_trajectories: int | None = None
 
-    # --- Explicit Section 5.3 Component Ablation Overrides ---
-    # Leave as None to inherit the canonical Table 1 behavior of `strategy`.
-    # Set explicitly to True/False to isolate individual mechanisms without editing engine code.
-
-    # Ablation 1: Disable effect staging (forces A_def = empty set; writes emit eagerly).
     override_enable_effect_staging: bool | None = None
-
-    # Ablation 2: Disable arrival coalescing (forces D_arr == COMMUTE; skips OnArrive checks).
     override_enable_arrival_coalescing: bool | None = None
-
-    # Ablation 3: Disable Tier 1 structural filter (routes all validation checks to Tier 2).
     override_enable_tier1_filter: bool | None = None
-
-    # Ablation 4: Disable early-barrier validation at immediate actions (forces unconditional rebase
-    # whenever v_u < v on entering an A_imm step, instead of preserving orthogonal prior work).
     override_enable_early_immediate_barrier: bool | None = None
 
-    # Optional wall-clock limit per episode as a safety guard against misconfigured streams.
-    max_simulation_events: int = 200_000
+    max_simulation_events: int = 250_000
 
     def resolved_max_concurrent_trajectories(self) -> int | None:
         if self.strategy in (
@@ -532,38 +463,34 @@ class ProtocolRuntimeConfig:
 
 
 # ============================================================================
-# 8. Top-Level Experiment & Sweep Configuration Container
+# 8. Randomized Ensemble Bounds & Master Experiment Container
 # ============================================================================
 
 
 @dataclass(frozen=True)
 class RandomizedEnsembleConfig:
-    """Bounds for sampling random environment configurations (Main Comparison W4 robustness test).
-
-    When attached to `SimulationExperimentConfig.randomized_ensemble`, each Monte Carlo trial
-    first samples an entire operating environment across these parameter ranges and distribution
-    families (TruncatedNormal, heavy-tailed LogNormal, and Bimodal thinking latencies), then
-    evaluates all compared strategies on that identical sampled world.
-    """
+    """2,000-World Latin-Hypercube parameter space spanning frontier 2026 persistent-agent scales."""
 
     enabled: bool = False
-    arrival_count_range: tuple[int, int] = (16, 32)
-    mean_inter_arrival_seconds_range: tuple[float, float] = (3.5, 14.0)
-    long_task_probability_range: tuple[float, float] = (0.15, 0.50)
-    long_task_mean_steps_range: tuple[float, float] = (5.0, 12.0)
-    long_task_mean_thinking_seconds_range: tuple[float, float] = (5.0, 18.0)
-    short_task_mean_thinking_seconds_range: tuple[float, float] = (1.2, 4.0)
-    pairwise_conflict_probability_range: tuple[float, float] = (0.0, 0.45)
-    implicit_dependency_probability_range: tuple[float, float] = (0.10, 0.65)
-    mid_flight_revision_probability_range: tuple[float, float] = (0.0, 0.30)
-    immediate_write_fraction_range: tuple[float, float] = (0.0, 0.40)
+    arrival_count_range: tuple[int, int] = (18, 48)
+    mean_inter_arrival_seconds_range: tuple[float, float] = (15.0, 360.0)
+    tool_call_median_range: tuple[float, float] = (1.0, 6.5)
+    step_thinking_median_seconds_range: tuple[float, float] = (4.0, 75.0)
+    complexity_correlation_range: tuple[float, float] = (0.0, 0.65)
+    tool_execution_median_seconds_range: tuple[float, float] = (1.5, 60.0)
+    initial_history_tokens_range: tuple[int, int] = (8_192, 1_000_000)
+    zipf_skew_range: tuple[float, float] = (0.0, 2.0)
+    implicit_dependency_probability_range: tuple[float, float] = (0.15, 0.70)
+    mid_flight_revision_probability_range: tuple[float, float] = (0.0, 0.35)
+    write_effect_probability_range: tuple[float, float] = (0.20, 0.85)
+    immediate_write_fraction_range: tuple[float, float] = (0.0, 0.50)
     cached_prefill_discount_range: tuple[float, float] = (0.05, 0.25)
-    output_token_cost_weight_range: tuple[float, float] = (3.0, 5.0)
-    tier2_mean_latency_seconds_range: tuple[float, float] = (0.12, 0.50)
+    tier2_median_latency_seconds_range: tuple[float, float] = (1.2, 8.0)
+    target_judge_accuracy_range: tuple[float, float] = (0.92, 0.985)
     thinking_distribution_families: tuple[str, ...] = (
-        "truncated_normal",
         "log_normal",
         "bimodal",
+        "truncated_normal",
     )
 
     def validate(self) -> None:
@@ -572,19 +499,27 @@ class RandomizedEnsembleConfig:
             or self.arrival_count_range[0] > self.arrival_count_range[1]
         ):
             raise ValueError(f"Invalid arrival_count_range: {self.arrival_count_range}")
+        if (
+            self.initial_history_tokens_range[0] < 1024
+            or self.initial_history_tokens_range[0] > self.initial_history_tokens_range[1]
+        ):
+            raise ValueError(
+                f"Invalid initial_history_tokens_range: {self.initial_history_tokens_range}"
+            )
         for name, (low, high) in (
             ("mean_inter_arrival_seconds_range", self.mean_inter_arrival_seconds_range),
-            ("long_task_probability_range", self.long_task_probability_range),
-            ("long_task_mean_steps_range", self.long_task_mean_steps_range),
-            ("long_task_mean_thinking_seconds_range", self.long_task_mean_thinking_seconds_range),
-            ("short_task_mean_thinking_seconds_range", self.short_task_mean_thinking_seconds_range),
-            ("pairwise_conflict_probability_range", self.pairwise_conflict_probability_range),
+            ("tool_call_median_range", self.tool_call_median_range),
+            ("step_thinking_median_seconds_range", self.step_thinking_median_seconds_range),
+            ("complexity_correlation_range", self.complexity_correlation_range),
+            ("tool_execution_median_seconds_range", self.tool_execution_median_seconds_range),
+            ("zipf_skew_range", self.zipf_skew_range),
             ("implicit_dependency_probability_range", self.implicit_dependency_probability_range),
             ("mid_flight_revision_probability_range", self.mid_flight_revision_probability_range),
+            ("write_effect_probability_range", self.write_effect_probability_range),
             ("immediate_write_fraction_range", self.immediate_write_fraction_range),
             ("cached_prefill_discount_range", self.cached_prefill_discount_range),
-            ("output_token_cost_weight_range", self.output_token_cost_weight_range),
-            ("tier2_mean_latency_seconds_range", self.tier2_mean_latency_seconds_range),
+            ("tier2_median_latency_seconds_range", self.tier2_median_latency_seconds_range),
+            ("target_judge_accuracy_range", self.target_judge_accuracy_range),
         ):
             if low > high:
                 raise ValueError(
@@ -599,51 +534,11 @@ class RandomizedEnsembleConfig:
 
 @dataclass(frozen=True)
 class ParameterSweepAxis:
-    """Defines a 1D parameter sweep over any dot-separated field in SimulationExperimentConfig.
-
-    Examples:
-      - parameter_path="validator.commutativity_threshold", values=(0.01, 0.05, 0.15, 0.35, 0.65)
-      - parameter_path="state_contention.explicit_pairwise_conflict_probability", values=(0.0, 0.2, 0.5, 0.8)
-      - parameter_path="long_task_profile.immediate_write_ratio", values=(0.0, 0.2, 0.5, 0.8)
-    """
+    """Defines a 1D parameter sweep over any dot-separated field in SimulationExperimentConfig."""
 
     parameter_path: str
     display_label: str
     values: tuple[Any, ...]
-
-
-def _default_short_task_profile() -> TaskProfileConfig:
-    """Default profile for brief, low-step queries/triggers."""
-    return TaskProfileConfig(
-        step_count=ConstantDist(1.0),
-        thinking_duration_seconds=TruncatedNormalDist(mean=2.0, std=0.6, low=0.5, high=6.0),
-        step_input_tokens=TruncatedNormalDist(mean=200.0, std=60.0, low=40.0, high=800.0),
-        step_output_tokens=TruncatedNormalDist(mean=140.0, std=45.0, low=32.0, high=600.0),
-        tool_duration_seconds=TruncatedNormalDist(mean=0.3, std=0.15, low=0.05, high=2.0),
-        read_slots_per_step=ConstantDist(1.0),
-        write_slots_per_step=ConstantDist(1.0),
-        write_step_ratio=0.15,
-        immediate_fraction_of_writes=0.0,
-    )
-
-
-def _default_long_task_profile() -> TaskProfileConfig:
-    """Default profile for multi-step background or tool-heavy workflows."""
-    return TaskProfileConfig(
-        step_count=IntegerDist(
-            TruncatedNormalDist(mean=8.0, std=2.0, low=4.0, high=16.0),
-            min_value=4,
-            max_value=16,
-        ),
-        thinking_duration_seconds=TruncatedNormalDist(mean=8.0, std=3.0, low=2.0, high=30.0),
-        step_input_tokens=TruncatedNormalDist(mean=500.0, std=150.0, low=100.0, high=2000.0),
-        step_output_tokens=TruncatedNormalDist(mean=320.0, std=100.0, low=64.0, high=1200.0),
-        tool_duration_seconds=TruncatedNormalDist(mean=1.5, std=0.7, low=0.1, high=8.0),
-        read_slots_per_step=ConstantDist(2.0),
-        write_slots_per_step=ConstantDist(1.0),
-        write_step_ratio=0.70,
-        immediate_fraction_of_writes=0.0,
-    )
 
 
 @dataclass(frozen=True)
@@ -651,15 +546,11 @@ class SimulationExperimentConfig:
     """Master configuration container combining every parameter group for a simulation study."""
 
     experiment_name: str = "default_simulation"
-    description: str = "Domain-agnostic parameterized concurrent agent execution experiment."
+    description: str = "Unified continuous parameterized concurrent agent execution experiment."
 
-    # Deterministic base seed split via numpy SeedSequence into independent episode + validator streams.
     base_random_seed: int = 20261210
-
-    # Number of independent Monte Carlo episodes evaluated per (strategy, sweep_value) point.
     num_monte_carlo_trials: int = 100
 
-    # Which concurrency strategies from Table 1 to compare under identical CRN episodes.
     compared_strategies: tuple[ConcurrencyStrategy, ...] = (
         ConcurrencyStrategy.INTRA_SESSION_QUEUEING,
         ConcurrencyStrategy.PREEMPTION,
@@ -669,19 +560,14 @@ class SimulationExperimentConfig:
         ConcurrencyStrategy.STAGED_COMMUTATIVE,
     )
 
-    # Hierarchical parameter groups (every tunable knob in the entire simulator):
+    task: UnifiedTaskConfig = field(default_factory=UnifiedTaskConfig)
     arrival_stream: ArrivalStreamConfig = field(default_factory=ArrivalStreamConfig)
-    short_task_profile: TaskProfileConfig = field(default_factory=_default_short_task_profile)
-    long_task_profile: TaskProfileConfig = field(default_factory=_default_long_task_profile)
     state_contention: StateContentionConfig = field(default_factory=StateContentionConfig)
-    prefix_cache_cost: PrefixCacheCostConfig = field(default_factory=PrefixCacheCostConfig)
+    pricing: PrefixCachePricingConfig = field(default_factory=PrefixCachePricingConfig)
     validator: ValidatorPredicateConfig = field(default_factory=ValidatorPredicateConfig)
     protocol: ProtocolRuntimeConfig = field(default_factory=ProtocolRuntimeConfig)
 
-    # Optional 1D parameter sweep axis.
     sweep_axis: ParameterSweepAxis | None = None
-
-    # Optional multi-distribution randomized hyperparameter ensemble (Main Comparison W4).
     randomized_ensemble: RandomizedEnsembleConfig | None = None
 
     def validate(self) -> None:
@@ -689,26 +575,25 @@ class SimulationExperimentConfig:
             raise ValueError("num_monte_carlo_trials must be >= 1")
         if not self.compared_strategies:
             raise ValueError("compared_strategies must contain at least one strategy")
+        self.task.validate()
         self.arrival_stream.validate()
-        self.short_task_profile.validate("short_task_profile")
-        self.long_task_profile.validate("long_task_profile")
         self.state_contention.validate()
-        self.prefix_cache_cost.validate()
+        self.pricing.validate()
         self.validator.validate()
         self.protocol.validate()
         if self.randomized_ensemble is not None:
             self.randomized_ensemble.validate()
+        if self.sweep_axis is not None and not self.sweep_axis.values:
+            raise ValueError("sweep_axis.values must not be empty")
+        if not math.isfinite(float(self.base_random_seed)):
+            raise ValueError("base_random_seed must be finite")
 
     def with_strategy(self, strategy: ConcurrencyStrategy) -> SimulationExperimentConfig:
         """Return a copy targeting a specific ConcurrencyStrategy while preserving overrides."""
         return replace(self, protocol=replace(self.protocol, strategy=strategy))
 
     def with_override(self, dot_path: str, value: Any) -> SimulationExperimentConfig:
-        """Return a validated copy with one nested field updated via dot-separated path.
-
-        Example:
-            config.with_override("validator.commutativity_threshold", 0.05)
-        """
+        """Return a validated copy with one nested field updated via dot-separated path."""
         segments = dot_path.split(".")
         updated = _replace_nested_field(self, segments, value)
         updated.validate()
@@ -747,7 +632,10 @@ class SimulationExperimentConfig:
             ParameterSweepAxis(
                 parameter_path=str(sweep_raw["parameter_path"]),
                 display_label=str(sweep_raw["display_label"]),
-                values=tuple(sweep_raw["values"]),
+                values=tuple(
+                    distribution_from_dict(v) if isinstance(v, dict) and "kind" in v else v
+                    for v in sweep_raw["values"]
+                ),
             )
             if sweep_raw is not None
             else None
@@ -762,15 +650,10 @@ class SimulationExperimentConfig:
             base_random_seed=int(raw.get("base_random_seed", 20261210)),
             num_monte_carlo_trials=int(raw.get("num_monte_carlo_trials", 100)),
             compared_strategies=strategies,
+            task=_deserialize_task(raw.get("task", {})),
             arrival_stream=_deserialize_arrival_stream(raw.get("arrival_stream", {})),
-            short_task_profile=_deserialize_task_profile(
-                raw.get("short_task_profile", {}), _default_short_task_profile()
-            ),
-            long_task_profile=_deserialize_task_profile(
-                raw.get("long_task_profile", {}), _default_long_task_profile()
-            ),
             state_contention=_deserialize_state_contention(raw.get("state_contention", {})),
-            prefix_cache_cost=_deserialize_prefix_cache_cost(raw.get("prefix_cache_cost", {})),
+            pricing=_deserialize_pricing(raw.get("pricing", {})),
             validator=_deserialize_validator(raw.get("validator", {})),
             protocol=_deserialize_protocol(raw.get("protocol", {})),
             sweep_axis=sweep_axis,
@@ -821,195 +704,172 @@ def _maybe_dist(payload: Any, default: DistributionSpec) -> DistributionSpec:
     return distribution_from_dict(payload)
 
 
-def _deserialize_task_profile(
-    raw: dict[str, Any], defaults: TaskProfileConfig
-) -> TaskProfileConfig:
-    return TaskProfileConfig(
-        step_count=_maybe_dist(raw.get("step_count"), defaults.step_count),
-        thinking_duration_seconds=_maybe_dist(
-            raw.get("thinking_duration_seconds"), defaults.thinking_duration_seconds
+def _deserialize_task(raw: dict[str, Any]) -> UnifiedTaskConfig:
+    d = UnifiedTaskConfig()
+    return UnifiedTaskConfig(
+        tool_call_count=_maybe_dist(raw.get("tool_call_count"), d.tool_call_count),
+        step_thinking_seconds=_maybe_dist(
+            raw.get("step_thinking_seconds"), d.step_thinking_seconds
         ),
-        step_input_tokens=_maybe_dist(raw.get("step_input_tokens"), defaults.step_input_tokens),
-        step_output_tokens=_maybe_dist(raw.get("step_output_tokens"), defaults.step_output_tokens),
-        tool_duration_seconds=_maybe_dist(
-            raw.get("tool_duration_seconds"), defaults.tool_duration_seconds
+        complexity_thinking_correlation=float(
+            raw.get("complexity_thinking_correlation", d.complexity_thinking_correlation)
         ),
-        read_slots_per_step=_maybe_dist(
-            raw.get("read_slots_per_step"), defaults.read_slots_per_step
+        tool_execution_seconds=_maybe_dist(
+            raw.get("tool_execution_seconds"), d.tool_execution_seconds
         ),
-        write_slots_per_step=_maybe_dist(
-            raw.get("write_slots_per_step"), defaults.write_slots_per_step
+        tool_observation_tokens=_maybe_dist(
+            raw.get("tool_observation_tokens"), d.tool_observation_tokens
         ),
-        write_step_ratio=float(raw.get("write_step_ratio", defaults.write_step_ratio)),
-        immediate_fraction_of_writes=float(
-            raw.get("immediate_fraction_of_writes", defaults.immediate_fraction_of_writes)
+        read_slots_per_tool_step=_maybe_dist(
+            raw.get("read_slots_per_tool_step"), d.read_slots_per_tool_step
         ),
-        immediate_step_placement=ImmediateStepPlacement(
-            raw.get("immediate_step_placement", defaults.immediate_step_placement.value)
+        write_slots_per_write_step=_maybe_dist(
+            raw.get("write_slots_per_write_step"), d.write_slots_per_write_step
+        ),
+        write_effect_probability=float(
+            raw.get("write_effect_probability", d.write_effect_probability)
+        ),
+        immediate_write_fraction=float(
+            raw.get("immediate_write_fraction", d.immediate_write_fraction)
+        ),
+        immediate_positional_tilt=float(
+            raw.get("immediate_positional_tilt", d.immediate_positional_tilt)
         ),
     )
 
 
 def _deserialize_arrival_stream(raw: dict[str, Any]) -> ArrivalStreamConfig:
-    defaults = ArrivalStreamConfig()
+    d = ArrivalStreamConfig()
     return ArrivalStreamConfig(
-        arrival_count=int(raw.get("arrival_count", defaults.arrival_count)),
+        arrival_count=int(raw.get("arrival_count", d.arrival_count)),
         inter_arrival_seconds=_maybe_dist(
-            raw.get("inter_arrival_seconds"), defaults.inter_arrival_seconds
-        ),
-        long_task_probability=float(
-            raw.get("long_task_probability", defaults.long_task_probability)
+            raw.get("inter_arrival_seconds"), d.inter_arrival_seconds
         ),
         mid_flight_revision_probability=float(
-            raw.get("mid_flight_revision_probability", defaults.mid_flight_revision_probability)
+            raw.get("mid_flight_revision_probability", d.mid_flight_revision_probability)
         ),
-        full_cancellation_probability=float(
-            raw.get("full_cancellation_probability", defaults.full_cancellation_probability)
+        revision_invalidation_ratio=_maybe_dist(
+            raw.get("revision_invalidation_ratio"), d.revision_invalidation_ratio
         ),
-        revision_arrival_progress_ratio=_maybe_dist(
-            raw.get("revision_arrival_progress_ratio"), defaults.revision_arrival_progress_ratio
-        ),
-        coalesced_draft_reuse_ratio=float(
-            raw.get("coalesced_draft_reuse_ratio", defaults.coalesced_draft_reuse_ratio)
-        ),
-        coalesced_revision_suffix_steps=_maybe_dist(
-            raw.get("coalesced_revision_suffix_steps"), defaults.coalesced_revision_suffix_steps
-        ),
-        standalone_revision_steps=_maybe_dist(
-            raw.get("standalone_revision_steps"), defaults.standalone_revision_steps
-        ),
-        force_orthogonal_interleaving_pattern=bool(
-            raw.get(
-                "force_orthogonal_interleaving_pattern",
-                defaults.force_orthogonal_interleaving_pattern,
-            )
-        ),
-        force_single_target_revision_pattern=bool(
-            raw.get(
-                "force_single_target_revision_pattern",
-                defaults.force_single_target_revision_pattern,
-            )
+        revision_adaptation_tool_calls=_maybe_dist(
+            raw.get("revision_adaptation_tool_calls"), d.revision_adaptation_tool_calls
         ),
     )
 
 
 def _deserialize_state_contention(raw: dict[str, Any]) -> StateContentionConfig:
-    defaults = StateContentionConfig()
-    explicit_conflict = raw.get(
-        "explicit_pairwise_conflict_probability", defaults.explicit_pairwise_conflict_probability
-    )
+    d = StateContentionConfig()
     return StateContentionConfig(
-        total_state_slots=int(raw.get("total_state_slots", defaults.total_state_slots)),
+        total_state_slots=int(raw.get("total_state_slots", d.total_state_slots)),
         slot_access_skew_zipf_exponent=float(
-            raw.get("slot_access_skew_zipf_exponent", defaults.slot_access_skew_zipf_exponent)
-        ),
-        explicit_pairwise_conflict_probability=(
-            None if explicit_conflict is None else float(explicit_conflict)
+            raw.get("slot_access_skew_zipf_exponent", d.slot_access_skew_zipf_exponent)
         ),
         implicit_dependency_probability=float(
-            raw.get("implicit_dependency_probability", defaults.implicit_dependency_probability)
+            raw.get("implicit_dependency_probability", d.implicit_dependency_probability)
         ),
         free_text_arrivals_hide_resource_keys=bool(
             raw.get(
                 "free_text_arrivals_hide_resource_keys",
-                defaults.free_text_arrivals_hide_resource_keys,
+                d.free_text_arrivals_hide_resource_keys,
             )
+        ),
+        force_disjoint_private_slots=bool(
+            raw.get("force_disjoint_private_slots", d.force_disjoint_private_slots)
         ),
     )
 
 
-def _deserialize_prefix_cache_cost(raw: dict[str, Any]) -> PrefixCacheCostConfig:
-    defaults = PrefixCacheCostConfig()
-    return PrefixCacheCostConfig(
-        initial_history_tokens=int(
-            raw.get("initial_history_tokens", defaults.initial_history_tokens)
-        ),
+def _deserialize_pricing(raw: dict[str, Any]) -> PrefixCachePricingConfig:
+    d = PrefixCachePricingConfig()
+    return PrefixCachePricingConfig(
+        initial_history_tokens=int(raw.get("initial_history_tokens", d.initial_history_tokens)),
         initial_history_prewarmed=bool(
-            raw.get("initial_history_prewarmed", defaults.initial_history_prewarmed)
+            raw.get("initial_history_prewarmed", d.initial_history_prewarmed)
         ),
-        arrival_input_tokens=_maybe_dist(
-            raw.get("arrival_input_tokens"), defaults.arrival_input_tokens
-        ),
-        revocation_note_tokens=int(
-            raw.get("revocation_note_tokens", defaults.revocation_note_tokens)
+        arrival_input_tokens=_maybe_dist(raw.get("arrival_input_tokens"), d.arrival_input_tokens),
+        revocation_note_tokens=int(raw.get("revocation_note_tokens", d.revocation_note_tokens)),
+        usd_per_million_uncached_input_tokens=float(
+            raw.get(
+                "usd_per_million_uncached_input_tokens",
+                d.usd_per_million_uncached_input_tokens,
+            )
         ),
         cached_prefill_discount=float(
-            raw.get("cached_prefill_discount", defaults.cached_prefill_discount)
+            raw.get("cached_prefill_discount", d.cached_prefill_discount)
         ),
         output_token_cost_weight=float(
-            raw.get("output_token_cost_weight", defaults.output_token_cost_weight)
-        ),
-        couple_thinking_time_to_tokens=bool(
-            raw.get("couple_thinking_time_to_tokens", defaults.couple_thinking_time_to_tokens)
+            raw.get("output_token_cost_weight", d.output_token_cost_weight)
         ),
         uncached_prefill_tokens_per_second=float(
             raw.get(
                 "uncached_prefill_tokens_per_second",
-                defaults.uncached_prefill_tokens_per_second,
+                d.uncached_prefill_tokens_per_second,
             )
         ),
         cached_prefill_tokens_per_second=float(
-            raw.get("cached_prefill_tokens_per_second", defaults.cached_prefill_tokens_per_second)
+            raw.get("cached_prefill_tokens_per_second", d.cached_prefill_tokens_per_second)
         ),
         decode_tokens_per_second=float(
-            raw.get("decode_tokens_per_second", defaults.decode_tokens_per_second)
+            raw.get("decode_tokens_per_second", d.decode_tokens_per_second)
+        ),
+        output_token_rate_jitter_sigma=float(
+            raw.get("output_token_rate_jitter_sigma", d.output_token_rate_jitter_sigma)
         ),
     )
 
 
 def _deserialize_validator(raw: dict[str, Any]) -> ValidatorPredicateConfig:
-    defaults = ValidatorPredicateConfig()
-    arr_fn = raw.get("arrival_false_negative_rate", defaults.arrival_false_negative_rate)
-    arr_fp = raw.get("arrival_false_positive_rate", defaults.arrival_false_positive_rate)
-    arr_theta = raw.get("arrival_commutativity_threshold", defaults.arrival_commutativity_threshold)
+    d = ValidatorPredicateConfig()
+    arr_theta = raw.get("arrival_commutativity_threshold", d.arrival_commutativity_threshold)
     return ValidatorPredicateConfig(
-        tier1_latency_seconds=float(
-            raw.get("tier1_latency_seconds", defaults.tier1_latency_seconds)
-        ),
-        tier1_cost_tokens=float(raw.get("tier1_cost_tokens", defaults.tier1_cost_tokens)),
-        tier2_latency_seconds=_maybe_dist(
-            raw.get("tier2_latency_seconds"), defaults.tier2_latency_seconds
-        ),
-        tier2_cost_tokens=float(raw.get("tier2_cost_tokens", defaults.tier2_cost_tokens)),
-        error_mode=ValidatorErrorMode(raw.get("error_mode", defaults.error_mode.value)),
-        false_negative_rate=float(raw.get("false_negative_rate", defaults.false_negative_rate)),
-        false_positive_rate=float(raw.get("false_positive_rate", defaults.false_positive_rate)),
-        arrival_false_negative_rate=None if arr_fn is None else float(arr_fn),
-        arrival_false_positive_rate=None if arr_fp is None else float(arr_fp),
-        discriminability_d_prime=float(
-            raw.get("discriminability_d_prime", defaults.discriminability_d_prime)
-        ),
+        perfect_oracle_mode=bool(raw.get("perfect_oracle_mode", d.perfect_oracle_mode)),
+        target_judge_accuracy=float(raw.get("target_judge_accuracy", d.target_judge_accuracy)),
         commutativity_threshold=float(
-            raw.get("commutativity_threshold", defaults.commutativity_threshold)
+            raw.get("commutativity_threshold", d.commutativity_threshold)
         ),
         arrival_commutativity_threshold=None if arr_theta is None else float(arr_theta),
         roc_prior_conflict_probability=float(
-            raw.get("roc_prior_conflict_probability", defaults.roc_prior_conflict_probability)
+            raw.get("roc_prior_conflict_probability", d.roc_prior_conflict_probability)
+        ),
+        tier1_latency_seconds=float(raw.get("tier1_latency_seconds", d.tier1_latency_seconds)),
+        tier2_latency_seconds=_maybe_dist(
+            raw.get("tier2_latency_seconds"), d.tier2_latency_seconds
+        ),
+        footprint_base_tokens=int(raw.get("footprint_base_tokens", d.footprint_base_tokens)),
+        footprint_tokens_per_step=int(
+            raw.get("footprint_tokens_per_step", d.footprint_tokens_per_step)
+        ),
+        judge_output_tokens=int(raw.get("judge_output_tokens", d.judge_output_tokens)),
+        judge_usd_per_million_input_tokens=float(
+            raw.get("judge_usd_per_million_input_tokens", d.judge_usd_per_million_input_tokens)
+        ),
+        judge_usd_per_million_output_tokens=float(
+            raw.get("judge_usd_per_million_output_tokens", d.judge_usd_per_million_output_tokens)
         ),
     )
 
 
 def _deserialize_protocol(raw: dict[str, Any]) -> ProtocolRuntimeConfig:
-    defaults = ProtocolRuntimeConfig()
-    max_conc = raw.get("max_concurrent_trajectories", defaults.max_concurrent_trajectories)
+    d = ProtocolRuntimeConfig()
+    max_conc = raw.get("max_concurrent_trajectories", d.max_concurrent_trajectories)
     return ProtocolRuntimeConfig(
-        strategy=ConcurrencyStrategy(raw.get("strategy", defaults.strategy.value)),
-        max_rebranch_attempts=int(raw.get("max_rebranch_attempts", defaults.max_rebranch_attempts)),
+        strategy=ConcurrencyStrategy(raw.get("strategy", d.strategy.value)),
+        max_rebranch_attempts=int(raw.get("max_rebranch_attempts", d.max_rebranch_attempts)),
         max_concurrent_trajectories=None if max_conc is None else int(max_conc),
         override_enable_effect_staging=raw.get(
-            "override_enable_effect_staging", defaults.override_enable_effect_staging
+            "override_enable_effect_staging", d.override_enable_effect_staging
         ),
         override_enable_arrival_coalescing=raw.get(
-            "override_enable_arrival_coalescing", defaults.override_enable_arrival_coalescing
+            "override_enable_arrival_coalescing", d.override_enable_arrival_coalescing
         ),
         override_enable_tier1_filter=raw.get(
-            "override_enable_tier1_filter", defaults.override_enable_tier1_filter
+            "override_enable_tier1_filter", d.override_enable_tier1_filter
         ),
         override_enable_early_immediate_barrier=raw.get(
             "override_enable_early_immediate_barrier",
-            defaults.override_enable_early_immediate_barrier,
+            d.override_enable_early_immediate_barrier,
         ),
-        max_simulation_events=int(raw.get("max_simulation_events", defaults.max_simulation_events)),
+        max_simulation_events=int(raw.get("max_simulation_events", d.max_simulation_events)),
     )
 
 
@@ -1017,67 +877,63 @@ def _pair_floats(values: Any) -> tuple[float, float]:
     return (float(values[0]), float(values[1]))
 
 
+def _pair_ints(values: Any) -> tuple[int, int]:
+    return (int(values[0]), int(values[1]))
+
+
 def _deserialize_randomized_ensemble(raw: dict[str, Any]) -> RandomizedEnsembleConfig:
-    defaults = RandomizedEnsembleConfig()
-    arr_range = raw.get("arrival_count_range", defaults.arrival_count_range)
+    d = RandomizedEnsembleConfig()
     return RandomizedEnsembleConfig(
-        enabled=bool(raw.get("enabled", defaults.enabled)),
-        arrival_count_range=(int(arr_range[0]), int(arr_range[1])),
+        enabled=bool(raw.get("enabled", d.enabled)),
+        arrival_count_range=_pair_ints(raw.get("arrival_count_range", d.arrival_count_range)),
         mean_inter_arrival_seconds_range=_pair_floats(
-            raw.get("mean_inter_arrival_seconds_range", defaults.mean_inter_arrival_seconds_range)
+            raw.get("mean_inter_arrival_seconds_range", d.mean_inter_arrival_seconds_range)
         ),
-        long_task_probability_range=_pair_floats(
-            raw.get("long_task_probability_range", defaults.long_task_probability_range)
+        tool_call_median_range=_pair_floats(
+            raw.get("tool_call_median_range", d.tool_call_median_range)
         ),
-        long_task_mean_steps_range=_pair_floats(
-            raw.get("long_task_mean_steps_range", defaults.long_task_mean_steps_range)
+        step_thinking_median_seconds_range=_pair_floats(
+            raw.get("step_thinking_median_seconds_range", d.step_thinking_median_seconds_range)
         ),
-        long_task_mean_thinking_seconds_range=_pair_floats(
-            raw.get(
-                "long_task_mean_thinking_seconds_range",
-                defaults.long_task_mean_thinking_seconds_range,
-            )
+        complexity_correlation_range=_pair_floats(
+            raw.get("complexity_correlation_range", d.complexity_correlation_range)
         ),
-        short_task_mean_thinking_seconds_range=_pair_floats(
-            raw.get(
-                "short_task_mean_thinking_seconds_range",
-                defaults.short_task_mean_thinking_seconds_range,
-            )
+        tool_execution_median_seconds_range=_pair_floats(
+            raw.get("tool_execution_median_seconds_range", d.tool_execution_median_seconds_range)
         ),
-        pairwise_conflict_probability_range=_pair_floats(
-            raw.get(
-                "pairwise_conflict_probability_range",
-                defaults.pairwise_conflict_probability_range,
-            )
+        initial_history_tokens_range=_pair_ints(
+            raw.get("initial_history_tokens_range", d.initial_history_tokens_range)
         ),
+        zipf_skew_range=_pair_floats(raw.get("zipf_skew_range", d.zipf_skew_range)),
         implicit_dependency_probability_range=_pair_floats(
             raw.get(
                 "implicit_dependency_probability_range",
-                defaults.implicit_dependency_probability_range,
+                d.implicit_dependency_probability_range,
             )
         ),
         mid_flight_revision_probability_range=_pair_floats(
             raw.get(
                 "mid_flight_revision_probability_range",
-                defaults.mid_flight_revision_probability_range,
+                d.mid_flight_revision_probability_range,
             )
         ),
+        write_effect_probability_range=_pair_floats(
+            raw.get("write_effect_probability_range", d.write_effect_probability_range)
+        ),
         immediate_write_fraction_range=_pair_floats(
-            raw.get("immediate_write_fraction_range", defaults.immediate_write_fraction_range)
+            raw.get("immediate_write_fraction_range", d.immediate_write_fraction_range)
         ),
         cached_prefill_discount_range=_pair_floats(
-            raw.get("cached_prefill_discount_range", defaults.cached_prefill_discount_range)
+            raw.get("cached_prefill_discount_range", d.cached_prefill_discount_range)
         ),
-        output_token_cost_weight_range=_pair_floats(
-            raw.get("output_token_cost_weight_range", defaults.output_token_cost_weight_range)
+        tier2_median_latency_seconds_range=_pair_floats(
+            raw.get("tier2_median_latency_seconds_range", d.tier2_median_latency_seconds_range)
         ),
-        tier2_mean_latency_seconds_range=_pair_floats(
-            raw.get("tier2_mean_latency_seconds_range", defaults.tier2_mean_latency_seconds_range)
+        target_judge_accuracy_range=_pair_floats(
+            raw.get("target_judge_accuracy_range", d.target_judge_accuracy_range)
         ),
         thinking_distribution_families=tuple(
             str(x)
-            for x in raw.get(
-                "thinking_distribution_families", defaults.thinking_distribution_families
-            )
+            for x in raw.get("thinking_distribution_families", d.thinking_distribution_families)
         ),
     )

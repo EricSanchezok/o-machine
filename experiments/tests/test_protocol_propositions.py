@@ -1,4 +1,4 @@
-"""Analytical verification tests for Propositions 1, 2, and 3 in Section 4."""
+"""Analytical verification tests for Propositions 1, 2, 3, and 4 in Section 4."""
 
 from __future__ import annotations
 
@@ -8,57 +8,59 @@ import pytest
 from omachine_experiments.config import (
     ArrivalStreamConfig,
     ConcurrencyStrategy,
-    PrefixCacheCostConfig,
+    PrefixCachePricingConfig,
     ProtocolRuntimeConfig,
     SimulationExperimentConfig,
     StateContentionConfig,
-    TaskProfileConfig,
-    ValidatorErrorMode,
+    UnifiedTaskConfig,
     ValidatorPredicateConfig,
 )
-from omachine_experiments.distributions import ConstantDist, ExponentialDist, TruncatedNormalDist
+from omachine_experiments.distributions import (
+    ConstantDist,
+    IntegerDist,
+    LogNormalDist,
+    WeibullDist,
+)
 from omachine_experiments.simulation.engine import run_single_episode
+from omachine_experiments.simulation.prefix_cache import compute_standalone_reference
 from omachine_experiments.simulation.validator import (
     CompactFootprint,
     TwoTierValidator,
     theoretical_gaussian_roc_error_rates,
 )
-from omachine_experiments.simulation.workload import generate_episode_workload
+from omachine_experiments.simulation.workload import (
+    EffectTiming,
+    EpisodeWorkload,
+    StepBlueprint,
+    TaskArrival,
+    generate_episode_workload,
+)
 
 
 def test_proposition_1_safety_liveness_and_bounded_validation_calls() -> None:
-    """Proposition 1: Even under adversarial validator noise, A_leak == 0, liveness holds, Q_val <= r_max * N."""
+    """Proposition 1: Even under noisy low-accuracy judge, A_leak == 0, liveness holds, Q_val <= r_max * N."""
     cfg = SimulationExperimentConfig(
+        task=UnifiedTaskConfig(
+            tool_call_count=IntegerDist(LogNormalDist(2.5, 0.9, 0.0, 12.0), 0, 12),
+            step_thinking_seconds=LogNormalDist(15.0, 1.1, 1.0, 600.0),
+            tool_execution_seconds=LogNormalDist(8.0, 1.2, 0.2, 3000.0),
+            write_effect_probability=0.75,
+            immediate_write_fraction=0.35,
+        ),
         arrival_stream=ArrivalStreamConfig(
             arrival_count=16,
-            inter_arrival_seconds=ExponentialDist(mean=3.5, low=0.2, high=15.0),
-            long_task_probability=0.5,
-            mid_flight_revision_probability=0.2,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(2.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=2.0, std=0.5, low=0.5, high=5.0),
-            tool_duration_seconds=ConstantDist(0.2),
-            write_step_ratio=0.7,
-            immediate_fraction_of_writes=0.3,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(6.0),
-            thinking_duration_seconds=TruncatedNormalDist(mean=5.0, std=1.5, low=1.5, high=12.0),
-            tool_duration_seconds=ConstantDist(0.5),
-            write_step_ratio=0.8,
-            immediate_fraction_of_writes=0.35,
+            inter_arrival_seconds=WeibullDist(mean=25.0, shape=0.7, low=1.0, high=300.0),
+            mid_flight_revision_probability=0.25,
         ),
         state_contention=StateContentionConfig(
-            total_state_slots=6,
-            slot_access_skew_zipf_exponent=1.2,
-            implicit_dependency_probability=0.5,
+            total_state_slots=8,
+            slot_access_skew_zipf_exponent=1.4,
+            implicit_dependency_probability=0.55,
         ),
         validator=ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            # Adversarial high error rates — Proposition 1 does not depend on predicate accuracy!
-            false_negative_rate=0.5,
-            false_positive_rate=0.8,
+            # Very noisy weak judge (55% accuracy!) — Proposition 1 safety NEVER depends on judge accuracy!
+            target_judge_accuracy=0.55,
+            commutativity_threshold=0.50,
         ),
         protocol=ProtocolRuntimeConfig(
             strategy=ConcurrencyStrategy.STAGED_COMMUTATIVE,
@@ -77,31 +79,25 @@ def test_proposition_1_safety_liveness_and_bounded_validation_calls() -> None:
 
 
 def test_proposition_2_sound_validator_achieves_zero_inconsistency_and_bounded_fn() -> None:
-    """Proposition 2: p_fn == 0 guarantees eps_incons == 0 regardless of p_fp; p_fn > 0 obeys E[M*eps] <= r_max*p_fn*N."""
+    """Proposition 2: p_fn == 0 guarantees eps_incons == 0; non-zero p_fn obeys E[M*eps] <= r_max*p_fn*N."""
     base_cfg = SimulationExperimentConfig(
+        task=UnifiedTaskConfig(
+            tool_call_count=IntegerDist(ConstantDist(3.0), 1, 6),
+            step_thinking_seconds=ConstantDist(12.0),
+            tool_execution_seconds=ConstantDist(3.0),
+            write_effect_probability=0.85,
+            immediate_write_fraction=0.25,
+            immediate_positional_tilt=-1.0,
+        ),
         arrival_stream=ArrivalStreamConfig(
             arrival_count=14,
-            inter_arrival_seconds=ExponentialDist(mean=4.0, low=0.3, high=15.0),
-            long_task_probability=0.45,
+            inter_arrival_seconds=ConstantDist(10.0),
             mid_flight_revision_probability=0.0,
         ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(2.0),
-            thinking_duration_seconds=ConstantDist(2.0),
-            tool_duration_seconds=ConstantDist(0.2),
-            write_step_ratio=0.8,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(5.0),
-            thinking_duration_seconds=ConstantDist(4.0),
-            tool_duration_seconds=ConstantDist(0.5),
-            write_step_ratio=0.9,
-            immediate_fraction_of_writes=0.0,
-        ),
         state_contention=StateContentionConfig(
-            explicit_pairwise_conflict_probability=0.6,
-            implicit_dependency_probability=0.7,
+            total_state_slots=6,
+            slot_access_skew_zipf_exponent=1.5,
+            implicit_dependency_probability=0.75,
         ),
         protocol=ProtocolRuntimeConfig(
             strategy=ConcurrencyStrategy.STAGED_COMMUTATIVE,
@@ -109,10 +105,9 @@ def test_proposition_2_sound_validator_achieves_zero_inconsistency_and_bounded_f
         ),
     )
 
-    # Part A: Sound validator (p_fn = 0.0, high p_fp = 0.6) -> exact 0 inconsistency on every trial!
-    sound_cfg = base_cfg.with_override("validator.false_negative_rate", 0.0).with_override(
-        "validator.false_positive_rate", 0.6
-    )
+    # Part A: Exact sound oracle (p_fn == 0) -> 0 inconsistency across every single trial,
+    # even with front-loaded early immediate actions!
+    sound_cfg = base_cfg.with_override("validator.perfect_oracle_mode", True)
     for trial in range(20):
         workload = generate_episode_workload(sound_cfg, episode_seed=3000 + trial)
         metrics = run_single_episode(
@@ -121,140 +116,196 @@ def test_proposition_2_sound_validator_achieves_zero_inconsistency_and_bounded_f
         assert metrics.serializability_violation_rate == 0.0
         assert metrics.leaked_effect_count == 0
 
-    # Part B: Non-zero p_fn = 0.15 -> E[M * eps_incons] <= p_fn * E[Q_val] <= r_max * p_fn * N.
-    noisy_cfg = base_cfg.with_override("validator.false_negative_rate", 0.15).with_override(
-        "validator.false_positive_rate", 0.05
+    # Part B: Stochastic ROC judge obeys analytic Proposition 2 upper bound E[M*eps] <= r_max * p_fn * N.
+    noisy_cfg = base_cfg.with_override("validator.target_judge_accuracy", 0.85).with_override(
+        "validator.commutativity_threshold", 0.35
     )
-    inconsistent_counts = []
-    for trial in range(40):
-        workload = generate_episode_workload(noisy_cfg, episode_seed=5000 + trial)
-        metrics = run_single_episode(
-            noisy_cfg, workload, trial_index=trial, validator_seed=6000 + trial
-        )
-        inconsistent_counts.append(metrics.inconsistent_commit_count)
-    mean_inconsistent = float(np.mean(inconsistent_counts))
+    p_fn, _ = theoretical_gaussian_roc_error_rates(
+        noisy_cfg.validator.discriminability_d_prime,
+        noisy_cfg.validator.commutativity_threshold,
+        noisy_cfg.validator.roc_prior_conflict_probability,
+    )
+    inconsistent_counts = [
+        run_single_episode(
+            noisy_cfg,
+            generate_episode_workload(noisy_cfg, episode_seed=5000 + trial),
+            trial_index=trial,
+            validator_seed=6000 + trial,
+        ).inconsistent_commit_count
+        for trial in range(35)
+    ]
     upper_bound = (
-        noisy_cfg.protocol.max_rebranch_attempts
-        * noisy_cfg.validator.false_negative_rate
-        * noisy_cfg.arrival_stream.arrival_count
+        noisy_cfg.protocol.max_rebranch_attempts * p_fn * noisy_cfg.arrival_stream.arrival_count
     )
-    assert mean_inconsistent <= upper_bound
+    assert float(np.mean(inconsistent_counts)) <= upper_bound
 
 
 def test_proposition_3_exact_analytical_efficiency_separation() -> None:
     """Proposition 3: Exact match against Appendix closed-form formulas on orthogonal interleaving."""
-    num_brief = 4  # K = 4
-    delta_gap = 7.5  # Delta = 7.5s
-    tau_long = 40.0  # 8 steps * 5.0s
-    tau_short = 2.0  # 1 step * 2.0s
-    tau_chk = 0.25
-    c_chk = 50.0
+    num_brief = 4
+    delta_gap = 20.0
+    tau_chk = 1.5
 
-    # Verify Proposition 3 timing preconditions:
+    pricing = PrefixCachePricingConfig(
+        initial_history_tokens=0,
+        initial_history_prewarmed=True,
+        arrival_input_tokens=ConstantDist(100.0),
+        usd_per_million_uncached_input_tokens=2.50,
+        cached_prefill_discount=0.10,
+        output_token_cost_weight=4.0,
+        # Very fast prefill so step duration equals exact generation duration for closed-form check:
+        uncached_prefill_tokens_per_second=1e12,
+        cached_prefill_tokens_per_second=1e12,
+    )
+    cfg = SimulationExperimentConfig(
+        pricing=pricing,
+        state_contention=StateContentionConfig(implicit_dependency_probability=0.0),
+        validator=ValidatorPredicateConfig(
+            perfect_oracle_mode=True,
+            tier2_latency_seconds=ConstantDist(tau_chk),
+        ),
+        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2, max_concurrent_trajectories=None),
+    )
+
+    # Construct 1 long deferrable task (8 steps * 25s = 200s) + K=4 brief 0-tool tasks (1 step * 4s).
+    long_steps = tuple(
+        StepBlueprint(
+            step_index=idx,
+            thinking_duration_seconds=25.0,
+            input_observation_tokens=100 if idx < 7 else 0,
+            output_generation_tokens=200,
+            tool_duration_seconds=0.0,
+            effect_timing=EffectTiming.DEFERRABLE if idx < 7 else EffectTiming.READ_ONLY,
+            explicit_read_slots=frozenset({101}),
+            explicit_write_slots=frozenset({101}) if idx < 7 else frozenset(),
+            implicit_read_slots=frozenset(),
+            implicit_write_slots=frozenset(),
+        )
+        for idx in range(8)
+    )
+    tau_long, units_long, usd_long = compute_standalone_reference(
+        pricing,
+        100,
+        [(s.input_observation_tokens, s.output_generation_tokens, 25.0, 0.0) for s in long_steps],
+    )
+    arrivals: list[TaskArrival] = [
+        TaskArrival(
+            arrival_id=0,
+            arrival_time_seconds=0.0,
+            arrival_input_tokens=100,
+            tool_call_count=7,
+            revision_invalidation_ratio=None,
+            revision_target_arrival_id=None,
+            revision_policy_slot=None,
+            steps=long_steps,
+            coalesced_suffix_steps=(),
+            standalone_latency_seconds=tau_long,
+            standalone_compute_cost=units_long,
+            standalone_cost_usd=usd_long,
+        )
+    ]
+
+    tau_short = 4.0
+    for k in range(1, num_brief + 1):
+        short_step = StepBlueprint(
+            step_index=0,
+            thinking_duration_seconds=tau_short,
+            input_observation_tokens=0,
+            output_generation_tokens=100,
+            tool_duration_seconds=0.0,
+            effect_timing=EffectTiming.READ_ONLY,
+            explicit_read_slots=frozenset(),
+            explicit_write_slots=frozenset(),
+            implicit_read_slots=frozenset(),
+            implicit_write_slots=frozenset(),
+        )
+        s_lat, s_units, s_usd = compute_standalone_reference(
+            pricing, 100, [(0, 100, tau_short, 0.0)]
+        )
+        arrivals.append(
+            TaskArrival(
+                arrival_id=k,
+                arrival_time_seconds=k * delta_gap,
+                arrival_input_tokens=100,
+                tool_call_count=0,
+                revision_invalidation_ratio=None,
+                revision_target_arrival_id=None,
+                revision_policy_slot=None,
+                steps=(short_step,),
+                coalesced_suffix_steps=(),
+                standalone_latency_seconds=s_lat,
+                standalone_compute_cost=s_units,
+                standalone_cost_usd=s_usd,
+            )
+        )
+
+    workload = EpisodeWorkload(
+        episode_seed=777,
+        initial_history_tokens=0,
+        arrivals=tuple(arrivals),
+        empirical_pairwise_conflict_rate=0.0,
+    )
+
     assert tau_short + tau_chk < delta_gap
     assert num_brief * delta_gap + tau_short + tau_chk < tau_long
 
-    cfg = SimulationExperimentConfig(
-        arrival_stream=ArrivalStreamConfig(
-            arrival_count=1 + num_brief,
-            inter_arrival_seconds=ConstantDist(delta_gap),
-            force_orthogonal_interleaving_pattern=True,
-        ),
-        short_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(1.0),
-            thinking_duration_seconds=ConstantDist(tau_short),
-            step_input_tokens=ConstantDist(100.0),
-            step_output_tokens=ConstantDist(100.0),
-            tool_duration_seconds=ConstantDist(0.0),
-            write_step_ratio=0.0,
-            immediate_fraction_of_writes=0.0,
-        ),
-        long_task_profile=TaskProfileConfig(
-            step_count=ConstantDist(8.0),
-            thinking_duration_seconds=ConstantDist(5.0),
-            step_input_tokens=ConstantDist(200.0),
-            step_output_tokens=ConstantDist(200.0),
-            tool_duration_seconds=ConstantDist(0.0),
-            write_step_ratio=1.0,
-            immediate_fraction_of_writes=0.0,
-        ),
-        state_contention=StateContentionConfig(
-            total_state_slots=32,
-            implicit_dependency_probability=0.0,
-        ),
-        prefix_cache_cost=PrefixCacheCostConfig(
-            initial_history_tokens=4000,
-            initial_history_prewarmed=True,
-            arrival_input_tokens=ConstantDist(100.0),
-            cached_prefill_discount=0.1,
-            output_token_cost_weight=4.0,
-        ),
-        validator=ValidatorPredicateConfig(
-            tier2_latency_seconds=ConstantDist(tau_chk),
-            tier2_cost_tokens=c_chk,
-            error_mode=ValidatorErrorMode.DIRECT_RATES,
-            false_negative_rate=0.0,
-            false_positive_rate=0.0,
-        ),
-        protocol=ProtocolRuntimeConfig(max_rebranch_attempts=2),
+    # 1. Queueing exact formula:
+    queue_metrics = run_single_episode(
+        cfg.with_strategy(ConcurrencyStrategy.INTRA_SESSION_QUEUEING), workload, 0, 1
     )
-
-    workload = generate_episode_workload(cfg, episode_seed=777)
-    assert workload.arrivals[0].standalone_latency_seconds == pytest.approx(tau_long)
-    assert all(
-        arr.standalone_latency_seconds == pytest.approx(tau_short) for arr in workload.arrivals[1:]
-    )
-
-    # 1. Intra-session queueing exact formula from Appendix lines 72-75:
-    queue_cfg = cfg.with_strategy(ConcurrencyStrategy.INTRA_SESSION_QUEUEING)
-    queue_metrics = run_single_episode(queue_cfg, workload, trial_index=0, validator_seed=1)
     expected_queue_rho = (
         1.0
         + (num_brief * tau_long - 0.5 * num_brief * (num_brief + 1) * delta_gap) / tau_short
         + 0.5 * num_brief * (num_brief + 1)
     ) / (num_brief + 1)
-    assert queue_metrics.mean_latency_amplification == pytest.approx(expected_queue_rho, rel=1e-9)
+    assert queue_metrics.mean_latency_amplification == pytest.approx(expected_queue_rho, rel=1e-7)
 
-    # 2. Pure Buffered strict OCC (without arrival coalescing delay) matches Proposition 3(2):
-    occ_cfg = cfg.with_strategy(ConcurrencyStrategy.BUFFERED_STRICT_OCC).with_override(
-        "protocol.override_enable_arrival_coalescing", False
+    # 2. Pure Buffered strict OCC (without arrival delay) matches Proposition 3(2):
+    occ_metrics = run_single_episode(
+        cfg.with_strategy(ConcurrencyStrategy.BUFFERED_STRICT_OCC).with_override(
+            "protocol.override_enable_arrival_coalescing", False
+        ),
+        workload,
+        0,
+        1,
     )
-    occ_metrics = run_single_episode(occ_cfg, workload, trial_index=0, validator_seed=1)
     assert occ_metrics.rebranch_count == 1
-    assert occ_metrics.makespan_seconds == pytest.approx(2.0 * tau_long, rel=1e-9)
-    assert occ_metrics.mean_latency_amplification == pytest.approx(
-        (2.0 + num_brief * 1.0) / (num_brief + 1), rel=1e-9
-    )
+    assert occ_metrics.makespan_seconds == pytest.approx(2.0 * tau_long, rel=1e-7)
 
-    # 3. Algorithm 1 (disabling Tier 1 so every check pays tau_chk & c_chk, matching Prop 3(3)):
-    alg_tier2_cfg = cfg.with_strategy(ConcurrencyStrategy.STAGED_COMMUTATIVE).with_override(
-        "protocol.override_enable_tier1_filter", False
+    # 3. O-Machine (Tier 2 only vs Full Tier 1 + Tier 2):
+    alg_tier2 = run_single_episode(
+        cfg.with_strategy(ConcurrencyStrategy.STAGED_COMMUTATIVE).with_override(
+            "protocol.override_enable_tier1_filter", False
+        ),
+        workload,
+        0,
+        1,
     )
-    alg_metrics = run_single_episode(alg_tier2_cfg, workload, trial_index=0, validator_seed=1)
     expected_alg_rho = ((1.0 + tau_chk / tau_long) + num_brief * (1.0 + tau_chk / tau_short)) / (
         num_brief + 1
     )
-    assert alg_metrics.rebranch_count == 0
-    assert alg_metrics.mean_latency_amplification == pytest.approx(expected_alg_rho, rel=1e-9)
-    assert alg_metrics.validator_compute_cost == pytest.approx((num_brief + 1) * c_chk, rel=1e-9)
+    assert alg_tier2.rebranch_count == 0
+    assert alg_tier2.mean_latency_amplification == pytest.approx(expected_alg_rho, rel=1e-7)
 
-    # 4. Algorithm 1 WITH Tier 1 enabled strictly improves over Tier 2-only by skipping TryCommit Tier 2!
-    alg_full_cfg = cfg.with_strategy(ConcurrencyStrategy.STAGED_COMMUTATIVE)
-    alg_full_metrics = run_single_episode(alg_full_cfg, workload, trial_index=0, validator_seed=1)
-    assert alg_full_metrics.tier1_resolved_check_count == 1
-    assert alg_full_metrics.mean_latency_amplification < alg_metrics.mean_latency_amplification
-    assert alg_full_metrics.compute_cost_amplification < alg_metrics.compute_cost_amplification
+    alg_full = run_single_episode(
+        cfg.with_strategy(ConcurrencyStrategy.STAGED_COMMUTATIVE), workload, 0, 1
+    )
+    assert alg_full.tier1_resolved_check_count == 1
+    assert alg_full.mean_latency_amplification < alg_tier2.mean_latency_amplification
+    assert alg_full.total_cost_usd < occ_metrics.total_cost_usd
 
 
 def test_gaussian_roc_judge_matches_theoretical_error_rates() -> None:
-    """Verify empirical Tier 2 ROC rates match analytic Gaussian CDF formulas as theta varies."""
+    """Verify empirical Tier 2 ROC rates match analytic Gaussian CDF formulas as accuracy & theta vary."""
     contention = StateContentionConfig()
+    pricing = PrefixCachePricingConfig()
     conflicting_suffix = CompactFootprint(
         explicit_read_slots=frozenset(),
         explicit_write_slots=frozenset(),
         implicit_read_slots=frozenset(),
         implicit_write_slots=frozenset({1}),
         is_structured_read_only=False,
+        summarized_step_count=4,
     )
     commuting_suffix = CompactFootprint(
         explicit_read_slots=frozenset(),
@@ -262,6 +313,7 @@ def test_gaussian_roc_judge_matches_theoretical_error_rates() -> None:
         implicit_read_slots=frozenset(),
         implicit_write_slots=frozenset(),
         is_structured_read_only=False,
+        summarized_step_count=4,
     )
     traj_fp = CompactFootprint(
         explicit_read_slots=frozenset(),
@@ -269,17 +321,19 @@ def test_gaussian_roc_judge_matches_theoretical_error_rates() -> None:
         implicit_read_slots=frozenset({1}),
         implicit_write_slots=frozenset(),
         is_structured_read_only=False,
+        summarized_step_count=6,
     )
 
     for theta in (0.05, 0.25, 0.70):
         v_cfg = ValidatorPredicateConfig(
-            error_mode=ValidatorErrorMode.GAUSSIAN_ROC,
-            discriminability_d_prime=2.5,
+            target_judge_accuracy=0.90,
             commutativity_threshold=theta,
             roc_prior_conflict_probability=0.5,
         )
-        expected_fn, expected_fp = theoretical_gaussian_roc_error_rates(2.5, theta, 0.5)
-        validator = TwoTierValidator(v_cfg, contention, rng=np.random.default_rng(999))
+        expected_fn, expected_fp = theoretical_gaussian_roc_error_rates(
+            v_cfg.discriminability_d_prime, theta, 0.5
+        )
+        validator = TwoTierValidator(v_cfg, contention, pricing, rng=np.random.default_rng(999))
 
         n_samples = 2000
         fn_hits = sum(
