@@ -202,6 +202,9 @@ impl ChatSession {
                     DataServerFrame::Stream {
                         frame: StreamFrame::End { .. },
                         ..
+                    } | DataServerFrame::Stream {
+                        turn_id: 0,
+                        frame: StreamFrame::Error { .. },
                     }
                 );
                 let outputs = self.renderer.handle_frame(frame);
@@ -251,7 +254,7 @@ impl ChatSession {
         if let Some(cmd) = parse_slash_command(trimmed) {
             return self.handle_slash_command(cmd).await;
         }
-        self.send_parts(vec![Part::text(trimmed)], Priority::High)
+        self.send_parts(vec![Part::text(trimmed)], Priority::High, None)
             .await;
         true
     }
@@ -279,10 +282,21 @@ impl ChatSession {
                 if msg.is_empty() {
                     println!("{}", warning_badge("Usage: /urgent <message>", self.mode));
                 } else {
-                    self.send_parts(vec![Part::text(msg)], Priority::Urgent)
+                    self.send_parts(vec![Part::text(msg)], Priority::Urgent, None)
                         .await;
                     return true;
                 }
+            }
+            SlashCommand::Reply { event_id, message } => {
+                if let (Some(reply_id), false) = (event_id, message.is_empty()) {
+                    self.send_parts(vec![Part::text(message)], Priority::High, Some(reply_id))
+                        .await;
+                    return true;
+                }
+                println!(
+                    "{}",
+                    warning_badge("Usage: /reply <event_id> <message>", self.mode)
+                );
             }
             SlashCommand::Attach { path, caption } => {
                 if self.handle_attach_slash(&path, caption).await {
@@ -362,7 +376,7 @@ impl ChatSession {
                 if let Some(text) = caption {
                     parts.push(Part::text(text));
                 }
-                self.send_parts(parts, Priority::High).await;
+                self.send_parts(parts, Priority::High, None).await;
                 true
             }
             Err(err) => {
@@ -420,9 +434,13 @@ impl ChatSession {
         }
     }
 
-    async fn send_parts(&mut self, parts: Vec<Part>, priority: Priority) {
+    async fn send_parts(&mut self, parts: Vec<Part>, priority: Priority, reply_to: Option<u64>) {
         let key = next_idempotency_key();
-        if let Err(err) = self.conn.send(key, parts, priority).await {
+        let res = match reply_to {
+            Some(reply_id) => self.conn.send_reply(key, parts, priority, reply_id).await,
+            None => self.conn.send(key, parts, priority).await,
+        };
+        if let Err(err) = res {
             println!("{}", error_badge(&err.to_string(), self.mode));
             self.io.request_next_prompt().await;
         } else {

@@ -178,6 +178,7 @@ async fn verify_hot_upsert_and_foreground_hook(
             fg_src,
             vec![Part::text("list available projects")],
             None,
+            None,
         )
         .await?;
     let _ = h.kernel.step().await?;

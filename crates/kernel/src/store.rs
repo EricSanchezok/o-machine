@@ -36,6 +36,8 @@ pub struct NewEvent {
     pub interrupted: bool,
     /// Optional client idempotency key deduplicated under `(stream, idempotency_key)`.
     pub idempotency_key: Option<String>,
+    /// Optional validated same-channel causal reply target (`Event::id` on the same `EventStream::Channel`).
+    pub reply_to: Option<u64>,
 }
 
 impl NewEvent {
@@ -48,6 +50,7 @@ impl NewEvent {
             kind,
             interrupted,
             idempotency_key: None,
+            reply_to: None,
         }
     }
 
@@ -60,6 +63,7 @@ impl NewEvent {
             kind,
             interrupted,
             idempotency_key: None,
+            reply_to: None,
         }
     }
 
@@ -77,6 +81,7 @@ impl NewEvent {
             kind,
             interrupted: false,
             idempotency_key,
+            reply_to: None,
         }
     }
 
@@ -85,6 +90,14 @@ impl NewEvent {
     #[must_use]
     pub fn with_idempotency_key(mut self, idempotency_key: Option<String>) -> Self {
         self.idempotency_key = idempotency_key;
+        self
+    }
+
+    /// Attaches an optional validated same-channel causal reply target (`Event::id`).
+    #[inline]
+    #[must_use]
+    pub const fn with_reply_to(mut self, reply_to: Option<u64>) -> Self {
+        self.reply_to = reply_to;
         self
     }
 }
@@ -711,6 +724,35 @@ pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> 
         return Ok(());
     }
     blobs.pin(BLOB_PIN_OWNER_EVENTS, &ids).await
+}
+
+/// Verifies that `reply_to`, when present, refers to an existing persisted event strictly
+/// within `Timeline::Channel(channel_id)`.
+///
+/// Fails closed on `0`, missing IDs, and events belonging to any other channel or internal
+/// timeline without leaking the existence or name of other streams.
+pub(crate) async fn validate_channel_reply_to(
+    events: &dyn EventStore,
+    channel_id: &SourceId,
+    reply_to: Option<u64>,
+) -> Result<Option<u64>> {
+    let Some(ref_id) = reply_to else {
+        return Ok(None);
+    };
+    if ref_id == 0 {
+        return Err(KernelError::InvalidArgument(
+            "'reply_to' must be a positive event ID (>= 1)".to_owned(),
+        ));
+    }
+    let found = events
+        .range(Timeline::Channel(channel_id.as_str()), ref_id, ref_id, 1)
+        .await?;
+    if found.is_empty() {
+        return Err(KernelError::InvalidArgument(format!(
+            "reply_to event #{ref_id} was not found on channel '{channel_id}'; omit 'reply_to' for a standalone message, or target the channel that owns #{ref_id}"
+        )));
+    }
+    Ok(Some(ref_id))
 }
 
 /// `StateStore` key prefix persisting unconsumed `Timeline::Channel` receipts until Foreground drains them.

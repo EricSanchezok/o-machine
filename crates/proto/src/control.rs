@@ -246,6 +246,9 @@ pub struct TimelineSubmitRequest {
     /// Optional idempotency deduplication key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Optional same-channel causal reply target (`Event::id` on the target `EventStream::Channel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
     /// Optional per-message routing metadata.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub meta: Map<String, Value>,
@@ -304,6 +307,9 @@ pub struct EventAppendRequest {
     /// Optional idempotency deduplication key (server-namespaced by `source_id` on `foreground`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Optional same-channel causal reply target (`Event::id`; strictly valid on `channel:<id>` timelines only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
     /// Optional non-reserved source metadata (`"label"` is server-enforced from `TokenPolicy`).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub meta: Map<String, Value>,

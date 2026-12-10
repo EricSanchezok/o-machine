@@ -153,6 +153,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
                 idempotency_key: "idem-offline-2".to_owned(),
                 parts: vec![Part::text("trigger offline reply")],
                 priority: Priority::High,
+                reply_to: None,
                 meta: proto::Map::new(),
             },
         )

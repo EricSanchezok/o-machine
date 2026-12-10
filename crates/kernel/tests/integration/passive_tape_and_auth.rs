@@ -455,6 +455,7 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
                     source_id: None,
                     interrupted: false,
                     idempotency_key: None,
+                    reply_to: None,
                     meta: Map::new(),
                 },
                 voice_source,

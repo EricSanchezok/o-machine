@@ -491,7 +491,8 @@ pub(crate) fn prepend_attribution(header: &str, mut parts: Vec<Part>) -> Vec<Par
     }
 }
 
-/// Builds a `[source: <id> (<kind>)]` attribution header for an external [`Source`].
+/// Builds a `[source: <id> (<kind>)]` attribution header for a direct external [`Source`]
+/// (e.g. Control/Extension `bot.talk` without a persisted channel message ID).
 pub(crate) fn format_source_header(source: &Source) -> String {
     match source
         .meta
@@ -503,6 +504,31 @@ pub(crate) fn format_source_header(source: &Source) -> String {
             format!("[source: {} ({}, \"{label}\")]", source.id, source.kind)
         }
         _ => format!("[source: {} ({})]", source.id, source.kind),
+    }
+}
+
+/// Builds a `[source: <id> (<kind>) #<event_id>]` (plus optional `reply_to=#<ref_id>`)
+/// attribution header for an external channel message delivered to Foreground.
+pub(crate) fn format_channel_source_header(
+    source: &Source,
+    event_id: u64,
+    reply_to: Option<u64>,
+) -> String {
+    let reply_suffix = reply_to.map_or_else(String::new, |id| format!(" reply_to=#{id}"));
+    match source
+        .meta
+        .get("label")
+        .and_then(proto::Value::as_str)
+        .map(str::trim)
+    {
+        Some(label) if !label.is_empty() => format!(
+            "[source: {} ({}, \"{label}\") #{event_id}{reply_suffix}]",
+            source.id, source.kind
+        ),
+        _ => format!(
+            "[source: {} ({}) #{event_id}{reply_suffix}]",
+            source.id, source.kind
+        ),
     }
 }
 

@@ -731,6 +731,7 @@ async fn seed_foreground_memory_and_verify_control_rpcs(
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some("mem_e2e_seed_1".to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;
@@ -812,6 +813,7 @@ async fn verify_before_infer_memoization_and_drill_down(
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some("mem_e2e_recall_2".to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;
@@ -929,6 +931,7 @@ async fn verify_bot_forget_denied_and_operator_forget(
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some("mem_e2e_fg_forget_4".to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;

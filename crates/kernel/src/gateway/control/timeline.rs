@@ -113,9 +113,17 @@ async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let reply_to = match payload.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            KernelError::InvalidArgument(
+                "invalid 'reply_to': expected positive integer event ID (>= 1)".to_owned(),
+            )
+        })?),
+    };
 
     let outcome = gw
-        .submit_trigger(priority, source, parts, idempotency_key)
+        .submit_trigger(priority, source, parts, reply_to, idempotency_key)
         .await?;
     let (created, event) = match outcome {
         AppendOutcome::Created(ev) => (true, ev),

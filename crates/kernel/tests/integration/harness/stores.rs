@@ -452,6 +452,7 @@ impl EventStore for TestEventStore {
                 kind: draft.kind,
                 interrupted: draft.interrupted,
                 idempotency_key,
+                reply_to: draft.reply_to,
                 created_at: self.clock.now_ms(),
             };
             state.idempotency.insert(dedup_key, created.clone());
@@ -467,6 +468,7 @@ impl EventStore for TestEventStore {
             kind: draft.kind,
             interrupted: draft.interrupted,
             idempotency_key: None,
+            reply_to: draft.reply_to,
             created_at: self.clock.now_ms(),
         };
         state.events.push(created.clone());

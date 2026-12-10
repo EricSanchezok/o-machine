@@ -350,6 +350,7 @@ fn timeline_service() -> ControlServiceSummary {
                         "source_id": { "type": "string" },
                         "source_kind": { "type": "string" },
                         "meta": { "type": "object" },
+                        "reply_to": { "type": "integer", "minimum": 1 },
                         "idempotency_key": { "type": "string" }
                     },
                     "required": ["parts"],
@@ -468,6 +469,7 @@ fn event_service() -> ControlServiceSummary {
                     "source_kind": { "type": "string" },
                     "meta": { "type": "object" },
                     "interrupted": { "type": "boolean" },
+                    "reply_to": { "type": "integer", "minimum": 1 },
                     "idempotency_key": { "type": "string" }
                 },
                 "required": ["timeline", "role", "parts"],

@@ -78,6 +78,7 @@ async fn submit_fg_text(h: &MemoryE2eHarness, text: &str, key: &str) -> TestResu
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some(key.to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;
@@ -594,6 +595,7 @@ async fn extension_plane_e2e_warm_observer_arms_on_standalone_event_append() -> 
             source_id: Some(SourceId::new("ext:voice")?),
             interrupted: false,
             idempotency_key: Some("voice-standalone-1".to_owned()),
+            reply_to: None,
             meta: proto::Map::new(),
         })
         .await?;

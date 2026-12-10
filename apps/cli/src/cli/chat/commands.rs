@@ -11,6 +11,13 @@ use std::path::PathBuf;
 pub enum SlashCommand {
     /// `/urgent <message>` — preempts Foreground's active step (`Priority::Urgent`).
     Urgent(String),
+    /// `/reply <event_id> <message>` — explicitly replies to a specific same-channel message `#<id>`.
+    Reply {
+        /// Parsed target event ID (`None` when omitted or non-numeric so caller prints usage).
+        event_id: Option<u64>,
+        /// Reply message text.
+        message: String,
+    },
     /// `/attach <path> [caption]` — uploads binary `BlobData` and sends `Part::Blob`.
     Attach {
         /// Local file path to upload.
@@ -55,6 +62,10 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
     };
     match cmd.to_ascii_lowercase().as_str() {
         "/urgent" => Some(SlashCommand::Urgent(rest.to_owned())),
+        "/reply" => {
+            let (event_id, message) = parse_reply_args(rest);
+            Some(SlashCommand::Reply { event_id, message })
+        }
         "/attach" => {
             let (path_str, caption) = parse_attach_args(rest);
             Some(SlashCommand::Attach {
@@ -89,6 +100,7 @@ pub const fn slash_help_text() -> &'static str {
     "\
 Commands:
   /urgent <msg>          Preempt active step urgently
+  /reply <id> <msg>      Reply to channel message #<id>
   /attach <path> [note]  Upload a file to Foreground
   /bots                  Show active specialist bots
   /status                Show live server status
@@ -100,6 +112,24 @@ Commands:
   /cancel                Cancel active turn (or Ctrl+C)
   /help                  Show this help
   /exit                  Disconnect and leave chat"
+}
+
+fn parse_reply_args(rest: &str) -> (Option<u64>, String) {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    let (raw_id, trailing) = match trimmed.split_once(char::is_whitespace) {
+        Some((id, tail)) => (id, tail.trim()),
+        None => (trimmed, ""),
+    };
+    let parsed = raw_id
+        .strip_prefix('#')
+        .unwrap_or(raw_id)
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id >= 1);
+    (parsed, trailing.to_owned())
 }
 
 fn parse_attach_args(rest: &str) -> (&str, Option<String>) {

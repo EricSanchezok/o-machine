@@ -1128,6 +1128,11 @@ pub fn print_events_list(events: &[Event]) {
                     (format!("{tag}:{call_id}"), format_parts_text(parts))
                 }
             };
+            let preview = match ev.reply_to {
+                Some(ref_id) if !preview.is_empty() => format!("↩ #{ref_id} {preview}"),
+                Some(ref_id) => format!("↩ #{ref_id}"),
+                None => preview,
+            };
             vec![
                 format!("#{}", ev.id),
                 kind_label,

@@ -52,6 +52,8 @@ pub enum DataClientFrame {
         parts: Vec<Part>,
         #[serde(default = "Priority::high")]
         priority: Priority,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         meta: Map<String, Value>,
     },

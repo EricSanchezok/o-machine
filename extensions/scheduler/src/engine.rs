@@ -1471,6 +1471,7 @@ impl SchedulerEngine {
                     source_kind: Some("scheduler".to_owned()),
                     source_id: Some(self.own_source_id.clone()),
                     idempotency_key: Some(idempotency_key.to_owned()),
+                    reply_to: None,
                     meta,
                 };
                 let receipt =

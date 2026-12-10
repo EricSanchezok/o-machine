@@ -47,6 +47,7 @@ fn hook_identifiers_and_point_mappings_validate() -> TestResult {
                 source: Source::new(SourceId::new("cli:dev")?, "cli"),
                 parts: vec![Part::text("hi")],
                 priority: Priority::High,
+                reply_to: Some(7),
                 meta: Map::new(),
             }),
             HookOutput::BeforeInput(BeforeInputVerdict::Rewrite {
@@ -112,6 +113,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             created_at: 100,
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
         },
         standalone: false,
     };
@@ -126,6 +128,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             created_at: 101,
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
         },
         standalone: false,
     };
@@ -1305,11 +1308,13 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
         source_id: None,
         interrupted: true,
         idempotency_key: Some("turn-1".to_owned()),
+        reply_to: Some(12),
         meta: proto::Map::new(),
     };
     let append_json = serde_json::to_value(&append_req)?;
     assert_eq!(append_json["role"], "assistant");
     assert_eq!(append_json["interrupted"], true);
+    assert_eq!(append_json["reply_to"], 12);
     assert!(
         serde_json::from_value::<EventAppendRequest>(json!({
             "timeline": "foreground",
@@ -1332,6 +1337,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
             },
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 100,
         },
         standalone: false,
@@ -1350,6 +1356,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
             },
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 101,
         },
         standalone: true,

@@ -19,6 +19,7 @@ use crate::TestResult;
 pub(crate) async fn run(store: Arc<dyn EventStore>, clock: Arc<ManualClock>) -> TestResult {
     verify_isolation_and_queries(&store, &clock).await?;
     verify_idempotency_and_concurrency(&store).await?;
+    verify_reply_to_persistence(&store).await?;
     verify_exposed_idempotency_keys(&store).await?;
     verify_search_and_list_channels(&store, &clock).await?;
     Ok(())
@@ -502,4 +503,64 @@ async fn seed_search_events(
         .into_event();
 
     Ok((e_user, e_assist, e_res, e_newest))
+}
+
+async fn verify_reply_to_persistence(store: &Arc<dyn EventStore>) -> TestResult {
+    let ch = SourceId::new("cli:reply-conformance")?;
+    let parent = store
+        .append(NewEvent::channel(
+            ch.clone(),
+            None,
+            user_text("parent message"),
+            Some("k-parent".to_owned()),
+        ))
+        .await?
+        .into_event();
+    assert_eq!(parent.reply_to, None);
+
+    let replied = store
+        .append(
+            NewEvent::channel(
+                ch.clone(),
+                None,
+                user_text("replying to parent"),
+                Some("k-reply-1".to_owned()),
+            )
+            .with_reply_to(Some(parent.id)),
+        )
+        .await?;
+    assert_eq!(replied.event().reply_to, Some(parent.id));
+
+    let dup = store
+        .append(
+            NewEvent::channel(
+                ch.clone(),
+                None,
+                user_text("replying retry"),
+                Some("k-reply-1".to_owned()),
+            )
+            .with_reply_to(Some(parent.id)),
+        )
+        .await?;
+    assert!(dup.is_duplicate());
+    assert_eq!(dup.event().reply_to, Some(parent.id));
+
+    let by_range = store
+        .range(
+            Timeline::Channel(ch.as_str()),
+            replied.event().id,
+            replied.event().id,
+            1,
+        )
+        .await?;
+    assert_eq!(by_range.len(), 1);
+    assert_eq!(by_range[0].reply_to, Some(parent.id));
+
+    let latest = store
+        .list_before(Timeline::Channel(ch.as_str()), None, 2)
+        .await?;
+    assert_eq!(latest.len(), 2);
+    assert_eq!(latest[0].reply_to, None);
+    assert_eq!(latest[1].reply_to, Some(parent.id));
+    Ok(())
 }

@@ -28,11 +28,12 @@ use crate::foreground::{ForegroundDataPlane, ForegroundTurnGuard};
 use crate::gateway::Gateway;
 use crate::hook::run_before_input;
 use crate::runtime::{
-    Envelope, format_recorded_source_header, format_source_header, prepend_attribution,
+    Envelope, format_channel_source_header, format_recorded_source_header, prepend_attribution,
     validate_non_empty_parts,
 };
 use crate::store::{
-    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, pending_channel_key, pin_event_blobs,
+    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, pending_channel_key,
+    pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
@@ -47,6 +48,8 @@ struct PendingChannelInput {
     source: Source,
     parts: Vec<Part>,
     priority: Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to: Option<u64>,
     enqueued: bool,
 }
 
@@ -435,9 +438,10 @@ impl Gateway {
         priority: Priority,
         source: Source,
         parts: Vec<Part>,
+        reply_to: Option<u64>,
         idempotency_key: Option<String>,
     ) -> Result<AppendOutcome> {
-        self.submit_channel_input(priority, source, parts, idempotency_key, None)
+        self.submit_channel_input(priority, source, parts, reply_to, idempotency_key, None)
             .await
     }
 
@@ -485,6 +489,9 @@ impl Gateway {
                         calls: Vec::new(),
                     }),
                 };
+                let reply_to =
+                    validate_channel_reply_to(self.events.as_ref(), &channel_id, req.reply_to)
+                        .await?;
                 pin_event_blobs(self.blobs.as_ref(), &kind).await?;
 
                 let outcome = self
@@ -495,6 +502,7 @@ impl Gateway {
                         kind,
                         interrupted: req.interrupted,
                         idempotency_key,
+                        reply_to,
                     })
                     .await?;
                 if let AppendOutcome::Created(event) = &outcome {
@@ -512,6 +520,11 @@ impl Gateway {
                     return Err(KernelError::InvalidArgument(
                         "'interrupted' is not valid on 'foreground' external fact entries"
                             .to_owned(),
+                    ));
+                }
+                if req.reply_to.is_some() {
+                    return Err(KernelError::InvalidArgument(
+                        "'reply_to' is only valid on 'channel:<source_id>' timelines".to_owned(),
                     ));
                 }
 
@@ -550,14 +563,13 @@ impl Gateway {
         }
     }
 
-    async fn submit_channel_input(
+    async fn run_channel_before_input(
         &self,
-        priority: Priority,
-        source: Source,
+        mut source: Source,
         parts: Vec<Part>,
-        idempotency_key: Option<String>,
-        ack_session: Option<(&DataSession, String)>,
-    ) -> Result<AppendOutcome> {
+        priority: Priority,
+        reply_to: Option<u64>,
+    ) -> Result<(Source, Vec<Part>, Priority)> {
         let original_label = source.meta.get(RESERVED_SOURCE_LABEL_KEY).cloned();
         let hook_meta = source.meta.clone();
         let hooked = run_before_input(
@@ -566,6 +578,7 @@ impl Gateway {
                 source: source.clone(),
                 parts,
                 priority,
+                reply_to,
                 meta: hook_meta,
             },
             &CancelToken::new(),
@@ -573,7 +586,6 @@ impl Gateway {
             self.clock.as_ref(),
         )
         .await?;
-        let mut source = source;
         source.meta = hooked.meta;
         match original_label {
             Some(label) => {
@@ -585,8 +597,23 @@ impl Gateway {
                 source.meta.remove(RESERVED_SOURCE_LABEL_KEY);
             }
         }
-        let parts = hooked.parts;
-        let priority = hooked.priority;
+        Ok((source, hooked.parts, hooked.priority))
+    }
+
+    async fn submit_channel_input(
+        &self,
+        priority: Priority,
+        source: Source,
+        parts: Vec<Part>,
+        reply_to: Option<u64>,
+        idempotency_key: Option<String>,
+        ack_session: Option<(&DataSession, String)>,
+    ) -> Result<AppendOutcome> {
+        let reply_to =
+            validate_channel_reply_to(self.events.as_ref(), &source.id, reply_to).await?;
+        let (source, parts, priority) = self
+            .run_channel_before_input(source, parts, priority, reply_to)
+            .await?;
 
         validate_non_empty_parts(&parts)?;
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
@@ -602,12 +629,15 @@ impl Gateway {
 
         let outcome = self
             .events
-            .append(NewEvent::channel(
-                source.id.clone(),
-                Some(source.clone()),
-                kind,
-                idempotency_key,
-            ))
+            .append(
+                NewEvent::channel(
+                    source.id.clone(),
+                    Some(source.clone()),
+                    kind,
+                    idempotency_key,
+                )
+                .with_reply_to(reply_to),
+            )
             .await?;
 
         let should_push_event = match &outcome {
@@ -617,6 +647,7 @@ impl Gateway {
                     source,
                     parts,
                     priority,
+                    reply_to,
                     enqueued: true,
                 };
                 self.state
@@ -671,7 +702,7 @@ impl Gateway {
         mut pending: PendingChannelInput,
     ) -> Result<()> {
         let pending_key = pending_channel_key(event.id);
-        let header = format_source_header(&pending.source);
+        let header = format_channel_source_header(&pending.source, event.id, pending.reply_to);
         let envelope = Envelope {
             source: Some(pending.source.clone()),
             parts: prepend_attribution(&header, pending.parts.clone()),
@@ -718,6 +749,7 @@ impl Gateway {
                 idempotency_key,
                 parts,
                 priority,
+                reply_to,
                 meta,
             } => {
                 if idempotency_key.trim().is_empty() {
@@ -739,6 +771,7 @@ impl Gateway {
                         priority,
                         authoritative_source,
                         parts,
+                        reply_to,
                         Some(idempotency_key.clone()),
                         Some((session, idempotency_key)),
                     )
@@ -757,7 +790,8 @@ impl Gateway {
         let pending_rows = self.state.scan_all(PENDING_CHANNEL_PREFIX).await?;
         for (key, raw) in pending_rows {
             if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
-                let header = format_source_header(&item.source);
+                let header =
+                    format_channel_source_header(&item.source, item.event_id, item.reply_to);
                 let delivered = self.foreground_inbox.deliver(Envelope {
                     source: Some(item.source.clone()),
                     parts: prepend_attribution(&header, item.parts.clone()),

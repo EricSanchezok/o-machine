@@ -68,7 +68,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_SEND) {
         rules.push(format!(
-            "Outward messages to external human channels MUST explicitly call `{KERNEL_CAPABILITY_SEND}` (`target`, `parts`). Plain assistant text without `{KERNEL_CAPABILITY_SEND}` remains private internal thought and is never shown to the user."
+            "Outward messages to external human channels MUST explicitly call `{KERNEL_CAPABILITY_SEND}` (`target`, `parts`, optional `reply_to`). Pass `reply_to` only to reference a specific `#<id>` message from the same `target` channel; omit it for ordinary messages. Plain assistant text without `{KERNEL_CAPABILITY_SEND}` remains private internal thought and is never shown to the user."
         ));
     }
 
@@ -77,7 +77,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
     }
 
     rules.push(
-        "Incoming entries carry `[source: <id> (<kind>)]` for external inputs (`recorded` entries are already-completed external facts—incorporate them as context without re-answering), `[from: bot:<id> (<name>)]` for specialist Bot reports, and `[from: kernel]` for system notices such as Bot failures or restarts."
+        "Incoming entries carry `[source: <id> (<kind>) #<event_id>]` (plus optional `reply_to=#<id>` when the user replied to an earlier message on that channel) for external inputs (`recorded` entries are already-completed external facts—incorporate them as context without re-answering), `[from: bot:<id> (<name>)]` for specialist Bot reports, and `[from: kernel]` for system notices such as Bot failures or restarts."
             .to_owned(),
     );
 

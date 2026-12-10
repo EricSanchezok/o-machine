@@ -437,6 +437,7 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -462,6 +463,7 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -526,6 +528,7 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
             source_kind: Some("scheduler".to_owned()),
             source_id: Some(SourceId::new("ext:scheduler")?),
             idempotency_key: Some(run.idempotency_key.clone()),
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1169,6 +1172,7 @@ async fn scenario_5_idle_gating_misfire_run_once_and_circuit_breaker() -> TestRe
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1458,6 +1462,7 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1678,6 +1683,7 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1747,6 +1753,7 @@ async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> Te
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1900,6 +1907,7 @@ async fn scenario_9_custom_source_id_links_awareness_heartbeat_and_bot_wakeup_cl
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1960,6 +1968,7 @@ async fn poll_fg_scheduler_context(
                 source_kind: Some("cli".to_owned()),
                 source_id: None,
                 idempotency_key: None,
+                reply_to: None,
                 meta: Map::new(),
             })
             .await?;

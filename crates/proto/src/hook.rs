@@ -149,6 +149,9 @@ pub struct BeforeInputPayload {
     pub parts: Vec<Part>,
     /// Requested scheduling priority (`Low`, `Normal`, `High`, `Urgent`).
     pub priority: Priority,
+    /// Optional validated same-channel causal reply target (`Event::id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
     /// Optional message-scoped routing metadata.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub meta: Map<String, Value>,

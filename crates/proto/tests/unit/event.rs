@@ -75,11 +75,13 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         }),
         interrupted: false,
         idempotency_key: None,
+        reply_to: None,
         created_at: 1_764_590_000_000,
     };
     let fg_json = serde_json::to_value(&fg_event)?;
     assert_eq!(fg_json["stream"], json!({ "type": "foreground" }));
     assert!(fg_json.get("idempotency_key").is_none());
+    assert!(fg_json.get("reply_to").is_none());
     assert_eq!(serde_json::from_value::<Event>(fg_json)?, fg_event);
 
     let bot_event = Event {
@@ -93,6 +95,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         },
         interrupted: true,
         idempotency_key: Some("idem-bot-43".to_owned()),
+        reply_to: None,
         created_at: 1_764_590_001_200,
     };
     let bot_json = serde_json::to_value(&bot_event)?;
@@ -113,6 +116,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         },
         interrupted: false,
         idempotency_key: Some("idem-ch-44".to_owned()),
+        reply_to: Some(41),
         created_at: 1_764_590_002_000,
     };
     let ch_json = serde_json::to_value(&ch_event)?;
@@ -121,6 +125,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         json!({ "type": "channel", "id": "feishu:work" })
     );
     assert_eq!(ch_json["idempotency_key"], json!("idem-ch-44"));
+    assert_eq!(ch_json["reply_to"], json!(41));
     assert_eq!(serde_json::from_value::<Event>(ch_json)?, ch_event);
 
     // Foreground event.append internal "{len}:{source_id}:{raw_key}" prefix unwraps deterministically.

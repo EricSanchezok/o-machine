@@ -218,6 +218,7 @@ pub(crate) async fn send_priority_frame(
                 idempotency_key: idem.to_owned(),
                 parts: vec![Part::text(text)],
                 priority,
+                reply_to: None,
                 meta: proto::Map::new(),
             },
         )

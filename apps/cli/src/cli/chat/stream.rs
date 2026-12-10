@@ -240,19 +240,27 @@ impl StreamRenderer {
 }
 
 fn render_channel_event(event: &Event, mode: ColorMode, out: &mut Vec<StreamOutput>) {
+    let reply_suffix = event
+        .reply_to
+        .map_or_else(String::new, |id| format!(" ↩ #{id}"));
     match &event.kind {
         EventKind::User { parts } => {
             let text = format_parts_text(parts);
             if !text.is_empty() {
-                out.push(StreamOutput::Block(muted(&format!("› {text}"), mode)));
+                out.push(StreamOutput::Block(muted(
+                    &format!("› #{}{reply_suffix} {text}", event.id),
+                    mode,
+                )));
             }
         }
         EventKind::Assistant(turn) => {
             let text = format_parts_text(&turn.parts);
             if !text.is_empty() {
+                let meta = format!("#{}{reply_suffix}", event.id);
                 out.push(StreamOutput::Block(format!(
-                    "\n{}\n{text}\n",
-                    accent("◆ O-Machine", mode)
+                    "\n{} {}\n{text}\n",
+                    accent("◆ O-Machine", mode),
+                    muted(&meta, mode)
                 )));
             }
         }

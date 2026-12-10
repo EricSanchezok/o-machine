@@ -35,12 +35,34 @@ pub struct AskArgs {
     /// Send with `Priority::Urgent` (preempts Foreground's active step).
     #[arg(long)]
     pub urgent: bool,
+    /// Explicitly reply to a specific same-channel message `Event::id` (`>= 1`).
+    #[arg(long)]
+    pub reply_to: Option<u64>,
     /// Emit Foreground's live thinking and capability stream to `stderr` (keeps `stdout` clean).
     #[arg(long)]
     pub show_thinking: bool,
     /// Maximum end-to-end wait timeout in seconds.
     #[arg(long, default_value_t = 120)]
     pub timeout_secs: u64,
+}
+
+/// Request parameters for a single [`execute_ask`] Data Plane turn.
+#[derive(Debug, Clone)]
+pub struct AskRequest<'a> {
+    /// Optional text prompt sent to Foreground.
+    pub prompt: Option<&'a str>,
+    /// Local files uploaded via `POST /v1/blobs` and attached as `Part::Blob`.
+    pub attachments: &'a [PathBuf],
+    /// Scheduling priority (`High` or `Urgent`).
+    pub priority: Priority,
+    /// Optional same-channel `Event::id` to explicitly reply to (`>= 1`).
+    pub reply_to: Option<u64>,
+    /// Maximum end-to-end wait timeout.
+    pub timeout: Duration,
+    /// Emit Foreground's live thinking stream to `stderr`.
+    pub show_thinking_stderr: bool,
+    /// Terminal color mode for `stderr` streaming output.
+    pub mode: ColorMode,
 }
 
 /// Structured outcome returned by [`execute_ask`] (also serialized under `--json`).
@@ -59,6 +81,11 @@ pub async fn run_ask(target_opts: &TargetOptions, args: &AskArgs, json_out: bool
     if args.timeout_secs == 0 {
         return Err(CliError::InvalidArgument(
             "--timeout-secs must be >= 1".to_owned(),
+        ));
+    }
+    if args.reply_to == Some(0) {
+        return Err(CliError::InvalidArgument(
+            "--reply-to must be >= 1".to_owned(),
         ));
     }
 
@@ -99,12 +126,15 @@ pub async fn run_ask(target_opts: &TargetOptions, args: &AskArgs, json_out: bool
     let mode = detect_color_mode();
     let outcome = execute_ask(
         &target,
-        prompt.as_deref(),
-        &args.attachments,
-        priority,
-        Duration::from_secs(args.timeout_secs),
-        args.show_thinking && !json_out,
-        mode,
+        &AskRequest {
+            prompt: prompt.as_deref(),
+            attachments: &args.attachments,
+            priority,
+            reply_to: args.reply_to,
+            timeout: Duration::from_secs(args.timeout_secs),
+            show_thinking_stderr: args.show_thinking && !json_out,
+            mode,
+        },
     )
     .await?;
 
@@ -118,21 +148,18 @@ pub async fn run_ask(target_opts: &TargetOptions, args: &AskArgs, json_out: bool
 
 /// Executes a single Data Plane turn against `target`, uploading `attachments`, waiting for the
 /// turn to complete, and returning all explicit assistant replies.
-pub async fn execute_ask(
-    target: &ConnectionTarget,
-    prompt: Option<&str>,
-    attachments: &[PathBuf],
-    priority: Priority,
-    timeout: Duration,
-    show_thinking_stderr: bool,
-    mode: ColorMode,
-) -> Result<AskOutcome> {
-    let mut parts = Vec::with_capacity(attachments.len() + usize::from(prompt.is_some()));
-    for path in attachments {
+pub async fn execute_ask(target: &ConnectionTarget, req: &AskRequest<'_>) -> Result<AskOutcome> {
+    if req.reply_to == Some(0) {
+        return Err(CliError::InvalidArgument(
+            "--reply-to must be >= 1".to_owned(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(req.attachments.len() + usize::from(req.prompt.is_some()));
+    for path in req.attachments {
         let (blob_part, _receipt) = upload_attachment(&target.client, path).await?;
         parts.push(blob_part);
     }
-    if let Some(text) = prompt
+    if let Some(text) = req.prompt
         && !text.is_empty()
     {
         parts.push(Part::text(text));
@@ -140,11 +167,25 @@ pub async fn execute_ask(
 
     let mut conn = target.client.connect_data("cli").await?;
     let idempotency_key = next_idempotency_key();
-    conn.send(idempotency_key.clone(), parts, priority).await?;
+    match req.reply_to {
+        Some(reply_id) => {
+            conn.send_reply(idempotency_key.clone(), parts, req.priority, reply_id)
+                .await?;
+        }
+        None => {
+            conn.send(idempotency_key.clone(), parts, req.priority)
+                .await?;
+        }
+    }
 
     let collected = tokio::time::timeout(
-        timeout,
-        collect_ask_turn(&mut conn, &idempotency_key, show_thinking_stderr, mode),
+        req.timeout,
+        collect_ask_turn(
+            &mut conn,
+            &idempotency_key,
+            req.show_thinking_stderr,
+            req.mode,
+        ),
     )
     .await;
     conn.close().await;
@@ -154,7 +195,7 @@ pub async fn execute_ask(
         Err(_) => {
             return Err(CliError::Gateway(sdk::GatewayError::Timeout(format!(
                 "timed out after {}s waiting for assistant reply",
-                timeout.as_secs()
+                req.timeout.as_secs()
             ))));
         }
     };
@@ -201,12 +242,15 @@ async fn collect_ask_turn(
                 replies.push(event.clone());
             }
             DataServerFrame::Stream {
+                turn_id,
                 frame: StreamFrame::Error { code, message, .. },
-                ..
             } => {
                 stream_err = Some(format!("{code}: {message}"));
                 if show_thinking_stderr {
                     eprintln!("{}", error_badge(&format!("{code}: {message}"), mode));
+                }
+                if *turn_id == 0 && ack_event_id.is_none() {
+                    break;
                 }
                 continue;
             }

@@ -19,6 +19,7 @@ fn json_codec_round_trip_and_frame_size_cap() -> TestResult {
         idempotency_key: "idem-json-1".to_owned(),
         parts: vec![Part::text("hello world")],
         priority: Priority::High,
+        reply_to: None,
         meta: Map::new(),
     };
 
@@ -51,6 +52,7 @@ fn gzip_codec_compresses_100kib_payload_and_round_trips() -> TestResult {
         idempotency_key: "idem-gzip-100k".to_owned(),
         parts: vec![Part::text(repeated)],
         priority: Priority::Normal,
+        reply_to: None,
         meta: Map::new(),
     };
 

@@ -266,6 +266,9 @@ pub struct Event {
     /// Optional caller-supplied idempotency correlation key persisted on this event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Optional same-channel causal reply target (`Event::id` on the same `EventStream::Channel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at: i64,
 }

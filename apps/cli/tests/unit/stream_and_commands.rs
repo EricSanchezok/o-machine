@@ -22,6 +22,34 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
         Some(SlashCommand::Urgent("stop and check logs".to_owned()))
     );
     assert_eq!(
+        parse_slash_command("/reply 42 follow up on this"),
+        Some(SlashCommand::Reply {
+            event_id: Some(42),
+            message: "follow up on this".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/reply #42 with hash prefix"),
+        Some(SlashCommand::Reply {
+            event_id: Some(42),
+            message: "with hash prefix".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/reply 0 zero rejected"),
+        Some(SlashCommand::Reply {
+            event_id: None,
+            message: "zero rejected".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/reply 42"),
+        Some(SlashCommand::Reply {
+            event_id: Some(42),
+            message: String::new(),
+        })
+    );
+    assert_eq!(
         parse_slash_command("/attach ./chart.png explain this"),
         Some(SlashCommand::Attach {
             path: PathBuf::from("./chart.png"),
@@ -101,6 +129,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
             },
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 1,
         },
     });
@@ -199,6 +228,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
             }),
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 2,
         },
     });
@@ -225,6 +255,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
             }),
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 2,
         }],
         has_more: false,
@@ -292,6 +323,7 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
                 },
                 interrupted: false,
                 idempotency_key: None,
+                reply_to: None,
                 created_at: 1,
             },
             Event {
@@ -305,6 +337,7 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
                 }),
                 interrupted: false,
                 idempotency_key: None,
+                reply_to: Some(1),
                 created_at: 2,
             },
             Event {
@@ -316,15 +349,20 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
                 },
                 interrupted: false,
                 idempotency_key: None,
+                reply_to: None,
                 created_at: 5,
             },
         ],
         has_more: false,
     });
 
-    // Historical events #1 and #2 MUST render, while own Ack'd event #5 is cleanly suppressed.
+    // Historical events #1 and #2 MUST render (with `#id` and `↩ #1`), while own Ack'd event #5 is suppressed.
     assert_eq!(synced.len(), 2);
-    assert!(matches!(&synced[0], StreamOutput::Block(b) if b.contains("earlier question")));
-    assert!(matches!(&synced[1], StreamOutput::Block(b) if b.contains("earlier answer")));
+    assert!(
+        matches!(&synced[0], StreamOutput::Block(b) if b.contains("#1") && b.contains("earlier question"))
+    );
+    assert!(
+        matches!(&synced[1], StreamOutput::Block(b) if b.contains("#2 ↩ #1") && b.contains("earlier answer"))
+    );
     Ok(())
 }

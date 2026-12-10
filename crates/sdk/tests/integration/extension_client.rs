@@ -353,6 +353,7 @@ async fn verify_all_five_syscalls(rig: &SdkTestRig, ext_omachine: &OMachineClien
             source_kind: Some("scheduler".to_owned()),
             source_id: None,
             idempotency_key: Some("cron-1".to_owned()),
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;

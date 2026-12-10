@@ -135,6 +135,7 @@ impl EventStore for InMemoryEventStore {
             kind: draft.kind,
             interrupted: draft.interrupted,
             idempotency_key: exposed_key,
+            reply_to: draft.reply_to,
             created_at: self.clock.now_ms(),
         };
         if let Some(key) = dedup_key {

@@ -243,6 +243,7 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
             proto::event::Priority::High,
             Source::new(SourceId::new("cli:recover")?, "cli"),
             vec![Part::text("survive restart")],
+            None,
             Some("rec-1".to_owned()),
         )
         .await?;
@@ -444,6 +445,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             Priority::High,
             src.clone(),
             vec![Part::text("retryable hello")],
+            None,
             Some("idem-sat-1".to_owned()),
         )
         .await
@@ -464,6 +466,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             Priority::High,
             src.clone(),
             vec![Part::text("retryable hello")],
+            None,
             Some("idem-sat-1".to_owned()),
         )
         .await?;
@@ -484,6 +487,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             Priority::High,
             src,
             vec![Part::text("retryable hello")],
+            None,
             Some("idem-sat-1".to_owned()),
         )
         .await?;
@@ -691,6 +695,7 @@ async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -
             Priority::High,
             src,
             vec![Part::text("trigger storage err")],
+            None,
             Some("err-1".to_owned()),
         )
         .await?;
@@ -2548,5 +2553,330 @@ async fn assert_scoped_robot_pairing_roundtrip(
 
     let op_denied = h.control(&redeemed.token, "token.list", json!({})).await;
     assert!(!op_denied.ok && op_denied.payload["code"] == "unauthorized");
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult {
+    use async_trait::async_trait;
+    use kernel::hook::{Hook, HookContext, HookMeta, HookPoint};
+    use proto::hook::{BeforeInputVerdict, HookInput, HookOutput};
+
+    use crate::harness::concat_parts_text;
+
+    struct CaptureReplyHook(Arc<std::sync::Mutex<Vec<Option<u64>>>>);
+
+    #[async_trait]
+    impl Hook for CaptureReplyHook {
+        async fn call(&self, input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+            if let HookInput::BeforeInput(payload) = input {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(payload.reply_to);
+            }
+            Ok(HookOutput::BeforeInput(BeforeInputVerdict::Continue))
+        }
+    }
+
+    let h = TestHarness::new();
+    let seen_hook_replies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.kernel.hooks().register(
+        "test_capture_reply",
+        HookMeta::new("test.capture_reply_to", HookPoint::BeforeInput),
+        Arc::new(CaptureReplyHook(Arc::clone(&seen_hook_replies))),
+    )?;
+
+    let admin_sid = SourceId::new("ctl:reply-admin")?;
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-reply-admin", TokenPolicy::full(admin_sid))?;
+
+    let (alpha_session, mut alpha_rx) = h.connect_channel("cli:alpha", "cli", "tok-alpha")?;
+    let (beta_session, mut beta_rx) = h.connect_channel("cli:beta", "cli", "tok-beta")?;
+
+    // 1. Alpha sends message #1 -> Foreground receives `[source: cli:alpha (cli) #1]`.
+    h.kernel
+        .gateway()
+        .handle_data_frame(
+            &alpha_session,
+            DataClientFrame::Send {
+                idempotency_key: "a-1".to_owned(),
+                parts: vec![Part::text("first alpha message")],
+                priority: Priority::High,
+                reply_to: None,
+                meta: proto::Map::new(),
+            },
+        )
+        .await?;
+    let alpha_ev1_id = drain_channel(&mut alpha_rx)
+        .into_iter()
+        .find_map(|f| match f {
+            DataServerFrame::Ack { event_id, .. } => Some(event_id),
+            _ => None,
+        })
+        .ok_or("missing Ack for a-1")?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("noted #1")));
+    h.kernel.step().await?;
+    let req1 = h.oracle.recorded_requests().pop().ok_or("missing req 1")?;
+    assert!(
+        req1.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if concat_parts_text(parts)
+                    .starts_with(&format!("[source: cli:alpha (cli) #{alpha_ev1_id}]\nfirst alpha message"))
+        )),
+        "expected channel event ID in Foreground header: {:?}",
+        req1.items
+    );
+
+    // 2. Alpha replies to #1 (`reply_to = Some(alpha_ev1_id)`) -> Foreground sees `reply_to=#<id>`
+    //    and `BeforeInputHook` observes the validated `reply_to`.
+    h.kernel
+        .gateway()
+        .handle_data_frame(
+            &alpha_session,
+            DataClientFrame::Send {
+                idempotency_key: "a-2".to_owned(),
+                parts: vec![Part::text("clarifying first message")],
+                priority: Priority::High,
+                reply_to: Some(alpha_ev1_id),
+                meta: proto::Map::new(),
+            },
+        )
+        .await?;
+    let alpha_ev2_id = drain_channel(&mut alpha_rx)
+        .into_iter()
+        .find_map(|f| match f {
+            DataServerFrame::Ack { event_id, .. } => Some(event_id),
+            _ => None,
+        })
+        .ok_or("missing Ack for a-2")?;
+    assert_eq!(
+        *seen_hook_replies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![None, Some(alpha_ev1_id)]
+    );
+
+    // 3. Foreground first attempts CROSS-SOURCE `send(target="cli:beta", reply_to=alpha_ev2_id)` ->
+    //    fails closed with [invalid_argument], ZERO persistence/push on cli:beta; then self-heals
+    //    with same-channel `send(target="cli:alpha", reply_to=alpha_ev2_id)`.
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "send_cross_err",
+            "send",
+            json!({
+                "target": "cli:beta",
+                "reply_to": alpha_ev2_id,
+                "parts": [{ "type": "text", "text": "misrouted reply" }]
+            }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "send_alpha_ok",
+            "send",
+            json!({
+                "target": "cli:alpha",
+                "reply_to": alpha_ev2_id,
+                "parts": [{ "type": "text", "text": "answering alpha #2" }]
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let recorded = h.oracle.recorded_requests();
+    let req2_step1 = &recorded[recorded.len() - 3];
+    let req2_step2 = &recorded[recorded.len() - 2];
+    let req2_step3 = &recorded[recorded.len() - 1];
+    assert!(
+        req2_step1.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if concat_parts_text(parts).contains(&format!(
+                    "[source: cli:alpha (cli) #{alpha_ev2_id} reply_to=#{alpha_ev1_id}]"
+                ))
+        )),
+        "expected inbound reply_to header in Foreground context"
+    );
+    assert!(
+        req2_step2.items.iter().any(|item| matches!(
+            item,
+            EventKind::CapabilityResult { call_id, parts, is_error: true }
+                if call_id == "send_cross_err"
+                    && concat_parts_text(parts).contains("[invalid_argument]")
+                    && concat_parts_text(parts).contains("cli:beta")
+        )),
+        "expected fail-closed [invalid_argument] for cross-source send reply_to"
+    );
+    assert!(
+        req2_step3.items.iter().any(|item| matches!(
+            item,
+            EventKind::CapabilityResult { call_id, parts, is_error: false }
+                if call_id == "send_alpha_ok"
+                    && concat_parts_text(parts).contains(&format!("\"reply_to\":{alpha_ev2_id}"))
+        )),
+        "expected reply_to echoed in send receipt JSON"
+    );
+
+    // Zero events persisted or pushed on cli:beta.
+    assert!(
+        h.events
+            .list_since(Timeline::Channel("cli:beta"), 0, 10)
+            .await?
+            .is_empty(),
+        "rejected cross-source send must never persist onto cli:beta"
+    );
+    assert!(
+        !drain_channel(&mut beta_rx)
+            .into_iter()
+            .any(|f| matches!(f, DataServerFrame::Event { .. })),
+        "rejected cross-source send must never push an Event to cli:beta"
+    );
+
+    // cli:alpha received the explicit reply Event with `reply_to == Some(alpha_ev2_id)`.
+    let alpha_reply_ev = drain_channel(&mut alpha_rx)
+        .into_iter()
+        .find_map(|f| match f {
+            DataServerFrame::Event { event } if matches!(event.kind, EventKind::Assistant(_)) => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .ok_or("missing assistant reply Event on cli:alpha")?;
+    assert_eq!(alpha_reply_ev.reply_to, Some(alpha_ev2_id));
+
+    // 4. Inbound fail-closed checks across DataClientFrame::Send, timeline.submit, and event.append.
+    let cross_ws = h
+        .kernel
+        .gateway()
+        .handle_data_frame(
+            &beta_session,
+            DataClientFrame::Send {
+                idempotency_key: "b-cross".to_owned(),
+                parts: vec![Part::text("cross reply")],
+                priority: Priority::High,
+                reply_to: Some(alpha_ev1_id),
+                meta: proto::Map::new(),
+            },
+        )
+        .await;
+    assert!(matches!(cross_ws, Err(KernelError::InvalidArgument(_))));
+
+    let zero_ws = h
+        .kernel
+        .gateway()
+        .handle_data_frame(
+            &alpha_session,
+            DataClientFrame::Send {
+                idempotency_key: "a-zero".to_owned(),
+                parts: vec![Part::text("zero reply")],
+                priority: Priority::High,
+                reply_to: Some(0),
+                meta: proto::Map::new(),
+            },
+        )
+        .await;
+    assert!(matches!(zero_ws, Err(KernelError::InvalidArgument(_))));
+
+    let cross_submit = h
+        .control(
+            "tok-reply-admin",
+            "timeline.submit",
+            json!({
+                "source_id": "cli:beta",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "cross submit" }]
+            }),
+        )
+        .await;
+    assert!(!cross_submit.ok && cross_submit.payload["code"] == "invalid_argument");
+
+    let cross_append = h
+        .control(
+            "tok-reply-admin",
+            "event.append",
+            json!({
+                "timeline": "channel:cli:beta",
+                "role": "assistant",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "cross append" }]
+            }),
+        )
+        .await;
+    assert!(!cross_append.ok && cross_append.payload["code"] == "invalid_argument");
+
+    let fg_append = h
+        .control(
+            "tok-reply-admin",
+            "event.append",
+            json!({
+                "timeline": "foreground",
+                "role": "user",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "fg reply_to invalid" }]
+            }),
+        )
+        .await;
+    assert!(!fg_append.ok && fg_append.payload["code"] == "invalid_argument");
+
+    let ok_append = h
+        .control(
+            "tok-reply-admin",
+            "event.append",
+            json!({
+                "timeline": "channel:cli:alpha",
+                "role": "assistant",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "same-channel append reply" }]
+            }),
+        )
+        .await;
+    assert!(
+        ok_append.ok,
+        "same-channel event.append with reply_to failed: {:?}",
+        ok_append.payload
+    );
+    let appended_id = ok_append.payload["event_id"]
+        .as_u64()
+        .ok_or("missing appended event_id")?;
+    let appended = h
+        .events
+        .range(Timeline::Channel("cli:alpha"), appended_id, appended_id, 1)
+        .await?;
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0].reply_to, Some(alpha_ev1_id));
+
+    // 5. Crash recovery preserves `reply_to` in the reconstructed Foreground attribution header.
+    let rec_outcome = h
+        .kernel
+        .gateway()
+        .submit_trigger(
+            Priority::High,
+            Source::new(SourceId::new("cli:alpha")?, "cli"),
+            vec![Part::text("recover reply")],
+            Some(alpha_ev1_id),
+            Some("a-rec-reply".to_owned()),
+        )
+        .await?;
+    let rec_id = rec_outcome.event().id;
+    let _ = h.kernel.foreground_inbox().drain_ready();
+    let _ = h.kernel.recover().await?;
+    let recovered = h.kernel.foreground_inbox().drain_ready();
+    assert_eq!(recovered.len(), 1);
+    assert!(
+        concat_parts_text(&recovered[0].parts).starts_with(&format!(
+            "[source: cli:alpha (cli) #{rec_id} reply_to=#{alpha_ev1_id}]\nrecover reply"
+        )),
+        "crash recovery lost reply_to header: {:?}",
+        recovered[0].parts
+    );
     Ok(())
 }

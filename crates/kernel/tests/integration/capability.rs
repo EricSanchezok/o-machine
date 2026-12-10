@@ -1214,6 +1214,7 @@ async fn cold_cache_pruning_stays_monotonic_and_restores_via_read_blob() -> Test
                     Part::blob(img_id.clone(), "image/png", Some("hero.png".to_owned())),
                 ],
                 priority: Priority::Normal,
+                reply_to: None,
                 meta: proto::Map::default(),
             },
         )
@@ -1325,6 +1326,7 @@ async fn context_overflow_triggers_stage0_media_pruning_before_compaction() -> T
                     Part::blob(img_id.clone(), "image/png", Some("heavy.png".to_owned())),
                 ],
                 priority: Priority::Normal,
+                reply_to: None,
                 meta: proto::Map::default(),
             },
         )

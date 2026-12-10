@@ -38,7 +38,7 @@ use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_
 use crate::skill::SkillRegistry;
 use crate::store::{
     BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore, NewEvent,
-    pin_event_blobs,
+    pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Assembles all 9 `"kernel"` built-in `(AgentExposure, Arc<dyn Capability>)` pairs.
@@ -504,7 +504,7 @@ impl SendCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SEND.to_owned(),
                 description:
-                    "Send a message to an external user channel (persisted durably even when no client session is currently online)"
+                    "Send a message to an external user channel (persisted durably even when no client session is currently online). Omit 'reply_to' for ordinary messages; pass 'reply_to' only when explicitly replying to a specific #<id> message from the same target channel."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -512,9 +512,14 @@ impl SendCapability {
                     "properties": {
                         "target": {
                             "type": "string",
-                            "description": "Destination channel ID from `active_sources` (e.g. 'tg:chat1', 'cli:local')"
+                            "description": "Destination channel ID from `active_sources` or an incoming `[source: <id> ...]` header (e.g. 'tg:chat1', 'cli:local')"
                         },
-                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver")
+                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver"),
+                        "reply_to": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Optional `#<id>` of a specific message from the same `target` channel to explicitly reply to; omit for ordinary standalone messages"
+                        }
                     },
                     "additionalProperties": false
                 }),
@@ -555,6 +560,16 @@ impl Capability for SendCapability {
         let target = Self::resolve_target(&gateway, target_str)?;
 
         let parts = parse_required_parts(&args)?;
+        let raw_reply_to = match args.get("reply_to") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                KernelError::InvalidArgument(
+                    "invalid 'reply_to': expected positive integer event ID (>= 1)".to_owned(),
+                )
+            })?),
+        };
+        let reply_to =
+            validate_channel_reply_to(self.events.as_ref(), &target.id, raw_reply_to).await?;
 
         let kind = EventKind::Assistant(AssistantTurn {
             parts,
@@ -565,25 +580,23 @@ impl Capability for SendCapability {
 
         let event = self
             .events
-            .append(NewEvent::channel(
-                target.id.clone(),
-                Some(target.clone()),
-                kind,
-                None,
-            ))
+            .append(
+                NewEvent::channel(target.id.clone(), Some(target.clone()), kind, None)
+                    .with_reply_to(reply_to),
+            )
             .await?
             .into_event();
         let online_sessions = gateway.push_channel_event(&event);
 
-        Ok(CapabilityOutput::text(
-            json!({
-                "status": "sent",
-                "event_id": event.id,
-                "target": target.id,
-                "online_sessions": online_sessions,
-            })
-            .to_string(),
-        ))
+        let mut receipt = serde_json::Map::new();
+        receipt.insert("status".to_owned(), json!("sent"));
+        receipt.insert("event_id".to_owned(), json!(event.id));
+        receipt.insert("target".to_owned(), json!(target.id));
+        if let Some(ref_id) = event.reply_to {
+            receipt.insert("reply_to".to_owned(), json!(ref_id));
+        }
+        receipt.insert("online_sessions".to_owned(), json!(online_sessions));
+        Ok(CapabilityOutput::text(Value::Object(receipt).to_string()))
     }
 }
 

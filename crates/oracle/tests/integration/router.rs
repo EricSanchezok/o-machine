@@ -264,6 +264,7 @@ async fn hot_reload_day0_passthrough_etag_refresh_and_live_kernel_smoke() -> Tes
                 idempotency_key: "live-1".to_owned(),
                 parts: vec![Part::text("say hi")],
                 priority: Priority::High,
+                reply_to: None,
                 meta: proto::Map::new(),
             },
         )

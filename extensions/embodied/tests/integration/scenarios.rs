@@ -1725,6 +1725,7 @@ async fn scenario_8_directive_schema_foreground_isolation_token_revoked_and_cli(
             source_kind: None,
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1744,6 +1745,7 @@ async fn scenario_8_directive_schema_foreground_isolation_token_revoked_and_cli(
             source_kind: None,
             source_id: None,
             idempotency_key: None,
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;

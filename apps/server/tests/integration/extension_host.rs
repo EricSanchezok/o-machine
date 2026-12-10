@@ -931,6 +931,7 @@ async fn verify_upgrade_rollback_and_pinned_blob(
             source_kind: Some("test".to_owned()),
             source_id: None,
             idempotency_key: Some("pin-worker-v2".to_owned()),
+            reply_to: None,
             meta: proto::Map::new(),
         })
         .await?;

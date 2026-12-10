@@ -21,7 +21,7 @@ use kernel::CancelToken;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
-use o_machine_cli::cli::ask::execute_ask;
+use o_machine_cli::cli::ask::{AskRequest, execute_ask};
 use o_machine_cli::cli::pair::execute_pair_join;
 use o_machine_cli::cli::{Cli, dispatch};
 use o_machine_cli::{ClientLayout, ConnectionTarget, MachineStore, TargetOptions};
@@ -345,18 +345,70 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     // 4. Execute multimodal `ask` with real local `--attach` file -> receives explicit Foreground reply.
     let ask_outcome = execute_ask(
         &target,
-        Some("Inspect attached note"),
-        std::slice::from_ref(&sample_file),
-        Priority::High,
-        Duration::from_secs(10),
-        false,
-        ColorMode::Plain,
+        &AskRequest {
+            prompt: Some("Inspect attached note"),
+            attachments: std::slice::from_ref(&sample_file),
+            priority: Priority::High,
+            reply_to: None,
+            timeout: Duration::from_secs(10),
+            show_thinking_stderr: false,
+            mode: ColorMode::Plain,
+        },
     )
     .await?;
     assert!(ask_outcome.ack_event_id > 0);
     assert_eq!(
         ask_outcome.text,
-        "Echo(1 attachment · cli:cli-integration-test (cli, \"CLI Integration Test\")): Inspect attached note"
+        format!(
+            "Echo(1 attachment · cli:cli-integration-test (cli, \"CLI Integration Test\") #{}): Inspect attached note",
+            ask_outcome.ack_event_id
+        )
+    );
+
+    // 4b. Execute `ask --reply-to <ack_event_id>` -> succeeds and Foreground sees `reply_to=#<id>`.
+    let reply_outcome = execute_ask(
+        &target,
+        &AskRequest {
+            prompt: Some("Follow up on attached note"),
+            attachments: &[],
+            priority: Priority::High,
+            reply_to: Some(ask_outcome.ack_event_id),
+            timeout: Duration::from_secs(10),
+            show_thinking_stderr: false,
+            mode: ColorMode::Plain,
+        },
+    )
+    .await?;
+    assert_eq!(
+        reply_outcome.text,
+        format!(
+            "Echo(0 attachment · cli:cli-integration-test (cli, \"CLI Integration Test\") #{} reply_to=#{}): Follow up on attached note",
+            reply_outcome.ack_event_id, ask_outcome.ack_event_id
+        )
+    );
+
+    // 4c. Invalid `--reply-to` fails immediately on pre-Ack server rejection (never stalls until timeout).
+    let started_invalid = std::time::Instant::now();
+    let bad_reply = execute_ask(
+        &target,
+        &AskRequest {
+            prompt: Some("Reply to missing event"),
+            attachments: &[],
+            priority: Priority::High,
+            reply_to: Some(999_999),
+            timeout: Duration::from_secs(10),
+            show_thinking_stderr: false,
+            mode: ColorMode::Plain,
+        },
+    )
+    .await;
+    assert!(
+        bad_reply.is_err(),
+        "expected invalid --reply-to to fail immediately"
+    );
+    assert!(
+        started_invalid.elapsed() < Duration::from_secs(3),
+        "invalid --reply-to must fail fast instead of waiting for timeout"
     );
 
     // 5. Inspect channel events, locate uploaded BlobId, verify `blob head` and `blob download` byte-for-byte.
@@ -743,12 +795,15 @@ async fn ask_fails_with_error_when_server_closes_before_turn_end() -> TestResult
 
     let ask_res = execute_ask(
         &target,
-        Some("will disconnect mid-turn"),
-        &[],
-        Priority::High,
-        Duration::from_secs(10),
-        false,
-        ColorMode::Plain,
+        &AskRequest {
+            prompt: Some("will disconnect mid-turn"),
+            attachments: &[],
+            priority: Priority::High,
+            reply_to: None,
+            timeout: Duration::from_secs(10),
+            show_thinking_stderr: false,
+            mode: ColorMode::Plain,
+        },
     )
     .await;
     let _ = shutdown_task.await?;

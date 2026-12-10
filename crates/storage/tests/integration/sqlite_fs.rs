@@ -830,3 +830,75 @@ async fn sqlite_v1_to_v2_migration_backs_up_and_preserves_bots() -> TestResult {
     storage.bundle().shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_v2_to_v3_migration_preserves_legacy_events_and_stores_reply_to() -> TestResult {
+    let dir = tempdir()?;
+    let mut cfg = SqliteFsConfig::in_data_dir(dir.path());
+    cfg.backup_dir = Some(dir.path().join("backups"));
+    if let Some(parent) = cfg.db_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    // Seed a real v2 database using exact v1 + v2 DDL and insert a legacy channel event row.
+    {
+        let conn = rusqlite::Connection::open(&cfg.db_path)?;
+        conn.execute_batch(include_str!(
+            "../../src/sqlite/migrations/sql/0001_initial.sql"
+        ))?;
+        conn.execute_batch(include_str!(
+            "../../src/sqlite/migrations/sql/0002_bot_labels_and_model.sql"
+        ))?;
+        conn.execute(
+            "INSERT INTO events (
+                id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
+             ) VALUES (1, 2, 'cli:legacy', NULL, ?1, 0, 'legacy-1', 1000)",
+            rusqlite::params![r#"{"type":"user","parts":[{"type":"text","text":"legacy msg"}]}"#],
+        )?;
+        conn.pragma_update(None, "user_version", 2_u32)?;
+    }
+
+    let clock = Arc::new(ManualClock::new(40_000));
+    let storage =
+        SqliteFsStorage::open_with_clock(cfg.clone(), Arc::clone(&clock) as Arc<dyn kernel::Clock>)
+            .await?;
+
+    let legacy_events = storage
+        .bundle()
+        .events
+        .list_since(Timeline::Channel("cli:legacy"), 0, 10)
+        .await?;
+    assert_eq!(legacy_events.len(), 1);
+    assert_eq!(legacy_events[0].id, 1);
+    assert_eq!(legacy_events[0].reply_to, None);
+
+    // Upgraded v3 database persists and reads back `reply_to` cleanly.
+    let reply = storage
+        .bundle()
+        .events
+        .append(
+            NewEvent::channel(
+                SourceId::new("cli:legacy")?,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("reply after v3")],
+                },
+                Some("v3-reply-1".to_owned()),
+            )
+            .with_reply_to(Some(1)),
+        )
+        .await?
+        .into_event();
+    assert_eq!(reply.reply_to, Some(1));
+
+    let fetched = storage
+        .bundle()
+        .events
+        .range(Timeline::Channel("cli:legacy"), reply.id, reply.id, 1)
+        .await?;
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].reply_to, Some(1));
+
+    storage.bundle().shutdown().await?;
+    Ok(())
+}

@@ -39,8 +39,23 @@ fn data_plane_frames_apply_high_default_priority_and_golden_tags() -> TestResult
             idempotency_key: "019384a0-1122-7000-8000-000000000001".to_owned(),
             parts: vec![Part::text("ping")],
             priority: Priority::High,
+            reply_to: None,
             meta: Map::new(),
         }
+    );
+
+    let send_with_reply = DataClientFrame::Send {
+        idempotency_key: "019384a0-1122-7000-8000-000000000002".to_owned(),
+        parts: vec![Part::text("follow up")],
+        priority: Priority::High,
+        reply_to: Some(42),
+        meta: Map::new(),
+    };
+    let reply_json = serde_json::to_value(&send_with_reply)?;
+    assert_eq!(reply_json["reply_to"], json!(42));
+    assert_eq!(
+        serde_json::from_value::<DataClientFrame>(reply_json)?,
+        send_with_reply
     );
     Ok(())
 }
