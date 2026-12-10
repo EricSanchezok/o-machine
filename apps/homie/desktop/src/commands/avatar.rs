@@ -30,7 +30,10 @@ pub fn homie_avatar_interact(
         AvatarInteraction::DropFiles { paths } if !paths.is_empty() => {
             windows::open_panel_near_pet(&app);
         }
-        AvatarInteraction::Pet | AvatarInteraction::Poke | AvatarInteraction::DropFiles { .. } => {}
+        AvatarInteraction::Pet
+        | AvatarInteraction::Poke
+        | AvatarInteraction::Typing { .. }
+        | AvatarInteraction::DropFiles { .. } => {}
     }
     state.runtime().interact_avatar(&interaction)
 }

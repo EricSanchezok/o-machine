@@ -509,9 +509,21 @@ enabled: boolean,
  */
 rootDir: string | null, };
 
-export type AvatarPhase = "idle" | "sleepy" | "listening" | "thinking" | "speaking" | "proactive";
+export type AvatarPhase = "idle" | "sleepy" | "typing" | "listening" | "thinking" | "inspecting" | "speaking" | "awaiting_approval" | "proactive";
 
 export type AvatarMood = "neutral" | "happy" | "curious" | "focused" | "concerned";
+
+export type AvatarCueKind = "celebrate" | "noted" | "nudge" | "reconnected" | "wake" | "cancelled" | "error";
+
+export type AvatarCue = { 
+/**
+ * Monotonic sequence ID incremented on every cue emission.
+ */
+id: number, 
+/**
+ * Semantic cue category.
+ */
+kind: AvatarCueKind, };
 
 export type AvatarGaze = { 
 /**
@@ -587,6 +599,14 @@ mood: AvatarMood,
  */
 activeBots: Array<AvatarBotIndicator>, 
 /**
+ * Name of the capability/tool currently executing during [`AvatarPhase::Inspecting`].
+ */
+activeCapability: string | null, 
+/**
+ * Most recent monotonic one-shot emotional pulse, if any.
+ */
+cue: AvatarCue | null, 
+/**
  * Normalized cursor gaze vector.
  */
 gaze: AvatarGaze, 
@@ -611,7 +631,11 @@ dnd: boolean,
  */
 bubble: PetBubble | null, };
 
-export type AvatarInteraction = { "kind": "click" } | { "kind": "pet" } | { "kind": "poke" } | { "kind": "drop_files", 
+export type AvatarInteraction = { "kind": "click" } | { "kind": "pet" } | { "kind": "poke" } | { "kind": "typing", 
+/**
+ * `true` while actively typing; `false` when idle/submitted/blurred.
+ */
+active: boolean, } | { "kind": "drop_files", 
 /**
  * Absolute local file paths staged for upload.
  */
@@ -628,6 +652,14 @@ theme: ThemeMode,
  * Active extensible visual skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
  */
 skin: string, 
+/**
+ * Active companion surface skin (`"auto"` or a permanent `BoopFace` skin code such as `"1010"`).
+ */
+avatarSkin: string, 
+/**
+ * Companion head roundness percentage (`0..=100`).
+ */
+avatarRoundness: number, 
 /**
  * Global wake hotkey accelerator (e.g. `Alt+Space`).
  */
@@ -664,6 +696,14 @@ theme: ThemeMode | null,
  * Optional updated extensible visual skin identifier (`[a-z0-9-]`, 1–32 chars).
  */
 skin: string | null, 
+/**
+ * Optional updated companion surface skin (`"auto"` or 3–4 ASCII digits).
+ */
+avatarSkin: string | null, 
+/**
+ * Optional updated companion head roundness (`0..=100`).
+ */
+avatarRoundness: number | null, 
 /**
  * Optional updated global wake shortcut.
  */

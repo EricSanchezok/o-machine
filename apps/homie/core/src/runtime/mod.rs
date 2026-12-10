@@ -29,12 +29,12 @@ use sdk::{ClientConfig, OMachineClient, PairOptions};
 use tokio::sync::broadcast;
 
 use crate::contract::{
-    AvatarGaze, AvatarIntent, AvatarInteraction, BotTalkInput, BotsSnapshot, ChatHistoryInput,
-    ChatPart, ChatSearchInput, ChatSearchResult, ChatSnapshot, ConnectionState, DirectConnectInput,
-    ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
-    ExtensionSignalEmitInput, ExtensionsSnapshot, HomieEvent, LocalWorkspaceState,
-    LocalWorkspaceStatus, MachineSnapshot, MachineSummary, PairMachineInput, PetBubble,
-    PetDockSide, PetDockState, SendMessageInput, SettingsPatchInput, SettingsSnapshot,
+    AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction, BotTalkInput,
+    BotsSnapshot, ChatHistoryInput, ChatPart, ChatSearchInput, ChatSearchResult, ChatSnapshot,
+    ConnectionState, DirectConnectInput, ExtensionConfigPatchInput, ExtensionControlCallInput,
+    ExtensionControlCallOutput, ExtensionSignalEmitInput, ExtensionsSnapshot, HomieEvent,
+    LocalWorkspaceState, LocalWorkspaceStatus, MachineSnapshot, MachineSummary, PairMachineInput,
+    PetBubble, PetDockSide, PetDockState, SendMessageInput, SettingsPatchInput, SettingsSnapshot,
     StagedAttachmentsEvent, WindowPreferences, WorkspaceConfigureInput,
 };
 use crate::env::resolve_process_env;
@@ -83,6 +83,9 @@ pub(crate) struct RuntimeState {
     pub(crate) workspace_state: LocalWorkspaceState,
     pub(crate) gaze: AvatarGaze,
     pub(crate) dock: PetDockState,
+    pub(crate) user_typing: bool,
+    pub(crate) awaiting_approval: bool,
+    pub(crate) cue: Option<AvatarCue>,
     pub(crate) happy_until: Option<Instant>,
     pub(crate) audio_level: f32,
     pub(crate) unread_count: u32,
@@ -105,7 +108,11 @@ impl RuntimeState {
             connection: self.connection,
             dnd: self.preferences.dnd,
             activity: self.chat.activity(),
+            active_capability: self.chat.active_capability().map(ToOwned::to_owned),
+            user_typing: self.user_typing,
+            awaiting_approval: self.awaiting_approval,
             bots: self.bots.snapshot().bots,
+            cue: self.cue,
             gaze: self.gaze,
             dock: self.dock,
             happy_boost,
@@ -127,6 +134,8 @@ impl RuntimeState {
         self.chat.reset();
         self.bots.reset();
         self.extensions.reset();
+        self.user_typing = false;
+        self.awaiting_approval = false;
         self.unread_count = 0;
         self.bubble = None;
         self.last_machine_error = None;
@@ -143,6 +152,7 @@ pub(crate) struct SharedRuntime {
     pub(crate) workspace_bin_override: Option<PathBuf>,
     pub(crate) current_exe_dir: Option<PathBuf>,
     pub(crate) next_bubble_seq: AtomicU64,
+    pub(crate) next_cue_seq: AtomicU64,
     pub(crate) session_gen: AtomicU64,
 }
 
@@ -166,6 +176,11 @@ impl SharedRuntime {
     pub(crate) fn next_bubble_id(&self) -> String {
         let seq = self.next_bubble_seq.fetch_add(1, Ordering::Relaxed) + 1;
         format!("bubble_{seq}")
+    }
+
+    pub(crate) fn record_cue(&self, guard: &mut RuntimeState, kind: AvatarCueKind) {
+        let id = self.next_cue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.cue = Some(AvatarCue { id, kind });
     }
 
     pub(crate) fn is_current_session(&self, generation: u64) -> bool {
@@ -249,6 +264,9 @@ impl HomieRuntime {
                 workspace_state,
                 gaze: AvatarGaze::default(),
                 dock: PetDockState::default(),
+                user_typing: false,
+                awaiting_approval: false,
+                cue: None,
                 happy_until: None,
                 audio_level: 0.0,
                 unread_count: 0,
@@ -260,6 +278,7 @@ impl HomieRuntime {
             workspace_bin_override,
             current_exe_dir,
             next_bubble_seq: AtomicU64::new(0),
+            next_cue_seq: AtomicU64::new(0),
             session_gen: AtomicU64::new(0),
         });
 
@@ -641,6 +660,7 @@ impl HomieRuntime {
         let (chat_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
             guard.chat.clear_stream();
+            self.shared.record_cue(&mut guard, AvatarCueKind::Cancelled);
             (guard.chat.snapshot(), guard.avatar_intent())
         };
         self.shared.emit(HomieEvent::ChatChanged(chat_snap));
@@ -978,10 +998,32 @@ impl HomieRuntime {
     /// (Drop-to-Ask) rather than submitting an empty message immediately.
     pub fn interact_avatar(&self, interaction: &AvatarInteraction) -> AvatarIntent {
         match interaction {
-            AvatarInteraction::Click => self.dismiss_bubble(),
+            AvatarInteraction::Click => {
+                let avatar = {
+                    let mut guard = self.shared.write_state();
+                    guard.bubble = None;
+                    guard.unread_count = 0;
+                    guard.awaiting_approval = false;
+                    guard.avatar_intent()
+                };
+                self.shared.emit(HomieEvent::AvatarChanged(avatar.clone()));
+                avatar
+            }
             AvatarInteraction::Pet | AvatarInteraction::Poke => {
                 tracing::debug!(?interaction, "received local companion interaction");
                 self.trigger_happy_boost(PET_HAPPY_BOOST)
+            }
+            AvatarInteraction::Typing { active } => {
+                let changed = {
+                    let mut guard = self.shared.write_state();
+                    if guard.user_typing == *active {
+                        return guard.avatar_intent();
+                    }
+                    guard.user_typing = *active;
+                    guard.avatar_intent()
+                };
+                self.shared.emit(HomieEvent::AvatarChanged(changed.clone()));
+                changed
             }
             AvatarInteraction::DropFiles { paths } => {
                 let mut seen = BTreeSet::new();
@@ -1115,6 +1157,10 @@ impl HomieRuntime {
             Some(raw) => Some(validate_skin_id(raw)?),
             None => None,
         };
+        let validated_avatar_skin = match patch.avatar_skin.as_deref() {
+            Some(raw) => Some(validate_avatar_skin_id(raw)?),
+            None => None,
+        };
         let data_dir = self.shared.store.layout().root_dir().display().to_string();
         let (doc, settings_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
@@ -1123,6 +1169,12 @@ impl HomieRuntime {
             }
             if let Some(ref skin) = validated_skin {
                 skin.clone_into(&mut guard.preferences.skin);
+            }
+            if let Some(ref avatar_skin) = validated_avatar_skin {
+                avatar_skin.clone_into(&mut guard.preferences.avatar_skin);
+            }
+            if let Some(roundness) = patch.avatar_roundness {
+                guard.preferences.avatar_roundness = roundness.min(100);
             }
             if let Some(ref shortcut) = patch.wake_shortcut
                 && !shortcut.trim().is_empty()
@@ -1135,7 +1187,11 @@ impl HomieRuntime {
                 guard.preferences.pet_always_on_top = always_on_top;
             }
             if let Some(dnd) = patch.dnd {
+                let waking = guard.preferences.dnd && !dnd;
                 guard.preferences.dnd = dnd;
+                if waking {
+                    self.shared.record_cue(&mut guard, AvatarCueKind::Wake);
+                }
             }
             if let Some(launch_at_login) = patch.launch_at_login {
                 guard.preferences.launch_at_login = launch_at_login;
@@ -1320,6 +1376,18 @@ fn validate_skin_id(raw: &str) -> Result<String> {
     if !valid {
         return Err(HomieError::InvalidArgument(format!(
             "invalid skin id '{raw}' (expected 1..=32 [a-z0-9-])"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_avatar_skin_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let valid = trimmed == "auto"
+        || ((3..=4).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()));
+    if !valid {
+        return Err(HomieError::InvalidArgument(format!(
+            "invalid avatar skin '{raw}' (expected 'auto' or 3..=4 digit skin code)"
         )));
     }
     Ok(trimmed)

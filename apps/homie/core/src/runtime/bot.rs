@@ -44,17 +44,18 @@ impl BotState {
     }
 
     /// Applies an incremental `Signal::BotStatusChanged` transition (removing permanently `Closed`
-    /// Bots to match `bot.roster` semantics).
+    /// Bots to match `bot.roster` semantics) and returns the previous [`BotRunState`] if known.
     pub fn apply_status_changed(
         &mut self,
         bot_id: &str,
         name: &str,
         status: BotStatus,
         status_note: Option<&str>,
-    ) {
+    ) -> Option<BotRunState> {
+        let prev = self.bots.get(bot_id).map(|b| b.status);
         if status == BotStatus::Closed {
             self.bots.remove(bot_id);
-            return;
+            return prev;
         }
         let run_state = map_bot_status(status);
         let now_ms = now_epoch_ms();
@@ -75,6 +76,7 @@ impl BotState {
             entry.status_note = Some(note.to_owned());
         }
         entry.updated_at_ms = now_ms;
+        prev
     }
 
     /// Builds an ordered [`BotsSnapshot`] (running Bots first, then most recently updated).

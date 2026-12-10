@@ -70,6 +70,12 @@ impl ChatState {
         self.activity
     }
 
+    /// Name of the capability/tool currently executing in the active Foreground stream, if any.
+    #[inline]
+    pub fn active_capability(&self) -> Option<&str> {
+        self.stream.active_capability.as_deref()
+    }
+
     /// Records a local optimistic user message prior to receiving `DataServerFrame::Ack`.
     pub fn record_pending(&mut self, idempotency_key: String, parts: Vec<ChatPart>) {
         let message = ChatMessage {
@@ -174,11 +180,12 @@ impl ChatState {
             StreamFrame::CapabilityCall { name, .. } => {
                 self.stream.active = true;
                 self.stream.active_capability = Some(name.clone());
-                self.activity = ForegroundActivity::Reasoning;
+                self.activity = ForegroundActivity::Inspecting;
             }
             StreamFrame::CapabilityResult { .. } => {
                 self.stream.active = true;
                 self.stream.active_capability = None;
+                self.activity = ForegroundActivity::Reasoning;
             }
             StreamFrame::Error { message, .. } => {
                 self.stream.last_error = Some(message.clone());

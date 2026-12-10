@@ -213,8 +213,8 @@ fn is_over_pet_hit_region(
         }
     }
 
-    // Active capybara + scarf silhouette hitbox (shrunk strictly to the exposed peek sliver when
-    // docked & tucked, padded generously when free-floating or actively peeking).
+    // Active 3D BoopFace companion silhouette hitbox (shrunk strictly to the exposed peek sliver
+    // when docked & tucked, padded generously when free-floating or actively peeking).
     let body_rect = match (dock.side, dock.peeking) {
         (PetDockSide::Left, false) => LogicalRect {
             x: 0.0,

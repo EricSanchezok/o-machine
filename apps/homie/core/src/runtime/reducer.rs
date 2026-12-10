@@ -5,8 +5,8 @@
 //! Pure deterministic reducer translating runtime signals into [`AvatarIntent`].
 
 use crate::contract::{
-    AvatarBotIndicator, AvatarBotStatus, AvatarGaze, AvatarIntent, AvatarMood, AvatarPhase,
-    BotRunState, BotSummary, ConnectionState, PetBubble, PetDockState,
+    AvatarBotIndicator, AvatarBotStatus, AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent,
+    AvatarMood, AvatarPhase, BotRunState, BotSummary, ConnectionState, PetBubble, PetDockState,
 };
 
 /// Orthogonal Foreground conversational activity state.
@@ -17,14 +17,17 @@ pub enum ForegroundActivity {
     Idle,
     /// Actively listening for user input or voice.
     Listening,
-    /// Foreground reasoning or step execution in progress.
+    /// Foreground pure reasoning in progress.
     Reasoning,
+    /// Foreground actively invoking an external capability or extension tool.
+    Inspecting,
     /// Actively delivering a streamed text or voice reply.
     Speaking,
 }
 
 /// Minimal side-effect-free input snapshot fed into [`reduce_avatar_intent`].
 #[derive(Debug, Default, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RuntimeSignals {
     /// Current `oms` connection posture.
     pub connection: ConnectionState,
@@ -32,8 +35,16 @@ pub struct RuntimeSignals {
     pub dnd: bool,
     /// Active Foreground conversational phase.
     pub activity: ForegroundActivity,
+    /// Name of the capability/tool currently executing, if any.
+    pub active_capability: Option<String>,
+    /// Whether the user is actively typing inside Box 2 (`panel`)'s chat composer.
+    pub user_typing: bool,
+    /// Whether a high-risk tool or extension is awaiting user approval.
+    pub awaiting_approval: bool,
     /// Active specialist Bot summaries.
     pub bots: Vec<BotSummary>,
+    /// Most recent monotonic one-shot cue, if any.
+    pub cue: Option<AvatarCue>,
     /// Current normalized pointer gaze vector.
     pub gaze: AvatarGaze,
     /// Current screen-edge docking & peek state.
@@ -76,11 +87,15 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
 
     let phase = if signals.dnd {
         AvatarPhase::Sleepy
+    } else if signals.awaiting_approval {
+        AvatarPhase::AwaitingApproval
     } else {
         match signals.activity {
             ForegroundActivity::Speaking => AvatarPhase::Speaking,
+            ForegroundActivity::Inspecting => AvatarPhase::Inspecting,
             ForegroundActivity::Reasoning => AvatarPhase::Thinking,
             ForegroundActivity::Listening => AvatarPhase::Listening,
+            ForegroundActivity::Idle if signals.user_typing => AvatarPhase::Typing,
             ForegroundActivity::Idle if signals.bubble.is_some() => AvatarPhase::Proactive,
             ForegroundActivity::Idle => AvatarPhase::Idle,
         }
@@ -94,9 +109,9 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
         AvatarMood::Concerned
     } else if signals.happy_boost && !signals.dnd {
         AvatarMood::Happy
-    } else if has_running_bot {
+    } else if has_running_bot || matches!(phase, AvatarPhase::Inspecting | AvatarPhase::Thinking) {
         AvatarMood::Focused
-    } else if signals.gaze.is_near {
+    } else if signals.gaze.is_near || matches!(phase, AvatarPhase::Typing) {
         AvatarMood::Curious
     } else {
         AvatarMood::Neutral
@@ -108,11 +123,22 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
         signals.bubble.clone()
     };
 
+    // Suppress distracting one-shot cues while DND is enabled (except explicit Wake).
+    let cue = if signals.dnd {
+        signals
+            .cue
+            .filter(|c| matches!(c.kind, AvatarCueKind::Wake))
+    } else {
+        signals.cue
+    };
+
     AvatarIntent {
         connection: signals.connection,
         phase,
         mood,
         active_bots,
+        active_capability: signals.active_capability.clone(),
+        cue,
         gaze: signals.gaze,
         dock: signals.dock,
         audio_level: signals.audio_level.clamp(0.0, 1.0),

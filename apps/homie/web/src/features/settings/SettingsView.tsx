@@ -1,6 +1,7 @@
 import { motion } from 'motion/react';
 import { type KeyboardEvent, useState } from 'react';
 import { toast } from 'sonner';
+import { AvatarSkinPicker } from '@/avatar';
 import { formatBridgeError } from '@/bridge/client';
 import type { ThemeMode } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
@@ -8,6 +9,7 @@ import { cn } from '@/design/cn';
 import {
   AppearanceIcon,
   AutostartIcon,
+  CompanionIcon,
   CopyIcon,
   DarkThemeIcon,
   DndIcon,
@@ -151,6 +153,21 @@ export function SettingsView() {
             );
           })}
         </div>
+      </SurfaceRow>
+
+      {/* Companion 3D Skin (188 BoopFace Pointer-Lit Materials) & Roundness */}
+      <SurfaceRow className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <CompanionIcon className="h-4 w-4 text-secondary" />
+          <span className="text-sm font-medium text-primary">桌宠</span>
+        </div>
+        <AvatarSkinPicker
+          uiSkin={activeSkin}
+          avatarSkin={preferences.avatarSkin}
+          avatarRoundness={preferences.avatarRoundness}
+          onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}
+          onChangeRoundness={(avatarRoundness) => void applyPatch({ avatarRoundness })}
+        />
       </SurfaceRow>
 
       {/* Do Not Disturb */}

@@ -114,6 +114,7 @@ export {
   Power as AutostartIcon,
   PushPin as PinIcon,
   SlidersHorizontal as ConfigIcon,
+  Smiley as CompanionIcon,
   Stop as StopIcon,
   Sun as LightThemeIcon,
   TerminalWindow as RpcIcon,

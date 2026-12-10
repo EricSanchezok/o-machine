@@ -59,6 +59,8 @@ const DEFAULT_AVATAR: AvatarIntent = {
   phase: 'idle',
   mood: 'neutral',
   activeBots: [],
+  activeCapability: null,
+  cue: null,
   gaze: { dx: 0, dy: 0, isNear: false },
   dock: { side: 'none', peeking: false },
   audioLevel: 0,
@@ -105,6 +107,8 @@ let browserSettings: SettingsSnapshot = {
   preferences: {
     theme: 'system',
     skin: DEFAULT_SKIN_ID,
+    avatarSkin: 'auto',
+    avatarRoundness: 50,
     wakeShortcut: 'Alt+Space',
     petAlwaysOnTop: true,
     dnd: false,
@@ -270,13 +274,17 @@ export const homieBridge = {
       return {
         ...DEFAULT_AVATAR,
         dnd: browserSettings.preferences.dnd,
-        phase: browserSettings.preferences.dnd ? 'sleepy' : 'idle',
+        phase: browserSettings.preferences.dnd
+          ? 'sleepy'
+          : interaction.kind === 'typing' && interaction.active
+            ? 'typing'
+            : 'idle',
         mood:
-          interaction.kind === 'pet' || interaction.kind === 'poke'
+          interaction.kind === 'pet' ||
+          interaction.kind === 'poke' ||
+          interaction.kind === 'drop_files'
             ? 'happy'
-            : interaction.kind === 'drop_files'
-              ? 'happy'
-              : 'curious',
+            : 'curious',
       };
     }
     return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { interaction });
@@ -301,6 +309,8 @@ export const homieBridge = {
           ...browserSettings.preferences,
           ...(patch.theme !== null ? { theme: patch.theme } : {}),
           ...(patch.skin !== null ? { skin: patch.skin } : {}),
+          ...(patch.avatarSkin !== null ? { avatarSkin: patch.avatarSkin } : {}),
+          ...(patch.avatarRoundness !== null ? { avatarRoundness: patch.avatarRoundness } : {}),
           ...(patch.wakeShortcut !== null ? { wakeShortcut: patch.wakeShortcut } : {}),
           ...(patch.petAlwaysOnTop !== null ? { petAlwaysOnTop: patch.petAlwaysOnTop } : {}),
           ...(patch.dnd !== null ? { dnd: patch.dnd } : {}),

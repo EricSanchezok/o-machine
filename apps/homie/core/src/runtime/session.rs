@@ -12,12 +12,13 @@ use proto::actor::Actor;
 use proto::cancel::CancelToken;
 use proto::control::{BlobDisposition, ControlListScope};
 use proto::event::EventKind;
-use proto::signal::{RuntimeChangeKind, Signal, SignalFilter, SignalTopic};
+use proto::signal::{CustomSignal, RuntimeChangeKind, Signal, SignalFilter, SignalTopic};
+use proto::store::BotStatus;
 use proto::wire::{DataClientFrame, DataServerFrame, SignalServerFrame};
 use sdk::{ClientConfig, DataEvent, OMachineClient, SignalStreamEvent};
 use tokio::sync::mpsc;
 
-use crate::contract::{ConnectionState, HomieEvent, PetBubble};
+use crate::contract::{AvatarCueKind, BotRunState, ConnectionState, HomieEvent, PetBubble};
 use crate::error::Result;
 use crate::runtime::SharedRuntime;
 use crate::runtime::chat::{
@@ -208,6 +209,9 @@ fn handle_data_event(
                 let mut guard = shared.write_state();
                 guard.connection = ConnectionState::Connected;
                 guard.last_machine_error = None;
+                if reconnected {
+                    shared.record_cue(&mut guard, AvatarCueKind::Reconnected);
+                }
                 (guard.machine_snapshot(), guard.avatar_intent())
             };
             shared.emit(HomieEvent::MachineChanged(machine_snap));
@@ -235,6 +239,7 @@ fn handle_data_event(
                 };
                 guard.last_machine_error = Some(error);
                 guard.chat.clear_stream();
+                shared.record_cue(&mut guard, AvatarCueKind::Error);
                 (
                     guard.machine_snapshot(),
                     guard.chat.snapshot(),
@@ -443,12 +448,17 @@ fn handle_live_signal(
         } => {
             let (bots_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
-                guard.bots.apply_status_changed(
+                let prev = guard.bots.apply_status_changed(
                     bot_id.as_str(),
                     &name,
                     status,
                     status_note.as_deref(),
                 );
+                if prev == Some(BotRunState::Running) && status == BotStatus::Idle {
+                    shared.record_cue(&mut guard, AvatarCueKind::Celebrate);
+                } else if status == BotStatus::Failed {
+                    shared.record_cue(&mut guard, AvatarCueKind::Error);
+                }
                 (guard.bots.snapshot(), guard.avatar_intent())
             };
             shared.emit(HomieEvent::BotChanged(bots_snap));
@@ -468,6 +478,7 @@ fn handle_live_signal(
                 let (chat_snap, avatar_snap) = {
                     let mut guard = shared.write_state();
                     guard.chat.clear_stream();
+                    shared.record_cue(&mut guard, AvatarCueKind::Celebrate);
                     (guard.chat.snapshot(), guard.avatar_intent())
                 };
                 shared.emit(HomieEvent::ChatChanged(chat_snap));
@@ -518,19 +529,43 @@ fn handle_live_signal(
                 cancel.cancel();
             }
         }
-        Signal::Custom(custom) => {
-            let (sig_event, ext_snap) = {
-                let mut guard = shared.write_state();
-                let ev = guard.extensions.record_custom_signal(&custom);
-                (ev, guard.extensions.snapshot())
-            };
-            shared.emit(HomieEvent::ExtensionSignal(sig_event));
-            shared.emit(HomieEvent::ExtensionChanged(ext_snap));
-        }
+        Signal::Custom(custom) => handle_custom_signal(shared, &custom),
         Signal::EventAppended { .. }
         | Signal::UsageRecorded { .. }
         | Signal::SkillsChanged { .. }
         | Signal::Stream { .. } => {}
+    }
+}
+
+fn handle_custom_signal(shared: &Arc<SharedRuntime>, custom: &CustomSignal) {
+    let (sig_event, ext_snap, avatar_snap) = {
+        let mut guard = shared.write_state();
+        let ev = guard.extensions.record_custom_signal(custom);
+        let mut avatar_changed = false;
+        let name = ev.name.as_str();
+        if name.starts_with("memory.") {
+            shared.record_cue(&mut guard, AvatarCueKind::Noted);
+            avatar_changed = true;
+        } else if name.starts_with("scheduler.") || name.starts_with("reminder.") {
+            shared.record_cue(&mut guard, AvatarCueKind::Nudge);
+            avatar_changed = true;
+        } else if name.contains("approval.requested") {
+            guard.awaiting_approval = true;
+            avatar_changed = true;
+        } else if name.contains("approval.resolved") && guard.awaiting_approval {
+            guard.awaiting_approval = false;
+            avatar_changed = true;
+        }
+        (
+            ev,
+            guard.extensions.snapshot(),
+            avatar_changed.then(|| guard.avatar_intent()),
+        )
+    };
+    shared.emit(HomieEvent::ExtensionSignal(sig_event));
+    shared.emit(HomieEvent::ExtensionChanged(ext_snap));
+    if let Some(avatar) = avatar_snap {
+        shared.emit(HomieEvent::AvatarChanged(avatar));
     }
 }
 

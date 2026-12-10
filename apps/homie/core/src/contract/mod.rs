@@ -23,8 +23,8 @@ use std::fmt::Write as _;
 use ts_rs::{Config, TS};
 
 pub use avatar::{
-    AvatarBotIndicator, AvatarBotStatus, AvatarGaze, AvatarIntent, AvatarInteraction, AvatarMood,
-    AvatarPhase, PetBubble, PetDockSide, PetDockState,
+    AvatarBotIndicator, AvatarBotStatus, AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent,
+    AvatarInteraction, AvatarMood, AvatarPhase, PetBubble, PetDockSide, PetDockState,
 };
 pub use bot::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
 pub use chat::{
@@ -196,6 +196,8 @@ fn render_contracts_ts(cfg: &Config) -> String {
     // Domain 6: avatar
     push_decl::<AvatarPhase>(&mut out, cfg);
     push_decl::<AvatarMood>(&mut out, cfg);
+    push_decl::<AvatarCueKind>(&mut out, cfg);
+    push_decl::<AvatarCue>(&mut out, cfg);
     push_decl::<AvatarGaze>(&mut out, cfg);
     push_decl::<PetDockSide>(&mut out, cfg);
     push_decl::<PetDockState>(&mut out, cfg);

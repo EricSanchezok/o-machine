@@ -27,6 +27,38 @@ export function ChatComposer() {
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const typingActiveRef = useRef(false);
+  const typingTimerRef = useRef<number | null>(null);
+
+  function setTypingSignal(active: boolean) {
+    if (typingTimerRef.current !== null) {
+      window.clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    if (typingActiveRef.current !== active) {
+      typingActiveRef.current = active;
+      void homieBridge.interactAvatar({ kind: 'typing', active });
+    }
+    if (active) {
+      typingTimerRef.current = window.setTimeout(() => {
+        typingTimerRef.current = null;
+        if (typingActiveRef.current) {
+          typingActiveRef.current = false;
+          void homieBridge.interactAvatar({ kind: 'typing', active: false });
+        }
+      }, 1600);
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      if (typingTimerRef.current !== null) window.clearTimeout(typingTimerRef.current);
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        void homieBridge.interactAvatar({ kind: 'typing', active: false });
+      }
+    };
+  }, []);
 
   // Subscribe to native Tauri file drag-and-drop events via bridge.
   useEffect(() => {
@@ -77,6 +109,7 @@ export function ChatComposer() {
   async function submitDraft() {
     const text = draft.trim();
     if ((!text && attachments.length === 0) || sending) return;
+    setTypingSignal(false);
     setSending(true);
     try {
       await sendMessage({
@@ -172,9 +205,12 @@ export function ChatComposer() {
           value={draft}
           disabled={disabled}
           onChange={(ev) => {
-            setDraft(ev.target.value);
+            const next = ev.target.value;
+            setDraft(next);
             adjustHeight();
+            setTypingSignal(next.trim().length > 0);
           }}
+          onBlur={() => setTypingSignal(false)}
           onKeyDown={handleKeyDown}
           placeholder={dragHover ? '松开添加附件…' : streaming ? '随时插话…' : '说点什么…'}
           aria-label="消息输入"

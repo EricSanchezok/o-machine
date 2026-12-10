@@ -22,7 +22,7 @@ export interface WindowDragCallbacks {
  * `currentEvent()` is `0x15`, teleporting the window left on drag start. Tracking global
  * `screenX`/`screenY` deltas via pointer capture and applying `LogicalPosition` sidesteps
  * that upstream bug completely with zero coordinate drift across Retina/mixed-DPI displays,
- * while also streaming live `(vx, vy)` velocity into the Capybara scarf physics.
+ * while also streaming live `(vx, vy)` velocity for fast-shake dizzy detection.
  */
 export function beginWindowDrag(
   ev: ReactPointerEvent<HTMLElement>,

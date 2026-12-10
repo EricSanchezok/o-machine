@@ -18,12 +18,18 @@ pub enum AvatarPhase {
     Idle,
     /// Low-energy drowsy or Do-Not-Disturb sleeping state.
     Sleepy,
+    /// User is actively composing a message in Box 2 (`panel`).
+    Typing,
     /// Awake and actively listening for user input or voice.
     Listening,
-    /// Foreground reasoning or step execution in progress.
+    /// Foreground pure reasoning in progress.
     Thinking,
+    /// Foreground actively invoking an external capability or extension tool.
+    Inspecting,
     /// Actively delivering a streamed text or voice response.
     Speaking,
+    /// A high-risk tool or extension is awaiting explicit user confirmation.
+    AwaitingApproval,
     /// Gently seeking attention for a proactive reminder or scheduled ping.
     Proactive,
 }
@@ -114,6 +120,37 @@ pub struct PetDockState {
     pub peeking: bool,
 }
 
+/// One-shot transient emotional pulse emitted on discrete O-Machine lifecycle events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarCueKind {
+    /// A Foreground turn or background specialist Bot completed successfully.
+    Celebrate,
+    /// A background extension quietly noted new knowledge (e.g. `memory.*`).
+    Noted,
+    /// A scheduled or proactive nudge arrived (e.g. `scheduler.*`).
+    Nudge,
+    /// Session recovered smoothly from a transient disconnect.
+    Reconnected,
+    /// Homie woke up from Do-Not-Disturb / sleepy mode.
+    Wake,
+    /// An in-flight turn was cancelled or preempted cleanly.
+    Cancelled,
+    /// An error, disconnect, or Bot failure occurred.
+    Error,
+}
+
+/// Monotonically numbered one-shot cue so the avatar plays each discrete reaction exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarCue {
+    /// Monotonic sequence ID incremented on every cue emission.
+    #[ts(type = "number")]
+    pub id: u64,
+    /// Semantic cue category.
+    pub kind: AvatarCueKind,
+}
+
 /// Complete, art-style-agnostic semantic snapshot driving `apps/homie/web/src/avatar/`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +163,10 @@ pub struct AvatarIntent {
     pub mood: AvatarMood,
     /// Active background specialist Bots rendered as subtle ambient indicators.
     pub active_bots: Vec<AvatarBotIndicator>,
+    /// Name of the capability/tool currently executing during [`AvatarPhase::Inspecting`].
+    pub active_capability: Option<String>,
+    /// Most recent monotonic one-shot emotional pulse, if any.
+    pub cue: Option<AvatarCue>,
     /// Normalized cursor gaze vector.
     pub gaze: AvatarGaze,
     /// Screen-edge docking and peek posture.
@@ -140,16 +181,21 @@ pub struct AvatarIntent {
     pub bubble: Option<PetBubble>,
 }
 
-/// Local physical interactions emitted from `AvatarView` back to `core`.
+/// Local physical interactions emitted from `AvatarView` or `ChatComposer` back to `core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AvatarInteraction {
-    /// Primary click to open or focus the `panel` window.
+    /// Primary click to open or toggle the `panel` window.
     Click,
     /// Gentle hover/pet gesture on the companion.
     Pet,
     /// Playful poke gesture.
     Poke,
+    /// User started or stopped typing inside Box 2 (`panel`)'s chat composer.
+    Typing {
+        /// `true` while actively typing; `false` when idle/submitted/blurred.
+        active: bool,
+    },
     /// User dropped local files onto the companion body.
     DropFiles {
         /// Absolute local file paths staged for upload.

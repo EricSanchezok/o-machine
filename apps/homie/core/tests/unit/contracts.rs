@@ -5,9 +5,9 @@
 use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarGaze, AvatarIntent, AvatarInteraction, AvatarMood,
-    BotsSnapshot, ChatSnapshot, DirectConnectInput, ExtensionsSnapshot, HomieEvent,
-    LocalWorkspaceState, MachineSnapshot, PairMachineInput, PetDockSide, PetDockState,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction,
+    AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DirectConnectInput, ExtensionsSnapshot,
+    HomieEvent, LocalWorkspaceState, MachineSnapshot, PairMachineInput, PetDockSide, PetDockState,
     SendMessageInput, SettingsPatchInput, SettingsSnapshot, ThemeMode,
 };
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
@@ -114,11 +114,15 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
     let updated = runtime.patch_settings(&SettingsPatchInput {
         theme: Some(ThemeMode::Dark),
         skin: Some("glass".to_owned()),
+        avatar_skin: Some("1010".to_owned()),
+        avatar_roundness: Some(72),
         dnd: Some(true),
         ..SettingsPatchInput::default()
     })?;
     assert_eq!(updated.preferences.theme, ThemeMode::Dark);
     assert_eq!(updated.preferences.skin, "glass");
+    assert_eq!(updated.preferences.avatar_skin, "1010");
+    assert_eq!(updated.preferences.avatar_roundness, 72);
     assert!(updated.preferences.dnd);
     assert!(runtime.avatar_snapshot().dnd);
 
@@ -128,6 +132,25 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
     });
     assert!(matches!(bad_skin, Err(HomieError::InvalidArgument(_))));
 
+    let bad_avatar_skin = runtime.patch_settings(&SettingsPatchInput {
+        avatar_skin: Some("nope".to_owned()),
+        ..SettingsPatchInput::default()
+    });
+    assert!(matches!(
+        bad_avatar_skin,
+        Err(HomieError::InvalidArgument(_))
+    ));
+
+    // Turning DND off emits a monotonic Wake cue.
+    let _ = runtime.patch_settings(&SettingsPatchInput {
+        dnd: Some(false),
+        ..SettingsPatchInput::default()
+    })?;
+    assert_eq!(
+        runtime.avatar_snapshot().cue.map(|c| c.kind),
+        Some(AvatarCueKind::Wake)
+    );
+
     // Reloading a fresh runtime from the same directory preserves persisted settings.
     let reloaded = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
     assert_eq!(
@@ -135,7 +158,18 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
         ThemeMode::Dark
     );
     assert_eq!(reloaded.settings_snapshot().preferences.skin, "glass");
-    assert!(reloaded.settings_snapshot().preferences.dnd);
+    assert_eq!(reloaded.settings_snapshot().preferences.avatar_skin, "1010");
+    assert_eq!(
+        reloaded.settings_snapshot().preferences.avatar_roundness,
+        72
+    );
+    assert!(!reloaded.settings_snapshot().preferences.dnd);
+
+    // Typing interaction drives AvatarPhase::Typing without mutating panel focus.
+    let typing = runtime.interact_avatar(&AvatarInteraction::Typing { active: true });
+    assert_eq!(typing.phase, AvatarPhase::Typing);
+    let stopped = runtime.interact_avatar(&AvatarInteraction::Typing { active: false });
+    assert_eq!(stopped.phase, AvatarPhase::Idle);
 
     let send_err = runtime
         .send_message(&SendMessageInput {

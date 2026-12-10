@@ -10,9 +10,21 @@ use ts_rs::TS;
 
 /// Default built-in visual skin identifier (`ivory` = Warm Ivory).
 pub const DEFAULT_THEME_SKIN: &str = "ivory";
+/// Default avatar material skin (`auto` = harmonized automatically with the active UI skin).
+pub const DEFAULT_AVATAR_SKIN: &str = "auto";
+/// Default avatar head roundness percentage (`0..=100`).
+pub const DEFAULT_AVATAR_ROUNDNESS: u8 = 50;
 
 fn default_theme_skin() -> String {
     DEFAULT_THEME_SKIN.to_owned()
+}
+
+fn default_avatar_skin() -> String {
+    DEFAULT_AVATAR_SKIN.to_owned()
+}
+
+const fn default_avatar_roundness() -> u8 {
+    DEFAULT_AVATAR_ROUNDNESS
 }
 
 /// Supported semantic light/dark theme modes bound to `web/src/design/tokens.css`.
@@ -37,6 +49,12 @@ pub struct WindowPreferences {
     /// Active extensible visual skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
     #[serde(default = "default_theme_skin")]
     pub skin: String,
+    /// Active companion surface skin (`"auto"` or a permanent `BoopFace` skin code such as `"1010"`).
+    #[serde(default = "default_avatar_skin")]
+    pub avatar_skin: String,
+    /// Companion head roundness percentage (`0..=100`).
+    #[serde(default = "default_avatar_roundness")]
+    pub avatar_roundness: u8,
     /// Global wake hotkey accelerator (e.g. `Alt+Space`).
     pub wake_shortcut: String,
     /// Keep the `pet` floating stage visible above other windows.
@@ -52,6 +70,8 @@ impl Default for WindowPreferences {
         Self {
             theme: ThemeMode::System,
             skin: default_theme_skin(),
+            avatar_skin: default_avatar_skin(),
+            avatar_roundness: default_avatar_roundness(),
             wake_shortcut: "Alt+Space".to_owned(),
             pet_always_on_top: true,
             dnd: false,
@@ -78,6 +98,10 @@ pub struct SettingsPatchInput {
     pub theme: Option<ThemeMode>,
     /// Optional updated extensible visual skin identifier (`[a-z0-9-]`, 1–32 chars).
     pub skin: Option<String>,
+    /// Optional updated companion surface skin (`"auto"` or 3–4 ASCII digits).
+    pub avatar_skin: Option<String>,
+    /// Optional updated companion head roundness (`0..=100`).
+    pub avatar_roundness: Option<u8>,
     /// Optional updated global wake shortcut.
     pub wake_shortcut: Option<String>,
     /// Optional updated always-on-top toggle.

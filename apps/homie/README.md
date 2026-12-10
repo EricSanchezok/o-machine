@@ -11,9 +11,9 @@
 - **`web/`** — Single-entry (`index.html`) Vite + React 19 + TypeScript + Tailwind CSS v4 SPA managed with `pnpm` and `@biomejs/biome` v2:
   - `src/design/` — Sole visual authority (`tokens.css` semantic variables + `@base-ui/react` / `cva` / `motion` / `cmdk` / `sonner` primitives).
   - `src/bridge/` — Sole IPC boundary (`generated/` exported from `core` via `ts-rs 12` + typed `client.ts` + `zustand` store).
-  - `src/avatar/` — Isolated visual sandbox consuming `AvatarIntent` only.
+  - `src/avatar/` — Isolated 3D `BoopFace` visual sandbox (`boopface` Web Component + 188-skin picker) consuming `AvatarIntent` only.
   - `src/surfaces/{pet,panel}/` — Strictly two desktop window shells, dynamically code-split in `src/main.tsx`.
-  - `src/features/{chat,bots,extensions,pairing,settings}/` — Self-contained horizontal domain modules (`chat` pre-wired with Vercel `streamdown`).
+  - `src/features/{chat,bots,extensions,machine,settings}/` — Self-contained horizontal domain modules (`chat` wired with Vercel `streamdown`).
 - **`scripts/verify-ui.mjs`** — Zero-dependency deterministic anti-drift UI gate blocking hardcoded colors, raw Tailwind palette utilities, arbitrary font escape hatches, extra HTML entry files, and unauthorized `@tauri-apps/*` imports.
 
 ## Commands

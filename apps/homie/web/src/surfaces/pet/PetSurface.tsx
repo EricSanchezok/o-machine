@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { AvatarView, type DragVelocitySample } from '@/avatar';
+import { AvatarView, isBoopFaceAntennaHit } from '@/avatar';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { AvatarIntent } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
@@ -15,21 +15,32 @@ import { IconContext } from '@/design/icons';
 import { PetBubble } from '@/surfaces/pet/PetBubble';
 
 const CLICK_MAX_TRAVEL_PX = 6;
+const SHAKE_MIN_VX = 14;
+const SHAKE_WINDOW_MS = 750;
+const SHAKE_FLIPS_TO_DIZZY = 3;
 
 export function PetSurface() {
   const storeAvatar = useHomieStore((s) => s.avatar);
-  const skin = useHomieStore((s) => s.settings.preferences.skin);
+  const uiSkin = useHomieStore((s) => s.settings.preferences.skin);
+  const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
+  const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
   const dismissBubble = useHomieStore((s) => s.dismissBubble);
   const syncPetDock = useHomieStore((s) => s.syncPetDock);
 
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const [fileDropHover, setFileDropHover] = useState(false);
+  const [dizzyNonce, setDizzyNonce] = useState(0);
   const [previewOverride, setPreviewOverride] = useState<Partial<AvatarIntent> | null>(null);
 
-  const dragVelocityRef = useRef<DragVelocitySample>({ vx: 0, vy: 0, dragging: false });
-  const dragDecayRafRef = useRef<number>(0);
+  const shakeRef = useRef({
+    lastDir: 0,
+    flips: 0,
+    windowStart: 0,
+    lastDizzyAt: 0,
+  });
 
   useEffect(() => {
     void hydrate();
@@ -58,16 +69,38 @@ export function PetSurface() {
     return () => cleanup?.();
   }, [interactAvatar]);
 
-  // Browser-only keyboard preview shortcuts (`1..5`, `b`, `f`, `l`, `r`, `0`, `p`) for rapid visual QA
+  // Browser-only keyboard QA shortcuts (`1..9`, `b`, `f`, `l`, `r`, `0`, `p`)
   useEffect(() => {
     if (isTauriRuntime()) return;
     function onKey(ev: KeyboardEvent) {
       if (ev.key === '1') {
-        setPreviewOverride({ phase: 'idle', mood: 'neutral', dnd: false, bubble: null });
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'idle',
+          mood: 'neutral',
+          dnd: false,
+          bubble: null,
+        }));
       } else if (ev.key === '2') {
-        setPreviewOverride({ phase: 'thinking', mood: 'focused', dnd: false, bubble: null });
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'thinking',
+          mood: 'focused',
+          dnd: false,
+          bubble: null,
+        }));
       } else if (ev.key === '3') {
-        setPreviewOverride({
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'inspecting',
+          mood: 'focused',
+          activeCapability: 'memory.search',
+          dnd: false,
+          bubble: null,
+        }));
+      } else if (ev.key === '4') {
+        setPreviewOverride((prev) => ({
+          ...prev,
           phase: 'speaking',
           mood: 'neutral',
           dnd: false,
@@ -76,11 +109,45 @@ export function PetSurface() {
             text: '刚帮你整理好今天的代码改动啦',
             actionable: true,
           },
-        });
-      } else if (ev.key === '4') {
-        setPreviewOverride({ phase: 'idle', mood: 'happy', dnd: false, bubble: null });
+        }));
       } else if (ev.key === '5') {
-        setPreviewOverride({ phase: 'sleepy', mood: 'neutral', dnd: true, bubble: null });
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'typing',
+          mood: 'curious',
+          dnd: false,
+          bubble: null,
+        }));
+      } else if (ev.key === '6') {
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'idle',
+          mood: 'happy',
+          dnd: false,
+          bubble: null,
+        }));
+      } else if (ev.key === '7') {
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'awaiting_approval',
+          mood: 'curious',
+          dnd: false,
+          bubble: {
+            id: `approval-${Date.now()}`,
+            text: '需要确认执行本地工作区写入',
+            actionable: true,
+          },
+        }));
+      } else if (ev.key === '8') {
+        setPreviewOverride((prev) => ({
+          ...prev,
+          phase: 'sleepy',
+          mood: 'neutral',
+          dnd: true,
+          bubble: null,
+        }));
+      } else if (ev.key === '9') {
+        setDizzyNonce((n) => n + 1);
       } else if (ev.key.toLowerCase() === 'b') {
         setPreviewOverride((prev) => ({
           ...prev,
@@ -114,36 +181,45 @@ export function PetSurface() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  useEffect(() => {
-    return () => {
-      if (dragDecayRafRef.current) cancelAnimationFrame(dragDecayRafRef.current);
-    };
-  }, []);
-
   const avatar: AvatarIntent = previewOverride
     ? { ...storeAvatar, ...previewOverride }
     : storeAvatar;
 
   function handlePointerDown(ev: ReactPointerEvent<HTMLDivElement>) {
-    // Let double-click trigger the playful poke reaction without dragging or toggling panel.
+    // Let double-click trigger playful love poke and let BoopFace handle native antenna-drag.
     if (ev.detail >= 2) return;
+    if (isBoopFaceAntennaHit(stageRef.current, ev.clientX, ev.clientY)) return;
 
     beginWindowDrag(ev, {
       onDragStart: () => {
-        if (dragDecayRafRef.current) cancelAnimationFrame(dragDecayRafRef.current);
-        dragVelocityRef.current = { vx: 0, vy: 0, dragging: true };
+        shakeRef.current.flips = 0;
+        shakeRef.current.lastDir = 0;
+        shakeRef.current.windowStart = performance.now();
       },
-      onDragMove: (vx, vy) => {
-        // Low-pass filter instantaneous screen velocity so scarf trailing feels silky smooth
-        const cur = dragVelocityRef.current;
-        dragVelocityRef.current = {
-          vx: cur.vx * 0.45 + vx * 0.55,
-          vy: cur.vy * 0.45 + vy * 0.55,
-          dragging: true,
-        };
+      onDragMove: (vx) => {
+        if (Math.abs(vx) < SHAKE_MIN_VX) return;
+        const now = performance.now();
+        const tracker = shakeRef.current;
+        if (now - tracker.lastDizzyAt < 2500) return;
+
+        if (now - tracker.windowStart > SHAKE_WINDOW_MS) {
+          tracker.windowStart = now;
+          tracker.flips = 0;
+          tracker.lastDir = vx > 0 ? 1 : -1;
+          return;
+        }
+        const dir = vx > 0 ? 1 : -1;
+        if (tracker.lastDir !== 0 && dir !== tracker.lastDir) {
+          tracker.flips += 1;
+          if (tracker.flips >= SHAKE_FLIPS_TO_DIZZY) {
+            tracker.lastDizzyAt = now;
+            tracker.flips = 0;
+            setDizzyNonce((n) => n + 1);
+          }
+        }
+        tracker.lastDir = dir;
       },
       onDragEnd: (movedDist) => {
-        dragVelocityRef.current = { vx: 0, vy: 0, dragging: false };
         if (movedDist < CLICK_MAX_TRAVEL_PX) {
           void interactAvatar({ kind: 'click' });
         } else {
@@ -167,6 +243,7 @@ export function PetSurface() {
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <div
+          ref={stageRef}
           role="application"
           aria-label="Homie 桌宠舞台"
           onPointerDown={handlePointerDown}
@@ -181,9 +258,11 @@ export function PetSurface() {
 
           <AvatarView
             intent={avatar}
-            skin={skin}
-            dragVelocityRef={dragVelocityRef}
+            uiSkin={uiSkin}
+            avatarSkin={avatarSkin}
+            avatarRoundness={avatarRoundness}
             fileDropHover={fileDropHover}
+            dizzyNonce={dizzyNonce}
             onInteract={(interaction) => void interactAvatar(interaction)}
           />
         </div>

@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    AvatarBotStatus, AvatarGaze, AvatarMood, AvatarPhase, BotRunState, BotSummary, ConnectionState,
-    PetBubble, PetDockSide, PetDockState,
+    AvatarBotStatus, AvatarCue, AvatarCueKind, AvatarGaze, AvatarMood, AvatarPhase, BotRunState,
+    BotSummary, ConnectionState, PetBubble, PetDockSide, PetDockState,
 };
 use o_machine_homie_core::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 
@@ -87,4 +87,54 @@ fn happy_boost_overrides_focused_and_propagates_dock_state() {
     });
     assert_eq!(dnd_intent.phase, AvatarPhase::Sleepy);
     assert_ne!(dnd_intent.mood, AvatarMood::Happy);
+}
+
+#[test]
+fn reducer_distinguishes_typing_inspecting_approval_and_dnd_cue_gating() {
+    let typing = reduce_avatar_intent(&RuntimeSignals {
+        connection: ConnectionState::Connected,
+        user_typing: true,
+        ..RuntimeSignals::default()
+    });
+    assert_eq!(typing.phase, AvatarPhase::Typing);
+    assert_eq!(typing.mood, AvatarMood::Curious);
+
+    let inspecting = reduce_avatar_intent(&RuntimeSignals {
+        connection: ConnectionState::Connected,
+        activity: ForegroundActivity::Inspecting,
+        active_capability: Some("memory.search".to_owned()),
+        user_typing: true,
+        ..RuntimeSignals::default()
+    });
+    assert_eq!(inspecting.phase, AvatarPhase::Inspecting);
+    assert_eq!(inspecting.mood, AvatarMood::Focused);
+    assert_eq!(
+        inspecting.active_capability.as_deref(),
+        Some("memory.search")
+    );
+
+    let approval = reduce_avatar_intent(&RuntimeSignals {
+        connection: ConnectionState::Connected,
+        activity: ForegroundActivity::Speaking,
+        awaiting_approval: true,
+        cue: Some(AvatarCue {
+            id: 7,
+            kind: AvatarCueKind::Nudge,
+        }),
+        ..RuntimeSignals::default()
+    });
+    assert_eq!(approval.phase, AvatarPhase::AwaitingApproval);
+    assert_eq!(approval.cue.map(|c| c.id), Some(7));
+
+    // DND suppresses non-Wake cues cleanly.
+    let dnd_suppressed = reduce_avatar_intent(&RuntimeSignals {
+        connection: ConnectionState::Connected,
+        dnd: true,
+        cue: Some(AvatarCue {
+            id: 8,
+            kind: AvatarCueKind::Noted,
+        }),
+        ..RuntimeSignals::default()
+    });
+    assert!(dnd_suppressed.cue.is_none());
 }

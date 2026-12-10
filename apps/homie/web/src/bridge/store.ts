@@ -92,6 +92,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     phase: 'idle',
     mood: 'neutral',
     activeBots: [],
+    activeCapability: null,
+    cue: null,
     gaze: { dx: 0, dy: 0, isNear: false },
     dock: { side: 'none', peeking: false },
     audioLevel: 0,
@@ -130,6 +132,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     preferences: {
       theme: 'system',
       skin: DEFAULT_SKIN_ID,
+      avatarSkin: 'auto',
+      avatarRoundness: 50,
       wakeShortcut: 'Alt+Space',
       petAlwaysOnTop: true,
       dnd: false,
@@ -300,6 +304,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     const patch: SettingsPatchInput = {
       theme: partial.theme ?? null,
       skin: partial.skin ?? null,
+      avatarSkin: partial.avatarSkin ?? null,
+      avatarRoundness: partial.avatarRoundness ?? null,
       wakeShortcut: partial.wakeShortcut ?? null,
       petAlwaysOnTop: partial.petAlwaysOnTop ?? null,
       dnd: partial.dnd ?? null,
