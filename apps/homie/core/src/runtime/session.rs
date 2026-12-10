@@ -319,21 +319,13 @@ fn handle_data_frame(
             } else {
                 None
             };
-            tracing::info!(
-                event_id = event.id,
-                is_assistant,
-                is_user,
-                has_bubble = bubble_preview.is_some(),
-                "oms channel event received"
-            );
-            let (chat_snap, avatar_snap, uncached_blobs) = {
+            let (chat_snap, avatar_snap, uncached_blobs, dnd, bubble_shown) = {
                 let mut guard = shared.write_state();
                 let uncached = guard.chat.ingest_event(&event);
+                let dnd = guard.preferences.dnd;
                 let avatar = if is_assistant {
                     guard.unread_count = guard.unread_count.saturating_add(1);
-                    if !guard.preferences.dnd
-                        && let Some((text, truncated)) = bubble_preview
-                    {
+                    if !dnd && let Some((text, truncated)) = bubble_preview {
                         let seq = shared.next_bubble_id();
                         guard.bubble = Some(PetBubble {
                             id: seq,
@@ -348,8 +340,17 @@ fn handle_data_frame(
                 } else {
                     None
                 };
-                (guard.chat.snapshot(), avatar, uncached)
+                let bubble_shown = guard.bubble.is_some();
+                (guard.chat.snapshot(), avatar, uncached, dnd, bubble_shown)
             };
+            tracing::info!(
+                event_id = event.id,
+                is_assistant,
+                is_user,
+                dnd,
+                bubble_shown,
+                "oms channel event received"
+            );
             shared.emit(HomieEvent::ChatChanged(chat_snap));
             if let Some(avatar) = avatar_snap {
                 shared.emit(HomieEvent::AvatarChanged(avatar));

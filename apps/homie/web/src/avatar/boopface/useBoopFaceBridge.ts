@@ -62,6 +62,7 @@ export interface UseBoopFaceBridgeOptions {
   panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
+  dnd: boolean;
   pressActive: boolean;
   lifting: boolean;
   onInteract: (interaction: AvatarInteraction) => void;
@@ -76,6 +77,7 @@ export function useBoopFaceBridge({
   panelSkin,
   avatarSkin,
   avatarRoundness,
+  dnd,
   pressActive,
   lifting,
   onInteract,
@@ -84,6 +86,8 @@ export function useBoopFaceBridge({
   const avatarRef = useRef<BoopFace | null>(null);
   const boopFaceStateRef = useRef<BoopFaceState>('idle');
   const gestureActiveRef = useRef(false);
+  const dndRef = useRef(dnd);
+  dndRef.current = dnd;
   const localPointerRef = useRef<{ x: number; y: number; movedAt: number }>({
     x: 0,
     y: 0,
@@ -103,6 +107,9 @@ export function useBoopFaceBridge({
     el.setAttribute('size', String(BOOPFACE_SIZE_PX));
     el.setAttribute('view', '3d');
     el.setAttribute('auto-sleep', '0');
+    // Keep sleep/wake strictly under Homie's semantic DND state machine (`useBoopFaceStateMachine`)
+    // so incidental pointer/keyboard events never wake a sleeping DND companion with wide-open eyes.
+    el.setAttribute('wake-on', 'manual');
     el.setAttribute('aria-label', 'Homie Companion');
     el.style.display = 'block';
 
@@ -125,12 +132,20 @@ export function useBoopFaceBridge({
 
     const onFaceState = (ev: CustomEvent<{ state: BoopFaceState }>) => {
       boopFaceStateRef.current = ev.detail.state;
+      // If a temporary physical gesture (e.g. squeeze or antenna pull) finishes while DND is still
+      // enabled, drift cleanly back to sleep so the visual posture stays honest to DND.
+      if (ev.detail.state === 'idle' && dndRef.current && !gestureActiveRef.current) {
+        void el.sleep();
+      }
     };
     const onActionState = (ev: CustomEvent<BoopFaceActionStateDetail>) => {
       const { action, phase } = ev.detail;
       if (action === 'antenna-drag' || action === 'squeeze') {
         gestureActiveRef.current = phase === 'start';
         lastUserActivityAtRef.current = performance.now();
+        if (phase !== 'start' && dndRef.current && boopFaceStateRef.current === 'idle') {
+          void el.sleep();
+        }
       } else if (action === 'reaction' && phase === 'start') {
         lastUserActivityAtRef.current = performance.now();
       }
@@ -283,6 +298,14 @@ export function useBoopFaceBridge({
     el.setHeadRoundness(clamped);
     el.setView('3d');
   }, [avatarRoundness]);
+
+  // Disable forehead petting while sleeping in DND so accidental cursor sweeps over a resting
+  // companion never trigger petting and wake his eyes.
+  useEffect(() => {
+    const el = avatarRef.current;
+    if (!el) return;
+    el.setPetting(!dnd);
+  }, [dnd]);
 
   // Release `<boop-face>`'s native `press-squeeze` immediately the moment window dragging engages
   // (`lifting = true`) OR when Rust hardware polling confirms left-button release (`pressActive = false`),

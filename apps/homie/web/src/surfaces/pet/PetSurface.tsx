@@ -380,6 +380,11 @@ export function PetSurface() {
   }
 
   async function handleComposerSubmit() {
+    // Explicitly initiating a chat directly on Pet wakes Homie out of DND so thinking/streaming
+    // and the reply bubble are never silently swallowed.
+    if (avatar.dnd) {
+      await patchSettings({ dnd: false });
+    }
     await sendMessage({
       text: draft,
       attachmentPaths: attachments,
@@ -450,6 +455,7 @@ export function PetSurface() {
                 <PetMiniComposer
                   key="composer"
                   connection={machineConnection}
+                  dnd={avatar.dnd}
                   streaming={streaming}
                   draft={draft}
                   attachments={attachments}

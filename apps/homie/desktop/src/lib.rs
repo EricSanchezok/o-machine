@@ -71,6 +71,7 @@ pub fn run() -> ExitCode {
                     tauri_plugin_window_state::StateFlags::POSITION
                         | tauri_plugin_window_state::StateFlags::SIZE,
                 )
+                .skip_initial_state(windows::WINDOW_PET)
                 .build(),
         );
 
@@ -88,6 +89,7 @@ pub fn run() -> ExitCode {
 
             tracing::info!(
                 data_dir = %settings.data_dir,
+                dnd = settings.preferences.dnd,
                 "homie desktop host initialized"
             );
             Ok(())

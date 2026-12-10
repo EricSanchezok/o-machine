@@ -139,7 +139,11 @@ export function PetBubble({
                   />
                 </span>
                 <span className="max-w-[168px] truncate font-medium">
-                  {activeCapability ? activeCapability : '思考中'}
+                  {activeCapability === 'send'
+                    ? '回复中'
+                    : activeCapability
+                      ? activeCapability
+                      : '思考中'}
                 </span>
                 <motion.button
                   type="button"

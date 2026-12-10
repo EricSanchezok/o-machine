@@ -40,6 +40,7 @@ export function BoopFaceAvatar({
     panelSkin,
     avatarSkin,
     avatarRoundness,
+    dnd: intent.dnd,
     pressActive,
     lifting,
     onInteract,

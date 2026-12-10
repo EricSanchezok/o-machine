@@ -144,6 +144,13 @@ pub fn configure_windows(app: &AppHandle) {
 
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         let _ = pet.set_decorations(false);
+        // Restore only saved desktop coordinates for `pet` — never restore persisted `SIZE` from
+        // older window-state files onto Homie's fixed `312×424` companion stage.
+        #[cfg(desktop)]
+        {
+            use tauri_plugin_window_state::{StateFlags, WindowExt as _};
+            let _ = pet.restore_state(StateFlags::POSITION);
+        }
         let _ = pet.set_size(LogicalSize::new(PET_STAGE_WIDTH_PT, PET_STAGE_HEIGHT_PT));
 
         let pet_app = app.clone();

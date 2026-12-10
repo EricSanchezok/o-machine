@@ -13,6 +13,7 @@ function fileBasename(rawPath: string): string {
 
 export interface PetMiniComposerProps {
   connection: ConnectionState;
+  dnd: boolean;
   streaming: boolean;
   draft: string;
   attachments: string[];
@@ -34,6 +35,7 @@ export interface PetMiniComposerProps {
  */
 export function PetMiniComposer({
   connection,
+  dnd,
   streaming,
   draft,
   attachments,
@@ -227,7 +229,13 @@ export function PetMiniComposer({
           onBlur={() => setTypingSignal(false)}
           onKeyDown={handleKeyDown}
           placeholder={
-            attachments.length > 0 ? '问点什么…' : streaming ? '插一句话…' : '跟 Homie 说点什么…'
+            attachments.length > 0
+              ? '问点什么…'
+              : dnd
+                ? '勿扰中 · 发送将自动唤醒…'
+                : streaming
+                  ? '插一句话…'
+                  : '跟 Homie 说点什么…'
           }
           aria-label="桌宠快捷消息"
           className="min-w-0 flex-1 bg-transparent px-0.5 py-1 text-xs text-primary placeholder:text-muted outline-none"
