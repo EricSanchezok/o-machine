@@ -2,8 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Low-power global cursor gaze sampler, edge-dock peek detector, and dynamic click-through
-//! hitbox manager for Box 1 (`pet`).
+//! Low-power global cursor gaze sampler and edge-dock peek detector for Box 1 (`pet`).
 
 use std::time::{Duration, Instant};
 
@@ -20,28 +19,17 @@ const CURSOR_IDLE_RELAX: Duration = Duration::from_secs(4);
 const PEEK_TUCK_DELAY: Duration = Duration::from_millis(1_100);
 const PEEK_TRIGGER_DEPTH_PT: f64 = 78.0;
 
-#[derive(Debug, Clone, Copy)]
-struct LogicalRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-impl LogicalRect {
-    fn contains(self, px: f64, py: f64) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
-
-/// Spawns the background 20Hz global cursor gaze & smart click-through sampler.
+/// Spawns the background 20Hz global cursor gaze & edge-dock peek sampler.
+///
+/// Deliberately avoids toggling `NSWindow::setIgnoresMouseEvents(true/false)` at runtime: on
+/// macOS 26 (`WKWebView` inside a transparent `NSWindow`), toggling `setIgnoresMouseEvents(true)`
+/// and back to `false` permanently stalls subsequent `WebView` pointer delivery.
 pub fn spawn_gaze_sampler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         let mut last_cursor: Option<(f64, f64)> = None;
         let mut last_move_at = Instant::now();
         let mut leave_peek_at: Option<Instant> = None;
-        let mut last_ignore_cursor: Option<bool> = None;
 
         loop {
             interval.tick().await;
@@ -101,29 +89,6 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 now,
                 &mut leave_peek_at,
             );
-
-            // Only enable click-through when the cursor is over a transparent void *inside* the
-            // pet window (empty top bubble slot or tucked edge-dock void). Keeping
-            // `ignoresMouseEvents = false` while outside the window eliminates the 50ms race where
-            // flicking from another app onto Homie clicks straight through to the background app.
-            let inside_window =
-                local_x >= 0.0 && local_x <= pet_w && local_y >= 0.0 && local_y <= pet_h;
-            let interactive = is_over_pet_hit_region(
-                local_x,
-                local_y,
-                pet_w,
-                pet_h,
-                next_dock,
-                snapshot.bubble.is_some(),
-            );
-            let want_ignore = !crate::drag::is_dragging() && inside_window && !interactive;
-            if last_ignore_cursor != Some(want_ignore) {
-                if let Err(err) = pet.set_ignore_cursor_events(want_ignore) {
-                    tracing::debug!(error = %err, want_ignore, "failed to toggle pet click-through");
-                } else {
-                    last_ignore_cursor = Some(want_ignore);
-                }
-            }
 
             // Compute smooth normalized global gaze vector (freezes neutral in DND or after idle).
             let gaze = if snapshot.dnd || now.duration_since(last_move_at) > CURSOR_IDLE_RELAX {
@@ -199,50 +164,4 @@ fn evaluate_dock_peek(
         *leave_peek_at = None;
         current
     }
-}
-
-fn is_over_pet_hit_region(
-    local_x: f64,
-    local_y: f64,
-    pet_w: f64,
-    pet_h: f64,
-    dock: PetDockState,
-    has_bubble: bool,
-) -> bool {
-    // Bubble slot at top when an active bubble is visible.
-    if has_bubble {
-        let bubble_rect = LogicalRect {
-            x: 8.0,
-            y: 0.0,
-            w: (pet_w - 16.0).max(0.0),
-            h: 82.0,
-        };
-        if bubble_rect.contains(local_x, local_y) {
-            return true;
-        }
-    }
-
-    // Active 3D BoopFace companion silhouette hitbox (shrunk strictly to the exposed peek sliver
-    // when docked & tucked, padded generously when free-floating or actively peeking).
-    let body_rect = match (dock.side, dock.peeking) {
-        (PetDockSide::Left, false) => LogicalRect {
-            x: 0.0,
-            y: 72.0,
-            w: PEEK_TRIGGER_DEPTH_PT + 10.0,
-            h: (pet_h - 72.0).max(0.0),
-        },
-        (PetDockSide::Right, false) => LogicalRect {
-            x: (pet_w - PEEK_TRIGGER_DEPTH_PT - 10.0).max(0.0),
-            y: 72.0,
-            w: PEEK_TRIGGER_DEPTH_PT + 10.0,
-            h: (pet_h - 72.0).max(0.0),
-        },
-        _ => LogicalRect {
-            x: 0.0,
-            y: 56.0,
-            w: pet_w,
-            h: (pet_h - 56.0).max(0.0),
-        },
-    };
-    body_rect.contains(local_x, local_y)
 }

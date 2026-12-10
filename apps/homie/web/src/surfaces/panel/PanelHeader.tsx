@@ -1,6 +1,7 @@
 import { motion } from 'motion/react';
+import { useEffect, useRef } from 'react';
 import { useHomieStore } from '@/bridge/store';
-import { beginWindowDrag } from '@/bridge/windowDrag';
+import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { cn } from '@/design/cn';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
@@ -12,16 +13,21 @@ import { PANEL_NAV_ITEMS } from '@/surfaces/panel/navigation';
  * Left: live presence & machine popover | Center: calm open drag zone | Right: 4 soft-solid icons.
  */
 export function PanelHeader() {
+  const headerRef = useRef<HTMLElement | null>(null);
   const activeTab = useHomieStore((s) => s.activeTab);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const runningBots = useHomieStore((s) => s.bots.runningCount);
   const hasUnreadSignal = useHomieStore((s) => s.hasUnreadSignal);
 
+  useEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    return bindWindowDragSurface(header, { preventDefault: true });
+  }, []);
+
   return (
     <header
-      onPointerDownCapture={(ev) => {
-        void beginWindowDrag(ev, { preventDefault: true });
-      }}
+      ref={headerRef}
       className="relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between px-4 select-none active:cursor-grabbing"
     >
       <div className="flex items-center">

@@ -1,16 +1,10 @@
 import { MotionConfig } from 'motion/react';
-import {
-  type MouseEvent,
-  type PointerEvent as ReactPointerEvent,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import { type MouseEvent, useEffect, useRef, useState } from 'react';
 import { AvatarView, isBoopFaceAntennaHit } from '@/avatar';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { AvatarIntent } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
-import { beginWindowDrag } from '@/bridge/windowDrag';
+import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { IconContext } from '@/design/icons';
 import { PetBubble } from '@/surfaces/pet/PetBubble';
 
@@ -44,6 +38,41 @@ export function PetSurface() {
     });
     return () => cleanup?.();
   }, [hydrate, subscribe]);
+
+  // Native 120Hz OS-cursor drag + click/hold arbitration (supports both normal and chorded mice).
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    return bindWindowDragSurface(stage, {
+      shouldIgnore: (clientX, clientY, detail) => {
+        if (isBoopFaceAntennaHit(stage, clientX, clientY)) return true;
+        const now = performance.now();
+        const isSecondTap = now - lastDownAtRef.current < DOUBLE_CLICK_GUARD_MS;
+        if (isSecondTap || detail >= 2) {
+          lastDownAtRef.current = 0;
+          return true;
+        }
+        lastDownAtRef.current = now;
+        return false;
+      },
+      onStart: () => setPressActive(true),
+      onEnd: (outcome) => {
+        setPressActive(false);
+        if (outcome.shook) {
+          setDizzyNonce((n) => n + 1);
+        } else if (outcome.moved) {
+          setReleaseNonce((n) => n + 1);
+        } else if (outcome.holdMs < CLICK_MAX_HOLD_MS) {
+          setTapNonce((n) => n + 1);
+          if (!isTauriRuntime()) {
+            void interactAvatar({ kind: 'click' });
+          }
+        } else {
+          setReleaseNonce((n) => n + 1);
+        }
+      },
+    });
+  }, [interactAvatar]);
 
   // Native Finder drag-and-drop onto Homie (Drop-to-Ask)
   useEffect(() => {
@@ -179,38 +208,6 @@ export function PetSurface() {
     ? { ...storeAvatar, ...previewOverride }
     : storeAvatar;
 
-  function handlePointerDownCapture(ev: ReactPointerEvent<HTMLDivElement>) {
-    if (ev.button !== 0) return;
-    // Let BoopFace handle native elastic antenna-drag when grabbing the top antenna orb.
-    if (isBoopFaceAntennaHit(stageRef.current, ev.clientX, ev.clientY)) return;
-
-    // Skip window drag on the 2nd press of a double-click so `dblclick` plays heart `love` cleanly.
-    const now = performance.now();
-    const isSecondTap = now - lastDownAtRef.current < DOUBLE_CLICK_GUARD_MS;
-    lastDownAtRef.current = now;
-    if (isSecondTap || ev.detail >= 2) return;
-
-    const dragPromise = beginWindowDrag(ev);
-    if (!dragPromise) return;
-
-    setPressActive(true);
-    void dragPromise.then((outcome) => {
-      setPressActive(false);
-      if (outcome.shook) {
-        setDizzyNonce((n) => n + 1);
-      } else if (outcome.moved) {
-        setReleaseNonce((n) => n + 1);
-      } else if (outcome.holdMs < CLICK_MAX_HOLD_MS) {
-        setTapNonce((n) => n + 1);
-        if (!isTauriRuntime()) {
-          void interactAvatar({ kind: 'click' });
-        }
-      } else {
-        setReleaseNonce((n) => n + 1);
-      }
-    });
-  }
-
   function handleContextMenu(ev: MouseEvent<HTMLDivElement>) {
     ev.preventDefault();
     void homieBridge.showPetContextMenu();
@@ -228,7 +225,6 @@ export function PetSurface() {
           ref={stageRef}
           role="application"
           aria-label="Homie 桌宠舞台"
-          onPointerDownCapture={handlePointerDownCapture}
           onContextMenu={handleContextMenu}
           className="flex h-full w-full cursor-grab flex-col items-center justify-end overflow-hidden bg-transparent select-none active:cursor-grabbing"
         >

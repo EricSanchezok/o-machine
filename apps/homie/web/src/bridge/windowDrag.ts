@@ -1,4 +1,3 @@
-import type { PointerEvent as ReactPointerEvent } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { WindowDragOutcome } from '@/bridge/generated';
 
@@ -10,90 +9,177 @@ const SHAKE_MIN_VX = 10;
 const SHAKE_WINDOW_MS = 750;
 const SHAKE_FLIPS_TO_DIZZY = 3;
 
-export interface WindowDragOptions {
+export interface WindowDragSurfaceOptions {
   /**
-   * Suppress default pointerdown selection/gesture behavior (enabled for pure drag chrome like
-   * `PanelHeader`; disabled on `PetSurface` so BoopFace's native `press-squeeze` and `dblclick`
-   * continue to work naturally).
+   * Suppress default selection behavior on initial press (true for `PanelHeader`, false for
+   * `PetSurface` so BoopFace native `press-squeeze` and `dblclick` keep working naturally).
    */
   preventDefault?: boolean;
+  /** Optional predicate to skip drag initiation (e.g. antenna hit or double-click 2nd tap). */
+  shouldIgnore?: (clientX: number, clientY: number, detail: number) => boolean;
+  /** Invoked when a primary press/drag session starts. */
+  onStart?: () => void;
+  /** Invoked when the primary press/drag session completes on button release. */
+  onEnd?: (outcome: WindowDragOutcome) => void;
+}
+
+function isInsideRect(rect: DOMRect, x: number, y: number): boolean {
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+function isInteractiveAtPoint(
+  target: EventTarget | null,
+  clientX: number,
+  clientY: number,
+): boolean {
+  const hit =
+    document.elementFromPoint(clientX, clientY) ?? (target instanceof Element ? target : null);
+  return Boolean(hit?.closest(INTERACTIVE_SELECTOR));
 }
 
 /**
- * Initiates native 120Hz OS-cursor window dragging (and Pet click-vs-hold-vs-drag arbitration)
- * via Rust (`homie_window_track_drag`).
+ * Binds native 120Hz OS-cursor window dragging (and Pet click-vs-hold-vs-drag arbitration) to
+ * `hostEl`, returning a cleanup function.
  *
- * By tracking desktop cursor positions and hardware button release state directly in Rust,
- * dragging completely sidesteps both `tao 0.38.0`'s macOS `drag_window()` teleport bug and
- * WebKit `WKWebView` `setPointerCapture` / `PointerEvent.screenX` quirks across both `panel`
- * and `pet` windows.
- *
- * Returns `null` if the pointer event was ignored (non-primary button or interactive child);
- * otherwise resolves with the completed `WindowDragOutcome` on mouse button release.
+ * Uses rising-edge / falling-edge detection on bit 0 (`buttons & 1`) across trusted `pointerdown`,
+ * chorded `pointermove`, and `mousedown` events. Per W3C Pointer Events Level 3 §10.1.3, when a
+ * secondary/virtual mouse button bit is held (e.g. `buttons = 16` on macOS HID/mouse utilities),
+ * subsequent left-button presses/releases fire `pointermove` (`16 -> 17 -> 16`) instead of
+ * `pointerdown`/`pointerup`. Tracking the exact bit-0 edge guarantees dragging and clicking work
+ * reliably forever on both normal and chorded pointers.
  */
-export function beginWindowDrag(
-  ev: ReactPointerEvent<HTMLElement>,
-  options?: WindowDragOptions,
-): Promise<WindowDragOutcome> | null {
-  if (ev.button !== 0) return null;
+export function bindWindowDragSurface(
+  hostEl: HTMLElement,
+  options?: WindowDragSurfaceOptions,
+): () => void {
+  let leftDown = false;
+  let dragInFlight = false;
+  let finishBrowserDrag: (() => void) | null = null;
 
-  // Match `Element` (not just `HTMLElement`) so clicking an `<svg>` or `<path>` inside a `<button>`
-  // is always recognized as an interactive control and never starts a window drag.
-  const target = ev.target;
-  if (target instanceof Element && target.closest(INTERACTIVE_SELECTOR)) {
-    return null;
-  }
-
-  if (options?.preventDefault) {
-    ev.preventDefault();
-  }
-
-  if (!isTauriRuntime()) {
-    return trackBrowserPreviewDrag(ev);
-  }
-
-  let finished = false;
-  const stop = () => {
-    if (finished) return;
-    finished = true;
-    detach();
-    void homieBridge.stopWindowDrag();
-  };
-  const onTrustedRelease = (relEv: Event) => {
-    if (!relEv.isTrusted) return;
-    stop();
-  };
-  const onKeyDown = (keyEv: KeyboardEvent) => {
-    if (keyEv.key === 'Escape') stop();
+  const stopActiveDrag = () => {
+    leftDown = false;
+    if (finishBrowserDrag) {
+      const done = finishBrowserDrag;
+      finishBrowserDrag = null;
+      done();
+      return;
+    }
+    if (dragInFlight) {
+      void homieBridge.stopWindowDrag();
+    }
   };
 
-  const detach = () => {
-    window.removeEventListener('pointerup', onTrustedRelease, true);
-    window.removeEventListener('mouseup', onTrustedRelease, true);
-    window.removeEventListener('pointercancel', onTrustedRelease, true);
-    window.removeEventListener('keydown', onKeyDown, true);
+  const startDrag = (ev: MouseEvent) => {
+    if (dragInFlight) return;
+    const rect = hostEl.getBoundingClientRect();
+    if (!isInsideRect(rect, ev.clientX, ev.clientY)) return;
+    if (isInteractiveAtPoint(ev.target, ev.clientX, ev.clientY)) return;
+    if (options?.shouldIgnore?.(ev.clientX, ev.clientY, ev.detail)) return;
+
+    if (options?.preventDefault && ev.cancelable) {
+      ev.preventDefault();
+    }
+
+    dragInFlight = true;
+    options?.onStart?.();
+
+    if (!isTauriRuntime()) {
+      const { promise, finish } = startBrowserPreviewDrag(ev.clientX, ev.clientY);
+      finishBrowserDrag = finish;
+      void promise.then((outcome) => {
+        dragInFlight = false;
+        leftDown = false;
+        finishBrowserDrag = null;
+        options?.onEnd?.(outcome);
+      });
+      return;
+    }
+
+    void homieBridge
+      .trackWindowDrag()
+      .then((outcome) => {
+        dragInFlight = false;
+        leftDown = false;
+        options?.onEnd?.(outcome);
+      })
+      .catch(() => {
+        dragInFlight = false;
+        leftDown = false;
+      });
   };
 
-  // Capture-phase trusted release listeners complement Rust's native macOS hardware button
-  // polling (`NSEvent::pressedMouseButtons()`). Synthetic gaze `pointermove` events (`isTrusted:
-  // false`, `buttons: 0`) are ignored so they never abort an active drag.
-  window.addEventListener('pointerup', onTrustedRelease, true);
-  window.addEventListener('mouseup', onTrustedRelease, true);
-  window.addEventListener('pointercancel', onTrustedRelease, true);
+  const onPointerDown = (ev: PointerEvent) => {
+    if (!ev.isTrusted || ev.button !== 0) return;
+    if (leftDown) return;
+    leftDown = true;
+    startDrag(ev);
+  };
+
+  const onMouseDown = (ev: MouseEvent) => {
+    if (!ev.isTrusted || ev.button !== 0) return;
+    if (leftDown) return;
+    leftDown = true;
+    startDrag(ev);
+  };
+
+  const onPointerMove = (ev: PointerEvent) => {
+    if (!ev.isTrusted) return;
+    const leftNow = (ev.buttons & 1) !== 0;
+    if (!leftDown && leftNow) {
+      // Chorded left-button press (`buttons: 16 -> 17` while another button bit is held).
+      leftDown = true;
+      startDrag(ev);
+    } else if (leftDown && !leftNow) {
+      // Chorded left-button release (`buttons: 17 -> 16` while another button bit is held).
+      stopActiveDrag();
+    }
+  };
+
+  const onRelease = (ev: Event) => {
+    if (!ev.isTrusted) return;
+    if (ev instanceof MouseEvent && ev.type !== 'pointercancel' && (ev.buttons & 1) !== 0) {
+      return;
+    }
+    if (leftDown || dragInFlight) {
+      stopActiveDrag();
+    }
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape' && (leftDown || dragInFlight)) {
+      stopActiveDrag();
+    }
+  };
+
+  window.addEventListener('pointerdown', onPointerDown, true);
+  window.addEventListener('mousedown', onMouseDown, true);
+  window.addEventListener('pointermove', onPointerMove, true);
+  window.addEventListener('pointerup', onRelease, true);
+  window.addEventListener('mouseup', onRelease, true);
+  window.addEventListener('pointercancel', onRelease, true);
   window.addEventListener('keydown', onKeyDown, true);
 
-  return homieBridge.trackWindowDrag().finally(() => {
-    finished = true;
-    detach();
-  });
+  return () => {
+    stopActiveDrag();
+    window.removeEventListener('pointerdown', onPointerDown, true);
+    window.removeEventListener('mousedown', onMouseDown, true);
+    window.removeEventListener('pointermove', onPointerMove, true);
+    window.removeEventListener('pointerup', onRelease, true);
+    window.removeEventListener('mouseup', onRelease, true);
+    window.removeEventListener('pointercancel', onRelease, true);
+    window.removeEventListener('keydown', onKeyDown, true);
+  };
 }
 
-function trackBrowserPreviewDrag(ev: ReactPointerEvent<HTMLElement>): Promise<WindowDragOutcome> {
-  const originX = ev.clientX;
-  const originY = ev.clientY;
+function startBrowserPreviewDrag(
+  originX: number,
+  originY: number,
+): { promise: Promise<WindowDragOutcome>; finish: () => void } {
   const downAt = performance.now();
+  let finishRef: () => void = () => {};
 
-  return new Promise<WindowDragOutcome>((resolve) => {
+  const promise = new Promise<WindowDragOutcome>((resolve) => {
+    let active = true;
     let prevX = originX;
     let prevY = originY;
     let movedDist = 0;
@@ -104,6 +190,7 @@ function trackBrowserPreviewDrag(ev: ReactPointerEvent<HTMLElement>): Promise<Wi
     let shook = false;
 
     const onMove = (moveEv: PointerEvent) => {
+      if (!active || !moveEv.isTrusted) return;
       const vx = moveEv.clientX - prevX;
       const vy = moveEv.clientY - prevY;
       prevX = moveEv.clientX;
@@ -133,10 +220,9 @@ function trackBrowserPreviewDrag(ev: ReactPointerEvent<HTMLElement>): Promise<Wi
     };
 
     const finish = () => {
+      if (!active) return;
+      active = false;
       window.removeEventListener('pointermove', onMove, true);
-      window.removeEventListener('pointerup', finish, true);
-      window.removeEventListener('mouseup', finish, true);
-      window.removeEventListener('pointercancel', finish, true);
       resolve({
         moved,
         movedDist,
@@ -145,9 +231,9 @@ function trackBrowserPreviewDrag(ev: ReactPointerEvent<HTMLElement>): Promise<Wi
       });
     };
 
+    finishRef = finish;
     window.addEventListener('pointermove', onMove, true);
-    window.addEventListener('pointerup', finish, true);
-    window.addEventListener('mouseup', finish, true);
-    window.addEventListener('pointercancel', finish, true);
   });
+
+  return { promise, finish: finishRef };
 }

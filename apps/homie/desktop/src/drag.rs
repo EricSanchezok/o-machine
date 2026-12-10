@@ -54,11 +54,21 @@ pub fn is_dragging() -> bool {
 }
 
 /// Immediately stops any in-flight native OS-cursor window drag.
-pub fn cancel_active_drag() {
-    ACTIVE_DRAG_GEN.fetch_add(1, Ordering::AcqRel);
-    IS_DRAGGING.store(false, Ordering::Release);
-    if let Ok(mut guard) = ACTIVE_DRAG_LABEL.lock() {
-        *guard = None;
+pub fn cancel_active_drag(source: &'static str) {
+    let prev_gen = ACTIVE_DRAG_GEN.fetch_add(1, Ordering::AcqRel);
+    let was_dragging = IS_DRAGGING.swap(false, Ordering::AcqRel);
+    let prev_label = ACTIVE_DRAG_LABEL
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if was_dragging {
+        tracing::debug!(
+            source,
+            label = prev_label.as_deref().unwrap_or("none"),
+            generation = prev_gen,
+            btn_raw = raw_pressed_mouse_buttons(),
+            "homie drag cancelled"
+        );
     }
 }
 
@@ -69,13 +79,23 @@ pub fn cancel_active_drag_for(window_label: &str) {
         .lock()
         .is_ok_and(|guard| guard.as_deref() == Some(window_label));
     if matches {
-        cancel_active_drag();
+        cancel_active_drag("window_blur");
     }
 }
 
 #[cfg(target_os = "macos")]
+fn raw_pressed_mouse_buttons() -> usize {
+    objc2_app_kit::NSEvent::pressedMouseButtons()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raw_pressed_mouse_buttons() -> usize {
+    1
+}
+
+#[cfg(target_os = "macos")]
 fn primary_mouse_button_down() -> bool {
-    (objc2_app_kit::NSEvent::pressedMouseButtons() & 1) != 0
+    (raw_pressed_mouse_buttons() & 1) != 0
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -135,6 +155,91 @@ impl ShakeTracker {
     }
 }
 
+fn poll_stop_reason(
+    generation: u64,
+    started_at: Instant,
+    saw_button_down: &mut bool,
+) -> Option<&'static str> {
+    if ACTIVE_DRAG_GEN.load(Ordering::Acquire) != generation {
+        return Some("cancelled_gen");
+    }
+    if started_at.elapsed() >= MAX_DRAG_DURATION {
+        return Some("max_duration");
+    }
+    if primary_mouse_button_down() {
+        *saw_button_down = true;
+        None
+    } else if *saw_button_down {
+        Some("hw_button_up")
+    } else if started_at.elapsed() >= BUTTON_FALLBACK_TIMEOUT {
+        Some("hw_button_never_down")
+    } else {
+        None
+    }
+}
+
+struct DragStepState {
+    origin_cursor: Point,
+    origin_win: Point,
+    prev_cursor: Point,
+    last_sent: Option<Point>,
+    moved: bool,
+    moved_dist: f64,
+    shake: ShakeTracker,
+}
+
+impl DragStepState {
+    fn step(
+        &mut self,
+        app: &AppHandle,
+        window: &WebviewWindow,
+        generation: u64,
+        ticks: u32,
+        cursor: Point,
+    ) {
+        let step_x = cursor.x - self.prev_cursor.x;
+        let step_y = cursor.y - self.prev_cursor.y;
+        self.prev_cursor = cursor;
+        self.moved_dist += step_x.hypot(step_y);
+
+        let offset_x = cursor.x - self.origin_cursor.x;
+        let offset_y = cursor.y - self.origin_cursor.y;
+        if !self.moved && offset_x.hypot(offset_y) >= DRAG_ACTIVATION_PT {
+            self.moved = true;
+            tracing::debug!(
+                label = window.label(),
+                generation,
+                ticks,
+                offset_x,
+                offset_y,
+                btn_raw = raw_pressed_mouse_buttons(),
+                "homie drag activated"
+            );
+            if window.label() == WINDOW_PET {
+                let app_state = app.state::<HomieAppState>();
+                let _ = app_state.runtime().set_pet_dock(PetDockSide::None, false);
+            }
+        }
+        if self.moved {
+            self.shake.record(step_x, Instant::now());
+            let next = Point {
+                x: (self.origin_win.x + offset_x).round(),
+                y: (self.origin_win.y + offset_y).round(),
+            };
+            if self.last_sent != Some(next) {
+                self.last_sent = Some(next);
+                if let Err(err) = window.set_position(LogicalPosition::new(next.x, next.y)) {
+                    tracing::warn!(
+                        error = %err,
+                        label = window.label(),
+                        "homie drag set_position failed"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Tracks a native OS-cursor press/drag on `window` until mouse button release or cancellation.
 ///
 /// For Box 1 (`pet`), also arbitrates crisp clicks (toggle anchored Panel + `AvatarInteraction::Click`),
@@ -151,9 +256,17 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
 
     let win_scale = window.scale_factor().unwrap_or(1.0).max(0.5);
     let Ok(win_pos_phys) = window.outer_position() else {
+        tracing::warn!(
+            label = window.label(),
+            "homie drag aborted: outer_position failed"
+        );
         return WindowDragOutcome::default();
     };
     let Some(origin_cursor) = logical_cursor(&app, win_scale) else {
+        tracing::warn!(
+            label = window.label(),
+            "homie drag aborted: cursor_position failed"
+        );
         return WindowDragOutcome::default();
     };
 
@@ -162,70 +275,63 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         y: f64::from(win_pos_phys.y) / win_scale,
     };
     let started_at = Instant::now();
-    let is_pet = window.label() == WINDOW_PET;
+    tracing::debug!(
+        label = window.label(),
+        generation,
+        win_scale,
+        origin_win_x = origin_win.x,
+        origin_win_y = origin_win.y,
+        origin_cx = origin_cursor.x,
+        origin_cy = origin_cursor.y,
+        btn_raw = raw_pressed_mouse_buttons(),
+        "homie drag started"
+    );
 
-    let mut prev_cursor = origin_cursor;
-    let mut moved = false;
-    let mut moved_dist = 0.0_f64;
-    let mut last_sent: Option<Point> = None;
-    let mut shake = ShakeTracker::default();
+    let mut state = DragStepState {
+        origin_cursor,
+        origin_win,
+        prev_cursor: origin_cursor,
+        last_sent: None,
+        moved: false,
+        moved_dist: 0.0,
+        shake: ShakeTracker::default(),
+    };
     let mut saw_button_down = primary_mouse_button_down();
+    let mut ticks: u32 = 0;
     let mut interval = tokio::time::interval(DRAG_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
-        if ACTIVE_DRAG_GEN.load(Ordering::Acquire) != generation
-            || started_at.elapsed() >= MAX_DRAG_DURATION
-        {
-            break;
+    let stop_reason = loop {
+        if let Some(reason) = poll_stop_reason(generation, started_at, &mut saw_button_down) {
+            break reason;
         }
-
-        let button_down = primary_mouse_button_down();
-        if button_down {
-            saw_button_down = true;
-        } else if saw_button_down || started_at.elapsed() >= BUTTON_FALLBACK_TIMEOUT {
-            break;
-        }
-
+        ticks = ticks.saturating_add(1);
         if let Some(cursor) = logical_cursor(&app, win_scale) {
-            let step_x = cursor.x - prev_cursor.x;
-            let step_y = cursor.y - prev_cursor.y;
-            prev_cursor = cursor;
-            moved_dist += step_x.hypot(step_y);
-
-            let offset_x = cursor.x - origin_cursor.x;
-            let offset_y = cursor.y - origin_cursor.y;
-            if !moved && offset_x.hypot(offset_y) >= DRAG_ACTIVATION_PT {
-                moved = true;
-                if is_pet {
-                    let app_state = app.state::<HomieAppState>();
-                    let _ = app_state.runtime().set_pet_dock(PetDockSide::None, false);
-                }
-            }
-            if moved {
-                shake.record(step_x, Instant::now());
-                let next = Point {
-                    x: (origin_win.x + offset_x).round(),
-                    y: (origin_win.y + offset_y).round(),
-                };
-                if last_sent != Some(next) {
-                    last_sent = Some(next);
-                    let _ = window.set_position(LogicalPosition::new(next.x, next.y));
-                }
-            }
+            state.step(&app, &window, generation, ticks, cursor);
         }
-
         interval.tick().await;
-    }
+    };
 
     let hold_ms = u32::try_from(started_at.elapsed().as_millis()).unwrap_or(u32::MAX);
-    finalize_pet_release(&app, window.label(), moved, hold_ms);
+    tracing::debug!(
+        label = window.label(),
+        generation,
+        stop_reason,
+        ticks,
+        moved = state.moved,
+        moved_dist = state.moved_dist,
+        hold_ms,
+        saw_button_down,
+        end_btn_raw = raw_pressed_mouse_buttons(),
+        "homie drag finished"
+    );
+    finalize_pet_release(&app, window.label(), state.moved, hold_ms);
 
     WindowDragOutcome {
-        moved,
-        moved_dist,
+        moved: state.moved,
+        moved_dist: state.moved_dist,
         hold_ms,
-        shook: shake.shook,
+        shook: state.shake.shook,
     }
 }
 

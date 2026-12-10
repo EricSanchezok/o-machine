@@ -60,5 +60,5 @@ pub async fn homie_window_track_drag(app: AppHandle, window: WebviewWindow) -> W
 /// Explicitly stops any active native OS-cursor drag.
 #[tauri::command]
 pub fn homie_window_stop_drag() {
-    drag::cancel_active_drag();
+    drag::cancel_active_drag("js_stop");
 }

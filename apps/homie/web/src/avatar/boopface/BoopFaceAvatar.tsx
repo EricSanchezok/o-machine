@@ -25,7 +25,7 @@ export function isBoopFaceAntennaHit(
   if (rect.width <= 0 || rect.height <= 0) return false;
   const nx = (clientX - rect.left) / rect.width;
   const ny = (clientY - rect.top) / rect.height;
-  return nx >= 0.36 && nx <= 0.64 && ny >= 0.0 && ny <= 0.24;
+  return nx >= 0.42 && nx <= 0.58 && ny >= 0.0 && ny <= 0.15;
 }
 
 /**
@@ -55,6 +55,17 @@ export function BoopFaceAvatar({
   const lastTapNonceRef = useRef<number>(tapNonce);
   const lastDizzyNonceRef = useRef<number>(dizzyNonce);
   const lastReleaseNonceRef = useRef<number>(releaseNonce);
+  const boopChordRef = useRef<{
+    leftDown: boolean;
+    pointerId: number;
+    lastX: number;
+    lastY: number;
+  }>({
+    leftDown: false,
+    pointerId: 1,
+    lastX: 0,
+    lastY: 0,
+  });
   const activeModeRef = useRef<'waiting' | 'typing' | 'sleep' | 'voice' | 'other'>('other');
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
@@ -105,12 +116,89 @@ export function BoopFaceAvatar({
       void el.play('love');
       onInteractRef.current({ kind: 'poke' });
     };
+
+    // Bridge W3C chorded-button `pointermove` transitions (`buttons: 16 <-> 17` when a secondary
+    // macOS mouse/HID button bit is held) into crisp `pointerdown`/`pointerup` events for
+    // `<boop-face>` so `press-squeeze`, `antenna-drag`, and release spring-back never get latched.
+    const chord = boopChordRef.current;
+    const onWindowPointerDown = (ev: PointerEvent) => {
+      if (!ev.isTrusted || ev.button !== 0) return;
+      chord.leftDown = true;
+      chord.pointerId = ev.pointerId;
+      chord.lastX = ev.clientX;
+      chord.lastY = ev.clientY;
+    };
+    const onWindowPointerMove = (ev: PointerEvent) => {
+      if (!ev.isTrusted) return;
+      chord.lastX = ev.clientX;
+      chord.lastY = ev.clientY;
+      const leftNow = (ev.buttons & 1) !== 0;
+      if (!chord.leftDown && leftNow) {
+        const rect = el.getBoundingClientRect();
+        const inside =
+          ev.clientX >= rect.left &&
+          ev.clientX <= rect.right &&
+          ev.clientY >= rect.top &&
+          ev.clientY <= rect.bottom;
+        if (!inside) return;
+        chord.leftDown = true;
+        chord.pointerId = ev.pointerId;
+        el.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            pointerId: ev.pointerId,
+            pointerType: ev.pointerType || 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 1,
+            clientX: ev.clientX,
+            clientY: ev.clientY,
+            bubbles: false,
+          }),
+        );
+      } else if (chord.leftDown && !leftNow) {
+        chord.leftDown = false;
+        try {
+          if (el.hasPointerCapture(chord.pointerId)) {
+            el.releasePointerCapture(chord.pointerId);
+          }
+        } catch {
+          // Ignore if capture was already released.
+        }
+        el.dispatchEvent(
+          new PointerEvent('pointerup', {
+            pointerId: chord.pointerId,
+            pointerType: ev.pointerType || 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 0,
+            clientX: ev.clientX,
+            clientY: ev.clientY,
+            bubbles: true,
+          }),
+        );
+      }
+    };
+    const onWindowPointerEnd = (ev: PointerEvent) => {
+      if (!ev.isTrusted) return;
+      if ((ev.buttons & 1) === 0) {
+        chord.leftDown = false;
+      }
+    };
+
     el.addEventListener('action-state', onActionState);
     el.addEventListener('dblclick', onDblClick);
+    window.addEventListener('pointerdown', onWindowPointerDown, true);
+    window.addEventListener('pointermove', onWindowPointerMove, true);
+    window.addEventListener('pointerup', onWindowPointerEnd, true);
+    window.addEventListener('pointercancel', onWindowPointerEnd, true);
 
     return () => {
       el.removeEventListener('action-state', onActionState);
       el.removeEventListener('dblclick', onDblClick);
+      window.removeEventListener('pointerdown', onWindowPointerDown, true);
+      window.removeEventListener('pointermove', onWindowPointerMove, true);
+      window.removeEventListener('pointerup', onWindowPointerEnd, true);
+      window.removeEventListener('pointercancel', onWindowPointerEnd, true);
       motionQuery.removeEventListener('change', applyMotionPref);
       host.replaceChildren();
       avatarRef.current = null;
@@ -292,6 +380,35 @@ export function BoopFaceAvatar({
     const el = avatarRef.current;
     if (el) void el.play('dizzy');
   }, [dizzyNonce]);
+
+  // When Rust hardware button polling confirms left-button release (`pressActive` -> false),
+  // immediately unlatch `<boop-face>` if WebKit suppressed `pointerup` due to a chorded button bit.
+  useEffect(() => {
+    if (pressActive) return;
+    const chord = boopChordRef.current;
+    const el = avatarRef.current;
+    if (!chord.leftDown || !el) return;
+    chord.leftDown = false;
+    try {
+      if (el.hasPointerCapture(chord.pointerId)) {
+        el.releasePointerCapture(chord.pointerId);
+      }
+    } catch {
+      // Ignore if capture was already released.
+    }
+    el.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: chord.pointerId,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 0,
+        clientX: chord.lastX,
+        clientY: chord.lastY,
+        bubbles: true,
+      }),
+    );
+  }, [pressActive]);
 
   // After a native OS window drag or long hold finishes, wait for BoopFace's ~450ms mochi
   // spring-back ripple to complete, then guarantee any lingering internal gesture lock clears

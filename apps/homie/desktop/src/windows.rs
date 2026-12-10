@@ -310,7 +310,13 @@ pub fn toggle_panel_near_pet(app: &AppHandle) {
         let visible = panel.is_visible().unwrap_or(false);
         let focused = panel.is_focused().unwrap_or(false);
         let was_front = PANEL_WAS_FRONT_BEFORE_PET.swap(false, Ordering::Relaxed);
-        if visible && (focused || was_front) {
+        let action = if visible && (focused || was_front) {
+            "hide"
+        } else {
+            "open"
+        };
+        tracing::debug!(visible, focused, was_front, action, "toggle_panel_near_pet");
+        if action == "hide" {
             let _ = panel.hide();
         } else {
             open_panel_near_pet(app);
