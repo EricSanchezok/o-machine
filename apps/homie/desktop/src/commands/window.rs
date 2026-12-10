@@ -4,11 +4,11 @@
 
 //! IPC commands for Domain 8 (`window`): OS-level Pet & Panel window visibility, docking, and menu.
 
-use o_machine_homie_core::contract::AvatarIntent;
-use tauri::{AppHandle, State};
+use o_machine_homie_core::contract::{AvatarIntent, WindowDragOutcome};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::app::HomieAppState;
-use crate::windows;
+use crate::{drag, windows};
 
 /// Shows and focuses Box 2 (`panel`), anchored smartly beside Box 1 (`pet`).
 #[tauri::command]
@@ -49,4 +49,16 @@ pub fn homie_window_sync_pet_dock(app: AppHandle, state: State<'_, HomieAppState
 #[allow(clippy::needless_pass_by_value)]
 pub fn homie_window_show_pet_menu(app: AppHandle) {
     windows::show_pet_context_menu(&app);
+}
+
+/// Tracks a native 120Hz OS-cursor drag on the calling window until mouse button release.
+#[tauri::command]
+pub async fn homie_window_track_drag(app: AppHandle, window: WebviewWindow) -> WindowDragOutcome {
+    drag::track_window_drag(app, window).await
+}
+
+/// Explicitly stops any active native OS-cursor drag.
+#[tauri::command]
+pub fn homie_window_stop_drag() {
+    drag::cancel_active_drag();
 }

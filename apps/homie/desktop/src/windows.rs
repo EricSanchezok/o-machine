@@ -25,7 +25,7 @@ const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
 const FIRST_RUN_PET_MARGIN_PT: f64 = 28.0;
 const UNDOCK_INSET_PT: f64 = 56.0;
-const DIRECT_FOCUS_HANDOFF_WINDOW: Duration = Duration::from_millis(250);
+const DIRECT_FOCUS_HANDOFF_WINDOW: Duration = Duration::from_millis(400);
 
 static PANEL_WAS_FRONT_BEFORE_PET: AtomicBool = AtomicBool::new(false);
 static PANEL_LAST_BLURRED_AT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -98,7 +98,12 @@ pub fn configure_windows(app: &AppHandle) {
                 api.prevent_close();
                 let _ = panel_handle.hide();
             }
-            WindowEvent::Focused(focused) => record_panel_focus(*focused),
+            WindowEvent::Focused(focused) => {
+                record_panel_focus(*focused);
+                if !focused {
+                    crate::drag::cancel_active_drag();
+                }
+            }
             _ => {}
         });
 
@@ -131,6 +136,9 @@ pub fn configure_windows(app: &AppHandle) {
         pet.on_window_event(|event| {
             if let WindowEvent::Focused(focused) = event {
                 record_pet_focus(*focused);
+                if !focused {
+                    crate::drag::cancel_active_drag();
+                }
             }
         });
         place_pet_cleanly_if_overlapping(app, &pet);

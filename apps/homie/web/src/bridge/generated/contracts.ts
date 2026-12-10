@@ -721,3 +721,21 @@ dnd: boolean | null,
  */
 launchAtLogin: boolean | null, };
 
+export type WindowDragOutcome = { 
+/**
+ * Whether the pointer moved past the drag threshold and repositioned the OS window.
+ */
+moved: boolean, 
+/**
+ * Total logical pointer travel distance in desktop points.
+ */
+movedDist: number, 
+/**
+ * Elapsed press duration in milliseconds.
+ */
+holdMs: number, 
+/**
+ * Whether rapid horizontal oscillations occurred during the drag (triggers dizzy Easter egg).
+ */
+shook: boolean, };
+

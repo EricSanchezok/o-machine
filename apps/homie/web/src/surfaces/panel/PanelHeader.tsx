@@ -19,7 +19,9 @@ export function PanelHeader() {
 
   return (
     <header
-      onPointerDown={beginWindowDrag}
+      onPointerDownCapture={(ev) => {
+        void beginWindowDrag(ev, { preventDefault: true });
+      }}
       className="relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between px-4 select-none active:cursor-grabbing"
     >
       <div className="flex items-center">

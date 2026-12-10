@@ -15,6 +15,7 @@ pub mod extension;
 pub mod ipc;
 pub mod machine;
 pub mod settings;
+pub mod window;
 pub mod workspace;
 
 use std::collections::BTreeMap;
@@ -45,15 +46,16 @@ pub use ipc::{
     CMD_EXTENSION_SNAPSHOT, CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT,
     CMD_MACHINE_REMOVE, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_SETTINGS_PATCH,
     CMD_SETTINGS_SNAPSHOT, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_SHOW_PET_MENU,
-    CMD_WINDOW_SYNC_PET_DOCK, CMD_WINDOW_TOGGLE_PET, CMD_WORKSPACE_CONFIGURE,
-    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_ATTACHMENTS_STAGED,
-    EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED,
-    EVENT_SETTINGS_CHANGED, EVENT_WORKSPACE_CHANGED,
+    CMD_WINDOW_STOP_DRAG, CMD_WINDOW_SYNC_PET_DOCK, CMD_WINDOW_TOGGLE_PET, CMD_WINDOW_TRACK_DRAG,
+    CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED,
+    EVENT_CHAT_ATTACHMENTS_STAGED, EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED,
+    EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_SETTINGS_CHANGED, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
 };
 pub use settings::{SettingsPatchInput, SettingsSnapshot, ThemeMode, WindowPreferences};
+pub use window::WindowDragOutcome;
 pub use workspace::{LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput};
 
 use crate::error::HomieErrorPayload;
@@ -212,6 +214,9 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<WindowPreferences>(&mut out, cfg);
     push_decl::<SettingsSnapshot>(&mut out, cfg);
     push_decl::<SettingsPatchInput>(&mut out, cfg);
+
+    // Domain 8: window
+    push_decl::<WindowDragOutcome>(&mut out, cfg);
 
     out
 }

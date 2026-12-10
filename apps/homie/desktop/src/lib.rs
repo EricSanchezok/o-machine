@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod commands;
+pub mod drag;
 pub mod env;
 pub mod gaze;
 pub mod shortcuts;

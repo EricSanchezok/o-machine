@@ -104,6 +104,10 @@ pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 pub const CMD_WINDOW_SYNC_PET_DOCK: &str = "homie_window_sync_pet_dock";
 /// Open the native OS right-click context menu anchored to Box 1 (`pet`).
 pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
+/// Track a native OS-cursor window drag (and Pet click-vs-hold-vs-drag arbitration) until release.
+pub const CMD_WINDOW_TRACK_DRAG: &str = "homie_window_track_drag";
+/// Explicitly stop any active native OS-cursor window drag.
+pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 
 // ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
@@ -163,6 +167,8 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
     ("WINDOW_SYNC_PET_DOCK", CMD_WINDOW_SYNC_PET_DOCK),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
+    ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
+    ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.

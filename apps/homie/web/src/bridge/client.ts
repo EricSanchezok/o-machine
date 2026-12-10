@@ -24,17 +24,13 @@ import {
   type SendMessageInput,
   type SettingsPatchInput,
   type SettingsSnapshot,
+  type WindowDragOutcome,
   type WorkspaceConfigureInput,
 } from '@/bridge/generated';
 import { DEFAULT_SKIN_ID } from '@/design/skins';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-}
-
-export function isMacOsDesktop(): boolean {
-  if (!isTauriRuntime() || typeof navigator === 'undefined') return false;
-  return navigator.userAgent.toLowerCase().includes('mac');
 }
 
 export function formatBridgeError(err: unknown): string {
@@ -346,6 +342,18 @@ export const homieBridge = {
   async showPetContextMenu(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_SHOW_PET_MENU);
+  },
+
+  async trackWindowDrag(): Promise<WindowDragOutcome> {
+    if (!isTauriRuntime()) {
+      return { moved: false, movedDist: 0, holdMs: 0, shook: false };
+    }
+    return invoke<WindowDragOutcome>(HOMIE_COMMANDS.WINDOW_TRACK_DRAG);
+  },
+
+  async stopWindowDrag(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_STOP_DRAG);
   },
 
   // Native OS plugins (strictly encapsulated in bridge/)

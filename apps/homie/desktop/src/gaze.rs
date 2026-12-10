@@ -116,7 +116,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 next_dock,
                 snapshot.bubble.is_some(),
             );
-            let want_ignore = inside_window && !interactive;
+            let want_ignore = !crate::drag::is_dragging() && inside_window && !interactive;
             if last_ignore_cursor != Some(want_ignore) {
                 if let Err(err) = pet.set_ignore_cursor_events(want_ignore) {
                     tracing::debug!(error = %err, want_ignore, "failed to toggle pet click-through");

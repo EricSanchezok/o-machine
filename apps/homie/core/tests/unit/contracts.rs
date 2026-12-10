@@ -17,7 +17,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 34);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 36);
     assert_eq!(ALL_IPC_EVENTS.len(), 9);
 
     let mut cmd_names = BTreeSet::new();

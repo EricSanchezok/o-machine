@@ -14,11 +14,8 @@ import { beginWindowDrag } from '@/bridge/windowDrag';
 import { IconContext } from '@/design/icons';
 import { PetBubble } from '@/surfaces/pet/PetBubble';
 
-const CLICK_MAX_TRAVEL_PX = 6;
-const CLICK_MAX_HOLD_MS = 280;
-const SHAKE_MIN_VX = 14;
-const SHAKE_WINDOW_MS = 750;
-const SHAKE_FLIPS_TO_DIZZY = 3;
+const CLICK_MAX_HOLD_MS = 320;
+const DOUBLE_CLICK_GUARD_MS = 320;
 
 export function PetSurface() {
   const storeAvatar = useHomieStore((s) => s.avatar);
@@ -29,20 +26,13 @@ export function PetSurface() {
   const subscribe = useHomieStore((s) => s.subscribe);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
   const dismissBubble = useHomieStore((s) => s.dismissBubble);
-  const syncPetDock = useHomieStore((s) => s.syncPetDock);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const lastDownAtRef = useRef<number>(0);
   const [fileDropHover, setFileDropHover] = useState(false);
   const [tapNonce, setTapNonce] = useState(0);
   const [dizzyNonce, setDizzyNonce] = useState(0);
   const [previewOverride, setPreviewOverride] = useState<Partial<AvatarIntent> | null>(null);
-
-  const shakeRef = useRef({
-    lastDir: 0,
-    flips: 0,
-    windowStart: 0,
-    lastDizzyAt: 0,
-  });
 
   useEffect(() => {
     void hydrate();
@@ -187,52 +177,29 @@ export function PetSurface() {
     ? { ...storeAvatar, ...previewOverride }
     : storeAvatar;
 
-  function handlePointerDown(ev: ReactPointerEvent<HTMLDivElement>) {
-    // Let double-click trigger playful love poke and let BoopFace handle native antenna-drag.
-    if (ev.detail >= 2) return;
+  function handlePointerDownCapture(ev: ReactPointerEvent<HTMLDivElement>) {
+    if (ev.button !== 0) return;
+    // Let BoopFace handle native elastic antenna-drag when grabbing the top antenna orb.
     if (isBoopFaceAntennaHit(stageRef.current, ev.clientX, ev.clientY)) return;
 
-    beginWindowDrag(ev, {
-      onDragStart: () => {
-        shakeRef.current.flips = 0;
-        shakeRef.current.lastDir = 0;
-        shakeRef.current.windowStart = performance.now();
-      },
-      onDragMove: (vx) => {
-        if (Math.abs(vx) < SHAKE_MIN_VX) return;
-        const now = performance.now();
-        const tracker = shakeRef.current;
-        if (now - tracker.lastDizzyAt < 2500) return;
+    // Skip window drag on the 2nd press of a double-click so `dblclick` plays heart `love` cleanly.
+    const now = performance.now();
+    const isSecondTap = now - lastDownAtRef.current < DOUBLE_CLICK_GUARD_MS;
+    lastDownAtRef.current = now;
+    if (isSecondTap || ev.detail >= 2) return;
 
-        if (now - tracker.windowStart > SHAKE_WINDOW_MS) {
-          tracker.windowStart = now;
-          tracker.flips = 0;
-          tracker.lastDir = vx > 0 ? 1 : -1;
-          return;
+    const dragPromise = beginWindowDrag(ev);
+    if (!dragPromise) return;
+
+    void dragPromise.then((outcome) => {
+      if (outcome.shook) {
+        setDizzyNonce((n) => n + 1);
+      } else if (!outcome.moved && outcome.holdMs < CLICK_MAX_HOLD_MS) {
+        setTapNonce((n) => n + 1);
+        if (!isTauriRuntime()) {
+          void interactAvatar({ kind: 'click' });
         }
-        const dir = vx > 0 ? 1 : -1;
-        if (tracker.lastDir !== 0 && dir !== tracker.lastDir) {
-          tracker.flips += 1;
-          if (tracker.flips >= SHAKE_FLIPS_TO_DIZZY) {
-            tracker.lastDizzyAt = now;
-            tracker.flips = 0;
-            setDizzyNonce((n) => n + 1);
-          }
-        }
-        tracker.lastDir = dir;
-      },
-      onDragEnd: (movedDist, holdMs) => {
-        if (movedDist < CLICK_MAX_TRAVEL_PX) {
-          // Crisp click wakes/toggles Panel + gives an instant happy tap bounce; longer holds let
-          // BoopFace play its native mochi `press-squeeze` without toggling the panel on release.
-          if (holdMs < CLICK_MAX_HOLD_MS) {
-            setTapNonce((n) => n + 1);
-            void interactAvatar({ kind: 'click' });
-          }
-        } else {
-          void syncPetDock();
-        }
-      },
+      }
     });
   }
 
@@ -253,7 +220,7 @@ export function PetSurface() {
           ref={stageRef}
           role="application"
           aria-label="Homie 桌宠舞台"
-          onPointerDown={handlePointerDown}
+          onPointerDownCapture={handlePointerDownCapture}
           onContextMenu={handleContextMenu}
           className="flex h-full w-full cursor-grab flex-col items-center justify-end overflow-hidden bg-transparent select-none active:cursor-grabbing"
         >

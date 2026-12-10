@@ -1,229 +1,160 @@
-import { LogicalPosition } from '@tauri-apps/api/dpi';
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { PointerEvent as ReactPointerEvent } from 'react';
-import { isMacOsDesktop, isTauriRuntime } from '@/bridge/client';
+import { homieBridge, isTauriRuntime } from '@/bridge/client';
+import type { WindowDragOutcome } from '@/bridge/generated';
 
 const INTERACTIVE_SELECTOR =
   'button, a, input, textarea, select, label, [role="button"], [role="switch"], [data-no-drag="true"]';
 
 const DRAG_ACTIVATION_PX = 5;
+const SHAKE_MIN_VX = 10;
+const SHAKE_WINDOW_MS = 750;
+const SHAKE_FLIPS_TO_DIZZY = 3;
 
-export interface WindowDragCallbacks {
-  onDragStart?: () => void;
-  onDragMove?: (vx: number, vy: number, movedDist: number) => void;
-  onDragEnd?: (movedDist: number, holdMs: number) => void;
+export interface WindowDragOptions {
+  /**
+   * Suppress default pointerdown selection/gesture behavior (enabled for pure drag chrome like
+   * `PanelHeader`; disabled on `PetSurface` so BoopFace's native `press-squeeze` and `dblclick`
+   * continue to work naturally).
+   */
+  preventDefault?: boolean;
 }
 
 /**
- * Initiates smooth, zero-jump window dragging for both `panel` and `pet` surfaces.
+ * Initiates native 120Hz OS-cursor window dragging (and Pet click-vs-hold-vs-drag arbitration)
+ * via Rust (`homie_window_track_drag`).
  *
- * On macOS, `tao 0.38.0`'s `drag_window()` (`data-tauri-drag-region` / `startDragging()`)
- * constructs a synthetic `LeftMouseDown` event with global `NSEvent::mouseLocation()` when
- * `currentEvent()` is `0x15`, teleporting the window left on drag start. Tracking global
- * `screenX`/`screenY` deltas via pointer capture and applying `LogicalPosition` sidesteps
- * that upstream bug completely with zero coordinate drift across Retina/mixed-DPI displays,
- * while also streaming live `(vx, vy)` velocity for fast-shake dizzy detection.
+ * By tracking desktop cursor positions and hardware button release state directly in Rust,
+ * dragging completely sidesteps both `tao 0.38.0`'s macOS `drag_window()` teleport bug and
+ * WebKit `WKWebView` `setPointerCapture` / `PointerEvent.screenX` quirks across both `panel`
+ * and `pet` windows.
+ *
+ * Returns `null` if the pointer event was ignored (non-primary button or interactive child);
+ * otherwise resolves with the completed `WindowDragOutcome` on mouse button release.
  */
 export function beginWindowDrag(
   ev: ReactPointerEvent<HTMLElement>,
-  callbacks?: WindowDragCallbacks,
-): void {
-  if (ev.button !== 0) return;
+  options?: WindowDragOptions,
+): Promise<WindowDragOutcome> | null {
+  if (ev.button !== 0) return null;
 
+  // Match `Element` (not just `HTMLElement`) so clicking an `<svg>` or `<path>` inside a `<button>`
+  // is always recognized as an interactive control and never starts a window drag.
   const target = ev.target;
-  if (target instanceof HTMLElement && target.closest(INTERACTIVE_SELECTOR)) {
-    return;
+  if (target instanceof Element && target.closest(INTERACTIVE_SELECTOR)) {
+    return null;
   }
 
-  const host = ev.currentTarget;
-  const pointerId = ev.pointerId;
-  const originScreenX = ev.screenX;
-  const originScreenY = ev.screenY;
-  const downAt = performance.now();
-
-  if (!isTauriRuntime()) {
-    // Allow lightweight drag-velocity & click-vs-drag testing in browser preview.
-    if (!callbacks) return;
-    let active = true;
-    let started = false;
-    let prevX = originScreenX;
-    let prevY = originScreenY;
-    let movedDist = 0;
-
-    const onMove = (moveEv: PointerEvent) => {
-      if (!active || moveEv.pointerId !== pointerId) return;
-      const vx = moveEv.screenX - prevX;
-      const vy = moveEv.screenY - prevY;
-      movedDist += Math.hypot(vx, vy);
-      prevX = moveEv.screenX;
-      prevY = moveEv.screenY;
-      if (!started && movedDist >= DRAG_ACTIVATION_PX) {
-        started = true;
-        callbacks.onDragStart?.();
-      }
-      if (started) {
-        callbacks.onDragMove?.(vx, vy, movedDist);
-      }
-    };
-
-    const finish = () => {
-      if (!active) return;
-      active = false;
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', finish);
-      window.removeEventListener('pointercancel', finish);
-      callbacks.onDragEnd?.(movedDist, performance.now() - downAt);
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', finish);
-    window.addEventListener('pointercancel', finish);
-    return;
-  }
-
-  // Only suppress native mouse default for pure drag chrome (e.g. Panel header); on Pet surface,
-  // preserving the initial pointerdown lets BoopFace's native press-squeeze and dblclick work
-  // seamlessly until movement crosses `DRAG_ACTIVATION_PX`.
-  if (!callbacks) {
+  if (options?.preventDefault) {
     ev.preventDefault();
   }
 
-  const win = getCurrentWebviewWindow();
-  if (!isMacOsDesktop()) {
-    if (!callbacks) {
-      void win.startDragging();
-      return;
-    }
-    let active = true;
+  if (!isTauriRuntime()) {
+    return trackBrowserPreviewDrag(ev);
+  }
+
+  let finished = false;
+  const stop = () => {
+    if (finished) return;
+    finished = true;
+    detach();
+    void homieBridge.stopWindowDrag();
+  };
+  const onPointerMove = (moveEv: PointerEvent) => {
+    if ((moveEv.buttons & 1) === 0) stop();
+  };
+  const onMouseMove = (moveEv: MouseEvent) => {
+    if ((moveEv.buttons & 1) === 0) stop();
+  };
+  const onKeyDown = (keyEv: KeyboardEvent) => {
+    if (keyEv.key === 'Escape') stop();
+  };
+
+  const detach = () => {
+    window.removeEventListener('pointerup', stop, true);
+    window.removeEventListener('mouseup', stop, true);
+    window.removeEventListener('pointercancel', stop, true);
+    window.removeEventListener('pointermove', onPointerMove, true);
+    window.removeEventListener('mousemove', onMouseMove, true);
+    window.removeEventListener('blur', stop);
+    window.removeEventListener('keydown', onKeyDown, true);
+  };
+
+  // Capture-phase window listeners act as a cross-platform belt-and-suspenders release signal
+  // alongside Rust's native macOS `NSEvent::pressedMouseButtons()` hardware polling.
+  window.addEventListener('pointerup', stop, true);
+  window.addEventListener('mouseup', stop, true);
+  window.addEventListener('pointercancel', stop, true);
+  window.addEventListener('pointermove', onPointerMove, true);
+  window.addEventListener('mousemove', onMouseMove, true);
+  window.addEventListener('blur', stop);
+  window.addEventListener('keydown', onKeyDown, true);
+
+  return homieBridge.trackWindowDrag().finally(() => {
+    finished = true;
+    detach();
+  });
+}
+
+function trackBrowserPreviewDrag(ev: ReactPointerEvent<HTMLElement>): Promise<WindowDragOutcome> {
+  const originX = ev.clientX;
+  const originY = ev.clientY;
+  const downAt = performance.now();
+
+  return new Promise<WindowDragOutcome>((resolve) => {
+    let prevX = originX;
+    let prevY = originY;
     let movedDist = 0;
-    let nativeStarted = false;
+    let moved = false;
+    let lastDir = 0;
+    let flips = 0;
+    let windowStart = downAt;
+    let shook = false;
 
     const onMove = (moveEv: PointerEvent) => {
-      if (!active || moveEv.pointerId !== pointerId) return;
-      movedDist = Math.hypot(moveEv.screenX - originScreenX, moveEv.screenY - originScreenY);
-      if (!nativeStarted && movedDist >= DRAG_ACTIVATION_PX) {
-        nativeStarted = true;
-        callbacks.onDragStart?.();
-        void win.startDragging();
+      const vx = moveEv.clientX - prevX;
+      const vy = moveEv.clientY - prevY;
+      prevX = moveEv.clientX;
+      prevY = moveEv.clientY;
+      movedDist += Math.hypot(vx, vy);
+      if (
+        !moved &&
+        Math.hypot(moveEv.clientX - originX, moveEv.clientY - originY) >= DRAG_ACTIVATION_PX
+      ) {
+        moved = true;
+      }
+      if (moved && !shook && Math.abs(vx) >= SHAKE_MIN_VX) {
+        const now = performance.now();
+        const dir = vx > 0 ? 1 : -1;
+        if (now - windowStart > SHAKE_WINDOW_MS) {
+          windowStart = now;
+          flips = 0;
+          lastDir = dir;
+        } else if (lastDir !== 0 && dir !== lastDir) {
+          flips += 1;
+          if (flips >= SHAKE_FLIPS_TO_DIZZY) shook = true;
+          lastDir = dir;
+        } else {
+          lastDir = dir;
+        }
       }
     };
 
     const finish = () => {
-      if (!active) return;
-      active = false;
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', finish);
-      window.removeEventListener('pointercancel', finish);
-      callbacks.onDragEnd?.(movedDist, performance.now() - downAt);
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('mouseup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      resolve({
+        moved,
+        movedDist,
+        holdMs: Math.round(performance.now() - downAt),
+        shook,
+      });
     };
 
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', finish);
-    window.addEventListener('pointercancel', finish);
-    return;
-  }
-
-  let active = true;
-  let ready = false;
-  let started = false;
-  let captured = false;
-  let originWinX = 0;
-  let originWinY = 0;
-  let prevScreenX = originScreenX;
-  let prevScreenY = originScreenY;
-  let latestScreenX = originScreenX;
-  let latestScreenY = originScreenY;
-  let movedDist = 0;
-  let lastSentX = Number.NaN;
-  let lastSentY = Number.NaN;
-  let inFlight = false;
-  let dirty = false;
-
-  const flush = () => {
-    if (!active || !ready || !started || inFlight) return;
-    const nextX = Math.round(originWinX + (latestScreenX - originScreenX));
-    const nextY = Math.round(originWinY + (latestScreenY - originScreenY));
-    if (nextX === lastSentX && nextY === lastSentY) return;
-    inFlight = true;
-    dirty = false;
-    lastSentX = nextX;
-    lastSentY = nextY;
-    void win.setPosition(new LogicalPosition(nextX, nextY)).finally(() => {
-      inFlight = false;
-      if (dirty && active) flush();
-    });
-  };
-
-  const cleanup = () => {
-    if (!active) return;
-    active = false;
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', cleanup);
-    window.removeEventListener('pointercancel', cleanup);
-    if (captured) {
-      host.removeEventListener('lostpointercapture', cleanup);
-      try {
-        if (host.hasPointerCapture(pointerId)) {
-          host.releasePointerCapture(pointerId);
-        }
-      } catch {
-        // Already released.
-      }
-    }
-    callbacks?.onDragEnd?.(movedDist, performance.now() - downAt);
-  };
-
-  const acquireCapture = () => {
-    if (captured) return;
-    try {
-      host.setPointerCapture(pointerId);
-      captured = true;
-      host.addEventListener('lostpointercapture', cleanup);
-    } catch {
-      // Non-fatal if pointer capture is rejected by the element.
-    }
-  };
-
-  if (!callbacks) {
-    acquireCapture();
-  }
-
-  const onMove = (moveEv: PointerEvent) => {
-    if (!active || moveEv.pointerId !== pointerId) return;
-    const vx = moveEv.screenX - prevScreenX;
-    const vy = moveEv.screenY - prevScreenY;
-    prevScreenX = moveEv.screenX;
-    prevScreenY = moveEv.screenY;
-    latestScreenX = moveEv.screenX;
-    latestScreenY = moveEv.screenY;
-    movedDist += Math.hypot(vx, vy);
-
-    if (!started && movedDist >= DRAG_ACTIVATION_PX) {
-      started = true;
-      acquireCapture();
-      callbacks?.onDragStart?.();
-    }
-    if (started) {
-      callbacks?.onDragMove?.(vx, vy, movedDist);
-      dirty = true;
-      flush();
-    }
-  };
-
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', cleanup);
-  window.addEventListener('pointercancel', cleanup);
-
-  void Promise.all([win.outerPosition(), win.scaleFactor()])
-    .then(([pos, scale]) => {
-      if (!active) return;
-      const safeScale = scale > 0 ? scale : 1;
-      originWinX = pos.x / safeScale;
-      originWinY = pos.y / safeScale;
-      ready = true;
-      if (dirty) flush();
-    })
-    .catch(() => {
-      // Leave click release intact even if outerPosition could not be queried.
-    });
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('mouseup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+  });
 }
