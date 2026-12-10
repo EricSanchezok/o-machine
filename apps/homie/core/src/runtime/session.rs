@@ -551,22 +551,7 @@ fn handle_live_signal(
             }
         }
         Signal::RuntimeChanged { kind } => {
-            if matches!(
-                kind,
-                RuntimeChangeKind::Extensions
-                    | RuntimeChangeKind::ControlNamespaces
-                    | RuntimeChangeKind::Signals
-                    | RuntimeChangeKind::Config
-            ) {
-                let s = Arc::clone(shared);
-                let c = client.clone();
-                let tok = cancel.clone();
-                tokio::spawn(async move {
-                    let _ = tok
-                        .run_until_cancelled(refresh_extensions_catalog(&s, &c, generation))
-                        .await;
-                });
-            }
+            handle_runtime_changed(shared, client, cancel, generation, kind);
         }
         Signal::TokenRevoked {
             source_id: revoked_src,
@@ -599,6 +584,41 @@ fn handle_live_signal(
         | Signal::UsageRecorded { .. }
         | Signal::SkillsChanged { .. }
         | Signal::Stream { .. } => {}
+    }
+}
+
+fn handle_runtime_changed(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    cancel: &CancelToken,
+    generation: u64,
+    kind: RuntimeChangeKind,
+) {
+    if matches!(
+        kind,
+        RuntimeChangeKind::Extensions
+            | RuntimeChangeKind::ControlNamespaces
+            | RuntimeChangeKind::Signals
+            | RuntimeChangeKind::Config
+    ) {
+        let s = Arc::clone(shared);
+        let c = client.clone();
+        let tok = cancel.clone();
+        tokio::spawn(async move {
+            let _ = tok
+                .run_until_cancelled(refresh_extensions_catalog(&s, &c, generation))
+                .await;
+        });
+    }
+    if matches!(kind, RuntimeChangeKind::Oracle | RuntimeChangeKind::Config) {
+        let s = Arc::clone(shared);
+        let c = client.clone();
+        let tok = cancel.clone();
+        tokio::spawn(async move {
+            let _ = tok
+                .run_until_cancelled(refresh_oracle_snapshot(&s, &c, generation))
+                .await;
+        });
     }
 }
 
@@ -732,6 +752,23 @@ pub(crate) async fn refresh_bots_roster(
 
 /// Refreshes `ext.list`, `control.list(Extensions)`, and `signal.list` concurrently and broadcasts
 /// an updated [`crate::contract::ExtensionsSnapshot`].
+async fn refresh_oracle_snapshot(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    generation: u64,
+) {
+    match crate::runtime::oracle::fetch_oracle_snapshot(client).await {
+        Ok(snapshot) => {
+            if shared.is_current_session(generation) {
+                shared.emit(HomieEvent::OracleChanged(snapshot));
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "oracle refresh skipped after runtime change signal");
+        }
+    }
+}
+
 pub(crate) async fn refresh_extensions_catalog(
     shared: &Arc<SharedRuntime>,
     client: &OMachineClient,

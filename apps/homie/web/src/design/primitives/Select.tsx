@@ -54,7 +54,7 @@ export function Select<T extends string = string>({
       </BaseSelect.Trigger>
 
       <BaseSelect.Portal>
-        <BaseSelect.Positioner sideOffset={6} align="start" className="z-50">
+        <BaseSelect.Positioner sideOffset={6} align="start" className="z-60">
           <BaseSelect.Popup className="homie-tactile min-w-[168px] max-w-[280px] rounded-md p-1 outline-none">
             <BaseSelect.List className="homie-scroll max-h-60 space-y-0.5 overflow-y-auto">
               {options.map((opt) => (

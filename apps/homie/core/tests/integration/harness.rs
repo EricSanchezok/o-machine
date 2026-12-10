@@ -78,18 +78,36 @@ impl ScriptedOracle {
 #[async_trait]
 impl Oracle for ScriptedOracle {
     fn model(&self, id: &str) -> Option<ModelSpec> {
-        self.models().into_iter().find(|m| m.id == id)
+        let lookup = match id {
+            "default" => "foreground",
+            other => other.split_once('/').map_or(other, |(_, m)| m),
+        };
+        self.models().into_iter().find(|m| m.id == lookup)
     }
 
     fn models(&self) -> Vec<ModelSpec> {
-        vec![ModelSpec {
-            id: "foreground".to_owned(),
-            vendor: "test-vendor".to_owned(),
-            supported_mimes: vec!["text/*".to_owned(), "image/*".to_owned()],
-            max_context_tokens: 128_000,
-            max_output_tokens: 4_096,
-            supports_reasoning: None,
-        }]
+        vec![
+            ModelSpec {
+                id: "foreground".to_owned(),
+                vendor: "test-vendor".to_owned(),
+                supported_mimes: vec!["text/*".to_owned(), "image/*".to_owned()],
+                max_context_tokens: 128_000,
+                max_output_tokens: 4_096,
+                supports_reasoning: Some(true),
+            },
+            ModelSpec {
+                id: "fast".to_owned(),
+                vendor: "test-vendor".to_owned(),
+                supported_mimes: vec!["text/*".to_owned()],
+                max_context_tokens: 64_000,
+                max_output_tokens: 4_096,
+                supports_reasoning: Some(false),
+            },
+        ]
+    }
+
+    fn route_aliases(&self) -> Vec<String> {
+        vec!["default".to_owned()]
     }
 
     async fn infer(

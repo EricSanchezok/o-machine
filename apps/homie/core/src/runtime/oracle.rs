@@ -9,15 +9,20 @@ use std::collections::BTreeMap;
 
 use proto::identity::FieldPatch;
 use proto::oracle::{
-    CatalogModelSummary, CatalogProviderSummary, DraftProviderProbe, OracleProbeRequest,
-    ProbeReport, ProviderOrigin, ProviderPutRequest, ProviderSummary, RoutePutRequest,
-    RouteSummary, RouteTarget, WireProtocol,
+    CatalogModelSummary, CatalogProviderSummary, DraftProviderProbe, ModelSpec, OracleProbeRequest,
+    ProbeReport, ProviderOrigin, ProviderPutRequest, ProviderSummary, ReasoningEffort,
+    RoutePutRequest, RouteSummary, RouteTarget, WireProtocol,
 };
+use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView};
+use sdk::OMachineClient;
 
 use crate::contract::{
-    OracleCatalogModel, OracleCatalogProvider, OracleCatalogQueryInput, OracleCatalogSnapshot,
-    OracleOrigin, OracleProbeInput, OracleProbeReport, OracleProviderItem, OracleProviderPutInput,
-    OracleRouteItem, OracleRoutePutInput, OracleRouteTarget, OracleSnapshot, OracleWireProtocol,
+    HomieEvent, OracleAvailableModel, OracleCatalogModel, OracleCatalogProvider,
+    OracleCatalogQueryInput, OracleCatalogSnapshot, OracleDefaultsPatchInput,
+    OracleEffortOverridePatch, OracleModelDefaults, OracleModelOverridePatch, OracleOrigin,
+    OracleProbeInput, OracleProbeReport, OracleProviderItem, OracleProviderPutInput,
+    OracleReasoningEffort, OracleRouteItem, OracleRoutePutInput, OracleRouteTarget, OracleSnapshot,
+    OracleWireProtocol,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -45,6 +50,48 @@ const fn from_proto_origin(origin: ProviderOrigin) -> OracleOrigin {
         ProviderOrigin::Env => OracleOrigin::Env,
         ProviderOrigin::Config => OracleOrigin::Config,
         ProviderOrigin::Managed => OracleOrigin::Managed,
+    }
+}
+
+const fn to_proto_reasoning_effort(effort: OracleReasoningEffort) -> ReasoningEffort {
+    match effort {
+        OracleReasoningEffort::Off => ReasoningEffort::Off,
+        OracleReasoningEffort::Low => ReasoningEffort::Low,
+        OracleReasoningEffort::Medium => ReasoningEffort::Medium,
+        OracleReasoningEffort::High => ReasoningEffort::High,
+        OracleReasoningEffort::Max => ReasoningEffort::Max,
+    }
+}
+
+const fn from_proto_reasoning_effort(effort: ReasoningEffort) -> OracleReasoningEffort {
+    match effort {
+        ReasoningEffort::Off => OracleReasoningEffort::Off,
+        ReasoningEffort::Low => OracleReasoningEffort::Low,
+        ReasoningEffort::Medium => OracleReasoningEffort::Medium,
+        ReasoningEffort::High => OracleReasoningEffort::High,
+        ReasoningEffort::Max => OracleReasoningEffort::Max,
+    }
+}
+
+fn map_defaults(cfg: RuntimeConfigView) -> OracleModelDefaults {
+    OracleModelDefaults {
+        default_model: cfg.default_model,
+        default_reasoning_effort: cfg
+            .default_reasoning_effort
+            .map(from_proto_reasoning_effort),
+        bot_model: cfg.bot_model,
+        bot_reasoning_effort: cfg.bot_reasoning_effort.map(from_proto_reasoning_effort),
+        utility_model: cfg.utility_model,
+    }
+}
+
+fn map_available_model(spec: ModelSpec) -> OracleAvailableModel {
+    OracleAvailableModel {
+        provider: spec.vendor,
+        model: spec.id,
+        max_context_tokens: u64::try_from(spec.max_context_tokens).unwrap_or(u64::MAX),
+        max_output_tokens: u64::try_from(spec.max_output_tokens).unwrap_or(u64::MAX),
+        supports_reasoning: spec.supports_reasoning,
     }
 }
 
@@ -112,15 +159,115 @@ fn map_probe_report(report: ProbeReport) -> OracleProbeReport {
     }
 }
 
+pub(crate) async fn fetch_oracle_snapshot(client: &OMachineClient) -> Result<OracleSnapshot> {
+    let oracle = client.oracle();
+    let config = client.config();
+    let runtime = client.runtime();
+    let (providers_res, routes_res, config_res, models_res) = tokio::join!(
+        oracle.providers(),
+        oracle.routes(),
+        config.get(),
+        runtime.models(),
+    );
+    let providers = providers_res?.into_iter().map(map_provider).collect();
+    let routes = routes_res?.into_iter().map(map_route).collect();
+    let defaults = map_defaults(config_res?);
+    let models = models_res?
+        .models
+        .into_iter()
+        .map(map_available_model)
+        .collect();
+    Ok(OracleSnapshot {
+        defaults,
+        providers,
+        routes,
+        models,
+    })
+}
+
+fn parse_optional_model(
+    patch: &OracleModelOverridePatch,
+    field: &str,
+) -> Result<FieldPatch<String>> {
+    match patch {
+        OracleModelOverridePatch::Unchanged => Ok(FieldPatch::Unchanged),
+        OracleModelOverridePatch::Clear => Ok(FieldPatch::Clear),
+        OracleModelOverridePatch::Set(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(HomieError::InvalidArgument(format!(
+                    "{field} must not be empty"
+                )));
+            }
+            Ok(FieldPatch::Set(trimmed.to_owned()))
+        }
+    }
+}
+
+const fn parse_optional_effort(patch: &OracleEffortOverridePatch) -> FieldPatch<ReasoningEffort> {
+    match patch {
+        OracleEffortOverridePatch::Unchanged => FieldPatch::Unchanged,
+        OracleEffortOverridePatch::Clear => FieldPatch::Clear,
+        OracleEffortOverridePatch::Set(effort) => {
+            FieldPatch::Set(to_proto_reasoning_effort(*effort))
+        }
+    }
+}
+
 impl HomieRuntime {
-    /// Fetches all configured LLM providers and logical failover routes concurrently.
+    /// Fetches default model slots, configured LLM providers, failover routes, and exposed models.
     pub async fn oracle_snapshot(&self) -> Result<OracleSnapshot> {
         let session = self.active_session()?;
-        let oracle = session.client.oracle();
-        let (providers_res, routes_res) = tokio::join!(oracle.providers(), oracle.routes());
-        let providers = providers_res?.into_iter().map(map_provider).collect();
-        let routes = routes_res?.into_iter().map(map_route).collect();
-        Ok(OracleSnapshot { providers, routes })
+        fetch_oracle_snapshot(&session.client).await
+    }
+
+    /// Hot-patches kernel default model slots and reasoning effort (`config.patch`).
+    pub async fn oracle_patch_defaults(
+        &self,
+        input: &OracleDefaultsPatchInput,
+    ) -> Result<OracleSnapshot> {
+        let session = self.active_session()?;
+        let default_model = match input.default_model.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(HomieError::InvalidArgument(
+                        "default_model must not be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let default_reasoning_effort = parse_optional_effort(&input.default_reasoning_effort);
+        let bot_model = parse_optional_model(&input.bot_model, "bot_model")?;
+        let bot_reasoning_effort = parse_optional_effort(&input.bot_reasoning_effort);
+        let utility_model = parse_optional_model(&input.utility_model, "utility_model")?;
+
+        if default_model.is_none()
+            && default_reasoning_effort.is_unchanged()
+            && bot_model.is_unchanged()
+            && bot_reasoning_effort.is_unchanged()
+            && utility_model.is_unchanged()
+        {
+            return Err(HomieError::InvalidArgument(
+                "oracle_patch_defaults requires at least one change".to_owned(),
+            ));
+        }
+
+        let patch = RuntimeConfigPatch {
+            default_model,
+            default_reasoning_effort,
+            bot_model,
+            bot_reasoning_effort,
+            utility_model,
+            ..RuntimeConfigPatch::default()
+        };
+        let _ = session.client.config().patch(&patch).await?;
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
     }
 
     /// Creates or hot-updates an LLM provider and encrypted vault credentials (`oracle.provider.put`).
@@ -166,7 +313,10 @@ impl HomieRuntime {
             enabled: input.enabled,
         };
         let _ = session.client.oracle().put_provider(&req).await?;
-        self.oracle_snapshot().await
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
     }
 
     /// Deletes a managed provider or tombstones a bootstrap provider (`oracle.provider.delete`).
@@ -179,7 +329,10 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().delete_provider(trimmed).await?;
-        self.oracle_snapshot().await
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
     }
 
     /// Clears runtime overlays/tombstones for a provider (`oracle.provider.reset`).
@@ -192,7 +345,10 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().reset_provider(trimmed).await?;
-        self.oracle_snapshot().await
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
     }
 
     /// Creates or updates a logical failover route alias (`oracle.route.put`).
@@ -227,7 +383,10 @@ impl HomieRuntime {
             targets,
         };
         let _ = session.client.oracle().put_route(&req).await?;
-        self.oracle_snapshot().await
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
     }
 
     /// Deletes or tombstones a logical failover route alias (`oracle.route.delete`).
@@ -240,7 +399,26 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().delete_route(trimmed).await?;
-        self.oracle_snapshot().await
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
+    }
+
+    /// Clears runtime overlays/tombstones for a failover route (`oracle.route.reset`).
+    pub async fn oracle_reset_route(&self, alias: &str) -> Result<OracleSnapshot> {
+        let session = self.active_session()?;
+        let trimmed = alias.trim();
+        if trimmed.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "route alias must not be empty".to_owned(),
+            ));
+        }
+        let _ = session.client.oracle().reset_route(trimmed).await?;
+        let snapshot = fetch_oracle_snapshot(&session.client).await?;
+        self.shared
+            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        Ok(snapshot)
     }
 
     /// Searches known vendors and optional vendor models in the live `models.dev` catalog.

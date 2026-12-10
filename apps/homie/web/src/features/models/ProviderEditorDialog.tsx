@@ -8,26 +8,16 @@ import type {
   OracleSnapshot,
   OracleWireProtocol,
 } from '@/bridge/generated';
-import { CheckCircleIcon, KeyIcon } from '@/design/icons';
-import {
-  Badge,
-  Button,
-  Dialog,
-  Input,
-  Select,
-  type SelectOption,
-  Switch,
-} from '@/design/primitives';
+import { cn } from '@/design/cn';
+import { KeyIcon, SearchIcon, UrgentIcon } from '@/design/icons';
+import { Button, Dialog, Input, Select, type SelectOption, Switch } from '@/design/primitives';
+import { ModelIdField } from '@/features/models/ModelIdField';
 
 const PROTOCOL_OPTIONS: readonly SelectOption<OracleWireProtocol>[] = [
-  {
-    value: 'open_ai_chat',
-    label: 'OpenAI Chat Completions',
-    description: 'OpenAI / DeepSeek / Qwen / Ollama',
-  },
-  { value: 'open_ai_responses', label: 'OpenAI Responses API', description: 'OpenAI 原生推理接口' },
-  { value: 'anthropic', label: 'Anthropic Messages', description: 'Claude 原生消息接口' },
-  { value: 'gemini', label: 'Google Gemini', description: 'Gemini 流式接口' },
+  { value: 'open_ai_chat', label: 'OpenAI Chat' },
+  { value: 'open_ai_responses', label: 'OpenAI Responses' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'gemini', label: 'Gemini' },
 ];
 
 interface ProviderFormValues {
@@ -35,27 +25,32 @@ interface ProviderFormValues {
   protocol: OracleWireProtocol;
   baseUrl: string;
   apiKey: string;
+  clearApiKey: boolean;
   probeModel: string;
   enabled: boolean;
+  setAsDefault: boolean;
 }
 
 export interface ProviderEditorDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: OracleProviderItem | null;
+  offerSetAsDefault: boolean;
   onSaved: (snapshot: OracleSnapshot) => void;
 }
 
 /**
- * Schema-backed `react-hook-form` dialog for creating/editing an OMS LLM provider with
- * live `models.dev` catalog presets and draft connectivity probing.
+ * Minimal schema-backed dialog for adding/editing an OMS LLM provider with full searchable
+ * `models.dev` presets, catalog-assisted probe model picker, and optional one-click default binding.
  */
 export function ProviderEditorDialog({
   open,
   onOpenChange,
   editing,
+  offerSetAsDefault,
   onSaved,
 }: ProviderEditorDialogProps) {
+  const [presetQuery, setPresetQuery] = useState('');
   const [catalogPresets, setCatalogPresets] = useState<OracleCatalogProvider[]>([]);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -66,28 +61,49 @@ export function ProviderEditorDialog({
       protocol: 'open_ai_chat',
       baseUrl: '',
       apiKey: '',
+      clearApiKey: false,
       probeModel: '',
       enabled: true,
+      setAsDefault: false,
     },
   });
 
   useEffect(() => {
     if (!open) return;
+    setPresetQuery('');
     form.reset({
       id: editing?.id ?? '',
       protocol: editing?.protocol ?? 'open_ai_chat',
       baseUrl: editing?.baseUrl ?? '',
       apiKey: '',
+      clearApiKey: false,
       probeModel: '',
       enabled: editing?.enabled ?? true,
+      setAsDefault: !editing && offerSetAsDefault,
     });
-    if (!editing) {
-      void homieBridge
-        .queryOracleCatalog({ query: null, providerId: null })
-        .then((res) => setCatalogPresets(res.providers.slice(0, 8)))
-        .catch(() => setCatalogPresets([]));
-    }
-  }, [editing, form, open]);
+  }, [editing, form, offerSetAsDefault, open]);
+
+  useEffect(() => {
+    if (!open || editing) return;
+    let cancelled = false;
+    const handle = setTimeout(
+      () => {
+        void homieBridge
+          .queryOracleCatalog({ query: presetQuery.trim() || null, providerId: null })
+          .then((res) => {
+            if (!cancelled) setCatalogPresets(res.providers.slice(0, 12));
+          })
+          .catch(() => {
+            if (!cancelled) setCatalogPresets([]);
+          });
+      },
+      presetQuery.trim() ? 140 : 0,
+    );
+    return () => {
+      cancelled = true;
+      clearTimeout(handle);
+    };
+  }, [editing, open, presetQuery]);
 
   function applyPreset(preset: OracleCatalogProvider) {
     form.setValue('id', preset.id, { shouldDirty: true });
@@ -98,7 +114,7 @@ export function ProviderEditorDialog({
   async function handleProbeDraft() {
     const values = form.getValues();
     if (!values.baseUrl.trim() || !values.probeModel.trim()) {
-      toast.error('请先填写 Base URL 和测试模型 ID');
+      toast.error('请填写 Base URL 和模型 ID');
       return;
     }
     setProbing(true);
@@ -108,9 +124,9 @@ export function ProviderEditorDialog({
         draftProtocol: values.protocol,
         draftBaseUrl: values.baseUrl.trim(),
         draftApiKey: values.apiKey.trim() || null,
-        reuseSecretsFromProvider: editing?.id ?? null,
+        reuseSecretsFromProvider: values.clearApiKey ? null : (editing?.id ?? null),
       });
-      toast.success(`连通成功 · ${report.model} (${report.ttftMs ?? report.latencyMs}ms)`);
+      toast.success(`${report.model} · ${report.ttftMs ?? report.latencyMs}ms`);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -119,18 +135,40 @@ export function ProviderEditorDialog({
   }
 
   const handleSubmit = form.handleSubmit(async (values) => {
+    const providerId = values.id.trim();
+    const baseUrl = values.baseUrl.trim();
+    if (!providerId || !baseUrl) {
+      toast.error('请填写标识与 Base URL');
+      return;
+    }
     setSaving(true);
     try {
-      const updated = await homieBridge.putOracleProvider({
-        id: values.id.trim(),
+      let updated = await homieBridge.putOracleProvider({
+        id: providerId,
         protocol: values.protocol,
-        baseUrl: values.baseUrl.trim(),
-        apiKey: values.apiKey.trim() || null,
-        clearApiKey: false,
+        baseUrl,
+        apiKey: values.clearApiKey ? null : values.apiKey.trim() || null,
+        clearApiKey: values.clearApiKey,
         enabled: values.enabled,
       });
+
+      const probeModel = values.probeModel.trim();
+      if (!editing && values.setAsDefault && probeModel) {
+        try {
+          updated = await homieBridge.patchOracleDefaults({
+            defaultModel: `${providerId}/${probeModel}`,
+            defaultReasoningEffort: { action: 'unchanged' },
+            botModel: { action: 'unchanged' },
+            botReasoningEffort: { action: 'unchanged' },
+            utilityModel: { action: 'unchanged' },
+          });
+        } catch (err) {
+          toast.error(formatBridgeError(err));
+        }
+      }
+
       onSaved(updated);
-      toast.success(editing ? `已更新 ${values.id}` : `已添加 ${values.id}`);
+      toast.success(editing ? `已更新 ${providerId}` : `已添加 ${providerId}`);
       onOpenChange(false);
     } catch (err) {
       toast.error(formatBridgeError(err));
@@ -139,15 +177,18 @@ export function ProviderEditorDialog({
     }
   });
 
+  const idVal = form.watch('id');
   const protocolVal = form.watch('protocol');
   const enabledVal = form.watch('enabled');
+  const clearApiKeyVal = form.watch('clearApiKey');
+  const probeModelVal = form.watch('probeModel');
+  const setAsDefaultVal = form.watch('setAsDefault');
 
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={editing ? `编辑供应商 · ${editing.id}` : '添加模型供应商'}
-      description="密钥通过 OMS 加密保险库保存，客户端永不明文回显"
+      title={editing ? `编辑 · ${editing.id}` : '添加供应商'}
       footer={
         <>
           <Button
@@ -156,54 +197,69 @@ export function ProviderEditorDialog({
             disabled={probing || saving}
             onClick={() => void handleProbeDraft()}
           >
-            <CheckCircleIcon className="h-3.5 w-3.5" />
-            <span>{probing ? '探测中…' : '测试连通'}</span>
+            <UrgentIcon className="h-3.5 w-3.5" />
+            <span>{probing ? '测速中…' : '测速'}</span>
           </Button>
           <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSubmit()}>
-            <span>{saving ? '保存中…' : '保存供应商'}</span>
+            <span>{saving ? '保存中…' : '保存'}</span>
           </Button>
         </>
       }
     >
-      <form onSubmit={(ev) => void handleSubmit(ev)} className="space-y-4">
-        {!editing && catalogPresets.length > 0 ? (
-          <div className="space-y-1.5">
-            <span className="text-2xs font-medium text-muted">从 models.dev 目录快速填充</span>
-            <div className="flex flex-wrap gap-1.5">
-              {catalogPresets.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => applyPreset(preset)}
-                  className="cursor-pointer rounded-pill bg-wash px-2.5 py-1 text-2xs font-medium text-secondary transition-colors hover:bg-wash-hover hover:text-primary"
-                >
-                  {preset.name}
-                </button>
-              ))}
+      <form onSubmit={(ev) => void handleSubmit(ev)} className="space-y-3.5">
+        {!editing ? (
+          <div className="space-y-2">
+            <div className="relative">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+              <Input
+                value={presetQuery}
+                onChange={(ev) => setPresetQuery(ev.target.value)}
+                placeholder="搜索供应商预设"
+                className="h-8 pl-8 text-xs"
+              />
             </div>
+            {catalogPresets.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {catalogPresets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => applyPreset(preset)}
+                    className={cn(
+                      'cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors outline-none',
+                      idVal === preset.id
+                        ? 'bg-accent text-on-accent'
+                        : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
+                    )}
+                  >
+                    {preset.name}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1">
             <label htmlFor="provider-id" className="text-2xs font-medium text-muted">
-              供应商标识
+              标识
             </label>
             <Input
               id="provider-id"
               disabled={Boolean(editing)}
-              placeholder="openai / deepseek / local"
+              placeholder="deepseek / openai"
               className="h-8 font-mono text-xs"
               {...form.register('id', { required: true })}
             />
           </div>
           <div className="space-y-1">
-            <span className="block text-2xs font-medium text-muted">协议类型</span>
+            <span className="block text-2xs font-medium text-muted">协议</span>
             <Select
               value={protocolVal}
               onValueChange={(next) => form.setValue('protocol', next)}
               options={PROTOCOL_OPTIONS}
-              ariaLabel="协议类型"
+              ariaLabel="协议"
               className="w-full"
             />
           </div>
@@ -211,7 +267,7 @@ export function ProviderEditorDialog({
 
         <div className="space-y-1">
           <label htmlFor="provider-base-url" className="text-2xs font-medium text-muted">
-            API Base URL
+            Base URL
           </label>
           <Input
             id="provider-base-url"
@@ -230,13 +286,31 @@ export function ProviderEditorDialog({
               <KeyIcon className="h-3 w-3" />
               <span>API Key</span>
             </label>
-            {editing?.hasApiKey ? <Badge tone="ok">保险库已配置</Badge> : null}
+            {editing?.hasApiKey ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !clearApiKeyVal;
+                  form.setValue('clearApiKey', next);
+                  if (next) form.setValue('apiKey', '');
+                }}
+                className={cn(
+                  'cursor-pointer text-2xs transition-colors outline-none',
+                  clearApiKeyVal ? 'text-err' : 'text-muted hover:text-primary',
+                )}
+              >
+                {clearApiKeyVal ? '取消清除' : '清除密钥'}
+              </button>
+            ) : null}
           </div>
           <Input
             id="provider-api-key"
             type="password"
             autoComplete="off"
-            placeholder={editing?.hasApiKey ? '留空则保持现有密钥不变' : 'sk-...'}
+            disabled={clearApiKeyVal}
+            placeholder={
+              clearApiKeyVal ? '保存时将清除密钥' : editing?.hasApiKey ? '留空保持不变' : 'sk-...'
+            }
             className="h-8 font-mono text-xs"
             {...form.register('apiKey')}
           />
@@ -244,27 +318,38 @@ export function ProviderEditorDialog({
 
         <div className="space-y-1">
           <label htmlFor="provider-probe-model" className="text-2xs font-medium text-muted">
-            连通性测试模型（可选，仅用于「测试连通」）
+            模型（测速{!editing && offerSetAsDefault ? ' / 设为主脑' : ''}）
           </label>
-          <Input
+          <ModelIdField
             id="provider-probe-model"
-            placeholder="例如 gpt-4o-mini / claude-sonnet-4-5"
-            className="h-8 font-mono text-xs"
-            {...form.register('probeModel')}
+            providerId={idVal}
+            value={probeModelVal}
+            onChange={(next) => form.setValue('probeModel', next, { shouldDirty: true })}
+            placeholder="选择或输入模型 ID"
           />
         </div>
 
-        <div className="flex items-center justify-between rounded-md bg-wash px-3.5 py-2.5">
-          <div>
-            <p className="text-xs font-medium text-primary">启用此供应商</p>
-            <p className="text-2xs text-muted">关闭后将从 Oracle 路由表中暂时移除</p>
+        {!editing && offerSetAsDefault && probeModelVal.trim().length > 0 ? (
+          <div className="flex items-center justify-between rounded-md bg-wash px-3.5 py-2">
+            <span className="text-xs font-medium text-primary">设为主脑</span>
+            <Switch
+              label="设为主脑"
+              checked={setAsDefaultVal}
+              onCheckedChange={(checked) => form.setValue('setAsDefault', checked)}
+            />
           </div>
-          <Switch
-            label="启用供应商"
-            checked={enabledVal}
-            onCheckedChange={(checked) => form.setValue('enabled', checked)}
-          />
-        </div>
+        ) : null}
+
+        {editing ? (
+          <div className="flex items-center justify-between rounded-md bg-wash px-3.5 py-2">
+            <span className="text-xs font-medium text-primary">启用</span>
+            <Switch
+              label="启用供应商"
+              checked={enabledVal}
+              onCheckedChange={(checked) => form.setValue('enabled', checked)}
+            />
+          </div>
+        ) : null}
       </form>
     </Dialog>
   );

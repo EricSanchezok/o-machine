@@ -29,7 +29,7 @@ export function Popover({
     <BasePopover.Root open={open} onOpenChange={onOpenChange}>
       <BasePopover.Trigger render={trigger} />
       <BasePopover.Portal>
-        <BasePopover.Positioner align={align} side={side} sideOffset={sideOffset} className="z-40">
+        <BasePopover.Positioner align={align} side={side} sideOffset={sideOffset} className="z-60">
           <BasePopover.Popup
             initialFocus={initialFocus}
             className={cn(

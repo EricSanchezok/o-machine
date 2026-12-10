@@ -971,6 +971,52 @@ export type OracleWireProtocol = "open_ai_chat" | "open_ai_responses" | "anthrop
 
 export type OracleOrigin = "env" | "config" | "managed";
 
+export type OracleReasoningEffort = "off" | "low" | "medium" | "high" | "max";
+
+export type OracleModelDefaults = { 
+/**
+ * Primary model route/ID for Foreground chat & compaction (`default_model`).
+ */
+defaultModel: string, 
+/**
+ * Optional default reasoning effort for Foreground turns (`None` = provider default).
+ */
+defaultReasoningEffort: OracleReasoningEffort | null, 
+/**
+ * Optional dedicated model route/ID for specialist Bots (`None` = inherits `default_model`).
+ */
+botModel: string | null, 
+/**
+ * Optional default reasoning effort for specialist Bot turns (`None` = provider default).
+ */
+botReasoningEffort: OracleReasoningEffort | null, 
+/**
+ * Optional auxiliary model route/ID for Bot status distillation & extension inference (`None` = inherits `default_model`).
+ */
+utilityModel: string | null, };
+
+export type OracleAvailableModel = { 
+/**
+ * Owning configured provider identifier (e.g. `"deepseek"`, `"openai"`).
+ */
+provider: string, 
+/**
+ * Upstream model identifier (e.g. `"deepseek-chat"`, `"gpt-5"`).
+ */
+model: string, 
+/**
+ * Maximum context window tokens.
+ */
+maxContextTokens: number, 
+/**
+ * Maximum output tokens per turn.
+ */
+maxOutputTokens: number, 
+/**
+ * Tri-state reasoning support (`Some(true)` supported, `Some(false)` unsupported, `None` unknown/custom).
+ */
+supportsReasoning: boolean | null, };
+
 export type OracleProviderItem = { 
 /**
  * Provider identifier (e.g. `"openai"`, `"anthropic"`, `"deepseek"`).
@@ -1043,13 +1089,47 @@ enabled: boolean, };
 
 export type OracleSnapshot = { 
 /**
+ * Hot-reloadable kernel default model slots and reasoning effort settings.
+ */
+defaults: OracleModelDefaults, 
+/**
  * Configured providers (redacted, zero secrets).
  */
 providers: Array<OracleProviderItem>, 
 /**
  * Configured logical failover route aliases.
  */
-routes: Array<OracleRouteItem>, };
+routes: Array<OracleRouteItem>, 
+/**
+ * Models exposed by active providers (`model.list`).
+ */
+models: Array<OracleAvailableModel>, };
+
+export type OracleModelOverridePatch = { "action": "unchanged" } | { "action": "clear" } | { "action": "set", "value": string };
+
+export type OracleEffortOverridePatch = { "action": "unchanged" } | { "action": "clear" } | { "action": "set", "value": OracleReasoningEffort };
+
+export type OracleDefaultsPatchInput = { 
+/**
+ * Replaces `default_model` when `Some`.
+ */
+defaultModel: string | null, 
+/**
+ * Updates or clears `default_reasoning_effort`.
+ */
+defaultReasoningEffort: OracleEffortOverridePatch, 
+/**
+ * Updates or clears `bot_model` (`Clear` inherits `default_model`).
+ */
+botModel: OracleModelOverridePatch, 
+/**
+ * Updates or clears `bot_reasoning_effort`.
+ */
+botReasoningEffort: OracleEffortOverridePatch, 
+/**
+ * Updates or clears `utility_model` (`Clear` inherits `default_model`).
+ */
+utilityModel: OracleModelOverridePatch, };
 
 export type OracleProviderPutInput = { 
 /**

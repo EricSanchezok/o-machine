@@ -7,8 +7,9 @@ import type {
   OracleRouteTarget,
   OracleSnapshot,
 } from '@/bridge/generated';
-import { CloseIcon, PlusIcon } from '@/design/icons';
+import { ArrowDownIcon, ArrowUpIcon, CloseIcon, PlusIcon } from '@/design/icons';
 import { Button, Dialog, IconButton, Input, Select } from '@/design/primitives';
+import { ModelIdField } from '@/features/models/ModelIdField';
 
 interface EditableTargetRow extends OracleRouteTarget {
   rowId: number;
@@ -23,7 +24,8 @@ export interface RouteEditorDialogProps {
 }
 
 /**
- * Dialog for creating or updating an ordered failover route alias (e.g. `default`, `smart`).
+ * Minimal dialog for editing an ordered failover route with catalog-assisted model selection
+ * and priority reordering.
  */
 export function RouteEditorDialog({
   open,
@@ -37,7 +39,7 @@ export function RouteEditorDialog({
   const [saving, setSaving] = useState(false);
   const nextRowIdRef = useRef(1);
 
-  const defaultProviderId = providers[0]?.id ?? '';
+  const defaultProviderId = providers.find((p) => p.enabled)?.id ?? providers[0]?.id ?? '';
 
   useEffect(() => {
     if (!open) return;
@@ -60,6 +62,17 @@ export function RouteEditorDialog({
     ]);
   }
 
+  function moveTarget(index: number, delta: -1 | 1) {
+    setTargets((prev) => {
+      const nextIndex = index + delta;
+      if (nextIndex < 0 || nextIndex >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      if (moved) copy.splice(nextIndex, 0, moved);
+      return copy;
+    });
+  }
+
   function removeTarget(rowId: number) {
     setTargets((prev) => (prev.length > 1 ? prev.filter((item) => item.rowId !== rowId) : prev));
   }
@@ -70,7 +83,7 @@ export function RouteEditorDialog({
       .map((t) => ({ provider: t.provider.trim(), model: t.model.trim() }))
       .filter((t) => t.provider.length > 0 && t.model.length > 0);
     if (!cleanedAlias || cleanedTargets.length === 0) {
-      toast.error('请填写路由别名以及至少一个供应商与模型目标');
+      toast.error('请填写别名并添加至少一个模型');
       return;
     }
     setSaving(true);
@@ -80,7 +93,7 @@ export function RouteEditorDialog({
         targets: cleanedTargets,
       });
       onSaved(updated);
-      toast.success(`已保存路由 ${cleanedAlias}`);
+      toast.success(`已保存 ${cleanedAlias}`);
       onOpenChange(false);
     } catch (err) {
       toast.error(formatBridgeError(err));
@@ -95,18 +108,17 @@ export function RouteEditorDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={editing ? `编辑路由 · ${editing.alias}` : '新增模型路由'}
-      description="按顺序配置主备容灾目标，请求失败时自动顺延至下一个模型"
+      title={editing ? `编辑 · ${editing.alias}` : '新增容灾路由'}
       footer={
         <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
-          {saving ? '保存中…' : '保存路由'}
+          {saving ? '保存中…' : '保存'}
         </Button>
       }
     >
       <div className="space-y-4">
         <div className="space-y-1">
           <label htmlFor="route-alias" className="text-2xs font-medium text-muted">
-            路由别名
+            别名
           </label>
           <Input
             id="route-alias"
@@ -120,49 +132,66 @@ export function RouteEditorDialog({
 
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-2xs font-medium text-muted">容灾目标顺序</span>
+            <span className="text-2xs font-medium text-muted">主备顺序</span>
             <Button variant="soft" size="sm" onClick={addTarget}>
               <PlusIcon className="h-3 w-3" />
-              <span>添加备选</span>
+              <span>添加</span>
             </Button>
           </div>
 
           <div className="space-y-2">
             {targets.map((target, idx) => (
-              <div key={target.rowId} className="flex items-center gap-2 rounded-md bg-wash p-2">
-                <span className="w-5 shrink-0 text-center font-mono text-2xs text-muted">
-                  #{idx + 1}
-                </span>
+              <div key={target.rowId} className="flex items-center gap-1.5 rounded-md bg-wash p-2">
                 {providerOptions.length > 0 ? (
                   <Select
                     value={target.provider}
                     onValueChange={(val) => updateTarget(target.rowId, { provider: val })}
                     options={providerOptions}
                     ariaLabel="选择供应商"
-                    className="w-36 shrink-0"
+                    className="w-32 min-w-[112px] shrink-0"
                   />
                 ) : (
                   <Input
                     value={target.provider}
                     onChange={(ev) => updateTarget(target.rowId, { provider: ev.target.value })}
-                    placeholder="provider"
-                    className="h-8 w-32 shrink-0 font-mono text-xs"
+                    placeholder="供应商"
+                    className="h-8 w-28 shrink-0 font-mono text-xs"
                   />
                 )}
-                <Input
+
+                <ModelIdField
+                  providerId={target.provider}
                   value={target.model}
-                  onChange={(ev) => updateTarget(target.rowId, { model: ev.target.value })}
-                  placeholder="模型 ID（例如 gpt-5）"
-                  className="h-8 min-w-0 flex-1 font-mono text-xs"
+                  onChange={(next) => updateTarget(target.rowId, { model: next })}
+                  placeholder="选择或输入模型 ID"
                 />
+
                 {targets.length > 1 ? (
-                  <IconButton
-                    label="移除目标"
-                    onClick={() => removeTarget(target.rowId)}
-                    className="h-7 w-7 shrink-0"
-                  >
-                    <CloseIcon className="h-3 w-3" />
-                  </IconButton>
+                  <div className="flex shrink-0 items-center">
+                    <IconButton
+                      label="上移"
+                      disabled={idx === 0}
+                      onClick={() => moveTarget(idx, -1)}
+                      className="h-6 w-6"
+                    >
+                      <ArrowUpIcon className="h-3 w-3" />
+                    </IconButton>
+                    <IconButton
+                      label="下移"
+                      disabled={idx === targets.length - 1}
+                      onClick={() => moveTarget(idx, 1)}
+                      className="h-6 w-6"
+                    >
+                      <ArrowDownIcon className="h-3 w-3" />
+                    </IconButton>
+                    <IconButton
+                      label="移除"
+                      onClick={() => removeTarget(target.rowId)}
+                      className="h-6 w-6"
+                    >
+                      <CloseIcon className="h-3 w-3" />
+                    </IconButton>
+                  </div>
                 ) : null}
               </div>
             ))}

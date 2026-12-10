@@ -49,14 +49,15 @@ pub use ipc::{
     CMD_EXTENSION_REMOVE, CMD_EXTENSION_SIGNAL_EMIT, CMD_EXTENSION_SNAPSHOT, CMD_EXTENSION_TOGGLE,
     CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT, CMD_MACHINE_REMOVE,
     CMD_MACHINE_RENAME, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_ORACLE_CATALOG,
-    CMD_ORACLE_DELETE_PROVIDER, CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER,
-    CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER, CMD_ORACLE_SNAPSHOT, CMD_SETTINGS_PATCH,
-    CMD_SETTINGS_SNAPSHOT, CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL,
-    CMD_WINDOW_PANEL_STATE, CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG,
-    CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET, CMD_WINDOW_TOGGLE_PET_DOCK,
-    CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED,
-    EVENT_BOT_CHANGED, EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL,
-    EVENT_MACHINE_CHANGED, EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
+    CMD_ORACLE_DELETE_PROVIDER, CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS,
+    CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER, CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER,
+    CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT, CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT,
+    CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_PANEL_STATE,
+    CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET,
+    CMD_WINDOW_TOGGLE_PET_DOCK, CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE,
+    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_CHANGED,
+    EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED,
+    EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
     EVENT_WINDOW_PET_SUMMON, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
@@ -64,8 +65,10 @@ pub use machine::{
     RenameMachineInput,
 };
 pub use oracle::{
-    OracleCatalogModel, OracleCatalogProvider, OracleCatalogQueryInput, OracleCatalogSnapshot,
-    OracleOrigin, OracleProbeInput, OracleProbeReport, OracleProviderItem, OracleProviderPutInput,
+    OracleAvailableModel, OracleCatalogModel, OracleCatalogProvider, OracleCatalogQueryInput,
+    OracleCatalogSnapshot, OracleDefaultsPatchInput, OracleEffortOverridePatch,
+    OracleModelDefaults, OracleModelOverridePatch, OracleOrigin, OracleProbeInput,
+    OracleProbeReport, OracleProviderItem, OracleProviderPutInput, OracleReasoningEffort,
     OracleRouteItem, OracleRoutePutInput, OracleRouteTarget, OracleSnapshot, OracleWireProtocol,
 };
 pub use settings::{
@@ -102,6 +105,8 @@ pub enum HomieEvent {
     AvatarChanged(AvatarIntent),
     /// Persisted desktop preferences changed.
     SettingsChanged(SettingsSnapshot),
+    /// Remote default models, providers, or failover routes changed.
+    OracleChanged(OracleSnapshot),
 }
 
 impl HomieEvent {
@@ -117,6 +122,7 @@ impl HomieEvent {
             Self::WorkspaceChanged(_) => EVENT_WORKSPACE_CHANGED,
             Self::AvatarChanged(_) => EVENT_AVATAR_CHANGED,
             Self::SettingsChanged(_) => EVENT_SETTINGS_CHANGED,
+            Self::OracleChanged(_) => EVENT_ORACLE_CHANGED,
         }
     }
 }
@@ -252,10 +258,16 @@ fn render_contracts_ts(cfg: &Config) -> String {
     // Domain 10: oracle
     push_decl::<OracleWireProtocol>(&mut out, cfg);
     push_decl::<OracleOrigin>(&mut out, cfg);
+    push_decl::<OracleReasoningEffort>(&mut out, cfg);
+    push_decl::<OracleModelDefaults>(&mut out, cfg);
+    push_decl::<OracleAvailableModel>(&mut out, cfg);
     push_decl::<OracleProviderItem>(&mut out, cfg);
     push_decl::<OracleRouteTarget>(&mut out, cfg);
     push_decl::<OracleRouteItem>(&mut out, cfg);
     push_decl::<OracleSnapshot>(&mut out, cfg);
+    push_decl::<OracleModelOverridePatch>(&mut out, cfg);
+    push_decl::<OracleEffortOverridePatch>(&mut out, cfg);
+    push_decl::<OracleDefaultsPatchInput>(&mut out, cfg);
     push_decl::<OracleProviderPutInput>(&mut out, cfg);
     push_decl::<OracleRoutePutInput>(&mut out, cfg);
     push_decl::<OracleCatalogQueryInput>(&mut out, cfg);

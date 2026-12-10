@@ -6,8 +6,8 @@
 //! catalog lookup, and live connectivity probing.
 
 use o_machine_homie_core::contract::{
-    OracleCatalogQueryInput, OracleCatalogSnapshot, OracleProbeInput, OracleProbeReport,
-    OracleProviderPutInput, OracleRoutePutInput, OracleSnapshot,
+    OracleCatalogQueryInput, OracleCatalogSnapshot, OracleDefaultsPatchInput, OracleProbeInput,
+    OracleProbeReport, OracleProviderPutInput, OracleRoutePutInput, OracleSnapshot,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -15,7 +15,7 @@ use tauri::State;
 use crate::app::HomieAppState;
 use crate::commands::map_err;
 
-/// Fetches all configured LLM providers and failover routes.
+/// Fetches default model slots, configured LLM providers, failover routes, and exposed models.
 #[tauri::command]
 pub async fn homie_oracle_snapshot(
     state: State<'_, HomieAppState>,
@@ -23,6 +23,19 @@ pub async fn homie_oracle_snapshot(
     state
         .runtime()
         .oracle_snapshot()
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Hot-patches kernel default model slots and reasoning effort (`config.patch`).
+#[tauri::command]
+pub async fn homie_oracle_patch_defaults(
+    state: State<'_, HomieAppState>,
+    input: OracleDefaultsPatchInput,
+) -> Result<OracleSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .oracle_patch_defaults(&input)
         .await
         .map_err(|err| map_err(&err))
 }
@@ -88,6 +101,19 @@ pub async fn homie_oracle_delete_route(
     state
         .runtime()
         .oracle_delete_route(&alias)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Resets runtime overlays/tombstones for a failover route back to its bootstrap baseline.
+#[tauri::command]
+pub async fn homie_oracle_reset_route(
+    state: State<'_, HomieAppState>,
+    alias: String,
+) -> Result<OracleSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .oracle_reset_route(&alias)
         .await
         .map_err(|err| map_err(&err))
 }

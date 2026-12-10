@@ -6,6 +6,7 @@ mod bots_and_extensions;
 mod chat_and_blobs;
 mod harness;
 mod machine_and_session;
+mod oracle;
 mod workspace_sidecar;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

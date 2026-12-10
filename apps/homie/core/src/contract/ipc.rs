@@ -130,10 +130,12 @@ pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 pub const CMD_TELEMETRY_OVERVIEW: &str = "homie_telemetry_overview";
 
 // ---------------------------------------------------------------------------
-// Domain 10: oracle (LLM providers, failover routes, models.dev catalog & probe)
+// Domain 10: oracle (default models, LLM providers, failover routes, catalog & probe)
 // ---------------------------------------------------------------------------
-/// Fetch configured LLM providers and logical failover routes (`oracle.provider.list` + `oracle.route.list`).
+/// Fetch default model slots, configured LLM providers, failover routes, and exposed models.
 pub const CMD_ORACLE_SNAPSHOT: &str = "homie_oracle_snapshot";
+/// Hot-patch kernel default model slots and reasoning effort (`config.patch`).
+pub const CMD_ORACLE_PATCH_DEFAULTS: &str = "homie_oracle_patch_defaults";
 /// Create or hot-update an LLM provider and encrypted vault API key (`oracle.provider.put`).
 pub const CMD_ORACLE_PUT_PROVIDER: &str = "homie_oracle_put_provider";
 /// Delete or tombstone a provider (`oracle.provider.delete`).
@@ -144,6 +146,8 @@ pub const CMD_ORACLE_RESET_PROVIDER: &str = "homie_oracle_reset_provider";
 pub const CMD_ORACLE_PUT_ROUTE: &str = "homie_oracle_put_route";
 /// Delete or tombstone a logical failover route alias (`oracle.route.delete`).
 pub const CMD_ORACLE_DELETE_ROUTE: &str = "homie_oracle_delete_route";
+/// Reset runtime failover route overrides back to bootstrap baseline (`oracle.route.reset`).
+pub const CMD_ORACLE_RESET_ROUTE: &str = "homie_oracle_reset_route";
 /// Query known providers and models from the live `models.dev` catalog (`oracle.catalog.*`).
 pub const CMD_ORACLE_CATALOG: &str = "homie_oracle_catalog";
 /// Run a live connectivity probe against a saved route or unsaved draft provider (`oracle.probe`).
@@ -176,6 +180,8 @@ pub const EVENT_WINDOW_PET_DRAG: &str = "homie://window/pet_drag";
 pub const EVENT_WINDOW_PET_SUMMON: &str = "homie://window/pet_summon";
 /// Pushed whenever Box 2 (`panel`)'s visibility (`open: true | false`) changes via Pet UI, OS chrome, or shortcuts.
 pub const EVENT_WINDOW_PANEL_STATE: &str = "homie://window/panel_state";
+/// Pushed whenever remote default models, providers, or failover routes change (`Signal::RuntimeChanged`).
+pub const EVENT_ORACLE_CHANGED: &str = "homie://oracle/changed";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
@@ -224,11 +230,13 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
     ("TELEMETRY_OVERVIEW", CMD_TELEMETRY_OVERVIEW),
     ("ORACLE_SNAPSHOT", CMD_ORACLE_SNAPSHOT),
+    ("ORACLE_PATCH_DEFAULTS", CMD_ORACLE_PATCH_DEFAULTS),
     ("ORACLE_PUT_PROVIDER", CMD_ORACLE_PUT_PROVIDER),
     ("ORACLE_DELETE_PROVIDER", CMD_ORACLE_DELETE_PROVIDER),
     ("ORACLE_RESET_PROVIDER", CMD_ORACLE_RESET_PROVIDER),
     ("ORACLE_PUT_ROUTE", CMD_ORACLE_PUT_ROUTE),
     ("ORACLE_DELETE_ROUTE", CMD_ORACLE_DELETE_ROUTE),
+    ("ORACLE_RESET_ROUTE", CMD_ORACLE_RESET_ROUTE),
     ("ORACLE_CATALOG", CMD_ORACLE_CATALOG),
     ("ORACLE_PROBE", CMD_ORACLE_PROBE),
 ];
@@ -246,4 +254,5 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
     ("WINDOW_PET_SUMMON", EVENT_WINDOW_PET_SUMMON),
     ("WINDOW_PANEL_STATE", EVENT_WINDOW_PANEL_STATE),
+    ("ORACLE_CHANGED", EVENT_ORACLE_CHANGED),
 ];

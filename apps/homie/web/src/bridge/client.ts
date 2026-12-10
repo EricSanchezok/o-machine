@@ -23,6 +23,7 @@ import {
   type MachineSnapshot,
   type OracleCatalogQueryInput,
   type OracleCatalogSnapshot,
+  type OracleDefaultsPatchInput,
   type OracleProbeInput,
   type OracleProbeReport,
   type OracleProviderPutInput,
@@ -138,8 +139,16 @@ const DEFAULT_TELEMETRY_OVERVIEW: TelemetryOverview = {
 };
 
 const DEFAULT_ORACLE: OracleSnapshot = {
+  defaults: {
+    defaultModel: '',
+    defaultReasoningEffort: null,
+    botModel: null,
+    botReasoningEffort: null,
+    utilityModel: null,
+  },
   providers: [],
   routes: [],
+  models: [],
 };
 
 let browserSettings: SettingsSnapshot = {
@@ -456,6 +465,13 @@ export const homieBridge = {
     return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_SNAPSHOT);
   },
 
+  async patchOracleDefaults(input: OracleDefaultsPatchInput): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后修改默认模型');
+    }
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_PATCH_DEFAULTS, { input });
+  },
+
   async putOracleProvider(input: OracleProviderPutInput): Promise<OracleSnapshot> {
     if (!isTauriRuntime()) {
       throw new Error('请在桌面端连接 O-Machine 后保存模型供应商');
@@ -483,6 +499,11 @@ export const homieBridge = {
   async deleteOracleRoute(alias: string): Promise<OracleSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_ORACLE;
     return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_DELETE_ROUTE, { alias });
+  },
+
+  async resetOracleRoute(alias: string): Promise<OracleSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_ORACLE;
+    return invoke<OracleSnapshot>(HOMIE_COMMANDS.ORACLE_RESET_ROUTE, { alias });
   },
 
   async queryOracleCatalog(input: OracleCatalogQueryInput): Promise<OracleCatalogSnapshot> {

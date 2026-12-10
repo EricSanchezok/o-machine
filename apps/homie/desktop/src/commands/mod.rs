@@ -81,11 +81,13 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         telemetry::homie_telemetry_overview,
         // Domain 10: oracle
         oracle::homie_oracle_snapshot,
+        oracle::homie_oracle_patch_defaults,
         oracle::homie_oracle_put_provider,
         oracle::homie_oracle_delete_provider,
         oracle::homie_oracle_reset_provider,
         oracle::homie_oracle_put_route,
         oracle::homie_oracle_delete_route,
+        oracle::homie_oracle_reset_route,
         oracle::homie_oracle_catalog,
         oracle::homie_oracle_probe,
     ]

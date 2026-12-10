@@ -86,14 +86,114 @@ pub struct OracleRouteItem {
     pub enabled: bool,
 }
 
-/// Combined live snapshot of all configured providers and failover routes.
+/// Reasoning effort budget mirroring `proto::oracle::ReasoningEffort`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleReasoningEffort {
+    /// Explicitly disable extended reasoning.
+    Off,
+    /// Light reasoning budget (`"low"`).
+    Low,
+    /// Balanced reasoning budget (`"medium"`).
+    Medium,
+    /// Deep reasoning budget (`"high"`).
+    High,
+    /// Maximum supported reasoning tier (`"max"`).
+    Max,
+}
+
+/// Hot-reloadable kernel default model slots (`config.get` / `config.patch`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleModelDefaults {
+    /// Primary model route/ID for Foreground chat & compaction (`default_model`).
+    pub default_model: String,
+    /// Optional default reasoning effort for Foreground turns (`None` = provider default).
+    pub default_reasoning_effort: Option<OracleReasoningEffort>,
+    /// Optional dedicated model route/ID for specialist Bots (`None` = inherits `default_model`).
+    pub bot_model: Option<String>,
+    /// Optional default reasoning effort for specialist Bot turns (`None` = provider default).
+    pub bot_reasoning_effort: Option<OracleReasoningEffort>,
+    /// Optional auxiliary model route/ID for Bot status distillation & extension inference (`None` = inherits `default_model`).
+    pub utility_model: Option<String>,
+}
+
+/// Concrete model currently exposed by a configured provider (`model.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleAvailableModel {
+    /// Owning configured provider identifier (e.g. `"deepseek"`, `"openai"`).
+    pub provider: String,
+    /// Upstream model identifier (e.g. `"deepseek-chat"`, `"gpt-5"`).
+    pub model: String,
+    /// Maximum context window tokens.
+    #[ts(type = "number")]
+    pub max_context_tokens: u64,
+    /// Maximum output tokens per turn.
+    #[ts(type = "number")]
+    pub max_output_tokens: u64,
+    /// Tri-state reasoning support (`Some(true)` supported, `Some(false)` unsupported, `None` unknown/custom).
+    pub supports_reasoning: Option<bool>,
+}
+
+/// Combined live snapshot of default model slots, configured providers, failover routes, and exposed models.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct OracleSnapshot {
+    /// Hot-reloadable kernel default model slots and reasoning effort settings.
+    pub defaults: OracleModelDefaults,
     /// Configured providers (redacted, zero secrets).
     pub providers: Vec<OracleProviderItem>,
     /// Configured logical failover route aliases.
     pub routes: Vec<OracleRouteItem>,
+    /// Models exposed by active providers (`model.list`).
+    pub models: Vec<OracleAvailableModel>,
+}
+
+/// Explicit tri-state patch for a clearable model slot override (`bot_model` / `utility_model`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "action", content = "value", rename_all = "snake_case")]
+pub enum OracleModelOverridePatch {
+    /// Leave the existing override unchanged.
+    #[default]
+    Unchanged,
+    /// Clear the override so the slot inherits `default_model`.
+    Clear,
+    /// Pin the slot to a specific failover route alias or `<provider>/<model>`.
+    Set(String),
+}
+
+/// Explicit tri-state patch for a clearable reasoning-effort setting.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "action", content = "value", rename_all = "snake_case")]
+pub enum OracleEffortOverridePatch {
+    /// Leave the existing reasoning-effort setting unchanged.
+    #[default]
+    Unchanged,
+    /// Clear the reasoning-effort override back to provider default.
+    Clear,
+    /// Pin the slot to a specific reasoning-effort tier.
+    Set(OracleReasoningEffort),
+}
+
+/// Partial hot-reload patch for kernel default model slots (`config.patch`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleDefaultsPatchInput {
+    /// Replaces `default_model` when `Some`.
+    pub default_model: Option<String>,
+    /// Updates or clears `default_reasoning_effort`.
+    #[serde(default)]
+    pub default_reasoning_effort: OracleEffortOverridePatch,
+    /// Updates or clears `bot_model` (`Clear` inherits `default_model`).
+    #[serde(default)]
+    pub bot_model: OracleModelOverridePatch,
+    /// Updates or clears `bot_reasoning_effort`.
+    #[serde(default)]
+    pub bot_reasoning_effort: OracleEffortOverridePatch,
+    /// Updates or clears `utility_model` (`Clear` inherits `default_model`).
+    #[serde(default)]
+    pub utility_model: OracleModelOverridePatch,
 }
 
 /// Request payload for creating or updating a provider (`oracle.provider.put`).

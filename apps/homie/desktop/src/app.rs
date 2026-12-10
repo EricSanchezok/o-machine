@@ -155,6 +155,7 @@ fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
         HomieEvent::WorkspaceChanged(payload) => app.emit(channel, payload),
         HomieEvent::AvatarChanged(payload) => app.emit(channel, payload),
         HomieEvent::SettingsChanged(payload) => app.emit(channel, payload),
+        HomieEvent::OracleChanged(payload) => app.emit(channel, payload),
     };
     if let Err(err) = res {
         tracing::warn!(channel, error = %err, "failed to emit runtime event to webviews");

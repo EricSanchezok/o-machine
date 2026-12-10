@@ -8,9 +8,11 @@ use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction,
     AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DEFAULT_AVATAR_SIZE, DirectConnectInput,
     ExtensionsSnapshot, LocalWorkspaceState, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, MachineSnapshot,
-    OracleProbeInput, OracleProviderPutInput, OracleSnapshot, OracleWireProtocol, PairMachineInput,
-    PanelWindowState, PetDockSide, PetDockState, PetDragFeedback, RenameMachineInput,
-    SendMessageInput, SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode,
+    OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
+    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
+    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetDockSide,
+    PetDockState, PetDragFeedback, RenameMachineInput, SendMessageInput, SettingsPatchInput,
+    SettingsSnapshot, TelemetryOverview, ThemeMode,
 };
 use o_machine_homie_core::runtime::extract_bubble_preview;
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
@@ -21,8 +23,8 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 52);
-    assert_eq!(ALL_IPC_EVENTS.len(), 11);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 54);
+    assert_eq!(ALL_IPC_EVENTS.len(), 12);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -165,6 +167,38 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let oracle: OracleSnapshot =
         serde_json::from_str(&serde_json::to_string(&OracleSnapshot::default())?)?;
     assert_eq!(oracle, OracleSnapshot::default());
+
+    let defaults_patch = OracleDefaultsPatchInput {
+        default_model: Some("deepseek/deepseek-chat".to_owned()),
+        default_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Medium),
+        bot_model: OracleModelOverridePatch::Clear,
+        bot_reasoning_effort: OracleEffortOverridePatch::Clear,
+        utility_model: OracleModelOverridePatch::Set("deepseek/deepseek-flash".to_owned()),
+    };
+    let decoded_patch: OracleDefaultsPatchInput =
+        serde_json::from_str(&serde_json::to_string(&defaults_patch)?)?;
+    assert_eq!(decoded_patch, defaults_patch);
+
+    let full_oracle = OracleSnapshot {
+        defaults: OracleModelDefaults {
+            default_model: "default".to_owned(),
+            default_reasoning_effort: Some(OracleReasoningEffort::High),
+            bot_model: Some("openai/gpt-5".to_owned()),
+            bot_reasoning_effort: Some(OracleReasoningEffort::Low),
+            utility_model: None,
+        },
+        providers: Vec::new(),
+        routes: Vec::new(),
+        models: vec![OracleAvailableModel {
+            provider: "deepseek".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+            supports_reasoning: Some(true),
+        }],
+    };
+    let decoded_full: OracleSnapshot = serde_json::from_str(&serde_json::to_string(&full_oracle)?)?;
+    assert_eq!(decoded_full, full_oracle);
     Ok(())
 }
 

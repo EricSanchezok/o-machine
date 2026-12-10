@@ -48,11 +48,13 @@ export const HOMIE_COMMANDS = {
   WINDOW_STOP_DRAG: 'homie_window_stop_drag',
   TELEMETRY_OVERVIEW: 'homie_telemetry_overview',
   ORACLE_SNAPSHOT: 'homie_oracle_snapshot',
+  ORACLE_PATCH_DEFAULTS: 'homie_oracle_patch_defaults',
   ORACLE_PUT_PROVIDER: 'homie_oracle_put_provider',
   ORACLE_DELETE_PROVIDER: 'homie_oracle_delete_provider',
   ORACLE_RESET_PROVIDER: 'homie_oracle_reset_provider',
   ORACLE_PUT_ROUTE: 'homie_oracle_put_route',
   ORACLE_DELETE_ROUTE: 'homie_oracle_delete_route',
+  ORACLE_RESET_ROUTE: 'homie_oracle_reset_route',
   ORACLE_CATALOG: 'homie_oracle_catalog',
   ORACLE_PROBE: 'homie_oracle_probe',
 } as const;
@@ -71,6 +73,7 @@ export const HOMIE_EVENTS = {
   WINDOW_PET_DRAG: 'homie://window/pet_drag',
   WINDOW_PET_SUMMON: 'homie://window/pet_summon',
   WINDOW_PANEL_STATE: 'homie://window/panel_state',
+  ORACLE_CHANGED: 'homie://oracle/changed',
 } as const;
 
 export type HomieEventName = (typeof HOMIE_EVENTS)[keyof typeof HOMIE_EVENTS];
