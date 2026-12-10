@@ -11,8 +11,8 @@
     "format": "biome check --write .",
     "lint:design": "node ../scripts/verify-ui.mjs",
     "check": "pnpm lint && pnpm lint:design && pnpm typecheck && pnpm build",
-    "tauri:dev": "tauri dev --config ../desktop/tauri.conf.json",
-    "tauri:build": "tauri build --config ../desktop/tauri.conf.json"
+    "tauri:dev": "node ../scripts/run-tauri.mjs dev",
+    "tauri:build": "node ../scripts/run-tauri.mjs build"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
