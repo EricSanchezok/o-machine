@@ -41,6 +41,7 @@ from omachine_experiments.simulation.engine import run_single_episode
 from omachine_experiments.simulation.presets import (
     build_preset_config,
     component_ablation_variants,
+    judge_cost_footprint_variants,
     list_preset_names,
 )
 from omachine_experiments.simulation.workload import generate_episode_workload
@@ -228,6 +229,7 @@ def run_experiment_suite(
     """Run all Monte Carlo trials across all strategies and sweep points using CRN."""
     config.validate()
     is_ablation_suite = config.experiment_name == "component_ablations"
+    is_judge_cost_suite = config.experiment_name == "judge_cost_footprint_ablation"
     is_randomized_ensemble = (
         config.randomized_ensemble is not None and config.randomized_ensemble.enabled
     )
@@ -285,6 +287,36 @@ def run_experiment_suite(
                 variant_episodes = [
                     run_single_episode(
                         config=replace(trial_configs[t], protocol=variant.protocol),
+                        workload=workloads[t],
+                        trial_index=t,
+                        validator_seed=validator_seeds[t],
+                        strategy_label=variant.variant_label,
+                    )
+                    for t in range(point_config.num_monte_carlo_trials)
+                ]
+                all_episodes.extend(variant_episodes)
+                all_reports.append(
+                    aggregate_episodes(
+                        experiment_name=config.experiment_name,
+                        strategy_label=variant.variant_label,
+                        episodes=variant_episodes,
+                        sweep_parameter_path=sweep_path,
+                        sweep_parameter_value=sweep_label_value,
+                    )
+                )
+        elif is_judge_cost_suite:
+            cost_variants = judge_cost_footprint_variants(point_config.validator)
+            for variant in cost_variants:
+                variant_episodes = [
+                    run_single_episode(
+                        config=(
+                            replace(
+                                trial_configs[t].with_strategy(variant.strategy),
+                                validator=variant.validator,
+                            )
+                            if variant.validator is not None
+                            else trial_configs[t].with_strategy(variant.strategy)
+                        ),
                         workload=workloads[t],
                         trial_index=t,
                         validator_seed=validator_seeds[t],

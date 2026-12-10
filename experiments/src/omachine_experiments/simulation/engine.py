@@ -86,6 +86,7 @@ class _ExecutedStepFootprintRecord:
     write_footprint_pruned: bool = False
     read_footprint_pruned: bool = False
     compressed_footprint_tokens: int = 0
+    raw_step_tokens: int = 0
 
 
 @dataclass
@@ -134,12 +135,15 @@ class _ActiveTrajectory:
         implicit_writes: set[int] = set()
         only_structured_read_only = True
         active_steps = 0
-        active_content_tokens = sum(arr.arrival_input_tokens for arr in self.batch_arrivals)
+        prompt_tokens = sum(arr.arrival_input_tokens for arr in self.batch_arrivals)
+        active_content_tokens = prompt_tokens
+        raw_tokens = prompt_tokens
 
         for rec in self.executed_step_records:
             if not rec.read_footprint_pruned or not rec.write_footprint_pruned:
                 active_steps += 1
                 active_content_tokens += rec.compressed_footprint_tokens
+                raw_tokens += rec.raw_step_tokens
             if not rec.read_footprint_pruned:
                 explicit_reads.update(rec.explicit_read_slots)
                 implicit_reads.update(rec.implicit_read_slots)
@@ -160,6 +164,7 @@ class _ActiveTrajectory:
             is_structured_read_only=only_structured_read_only,
             summarized_step_count=active_steps,
             summarized_content_tokens=active_content_tokens,
+            raw_content_tokens=raw_tokens,
             intent_vectors=intent_vectors,
         )
 
@@ -195,6 +200,7 @@ class _ActiveTrajectory:
             is_structured_read_only=only_ro,
             summarized_step_count=executed.summarized_step_count + len(pending_steps),
             summarized_content_tokens=executed.summarized_content_tokens,
+            raw_content_tokens=executed.raw_content_tokens,
             intent_vectors=executed.intent_vectors,
         )
 
@@ -433,6 +439,7 @@ class _DiscreteEventProtocolSimulator:
                 active_batch_arrival_ids=traj.batch_arrival_ids,
                 active_footprint=traj.current_footprint(),
                 enable_tier1_filter=self._tier1_filter_enabled,
+                persistent_history_tokens=self._workload.initial_history_tokens,
             )
             self._arrival_check_call_count += 1
             self._total_validator_compute_cost += outcome.compute_cost_units
@@ -938,6 +945,7 @@ class _DiscreteEventProtocolSimulator:
             trajectory_footprint=traj.current_footprint(),
             enable_tier1_filter=self._tier1_filter_enabled,
             full_ground_truth_trajectory_footprint=traj.full_ground_truth_footprint(),
+            persistent_history_tokens=self._workload.initial_history_tokens,
         )
         self._commit_validation_call_count += 1
         self._total_validator_compute_cost += outcome.compute_cost_units
@@ -1062,6 +1070,7 @@ class _DiscreteEventProtocolSimulator:
             trajectory_footprint=traj.current_footprint(),
             enable_tier1_filter=self._tier1_filter_enabled,
             full_ground_truth_trajectory_footprint=traj.full_ground_truth_footprint(),
+            persistent_history_tokens=self._workload.initial_history_tokens,
         )
         self._commit_validation_call_count += 1
         self._total_validator_compute_cost += outcome.compute_cost_units
@@ -1228,6 +1237,7 @@ class _DiscreteEventProtocolSimulator:
                 explicit_write_slots=bp.explicit_write_slots,
                 implicit_write_slots=bp.implicit_write_slots,
                 compressed_footprint_tokens=compressed_tokens,
+                raw_step_tokens=raw_step_tokens,
             )
         )
 

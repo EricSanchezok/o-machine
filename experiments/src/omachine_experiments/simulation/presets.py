@@ -28,6 +28,7 @@ from omachine_experiments.config import (
 )
 from omachine_experiments.distributions import (
     BetaInvalidationDist,
+    ConstantDist,
     IntegerDist,
     LogNormalDist,
     WeibullDist,
@@ -40,6 +41,15 @@ class NamedAblationVariant:
 
     variant_label: str
     protocol: ProtocolRuntimeConfig
+
+
+@dataclass(frozen=True)
+class NamedJudgeCostVariant:
+    """One named judge pricing / footprint configuration for Appendix C cost-boundary analysis."""
+
+    variant_label: str
+    strategy: ConcurrencyStrategy
+    validator: ValidatorPredicateConfig | None = None
 
 
 # ============================================================================
@@ -308,6 +318,127 @@ def build_judge_accuracy_slow10s_sweep_preset(trials: int = 250) -> SimulationEx
     )
 
 
+def build_judge_latency_boundary_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Appendix C (a): Sweeps extreme Tier 2 judge latency from 1s up to 120s past arrival gap."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    return replace(
+        base,
+        experiment_name="judge_latency_boundary_sweep",
+        description=(
+            "Appendix C (a): Sweeps Tier 2 judge latency across [1s, 120s] to expose the "
+            "commit-gate saturation boundary when judge delay exceeds mean arrival spacing (75s)."
+        ),
+        compared_strategies=(
+            ConcurrencyStrategy.INTRA_SESSION_QUEUEING,
+            ConcurrencyStrategy.BUFFERED_STRICT_OCC,
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+        ),
+        sweep_axis=ParameterSweepAxis(
+            parameter_path="validator.tier2_latency_seconds",
+            display_label="Tier 2 judge latency (seconds)",
+            values=tuple(ConstantDist(d) for d in (1.0, 2.4, 10.0, 30.0, 60.0, 120.0)),
+        ),
+    )
+
+
+def build_judge_cost_footprint_ablation_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Appendix C (b): Contrasts compact footprints F_u vs. full-history Tier 2 judge USD costs."""
+    base = build_canonical_mixed_stream_preset(trials=trials)
+    return replace(
+        base,
+        experiment_name="judge_cost_footprint_ablation",
+        description=(
+            "Appendix C (b): Evaluates Flash, Frontier, and 100x Opus-class judges with compact "
+            "footprints F_u versus full-history raw context judging."
+        ),
+        compared_strategies=(ConcurrencyStrategy.STAGED_COMMUTATIVE,),
+    )
+
+
+def judge_cost_footprint_variants(
+    base_validator: ValidatorPredicateConfig,
+) -> tuple[NamedJudgeCostVariant, ...]:
+    """Return reference baselines and 7 judge-price / footprint configurations for Appendix C."""
+    return (
+        NamedJudgeCostVariant("queue_ref", ConcurrencyStrategy.INTRA_SESSION_QUEUEING, None),
+        NamedJudgeCostVariant("strict_occ_ref", ConcurrencyStrategy.BUFFERED_STRICT_OCC, None),
+        NamedJudgeCostVariant(
+            "flash_compact",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=True,
+                judge_usd_per_million_input_tokens=0.15,
+                judge_usd_per_million_output_tokens=0.60,
+            ),
+        ),
+        NamedJudgeCostVariant(
+            "frontier_compact",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=True,
+                judge_usd_per_million_input_tokens=2.50,
+                judge_usd_per_million_output_tokens=10.00,
+            ),
+        ),
+        NamedJudgeCostVariant(
+            "opus_compact",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=True,
+                judge_usd_per_million_input_tokens=15.00,
+                judge_usd_per_million_output_tokens=75.00,
+            ),
+        ),
+        NamedJudgeCostVariant(
+            "flash_full_cached",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=False,
+                full_history_judge_cache_discount=0.10,
+                judge_usd_per_million_input_tokens=0.15,
+                judge_usd_per_million_output_tokens=0.60,
+            ),
+        ),
+        NamedJudgeCostVariant(
+            "flash_full_uncached",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=False,
+                full_history_judge_cache_discount=1.00,
+                judge_usd_per_million_input_tokens=0.15,
+                judge_usd_per_million_output_tokens=0.60,
+            ),
+        ),
+        NamedJudgeCostVariant(
+            "frontier_full_cached",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=False,
+                full_history_judge_cache_discount=0.10,
+                judge_usd_per_million_input_tokens=2.50,
+                judge_usd_per_million_output_tokens=10.00,
+            ),
+        ),
+        NamedJudgeCostVariant(
+            "frontier_full_uncached",
+            ConcurrencyStrategy.STAGED_COMMUTATIVE,
+            replace(
+                base_validator,
+                use_compact_footprint=False,
+                full_history_judge_cache_discount=1.00,
+                judge_usd_per_million_input_tokens=2.50,
+                judge_usd_per_million_output_tokens=10.00,
+            ),
+        ),
+    )
+
+
 def component_ablation_variants(
     base_protocol: ProtocolRuntimeConfig,
 ) -> tuple[NamedAblationVariant, ...]:
@@ -348,6 +479,8 @@ PRESET_REGISTRY: dict[str, PresetBuilder] = {
     "threshold_theta_coupled_sweep": build_threshold_theta_coupled_sweep_preset,
     "judge_accuracy_sweep": build_judge_accuracy_sweep_preset,
     "judge_accuracy_slow10s_sweep": build_judge_accuracy_slow10s_sweep_preset,
+    "judge_latency_boundary_sweep": build_judge_latency_boundary_sweep_preset,
+    "judge_cost_footprint_ablation": build_judge_cost_footprint_ablation_preset,
 }
 
 

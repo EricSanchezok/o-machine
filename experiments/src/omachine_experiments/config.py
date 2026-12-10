@@ -317,6 +317,8 @@ class ValidatorPredicateConfig:
     )
 
     # Content-proportional compact footprint sizing (evolves with actual prompt & step tokens):
+    use_compact_footprint: bool = True
+    full_history_judge_cache_discount: float = 0.10
     footprint_base_tokens: int = 160
     footprint_token_compression_ratio: float = 0.06
     footprint_max_tokens_per_step: int = 256
@@ -357,6 +359,8 @@ class ValidatorPredicateConfig:
             )
         if self.tier1_latency_seconds < 0.0:
             raise ValueError("validator.tier1_latency_seconds must be >= 0.0")
+        if not 0.0 < self.full_history_judge_cache_discount <= 1.0:
+            raise ValueError("validator.full_history_judge_cache_discount must be in (0.0, 1.0]")
         if (
             self.footprint_base_tokens < 0
             or self.footprint_token_compression_ratio < 0.0
@@ -835,6 +839,10 @@ def _deserialize_validator(raw: dict[str, Any]) -> ValidatorPredicateConfig:
         tier1_latency_seconds=float(raw.get("tier1_latency_seconds", d.tier1_latency_seconds)),
         tier2_latency_seconds=_maybe_dist(
             raw.get("tier2_latency_seconds"), d.tier2_latency_seconds
+        ),
+        use_compact_footprint=bool(raw.get("use_compact_footprint", d.use_compact_footprint)),
+        full_history_judge_cache_discount=float(
+            raw.get("full_history_judge_cache_discount", d.full_history_judge_cache_discount)
         ),
         footprint_base_tokens=int(raw.get("footprint_base_tokens", d.footprint_base_tokens)),
         footprint_token_compression_ratio=float(

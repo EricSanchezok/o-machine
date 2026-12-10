@@ -49,6 +49,7 @@ class CompactFootprint:
     is_structured_read_only: bool
     summarized_step_count: int = 0
     summarized_content_tokens: int = 0
+    raw_content_tokens: int = 0
     intent_vectors: tuple[tuple[float, ...], ...] = ()
 
     @property
@@ -69,6 +70,7 @@ class CompactFootprint:
             is_structured_read_only=True,
             summarized_step_count=0,
             summarized_content_tokens=0,
+            raw_content_tokens=0,
             intent_vectors=(),
         )
 
@@ -84,6 +86,7 @@ class CompactFootprint:
             summarized_content_tokens=(
                 self.summarized_content_tokens + other.summarized_content_tokens
             ),
+            raw_content_tokens=self.raw_content_tokens + other.raw_content_tokens,
             intent_vectors=merged_vectors,
         )
 
@@ -173,6 +176,7 @@ class TwoTierValidator:
         active_batch_arrival_ids: frozenset[int],
         active_footprint: CompactFootprint,
         enable_tier1_filter: bool,
+        persistent_history_tokens: int = 0,
     ) -> ArrivalCheckOutcome:
         """Evaluate arrival classifier D_arr(x_i, u) -> {COMMUTE, COALESCE}."""
         ground_truth_should_coalesce = (
@@ -218,9 +222,19 @@ class TwoTierValidator:
             is_arrival_check=True,
         )
         latency = max(0.0, self._config.tier2_latency_seconds.sample_float(self._rng))
-        content_tokens = (
-            incoming_arrival.arrival_input_tokens + active_footprint.summarized_content_tokens
-        )
+        if self._config.use_compact_footprint:
+            content_tokens = (
+                incoming_arrival.arrival_input_tokens + active_footprint.summarized_content_tokens
+            )
+        else:
+            cached_hist = int(
+                round(self._config.full_history_judge_cache_discount * persistent_history_tokens)
+            )
+            content_tokens = (
+                cached_hist
+                + incoming_arrival.arrival_input_tokens
+                + active_footprint.raw_content_tokens
+            )
         cost_usd = self._config.estimate_tier2_call_usd(content_footprint_tokens=content_tokens)
         return ArrivalCheckOutcome(
             decision=ArrivalDecision.COALESCE if predicted_conflict else ArrivalDecision.COMMUTE,
@@ -237,6 +251,7 @@ class TwoTierValidator:
         trajectory_footprint: CompactFootprint,
         enable_tier1_filter: bool,
         full_ground_truth_trajectory_footprint: CompactFootprint | None = None,
+        persistent_history_tokens: int = 0,
     ) -> CommitValidationOutcome:
         """Evaluate validation predicate D_val(Delta_{v_u:v}, u) -> {COMMUTE, CONFLICT}."""
         gt_traj = (
@@ -287,10 +302,20 @@ class TwoTierValidator:
             is_arrival_check=False,
         )
         latency = max(0.0, self._config.tier2_latency_seconds.sample_float(self._rng))
-        content_tokens = (
-            suffix_footprint.summarized_content_tokens
-            + trajectory_footprint.summarized_content_tokens
-        )
+        if self._config.use_compact_footprint:
+            content_tokens = (
+                suffix_footprint.summarized_content_tokens
+                + trajectory_footprint.summarized_content_tokens
+            )
+        else:
+            cached_hist = int(
+                round(self._config.full_history_judge_cache_discount * persistent_history_tokens)
+            )
+            content_tokens = (
+                cached_hist
+                + suffix_footprint.raw_content_tokens
+                + trajectory_footprint.raw_content_tokens
+            )
         cost_usd = self._config.estimate_tier2_call_usd(content_footprint_tokens=content_tokens)
         return CommitValidationOutcome(
             decision=CommitDecision.CONFLICT if predicted_conflict else CommitDecision.COMMUTE,

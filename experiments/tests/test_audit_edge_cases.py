@@ -312,3 +312,20 @@ def test_randomized_ensemble_and_bounded_queue_coalescing(tmp_path: Path) -> Non
     bounded_reports, _ = run_experiment_suite(bounded_cfg)
     ours_bounded = next(r for r in bounded_reports if r.strategy_label == "staged_commutative")
     assert ours_bounded.leaked_effect_count.mean == 0.0
+
+
+def test_compact_footprint_cuts_tier2_judge_usd_cost_dramatically_vs_full_history() -> None:
+    """Disabling compact footprints F_u inflates Tier 2 judge billing over 100K+ histories."""
+    compact_cfg = build_preset_config("canonical_mixed_stream", trials=6).with_override(
+        "validator.judge_usd_per_million_input_tokens", 2.50
+    )
+    full_hist_cfg = compact_cfg.with_override(
+        "validator.use_compact_footprint", False
+    ).with_override("validator.full_history_judge_cache_discount", 1.0)
+
+    compact_reports, _ = run_experiment_suite(compact_cfg)
+    full_reports, _ = run_experiment_suite(full_hist_cfg)
+
+    ours_compact = next(r for r in compact_reports if r.strategy_label == "staged_commutative")
+    ours_full = next(r for r in full_reports if r.strategy_label == "staged_commutative")
+    assert ours_full.validator_cost_usd.mean > ours_compact.validator_cost_usd.mean * 20.0

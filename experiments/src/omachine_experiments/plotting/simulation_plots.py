@@ -892,6 +892,211 @@ def plot_group3_judge_robustness(
     return _save_pdf_and_optional_png(fig, output_pdf_path, also_save_png=True)
 
 
+def plot_appendix_judge_limits(
+    results_dir: Path,
+    output_pdf_path: Path,
+) -> Path:
+    """Render Appendix C 1x2 figure: Extreme Judge Latency Boundary & Compact-Footprint USD Cost."""
+    _configure_publication_style()
+    fig, axes = plt.subplots(1, 2, figsize=(6.0, 2.55))
+    fig.subplots_adjust(wspace=0.58, top=0.86, bottom=0.21, left=0.09, right=0.97)
+    ax_lat, ax_cost = axes[0], axes[1]
+
+    # ------------------------------------------------------------------------
+    # Panel (a): Extreme Judge Latency Boundary (1s -> 120s)
+    # ------------------------------------------------------------------------
+    lat_rows = _load_summary_csv(results_dir / "judge_latency_boundary_sweep" / "summary.csv")
+    by_strat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in lat_rows:
+        by_strat[str(row["strategy_label"])].append(row)
+
+    om_pts = sorted(by_strat["staged_commutative"], key=lambda r: float(r["sweep_parameter_value"]))
+    occ_pts = sorted(
+        by_strat["buffered_strict_occ"], key=lambda r: float(r["sweep_parameter_value"])
+    )
+    q_pts = sorted(
+        by_strat["intra_session_queueing"], key=lambda r: float(r["sweep_parameter_value"])
+    )
+
+    xs = np.array([float(p["sweep_parameter_value"]) for p in om_pts], dtype=np.float64)
+    om_wait_m = np.array([float(p["mean_extra_wait_seconds_mean"]) for p in om_pts]) / 60.0
+    om_wait_ci = np.array([float(p["mean_extra_wait_seconds_ci95"]) for p in om_pts]) / 60.0
+    om_qresp_m = np.array([float(p["interactive_response_seconds_mean"]) for p in om_pts]) / 60.0
+    occ_wait_m = np.array([float(p["mean_extra_wait_seconds_mean"]) for p in occ_pts]) / 60.0
+    q_wait_mean = float(np.mean([float(p["mean_extra_wait_seconds_mean"]) for p in q_pts])) / 60.0
+
+    ax_lat.axvline(75.0, color="#DC2626", linestyle=":", linewidth=1.0, zorder=1)
+    ax_lat.text(
+        70.0,
+        q_wait_mean * 0.68,
+        r"$\bar{\Delta}=75\mathrm{s}$",
+        color="#DC2626",
+        fontsize=6.5,
+        ha="right",
+        va="center",
+    )
+    ax_lat.axhline(
+        q_wait_mean,
+        color="#52525B",
+        linestyle="--",
+        linewidth=1.1,
+        label="Queue wait",
+        zorder=2,
+    )
+    ax_lat.plot(
+        xs,
+        occ_wait_m,
+        color="#2563EB",
+        marker="o",
+        markersize=3.8,
+        linewidth=1.35,
+        label="Strict OCC wait",
+        zorder=4,
+    )
+    ax_lat.plot(
+        xs,
+        om_wait_m,
+        color="#047857",
+        marker="*",
+        markersize=5.8,
+        linewidth=1.9,
+        label="O-Machine wait",
+        zorder=6,
+    )
+    ax_lat.fill_between(
+        xs,
+        np.maximum(0.0, om_wait_m - om_wait_ci),
+        om_wait_m + om_wait_ci,
+        color="#047857",
+        alpha=0.14,
+        zorder=3,
+    )
+    ax_lat.plot(
+        xs,
+        om_qresp_m,
+        color="#0D9488",
+        linestyle="-.",
+        marker="^",
+        markersize=3.6,
+        linewidth=1.25,
+        label="O-Machine quick",
+        zorder=5,
+    )
+
+    ax_lat.set_xscale("log")
+    ax_lat.set_xticks([1.0, 2.4, 10.0, 30.0, 60.0, 120.0])
+    ax_lat.xaxis.set_major_formatter(
+        mticker.FuncFormatter(lambda v, _: "2.4s" if abs(v - 2.4) < 0.2 else f"{int(round(v))}s")
+    )
+    ax_lat.xaxis.set_minor_locator(mticker.NullLocator())
+    ax_lat.set_ylim(0.0, max(44.0, q_wait_mean * 1.15, float(np.max(occ_wait_m)) * 1.15))
+    ax_lat.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{int(round(v))}m"))
+    ax_lat.set_xlabel(r"Tier 2 judge latency $\tau_{\mathrm{chk}}$ (s)")
+    ax_lat.set_ylabel(r"Latency / extra wait ($\downarrow$)")
+    ax_lat.set_title("(a) Extreme Judge Latency")
+    ax_lat.legend(
+        loc="center left",
+        bbox_to_anchor=(0.01, 0.62),
+        fontsize=5.8,
+        frameon=False,
+        handlelength=1.4,
+    )
+
+    # ------------------------------------------------------------------------
+    # Panel (b): Judge Pricing & Compact Footprint F_u vs. Full History (USD)
+    # ------------------------------------------------------------------------
+    cost_rows = {
+        str(r["strategy_label"]): r
+        for r in _load_summary_csv(results_dir / "judge_cost_footprint_ablation" / "summary.csv")
+    }
+    ordered_bars = [
+        ("flash_compact", "Flash + $F_u$"),
+        ("frontier_compact", "Frontier + $F_u$"),
+        ("opus_compact", "Opus 100x + $F_u$"),
+        ("flash_full_cached", "Flash + Full (c)"),
+        ("frontier_full_cached", "Frontier + Full (c)"),
+        ("frontier_full_uncached", "Frontier + Full (u)"),
+    ]
+    ys = np.arange(len(ordered_bars), dtype=np.float64)
+    oracle_usds = []
+    judge_usds = []
+    labels = []
+    for key, lbl in ordered_bars:
+        row = cost_rows[key]
+        tot = float(row["total_cost_usd_mean"])
+        j = float(row["validator_cost_usd_mean"])
+        oracle_usds.append(max(0.0, tot - j))
+        judge_usds.append(j)
+        labels.append(lbl)
+
+    queue_usd = float(cost_rows["queue_ref"]["total_cost_usd_mean"])
+    occ_usd = float(cost_rows["strict_occ_ref"]["total_cost_usd_mean"])
+
+    ax_cost.barh(
+        ys,
+        oracle_usds,
+        height=0.58,
+        color="#047857",
+        alpha=0.88,
+        label="Main model",
+        zorder=3,
+    )
+    ax_cost.barh(
+        ys,
+        judge_usds,
+        left=oracle_usds,
+        height=0.58,
+        color="#DC2626",
+        alpha=0.85,
+        label="Tier 2 judge",
+        zorder=4,
+    )
+    ax_cost.axvline(
+        queue_usd,
+        color="#52525B",
+        linestyle="--",
+        linewidth=0.95,
+        alpha=0.75,
+        label=f"Queue (${queue_usd:.0f})",
+        zorder=2,
+    )
+    ax_cost.axvline(
+        occ_usd,
+        color="#2563EB",
+        linestyle=":",
+        linewidth=1.15,
+        alpha=0.80,
+        label=f"Strict OCC (${occ_usd:.0f})",
+        zorder=2,
+    )
+
+    max_tot = max(o + j for o, j in zip(oracle_usds, judge_usds, strict=True))
+    ax_cost.set_xlim(0.0, max_tot * 1.24)
+    for y_pos, o_val, j_val in zip(ys, oracle_usds, judge_usds, strict=True):
+        tot = o_val + j_val
+        ax_cost.text(
+            tot + max_tot * 0.025,
+            y_pos,
+            f"${tot:.1f}",
+            va="center",
+            ha="left",
+            fontsize=6.3,
+            color="#111827",
+            bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0, "alpha": 1.0},
+            zorder=6,
+        )
+
+    ax_cost.set_yticks(ys)
+    ax_cost.set_yticklabels(labels, fontsize=6.6)
+    ax_cost.invert_yaxis()
+    ax_cost.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"${int(round(v))}"))
+    ax_cost.set_xlabel(r"Session API cost (USD, $\downarrow$)")
+    ax_cost.set_title("(b) Judge Cost and Footprints")
+    ax_cost.legend(loc="upper right", fontsize=5.8, frameon=False, handlelength=1.4)
+
+    return _save_pdf_and_optional_png(fig, output_pdf_path, also_save_png=True)
+
+
 def generate_all_simulation_plots(results_dir: Path, output_dir: Path) -> list[Path]:
     """Generate all three publication vector PDF figures from `results_dir`."""
     generated: list[Path] = []
@@ -930,6 +1135,18 @@ def generate_all_simulation_plots(results_dir: Path, output_dir: Path) -> list[P
             plot_group3_judge_robustness(
                 results_dir=results_dir,
                 output_pdf_path=output_dir / "sim_group3_robustness.pdf",
+            )
+        )
+
+    appendix_required = (
+        "judge_latency_boundary_sweep",
+        "judge_cost_footprint_ablation",
+    )
+    if all((results_dir / name / "summary.csv").is_file() for name in appendix_required):
+        generated.append(
+            plot_appendix_judge_limits(
+                results_dir=results_dir,
+                output_pdf_path=output_dir / "sim_appendix_judge_limits.pdf",
             )
         )
 
