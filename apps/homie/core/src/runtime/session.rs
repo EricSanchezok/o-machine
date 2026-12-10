@@ -205,6 +205,7 @@ fn handle_data_event(
 
     match event {
         DataEvent::Connected { reconnected } => {
+            tracing::info!(reconnected, source_id, "oms data plane connected");
             let (machine_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
                 guard.connection = ConnectionState::Connected;
@@ -230,6 +231,7 @@ fn handle_data_event(
             handle_data_frame(shared, client, generation, cancel, frame);
         }
         DataEvent::Disconnected { error, will_retry } => {
+            tracing::warn!(%error, will_retry, source_id, "oms data plane disconnected");
             let (machine_snap, chat_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
                 guard.connection = if will_retry {
@@ -283,6 +285,7 @@ fn handle_data_frame(
             idempotency_key,
             event_id,
         } => {
+            tracing::info!(event_id, "oms data ack received");
             let chat_snap = {
                 let mut guard = shared.write_state();
                 guard.chat.apply_ack(&idempotency_key, event_id);
@@ -316,6 +319,13 @@ fn handle_data_frame(
             } else {
                 None
             };
+            tracing::info!(
+                event_id = event.id,
+                is_assistant,
+                is_user,
+                has_bubble = bubble_preview.is_some(),
+                "oms channel event received"
+            );
             let (chat_snap, avatar_snap, uncached_blobs) = {
                 let mut guard = shared.write_state();
                 let uncached = guard.chat.ingest_event(&event);
@@ -361,10 +371,22 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
             tracing::warn!(%code, %message, turn_id, "foreground stream reported error");
             Some(message.clone())
         }
-        _ => None,
+        StreamFrame::CapabilityCall { name, .. } => {
+            tracing::info!(turn_id, capability = %name, "foreground stream capability call");
+            None
+        }
+        StreamFrame::End { event_id } => {
+            tracing::info!(turn_id, ?event_id, "foreground stream ended");
+            None
+        }
+        StreamFrame::Reasoning { .. }
+        | StreamFrame::Text { .. }
+        | StreamFrame::CapabilityResult { .. } => None,
     };
-    let (chat_snap, avatar_snap) = {
+    let (chat_snap, avatar_snap, started_turn) = {
         let mut guard = shared.write_state();
+        let started_turn = guard.chat.snapshot().stream.turn_id != Some(turn_id)
+            && !matches!(frame, StreamFrame::End { .. });
         let prev_activity = guard.chat.activity();
         let prev_capability = guard.chat.active_capability().map(str::to_owned);
         guard.chat.apply_stream_frame(turn_id, frame);
@@ -386,8 +408,12 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
         (
             guard.chat.snapshot(),
             avatar_changed.then(|| guard.avatar_intent()),
+            started_turn,
         )
     };
+    if started_turn {
+        tracing::info!(turn_id, "foreground stream started");
+    }
     shared.emit(HomieEvent::ChatChanged(chat_snap));
     if let Some(avatar) = avatar_snap {
         shared.emit(HomieEvent::AvatarChanged(avatar));

@@ -459,12 +459,26 @@ impl HomieRuntime {
     /// and transmits an idempotent `DataClientFrame::Send` frame over the Data Plane.
     pub async fn send_message(&self, input: &SendMessageInput) -> Result<ChatSnapshot> {
         let session = self.active_session()?;
+        let connection = self.shared.read_state().connection;
+        if connection != ConnectionState::Connected {
+            tracing::warn!(
+                ?connection,
+                "homie chat send rejected: server not connected"
+            );
+            return Err(HomieError::NotConnected);
+        }
         let trimmed_text = input.text.trim();
         if trimmed_text.is_empty() && input.attachment_paths.is_empty() {
             return Err(HomieError::InvalidArgument(
                 "message must contain text or at least one attachment".to_owned(),
             ));
         }
+        tracing::info!(
+            text_len = trimmed_text.len(),
+            attachments = input.attachment_paths.len(),
+            urgent = input.urgent,
+            "homie chat send submitted"
+        );
 
         let mut proto_parts = Vec::new();
         let mut ui_parts = Vec::new();
