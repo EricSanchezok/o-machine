@@ -173,6 +173,23 @@ async function readExtensionVersions(repoRoot) {
   return out;
 }
 
+async function readCargoLockWorkspaceVersions(repoRoot) {
+  const lockPath = path.join(repoRoot, 'Cargo.lock');
+  const raw = await readFile(lockPath, 'utf8');
+  const blocks = raw.split(/\r?\n\[\[package\]\]\r?\n/);
+  const out = [];
+  for (let i = 1; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (/^source\s*=/m.test(block)) continue;
+    const nameMatch = /^name\s*=\s*"([^"]+)"/m.exec(block);
+    const verMatch = /^version\s*=\s*"([^"]+)"/m.exec(block);
+    if (nameMatch && verMatch) {
+      out.push({ name: nameMatch[1], version: verMatch[1] });
+    }
+  }
+  return out;
+}
+
 async function extractTrustRoot(repoRoot) {
   const trustPath = path.join(repoRoot, 'crates/proto/src/extension/trust.rs');
   const raw = await readFile(trustPath, 'utf8');
@@ -325,6 +342,18 @@ async function runCheck(flags) {
     }
   }
 
+  const lockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT);
+  if (lockMembers.length === 0) {
+    throw new Error('Cargo.lock contains zero workspace member entries');
+  }
+  for (const member of lockMembers) {
+    if (member.version !== parsedWorkspace.version) {
+      throw new Error(
+        `Cargo.lock drift: workspace package '${member.name}' has version '${member.version}', expected '${parsedWorkspace.version}' (run 'cargo update --workspace')`,
+      );
+    }
+  }
+
   if (typeof flags.tag === 'string' && flags.tag.trim()) {
     const parsedTag = parseSemVer(flags.tag.trim());
     if (parsedTag.version !== parsedWorkspace.version) {
@@ -392,9 +421,9 @@ async function runBump(positionals, flags) {
   }
 
   if (!flags['skip-cargo-lock']) {
-    execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], {
+    execFileSync('cargo', ['update', '--workspace'], {
       cwd: REPO_ROOT,
-      stdio: ['ignore', 'ignore', 'inherit'],
+      stdio: ['ignore', 'inherit', 'inherit'],
     });
   }
 

@@ -104,6 +104,8 @@ jobs:
             echo ""
             echo "### After Merging This PR"
             echo ""
+            echo "> **Note (zero-PAT \`GITHUB_TOKEN\`)**: PRs opened by \`GITHUB_TOKEN\` do not auto-trigger PR check workflows. Close and reopen this PR (1 click, or \`gh pr close <N> && gh pr reopen <N>\`) to run full PR CI under \`Protect main\`."
+            echo ""
             echo "Once CI is green and this PR is merged into \`${BASE_REF}\`, cut the signed release tag from the merged commit:"
             echo ""
             echo '```bash'
