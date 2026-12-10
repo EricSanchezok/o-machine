@@ -495,12 +495,16 @@ impl HomieRuntime {
         }
 
         let idempotency_key = generate_idempotency_key();
-        let optimistic_snap = {
+        let (optimistic_snap, cleared_avatar) = {
             let mut guard = self.shared.write_state();
             guard.chat.record_pending(idempotency_key.clone(), ui_parts);
-            guard.chat.snapshot()
+            let cleared = guard.bubble.take().is_some().then(|| guard.avatar_intent());
+            (guard.chat.snapshot(), cleared)
         };
         self.shared.emit(HomieEvent::ChatChanged(optimistic_snap));
+        if let Some(avatar_snap) = cleared_avatar {
+            self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        }
 
         let priority = if input.urgent {
             Priority::Urgent

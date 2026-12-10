@@ -236,6 +236,17 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   },
 
   subscribe: async () => {
+    let pendingStreamChat: ChatSnapshot | null = null;
+    let streamChatRaf: number | null = null;
+
+    const cancelPendingStreamChat = () => {
+      if (streamChatRaf !== null) {
+        cancelAnimationFrame(streamChatRaf);
+        streamChatRaf = null;
+      }
+      pendingStreamChat = null;
+    };
+
     const unlisteners = await Promise.all([
       homieBridge.onEvent<MachineSnapshot>(HOMIE_EVENTS.MACHINE_CHANGED, (machine) => {
         set({ machine });
@@ -249,6 +260,27 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
       }),
       homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
+        const prev = get().chat;
+        const isPureStreamDelta =
+          chat.stream.active &&
+          prev.stream.active &&
+          chat.stream.turnId === prev.stream.turnId &&
+          chat.messages.length === prev.messages.length;
+
+        if (isPureStreamDelta) {
+          pendingStreamChat = chat;
+          if (streamChatRaf === null) {
+            streamChatRaf = requestAnimationFrame(() => {
+              streamChatRaf = null;
+              const next = pendingStreamChat;
+              pendingStreamChat = null;
+              if (next) set({ chat: next });
+            });
+          }
+          return;
+        }
+
+        cancelPendingStreamChat();
         set({ chat });
       }),
       homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
@@ -285,6 +317,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       }),
     ]);
     return () => {
+      cancelPendingStreamChat();
       for (const unlisten of unlisteners) unlisten();
     };
   },
@@ -321,7 +354,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   sendMessage: async (input) => {
     const chat = await homieBridge.sendMessage(input);
-    set({ chat });
+    set((prev) => (prev.chat.stream.active && !chat.stream.active ? prev : { chat }));
     return chat;
   },
 

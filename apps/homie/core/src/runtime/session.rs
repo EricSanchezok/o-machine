@@ -308,14 +308,24 @@ fn handle_data_frame(
         DataServerFrame::Stream { turn_id, frame } => {
             let (chat_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
+                let prev_activity = guard.chat.activity();
+                let prev_capability = guard.chat.active_capability().map(str::to_owned);
                 guard.chat.apply_stream_frame(turn_id, &frame);
-                (guard.chat.snapshot(), guard.avatar_intent())
+                let avatar_changed = guard.chat.activity() != prev_activity
+                    || guard.chat.active_capability() != prev_capability.as_deref();
+                (
+                    guard.chat.snapshot(),
+                    avatar_changed.then(|| guard.avatar_intent()),
+                )
             };
             shared.emit(HomieEvent::ChatChanged(chat_snap));
-            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+            if let Some(avatar) = avatar_snap {
+                shared.emit(HomieEvent::AvatarChanged(avatar));
+            }
         }
         DataServerFrame::Event { event } => {
             let is_assistant = matches!(event.kind, EventKind::Assistant(_));
+            let is_user = matches!(event.kind, EventKind::User { .. });
             let bubble_preview = if is_assistant {
                 extract_bubble_preview(&event)
             } else {
@@ -338,6 +348,8 @@ fn handle_data_frame(
                         });
                     }
                     Some(guard.avatar_intent())
+                } else if is_user {
+                    guard.bubble.take().is_some().then(|| guard.avatar_intent())
                 } else {
                     None
                 };
@@ -475,14 +487,15 @@ fn handle_live_signal(
             shared.emit(HomieEvent::AvatarChanged(avatar_snap));
         }
         Signal::TurnFinished { actor, .. } => {
+            // Do not call `clear_stream()` here: `WS /v1/signal` is independent of `WS /v1/data`
+            // and can arrive ahead of trailing `StreamFrame::Text` / `Event` / `StreamFrame::End`
+            // frames. `StreamFrame::End` on the Data Plane is the sole causal stream terminator.
             if matches!(actor, Actor::Foreground) {
-                let (chat_snap, avatar_snap) = {
+                let avatar_snap = {
                     let mut guard = shared.write_state();
-                    guard.chat.clear_stream();
                     shared.record_cue(&mut guard, AvatarCueKind::Celebrate);
-                    (guard.chat.snapshot(), guard.avatar_intent())
+                    guard.avatar_intent()
                 };
-                shared.emit(HomieEvent::ChatChanged(chat_snap));
                 shared.emit(HomieEvent::AvatarChanged(avatar_snap));
             }
         }

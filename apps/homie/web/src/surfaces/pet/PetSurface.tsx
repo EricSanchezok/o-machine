@@ -41,7 +41,6 @@ export function PetSurface() {
   );
   const machineConnection = useHomieStore((s) => s.machine.connection);
   const streaming = useHomieStore((s) => s.chat.stream.active);
-  const streamText = useHomieStore((s) => s.chat.stream.textPreview);
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
   const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
@@ -391,8 +390,6 @@ export function PetSurface() {
         >
           <PetBubble
             bubble={avatar.bubble}
-            streamText={streamText}
-            streaming={streaming}
             dnd={avatar.dnd}
             onReply={handleBubbleReply}
             onOpenPanel={handleOpenPanel}

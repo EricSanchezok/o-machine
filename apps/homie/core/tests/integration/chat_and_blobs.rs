@@ -169,3 +169,118 @@ async fn cancel_turn_aborts_in_flight_foreground_oracle() -> TestResult {
     runtime.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, mut rx) = rig.pair_fresh_homie("stream-mac").await?;
+    let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
+
+    // Turn 1: deliver a committed assistant reply so a PetBubble is visible.
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "call-send-t1",
+        "send",
+        json!({
+            "target": source_id,
+            "parts": [{ "type": "text", "text": "First reply bubble" }]
+        }),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "turn 1".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+        })
+        .await?;
+
+    wait_for_event(&mut rx, "turn 1 complete", |ev| {
+        matches!(
+            ev,
+            HomieEvent::ChatChanged(snap)
+                if !snap.stream.active
+                    && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
+        )
+    })
+    .await?;
+    assert!(
+        runtime
+            .avatar_snapshot()
+            .bubble
+            .as_ref()
+            .is_some_and(|b| b.text == "First reply bubble")
+    );
+
+    // Turn 2: stream 6 consecutive text deltas, then commit a second reply.
+    rig.oracle.push(ScriptedStep::streaming(
+        Vec::new(),
+        vec!["a", "b", "c", "d", "e", "f"],
+        call_turn(
+            "call-send-t2",
+            "send",
+            json!({
+                "target": source_id,
+                "parts": [{ "type": "text", "text": "Second reply bubble" }]
+            }),
+        ),
+    ));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "turn 2".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+        })
+        .await?;
+
+    // Stale bubble from Turn 1 must be cleared immediately on sending Turn 2.
+    assert!(runtime.avatar_snapshot().bubble.is_none());
+
+    let mut speaking_avatar_events = 0_usize;
+    let mut text_chat_deltas = 0_usize;
+    loop {
+        let ev = timeout_op("turn 2 event", rx.recv()).await??;
+        match ev {
+            HomieEvent::AvatarChanged(intent) if intent.phase == AvatarPhase::Speaking => {
+                speaking_avatar_events += 1;
+            }
+            HomieEvent::ChatChanged(snap) => {
+                if snap.stream.active && !snap.stream.text_preview.is_empty() {
+                    text_chat_deltas += 1;
+                }
+                if !snap.stream.active
+                    && snap
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == ChatMessageRole::Assistant)
+                        .count()
+                        >= 2
+                {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        text_chat_deltas >= 2,
+        "expected streamed text deltas, got {text_chat_deltas}"
+    );
+    assert!(
+        speaking_avatar_events < text_chat_deltas,
+        "redundant AvatarChanged emitted on every text delta ({speaking_avatar_events} vs {text_chat_deltas})"
+    );
+    assert!(
+        runtime
+            .avatar_snapshot()
+            .bubble
+            .as_ref()
+            .is_some_and(|b| b.text == "Second reply bubble")
+    );
+
+    runtime.shutdown().await;
+    Ok(())
+}
