@@ -195,7 +195,8 @@ impl<'a, T: EmbodiedControlTransport> EmbodiedControlHandle<'a, T> {
         .await
     }
 
-    /// Probes connectivity and latency of a remote Cerebellum (`"<ns>.cerebellum.test"`).
+    /// Probes connectivity and latency of a remote Cerebellum (`"<ns>.cerebellum.test"`),
+    /// resetting any open circuit breaker when the probe succeeds.
     pub async fn cerebellum_test(&self, id: &str) -> sdk::Result<CerebellumTestReport> {
         self.call_typed(
             CONTROL_CEREBELLUM_TEST,
@@ -351,7 +352,8 @@ pub trait EmbodiedControlClient: EmbodiedControlTransport {
     ) -> sdk::Result<CerebellumSummary>;
     /// Removes a remote Cerebellum (`"embodied.cerebellum.remove"`).
     async fn embodied_cerebellum_remove(&self, id: &str) -> sdk::Result<RemoveResponse>;
-    /// Probes connectivity and latency of a remote Cerebellum (`"embodied.cerebellum.test"`).
+    /// Probes connectivity and latency of a remote Cerebellum (`"embodied.cerebellum.test"`),
+    /// resetting any open circuit breaker when the probe succeeds.
     async fn embodied_cerebellum_test(&self, id: &str) -> sdk::Result<CerebellumTestReport>;
     /// Lists registered Bodies (`"embodied.body.list"`).
     async fn embodied_body_list(&self, req: &BodyListRequest) -> sdk::Result<BodyListResponse>;

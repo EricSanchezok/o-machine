@@ -1045,7 +1045,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
 
     let primary_cfg = MockCerebellumConfig::default();
     primary_cfg.fail_requests.store(true, Ordering::Relaxed);
-    let primary_srv = MockCerebellumServer::start(primary_cfg).await?;
+    let primary_srv = MockCerebellumServer::start(primary_cfg.clone()).await?;
 
     let fallback_cfg = MockCerebellumConfig::default();
     *fallback_cfg
@@ -1063,7 +1063,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "openai_fb".to_owned(),
             display_name: None,
-            protocol: CerebellumProtocol::OpenAiStructured,
+            protocol: CerebellumProtocol::OpenAiChat,
             endpoint: format!("{}/v1/chat/completions", fallback_srv.base_url),
             model: Some("mock-fast-llm".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice, ActionMode::StructuredCommand],
@@ -1271,6 +1271,55 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         "circuit breaker must fail over to openai_fb and execute opt_b"
     );
 
+    // Verify primary circuit is open, a failing `cerebellum.test` keeps it open, and a passing
+    // `cerebellum.test` closes the circuit so the primary immediately resumes handling ticks.
+    let tripped = harness
+        .admin
+        .embodied_cerebellum_get("custom_primary")
+        .await?;
+    assert!(tripped.circuit_open);
+    assert!(tripped.consecutive_failures >= 2);
+
+    let failed_probe = harness
+        .admin
+        .embodied_cerebellum_test("custom_primary")
+        .await?;
+    assert!(!failed_probe.ok);
+    let still_tripped = harness
+        .admin
+        .embodied_cerebellum_get("custom_primary")
+        .await?;
+    assert!(still_tripped.circuit_open);
+
+    primary_cfg.fail_requests.store(false, Ordering::Relaxed);
+    let healthy_probe = harness
+        .admin
+        .embodied_cerebellum_test("custom_primary")
+        .await?;
+    assert!(
+        healthy_probe.ok,
+        "recovered primary probe should pass: {healthy_probe:?}"
+    );
+    let recovered = harness
+        .admin
+        .embodied_cerebellum_get("custom_primary")
+        .await?;
+    assert!(!recovered.circuit_open);
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert!(recovered.last_error.is_none());
+
+    body.send_perception(simple_perception(3, "primary recovered tick", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(4), || async {
+            body.executes.lock().await.iter().any(|e| {
+                matches!(&e.payload, BodyExecutePayload::Discrete { option_id, .. } if option_id == "opt_a")
+            })
+        })
+        .await,
+        "recovered custom_primary must resume executing opt_a after passing cerebellum.test"
+    );
+
     // Switch per-directive to stateful `vla_arm` (`ActionChunk`), verify chunk execution + `/reset` on detach!
     harness.oracle.push_turn(vec![CapabilityCall::new(
         "c3",
@@ -1289,7 +1338,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         .await?;
     let _ = harness.wait_bot_call_idle(&bot.id, "c3").await?;
 
-    body.send_perception(simple_perception(3, "vla tick", None))
+    body.send_perception(simple_perception(4, "vla tick", None))
         .await?;
     assert!(
         wait_until(Duration::from_secs(4), || async {
@@ -3195,7 +3244,7 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
 /// Scenario 13: Client-Ready Solid API end-to-end verification on real loopback `GatewayServer`:
 /// 1. Live `control.list` reflection of all 24 `embodied.*` actions with JSON `input_schema` and
 ///    `interface == Some("embodied")`, plus structured 4-check `embodied.test_config` doctor report.
-/// 2. `cerebellum.patch` (`FieldPatch` + `extra` partial upsert/delete) + `openai_structured`
+/// 2. `cerebellum.patch` (`FieldPatch` + `extra` partial upsert/delete) + `open_ai_chat`
 ///    `extra` forwarding into live `/v1/chat/completions` + filtered `cerebellum.list`.
 /// 3. `body.patch` + filtered `body.list` + read-only `body.sense(include_media=true)` chained
 ///    directly into Spec 0026 `blob.presign` + unauthenticated HTTP `GET /v1/blobs/{id}?ticket=...`
@@ -3328,7 +3377,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "oai_s1".to_owned(),
             display_name: Some("Initial OAI".to_owned()),
-            protocol: CerebellumProtocol::OpenAiStructured,
+            protocol: CerebellumProtocol::OpenAiChat,
             endpoint: format!("{}/v1/chat/completions", cereb_server.base_url),
             model: Some("fast-vlm".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
@@ -3416,7 +3465,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
     let oai_only = harness
         .admin
         .embodied_cerebellum_list(&CerebellumListRequest {
-            protocol: Some(CerebellumProtocol::OpenAiStructured),
+            protocol: Some(CerebellumProtocol::OpenAiChat),
             action_mode: Some(ActionMode::DiscreteChoice),
         })
         .await?;
@@ -3553,7 +3602,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
     let downloaded_bytes = http_resp.bytes().await?;
     assert_eq!(downloaded_bytes.as_ref(), TINY_JPEG);
 
-    // 5. Attach Bot + set directive -> verify `openai_structured` `extra` forwarding AND
+    // 5. Attach Bot + set directive -> verify `open_ai_chat` `extra` forwarding AND
     //    `session.trace` `after_step_sequence` incremental cursor pagination!
     let cap_attach =
         encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
@@ -3868,6 +3917,261 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
     lab_mgr.shutdown().await;
     sig_cancel.cancel();
     let _ = sig_task.await;
+    body.disconnect().await;
+    cereb_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 14: Official `TypeSafe` `SystemOne` (`/v1/systemone`), `OpenRouter` Decisions
+/// (`/api/alpha/decisions`), and graceful empty-`options[]` Lobby skip in `DiscreteChoice`.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let cereb_cfg = MockCerebellumConfig::default();
+    let cereb_server = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+
+    // 1. Register TypeSafe SystemOne dialect using `/v1` base prefix + explicit `extra.dialect`
+    //    (verifies no `/v1/v1/systemone` double-path regression) and verify live `cerebellum.test`.
+    let mut ts_extra = Map::new();
+    ts_extra.insert(
+        "dialect".to_owned(),
+        serde_json::Value::String("typesafe_systemone".to_owned()),
+    );
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "typesafe_jev".to_owned(),
+            display_name: Some("TypeSafe Jev".to_owned()),
+            protocol: CerebellumProtocol::DjevEvaluate,
+            endpoint: format!("{}/v1", cereb_server.base_url),
+            model: Some("jev-latest".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            observation_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("apikey_mock_typesafe".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: ts_extra,
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    let probe = harness
+        .admin
+        .embodied_cerebellum_test("typesafe_jev")
+        .await?;
+    assert!(probe.ok, "TypeSafe SystemOne probe failed: {probe:?}");
+
+    // Also verify OpenRouter Decisions dialect using `/api/alpha` base prefix + explicit `extra.dialect`
+    // (verifies no `/api/alpha/api/alpha/decisions` double-path regression and `choices` parsing).
+    let mut or_extra = Map::new();
+    or_extra.insert(
+        "dialect".to_owned(),
+        serde_json::Value::String("openrouter_decisions".to_owned()),
+    );
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "openrouter_jev".to_owned(),
+            display_name: Some("OpenRouter Decisions".to_owned()),
+            protocol: CerebellumProtocol::DjevEvaluate,
+            endpoint: format!("{}/api/alpha", cereb_server.base_url),
+            model: Some("~typesafe/jev-latest".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            observation_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: or_extra,
+            set_default_for_mode: None,
+        })
+        .await?;
+    let or_probe = harness
+        .admin
+        .embodied_cerebellum_test("openrouter_jev")
+        .await?;
+    assert!(
+        or_probe.ok,
+        "OpenRouter Decisions probe failed: {or_probe:?}"
+    );
+
+    // Clear probe requests before testing the Body control loop.
+    cereb_cfg.step_requests.lock().await.clear();
+
+    // 2. Register Body bound to `typesafe_jev`, attach Bot, set directive.
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "mc_lobby".to_owned(),
+            display_name: Some("Minecraft Lobby Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("typesafe_jev".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok = harness.admin.embodied_body_token_create("mc_lobby").await?;
+    let body = MockWsBody::connect(
+        harness.ws_addr,
+        &tok.bearer_token,
+        make_handshake(
+            "mc_lobby",
+            false,
+            vec![ActionMode::DiscreteChoice],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("mc_lobby")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("s14_attach", cap_attach, json!({ "body_id": "mc_lobby" })),
+        CapabilityCall::new(
+            "s14_dir",
+            cap_dir,
+            json!({ "body_id": "mc_lobby", "intent": "Gather oak logs when connected" }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("mc-bot", "Drive mc_lobby")
+                .with_parts(vec![Part::text("Attach and drive mc_lobby.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 3. Emit Lobby perception frames with empty `options: []` -> MUST NOT invoke remote Cerebellum,
+    //    MUST NOT emit `StepFailed`, and MUST NOT increment circuit-breaker failure count!
+    for seq in 1..=3 {
+        body.send_perception(BodyPerceptionFrame {
+            sequence: seq,
+            timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 100,
+            summary_text: "Lobby (not connected to any server)".to_owned(),
+            state: json!({ "connected": false }),
+            tensors: Vec::new(),
+            frames: Vec::new(),
+            cues: Vec::new(),
+            active_execution: None,
+            options: Vec::new(),
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    assert!(
+        cereb_cfg.step_requests.lock().await.is_empty(),
+        "empty options[] in DiscreteChoice must skip remote Cerebellum calls cleanly"
+    );
+    let cb_status = harness
+        .admin
+        .embodied_cerebellum_get("typesafe_jev")
+        .await?;
+    assert_eq!(cb_status.consecutive_failures, 0);
+    assert!(!cb_status.circuit_open);
+    let trace_empty = harness
+        .admin
+        .embodied_session_trace(&SessionTraceRequest {
+            body_id: "mc_lobby".to_owned(),
+            limit: Some(10),
+            after_step_sequence: None,
+        })
+        .await?;
+    assert!(
+        trace_empty.entries.is_empty(),
+        "expected no StepFailed trace entries while options[] is empty, got {:?}",
+        trace_empty.entries
+    );
+    let session_lobby = harness.admin.embodied_session_inspect("mc_lobby").await?;
+    assert_eq!(
+        session_lobby.total_steps, 0,
+        "empty options[] Lobby ticks must not inflate session total_steps"
+    );
+
+    // 4. Transition to Connected state with non-empty `options[]` -> TypeSafe SystemOne fires
+    //    with `state` + object `questions` (`action`, `axis:pace`, `escalation`) and executes!
+    body.send_perception(simple_perception(4, "Connected in forest biome", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await,
+        "expected Body to receive execute command once options[] became non-empty"
+    );
+    let session_connected = harness.admin.embodied_session_inspect("mc_lobby").await?;
+    assert_eq!(
+        session_connected.total_steps, 1,
+        "first connected tick after Lobby skip must be recorded as total_steps == 1"
+    );
+
+    let captured = cereb_cfg.step_requests.lock().await;
+    assert_eq!(captured.len(), 1);
+    let first_payload = &captured[0];
+    assert_eq!(
+        first_payload
+            .get("model")
+            .and_then(serde_json::Value::as_str),
+        Some("jev-latest")
+    );
+    assert!(
+        first_payload
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.contains("Gather oak logs") && s.contains("forest biome")),
+        "TypeSafe SystemOne payload must combine prefix + suffix into 'state'"
+    );
+    assert!(
+        first_payload
+            .pointer("/questions/action/criteria/opt_a")
+            .is_some()
+            && first_payload
+                .pointer("/questions/axis:speed_mode/criteria")
+                .is_some()
+            && first_payload
+                .pointer("/questions/escalation/criteria/none")
+                .is_some(),
+        "TypeSafe SystemOne payload must use object questions with criteria maps: {first_payload}"
+    );
+    drop(captured);
+
     body.disconnect().await;
     cereb_server.shutdown().await;
     harness.shutdown().await;

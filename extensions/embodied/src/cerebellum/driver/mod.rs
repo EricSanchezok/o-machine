@@ -62,7 +62,7 @@ pub(crate) fn build_driver(
 ) -> Arc<dyn CerebellumDriver> {
     match protocol {
         CerebellumProtocol::DjevEvaluate => Arc::new(djev::DjevDriver::new(http)),
-        CerebellumProtocol::OpenAiStructured => Arc::new(openai::OpenAiStructuredDriver::new(http)),
+        CerebellumProtocol::OpenAiChat => Arc::new(openai::OpenAiChatDriver::new(http)),
         CerebellumProtocol::ActionChunk => Arc::new(action_chunk::ActionChunkDriver::new(http)),
         CerebellumProtocol::HttpCustom => Arc::new(custom::CustomHttpDriver::new(http)),
     }

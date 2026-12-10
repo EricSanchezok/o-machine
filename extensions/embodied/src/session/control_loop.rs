@@ -164,17 +164,6 @@ async fn process_single_tick(
         return;
     };
 
-    // Check Directive TTL expiration before invoking remote Cerebellum.
-    let now_ms = coordinator.now_ms();
-    if let Some(exp) = ctx.directive.expires_at_ms
-        && now_ms >= exp
-    {
-        coordinator
-            .handle_directive_expired(body_id, ctx.directive.directive_revision)
-            .await;
-        return;
-    }
-
     // Resolve frames only when Cerebellum declares `supports_vision = true`.
     let frames = if ctx.resolved.spec.supports_vision {
         coordinator.resolve_cerebellum_frames(body_id, &frame.frames)

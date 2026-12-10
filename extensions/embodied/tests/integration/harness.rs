@@ -400,19 +400,15 @@ impl MockCerebellumServer {
         cfg: MockCerebellumConfig,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let app = Router::new()
-            .route(
-                "/health",
-                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
-            )
+            .route("/health", get(handle_health))
             .route("/api/evaluate", post(handle_djev))
+            .route("/v1/systemone", post(handle_typesafe_systemone))
+            .route("/api/alpha/decisions", post(handle_openrouter_decisions))
             .route("/v1/chat/completions", post(handle_openai))
             .route("/step", post(handle_action_chunk))
             .route("/reset", post(handle_reset))
             .route("/custom", post(handle_custom))
-            .route(
-                "/custom/health",
-                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
-            )
+            .route("/custom/health", get(handle_health))
             .route("/custom/reset", post(handle_reset))
             .with_state(cfg.clone());
 
@@ -455,6 +451,13 @@ async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode,
         ));
     }
     None
+}
+
+async fn handle_health(State(cfg): State<MockCerebellumConfig>) -> (StatusCode, Json<Value>) {
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
 async fn handle_djev(
@@ -530,6 +533,96 @@ async fn handle_djev(
         json!({ "choice": esc.unwrap_or_else(|| "none".to_owned()), "confidence": 0.95 }),
     );
     (StatusCode::OK, Json(json!({ "answers": answers })))
+}
+
+async fn handle_typesafe_systemone(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_requests.lock().await.push(payload.clone());
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let configured_choice = cfg
+        .selected_option
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let probs = cfg
+        .probabilities
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let esc = cfg
+        .escalation_code
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    let (choice, effective_probs) = if let Some(criteria) = payload
+        .pointer("/questions/action/criteria")
+        .and_then(Value::as_object)
+        && !criteria.contains_key(&configured_choice)
+    {
+        let first = criteria.keys().next().cloned().unwrap_or(configured_choice);
+        let mut p = BTreeMap::new();
+        p.insert(first.clone(), 0.96_f32);
+        (first, p)
+    } else {
+        (configured_choice, probs)
+    };
+
+    let mut answers = serde_json::Map::new();
+    answers.insert(
+        "action".to_owned(),
+        json!({
+            "type": "choice",
+            "choice": choice,
+            "confidence": 0.96,
+            "probabilities": effective_probs,
+        }),
+    );
+    if let Some(questions) = payload.get("questions").and_then(Value::as_object) {
+        for (name, q) in questions {
+            if name.starts_with("axis:")
+                && let Some(criteria) = q.get("criteria").and_then(Value::as_object)
+                && let Some((first_key, _)) = criteria.iter().next()
+            {
+                answers.insert(
+                    name.clone(),
+                    json!({ "type": "choice", "choice": first_key, "confidence": 0.95 }),
+                );
+            }
+        }
+        if questions.contains_key("escalation") {
+            answers.insert(
+                "escalation".to_owned(),
+                json!({
+                    "type": "choice",
+                    "choice": esc.unwrap_or_else(|| "none".to_owned()),
+                    "confidence": 0.99,
+                }),
+            );
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": payload.get("model").and_then(Value::as_str).unwrap_or("jev-1.14.0"),
+            "answers": answers,
+        })),
+    )
+}
+
+async fn handle_openrouter_decisions(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let (status, Json(mut body)) = handle_typesafe_systemone(State(cfg), Json(payload)).await;
+    if let Some(answers) = body.as_object_mut().and_then(|o| o.remove("answers")) {
+        body["choices"] = answers;
+    }
+    (status, Json(body))
 }
 
 async fn handle_openai(

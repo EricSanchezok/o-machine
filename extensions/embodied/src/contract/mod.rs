@@ -299,10 +299,11 @@ impl fmt::Display for ActionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CerebellumProtocol {
-    /// `DJev-serve` / `NanoJev` single-forward parallel option evaluation (`POST /api/evaluate`).
+    /// `TypeSafe` AI `SystemOne` (`POST /v1/systemone`), `OpenRouter` Decisions, or self-hosted
+    /// `DJev-serve` / `NanoJev` (`POST /api/evaluate`) parallel choice evaluation.
     DjevEvaluate,
     /// OpenAI-compatible `/chat/completions` endpoint with strict JSON output.
-    OpenAiStructured,
+    OpenAiChat,
     /// Remote VLA action-chunking server (`POST /step` + optional `POST /reset`).
     ActionChunk,
     /// Canonical `CerebellumStepRequest` / `CerebellumStepResponse` JSON pass-through endpoint.
@@ -310,12 +311,12 @@ pub enum CerebellumProtocol {
 }
 
 impl CerebellumProtocol {
-    /// Stable lowercase wire label.
+    /// Stable lowercase wire label matching serde representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DjevEvaluate => "djev_evaluate",
-            Self::OpenAiStructured => "openai_structured",
+            Self::OpenAiChat => "open_ai_chat",
             Self::ActionChunk => "action_chunk",
             Self::HttpCustom => "http_custom",
         }
@@ -386,7 +387,7 @@ pub struct CerebellumSpec {
     pub protocol: CerebellumProtocol,
     /// Remote HTTP(S) base URL or endpoint URL.
     pub endpoint: String,
-    /// Optional model identifier (required for `openai_structured`; optional for `djev`/`action_chunk`).
+    /// Optional model identifier (required for `open_ai_chat`; optional for `djev_evaluate`/`action_chunk`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Supported [`ActionMode`]s declared for compatibility verification.
@@ -406,10 +407,10 @@ pub struct CerebellumSpec {
     /// Optional per-endpoint HTTP timeout override in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Optional `max_tokens` cap for `openai_structured` (default `96`).
+    /// Optional `max_tokens` cap for `open_ai_chat` (default `256`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Optional normalized `reasoning_effort` hint for `openai_structured`.
+    /// Optional normalized `reasoning_effort` hint for `open_ai_chat`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional fallback Cerebellum ID used when this endpoint trips the circuit breaker.
@@ -484,10 +485,10 @@ pub struct CerebellumUpsertRequest {
     /// Optional per-request timeout in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Optional `max_tokens` for `openai_structured`.
+    /// Optional `max_tokens` for `open_ai_chat`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Optional normalized `reasoning_effort` for `openai_structured`.
+    /// Optional normalized `reasoning_effort` for `open_ai_chat`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional fallback Cerebellum ID.
@@ -1758,7 +1759,7 @@ pub fn body_dynamic_group_name(body_id: &str) -> String {
 pub fn default_modes_for_protocol(protocol: CerebellumProtocol) -> Vec<ActionMode> {
     match protocol {
         CerebellumProtocol::DjevEvaluate => vec![ActionMode::DiscreteChoice],
-        CerebellumProtocol::OpenAiStructured => {
+        CerebellumProtocol::OpenAiChat => {
             vec![ActionMode::StructuredCommand, ActionMode::DiscreteChoice]
         }
         CerebellumProtocol::ActionChunk => vec![ActionMode::ActionChunk],
@@ -1769,6 +1770,13 @@ pub fn default_modes_for_protocol(protocol: CerebellumProtocol) -> Vec<ActionMod
         ],
     }
 }
+
+/// Canonical `extra.dialect` values supported by `CerebellumProtocol::DjevEvaluate`.
+pub const DJEV_DIALECT_TYPESAFE_SYSTEMONE: &str = "typesafe_systemone";
+/// Canonical `extra.dialect` value for `OpenRouter` Decisions (`/api/alpha/decisions`).
+pub const DJEV_DIALECT_OPENROUTER_DECISIONS: &str = "openrouter_decisions";
+/// Canonical `extra.dialect` value for self-hosted `DJev-serve` / `NanoJev` (`/api/evaluate`).
+pub const DJEV_DIALECT_LOCAL_EVALUATE: &str = "local_evaluate";
 
 /// Validates that `spec` satisfies protocol and transport invariants.
 pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
@@ -1786,13 +1794,35 @@ pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
             spec.id
         )));
     }
-    if spec.protocol == CerebellumProtocol::OpenAiStructured
+    if spec.protocol == CerebellumProtocol::OpenAiChat
         && spec.model.as_deref().map_or("", str::trim).is_empty()
     {
         return Err(EmbodiedError::InvalidArgument(format!(
-            "cerebellum '{}' with protocol openai_structured requires non-empty 'model'",
+            "cerebellum '{}' with protocol open_ai_chat requires non-empty 'model'",
             spec.id
         )));
+    }
+    if spec.protocol == CerebellumProtocol::DjevEvaluate
+        && let Some(raw_dialect) = spec.extra.get("dialect")
+    {
+        let Some(dialect_str) = raw_dialect.as_str() else {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "cerebellum '{}' extra.dialect must be a string ('{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
+                spec.id
+            )));
+        };
+        let normalized = dialect_str.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            DJEV_DIALECT_TYPESAFE_SYSTEMONE
+                | DJEV_DIALECT_OPENROUTER_DECISIONS
+                | DJEV_DIALECT_LOCAL_EVALUATE
+        ) {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "cerebellum '{}' has invalid extra.dialect '{dialect_str}' (expected '{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
+                spec.id
+            )));
+        }
     }
     if let Some(timeout_ms) = spec.timeout_ms
         && !(50..=60_000).contains(&timeout_ms)
