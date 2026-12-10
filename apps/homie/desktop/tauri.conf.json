@@ -25,7 +25,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "acceptFirstMouse": true,
-        "visible": false
+        "visible": true
       },
       {
         "label": "panel",

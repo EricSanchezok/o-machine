@@ -160,6 +160,7 @@ pub fn configure_windows(app: &AppHandle) {
             .state::<HomieAppState>()
             .runtime()
             .set_pet_dock(initial_side, false);
+        let _ = pet.show();
     }
 }
 
