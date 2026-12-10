@@ -321,7 +321,7 @@ fn handle_data_frame(
             };
             let (chat_snap, avatar_snap, uncached_blobs, dnd, bubble_shown) = {
                 let mut guard = shared.write_state();
-                let uncached = guard.chat.ingest_event(&event);
+                let uncached = guard.chat.ingest_live_event(&event);
                 let dnd = guard.preferences.dnd;
                 let avatar = if is_assistant {
                     guard.unread_count = guard.unread_count.saturating_add(1);

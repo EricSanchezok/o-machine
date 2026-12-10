@@ -577,10 +577,10 @@ svg:focus,
   height: 0;
 }
 
-/* Tokenized borderless Markdown prose for Streamdown */
+/* Tokenized paper-like Markdown prose for ChatMarkdown (Streamdown) */
 .homie-prose p {
-  margin: 0.35em 0;
-  line-height: 1.7;
+  margin: 0.45em 0;
+  line-height: 1.72;
 }
 .homie-prose p:first-child {
   margin-top: 0;
@@ -588,35 +588,59 @@ svg:focus,
 .homie-prose p:last-child {
   margin-bottom: 0;
 }
-.homie-prose ul,
+.homie-prose ul {
+  margin: 0.45em 0;
+  padding-left: 1.35em;
+  list-style-type: disc;
+}
 .homie-prose ol {
   margin: 0.45em 0;
-  padding-left: 1.25em;
+  padding-left: 1.45em;
+  list-style-type: decimal;
+}
+.homie-prose ul ul {
+  list-style-type: circle;
+  margin: 0.25em 0;
 }
 .homie-prose li {
-  margin: 0.2em 0;
-  line-height: 1.65;
+  margin: 0.22em 0;
+  line-height: 1.68;
+}
+.homie-prose li::marker {
+  color: var(--ink-muted);
+}
+.homie-prose hr {
+  margin: 1em 0;
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+}
+.homie-prose blockquote {
+  margin: 0.65em 0;
+  padding-left: 0.9em;
+  border-left: 2px solid var(--border-hairline);
+  color: var(--ink-secondary);
 }
 .homie-prose code {
   font-family: var(--font-mono);
-  font-size: 0.88em;
-  padding: 0.1em 0.42em;
-  border-radius: 6px;
-  background: var(--accent-wash);
-  color: var(--accent);
+  font-size: 0.87em;
+  padding: 0.12em 0.4em;
+  border-radius: 5px;
+  background: var(--surface-wash);
+  color: var(--ink-primary);
 }
 .homie-prose pre {
-  margin: 0.6em 0;
-  padding: 0.75em 0.95em;
-  border-radius: var(--radius-md);
-  background: var(--surface-wash);
+  margin: 0;
+  border: 0;
+  background: transparent;
   overflow-x: auto;
 }
 .homie-prose pre code {
   padding: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--ink-primary);
   font-size: 12px;
+  line-height: 1.6;
 }
 .homie-prose a {
   color: var(--accent);

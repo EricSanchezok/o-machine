@@ -16,7 +16,7 @@ function fileBasename(rawPath: string): string {
 export function ChatComposer() {
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
-  const streaming = useHomieStore((s) => s.chat.stream.active);
+  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
   const connection = useHomieStore((s) => s.machine.connection);
 
   const [draft, setDraft] = useState('');

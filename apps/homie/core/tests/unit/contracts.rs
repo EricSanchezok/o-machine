@@ -6,17 +6,20 @@ use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction,
-    AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DEFAULT_AVATAR_SIZE, DirectConnectInput,
-    ExtensionsSnapshot, LocalWorkspaceState, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, MachineSnapshot,
-    OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
-    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
-    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetDockSide,
-    PetDockState, PetDragFeedback, RenameMachineInput, SendMessageInput, SettingsPatchInput,
-    SettingsSnapshot, TelemetryOverview, ThemeMode,
+    AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, ChatToolStatus, DEFAULT_AVATAR_SIZE,
+    DirectConnectInput, ExtensionsSnapshot, LocalWorkspaceState, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE,
+    MachineSnapshot, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
+    OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
+    OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
+    PetDockSide, PetDockState, PetDragFeedback, RenameMachineInput, SendMessageInput,
+    SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode,
 };
-use o_machine_homie_core::runtime::extract_bubble_preview;
+use o_machine_homie_core::runtime::{
+    ChatState, ForegroundActivity, extract_bubble_preview, summarize_tool_args,
+};
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
-use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part};
+use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part, StreamFrame};
+use serde_json::json;
 use tempfile::TempDir;
 
 use crate::TestResult;
@@ -377,5 +380,140 @@ fn bubble_preview_preserves_paragraphs_and_enforces_900_char_budget() -> TestRes
     assert!(long_truncated);
     assert_eq!(clipped.chars().count(), 900);
     assert!(clipped.ends_with('…'));
+    Ok(())
+}
+
+fn sample_assistant_event(id: u64, text: &str) -> Event {
+    Event {
+        id,
+        stream: EventStream::Foreground,
+        created_at: 1_700_000_000_000,
+        source: None,
+        kind: EventKind::Assistant(AssistantTurn {
+            parts: vec![Part::Text {
+                text: text.to_owned(),
+            }],
+            calls: Vec::new(),
+            reasoning: Vec::new(),
+        }),
+        interrupted: false,
+        idempotency_key: None,
+    }
+}
+
+#[test]
+fn chat_state_pure_turn_stays_clean_and_silences_post_send() {
+    assert_eq!(
+        summarize_tool_args(&json!({ "command": "ls -la /tmp", "cwd": "/tmp" })),
+        "ls -la /tmp"
+    );
+    assert_eq!(
+        summarize_tool_args(&json!({ "content": "你的 Mac 已挂上 workspace 节点" })),
+        "你的 Mac 已挂上 workspace 节点"
+    );
+    assert_eq!(summarize_tool_args(&json!({})), "");
+
+    let mut chat = ChatState::default();
+    chat.apply_stream_frame(
+        1,
+        &StreamFrame::Reasoning {
+            text: "thinking".to_owned(),
+        },
+    );
+    chat.apply_stream_frame(
+        1,
+        &StreamFrame::CapabilityCall {
+            call_id: "send-1".to_owned(),
+            name: "send".to_owned(),
+            args: json!({ "parts": [] }),
+        },
+    );
+    let _ = chat.ingest_live_event(&sample_assistant_event(10, "纯聊天回复"));
+    let snap = chat.snapshot();
+    assert!(snap.stream.silent);
+    assert!(snap.stream.thinking_text.is_empty());
+    assert_eq!(chat.activity(), ForegroundActivity::Idle);
+    assert!(snap.messages[0].tools.is_empty());
+
+    chat.apply_stream_frame(
+        1,
+        &StreamFrame::Text {
+            text: "已回复，本轮结束".to_owned(),
+        },
+    );
+    assert!(chat.snapshot().stream.silent);
+    assert!(chat.snapshot().stream.thinking_text.is_empty());
+    assert_eq!(chat.activity(), ForegroundActivity::Idle);
+    chat.apply_stream_frame(1, &StreamFrame::End { event_id: None });
+}
+
+#[test]
+fn chat_state_attaches_parallel_and_follow_up_tool_traces() -> TestResult {
+    let mut chat = ChatState::default();
+    chat.apply_stream_frame(
+        2,
+        &StreamFrame::CapabilityCall {
+            call_id: "c1".to_owned(),
+            name: "memory_write".to_owned(),
+            args: json!({ "content": "Mac 已挂载" }),
+        },
+    );
+    chat.apply_stream_frame(
+        2,
+        &StreamFrame::CapabilityCall {
+            call_id: "send-2".to_owned(),
+            name: "send".to_owned(),
+            args: json!({}),
+        },
+    );
+    let _ = chat.ingest_live_event(&sample_assistant_event(20, "已帮你演示了一下"));
+    chat.apply_stream_frame(
+        2,
+        &StreamFrame::CapabilityResult {
+            call_id: "c1".to_owned(),
+            name: "memory_write".to_owned(),
+            parts: vec![Part::text("saved mem_1")],
+            is_error: false,
+        },
+    );
+
+    chat.apply_stream_frame(
+        2,
+        &StreamFrame::CapabilityCall {
+            call_id: "c2".to_owned(),
+            name: "memory_expire".to_owned(),
+            args: json!({ "id": "mem_old" }),
+        },
+    );
+    assert!(!chat.snapshot().stream.silent);
+    chat.apply_stream_frame(
+        2,
+        &StreamFrame::CapabilityResult {
+            call_id: "c2".to_owned(),
+            name: "memory_expire".to_owned(),
+            parts: vec![Part::text("expired")],
+            is_error: false,
+        },
+    );
+    chat.apply_stream_frame(2, &StreamFrame::End { event_id: None });
+
+    let _ = chat.ingest_events(&[sample_assistant_event(20, "已帮你演示了一下")], None);
+
+    let final_snap = chat.snapshot();
+    let msg20 = final_snap
+        .messages
+        .iter()
+        .find(|m| m.event_id == Some(20))
+        .ok_or("missing event 20")?;
+    assert_eq!(msg20.tools.len(), 2);
+    assert_eq!(msg20.tools[0].name, "memory_write");
+    assert_eq!(msg20.tools[0].status, ChatToolStatus::Ok);
+    assert_eq!(msg20.tools[0].args_summary, "Mac 已挂载");
+    assert_eq!(
+        msg20.tools[0].output_summary.as_deref(),
+        Some("saved mem_1")
+    );
+    assert_eq!(msg20.tools[1].name, "memory_expire");
+    assert_eq!(msg20.tools[1].status, ChatToolStatus::Ok);
     Ok(())
 }

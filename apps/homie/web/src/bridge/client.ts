@@ -82,9 +82,10 @@ const DEFAULT_CHAT: ChatSnapshot = {
   messages: [],
   stream: {
     active: false,
+    silent: false,
     turnId: null,
-    reasoningText: '',
-    textPreview: '',
+    thinkingText: '',
+    steps: [],
     activeCapability: null,
     lastError: null,
   },

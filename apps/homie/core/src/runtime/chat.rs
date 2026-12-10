@@ -14,12 +14,13 @@ use bytes::Bytes;
 use proto::control::{BlobDisposition, EventSearchRequest};
 use proto::event::{BlobData, Event, EventKind, Part, Priority, StreamFrame};
 use proto::wire::DataClientFrame;
-use proto::{BlobId, Map};
+use proto::{BlobId, Map, Value};
 use rand::RngExt as _;
 
 use crate::contract::{
     AvatarCueKind, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput,
-    ChatSearchResult, ChatSnapshot, ConnectionState, HomieEvent, SendMessageInput, StreamPreview,
+    ChatSearchResult, ChatSnapshot, ChatToolCall, ChatToolStatus, ConnectionState, HomieEvent,
+    SendMessageInput, StreamPreview,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -47,6 +48,18 @@ struct PendingSend {
     message: ChatMessage,
 }
 
+const MAX_THINKING_CHARS: usize = 4_096;
+const MAX_ARGS_SUMMARY_CHARS: usize = 72;
+const MAX_OUTPUT_SUMMARY_CHARS: usize = 80;
+const MAX_ARGS_JSON_CHARS: usize = 4_096;
+const MAX_OUTPUT_TEXT_CHARS: usize = 6_144;
+
+/// Preferred argument keys prioritized when generating a compact single-line preview for a tool call.
+const PRIORITY_ARG_KEYS: &[&str] = &[
+    "command", "cmd", "path", "file", "query", "q", "name", "to", "bot_id", "title", "content",
+    "text", "url", "action", "op", "id",
+];
+
 /// In-memory projection of Homie's independent `Timeline::Channel(source_id)` ledger.
 #[derive(Debug, Default)]
 pub struct ChatState {
@@ -57,6 +70,8 @@ pub struct ChatState {
     has_more_history: bool,
     last_seen_event_id: u64,
     presign_cache: HashMap<String, CachedPresign>,
+    step_started_at: HashMap<String, i64>,
+    last_attached_event_id: Option<u64>,
 }
 
 impl ChatState {
@@ -69,6 +84,8 @@ impl ChatState {
         self.has_more_history = false;
         self.last_seen_event_id = 0;
         self.presign_cache.clear();
+        self.step_started_at.clear();
+        self.last_attached_event_id = None;
     }
 
     /// Returns the highest server-committed `Event::id` observed so far.
@@ -96,6 +113,7 @@ impl ChatState {
             event_id: None,
             role: ChatMessageRole::User,
             parts,
+            tools: Vec::new(),
             timestamp_ms: now_epoch_ms(),
             pending: true,
             interrupted: false,
@@ -149,9 +167,20 @@ impl ChatState {
         dedup_blob_ids(uncached_blobs)
     }
 
-    /// Applies a single authoritative persisted channel [`Event`], reconciling any matching
-    /// pending optimistic send and returning uncached [`BlobId`]s needing presigned URLs.
+    /// Applies a single persisted channel [`Event`] from historical `Sync` or pagination,
+    /// preserving any in-session tool traces already attached to `event.id`.
     pub fn ingest_event(&mut self, event: &Event) -> Vec<BlobId> {
+        self.ingest_event_inner(event, false)
+    }
+
+    /// Applies a live `DataServerFrame::Event`: when an assistant reply arrives during an active
+    /// turn, attaches all collected non-`send` tool steps onto that message and transitions the
+    /// live stream into silent post-`send` wrap-up so routine closing thoughts never flicker.
+    pub fn ingest_live_event(&mut self, event: &Event) -> Vec<BlobId> {
+        self.ingest_event_inner(event, true)
+    }
+
+    fn ingest_event_inner(&mut self, event: &Event, live: bool) -> Vec<BlobId> {
         if event.id > self.last_seen_event_id {
             self.last_seen_event_id = event.id;
         }
@@ -162,7 +191,23 @@ impl ChatState {
             self.pending.retain(|p| p.acked_event_id != Some(event.id));
         }
 
-        let (msg, uncached_blobs) = self.project_event(event);
+        let (mut msg, uncached_blobs) = self.project_event(event);
+        if let Some(existing) = self.committed.get(&event.id) {
+            msg.tools.clone_from(&existing.tools);
+        }
+
+        if live && matches!(event.kind, EventKind::Assistant(_)) && self.stream.active {
+            let steps = std::mem::take(&mut self.stream.steps);
+            if !steps.is_empty() {
+                msg.tools.extend(steps);
+            }
+            self.last_attached_event_id = Some(event.id);
+            self.stream.silent = true;
+            self.stream.thinking_text.clear();
+            self.stream.active_capability = None;
+            self.activity = ForegroundActivity::Idle;
+        }
+
         self.committed.insert(event.id, msg);
         uncached_blobs
     }
@@ -172,55 +217,170 @@ impl ChatState {
         if self.stream.turn_id != Some(turn_id) {
             self.stream = StreamPreview {
                 active: true,
+                silent: false,
                 turn_id: Some(turn_id),
-                reasoning_text: String::new(),
-                text_preview: String::new(),
+                thinking_text: String::new(),
+                steps: Vec::new(),
                 active_capability: None,
                 last_error: None,
             };
+            self.step_started_at.clear();
+            self.last_attached_event_id = None;
         }
         match frame {
-            StreamFrame::Reasoning { text } => {
+            StreamFrame::Reasoning { text } | StreamFrame::Text { text } => {
                 self.stream.active = true;
-                self.stream.reasoning_text.push_str(text);
-                self.activity = ForegroundActivity::Reasoning;
+                if !self.stream.silent {
+                    append_bounded_chars(&mut self.stream.thinking_text, text, MAX_THINKING_CHARS);
+                    if self.stream.active_capability.is_none() {
+                        self.activity = ForegroundActivity::Reasoning;
+                    }
+                }
             }
-            StreamFrame::Text { text } => {
-                self.stream.active = true;
-                self.stream.text_preview.push_str(text);
-                self.activity = ForegroundActivity::Speaking;
+            StreamFrame::CapabilityCall {
+                call_id,
+                name,
+                args,
+            } => {
+                self.apply_capability_call(call_id, name, args);
             }
-            StreamFrame::CapabilityCall { name, .. } => {
-                self.stream.active = true;
-                self.stream.active_capability = Some(name.clone());
-                self.activity = ForegroundActivity::Inspecting;
-            }
-            StreamFrame::CapabilityResult { .. } => {
-                self.stream.active = true;
-                self.stream.active_capability = None;
-                self.activity = ForegroundActivity::Reasoning;
+            StreamFrame::CapabilityResult {
+                call_id,
+                name,
+                parts,
+                is_error,
+            } => {
+                self.apply_capability_result(call_id, name, parts, *is_error);
             }
             StreamFrame::Error { message, .. } => {
+                self.stream.active = true;
+                self.stream.silent = false;
                 self.stream.last_error = Some(message.clone());
             }
             StreamFrame::End { .. } => {
+                let trailing = std::mem::take(&mut self.stream.steps);
+                if !trailing.is_empty()
+                    && let Some(ev_id) = self.last_attached_event_id
+                    && let Some(msg) = self.committed.get_mut(&ev_id)
+                {
+                    msg.tools.extend(trailing);
+                }
                 self.clear_stream();
             }
         }
     }
 
+    fn apply_capability_call(&mut self, call_id: &str, name: &str, args: &Value) {
+        self.stream.active = true;
+        if name == "send" {
+            self.stream.active_capability = Some("send".to_owned());
+            self.activity = ForegroundActivity::Speaking;
+            return;
+        }
+
+        // Any real non-`send` tool call wakes out of silent post-`send` wrap-up cleanly.
+        if self.stream.silent {
+            self.stream.silent = false;
+            self.stream.thinking_text.clear();
+        }
+        self.step_started_at
+            .insert(call_id.to_owned(), now_epoch_ms());
+        self.stream.steps.push(ChatToolCall {
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            args_summary: summarize_tool_args(args),
+            args_json: format_tool_args_json(args),
+            status: ChatToolStatus::Running,
+            output_summary: None,
+            output_text: None,
+            duration_ms: None,
+        });
+        self.stream.active_capability = Some(name.to_owned());
+        self.activity = ForegroundActivity::Inspecting;
+    }
+
+    fn apply_capability_result(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        parts: &[Part],
+        is_error: bool,
+    ) {
+        self.stream.active = true;
+        if name == "send" {
+            if self.stream.active_capability.as_deref() == Some("send") {
+                self.stream.active_capability = self.first_running_step_name();
+            }
+            if self.stream.silent {
+                self.activity = ForegroundActivity::Idle;
+            }
+            return;
+        }
+
+        let duration_ms = self
+            .step_started_at
+            .remove(call_id)
+            .map(|started| u64::try_from(now_epoch_ms().saturating_sub(started)).unwrap_or(0));
+        let (output_summary, output_text) = format_tool_output(parts);
+        let status = if is_error {
+            ChatToolStatus::Error
+        } else {
+            ChatToolStatus::Ok
+        };
+
+        let target = self
+            .stream
+            .steps
+            .iter_mut()
+            .find(|s| s.call_id == call_id)
+            .or_else(|| {
+                let ev_id = self.last_attached_event_id?;
+                self.committed
+                    .get_mut(&ev_id)?
+                    .tools
+                    .iter_mut()
+                    .find(|s| s.call_id == call_id)
+            });
+        if let Some(step) = target {
+            step.status = status;
+            step.output_summary = output_summary;
+            step.output_text = output_text;
+            step.duration_ms = duration_ms;
+        }
+
+        self.stream.active_capability = self.first_running_step_name();
+        if self.stream.active_capability.is_some() {
+            self.activity = ForegroundActivity::Inspecting;
+        } else if self.stream.silent {
+            self.activity = ForegroundActivity::Idle;
+        } else {
+            self.activity = ForegroundActivity::Reasoning;
+        }
+    }
+
+    fn first_running_step_name(&self) -> Option<String> {
+        self.stream
+            .steps
+            .iter()
+            .find(|s| s.status == ChatToolStatus::Running)
+            .map(|s| s.name.clone())
+    }
+
     /// Optimistically activates the `Thinking` stream posture immediately after `send_message`
     /// succeeds so the Pet bubble displays the `思考中` capsule at `t = 0ms` before TTFT arrives.
     pub fn begin_pending_turn(&mut self) {
-        if !self.stream.active {
+        if !self.stream.active || self.stream.silent {
             self.stream = StreamPreview {
                 active: true,
+                silent: false,
                 turn_id: None,
-                reasoning_text: String::new(),
-                text_preview: String::new(),
+                thinking_text: String::new(),
+                steps: Vec::new(),
                 active_capability: None,
                 last_error: None,
             };
+            self.step_started_at.clear();
+            self.last_attached_event_id = None;
             self.activity = ForegroundActivity::Reasoning;
         }
     }
@@ -228,6 +388,8 @@ impl ChatState {
     /// Clears active streaming telemetry when a Foreground turn finishes or disconnects.
     pub fn clear_stream(&mut self) {
         self.stream = StreamPreview::default();
+        self.step_started_at.clear();
+        self.last_attached_event_id = None;
         self.activity = ForegroundActivity::Idle;
     }
 
@@ -295,6 +457,7 @@ impl ChatState {
             event_id: Some(event.id),
             role,
             parts,
+            tools: Vec::new(),
             timestamp_ms: event.created_at,
             pending: false,
             interrupted: event.interrupted,
@@ -322,6 +485,99 @@ impl ChatState {
             oldest_event_id,
         }
     }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&compact, max_chars)
+}
+
+fn append_bounded_chars(buf: &mut String, delta: &str, max_chars: usize) {
+    let current = buf.chars().count();
+    if current >= max_chars {
+        return;
+    }
+    let remaining = max_chars - current;
+    for ch in delta.chars().take(remaining) {
+        buf.push(ch);
+    }
+}
+
+fn scalar_arg_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| single_line_preview(trimmed, MAX_ARGS_SUMMARY_CHARS))
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Extracts a concise single-line preview of the primary argument(s) from a tool-call JSON object.
+pub fn summarize_tool_args(args: &Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return scalar_arg_value(args).unwrap_or_default();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    for key in PRIORITY_ARG_KEYS {
+        if let Some(val) = obj.get(*key)
+            && let Some(preview) = scalar_arg_value(val)
+        {
+            return preview;
+        }
+    }
+    for (key, val) in obj {
+        if let Some(preview) = scalar_arg_value(val) {
+            return truncate_chars(&format!("{key}: {preview}"), MAX_ARGS_SUMMARY_CHARS);
+        }
+    }
+    truncate_chars(&args.to_string(), MAX_ARGS_SUMMARY_CHARS)
+}
+
+fn format_tool_args_json(args: &Value) -> String {
+    let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    truncate_chars(&pretty, MAX_ARGS_JSON_CHARS)
+}
+
+fn format_tool_output(parts: &[Part]) -> (Option<String>, Option<String>) {
+    let mut chunks = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text { text } if !text.trim().is_empty() => chunks.push(text.trim().to_owned()),
+            Part::Data { kind, payload } => {
+                let pretty =
+                    serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
+                chunks.push(format!("{kind}\n{pretty}"));
+            }
+            Part::Blob { name, mime, id } => {
+                let label = name.as_deref().unwrap_or(id.as_str());
+                chunks.push(format!("[{mime}] {label}"));
+            }
+            Part::Text { .. } => {}
+        }
+    }
+    if chunks.is_empty() {
+        return (None, None);
+    }
+    let full = truncate_chars(&chunks.join("\n\n"), MAX_OUTPUT_TEXT_CHARS);
+    let summary = single_line_preview(&full, MAX_OUTPUT_SUMMARY_CHARS);
+    (
+        (!summary.is_empty()).then_some(summary),
+        (!full.is_empty()).then_some(full),
+    )
 }
 
 const MAX_BUBBLE_PREVIEW_CHARS: usize = 900;

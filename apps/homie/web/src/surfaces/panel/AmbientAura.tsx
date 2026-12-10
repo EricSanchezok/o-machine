@@ -11,7 +11,7 @@ export function AmbientAura() {
   const phase = useHomieStore((s) => s.avatar.phase);
   const dnd = useHomieStore((s) => s.avatar.dnd);
   const connection = useHomieStore((s) => s.machine.connection);
-  const streaming = useHomieStore((s) => s.chat.stream.active);
+  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
 
   const active = streaming || phase === 'thinking' || phase === 'speaking';
   const targetOpacity = dnd ? 0.18 : active ? 1 : connection === 'connected' ? 0.72 : 0.42;

@@ -194,9 +194,10 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     messages: [],
     stream: {
       active: false,
+      silent: false,
       turnId: null,
-      reasoningText: '',
-      textPreview: '',
+      thinkingText: '',
+      steps: [],
       activeCapability: null,
       lastError: null,
     },
@@ -296,7 +297,9 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         const isPureStreamDelta =
           chat.stream.active &&
           prev.stream.active &&
+          chat.stream.silent === prev.stream.silent &&
           chat.stream.turnId === prev.stream.turnId &&
+          chat.stream.steps.length === prev.stream.steps.length &&
           chat.messages.length === prev.messages.length;
 
         if (isPureStreamDelta) {

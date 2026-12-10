@@ -37,7 +37,7 @@ use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorksp
 pub use bot::BotState;
 pub use chat::{
     ChatState, DEFAULT_PRESIGN_TTL_SECS, detect_attachment_mime, extract_bubble_preview,
-    generate_idempotency_key, resolve_presigned_url,
+    generate_idempotency_key, resolve_presigned_url, summarize_tool_args,
 };
 pub use extension::{ExtensionState, MAX_RECENT_EXTENSION_SIGNALS};
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};

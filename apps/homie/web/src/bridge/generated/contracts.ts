@@ -140,6 +140,42 @@ name: string | null,
  */
 presignedUrl: string | null, };
 
+export type ChatToolStatus = "running" | "ok" | "error";
+
+export type ChatToolCall = { 
+/**
+ * Correlation identifier pairing `CapabilityCall` with `CapabilityResult`.
+ */
+callId: string, 
+/**
+ * Tool/capability name (e.g. `"memory_write"`, `"spawn"`, `"workspace_exec"`).
+ */
+name: string, 
+/**
+ * Single-line compact preview of primary argument(s) for collapsed step rows.
+ */
+argsSummary: string, 
+/**
+ * Pretty-printed bounded JSON arguments shown when expanding a single step.
+ */
+argsJson: string, 
+/**
+ * Current lifecycle status (`running`, `ok`, `error`).
+ */
+status: ChatToolStatus, 
+/**
+ * Optional single-line output/error summary shown on the step row.
+ */
+outputSummary: string | null, 
+/**
+ * Optional bounded full output text shown when expanding a single step.
+ */
+outputText: string | null, 
+/**
+ * Elapsed execution time in milliseconds once completed.
+ */
+durationMs: number | null, };
+
 export type ChatMessage = { 
 /**
  * Stable event ID (`ev_<id>`) or optimistic idempotency key.
@@ -158,6 +194,10 @@ role: ChatMessageRole,
  */
 parts: Array<ChatPart>, 
 /**
+ * Non-`send` Foreground tool invocations executed for this assistant reply.
+ */
+tools: Array<ChatToolCall>, 
+/**
  * Unix epoch timestamp in milliseconds.
  */
 timestampMs: number, 
@@ -172,23 +212,27 @@ interrupted: boolean, };
 
 export type StreamPreview = { 
 /**
- * Whether a Foreground turn is currently streaming.
+ * Whether a Foreground turn is currently executing on `oms`.
  */
 active: boolean, 
+/**
+ * `true` during silent post-`send` wrap-up (hides redundant thinking unless a new tool runs).
+ */
+silent: boolean, 
 /**
  * Active turn sequence ID reported by `DataServerFrame::Stream`.
  */
 turnId: number | null, 
 /**
- * Ephemeral reasoning summary snippet.
+ * Live internal reasoning/monologue buffer (viewable only if expanded during live thinking).
  */
-reasoningText: string, 
+thinkingText: string, 
 /**
- * Ephemeral streamed text preview.
+ * Ordered non-`send` tool calls running or completed in the current live phase.
  */
-textPreview: string, 
+steps: Array<ChatToolCall>, 
 /**
- * Most recently invoked live capability name, if any.
+ * Most recently active capability name (including `"send"` for Pet delivery posture).
  */
 activeCapability: string | null, 
 /**

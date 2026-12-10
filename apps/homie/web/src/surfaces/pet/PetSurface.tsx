@@ -40,7 +40,7 @@ export function PetSurface() {
     ),
   );
   const machineConnection = useHomieStore((s) => s.machine.connection);
-  const streaming = useHomieStore((s) => s.chat.stream.active);
+  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
   const panelOpen = useHomieStore((s) => s.panelOpen);
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);

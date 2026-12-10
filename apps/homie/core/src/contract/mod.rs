@@ -32,7 +32,7 @@ pub use avatar::{
 pub use bot::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
 pub use chat::{
     ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput, ChatSearchResult,
-    ChatSnapshot, SendMessageInput, StreamPreview,
+    ChatSnapshot, ChatToolCall, ChatToolStatus, SendMessageInput, StreamPreview,
 };
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
@@ -187,6 +187,8 @@ fn render_contracts_ts(cfg: &Config) -> String {
     // Domain 2: chat
     push_decl::<ChatMessageRole>(&mut out, cfg);
     push_decl::<ChatPart>(&mut out, cfg);
+    push_decl::<ChatToolStatus>(&mut out, cfg);
+    push_decl::<ChatToolCall>(&mut out, cfg);
     push_decl::<ChatMessage>(&mut out, cfg);
     push_decl::<StreamPreview>(&mut out, cfg);
     push_decl::<ChatSnapshot>(&mut out, cfg);

@@ -45,6 +45,42 @@ pub enum ChatPart {
     },
 }
 
+/// Execution status of a single Foreground capability/tool invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatToolStatus {
+    /// Tool invocation is currently executing.
+    Running,
+    /// Tool invocation completed normally.
+    Ok,
+    /// Tool invocation returned an error result.
+    Error,
+}
+
+/// One non-`send` Foreground tool invocation recorded during a turn and attached to the
+/// resulting assistant reply (empty on pure chat turns with zero tool calls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatToolCall {
+    /// Correlation identifier pairing `CapabilityCall` with `CapabilityResult`.
+    pub call_id: String,
+    /// Tool/capability name (e.g. `"memory_write"`, `"spawn"`, `"workspace_exec"`).
+    pub name: String,
+    /// Single-line compact preview of primary argument(s) for collapsed step rows.
+    pub args_summary: String,
+    /// Pretty-printed bounded JSON arguments shown when expanding a single step.
+    pub args_json: String,
+    /// Current lifecycle status (`running`, `ok`, `error`).
+    pub status: ChatToolStatus,
+    /// Optional single-line output/error summary shown on the step row.
+    pub output_summary: Option<String>,
+    /// Optional bounded full output text shown when expanding a single step.
+    pub output_text: Option<String>,
+    /// Elapsed execution time in milliseconds once completed.
+    #[ts(type = "number | null")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Single persisted or optimistic chat entry shown in `ChatView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +94,9 @@ pub struct ChatMessage {
     pub role: ChatMessageRole,
     /// Ordered content parts.
     pub parts: Vec<ChatPart>,
+    /// Non-`send` Foreground tool invocations executed for this assistant reply.
+    #[serde(default)]
+    pub tools: Vec<ChatToolCall>,
     /// Unix epoch timestamp in milliseconds.
     #[ts(type = "number")]
     pub timestamp_ms: i64,
@@ -67,20 +106,22 @@ pub struct ChatMessage {
     pub interrupted: bool,
 }
 
-/// Ephemeral live Foreground telemetry displayed while a turn is active.
+/// Ephemeral live Foreground telemetry displayed while a turn is actively working.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamPreview {
-    /// Whether a Foreground turn is currently streaming.
+    /// Whether a Foreground turn is currently executing on `oms`.
     pub active: bool,
+    /// `true` during silent post-`send` wrap-up (hides redundant thinking unless a new tool runs).
+    pub silent: bool,
     /// Active turn sequence ID reported by `DataServerFrame::Stream`.
     #[ts(type = "number | null")]
     pub turn_id: Option<u64>,
-    /// Ephemeral reasoning summary snippet.
-    pub reasoning_text: String,
-    /// Ephemeral streamed text preview.
-    pub text_preview: String,
-    /// Most recently invoked live capability name, if any.
+    /// Live internal reasoning/monologue buffer (viewable only if expanded during live thinking).
+    pub thinking_text: String,
+    /// Ordered non-`send` tool calls running or completed in the current live phase.
+    pub steps: Vec<ChatToolCall>,
+    /// Most recently active capability name (including `"send"` for Pet delivery posture).
     pub active_capability: Option<String>,
     /// Optional non-fatal stream error diagnostic.
     pub last_error: Option<String>,

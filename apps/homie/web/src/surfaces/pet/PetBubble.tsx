@@ -23,8 +23,8 @@ const SHORT_AUTO_DISMISS_MS = 12_000;
 /**
  * Full-lifecycle sculpted speech bubble floating organically above Homie.
  *
- * - Unified single `<motion.div key="pet-bubble">` across thinking/tool capsule -> live streaming
- *   Markdown -> committed scrollable reply (zero unmount flicker, zero WebKit backdrop-blur tear).
+ * - Unified single `<motion.div key="pet-bubble">` across thinking/tool capsule -> committed
+ *   scrollable reply (never leaks private Foreground monologue, zero unmount flicker).
  * - Renders inline Markdown cleanly (`PetMarkdown`), grows elastically up to ~6 lines with smooth
  *   mouse-wheel scrolling, and pairs two tiny porcelain/glass pointer beads toward Homie's antenna.
  * - Smart retention: short replies (`<= 90` chars) fade cleanly after 12s; medium/long or scrolled
@@ -39,8 +39,7 @@ export function PetBubble({
   onCancelTurn,
   onDismiss,
 }: PetBubbleProps) {
-  const streaming = useHomieStore((s) => s.chat.stream.active);
-  const streamText = useHomieStore((s) => s.chat.stream.textPreview);
+  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
   const activeCapability = useHomieStore((s) => s.chat.stream.activeCapability);
 
   const [hovered, setHovered] = useState(false);
@@ -50,16 +49,13 @@ export function PetBubble({
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
-  const trimmedStream = streamText.trim();
   const hasCommittedBubble = !dnd && bubble !== null;
-  const isLiveStream = !dnd && !hasCommittedBubble && streaming && trimmedStream.length > 0;
-  const isThinkingPill = !dnd && !hasCommittedBubble && streaming && trimmedStream.length === 0;
-  const displayText = hasCommittedBubble ? bubble.text : isLiveStream ? trimmedStream : null;
+  const isThinkingPill = !dnd && !hasCommittedBubble && streaming;
+  const displayText = hasCommittedBubble ? bubble.text : null;
   const committedId = hasCommittedBubble ? bubble.id : null;
   const truncated = hasCommittedBubble && bubble.truncated;
   const visible = isThinkingPill || displayText !== null;
 
-  // Reset user scroll tracking when a fresh committed bubble arrives or bubble hides.
   useEffect(() => {
     setUserScrolled(false);
     const box = scrollRef.current;
@@ -68,7 +64,6 @@ export function PetBubble({
     }
   }, [committedId]);
 
-  // Measure overflow for feathering and auto-follow live streaming tail unless user scrolled up.
   const displayLen = displayText?.length ?? 0;
   useEffect(() => {
     const box = scrollRef.current;
@@ -77,13 +72,8 @@ export function PetBubble({
       return;
     }
     setIsOverflowing(box.scrollHeight > box.clientHeight + 3);
-    if (isLiveStream && !userScrolled) {
-      box.scrollTop = box.scrollHeight;
-    }
-  }, [displayLen, isLiveStream, userScrolled]);
+  }, [displayLen]);
 
-  // Smart retention: only gently auto-dismiss brief single-thought replies; never yank away long
-  // or scrolled replies mid-read, and always pause while hovered or while typing a follow-up.
   const isShortReply =
     hasCommittedBubble && !truncated && !userScrolled && displayLen <= SHORT_REPLY_MAX_CHARS;
   useEffect(() => {
@@ -97,10 +87,7 @@ export function PetBubble({
   function handleContentScroll() {
     const box = scrollRef.current;
     if (!box) return;
-    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 10;
-    if (isLiveStream) {
-      setUserScrolled(!nearBottom);
-    } else if (box.scrollTop > 4) {
+    if (box.scrollTop > 4) {
       setUserScrolled(true);
     }
   }
@@ -167,26 +154,9 @@ export function PetBubble({
                     isOverflowing && 'pet-bubble-scroll',
                   )}
                 >
-                  <PetMarkdown text={displayText} streaming={isLiveStream} />
+                  <PetMarkdown text={displayText} streaming={false} />
                 </div>
 
-                {/* Live stream subtle stop action on hover */}
-                {isLiveStream && hovered ? (
-                  <div className="flex items-center justify-end px-2.5 pt-0.5 pb-2">
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.92 }}
-                      transition={SPRING_SNAPPY}
-                      onClick={onCancelTurn}
-                      className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-pill bg-err-wash px-2.5 text-2xs font-medium text-err transition-colors outline-none hover:bg-wash-hover"
-                    >
-                      <StopIcon className="h-2.5 w-2.5" />
-                      <span>停止</span>
-                    </motion.button>
-                  </div>
-                ) : null}
-
-                {/* Committed reply integrated action bar (comfortable hit targets, zero micro-corner buttons) */}
                 {showFooter ? (
                   <div className="flex items-center justify-between gap-2 px-2.5 pt-0.5 pb-2">
                     <motion.button
@@ -234,7 +204,6 @@ export function PetBubble({
               </div>
             ) : null}
 
-            {/* Organic sculpted porcelain/glass speech beads connecting down toward Homie's antenna */}
             <div aria-hidden="true" className="mt-1 flex flex-col items-center gap-0.5">
               <span className="homie-tactile h-2 w-2 rounded-pill" />
               <span className="homie-tactile h-1 w-1 rounded-pill opacity-85" />

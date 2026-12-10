@@ -239,17 +239,66 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
     assert!(sent_snap.stream.active);
     assert!(runtime.avatar_snapshot().bubble.is_none());
 
-    let mut speaking_avatar_events = 0_usize;
-    let mut text_chat_deltas = 0_usize;
+    let (thinking_avatar_events, thinking_chat_deltas, saw_silent_post_send) =
+        drain_turn_two_events(&mut rx).await?;
+
+    assert!(
+        thinking_chat_deltas >= 2,
+        "expected streamed thinking deltas, got {thinking_chat_deltas}"
+    );
+    assert!(
+        thinking_avatar_events < thinking_chat_deltas,
+        "redundant AvatarChanged emitted on every thinking delta ({thinking_avatar_events} vs {thinking_chat_deltas})"
+    );
+    assert!(
+        saw_silent_post_send,
+        "expected silent post-send wrap-up transition after assistant reply committed"
+    );
+    assert!(
+        runtime
+            .chat_snapshot()
+            .messages
+            .iter()
+            .all(|m| m.tools.is_empty()),
+        "pure send-only turns must keep tools empty"
+    );
+    assert!(
+        runtime
+            .avatar_snapshot()
+            .bubble
+            .as_ref()
+            .is_some_and(|b| b.text == "Second reply bubble")
+    );
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+async fn drain_turn_two_events(
+    rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+) -> TestResult<(usize, usize, bool)> {
+    let mut thinking_avatar_events = 0_usize;
+    let mut thinking_chat_deltas = 0_usize;
+    let mut saw_silent_post_send = false;
     loop {
         let ev = timeout_op("turn 2 event", rx.recv()).await??;
         match ev {
-            HomieEvent::AvatarChanged(intent) if intent.phase == AvatarPhase::Speaking => {
-                speaking_avatar_events += 1;
+            HomieEvent::AvatarChanged(intent) if intent.phase == AvatarPhase::Thinking => {
+                thinking_avatar_events += 1;
             }
             HomieEvent::ChatChanged(snap) => {
-                if snap.stream.active && !snap.stream.text_preview.is_empty() {
-                    text_chat_deltas += 1;
+                if snap.stream.active
+                    && !snap.stream.silent
+                    && !snap.stream.thinking_text.is_empty()
+                {
+                    thinking_chat_deltas += 1;
+                }
+                if snap.stream.active && snap.stream.silent {
+                    saw_silent_post_send = true;
+                    assert!(
+                        snap.stream.thinking_text.is_empty(),
+                        "post-send silent wrap-up must not leak monologue into thinking_text"
+                    );
                 }
                 if !snap.stream.active
                     && snap
@@ -265,23 +314,9 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
             _ => {}
         }
     }
-
-    assert!(
-        text_chat_deltas >= 2,
-        "expected streamed text deltas, got {text_chat_deltas}"
-    );
-    assert!(
-        speaking_avatar_events < text_chat_deltas,
-        "redundant AvatarChanged emitted on every text delta ({speaking_avatar_events} vs {text_chat_deltas})"
-    );
-    assert!(
-        runtime
-            .avatar_snapshot()
-            .bubble
-            .as_ref()
-            .is_some_and(|b| b.text == "Second reply bubble")
-    );
-
-    runtime.shutdown().await;
-    Ok(())
+    Ok((
+        thinking_avatar_events,
+        thinking_chat_deltas,
+        saw_silent_post_send,
+    ))
 }
