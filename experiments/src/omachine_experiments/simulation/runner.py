@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.stats import qmc
 
 from omachine_experiments.config import (
     ImmediateStepPlacement,
@@ -88,82 +89,114 @@ def _build_thinking_distribution(
     )
 
 
-def sample_randomized_world_config(
+def sample_lhs_world_configs(
     base_config: SimulationExperimentConfig,
     ensemble: RandomizedEnsembleConfig,
-    world_seed: int,
-) -> SimulationExperimentConfig:
-    """Sample one complete operating-world configuration from `RandomizedEnsembleConfig`."""
-    rng = np.random.default_rng(world_seed)
-    family_idx = int(rng.integers(0, len(ensemble.thinking_distribution_families)))
-    family = ensemble.thinking_distribution_families[family_idx]
+    num_worlds: int,
+    master_seed: int,
+) -> list[SimulationExperimentConfig]:
+    """Generate `num_worlds` space-filling operating worlds via Latin Hypercube Sampling (LHS).
 
-    arrival_count = int(
-        rng.integers(ensemble.arrival_count_range[0], ensemble.arrival_count_range[1] + 1)
-    )
-    mean_iat = float(rng.uniform(*ensemble.mean_inter_arrival_seconds_range))
-    long_prob = float(rng.uniform(*ensemble.long_task_probability_range))
-    long_steps_mean = float(rng.uniform(*ensemble.long_task_mean_steps_range))
-    long_think_mean = float(rng.uniform(*ensemble.long_task_mean_thinking_seconds_range))
-    short_think_mean = float(rng.uniform(*ensemble.short_task_mean_thinking_seconds_range))
-    p_conf = float(rng.uniform(*ensemble.pairwise_conflict_probability_range))
-    implicit_prob = float(rng.uniform(*ensemble.implicit_dependency_probability_range))
-    rev_prob = float(rng.uniform(*ensemble.mid_flight_revision_probability_range))
-    p_imm = float(rng.uniform(*ensemble.immediate_write_fraction_range))
-    gamma = float(rng.uniform(*ensemble.cached_prefill_discount_range))
-    omega = float(rng.uniform(*ensemble.output_token_cost_weight_range))
-    tier2_mean_lat = float(rng.uniform(*ensemble.tier2_mean_latency_seconds_range))
+    Stratifies evenly across `ensemble.thinking_distribution_families` and fills all 13
+    environment hyperparameter dimensions uniformly without clustering or blind spots.
+    """
+    sampler = qmc.LatinHypercube(d=13, seed=master_seed)
+    unit_hypercube = sampler.random(n=num_worlds)
+    rng = np.random.default_rng(master_seed)
 
-    sampled_cfg = replace(
-        base_config,
-        arrival_stream=replace(
-            base_config.arrival_stream,
-            arrival_count=arrival_count,
-            inter_arrival_seconds=ExponentialDist(mean=mean_iat, low=0.2, high=mean_iat * 6.0),
-            long_task_probability=long_prob,
-            mid_flight_revision_probability=rev_prob,
-        ),
-        short_task_profile=replace(
-            base_config.short_task_profile,
-            thinking_duration_seconds=_build_thinking_distribution(
-                family=family, mean_seconds=short_think_mean, max_seconds=18.0
+    # Balanced stratification across thinking-time distribution families, shuffled deterministically.
+    num_families = len(ensemble.thinking_distribution_families)
+    family_indices = np.arange(num_worlds) % num_families
+    rng.shuffle(family_indices)
+
+    def _scale(col: int, bounds: tuple[float, float]) -> np.ndarray:
+        low, high = bounds
+        return low + unit_hypercube[:, col] * (high - low)
+
+    arr_low, arr_high = ensemble.arrival_count_range
+    arrival_counts = np.floor(
+        arr_low + unit_hypercube[:, 0] * (arr_high - arr_low + 0.999999)
+    ).astype(int)
+    mean_iats = _scale(1, ensemble.mean_inter_arrival_seconds_range)
+    long_probs = _scale(2, ensemble.long_task_probability_range)
+    long_steps_means = _scale(3, ensemble.long_task_mean_steps_range)
+    long_think_means = _scale(4, ensemble.long_task_mean_thinking_seconds_range)
+    short_think_means = _scale(5, ensemble.short_task_mean_thinking_seconds_range)
+    p_confs = _scale(6, ensemble.pairwise_conflict_probability_range)
+    implicit_probs = _scale(7, ensemble.implicit_dependency_probability_range)
+    rev_probs = _scale(8, ensemble.mid_flight_revision_probability_range)
+    p_imms = _scale(9, ensemble.immediate_write_fraction_range)
+    gammas = _scale(10, ensemble.cached_prefill_discount_range)
+    omegas = _scale(11, ensemble.output_token_cost_weight_range)
+    tier2_lats = _scale(12, ensemble.tier2_mean_latency_seconds_range)
+
+    configs: list[SimulationExperimentConfig] = []
+    for idx in range(num_worlds):
+        family = ensemble.thinking_distribution_families[int(family_indices[idx])]
+        mean_iat = float(mean_iats[idx])
+        tier2_mean_lat = float(tier2_lats[idx])
+
+        cfg = replace(
+            base_config,
+            arrival_stream=replace(
+                base_config.arrival_stream,
+                arrival_count=int(arrival_counts[idx]),
+                inter_arrival_seconds=ExponentialDist(mean=mean_iat, low=0.2, high=mean_iat * 6.0),
+                long_task_probability=float(long_probs[idx]),
+                mid_flight_revision_probability=float(rev_probs[idx]),
             ),
-        ),
-        long_task_profile=replace(
-            base_config.long_task_profile,
-            step_count=IntegerDist(
-                TruncatedNormalDist(mean=long_steps_mean, std=2.0, low=3.0, high=20.0),
-                min_value=3,
-                max_value=20,
+            short_task_profile=replace(
+                base_config.short_task_profile,
+                thinking_duration_seconds=_build_thinking_distribution(
+                    family=family,
+                    mean_seconds=float(short_think_means[idx]),
+                    max_seconds=18.0,
+                ),
             ),
-            thinking_duration_seconds=_build_thinking_distribution(
-                family=family, mean_seconds=long_think_mean, max_seconds=60.0
+            long_task_profile=replace(
+                base_config.long_task_profile,
+                step_count=IntegerDist(
+                    TruncatedNormalDist(
+                        mean=float(long_steps_means[idx]),
+                        std=2.0,
+                        low=3.0,
+                        high=20.0,
+                    ),
+                    min_value=3,
+                    max_value=20,
+                ),
+                thinking_duration_seconds=_build_thinking_distribution(
+                    family=family,
+                    mean_seconds=float(long_think_means[idx]),
+                    max_seconds=60.0,
+                ),
+                immediate_fraction_of_writes=float(p_imms[idx]),
+                immediate_step_placement=ImmediateStepPlacement.FINAL_STEP,
             ),
-            immediate_fraction_of_writes=p_imm,
-            immediate_step_placement=ImmediateStepPlacement.FINAL_STEP,
-        ),
-        state_contention=replace(
-            base_config.state_contention,
-            explicit_pairwise_conflict_probability=p_conf,
-            implicit_dependency_probability=implicit_prob,
-        ),
-        prefix_cache_cost=replace(
-            base_config.prefix_cache_cost,
-            cached_prefill_discount=gamma,
-            output_token_cost_weight=omega,
-        ),
-        validator=replace(
-            base_config.validator,
-            tier2_latency_seconds=TruncatedNormalDist(
-                mean=tier2_mean_lat,
-                std=0.25 * tier2_mean_lat,
-                low=0.04,
-                high=tier2_mean_lat * 2.5,
+            state_contention=replace(
+                base_config.state_contention,
+                explicit_pairwise_conflict_probability=float(p_confs[idx]),
+                implicit_dependency_probability=float(implicit_probs[idx]),
             ),
-        ),
-    )
-    sampled_cfg.validate()
-    return sampled_cfg
+            prefix_cache_cost=replace(
+                base_config.prefix_cache_cost,
+                cached_prefill_discount=float(gammas[idx]),
+                output_token_cost_weight=float(omegas[idx]),
+            ),
+            validator=replace(
+                base_config.validator,
+                tier2_latency_seconds=TruncatedNormalDist(
+                    mean=tier2_mean_lat,
+                    std=0.25 * tier2_mean_lat,
+                    low=0.04,
+                    high=tier2_mean_lat * 2.5,
+                ),
+            ),
+        )
+        cfg.validate()
+        configs.append(cfg)
+
+    return configs
 
 
 def run_experiment_suite(
@@ -198,27 +231,31 @@ def run_experiment_suite(
         )
         sweep_label_value = _format_sweep_value_label(raw_sweep_value)
 
-        # Spawn independent deterministic seeds per trial: (world_seed, workload_seed, validator_seed).
-        trial_seqs = point_seed_seqs[point_index].spawn(point_config.num_monte_carlo_trials)
-        trial_configs: list[SimulationExperimentConfig] = []
+        # Spawn independent deterministic seeds per trial: (lhs_master_seed, per-trial workload + validator).
+        lhs_child, trials_parent = point_seed_seqs[point_index].spawn(2)
+        lhs_master_seed = int(lhs_child.generate_state(1, dtype=np.uint64)[0])
+        trial_seqs = trials_parent.spawn(point_config.num_monte_carlo_trials)
+
+        if is_randomized_ensemble and point_config.randomized_ensemble is not None:
+            trial_configs = sample_lhs_world_configs(
+                base_config=point_config,
+                ensemble=point_config.randomized_ensemble,
+                num_worlds=point_config.num_monte_carlo_trials,
+                master_seed=lhs_master_seed,
+            )
+        else:
+            trial_configs = [point_config] * point_config.num_monte_carlo_trials
+
         workloads = []
         validator_seeds: list[int] = []
 
-        for trial_seq in trial_seqs:
-            world_child, workload_child, validator_child = trial_seq.spawn(3)
-            world_seed = int(world_child.generate_state(1, dtype=np.uint64)[0])
+        for idx, trial_seq in enumerate(trial_seqs):
+            workload_child, validator_child = trial_seq.spawn(2)
             workload_seed = int(workload_child.generate_state(1, dtype=np.uint64)[0])
             validator_seed = int(validator_child.generate_state(1, dtype=np.uint64)[0])
-
-            trial_cfg = (
-                sample_randomized_world_config(
-                    point_config, point_config.randomized_ensemble, world_seed
-                )
-                if is_randomized_ensemble and point_config.randomized_ensemble is not None
-                else point_config
+            workloads.append(
+                generate_episode_workload(trial_configs[idx], episode_seed=workload_seed)
             )
-            trial_configs.append(trial_cfg)
-            workloads.append(generate_episode_workload(trial_cfg, episode_seed=workload_seed))
             validator_seeds.append(validator_seed)
 
         if is_ablation_suite:

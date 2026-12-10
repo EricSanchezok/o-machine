@@ -223,8 +223,8 @@ def test_asymmetric_arrival_and_commit_thresholds_prevent_false_coalescing_stall
 
 
 def test_randomized_ensemble_and_bounded_queue_coalescing(tmp_path: Path) -> None:
-    """Verify W4 randomized ensemble YAML round-trip and zero leaks across mixed distribution families."""
-    ensemble_cfg = build_preset_config("main_w4_randomized_ensemble", trials=12)
+    """Verify randomized ensemble YAML round-trip and zero leaks across mixed distribution families."""
+    ensemble_cfg = build_preset_config("randomized_ensemble", trials=12)
     yaml_path = tmp_path / "ensemble.yaml"
     ensemble_cfg.to_yaml(yaml_path)
     reloaded = SimulationExperimentConfig.from_yaml(yaml_path)
@@ -239,7 +239,7 @@ def test_randomized_ensemble_and_bounded_queue_coalescing(tmp_path: Path) -> Non
     )
 
     # Also test bounded concurrency cap (`max_concurrent_trajectories = 2`) with revisions!
-    bounded_cfg = build_preset_config("main_w2_revision_heavy", trials=8).with_override(
+    bounded_cfg = build_preset_config("canonical_mixed_stream", trials=8).with_override(
         "protocol.max_concurrent_trajectories", 2
     )
     bounded_reports, _ = run_experiment_suite(bounded_cfg)
