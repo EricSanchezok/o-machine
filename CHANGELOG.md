@@ -7,6 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 
+
+## [v0.1.0-alpha.5] - 2026-12-10
+
+### Fixes
+
+- **mcp**: support --version/--help on oms-ext-mcp and drop ThinLTO bottleneck in release profile (`5c40699`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
 ## [v0.1.0-alpha.4] - 2026-12-10
 
 ### Fixes
