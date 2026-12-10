@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Strictly two-window (`pet` + `panel`) lifecycle management, Pet-First startup posture,
-//! zero-jump dynamic Pet tray expansion, native OS vibrancy, and edge-dock snapping.
+//! Strictly two-window (`pet` + `panel`) lifecycle management, fixed zero-jump Pet stage,
+//! native macOS Overlay traffic lights + vibrancy, Pet-First startup, and edge-dock snapping.
 
-use o_machine_homie_core::contract::{ConnectionState, EVENT_WINDOW_PET_SUMMON, PetDockSide};
+use o_machine_homie_core::contract::{
+    ConnectionState, EVENT_WINDOW_PANEL_PRESENT, EVENT_WINDOW_PET_SUMMON, PetDockSide,
+};
 use tauri::{
     AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _, WebviewWindow, WindowEvent,
 };
@@ -18,21 +20,17 @@ pub const WINDOW_PET: &str = "pet";
 /// Canonical Tauri window label for Box 2 (focused companion panel).
 pub const WINDOW_PANEL: &str = "panel";
 
-/// Compact resting dimensions of Box 1 (`pet`): `84pt` bubble slot + `184pt` 3D avatar stage.
-pub(crate) const PET_COMPACT_WIDTH_PT: f64 = 260.0;
-pub(crate) const PET_COMPACT_HEIGHT_PT: f64 = 268.0;
-/// Expanded dimensions when `PetActionBar` or `PetMiniComposer` (`108pt` bottom slot) is open.
-pub(crate) const PET_EXPANDED_WIDTH_PT: f64 = 288.0;
-pub(crate) const PET_EXPANDED_HEIGHT_PT: f64 = 376.0;
-/// Constant vertical offset from window top to Homie's eye/head center (`84 + 92 = 176pt`).
-pub(crate) const PET_AVATAR_CENTER_Y_PT: f64 = 176.0;
+/// Single fixed dimensions of Box 1 (`pet`): `76pt` bubble + `180pt` 3D avatar + `88pt` bottom orb/composer slot.
+pub(crate) const PET_STAGE_WIDTH_PT: f64 = 280.0;
+pub(crate) const PET_STAGE_HEIGHT_PT: f64 = 344.0;
+/// Vertical offset from window top to Homie's eye/head center (`76 + 90 = 166pt`).
+pub(crate) const PET_AVATAR_CENTER_Y_PT: f64 = 166.0;
 /// Unified left/right horizontal edge threshold for both magnetic drag preview and release snap.
 pub(crate) const EDGE_SNAP_THRESHOLD_PT: f64 = 32.0;
 
 const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
-const TRAY_BOTTOM_MARGIN_PT: f64 = 8.0;
-const FIRST_RUN_PET_MARGIN_PT: f64 = 28.0;
+const FIRST_RUN_PET_MARGIN_PT: f64 = 24.0;
 const UNDOCK_INSET_PT: f64 = 56.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -78,9 +76,9 @@ pub(crate) fn detect_near_edge(win: &WebviewWindow, win_x: f64, win_w: f64) -> P
     }
 }
 
-/// Applies platform-native vibrancy to `panel`, enforces Pet-First startup visibility (hiding
-/// `panel` when already paired and showing it only for first-run onboarding), normalizes `pet`
-/// to its compact resting frame, and attaches window/menu listeners.
+/// Applies native macOS Overlay traffic lights & vibrancy to `panel`, enforces Pet-First startup
+/// visibility (hiding `panel` when paired, showing only when unpaired), normalizes `pet` to its
+/// fixed `280×344` stage cleanly inside the monitor work area, and attaches window/menu handlers.
 pub fn configure_windows(app: &AppHandle) {
     let is_unpaired = app
         .state::<HomieAppState>()
@@ -90,7 +88,9 @@ pub fn configure_windows(app: &AppHandle) {
         == ConnectionState::Unpaired;
 
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
-        let _ = panel.set_decorations(false);
+        // Keep native window decorations enabled so macOS renders crisp Overlay red/yellow/green
+        // traffic lights aligned to `PanelHeader` (even if an older window-state file hid them).
+        let _ = panel.set_decorations(true);
 
         let panel_handle = panel.clone();
         let panel_app = app.clone();
@@ -127,8 +127,7 @@ pub fn configure_windows(app: &AppHandle) {
         let _ = &panel;
 
         if is_unpaired {
-            let _ = panel.show();
-            let _ = panel.set_focus();
+            focus_panel(app);
         } else {
             let _ = panel.hide();
         }
@@ -138,13 +137,7 @@ pub fn configure_windows(app: &AppHandle) {
 
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         let _ = pet.set_decorations(false);
-        // Always normalize `pet` back to its compact resting frame on startup even if the
-        // window-state plugin previously persisted an expanded tray size.
-        let _ = pet.set_size(LogicalSize::new(
-            PET_COMPACT_WIDTH_PT,
-            PET_COMPACT_HEIGHT_PT,
-        ));
-        app.state::<HomieAppState>().pet_layout().reset_compact();
+        let _ = pet.set_size(LogicalSize::new(PET_STAGE_WIDTH_PT, PET_STAGE_HEIGHT_PT));
 
         let pet_app = app.clone();
         pet.on_window_event(move |event| {
@@ -152,7 +145,7 @@ pub fn configure_windows(app: &AppHandle) {
                 drag::cancel_active_drag_for(&pet_app, WINDOW_PET);
             }
         });
-        place_pet_cleanly_on_first_run(app, &pet, is_unpaired);
+        place_pet_cleanly_on_startup(app, &pet, is_unpaired);
         menu::attach_pet_menu_handler(app, &pet);
 
         let initial_side = sync_pet_dock(app);
@@ -164,7 +157,7 @@ pub fn configure_windows(app: &AppHandle) {
     }
 }
 
-fn place_pet_cleanly_on_first_run(app: &AppHandle, pet: &WebviewWindow, panel_visible: bool) {
+fn place_pet_cleanly_on_startup(app: &AppHandle, pet: &WebviewWindow, panel_visible: bool) {
     let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
     let Some(area) = monitor_work_area_logical(pet, scale) else {
         return;
@@ -188,65 +181,22 @@ fn place_pet_cleanly_on_first_run(app: &AppHandle, pet: &WebviewWindow, panel_vi
             let pw = f64::from(p_size.width) / scale;
             let ph = f64::from(p_size.height) / scale;
             pet_x < px + pw
-                && pet_x + PET_COMPACT_WIDTH_PT > px
+                && pet_x + PET_STAGE_WIDTH_PT > px
                 && pet_y < py + ph
-                && pet_y + PET_COMPACT_HEIGHT_PT > py
+                && pet_y + PET_STAGE_HEIGHT_PT > py
         });
 
+    let max_x = (area.right - PET_STAGE_WIDTH_PT).max(area.left);
+    let max_y = (area.bottom - PET_STAGE_HEIGHT_PT).max(area.top);
+
     if overlaps_visible_panel || (pet_x <= area.left + 2.0 && pet_y <= area.top + 2.0) {
-        let target_x = (area.right - PET_COMPACT_WIDTH_PT - FIRST_RUN_PET_MARGIN_PT).max(area.left);
-        let target_y =
-            (area.bottom - PET_COMPACT_HEIGHT_PT - FIRST_RUN_PET_MARGIN_PT).max(area.top);
+        let target_x = (area.right - PET_STAGE_WIDTH_PT - FIRST_RUN_PET_MARGIN_PT).max(area.left);
+        let target_y = (area.bottom - PET_STAGE_HEIGHT_PT - FIRST_RUN_PET_MARGIN_PT).max(area.top);
         let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
-    }
-}
-
-/// Dynamically expands or collapses Box 1 (`pet`)'s bottom micro-interaction tray while keeping
-/// Homie's 3D body pinned in place horizontally (and vertically unless near the bottom screen edge).
-pub fn set_pet_tray_expanded(app: &AppHandle, expanded: bool) {
-    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
-        return;
-    };
-    let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
-    let Some(area) = monitor_work_area_logical(&pet, scale) else {
-        return;
-    };
-    let app_state = app.state::<HomieAppState>();
-    let layout = app_state.pet_layout();
-
-    if expanded {
-        let Ok(pos) = pet.outer_position() else {
-            return;
-        };
-        let pet_x = f64::from(pos.x) / scale;
-        let pet_y = f64::from(pos.y) / scale;
-        if !layout.mark_expanded((pet_x, pet_y)) {
-            return;
-        }
-
-        let half_width_delta = (PET_EXPANDED_WIDTH_PT - PET_COMPACT_WIDTH_PT) * 0.5;
-        let max_x = (area.right - PET_EXPANDED_WIDTH_PT).max(area.left);
-        let target_x = (pet_x - half_width_delta).clamp(area.left, max_x);
-        let max_y = (area.bottom - PET_EXPANDED_HEIGHT_PT - TRAY_BOTTOM_MARGIN_PT).max(area.top);
-        let target_y = pet_y.clamp(area.top, max_y);
-
-        let _ = pet.set_size(LogicalSize::new(
-            PET_EXPANDED_WIDTH_PT,
-            PET_EXPANDED_HEIGHT_PT,
-        ));
-        let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
-        let _ = pet.set_focus();
-    } else if let Some((saved_x, saved_y)) = layout.take_collapsed() {
-        let max_x = (area.right - PET_COMPACT_WIDTH_PT).max(area.left);
-        let max_y = (area.bottom - PET_COMPACT_HEIGHT_PT).max(area.top);
-        let target_x = saved_x.clamp(area.left, max_x);
-        let target_y = saved_y.clamp(area.top, max_y);
-
-        let _ = pet.set_size(LogicalSize::new(
-            PET_COMPACT_WIDTH_PT,
-            PET_COMPACT_HEIGHT_PT,
-        ));
-        let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
+    } else if pet_x < area.left || pet_x > max_x || pet_y < area.top || pet_y > max_y {
+        let clamped_x = pet_x.clamp(area.left, max_x);
+        let clamped_y = pet_y.clamp(area.top, max_y);
+        let _ = pet.set_position(LogicalPosition::new(clamped_x, clamped_y));
     }
 }
 
@@ -331,12 +281,14 @@ pub fn position_panel_near_pet(app: &AppHandle) {
     let _ = panel.set_position(LogicalPosition::new(target_x, target_y));
 }
 
-/// Shows and focuses Box 2 (`panel`).
+/// Shows and focuses Box 2 (`panel`), emitting [`EVENT_WINDOW_PANEL_PRESENT`] so its inner content
+/// plays a fluid spring entrance animation.
 pub fn focus_panel(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let _ = panel.show();
         let _ = panel.unminimize();
         let _ = panel.set_focus();
+        let _ = app.emit_to(WINDOW_PANEL, EVENT_WINDOW_PANEL_PRESENT, ());
     }
 }
 
@@ -403,7 +355,6 @@ pub fn sync_pet_dock(app: &AppHandle) -> PetDockSide {
 
 /// Toggles edge-docking manually from the Pet Action Bar or native pet context menu.
 pub fn toggle_pet_dock(app: &AppHandle) {
-    set_pet_tray_expanded(app, false);
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };
@@ -464,7 +415,6 @@ pub fn toggle_pet(app: &AppHandle) {
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         match pet.is_visible() {
             Ok(true) => {
-                set_pet_tray_expanded(app, false);
                 let _ = pet.hide();
             }
             Ok(false) | Err(_) => {

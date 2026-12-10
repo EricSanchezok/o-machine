@@ -19,7 +19,7 @@ use o_machine_homie_core::contract::{
 use tauri::{AppHandle, Emitter as _, LogicalPosition, Manager as _, WebviewWindow};
 
 use crate::app::{DesktopDragState, HomieAppState};
-use crate::windows::{self, PET_COMPACT_WIDTH_PT, WINDOW_PET};
+use crate::windows::{self, PET_STAGE_WIDTH_PT, WINDOW_PET};
 
 const DRAG_TICK: Duration = Duration::from_millis(8);
 const MAX_DRAG_DURATION: Duration = Duration::from_secs(60);
@@ -192,7 +192,6 @@ impl DragStepState {
         &mut self,
         app: &AppHandle,
         window: &WebviewWindow,
-        win_scale: f64,
         generation: u64,
         ticks: u32,
         cursor: Point,
@@ -203,8 +202,8 @@ impl DragStepState {
         self.moved_dist += step_x.hypot(step_y);
 
         let is_pet = window.label() == WINDOW_PET;
-        let mut offset_x = cursor.x - self.origin_cursor.x;
-        let mut offset_y = cursor.y - self.origin_cursor.y;
+        let offset_x = cursor.x - self.origin_cursor.x;
+        let offset_y = cursor.y - self.origin_cursor.y;
         let mut just_activated = false;
 
         if !self.moved && offset_x.hypot(offset_y) >= DRAG_ACTIVATION_PT {
@@ -221,19 +220,6 @@ impl DragStepState {
             );
             if is_pet {
                 let app_state = app.state::<HomieAppState>();
-                if app_state.pet_layout().is_expanded() {
-                    windows::set_pet_tray_expanded(app, false);
-                    // Re-anchor smoothly to the freshly collapsed frame so there is zero 14pt hop.
-                    if let Ok(collapsed_phys) = window.outer_position() {
-                        self.origin_win = Point {
-                            x: f64::from(collapsed_phys.x) / win_scale,
-                            y: f64::from(collapsed_phys.y) / win_scale,
-                        };
-                        self.origin_cursor = cursor;
-                        offset_x = 0.0;
-                        offset_y = 0.0;
-                    }
-                }
                 let _ = app_state.runtime().set_pet_dock(PetDockSide::None, false);
             }
         }
@@ -261,7 +247,7 @@ impl DragStepState {
             if is_pet {
                 #[allow(clippy::cast_possible_truncation)]
                 let tilt_deg = (self.smoothed_vx * 0.85).clamp(-MAX_TILT_DEG, MAX_TILT_DEG) as f32;
-                let near_edge = windows::detect_near_edge(window, next.x, PET_COMPACT_WIDTH_PT);
+                let near_edge = windows::detect_near_edge(window, next.x, PET_STAGE_WIDTH_PT);
                 let edge_changed = near_edge != self.last_near_edge;
                 let tilt_changed = (tilt_deg - self.last_tilt_sent).abs() >= 0.4;
                 if just_activated
@@ -359,7 +345,7 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         }
         ticks = ticks.saturating_add(1);
         if let Some(cursor) = logical_cursor(&app, win_scale) {
-            state.step(&app, &window, win_scale, generation, ticks, cursor);
+            state.step(&app, &window, generation, ticks, cursor);
         }
         interval.tick().await;
     };

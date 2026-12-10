@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Shared Tauri managed application state wrapping [`o_machine_homie_core::HomieRuntime`],
-//! dynamic Pet tray geometry state, and active native drag coordination.
+//! Shared Tauri managed application state wrapping [`o_machine_homie_core::HomieRuntime`]
+//! and active native drag coordination.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,59 +13,6 @@ use o_machine_homie_core::contract::HomieEvent;
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
-
-#[derive(Debug, Default)]
-struct PetLayoutInner {
-    expanded: bool,
-    compact_anchor: Option<(f64, f64)>,
-}
-
-/// Managed layout state tracking Box 1 (`pet`)'s dynamic compact ↔ expanded micro-interaction tray.
-#[derive(Debug, Default)]
-pub struct DesktopPetLayoutState {
-    inner: Mutex<PetLayoutInner>,
-}
-
-impl DesktopPetLayoutState {
-    /// Returns `true` while Box 1 (`pet`)'s bottom micro-interaction tray is currently expanded.
-    pub fn is_expanded(&self) -> bool {
-        self.inner.lock().is_ok_and(|guard| guard.expanded)
-    }
-
-    /// Marks the tray expanded and records `compact_anchor` (`(x, y)` before expansion).
-    /// Returns `true` only on a genuine `false -> true` transition.
-    pub fn mark_expanded(&self, compact_anchor: (f64, f64)) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        if guard.expanded {
-            return false;
-        }
-        guard.expanded = true;
-        guard.compact_anchor = Some(compact_anchor);
-        true
-    }
-
-    /// Marks the tray collapsed and returns the saved compact `(x, y)` anchor if previously expanded.
-    pub fn take_collapsed(&self) -> Option<(f64, f64)> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return None;
-        };
-        if !guard.expanded {
-            return None;
-        }
-        guard.expanded = false;
-        guard.compact_anchor.take()
-    }
-
-    /// Resets layout tracking to compact resting state (used on startup normalization).
-    pub fn reset_compact(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.expanded = false;
-            guard.compact_anchor = None;
-        }
-    }
-}
 
 /// Managed generation and window ownership tracker for native 120Hz OS-cursor dragging.
 #[derive(Debug, Default)]
@@ -123,7 +70,6 @@ impl DesktopDragState {
 #[derive(Debug, Clone)]
 pub struct HomieAppState {
     runtime: HomieRuntime,
-    pet_layout: Arc<DesktopPetLayoutState>,
     drag_state: Arc<DesktopDragState>,
 }
 
@@ -138,7 +84,6 @@ impl HomieAppState {
         let layout = HomieLayout::new(homie_dir);
         Self {
             runtime: HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir),
-            pet_layout: Arc::new(DesktopPetLayoutState::default()),
             drag_state: Arc::new(DesktopDragState::default()),
         }
     }
@@ -147,12 +92,6 @@ impl HomieAppState {
     #[inline]
     pub const fn runtime(&self) -> &HomieRuntime {
         &self.runtime
-    }
-
-    /// Borrows the managed Pet tray geometry tracker.
-    #[inline]
-    pub fn pet_layout(&self) -> &DesktopPetLayoutState {
-        &self.pet_layout
     }
 
     /// Borrows the managed native drag coordinator.

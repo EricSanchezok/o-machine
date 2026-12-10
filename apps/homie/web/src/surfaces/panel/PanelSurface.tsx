@@ -1,10 +1,9 @@
 import { Tooltip } from '@base-ui/react/tooltip';
-import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { useEffect, useMemo } from 'react';
+import { AnimatePresence, MotionConfig, motion, useAnimationControls } from 'motion/react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
-import { homieBridge, isTauriRuntime } from '@/bridge/client';
+import { HOMIE_EVENTS, homieBridge } from '@/bridge/client';
 import { type PanelTabId, useHomieStore } from '@/bridge/store';
-import { cn } from '@/design/cn';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { SPRING_FLUID, VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster } from '@/design/primitives';
@@ -42,22 +41,81 @@ export function PanelSurface() {
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
 
+  const surfaceControls = useAnimationControls();
+  const hideTimerRef = useRef<number | null>(null);
+  const presentRafRef = useRef<number | null>(null);
+
+  const clearPendingMotion = useCallback(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    if (presentRafRef.current !== null) {
+      cancelAnimationFrame(presentRafRef.current);
+      presentRafRef.current = null;
+    }
+  }, []);
+
+  const playPanelEntrance = useCallback(() => {
+    clearPendingMotion();
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    surfaceControls.set(
+      reduced ? { opacity: 0, y: 0, scale: 1 } : { opacity: 0, y: 12, scale: 0.97 },
+    );
+    presentRafRef.current = requestAnimationFrame(() => {
+      presentRafRef.current = null;
+      void surfaceControls.start({
+        opacity: 1,
+        y: 0,
+        scale: 1,
+        transition: reduced ? { duration: 0.14 } : SPRING_FLUID,
+      });
+    });
+  }, [clearPendingMotion, surfaceControls]);
+
+  const hidePanelSmoothly = useCallback(() => {
+    clearPendingMotion();
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    void surfaceControls.start({
+      opacity: 0,
+      y: reduced ? 0 : 8,
+      scale: reduced ? 1 : 0.975,
+      transition: { duration: 0.13, ease: 'easeIn' },
+    });
+    hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null;
+      void homieBridge.hidePanel();
+    }, 130);
+  }, [clearPendingMotion, surfaceControls]);
+
+  useEffect(() => {
+    playPanelEntrance();
+    return clearPendingMotion;
+  }, [clearPendingMotion, playPanelEntrance]);
+
   useEffect(() => {
     void hydrate();
     let disposed = false;
-    let cleanup: (() => void) | undefined;
-    void subscribe().then((unlisten) => {
+    let cleanups: Array<() => void> = [];
+    void Promise.all([
+      subscribe(),
+      homieBridge.onEvent<void>(HOMIE_EVENTS.WINDOW_PANEL_PRESENT, playPanelEntrance),
+    ]).then((unlisteners) => {
       if (disposed) {
-        unlisten();
+        for (const fn of unlisteners) fn();
         return;
       }
-      cleanup = unlisten;
+      cleanups = unlisteners;
     });
     return () => {
       disposed = true;
-      cleanup?.();
+      for (const fn of cleanups) fn();
     };
-  }, [hydrate, subscribe]);
+  }, [hydrate, playPanelEntrance, subscribe]);
 
   useEffect(() => {
     let escapeBlockedByOverlay = false;
@@ -93,7 +151,7 @@ export function PanelSurface() {
         if (blocked || ev.defaultPrevented || useHomieStore.getState().commandOpen) {
           return;
         }
-        void homieBridge.hidePanel();
+        hidePanelSmoothly();
       }
     }
     window.addEventListener('keydown', handleKeyDownCapture, true);
@@ -102,7 +160,7 @@ export function PanelSurface() {
       window.removeEventListener('keydown', handleKeyDownCapture, true);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [setActiveTab, setCommandOpen]);
+  }, [hidePanelSmoothly, setActiveTab, setCommandOpen]);
 
   const commandItems = useMemo<CommandItemSpec[]>(
     () => [
@@ -160,30 +218,31 @@ export function PanelSurface() {
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <Tooltip.Provider delay={260}>
-          <div
-            className={cn(
-              'relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl',
-              isTauriRuntime() && 'rounded-lg',
-            )}
-          >
-            <AmbientAura />
-            <PanelHeader />
+          <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
+            <motion.div
+              initial={{ opacity: 0, y: 12, scale: 0.97 }}
+              animate={surfaceControls}
+              className="relative flex h-full w-full flex-col overflow-hidden"
+            >
+              <AmbientAura />
+              <PanelHeader />
 
-            <main className="relative z-10 min-h-0 flex-1 overflow-hidden">
-              <AnimatePresence mode="popLayout" initial={false}>
-                <motion.div
-                  key={activeTab}
-                  variants={VIEW_VARIANTS}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  transition={SPRING_FLUID}
-                  className="h-full w-full"
-                >
-                  {renderTabView(activeTab)}
-                </motion.div>
-              </AnimatePresence>
-            </main>
+              <main className="relative z-10 min-h-0 flex-1 overflow-hidden">
+                <AnimatePresence mode="popLayout" initial={false}>
+                  <motion.div
+                    key={activeTab}
+                    variants={VIEW_VARIANTS}
+                    initial="initial"
+                    animate="animate"
+                    exit="exit"
+                    transition={SPRING_FLUID}
+                    className="h-full w-full"
+                  >
+                    {renderTabView(activeTab)}
+                  </motion.div>
+                </AnimatePresence>
+              </main>
+            </motion.div>
 
             <CommandMenu open={commandOpen} onOpenChange={setCommandOpen} items={commandItems} />
             <HomieToaster />

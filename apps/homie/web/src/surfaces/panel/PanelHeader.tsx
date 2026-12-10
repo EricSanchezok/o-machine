@@ -1,5 +1,6 @@
 import { motion } from 'motion/react';
 import { useEffect, useRef } from 'react';
+import { isTauriRuntime } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { cn } from '@/design/cn';
@@ -8,9 +9,19 @@ import { IconButton } from '@/design/primitives';
 import { MachinePopover } from '@/features/machine/MachinePopover';
 import { PANEL_NAV_ITEMS } from '@/surfaces/panel/navigation';
 
+const MAC_TRAFFIC_LIGHT_CLEARANCE_PX = 80;
+
+function isMacDesktopRuntime(): boolean {
+  return (
+    isTauriRuntime() &&
+    typeof navigator !== 'undefined' &&
+    /Mac/i.test(navigator.userAgent || navigator.platform)
+  );
+}
+
 /**
- * Minimal frameless top bar:
- * Left: live presence & machine popover | Center: calm open drag zone | Right: 4 soft-solid icons.
+ * Minimal top bar integrated with macOS native Overlay traffic lights:
+ * Left: native traffic lights clearance + live presence popover | Center: open drag grip | Right: 4 soft-solid icons.
  */
 export function PanelHeader() {
   const headerRef = useRef<HTMLElement | null>(null);
@@ -18,17 +29,24 @@ export function PanelHeader() {
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const runningBots = useHomieStore((s) => s.bots.runningCount);
   const hasUnreadSignal = useHomieStore((s) => s.hasUnreadSignal);
+  const isMacDesktop = isMacDesktopRuntime();
 
   useEffect(() => {
     const header = headerRef.current;
     if (!header) return;
-    return bindWindowDragSurface(header, { preventDefault: true });
-  }, []);
+    return bindWindowDragSurface(header, {
+      preventDefault: true,
+      shouldIgnore: (clientX) => isMacDesktop && clientX < MAC_TRAFFIC_LIGHT_CLEARANCE_PX,
+    });
+  }, [isMacDesktop]);
 
   return (
     <header
       ref={headerRef}
-      className="relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between px-4 select-none active:cursor-grabbing"
+      className={cn(
+        'relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between select-none active:cursor-grabbing',
+        isMacDesktop ? 'pr-4 pl-[82px]' : 'px-4',
+      )}
     >
       <div className="flex items-center">
         <MachinePopover />

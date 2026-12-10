@@ -14,7 +14,6 @@ import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
 
 const TAP_MAX_HOLD_MS = 220;
 const DOUBLE_CLICK_GUARD_MS = 320;
-const TAP_SETTLE_DELAY_MS = 190;
 const ACTION_BAR_IDLE_MS = 6_000;
 
 type PetTrayMode = 'closed' | 'actions' | 'composer';
@@ -56,7 +55,6 @@ export function PetSurface() {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
-  const pendingTapTimerRef = useRef<number | null>(null);
   const actionIdleTimerRef = useRef<number | null>(null);
   const tiltMV = useMotionValue(0);
 
@@ -71,41 +69,25 @@ export function PetSurface() {
   const [dizzyNonce, setDizzyNonce] = useState(0);
   const [previewOverride, setPreviewOverride] = useState<Partial<AvatarVisualIntent> | null>(null);
 
-  const clearPendingTap = useCallback(() => {
-    if (pendingTapTimerRef.current !== null) {
-      window.clearTimeout(pendingTapTimerRef.current);
-      pendingTapTimerRef.current = null;
-    }
-  }, []);
-
   const applyDragFeedback = useCallback(
     (fb: PetDragFeedback) => {
       tiltMV.set(fb.tiltDeg);
       setLifting((prev) => (prev === fb.lifting ? prev : fb.lifting));
       setNearEdge((prev) => (prev === fb.nearEdge ? prev : fb.nearEdge));
       if (fb.lifting) {
-        clearPendingTap();
         setTrayMode((prev) => (prev === 'closed' ? prev : 'closed'));
       }
     },
-    [clearPendingTap, tiltMV],
+    [tiltMV],
   );
-
-  // Sync dynamic compact (260x268) <-> expanded (288x376) Pet window frame seamlessly.
-  const trayExpanded = trayMode !== 'closed';
-  useEffect(() => {
-    void homieBridge.setPetTrayExpanded(trayExpanded);
-  }, [trayExpanded]);
 
   useEffect(() => {
     return () => {
-      clearPendingTap();
       if (actionIdleTimerRef.current !== null) {
         window.clearTimeout(actionIdleTimerRef.current);
       }
-      void homieBridge.setPetTrayExpanded(false);
     };
-  }, [clearPendingTap]);
+  }, []);
 
   // Auto-collapse the 4-icon Action Bar after 6s of inactivity so Homie stays pure on the desktop.
   const scheduleActionBarIdleClose = useCallback(() => {
@@ -144,7 +126,6 @@ export function PetSurface() {
       subscribe(),
       homieBridge.onEvent<PetDragFeedback>(HOMIE_EVENTS.WINDOW_PET_DRAG, applyDragFeedback),
       homieBridge.onEvent<void>(HOMIE_EVENTS.WINDOW_PET_SUMMON, () => {
-        clearPendingTap();
         setTrayMode((cur) => (cur === 'composer' && document.hasFocus() ? 'closed' : 'composer'));
       }),
     ]).then((unlisteners) => {
@@ -158,18 +139,16 @@ export function PetSurface() {
       disposed = true;
       for (const fn of cleanups) fn();
     };
-  }, [applyDragFeedback, clearPendingTap, hydrate, subscribe]);
+  }, [applyDragFeedback, hydrate, subscribe]);
 
   // Collapse Pet tray cleanly when clicking outside onto another app or pressing Escape.
   // Any unsent draft / staged attachments remain safely preserved for the next open.
   useEffect(() => {
     function handleWindowBlur() {
-      clearPendingTap();
       setTrayMode((cur) => (cur === 'closed' ? cur : 'closed'));
     }
     function handleKeyDown(ev: KeyboardEvent) {
       if (ev.key === 'Escape') {
-        clearPendingTap();
         setTrayMode((cur) => (cur === 'closed' ? cur : 'closed'));
       }
     }
@@ -179,9 +158,9 @@ export function PetSurface() {
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [clearPendingTap]);
+  }, []);
 
-  // Native 120Hz OS-cursor drag + Tap (Pet Action Bar) vs Hold (BoopFace press-squeeze) arbitration.
+  // Native 120Hz OS-cursor drag + instant 0ms Tap (arc orbs) vs Hold (press-squeeze) arbitration.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -192,7 +171,7 @@ export function PetSurface() {
         const isSecondTap = now - lastDownAtRef.current < DOUBLE_CLICK_GUARD_MS;
         if (isSecondTap || detail >= 2) {
           lastDownAtRef.current = 0;
-          clearPendingTap();
+          setTrayMode((cur) => (cur === 'closed' ? cur : 'closed'));
           return true;
         }
         lastDownAtRef.current = now;
@@ -205,16 +184,12 @@ export function PetSurface() {
         if (outcome.shook) {
           setDizzyNonce((n) => n + 1);
         } else if (!outcome.moved && outcome.holdMs < TAP_MAX_HOLD_MS) {
-          clearPendingTap();
-          pendingTapTimerRef.current = window.setTimeout(() => {
-            pendingTapTimerRef.current = null;
-            setTapNonce((n) => n + 1);
-            setTrayMode((cur) => (cur === 'closed' ? 'actions' : 'closed'));
-          }, TAP_SETTLE_DELAY_MS);
+          setTapNonce((n) => n + 1);
+          setTrayMode((cur) => (cur === 'closed' ? 'actions' : 'closed'));
         }
       },
     });
-  }, [applyDragFeedback, clearPendingTap]);
+  }, [applyDragFeedback]);
 
   // Native Finder drag-and-drop onto Homie (Drop-to-Ask stays right on Pet's Mini Composer!)
   useEffect(() => {
@@ -225,7 +200,6 @@ export function PetSurface() {
         (paths) => {
           const cleaned = paths.map((p) => p.trim()).filter((p) => p.length > 0);
           if (cleaned.length === 0) return;
-          clearPendingTap();
           setAttachments((prev) => Array.from(new Set([...prev, ...cleaned])));
           setTrayMode('composer');
           void interactAvatar({ kind: 'poke' });
@@ -243,7 +217,7 @@ export function PetSurface() {
       disposed = true;
       cleanup?.();
     };
-  }, [clearPendingTap, interactAvatar]);
+  }, [interactAvatar]);
 
   // Browser-only keyboard QA shortcuts (`1..9`, `b`, `f`, `l`, `r`, `0`, `p`)
   useEffect(() => {
@@ -384,7 +358,6 @@ export function PetSurface() {
   }
 
   function handleBubbleReply() {
-    clearPendingTap();
     setTrayMode('composer');
   }
 
@@ -441,8 +414,8 @@ export function PetSurface() {
             onInteract={(interaction) => void interactAvatar(interaction)}
           />
 
-          {/* Dynamic 108px micro-interaction tray beneath Homie's feet (expanded on demand) */}
-          <div className="flex h-[108px] w-full shrink-0 items-start justify-center pt-1.5">
+          {/* Fixed 88px micro-interaction slot beneath Homie's chin (zero window resize or jump) */}
+          <div className="flex h-[88px] w-full shrink-0 items-start justify-center pt-2.5">
             <AnimatePresence mode="wait">
               {trayMode === 'actions' ? (
                 <PetActionBar

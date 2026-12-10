@@ -102,8 +102,6 @@ pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 /// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
 pub const CMD_WINDOW_TOGGLE_PET_DOCK: &str = "homie_window_toggle_pet_dock";
-/// Expand or collapse Box 1 (`pet`)'s bottom micro-interaction tray without shifting the avatar body.
-pub const CMD_WINDOW_SET_PET_TRAY: &str = "homie_window_set_pet_tray";
 /// Open the native OS right-click context menu anchored to Box 1 (`pet`).
 pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 /// Track a native OS-cursor window drag (and Pet click-vs-hold-vs-drag arbitration) until release.
@@ -136,6 +134,8 @@ pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
 pub const EVENT_WINDOW_PET_DRAG: &str = "homie://window/pet_drag";
 /// Pushed when the global wake shortcut summons Box 1 (`pet`)'s inline mini composer.
 pub const EVENT_WINDOW_PET_SUMMON: &str = "homie://window/pet_summon";
+/// Pushed whenever Box 2 (`panel`) is presented so its inner view plays a fluid spring entrance.
+pub const EVENT_WINDOW_PANEL_PRESENT: &str = "homie://window/panel_present";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
@@ -172,7 +172,6 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
     ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
-    ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
@@ -190,4 +189,5 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
     ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
     ("WINDOW_PET_SUMMON", EVENT_WINDOW_PET_SUMMON),
+    ("WINDOW_PANEL_PRESENT", EVENT_WINDOW_PANEL_PRESENT),
 ];

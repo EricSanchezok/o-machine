@@ -334,11 +334,6 @@ export const homieBridge = {
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET_DOCK);
   },
 
-  async setPetTrayExpanded(expanded: boolean): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await invoke<void>(HOMIE_COMMANDS.WINDOW_SET_PET_TRAY, { expanded });
-  },
-
   async showPetContextMenu(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_SHOW_PET_MENU);

@@ -72,9 +72,8 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 last_move_at = now;
             }
 
-            let app_state = app.state::<HomieAppState>();
-            let runtime = app_state.runtime().clone();
-            let tray_expanded = app_state.pet_layout().is_expanded();
+            let runtime = app.state::<HomieAppState>().runtime().clone();
+            let pet_focused = pet.is_focused().unwrap_or(false);
             let snapshot = runtime.avatar_snapshot();
 
             // Local cursor coordinates relative to the `pet` window top-left corner.
@@ -88,7 +87,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 local_y,
                 pet_w,
                 pet_h,
-                tray_expanded,
+                pet_focused,
                 now,
                 &mut leave_peek_at,
             );
@@ -123,7 +122,7 @@ fn evaluate_dock_peek(
     local_y: f64,
     pet_w: f64,
     pet_h: f64,
-    tray_expanded: bool,
+    pet_focused: bool,
     now: Instant,
     leave_peek_at: &mut Option<Instant>,
 ) -> PetDockState {
@@ -132,12 +131,9 @@ fn evaluate_dock_peek(
         return current;
     }
 
-    if tray_expanded {
+    if pet_focused && current.peeking {
         *leave_peek_at = None;
-        return PetDockState {
-            side: current.side,
-            peeking: true,
-        };
+        return current;
     }
 
     let in_vertical_band = local_y >= 48.0 && local_y <= pet_h + 16.0;

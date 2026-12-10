@@ -84,7 +84,7 @@ export function BoopFaceAvatar({
   const accentColor = panelSkin === 'glass' ? '#5258E8' : '#C96C3A';
 
   return (
-    <div className="relative flex h-[184px] w-full shrink-0 items-center justify-center overflow-visible select-none">
+    <div className="relative flex h-[180px] w-full shrink-0 items-center justify-center overflow-visible select-none">
       {/* Pre-release magnetic screen-edge preview ribbon (`<= 32pt` from left or right edge) */}
       <AnimatePresence>
         {lifting && nearEdge !== 'none' ? (

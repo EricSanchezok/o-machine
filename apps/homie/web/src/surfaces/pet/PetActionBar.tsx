@@ -1,7 +1,8 @@
-import { motion } from 'motion/react';
+import { motion, type Variants } from 'motion/react';
+import type { ComponentType } from 'react';
 import { cn } from '@/design/cn';
 import { ChatIcon, DndIcon, DockEdgeIcon, PanelExpandIcon } from '@/design/icons';
-import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+import { SPRING_SNAPPY } from '@/design/motion';
 
 export interface PetActionBarProps {
   dnd: boolean;
@@ -13,11 +14,67 @@ export interface PetActionBarProps {
   onPointerActivity: () => void;
 }
 
+interface OrbSpec {
+  id: string;
+  title: string;
+  icon: ComponentType<{ className?: string }>;
+  tone: 'primary' | 'default';
+  active: boolean;
+  /** Gentle smile-arc vertical offset beneath Homie's rounded chin. */
+  arcY: number;
+  /** Horizontal offset from Homie's center so each orb blooms out of center on enter. */
+  fromCenterX: number;
+  onClick: () => void;
+}
+
+const ORB_BLOOM_SPRING = {
+  type: 'spring' as const,
+  stiffness: 420,
+  damping: 24,
+  mass: 0.75,
+};
+
+const TRAY_VARIANTS: Variants = {
+  hidden: {},
+  visible: {},
+  exit: {},
+};
+
+const ORB_SLOT_VARIANTS: Variants = {
+  hidden: (custom: { arcY: number; fromCenterX: number }) => ({
+    opacity: 0,
+    scale: 0.25,
+    x: custom.fromCenterX,
+    y: -26,
+  }),
+  visible: (custom: { index: number; arcY: number }) => ({
+    opacity: 1,
+    scale: 1,
+    x: 0,
+    y: custom.arcY,
+    transition: {
+      ...ORB_BLOOM_SPRING,
+      delay: custom.index * 0.04,
+    },
+  }),
+  exit: (custom: { index: number; fromCenterX: number }) => ({
+    opacity: 0,
+    scale: 0.28,
+    x: custom.fromCenterX * 0.72,
+    y: -20,
+    transition: {
+      duration: 0.16,
+      delay: (3 - custom.index) * 0.022,
+      ease: 'easeIn',
+    },
+  }),
+};
+
 /**
- * Compact, borderless 4-icon floating pill beneath Homie (`PetActionBar`).
+ * Four standalone arc-floating circular droplet orbs blooming beneath Homie (`PetActionBar`).
  *
  * Strictly tokenized against `tokens.css` (Warm Ivory & Clear Glass, Light & Dark) with zero
- * heavy UI dependencies so `PetSurface` stays cleanly isolated from `PanelSurface`.
+ * outer container box and zero heavy Panel dependencies.
  */
 export function PetActionBar({
   dnd,
@@ -28,74 +85,95 @@ export function PetActionBar({
   onOpenPanel,
   onPointerActivity,
 }: PetActionBarProps) {
+  const orbs: OrbSpec[] = [
+    {
+      id: 'chat',
+      title: '聊一句',
+      icon: ChatIcon,
+      tone: 'primary',
+      active: false,
+      arcY: -5,
+      fromCenterX: 69,
+      onClick: onOpenComposer,
+    },
+    {
+      id: 'dnd',
+      title: dnd ? '关闭勿扰' : '勿扰休眠',
+      icon: DndIcon,
+      tone: 'default',
+      active: dnd,
+      arcY: 1,
+      fromCenterX: 23,
+      onClick: onToggleDnd,
+    },
+    {
+      id: 'dock',
+      title: docked ? '取消贴边躲藏' : '贴边半探头躲藏',
+      icon: DockEdgeIcon,
+      tone: 'default',
+      active: docked,
+      arcY: 1,
+      fromCenterX: -23,
+      onClick: onToggleDock,
+    },
+    {
+      id: 'panel',
+      title: '打开主面板',
+      icon: PanelExpandIcon,
+      tone: 'default',
+      active: false,
+      arcY: -5,
+      fromCenterX: -69,
+      onClick: onOpenPanel,
+    },
+  ];
+
   return (
     <motion.div
       data-no-drag="true"
-      initial={{ opacity: 0, y: -8, scale: 0.9 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: -6, scale: 0.92 }}
-      transition={SPRING_FLUID}
+      variants={TRAY_VARIANTS}
+      initial="hidden"
+      animate="visible"
+      exit="exit"
       onPointerEnter={onPointerActivity}
       onPointerMove={onPointerActivity}
       role="toolbar"
       aria-label="Homie 快捷动作"
-      className="inline-flex items-center gap-1 rounded-pill bg-floating p-1 shadow-popover backdrop-blur-2xl"
+      className="inline-flex items-center gap-2.5"
     >
-      <motion.button
-        type="button"
-        title="聊一句"
-        aria-label="聊一句"
-        whileTap={{ scale: 0.9 }}
-        transition={SPRING_SNAPPY}
-        onClick={onOpenComposer}
-        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-pill bg-accent text-accent-fg shadow-xs transition-colors outline-none hover:bg-accent-hover focus:outline-none"
-      >
-        <ChatIcon className="h-4 w-4" />
-      </motion.button>
-
-      <motion.button
-        type="button"
-        title={dnd ? '关闭勿扰' : '勿扰休眠'}
-        aria-label={dnd ? '关闭勿扰' : '勿扰休眠'}
-        aria-pressed={dnd}
-        whileTap={{ scale: 0.9 }}
-        transition={SPRING_SNAPPY}
-        onClick={onToggleDnd}
-        className={cn(
-          'flex h-8 w-8 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
-          dnd ? 'bg-accent-wash text-accent' : 'text-secondary hover:bg-wash hover:text-primary',
-        )}
-      >
-        <DndIcon className="h-4 w-4" />
-      </motion.button>
-
-      <motion.button
-        type="button"
-        title={docked ? '取消贴边躲藏' : '贴边半探头躲藏'}
-        aria-label={docked ? '取消贴边躲藏' : '贴边半探头躲藏'}
-        aria-pressed={docked}
-        whileTap={{ scale: 0.9 }}
-        transition={SPRING_SNAPPY}
-        onClick={onToggleDock}
-        className={cn(
-          'flex h-8 w-8 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
-          docked ? 'bg-accent-wash text-accent' : 'text-secondary hover:bg-wash hover:text-primary',
-        )}
-      >
-        <DockEdgeIcon className="h-4 w-4" />
-      </motion.button>
-
-      <motion.button
-        type="button"
-        title="打开主面板"
-        aria-label="打开主面板"
-        whileTap={{ scale: 0.9 }}
-        transition={SPRING_SNAPPY}
-        onClick={onOpenPanel}
-        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-pill text-secondary transition-colors outline-none hover:bg-wash hover:text-primary focus:outline-none"
-      >
-        <PanelExpandIcon className="h-4 w-4" />
-      </motion.button>
+      {orbs.map((orb, index) => {
+        const Icon = orb.icon;
+        const isToggle = orb.id === 'dnd' || orb.id === 'dock';
+        return (
+          <motion.div
+            key={orb.id}
+            custom={{ index, arcY: orb.arcY, fromCenterX: orb.fromCenterX }}
+            variants={ORB_SLOT_VARIANTS}
+          >
+            <motion.button
+              type="button"
+              data-no-drag="true"
+              title={orb.title}
+              aria-label={orb.title}
+              aria-pressed={isToggle ? orb.active : undefined}
+              whileHover={{ scale: 1.12, y: -3 }}
+              whileTap={{ scale: 0.9 }}
+              transition={SPRING_SNAPPY}
+              onClick={orb.onClick}
+              className={cn(
+                'flex h-9 w-9 cursor-pointer items-center justify-center rounded-pill backdrop-blur-2xl transition-colors outline-none focus:outline-none',
+                orb.active
+                  ? 'bg-accent text-accent-fg shadow-glow'
+                  : orb.tone === 'primary'
+                    ? 'bg-floating text-accent shadow-float hover:bg-accent hover:text-accent-fg'
+                    : 'bg-floating text-secondary shadow-float hover:text-primary',
+              )}
+            >
+              <Icon className="h-4 w-4" />
+            </motion.button>
+          </motion.div>
+        );
+      })}
     </motion.div>
   );
 }

@@ -128,9 +128,9 @@ export function PetMiniComposer({
     return (
       <motion.div
         data-no-drag="true"
-        initial={{ opacity: 0, y: -8, scale: 0.92 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: -6, scale: 0.94 }}
+        initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: -14 }}
+        animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
+        exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: -10 }}
         transition={SPRING_FLUID}
         className="flex w-[256px] items-center justify-between gap-2 rounded-pill bg-floating py-1.5 pr-1.5 pl-3.5 shadow-popover backdrop-blur-2xl"
       >
@@ -154,9 +154,9 @@ export function PetMiniComposer({
   return (
     <motion.div
       data-no-drag="true"
-      initial={{ opacity: 0, y: -8, scale: 0.92 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: -6, scale: 0.94 }}
+      initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: -14 }}
+      animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
+      exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: -10 }}
       transition={SPRING_FLUID}
       className="w-[264px] space-y-1.5"
     >

@@ -58,7 +58,7 @@ export function PetBubble({
   }, [bubbleKey, dismissDelayMs, hovered, isLiveStream]);
 
   return (
-    <div className="flex h-[84px] w-full shrink-0 items-end justify-center px-3 pb-1">
+    <div className="flex h-[76px] w-full shrink-0 items-end justify-center px-3 pb-1">
       <AnimatePresence mode="wait">
         {displayText && bubbleKey ? (
           <motion.div
@@ -88,7 +88,7 @@ export function PetBubble({
 
             {/* Discreet hover micro-action pill: Reply inline | Expand detail in Panel | Dismiss */}
             {!isLiveStream ? (
-              <div className="absolute -top-2.5 -right-1.5 flex items-center gap-0.5 rounded-pill bg-floating p-0.5 opacity-0 shadow-popover backdrop-blur-xl transition-opacity group-hover:opacity-100">
+              <div className="absolute -top-2.5 -right-1.5 flex scale-90 items-center gap-0.5 rounded-pill bg-floating p-0.5 opacity-0 shadow-popover backdrop-blur-xl transition-all duration-150 group-hover:scale-100 group-hover:opacity-100">
                 <motion.button
                   type="button"
                   title="回一句"

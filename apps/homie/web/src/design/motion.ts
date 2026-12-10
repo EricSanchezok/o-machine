@@ -24,7 +24,7 @@ export const EASE_AURA: Transition = {
 
 /** View enter/exit choreography (GPU transform + opacity only). */
 export const VIEW_VARIANTS = {
-  initial: { opacity: 0, y: 6 },
+  initial: { opacity: 0, y: 10 },
   animate: { opacity: 1, y: 0 },
   exit: { opacity: 0, y: -4, transition: { duration: 0.12, ease: 'easeOut' as const } },
 } as const;
