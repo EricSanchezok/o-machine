@@ -50,11 +50,10 @@ def test_proposition_1_safety_liveness_and_bounded_validation_calls() -> None:
         arrival_stream=ArrivalStreamConfig(
             arrival_count=16,
             inter_arrival_seconds=WeibullDist(mean=25.0, shape=0.7, low=1.0, high=300.0),
-            mid_flight_revision_probability=0.25,
+            revision_hazard_rate=0.14,
         ),
         state_contention=StateContentionConfig(
-            total_state_slots=8,
-            slot_access_skew_zipf_exponent=1.4,
+            crp_innovation_concentration=1.2,
             implicit_dependency_probability=0.55,
         ),
         validator=ValidatorPredicateConfig(
@@ -92,11 +91,10 @@ def test_proposition_2_sound_validator_achieves_zero_inconsistency_and_bounded_f
         arrival_stream=ArrivalStreamConfig(
             arrival_count=14,
             inter_arrival_seconds=ConstantDist(10.0),
-            mid_flight_revision_probability=0.0,
+            revision_hazard_rate=0.0,
         ),
         state_contention=StateContentionConfig(
-            total_state_slots=6,
-            slot_access_skew_zipf_exponent=1.5,
+            crp_innovation_concentration=0.9,
             implicit_dependency_probability=0.75,
         ),
         protocol=ProtocolRuntimeConfig(
@@ -123,7 +121,6 @@ def test_proposition_2_sound_validator_achieves_zero_inconsistency_and_bounded_f
     p_fn, _ = theoretical_gaussian_roc_error_rates(
         noisy_cfg.validator.discriminability_d_prime,
         noisy_cfg.validator.commutativity_threshold,
-        noisy_cfg.validator.roc_prior_conflict_probability,
     )
     inconsistent_counts = [
         run_single_episode(
@@ -147,7 +144,7 @@ def test_proposition_3_exact_analytical_efficiency_separation() -> None:
     tau_chk = 1.5
 
     pricing = PrefixCachePricingConfig(
-        initial_history_tokens=0,
+        initial_history_tokens=ConstantDist(0.0),
         initial_history_prewarmed=True,
         arrival_input_tokens=ConstantDist(100.0),
         usd_per_million_uncached_input_tokens=2.50,
@@ -194,6 +191,7 @@ def test_proposition_3_exact_analytical_efficiency_separation() -> None:
             arrival_time_seconds=0.0,
             arrival_input_tokens=100,
             tool_call_count=7,
+            semantic_vector=(1.0,) + (0.0,) * 15,
             revision_invalidation_ratio=None,
             revision_target_arrival_id=None,
             revision_policy_slot=None,
@@ -222,12 +220,15 @@ def test_proposition_3_exact_analytical_efficiency_separation() -> None:
         s_lat, s_units, s_usd = compute_standalone_reference(
             pricing, 100, [(0, 100, tau_short, 0.0)]
         )
+        orth_vec = [0.0] * 16
+        orth_vec[k] = 1.0
         arrivals.append(
             TaskArrival(
                 arrival_id=k,
                 arrival_time_seconds=k * delta_gap,
                 arrival_input_tokens=100,
                 tool_call_count=0,
+                semantic_vector=tuple(orth_vec),
                 revision_invalidation_ratio=None,
                 revision_target_arrival_id=None,
                 revision_policy_slot=None,
@@ -242,6 +243,8 @@ def test_proposition_3_exact_analytical_efficiency_separation() -> None:
     workload = EpisodeWorkload(
         episode_seed=777,
         initial_history_tokens=0,
+        initial_resource_count=8,
+        evolved_resource_count=8,
         arrivals=tuple(arrivals),
         empirical_pairwise_conflict_rate=0.0,
     )
@@ -295,8 +298,8 @@ def test_proposition_3_exact_analytical_efficiency_separation() -> None:
     assert alg_full.total_cost_usd < occ_metrics.total_cost_usd
 
 
-def test_gaussian_roc_judge_matches_theoretical_error_rates() -> None:
-    """Verify empirical Tier 2 ROC rates match analytic Gaussian CDF formulas as accuracy & theta vary."""
+def test_gaussian_roc_judge_matches_theoretical_error_rates_and_cross_domain_invariance() -> None:
+    """Verify boundary ROC accuracy AND K-invariance of orthogonal cross-domain OnArrive checks."""
     contention = StateContentionConfig()
     pricing = PrefixCachePricingConfig()
     conflicting_suffix = CompactFootprint(
@@ -328,10 +331,9 @@ def test_gaussian_roc_judge_matches_theoretical_error_rates() -> None:
         v_cfg = ValidatorPredicateConfig(
             target_judge_accuracy=0.90,
             commutativity_threshold=theta,
-            roc_prior_conflict_probability=0.5,
         )
         expected_fn, expected_fp = theoretical_gaussian_roc_error_rates(
-            v_cfg.discriminability_d_prime, theta, 0.5
+            v_cfg.discriminability_d_prime, theta, negative_latent_mu=0.0
         )
         validator = TwoTierValidator(v_cfg, contention, pricing, rng=np.random.default_rng(999))
 
@@ -354,3 +356,71 @@ def test_gaussian_roc_judge_matches_theoretical_error_rates() -> None:
         )
         assert abs(fn_hits / n_samples - expected_fn) < 0.03
         assert abs(fp_hits / n_samples - expected_fp) < 0.03
+
+    # Verify cross-domain orthogonal OnArrive checks do not suffer compound false-merge blowup
+    # even when K = 14 unrelated background branches are active simultaneously:
+    v_arr_cfg = ValidatorPredicateConfig(
+        target_judge_accuracy=0.96,
+        semantic_boundary_cosine=0.70,
+        commutativity_threshold=0.15,
+        arrival_commutativity_threshold=0.80,
+    )
+    rng = np.random.default_rng(2026)
+    validator = TwoTierValidator(v_arr_cfg, contention, pricing, rng=rng)
+    basis = np.eye(16, dtype=np.float64)
+    incoming_step = StepBlueprint(
+        0,
+        2.0,
+        0,
+        100,
+        0.0,
+        EffectTiming.READ_ONLY,
+        frozenset(),
+        frozenset(),
+        frozenset(),
+        frozenset(),
+    )
+    incoming = TaskArrival(
+        arrival_id=99,
+        arrival_time_seconds=10.0,
+        arrival_input_tokens=80,
+        tool_call_count=0,
+        semantic_vector=tuple(float(x) for x in basis[0]),
+        revision_invalidation_ratio=None,
+        revision_target_arrival_id=None,
+        revision_policy_slot=None,
+        steps=(incoming_step,),
+        coalesced_suffix_steps=(),
+        standalone_latency_seconds=2.0,
+        standalone_compute_cost=500.0,
+        standalone_cost_usd=0.001,
+    )
+    bg_footprints = [
+        CompactFootprint(
+            explicit_read_slots=frozenset({b}),
+            explicit_write_slots=frozenset({b}),
+            implicit_read_slots=frozenset(),
+            implicit_write_slots=frozenset(),
+            is_structured_read_only=False,
+            summarized_step_count=3,
+            summarized_content_tokens=400,
+            intent_vectors=(tuple(float(x) for x in basis[b]),),
+        )
+        for b in range(1, 15)
+    ]
+    false_merges_across_14_branches = 0
+    trials = 500
+    for _ in range(trials):
+        hit_any = any(
+            validator.classify_arrival(
+                incoming_arrival=incoming,
+                active_batch_arrival_ids=frozenset({idx}),
+                active_footprint=fp,
+                enable_tier1_filter=True,
+            ).decision.value
+            == "coalesce"
+            for idx, fp in enumerate(bg_footprints, start=1)
+        )
+        if hit_any:
+            false_merges_across_14_branches += 1
+    assert false_merges_across_14_branches / trials < 0.01

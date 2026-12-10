@@ -1,10 +1,10 @@
-"""Two-tier commutativity predicates D_arr and D_val with dynamic compact footprints & USD cost.
+"""Geometry-driven two-tier commutativity predicates D_arr and D_val with content-scaled footprints.
 
-Implements the conservative pipeline from Section 3.2:
+Implements the conservative pipeline from Section 3.2 without static prior hacks:
   - Tier 1 structural filter: zero-API-cost explicit resource-key intersection.
-  - Tier 2 lightweight semantic judge: dynamic compact-footprint token sizing (`base + per_step * steps`),
-    1s-10s wall-clock latency, and continuous Gaussian signal-detection parameterized by intuitive
-    `target_judge_accuracy` and fail-closed `commutativity_threshold`.
+  - Tier 2 lightweight semantic judge: evaluates pairwise coupling directly from unit intent vectors
+    on the semantic hypersphere S^(d-1) with observation noise sigma_judge = 1 / d', content-scaled
+    compact-footprint token billing, 1s-10s wall-clock latency, and fail-closed threshold theta.
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ class CompactFootprint:
     implicit_write_slots: frozenset[int]
     is_structured_read_only: bool
     summarized_step_count: int = 0
+    summarized_content_tokens: int = 0
+    intent_vectors: tuple[tuple[float, ...], ...] = ()
 
     @property
     def all_read_slots(self) -> frozenset[int]:
@@ -66,9 +68,12 @@ class CompactFootprint:
             implicit_write_slots=frozenset(),
             is_structured_read_only=True,
             summarized_step_count=0,
+            summarized_content_tokens=0,
+            intent_vectors=(),
         )
 
     def merged_with(self, other: CompactFootprint) -> CompactFootprint:
+        merged_vectors = tuple(dict.fromkeys(self.intent_vectors + other.intent_vectors))
         return CompactFootprint(
             explicit_read_slots=self.explicit_read_slots | other.explicit_read_slots,
             explicit_write_slots=self.explicit_write_slots | other.explicit_write_slots,
@@ -76,6 +81,10 @@ class CompactFootprint:
             implicit_write_slots=self.implicit_write_slots | other.implicit_write_slots,
             is_structured_read_only=self.is_structured_read_only and other.is_structured_read_only,
             summarized_step_count=self.summarized_step_count + other.summarized_step_count,
+            summarized_content_tokens=(
+                self.summarized_content_tokens + other.summarized_content_tokens
+            ),
+            intent_vectors=merged_vectors,
         )
 
 
@@ -106,23 +115,42 @@ class CommitValidationOutcome:
 def theoretical_gaussian_roc_error_rates(
     discriminability_d_prime: float,
     commutativity_threshold: float,
-    prior_conflict_probability: float = 0.5,
+    negative_latent_mu: float = 0.0,
 ) -> tuple[float, float]:
-    """Compute analytic `(false_negative_rate, false_positive_rate)` for the Gaussian ROC judge."""
-    prior_odds = prior_conflict_probability / max(1e-12, 1.0 - prior_conflict_probability)
+    """Compute analytic `(false_negative_rate, false_positive_rate)` for geometry-driven ROC.
+
+    At `negative_latent_mu = 0.0` (non-conflicting neighbors sitting right on the hard-negative
+    semantic boundary `cos == semantic_boundary_cosine`), `z_neg ~ N(0, 1)` and `z_pos ~ N(d', 1)`.
+    For orthogonal cross-domain pairs (`cos == 0`), `negative_latent_mu = -semantic_boundary_cosine`.
+    """
     threshold_odds = commutativity_threshold / max(1e-12, 1.0 - commutativity_threshold)
     decision_z = (
-        math.log(max(1e-15, threshold_odds / max(1e-15, prior_odds)))
+        math.log(max(1e-15, threshold_odds))
         + 0.5 * discriminability_d_prime * discriminability_d_prime
     ) / discriminability_d_prime
 
     false_negative_rate = float(norm.cdf(decision_z - discriminability_d_prime))
-    false_positive_rate = float(1.0 - norm.cdf(decision_z))
+    false_positive_rate = float(
+        1.0 - norm.cdf(decision_z - discriminability_d_prime * negative_latent_mu)
+    )
     return false_negative_rate, false_positive_rate
 
 
+def _max_pairwise_cosine(
+    vectors_a: tuple[tuple[float, ...], ...],
+    vectors_b: tuple[tuple[float, ...], ...],
+    default_cosine: float,
+) -> float:
+    """Compute maximum pairwise cosine similarity between two sets of unit semantic vectors."""
+    if not vectors_a or not vectors_b:
+        return default_cosine
+    mat_a = np.asarray(vectors_a, dtype=np.float64)
+    mat_b = np.asarray(vectors_b, dtype=np.float64)
+    return float(np.clip(np.max(mat_a @ mat_b.T), -1.0, 1.0))
+
+
 class TwoTierValidator:
-    """Executes Tier 1 structural filtering and Tier 2 continuous signal-detection judging."""
+    """Executes Tier 1 structural filtering and geometry-driven Tier 2 semantic judging."""
 
     def __init__(
         self,
@@ -176,14 +204,24 @@ class TwoTierValidator:
                     ground_truth_should_coalesce=ground_truth_should_coalesce,
                 )
 
+        arrival_vecs = (
+            (incoming_arrival.semantic_vector,) if incoming_arrival.semantic_vector else ()
+        )
+        max_cosine = _max_pairwise_cosine(
+            vectors_a=arrival_vecs,
+            vectors_b=active_footprint.intent_vectors,
+            default_cosine=self._config.semantic_boundary_cosine,
+        )
         predicted_conflict = self._invoke_tier2_classifier(
             ground_truth_positive=ground_truth_should_coalesce,
+            max_semantic_cosine=max_cosine,
             is_arrival_check=True,
         )
         latency = max(0.0, self._config.tier2_latency_seconds.sample_float(self._rng))
-        cost_usd = self._config.estimate_tier2_call_usd(
-            summarized_step_count=max(1, active_footprint.summarized_step_count)
+        content_tokens = (
+            incoming_arrival.arrival_input_tokens + active_footprint.summarized_content_tokens
         )
+        cost_usd = self._config.estimate_tier2_call_usd(content_footprint_tokens=content_tokens)
         return ArrivalCheckOutcome(
             decision=ArrivalDecision.COALESCE if predicted_conflict else ArrivalDecision.COMMUTE,
             used_tier2=True,
@@ -238,15 +276,22 @@ class TwoTierValidator:
                     ground_truth_conflicted=ground_truth_conflicted,
                 )
 
+        max_cosine = _max_pairwise_cosine(
+            vectors_a=suffix_footprint.intent_vectors,
+            vectors_b=trajectory_footprint.intent_vectors,
+            default_cosine=self._config.semantic_boundary_cosine,
+        )
         predicted_conflict = self._invoke_tier2_classifier(
             ground_truth_positive=ground_truth_conflicted,
+            max_semantic_cosine=max_cosine,
             is_arrival_check=False,
         )
         latency = max(0.0, self._config.tier2_latency_seconds.sample_float(self._rng))
-        total_steps = (
-            suffix_footprint.summarized_step_count + trajectory_footprint.summarized_step_count
+        content_tokens = (
+            suffix_footprint.summarized_content_tokens
+            + trajectory_footprint.summarized_content_tokens
         )
-        cost_usd = self._config.estimate_tier2_call_usd(summarized_step_count=max(1, total_steps))
+        cost_usd = self._config.estimate_tier2_call_usd(content_footprint_tokens=content_tokens)
         return CommitValidationOutcome(
             decision=CommitDecision.CONFLICT if predicted_conflict else CommitDecision.COMMUTE,
             used_tier2=True,
@@ -259,20 +304,21 @@ class TwoTierValidator:
     def _invoke_tier2_classifier(
         self,
         ground_truth_positive: bool,
+        max_semantic_cosine: float,
         is_arrival_check: bool,
     ) -> bool:
-        """Return True for CONFLICT/COALESCE, False for COMMUTE."""
+        """Return True for CONFLICT/COALESCE, False for COMMUTE from S^(d-1) geometry + noise."""
         if self._config.perfect_oracle_mode:
             return ground_truth_positive
 
         d_prime = self._config.discriminability_d_prime
-        mean = d_prime if ground_truth_positive else 0.0
-        score = float(self._rng.normal(loc=mean, scale=1.0))
-
-        prior = self._config.roc_prior_conflict_probability
-        log_prior_odds = math.log(max(1e-12, prior) / max(1e-12, 1.0 - prior))
-        log_likelihood_ratio = d_prime * score - 0.5 * d_prime * d_prime
-        log_posterior_odds = log_prior_odds + log_likelihood_ratio
+        latent_mu = (
+            1.0
+            if ground_truth_positive
+            else (max_semantic_cosine - self._config.semantic_boundary_cosine)
+        )
+        score_z = float(self._rng.normal(loc=d_prime * latent_mu, scale=1.0))
+        log_posterior_odds = d_prime * score_z - 0.5 * d_prime * d_prime
 
         if log_posterior_odds >= 0.0:
             posterior_conflict = 1.0 / (1.0 + math.exp(-log_posterior_odds))

@@ -61,6 +61,7 @@ def _make_deterministic_motivating_workload(
         arrival_time_seconds=0.0,
         arrival_input_tokens=200,
         tool_call_count=7,
+        semantic_vector=(1.0,) + (0.0,) * 15,
         revision_invalidation_ratio=None,
         revision_target_arrival_id=None,
         revision_policy_slot=None,
@@ -90,6 +91,7 @@ def _make_deterministic_motivating_workload(
         arrival_time_seconds=30.0,
         arrival_input_tokens=80,
         tool_call_count=0,
+        semantic_vector=(0.0, 1.0) + (0.0,) * 14,
         revision_invalidation_ratio=None,
         revision_target_arrival_id=None,
         revision_policy_slot=None,
@@ -146,6 +148,7 @@ def _make_deterministic_motivating_workload(
         arrival_time_seconds=85.0,
         arrival_input_tokens=120,
         tool_call_count=0,
+        semantic_vector=(0.98, 0.0, 0.198997) + (0.0,) * 13,
         revision_invalidation_ratio=0.25,
         revision_target_arrival_id=0,
         revision_policy_slot=policy_slot,
@@ -158,14 +161,16 @@ def _make_deterministic_motivating_workload(
 
     return EpisodeWorkload(
         episode_seed=2026,
-        initial_history_tokens=pricing.initial_history_tokens,
+        initial_history_tokens=int(round(pricing.initial_history_tokens.expected_value())),
+        initial_resource_count=8,
+        evolved_resource_count=8,
         arrivals=(arr0, arr1, arr2),
         empirical_pairwise_conflict_rate=0.0,
     )
 
 
 def test_motivating_example_separates_all_six_table1_strategies() -> None:
-    pricing = PrefixCachePricingConfig(initial_history_tokens=64_000)
+    pricing = PrefixCachePricingConfig(initial_history_tokens=ConstantDist(64_000.0))
     cfg = SimulationExperimentConfig(
         pricing=pricing,
         state_contention=StateContentionConfig(implicit_dependency_probability=0.0),
@@ -218,7 +223,7 @@ def test_motivating_example_separates_all_six_table1_strategies() -> None:
 
 def test_early_immediate_barrier_preserves_orthogonal_speculative_work() -> None:
     """Disabling early-barrier validation forces unnecessary rebase on orthogonal immediate step."""
-    pricing = PrefixCachePricingConfig(initial_history_tokens=32_000)
+    pricing = PrefixCachePricingConfig(initial_history_tokens=ConstantDist(32_000.0))
     cfg = SimulationExperimentConfig(
         pricing=pricing,
         validator=ValidatorPredicateConfig(
@@ -276,10 +281,40 @@ def test_early_immediate_barrier_preserves_orthogonal_speculative_work() -> None
 
     workload = EpisodeWorkload(
         episode_seed=55,
-        initial_history_tokens=pricing.initial_history_tokens,
+        initial_history_tokens=int(round(pricing.initial_history_tokens.expected_value())),
+        initial_resource_count=8,
+        evolved_resource_count=8,
         arrivals=(
-            TaskArrival(0, 0.0, 150, 4, None, None, None, long_steps, (), l_lat, l_u, l_usd),
-            TaskArrival(1, 10.0, 60, 0, None, None, None, (q_step,), (), q_lat, q_u, q_usd),
+            TaskArrival(
+                0,
+                0.0,
+                150,
+                4,
+                (1.0,) + (0.0,) * 15,
+                None,
+                None,
+                None,
+                long_steps,
+                (),
+                l_lat,
+                l_u,
+                l_usd,
+            ),
+            TaskArrival(
+                1,
+                10.0,
+                60,
+                0,
+                (0.0, 1.0) + (0.0,) * 14,
+                None,
+                None,
+                None,
+                (q_step,),
+                (),
+                q_lat,
+                q_u,
+                q_usd,
+            ),
         ),
         empirical_pairwise_conflict_rate=0.0,
     )

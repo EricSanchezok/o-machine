@@ -3,7 +3,7 @@
 Organized into three orthogonal, zero-redundancy groups:
   1. Group 1 — End-to-End Main Comparison (`canonical_mixed_stream`, `randomized_ensemble`)
   2. Group 2 — Four Core Physical Scaling & Boundary Laws (`arrival_load_sweep`,
-     `deep_thinking_tail_sweep`, `zipf_contention_sweep`, `immediate_barrier_sweep`)
+     `deep_thinking_tail_sweep`, `resource_contention_sweep`, `immediate_barrier_sweep`)
   3. Group 3 — Component Ablations & Judge Robustness (`component_ablations`,
      `threshold_theta_sweep`, `threshold_theta_coupled_sweep`,
      `judge_accuracy_sweep`, `judge_accuracy_slow10s_sweep`)
@@ -48,12 +48,13 @@ class NamedAblationVariant:
 
 
 def build_canonical_mixed_stream_preset(trials: int = 500) -> SimulationExperimentConfig:
-    """Canonical frontier persistent-agent stream (128K context, up to 600s thinking & 3000s tools)."""
+    """Canonical frontier persistent-agent stream on an evolving Pitman-Yor semantic hypersphere."""
     return SimulationExperimentConfig(
         experiment_name="canonical_mixed_stream",
         description=(
-            "Group 1 Main Comparison: Continuous ReAct stream (N=28, 128K persistent context, "
-            "1s-600s thinking, 0.2s-3000s tools, 1s-10s judge, continuous beta revisions, Zipf skew 1.05)."
+            "Group 1 Main Comparison: Evolving ReAct stream (N=28, sampled 8K-1M context, "
+            "1s-600s thinking, 0.2s-3000s tools, Pitman-Yor + recency resources on S^15, "
+            "exposure-driven continuous beta revisions, 1s-10s Tier 2 judge)."
         ),
         num_monte_carlo_trials=trials,
         task=UnifiedTaskConfig(
@@ -73,24 +74,29 @@ def build_canonical_mixed_stream_preset(trials: int = 500) -> SimulationExperime
         arrival_stream=ArrivalStreamConfig(
             arrival_count=28,
             inter_arrival_seconds=WeibullDist(mean=75.0, shape=0.72, low=2.0, high=900.0),
-            mid_flight_revision_probability=0.18,
+            revision_hazard_rate=0.085,
             revision_invalidation_ratio=BetaInvalidationDist(
                 cancel_probability=0.30, alpha=2.0, beta=3.0
             ),
         ),
         state_contention=StateContentionConfig(
-            total_state_slots=64,
-            slot_access_skew_zipf_exponent=1.05,
+            crp_innovation_concentration=4.5,
+            pitman_yor_discount=0.35,
+            temporal_recency_weight=2.5,
+            temporal_recency_half_life_seconds=180.0,
+            working_set_complexity_scale=0.45,
+            semantic_embedding_dim=16,
+            topic_cluster_concentration=0.72,
             implicit_dependency_probability=0.35,
         ),
         pricing=PrefixCachePricingConfig(
-            initial_history_tokens=128_000,
             usd_per_million_uncached_input_tokens=2.50,
             cached_prefill_discount=0.10,
             output_token_cost_weight=4.00,
         ),
         validator=ValidatorPredicateConfig(
             target_judge_accuracy=0.96,
+            semantic_boundary_cosine=0.70,
             commutativity_threshold=0.15,
             arrival_commutativity_threshold=0.80,
             tier2_latency_seconds=LogNormalDist(median=2.4, sigma=0.45, low=1.0, high=10.0),
@@ -100,13 +106,13 @@ def build_canonical_mixed_stream_preset(trials: int = 500) -> SimulationExperime
 
 
 def build_randomized_ensemble_preset(trials: int = 2000) -> SimulationExperimentConfig:
-    """2,000-World Latin-Hypercube Ensemble spanning 8K-1M context, 600s thinking, 3000s tools."""
+    """2,000-World 17-D Latin-Hypercube Ensemble spanning evolving frontier persistent-agent worlds."""
     return replace(
         build_canonical_mixed_stream_preset(trials=trials),
         experiment_name="randomized_ensemble",
         description=(
-            "Group 1 Main Comparison: 2,000-world Latin-hypercube ensemble across 15 continuous "
-            "hyperparameters (8K-1M context, 1s-600s thinking, 0.2s-3000s tools, 1s-10s judge)."
+            "Group 1 Main Comparison: 2,000-world 17-D Latin-hypercube ensemble across evolving "
+            "Pitman-Yor resources, 8K-1M context, 1s-600s thinking, 0.2s-3000s tools, 1s-10s judge."
         ),
         randomized_ensemble=RandomizedEnsembleConfig(enabled=True),
     )
@@ -157,23 +163,23 @@ def build_deep_thinking_tail_sweep_preset(trials: int = 250) -> SimulationExperi
     )
 
 
-def build_zipf_contention_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
-    """Scaling Law 3: Sweeps Zipf resource hot-spot skew zeta from uniform (0.0) to extreme (2.8)."""
+def build_resource_contention_sweep_preset(trials: int = 250) -> SimulationExperimentConfig:
+    """Scaling Law 3: Sweeps CRP innovation rate theta_crp from wide-open (32) to hot-spot (0.05)."""
     base = build_canonical_mixed_stream_preset(trials=trials)
     return replace(
         base,
-        experiment_name="zipf_contention_sweep",
+        experiment_name="resource_contention_sweep",
         description=(
-            "Group 2 Scaling (c): Sweeps continuous Zipf hot-spot skew exponent across [0.0, 2.8] "
-            "over 24 shared state resources to trace the concurrency phase transition."
+            "Group 2 Scaling (c): Sweeps CRP resource innovation concentration theta_crp "
+            "across [32.0, 0.05] to trace the emergent state-conflict phase transition."
         ),
         task=replace(base.task, write_effect_probability=0.75),
-        arrival_stream=replace(base.arrival_stream, mid_flight_revision_probability=0.05),
-        state_contention=replace(base.state_contention, total_state_slots=24),
+        arrival_stream=replace(base.arrival_stream, revision_hazard_rate=0.025),
+        state_contention=replace(base.state_contention, pitman_yor_discount=0.0),
         sweep_axis=ParameterSweepAxis(
-            parameter_path="state_contention.slot_access_skew_zipf_exponent",
-            display_label="Zipf hot-spot skew exponent",
-            values=(0.0, 0.9, 1.4, 1.9, 2.5, 3.5),
+            parameter_path="state_contention.crp_innovation_concentration",
+            display_label="CRP resource innovation concentration",
+            values=(32.0, 10.0, 3.5, 1.2, 0.35, 0.05),
         ),
     )
 
@@ -219,11 +225,10 @@ def build_component_ablations_preset(trials: int = 500) -> SimulationExperimentC
             immediate_write_fraction=0.30,
             immediate_positional_tilt=0.25,
         ),
-        arrival_stream=replace(base.arrival_stream, mid_flight_revision_probability=0.25),
+        arrival_stream=replace(base.arrival_stream, revision_hazard_rate=0.13),
         state_contention=replace(
             base.state_contention,
-            total_state_slots=36,
-            slot_access_skew_zipf_exponent=1.20,
+            crp_innovation_concentration=2.4,
             implicit_dependency_probability=0.35,
         ),
     )
@@ -242,8 +247,8 @@ def build_threshold_theta_sweep_preset(trials: int = 250) -> SimulationExperimen
         compared_strategies=(ConcurrencyStrategy.STAGED_COMMUTATIVE,),
         state_contention=replace(
             base.state_contention,
-            total_state_slots=32,
-            slot_access_skew_zipf_exponent=1.35,
+            crp_innovation_concentration=2.0,
+            topic_cluster_concentration=0.80,
             implicit_dependency_probability=0.65,
         ),
         validator=replace(
@@ -336,7 +341,7 @@ PRESET_REGISTRY: dict[str, PresetBuilder] = {
     "randomized_ensemble": build_randomized_ensemble_preset,
     "arrival_load_sweep": build_arrival_load_sweep_preset,
     "deep_thinking_tail_sweep": build_deep_thinking_tail_sweep_preset,
-    "zipf_contention_sweep": build_zipf_contention_sweep_preset,
+    "resource_contention_sweep": build_resource_contention_sweep_preset,
     "immediate_barrier_sweep": build_immediate_barrier_sweep_preset,
     "component_ablations": build_component_ablations_preset,
     "threshold_theta_sweep": build_threshold_theta_sweep_preset,

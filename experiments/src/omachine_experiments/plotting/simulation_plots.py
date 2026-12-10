@@ -2,7 +2,7 @@
 
 Emits intuitive clock-time (`1s`, `10s`, `1m`, `10m`, `1h`), US Dollar (`$ USD`), and
 percentage (`%`) figures sized for single-column 10pt RLC manuscripts (width = 6.0 in):
-  - `sim_group1_main.pdf`: 2x2 End-to-End Main Comparison across 2,000 15-D LHS Worlds
+  - `sim_group1_main.pdf`: 2x2 End-to-End Main Comparison across 2,000 17-D LHS Worlds
   - `sim_group2_scaling.pdf`: 2x2 Core Scaling & Phase-Transition Boundary Laws
   - `sim_group3_robustness.pdf`: 1x2 Fail-Closed Threshold & Judge Accuracy/Latency Tolerance
 """
@@ -209,7 +209,7 @@ def plot_group1_main_comparison(
     ours_resp = float(ensemble_rows["staged_commutative"]["interactive_response_seconds_mean"])
 
     min_c, max_c = min(costs) * 0.86, max(costs) * 1.15
-    low_y, high_y = max(1.0, min(resps) * 0.55), max(14400.0, max(resps) * 1.65)
+    low_y, high_y = min(48.0, max(1.0, min(resps) * 0.45)), max(14400.0, max(resps) * 1.65)
     ax_pareto.fill_between(
         [ours_cost * 0.89, ours_cost * 1.14],
         ours_resp * 0.52,
@@ -411,8 +411,8 @@ def plot_group1_main_comparison(
     ax_incons.set_ylabel(r"Semantic violation rate (%, $\downarrow$)")
     ax_incons.set_title("(c) Semantic Inconsistency Rate")
     ax_incons.legend(
-        loc="upper right",
-        bbox_to_anchor=(1.03, 1.02),
+        loc="upper left",
+        bbox_to_anchor=(0.0, 1.02),
         fontsize=6.3,
         frameon=False,
         handlelength=1.4,
@@ -533,7 +533,7 @@ def plot_group2_scaling_laws(
         ),
         (
             axes[1, 0],
-            "zipf_contention_sweep",
+            "resource_contention_sweep",
             lambda r: 100.0 * float(r["empirical_pairwise_conflict_rate_mean"]),
             "Empirical pairwise state conflict (%)",
             "mean_extra_wait_seconds",
@@ -860,7 +860,7 @@ def generate_all_simulation_plots(results_dir: Path, output_dir: Path) -> list[P
     group2_required = (
         "arrival_load_sweep",
         "deep_thinking_tail_sweep",
-        "zipf_contention_sweep",
+        "resource_contention_sweep",
         "immediate_barrier_sweep",
     )
     if all((results_dir / name / "summary.csv").is_file() for name in group2_required):

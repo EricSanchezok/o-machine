@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from enum import Enum
 
@@ -85,6 +85,7 @@ class _ExecutedStepFootprintRecord:
     implicit_write_slots: frozenset[int]
     write_footprint_pruned: bool = False
     read_footprint_pruned: bool = False
+    compressed_footprint_tokens: int = 0
 
 
 @dataclass
@@ -133,10 +134,12 @@ class _ActiveTrajectory:
         implicit_writes: set[int] = set()
         only_structured_read_only = True
         active_steps = 0
+        active_content_tokens = sum(arr.arrival_input_tokens for arr in self.batch_arrivals)
 
         for rec in self.executed_step_records:
             if not rec.read_footprint_pruned or not rec.write_footprint_pruned:
                 active_steps += 1
+                active_content_tokens += rec.compressed_footprint_tokens
             if not rec.read_footprint_pruned:
                 explicit_reads.update(rec.explicit_read_slots)
                 implicit_reads.update(rec.implicit_read_slots)
@@ -146,6 +149,9 @@ class _ActiveTrajectory:
                 if rec.is_write_step or rec.implicit_write_slots:
                     only_structured_read_only = False
 
+        intent_vectors = tuple(
+            dict.fromkeys(arr.semantic_vector for arr in self.batch_arrivals if arr.semantic_vector)
+        )
         return CompactFootprint(
             explicit_read_slots=frozenset(explicit_reads),
             explicit_write_slots=frozenset(explicit_writes),
@@ -153,6 +159,8 @@ class _ActiveTrajectory:
             implicit_write_slots=frozenset(implicit_writes),
             is_structured_read_only=only_structured_read_only,
             summarized_step_count=active_steps,
+            summarized_content_tokens=active_content_tokens,
+            intent_vectors=intent_vectors,
         )
 
     def full_ground_truth_footprint(self) -> CompactFootprint:
@@ -186,6 +194,8 @@ class _ActiveTrajectory:
             implicit_write_slots=frozenset(rem_implicit_writes),
             is_structured_read_only=only_ro,
             summarized_step_count=executed.summarized_step_count + len(pending_steps),
+            summarized_content_tokens=executed.summarized_content_tokens,
+            intent_vectors=executed.intent_vectors,
         )
 
     def active_observed_external_versions(self) -> tuple[dict[int, int], dict[int, int]]:
@@ -254,7 +264,7 @@ class _DiscreteEventProtocolSimulator:
             for arr in workload.arrivals
             if arr.revision_target_arrival_id is not None
         )
-        self._committed_revisions_by_target: dict[int, TaskArrival] = {}
+        self._committed_revisions_by_target: dict[int, list[TaskArrival]] = defaultdict(list)
 
         self._prefix_cache = PrefixCacheTree(
             pricing_config=config.pricing,
@@ -673,28 +683,28 @@ class _DiscreteEventProtocolSimulator:
     def _build_planned_steps_for_fresh_batch(
         self, batch: list[TaskArrival]
     ) -> deque[_PlannedStepExecution]:
-        in_batch_revisions: dict[int, TaskArrival] = {}
+        in_batch_revisions: dict[int, list[TaskArrival]] = defaultdict(list)
         batch_id_set = {arrival.arrival_id for arrival in batch}
         for arrival in batch:
             if (
                 arrival.revision_target_arrival_id is not None
                 and arrival.revision_target_arrival_id in batch_id_set
             ):
-                in_batch_revisions[arrival.revision_target_arrival_id] = arrival
+                in_batch_revisions[arrival.revision_target_arrival_id].append(arrival)
 
         steps: deque[_PlannedStepExecution] = deque()
         for arrival in batch:
-            active_revision = in_batch_revisions.get(
-                arrival.arrival_id
-            ) or self._committed_revisions_by_target.get(arrival.arrival_id)
+            all_revisions = in_batch_revisions.get(arrival.arrival_id, []) + (
+                self._committed_revisions_by_target.get(arrival.arrival_id, [])
+            )
 
-            if active_revision is not None:
-                if (
-                    active_revision.is_full_cancellation
-                    or active_revision.arrival_id not in batch_id_set
-                ):
-                    if active_revision.arrival_id not in batch_id_set:
-                        for suffix_bp in active_revision.coalesced_suffix_steps[:1]:
+            if all_revisions:
+                any_cancel = any(r.is_full_cancellation for r in all_revisions)
+                has_external = any(r.arrival_id not in batch_id_set for r in all_revisions)
+                has_in_batch = any(r.arrival_id in batch_id_set for r in all_revisions)
+                if any_cancel or has_external:
+                    if has_external and not has_in_batch:
+                        for suffix_bp in all_revisions[-1].coalesced_suffix_steps[:1]:
                             steps.append(
                                 _PlannedStepExecution(
                                     source_arrival_id=arrival.arrival_id,
@@ -1125,7 +1135,9 @@ class _DiscreteEventProtocolSimulator:
         for arrival in traj.batch_arrivals:
             self._arrival_commit_times[arrival.arrival_id] = self._clock_seconds
             if arrival.revision_target_arrival_id is not None:
-                self._committed_revisions_by_target[arrival.revision_target_arrival_id] = arrival
+                self._committed_revisions_by_target[arrival.revision_target_arrival_id].append(
+                    arrival
+                )
 
         del self._active_trajectories[traj.trajectory_id]
         if self._lease_holder_id == traj.trajectory_id:
@@ -1194,6 +1206,18 @@ class _DiscreteEventProtocolSimulator:
         self, traj: _ActiveTrajectory, step: _PlannedStepExecution
     ) -> None:
         bp = step.blueprint
+        raw_step_tokens = bp.output_generation_tokens + bp.input_observation_tokens
+        compressed_tokens = min(
+            self._config.validator.footprint_max_tokens_per_step,
+            max(
+                12,
+                int(
+                    round(
+                        self._config.validator.footprint_token_compression_ratio * raw_step_tokens
+                    )
+                ),
+            ),
+        )
         traj.executed_step_records.append(
             _ExecutedStepFootprintRecord(
                 source_arrival_id=step.source_arrival_id,
@@ -1203,6 +1227,7 @@ class _DiscreteEventProtocolSimulator:
                 implicit_read_slots=bp.implicit_read_slots,
                 explicit_write_slots=bp.explicit_write_slots,
                 implicit_write_slots=bp.implicit_write_slots,
+                compressed_footprint_tokens=compressed_tokens,
             )
         )
 
@@ -1239,22 +1264,21 @@ class _DiscreteEventProtocolSimulator:
             response_seconds_list.append(response_s)
             extra_wait_seconds_list.append(extra_wait_s)
             normalized_latencies.append(response_s / arrival.standalone_latency_seconds)
-            if arrival.standalone_latency_seconds <= 30.0:
+            is_lightweight_turn = (
+                not arrival.is_revision and arrival.tool_call_count <= 1
+            ) or arrival.is_full_cancellation
+            if is_lightweight_turn:
                 interactive_responses.append(response_s)
 
             ideal_compute_total += arrival.standalone_compute_cost
             ideal_usd_total += arrival.standalone_cost_usd
 
         if not interactive_responses and self._workload.arrivals:
-            # Fallback when every request in a heavy deep-thinking world exceeds 30s standalone:
-            # take the lightest quartile of requests by standalone duration.
-            sorted_by_standalone = sorted(
-                self._workload.arrivals, key=lambda a: a.standalone_latency_seconds
-            )
-            cutoff_count = max(1, len(sorted_by_standalone) // 4)
+            min_tools = min(a.tool_call_count for a in self._workload.arrivals)
             interactive_responses = [
                 max(0.0, self._arrival_commit_times[a.arrival_id] - a.arrival_time_seconds)
-                for a in sorted_by_standalone[:cutoff_count]
+                for a in self._workload.arrivals
+                if a.tool_call_count == min_tools
             ]
 
         total_compute_cost = self._total_oracle_compute_cost + self._total_validator_compute_cost
@@ -1302,6 +1326,8 @@ class _DiscreteEventProtocolSimulator:
             wasted_cost_usd=wasted_cost_usd,
             validator_cost_usd=self._total_validator_cost_usd,
             empirical_pairwise_conflict_rate=self._workload.empirical_pairwise_conflict_rate,
+            initial_resource_count=self._workload.initial_resource_count,
+            evolved_resource_count=self._workload.evolved_resource_count,
             total_arrivals=len(self._workload.arrivals),
             total_commits=len(self._verifier.commits),
             inconsistent_commit_count=self._verifier.inconsistent_commit_count,

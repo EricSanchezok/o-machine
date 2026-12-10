@@ -1,4 +1,4 @@
-"""Batch CRN experiment runner, 15-D Latin-Hypercube sampler, and CLI entrypoint (`om-sim`).
+"""Batch CRN experiment runner, 17-D Latin-Hypercube sampler, and CLI entrypoint (`om-sim`).
 
 Executes single presets, custom YAML configs, 2,000-world Latin-hypercube parameter ensembles,
 or all paper suites with deterministic Common Random Numbers, writing config snapshots, raw
@@ -24,6 +24,7 @@ from omachine_experiments.config import (
 )
 from omachine_experiments.distributions import (
     BimodalDist,
+    ConstantDist,
     DistributionSpec,
     IntegerDist,
     LogNormalDist,
@@ -101,8 +102,8 @@ def sample_lhs_world_configs(
     num_worlds: int,
     master_seed: int,
 ) -> list[SimulationExperimentConfig]:
-    """Generate `num_worlds` space-filling operating worlds via 15-D Latin Hypercube Sampling."""
-    sampler = qmc.LatinHypercube(d=15, seed=master_seed)
+    """Generate `num_worlds` space-filling operating worlds via 17-D Latin Hypercube Sampling."""
+    sampler = qmc.LatinHypercube(d=17, seed=master_seed)
     unit_hypercube = sampler.random(n=num_worlds)
     rng = np.random.default_rng(master_seed)
 
@@ -113,6 +114,11 @@ def sample_lhs_world_configs(
     def _scale(col: int, bounds: tuple[float, float]) -> np.ndarray:
         low, high = bounds
         return low + unit_hypercube[:, col] * (high - low)
+
+    def _log_scale_float(col: int, bounds: tuple[float, float]) -> np.ndarray:
+        log_low = math.log(max(1e-6, bounds[0]))
+        log_high = math.log(max(1e-6, bounds[1]))
+        return np.exp(log_low + unit_hypercube[:, col] * (log_high - log_low))
 
     def _log_scale_int(col: int, bounds: tuple[int, int]) -> np.ndarray:
         log_low = math.log(max(1, bounds[0]))
@@ -129,14 +135,16 @@ def sample_lhs_world_configs(
     alphas = _scale(4, ensemble.complexity_correlation_range)
     tool_exec_medians = _scale(5, ensemble.tool_execution_median_seconds_range)
     history_tokens = _log_scale_int(6, ensemble.initial_history_tokens_range)
-    zipf_skews = _scale(7, ensemble.zipf_skew_range)
-    implicit_probs = _scale(8, ensemble.implicit_dependency_probability_range)
-    rev_probs = _scale(9, ensemble.mid_flight_revision_probability_range)
-    write_probs = _scale(10, ensemble.write_effect_probability_range)
-    imm_fracs = _scale(11, ensemble.immediate_write_fraction_range)
-    cache_discounts = _scale(12, ensemble.cached_prefill_discount_range)
-    tier2_medians = _scale(13, ensemble.tier2_median_latency_seconds_range)
-    judge_accs = _scale(14, ensemble.target_judge_accuracy_range)
+    decode_speeds = _scale(7, ensemble.decode_tokens_per_second_range)
+    crp_thetas = _log_scale_float(8, ensemble.crp_innovation_concentration_range)
+    py_discounts = _scale(9, ensemble.pitman_yor_discount_range)
+    recency_weights = _scale(10, ensemble.temporal_recency_weight_range)
+    implicit_probs = _scale(11, ensemble.implicit_dependency_probability_range)
+    rev_hazards = _scale(12, ensemble.revision_hazard_rate_range)
+    write_probs = _scale(13, ensemble.write_effect_probability_range)
+    imm_fracs = _scale(14, ensemble.immediate_write_fraction_range)
+    tier2_medians = _scale(15, ensemble.tier2_median_latency_seconds_range)
+    judge_accs = _scale(16, ensemble.target_judge_accuracy_range)
 
     configs: list[SimulationExperimentConfig] = []
     for idx in range(num_worlds):
@@ -182,17 +190,19 @@ def sample_lhs_world_configs(
                     low=1.5,
                     high=mean_iat * 8.0,
                 ),
-                mid_flight_revision_probability=float(rev_probs[idx]),
+                revision_hazard_rate=float(rev_hazards[idx]),
             ),
             state_contention=replace(
                 base_config.state_contention,
-                slot_access_skew_zipf_exponent=float(zipf_skews[idx]),
+                crp_innovation_concentration=float(crp_thetas[idx]),
+                pitman_yor_discount=float(py_discounts[idx]),
+                temporal_recency_weight=float(recency_weights[idx]),
                 implicit_dependency_probability=float(implicit_probs[idx]),
             ),
             pricing=replace(
                 base_config.pricing,
-                initial_history_tokens=int(history_tokens[idx]),
-                cached_prefill_discount=float(cache_discounts[idx]),
+                initial_history_tokens=ConstantDist(float(history_tokens[idx])),
+                decode_tokens_per_second=float(decode_speeds[idx]),
             ),
             validator=replace(
                 base_config.validator,

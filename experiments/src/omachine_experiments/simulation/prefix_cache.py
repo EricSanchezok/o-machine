@@ -57,9 +57,9 @@ class PrefixCacheTree:
         self._total_prefill_tokens = 0
 
         root_tokens = (
-            pricing_config.initial_history_tokens
+            int(round(pricing_config.initial_history_tokens.expected_value()))
             if initial_history_tokens is None
-            else initial_history_tokens
+            else max(0, int(initial_history_tokens))
         )
         self.initial_history_block = EventTokenBlock(block_id=0, token_count=root_tokens)
         if pricing_config.initial_history_prewarmed and root_tokens > 0:
@@ -225,13 +225,17 @@ def compute_standalone_reference(
     pricing_config: PrefixCachePricingConfig,
     arrival_input_tokens: int,
     step_quadruples: list[tuple[int, int, float, float]],
+    initial_history_tokens: int | None = None,
 ) -> tuple[float, float, float]:
     """Compute contention-free standalone latency (s), Eq. (1) cost units, and USD ($) cost.
 
     Each item in `step_quadruples` is:
         (observation_input_tokens, output_generation_tokens, generation_thinking_seconds, tool_seconds)
     """
-    cache_tree = PrefixCacheTree(pricing_config=pricing_config)
+    cache_tree = PrefixCacheTree(
+        pricing_config=pricing_config,
+        initial_history_tokens=initial_history_tokens,
+    )
     context_blocks: list[EventTokenBlock] = [
         cache_tree.initial_history_block,
         cache_tree.allocate_block(arrival_input_tokens),

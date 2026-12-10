@@ -28,7 +28,7 @@ from omachine_experiments.simulation.workload import (
 
 def test_cancelled_task_retracts_write_footprint_without_polluting_world_state() -> None:
     """When x_0 is cancelled mid-flight (beta=1.0), its pruned writes must not cause false conflicts."""
-    pricing = PrefixCachePricingConfig(initial_history_tokens=16_000)
+    pricing = PrefixCachePricingConfig(initial_history_tokens=ConstantDist(16_000.0))
     cfg = SimulationExperimentConfig(
         pricing=pricing,
         validator=ValidatorPredicateConfig(
@@ -67,7 +67,8 @@ def test_cancelled_task_retracts_write_footprint_without_polluting_world_state()
             for s in target_steps
         ],
     )
-    arr0 = TaskArrival(0, 0.0, 100, 5, None, None, None, target_steps, (), t_lat, t_u, t_usd)
+    v0 = (1.0,) + (0.0,) * 15
+    arr0 = TaskArrival(0, 0.0, 100, 5, v0, None, None, None, target_steps, (), t_lat, t_u, t_usd)
 
     # Concurrent writer on slot 0 arriving at t = 10s, finishing around t ~ 45s:
     writer_steps = tuple(
@@ -98,7 +99,7 @@ def test_cancelled_task_retracts_write_footprint_without_polluting_world_state()
             for s in writer_steps
         ],
     )
-    arr1 = TaskArrival(1, 10.0, 100, 1, None, None, None, writer_steps, (), w_lat, w_u, w_usd)
+    arr1 = TaskArrival(1, 10.0, 100, 1, v0, None, None, None, writer_steps, (), w_lat, w_u, w_usd)
 
     # Full cancellation (beta = 1.0) of arr0 arriving at t = 25s:
     cancel_ack = StepBlueprint(
@@ -119,6 +120,7 @@ def test_cancelled_task_retracts_write_footprint_without_polluting_world_state()
         25.0,
         60,
         0,
+        v0,
         1.0,
         0,
         policy_slot,
@@ -131,7 +133,9 @@ def test_cancelled_task_retracts_write_footprint_without_polluting_world_state()
 
     workload = EpisodeWorkload(
         episode_seed=101,
-        initial_history_tokens=pricing.initial_history_tokens,
+        initial_history_tokens=int(round(pricing.initial_history_tokens.expected_value())),
+        initial_resource_count=4,
+        evolved_resource_count=4,
         arrivals=(arr0, arr1, arr2),
         empirical_pairwise_conflict_rate=1.0,
     )
@@ -144,7 +148,7 @@ def test_cancelled_task_retracts_write_footprint_without_polluting_world_state()
 
 def test_continuous_partial_revision_conserves_work_and_saves_usd_vs_uncoalesced() -> None:
     """Partial revision (beta=0.25) reuses 75% of completed draft steps and beats uncoalesced rebase."""
-    pricing = PrefixCachePricingConfig(initial_history_tokens=64_000)
+    pricing = PrefixCachePricingConfig(initial_history_tokens=ConstantDist(64_000.0))
     cfg = SimulationExperimentConfig(
         pricing=pricing,
         validator=ValidatorPredicateConfig(
@@ -183,7 +187,8 @@ def test_continuous_partial_revision_conserves_work_and_saves_usd_vs_uncoalesced
             for s in target_steps
         ],
     )
-    arr0 = TaskArrival(0, 0.0, 120, 7, None, None, None, target_steps, (), t_lat, t_u, t_usd)
+    v0 = (1.0,) + (0.0,) * 15
+    arr0 = TaskArrival(0, 0.0, 120, 7, v0, None, None, None, target_steps, (), t_lat, t_u, t_usd)
 
     rev_suffix = StepBlueprint(
         step_index=0,
@@ -230,6 +235,7 @@ def test_continuous_partial_revision_conserves_work_and_saves_usd_vs_uncoalesced
         55.0,
         80,
         0,
+        v0,
         0.25,
         0,
         policy_slot,
@@ -242,7 +248,9 @@ def test_continuous_partial_revision_conserves_work_and_saves_usd_vs_uncoalesced
 
     workload = EpisodeWorkload(
         episode_seed=303,
-        initial_history_tokens=pricing.initial_history_tokens,
+        initial_history_tokens=int(round(pricing.initial_history_tokens.expected_value())),
+        initial_resource_count=4,
+        evolved_resource_count=4,
         arrivals=(arr0, arr1),
         empirical_pairwise_conflict_rate=0.0,
     )

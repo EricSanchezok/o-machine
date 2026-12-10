@@ -1,9 +1,10 @@
-"""Continuous probabilistic Common-Random-Numbers (CRN) ReAct workload generator.
+"""First-principles Common-Random-Numbers (CRN) ReAct workload generator.
 
 Pre-samples an immutable `EpisodeWorkload` from an isolated RNG stream so every compared
 strategy in Table 1 and every Section 5.3 ablation runs on bit-identical arrival timestamps,
-latent task complexities, tool-call sequences, coupled reasoning tokens, Zipfian state-slot
-dependencies, and continuous mid-flight revisions.
+sampled 8K-1M persistent context lengths, latent task complexities, coupled reasoning tokens,
+organically growing Pitman-Yor / temporal-recency world resources on the semantic hypersphere
+S^(d-1), and exposure-driven continuous mid-flight revisions.
 """
 
 from __future__ import annotations
@@ -14,11 +15,10 @@ from enum import StrEnum
 
 import numpy as np
 
-from omachine_experiments.config import SimulationExperimentConfig
+from omachine_experiments.config import SimulationExperimentConfig, StateContentionConfig
 from omachine_experiments.distributions import (
     sample_float_from_normal_copula,
     sample_int_from_normal_copula,
-    sample_unique_slot_indices,
 )
 from omachine_experiments.simulation.prefix_cache import compute_standalone_reference
 
@@ -71,6 +71,7 @@ class TaskArrival:
     arrival_time_seconds: float
     arrival_input_tokens: int
     tool_call_count: int
+    semantic_vector: tuple[float, ...]
 
     # None for independent tasks; continuous severity beta in (0, 1] for mid-flight revisions
     # (beta == 1.0 denotes full cancellation; 0 < beta < 1 denotes partial/major modification).
@@ -107,11 +108,234 @@ class EpisodeWorkload:
 
     episode_seed: int
     initial_history_tokens: int
+    initial_resource_count: int
+    evolved_resource_count: int
     arrivals: tuple[TaskArrival, ...]
     empirical_pairwise_conflict_rate: float
 
     def arrival_by_id(self, arrival_id: int) -> TaskArrival:
         return self.arrivals[arrival_id]
+
+
+# ============================================================================
+# Semantic Hypersphere S^(d-1) & Organically Evolving Pitman-Yor World
+# ============================================================================
+
+
+def _random_unit_vector(dim: int, rng: np.random.Generator) -> np.ndarray:
+    """Draw a uniform random unit vector on the hypersphere S^(dim-1)."""
+    vec = rng.standard_normal(dim)
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-12:
+        fallback = np.zeros(dim, dtype=np.float64)
+        fallback[0] = 1.0
+        return fallback
+    return (vec / norm).astype(np.float64)
+
+
+def _rotate_unit_vector_to_cosine(
+    base_vec: np.ndarray,
+    target_cosine: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Rotate `base_vec` along a random orthogonal tangent direction to exact `target_cosine`."""
+    c = min(1.0, max(-1.0, float(target_cosine)))
+    raw = rng.standard_normal(base_vec.shape[0])
+    tangent = raw - float(np.dot(raw, base_vec)) * base_vec
+    t_norm = float(np.linalg.norm(tangent))
+    if t_norm < 1e-12:
+        return base_vec.copy()
+    tangent /= t_norm
+    rotated = c * base_vec + math.sqrt(max(0.0, 1.0 - c * c)) * tangent
+    r_norm = float(np.linalg.norm(rotated))
+    return (rotated / max(1e-12, r_norm)).astype(np.float64)
+
+
+class _EvolvingResourceWorld:
+    """Pitman-Yor / CRP + temporal-recency resource universe embedded on S^(d-1).
+
+    Starts with `S(0)` pre-existing dormant workspace resources organized around latent topic
+    clusters. As tasks execute, active resources accumulate Pitman-Yor preferential attachment
+    plus exponential temporal recency, while innovation events either activate dormant workspace
+    resources or spawn brand-new resources (`|S(t)|` grows naturally over the session).
+    """
+
+    def __init__(self, contention_cfg: StateContentionConfig, rng: np.random.Generator) -> None:
+        self._cfg = contention_cfg
+        self._dim = contention_cfg.semantic_embedding_dim
+        seed_count = contention_cfg.initial_seed_resources.sample_int(rng, minimum=2)
+        self.initial_resource_count = seed_count
+
+        anchor_count = max(3, min(seed_count, int(round(math.sqrt(seed_count) * 1.6))))
+        self._vectors: list[np.ndarray] = []
+        for idx in range(seed_count):
+            if (
+                idx < anchor_count
+                or float(rng.random()) >= contention_cfg.topic_cluster_concentration
+            ):
+                self._vectors.append(_random_unit_vector(self._dim, rng))
+            else:
+                parent_idx = int(rng.integers(0, len(self._vectors)))
+                cos_sim = float(rng.uniform(0.55, 0.85))
+                self._vectors.append(
+                    _rotate_unit_vector_to_cosine(self._vectors[parent_idx], cos_sim, rng)
+                )
+
+        # Session access counts (0.0 = dormant pre-existing workspace resource, >0 = active in session).
+        self._session_access_counts: list[float] = [0.0] * seed_count
+        self._last_access_times: list[float] = [
+            -contention_cfg.temporal_recency_half_life_seconds
+        ] * seed_count
+        self._dormant_seed_ids: list[int] = list(range(seed_count))
+
+    @property
+    def total_resource_count(self) -> int:
+        return len(self._vectors)
+
+    def sample_conversational_vector(self, rng: np.random.Generator) -> tuple[float, ...]:
+        """Sample a semantic intent vector for a zero-tool conversational turn (M_i == 0)."""
+        active_ids = [r for r, c in enumerate(self._session_access_counts) if c > 0.0]
+        if active_ids and float(rng.random()) < 0.20 * self._cfg.topic_cluster_concentration:
+            anchor_id = int(rng.choice(active_ids))
+            cos_sim = float(rng.uniform(0.48, 0.74))
+            vec = _rotate_unit_vector_to_cosine(self._vectors[anchor_id], cos_sim, rng)
+            return tuple(float(x) for x in vec)
+        return tuple(float(x) for x in _random_unit_vector(self._dim, rng))
+
+    def _spawn_new_resource(
+        self,
+        arrival_time_seconds: float,
+        rng: np.random.Generator,
+        anchor_resource_id: int | None = None,
+    ) -> int:
+        new_id = len(self._vectors)
+        active_ids = [r for r, c in enumerate(self._session_access_counts) if c > 0.0]
+        if anchor_resource_id is not None:
+            cos_sim = float(rng.uniform(0.60, 0.86))
+            vec = _rotate_unit_vector_to_cosine(self._vectors[anchor_resource_id], cos_sim, rng)
+        elif active_ids and float(rng.random()) < self._cfg.topic_cluster_concentration:
+            parent_id = int(rng.choice(active_ids))
+            cos_sim = float(rng.uniform(0.55, 0.85))
+            vec = _rotate_unit_vector_to_cosine(self._vectors[parent_id], cos_sim, rng)
+        else:
+            vec = _random_unit_vector(self._dim, rng)
+
+        self._vectors.append(vec)
+        self._session_access_counts.append(1.0)
+        self._last_access_times.append(arrival_time_seconds)
+        return new_id
+
+    def _select_or_innovate_primary_resource(
+        self,
+        arrival_time_seconds: float,
+        rng: np.random.Generator,
+    ) -> int:
+        active_ids = [r for r, c in enumerate(self._session_access_counts) if c > 0.0]
+        theta = self._cfg.crp_innovation_concentration
+        discount = self._cfg.pitman_yor_discount
+        rec_weight = self._cfg.temporal_recency_weight
+        half_life = self._cfg.temporal_recency_half_life_seconds
+
+        weights: list[float] = []
+        for r in active_ids:
+            dt = max(0.0, arrival_time_seconds - self._last_access_times[r])
+            recency = rec_weight * math.pow(2.0, -dt / half_life)
+            py_mass = max(0.05, self._session_access_counts[r] - discount)
+            weights.append(py_mass + recency)
+
+        innovation_mass = theta + len(active_ids) * discount
+        total_mass = sum(weights) + innovation_mass
+
+        if active_ids and float(rng.random()) < (sum(weights) / max(1e-12, total_mass)):
+            probs = np.asarray(weights, dtype=np.float64)
+            probs /= np.sum(probs)
+            chosen_id = int(active_ids[int(rng.choice(len(active_ids), p=probs))])
+            self._session_access_counts[chosen_id] += 1.0
+            self._last_access_times[chosen_id] = arrival_time_seconds
+            return chosen_id
+
+        # Innovation event: either create a brand-new resource (`|S(t)|` grows) or activate
+        # one of the untouched pre-existing workspace seed resources.
+        dormant_count = len(self._dormant_seed_ids)
+        create_new_prob = theta / max(1e-12, theta + dormant_count)
+        if dormant_count == 0 or float(rng.random()) < create_new_prob:
+            return self._spawn_new_resource(arrival_time_seconds, rng)
+
+        pick_idx = int(rng.integers(0, dormant_count))
+        activated_id = self._dormant_seed_ids.pop(pick_idx)
+        self._session_access_counts[activated_id] = 1.0
+        self._last_access_times[activated_id] = arrival_time_seconds
+        return activated_id
+
+    def acquire_task_working_set(
+        self,
+        arrival_id: int,
+        arrival_time_seconds: float,
+        tool_call_count: int,
+        rng: np.random.Generator,
+    ) -> tuple[tuple[int, ...], tuple[float, ...]]:
+        """Acquire a complexity-scaled working set of resources and task semantic unit vector."""
+        if tool_call_count <= 0:
+            return (), self.sample_conversational_vector(rng)
+
+        if self._cfg.force_disjoint_private_slots:
+            private_slot = _PRIVATE_SLOT_NAMESPACE_OFFSET + arrival_id
+            vec = _random_unit_vector(self._dim, rng)
+            return (private_slot,), tuple(float(x) for x in vec)
+
+        mean_extra = self._cfg.working_set_complexity_scale * math.log1p(tool_call_count)
+        working_set_size = min(10, 1 + int(rng.poisson(mean_extra)))
+
+        primary_id = self._select_or_innovate_primary_resource(arrival_time_seconds, rng)
+        chosen: list[int] = [primary_id]
+        chosen_set: set[int] = {primary_id}
+        primary_vec = self._vectors[primary_id]
+
+        while len(chosen) < working_set_size:
+            candidate_ids = [r for r in range(len(self._vectors)) if r not in chosen_set]
+            cand_weights: list[float] = []
+            for r in candidate_ids:
+                cos_sim = float(np.dot(self._vectors[r], primary_vec))
+                activity_factor = 0.35 + self._session_access_counts[r]
+                cand_weights.append(math.exp(3.6 * cos_sim) * activity_factor)
+
+            companion_new_weight = (
+                self._cfg.crp_innovation_concentration * math.exp(3.6 * 0.74) * 0.12
+            )
+            total_w = sum(cand_weights) + companion_new_weight
+            if not candidate_ids or float(rng.random()) < (
+                companion_new_weight / max(1e-12, total_w)
+            ):
+                sec_id = self._spawn_new_resource(
+                    arrival_time_seconds=arrival_time_seconds,
+                    rng=rng,
+                    anchor_resource_id=primary_id,
+                )
+            else:
+                probs = np.asarray(cand_weights, dtype=np.float64)
+                probs /= np.sum(probs)
+                sec_id = int(candidate_ids[int(rng.choice(len(candidate_ids), p=probs))])
+                if sec_id in self._dormant_seed_ids:
+                    self._dormant_seed_ids.remove(sec_id)
+                self._session_access_counts[sec_id] += 0.5
+                self._last_access_times[sec_id] = arrival_time_seconds
+
+            chosen.append(sec_id)
+            chosen_set.add(sec_id)
+
+        # Task semantic vector = normalized weighted centroid of its working set + slight task angle.
+        centroid = primary_vec.copy()
+        for sec_id in chosen[1:]:
+            centroid = centroid + 0.45 * self._vectors[sec_id]
+        c_norm = float(np.linalg.norm(centroid))
+        centroid = centroid / max(1e-12, c_norm)
+        task_vec = _rotate_unit_vector_to_cosine(centroid, float(rng.uniform(0.90, 0.98)), rng)
+        return tuple(chosen), tuple(float(x) for x in task_vec)
+
+
+# ============================================================================
+# Episode Workload Generator (Common Random Numbers)
+# ============================================================================
 
 
 def generate_episode_workload(
@@ -122,8 +346,11 @@ def generate_episode_workload(
     config.validate()
     rng = np.random.default_rng(episode_seed)
 
+    episode_history_tokens = config.pricing.initial_history_tokens.sample_int(rng, minimum=0)
+    resource_world = _EvolvingResourceWorld(config.state_contention, rng)
+
     arrivals: list[TaskArrival] = []
-    revised_target_ids: set[int] = set()
+    cancelled_target_ids: set[int] = set()
     current_time = 0.0
 
     for arrival_id in range(config.arrival_stream.arrival_count):
@@ -131,29 +358,35 @@ def generate_episode_workload(
             gap_seconds = max(0.0, config.arrival_stream.inter_arrival_seconds.sample_float(rng))
             current_time += gap_seconds
 
-        # Any prior independent task with remaining active execution window at `current_time`
-        # is continuously eligible for revision, weighted by its remaining active duration.
+        # Compute active in-flight work exposure W_active(t_i) over all prior non-cancelled
+        # independent tasks still running at `current_time` (multi-round refinements allowed!).
         candidates: list[TaskArrival] = []
-        candidate_weights: list[float] = []
+        exposures: list[float] = []
         for prior in arrivals:
-            if prior.is_revision or prior.arrival_id in revised_target_ids:
+            if prior.is_revision or prior.arrival_id in cancelled_target_ids:
                 continue
-            # Require at least 1 tool step or >5s remaining window to represent an in-flight task.
             end_time = prior.arrival_time_seconds + prior.standalone_latency_seconds
-            remaining = end_time - current_time
-            if prior.arrival_time_seconds < current_time and remaining > 1.0:
-                weight = remaining * (1.0 + 0.5 * prior.tool_call_count)
+            remaining_s = end_time - current_time
+            if (
+                prior.arrival_time_seconds < current_time
+                and remaining_s > 1.0
+                and (prior.tool_call_count >= 1 or prior.standalone_latency_seconds >= 15.0)
+            ):
+                rem_fraction = min(1.0, remaining_s / max(1e-6, prior.standalone_latency_seconds))
+                exposure = rem_fraction * math.log(2.0 + prior.tool_call_count)
                 candidates.append(prior)
-                candidate_weights.append(weight)
+                exposures.append(exposure)
 
-        should_revise = (
-            bool(candidates)
-            and config.arrival_stream.mid_flight_revision_probability > 0.0
-            and float(rng.random()) < config.arrival_stream.mid_flight_revision_probability
+        active_exposure = sum(exposures)
+        hazard_rate = config.arrival_stream.revision_hazard_rate
+        revision_prob = (
+            1.0 - math.exp(-hazard_rate * active_exposure)
+            if (candidates and hazard_rate > 0.0)
+            else 0.0
         )
 
-        if should_revise:
-            probs = np.asarray(candidate_weights, dtype=np.float64)
+        if candidates and float(rng.random()) < revision_prob:
+            probs = np.asarray(exposures, dtype=np.float64)
             probs /= np.sum(probs)
             chosen_idx = int(rng.choice(len(candidates), p=probs))
             target = candidates[chosen_idx]
@@ -161,17 +394,21 @@ def generate_episode_workload(
                 arrival_id=arrival_id,
                 arrival_time_seconds=current_time,
                 target_arrival=target,
+                episode_history_tokens=episode_history_tokens,
                 config=config,
                 rng=rng,
             )
             arrivals[target.arrival_id] = updated_target
-            revised_target_ids.add(target.arrival_id)
+            if revision_arrival.is_full_cancellation:
+                cancelled_target_ids.add(target.arrival_id)
             arrivals.append(revision_arrival)
         else:
             arrivals.append(
                 _build_independent_arrival(
                     arrival_id=arrival_id,
                     arrival_time_seconds=current_time,
+                    episode_history_tokens=episode_history_tokens,
+                    resource_world=resource_world,
                     config=config,
                     rng=rng,
                 )
@@ -180,7 +417,9 @@ def generate_episode_workload(
     empirical_conflict = _compute_empirical_pairwise_conflict_rate(arrivals)
     return EpisodeWorkload(
         episode_seed=episode_seed,
-        initial_history_tokens=config.pricing.initial_history_tokens,
+        initial_history_tokens=episode_history_tokens,
+        initial_resource_count=resource_world.initial_resource_count,
+        evolved_resource_count=resource_world.total_resource_count,
         arrivals=tuple(arrivals),
         empirical_pairwise_conflict_rate=empirical_conflict,
     )
@@ -227,7 +466,6 @@ def _positional_immediate_probabilities(
         else:
             raw_weights.append((1.0 - u) ** abs(tilt_kappa))
 
-    # Iterative water-filling normalization so probabilities lie in [0, 1] with exact mean `p_imm`.
     target_sum = mean_immediate_fraction * tool_step_count
     probs = [0.0] * tool_step_count
     active = list(range(tool_step_count))
@@ -259,17 +497,48 @@ def _positional_immediate_probabilities(
     return [min(1.0, max(0.0, p)) for p in probs]
 
 
+def _select_step_resources_from_working_set(
+    working_set: tuple[int, ...],
+    step_index: int,
+    effect_timing: EffectTiming,
+    implicit_probability: float,
+    rng: np.random.Generator,
+) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int]]:
+    """Assign 1-2 working-set resources to a tool step and partition explicit vs. implicit keys."""
+    if not working_set:
+        return frozenset(), frozenset(), frozenset(), frozenset()
+
+    focus_slot = working_set[step_index % len(working_set)]
+    primary_slot = working_set[0]
+    if focus_slot != primary_slot and float(rng.random()) < 0.50:
+        step_read_slots: tuple[int, ...] = (focus_slot, primary_slot)
+    else:
+        step_read_slots = (focus_slot,)
+
+    step_write_slots: tuple[int, ...] = (
+        () if effect_timing == EffectTiming.READ_ONLY else (focus_slot,)
+    )
+    exp_reads, imp_reads = _partition_explicit_vs_implicit(
+        step_read_slots, implicit_probability, rng
+    )
+    exp_writes, imp_writes = _partition_explicit_vs_implicit(
+        step_write_slots, implicit_probability, rng
+    )
+    return exp_reads, imp_reads, exp_writes, imp_writes
+
+
 def _build_independent_arrival(
     arrival_id: int,
     arrival_time_seconds: float,
+    episode_history_tokens: int,
+    resource_world: _EvolvingResourceWorld,
     config: SimulationExperimentConfig,
     rng: np.random.Generator,
 ) -> TaskArrival:
     task_cfg = config.task
     arrival_input_tokens = config.pricing.arrival_input_tokens.sample_int(rng, minimum=8)
 
-    # Latent Gaussian complexity score z_task ~ N(0, 1) drives tool-call count M and (via alpha)
-    # smoothly correlates per-step reasoning depth while keeping exact marginal distributions.
+    # Latent Gaussian complexity z_task ~ N(0, 1) drives tool-call count M and correlates thinking.
     z_task = float(rng.standard_normal())
     tool_calls = sample_int_from_normal_copula(
         task_cfg.tool_call_count,
@@ -286,12 +555,10 @@ def _build_independent_arrival(
         tilt_kappa=task_cfg.immediate_positional_tilt,
     )
 
-    # Sample coherent task-level resource working set once per task from the Zipfian pool
-    # so a multi-step task operates on its target topic/module rather than spraying random slots.
-    task_read_pool, task_write_pool = _sample_task_working_set_slots(
+    working_set, semantic_vector = resource_world.acquire_task_working_set(
         arrival_id=arrival_id,
-        has_tools=tool_calls > 0,
-        config=config,
+        arrival_time_seconds=arrival_time_seconds,
+        tool_call_count=tool_calls,
         rng=rng,
     )
 
@@ -317,9 +584,9 @@ def _build_independent_arrival(
         else:
             effect_timing = EffectTiming.READ_ONLY
 
-        exp_r, imp_r, exp_w, imp_w = _partition_step_working_set_slots(
-            task_read_pool=task_read_pool,
-            task_write_pool=task_write_pool,
+        exp_r, imp_r, exp_w, imp_w = _select_step_resources_from_working_set(
+            working_set=working_set,
+            step_index=step_idx,
             effect_timing=effect_timing,
             implicit_probability=config.state_contention.implicit_dependency_probability,
             rng=rng,
@@ -340,7 +607,6 @@ def _build_independent_arrival(
         )
 
     # 2. Final tool-free ReAct synthesis / reply step (step_index == tool_calls).
-    # For M == 0 tasks, this is the sole step (can still draw deep reasoning up to 600s!).
     z_final = alpha * z_task + orth_scale * float(rng.standard_normal())
     final_think_s = max(
         0.05,
@@ -374,6 +640,7 @@ def _build_independent_arrival(
             )
             for s in steps
         ],
+        initial_history_tokens=episode_history_tokens,
     )
 
     return TaskArrival(
@@ -381,6 +648,7 @@ def _build_independent_arrival(
         arrival_time_seconds=arrival_time_seconds,
         arrival_input_tokens=arrival_input_tokens,
         tool_call_count=tool_calls,
+        semantic_vector=semantic_vector,
         revision_invalidation_ratio=None,
         revision_target_arrival_id=None,
         revision_policy_slot=None,
@@ -396,18 +664,24 @@ def _build_revision_arrival_and_bind_target(
     arrival_id: int,
     arrival_time_seconds: float,
     target_arrival: TaskArrival,
+    episode_history_tokens: int,
     config: SimulationExperimentConfig,
     rng: np.random.Generator,
 ) -> tuple[TaskArrival, TaskArrival]:
     """Build a continuous-severity mid-flight revision `beta in (0, 1]` and bind `target_arrival`."""
-    policy_slot = _REVISION_POLICY_SLOT_OFFSET + target_arrival.arrival_id
+    policy_slot = _REVISION_POLICY_SLOT_OFFSET + arrival_id
 
-    # Target task implicitly depends on `policy_slot` so Definition 1 detects uncoalesced ordering!
+    # Target task implicitly depends on `policy_slot` (accumulating across multi-round refinements)
+    # so Definition 1 detects uncoalesced ordering!
     updated_target_steps = tuple(
         replace(step, implicit_read_slots=step.implicit_read_slots | frozenset({policy_slot}))
         for step in target_arrival.steps
     )
     updated_target = replace(target_arrival, steps=updated_target_steps)
+
+    target_vec = np.asarray(target_arrival.semantic_vector, dtype=np.float64)
+    rev_vec = _rotate_unit_vector_to_cosine(target_vec, float(rng.uniform(0.92, 0.99)), rng)
+    revision_semantic_vector = tuple(float(x) for x in rev_vec)
 
     invalidation_beta = min(
         1.0,
@@ -416,7 +690,6 @@ def _build_revision_arrival_and_bind_target(
     is_cancel = invalidation_beta >= 0.999
     arrival_input_tokens = config.pricing.arrival_input_tokens.sample_int(rng, minimum=8)
 
-    # Quick acknowledgment / adaptation thinking draw (drawn from lower quantile of unified model).
     ack_think_s = max(
         0.2,
         sample_float_from_normal_copula(config.task.step_thinking_seconds, -0.75, rng),
@@ -427,7 +700,6 @@ def _build_revision_arrival_and_bind_target(
     standalone_steps: list[StepBlueprint] = []
 
     if is_cancel:
-        # Full cancellation (beta == 1.0): 1 brief confirmation step updating `policy_slot`.
         cancel_step = StepBlueprint(
             step_index=0,
             thinking_duration_seconds=ack_think_s,
@@ -443,7 +715,6 @@ def _build_revision_arrival_and_bind_target(
         coalesced_suffix.append(cancel_step)
         standalone_steps.append(replace(cancel_step, effect_timing=EffectTiming.DEFERRABLE))
     else:
-        # Partial/major intent modification (0 < beta < 1):
         target_exp_w = frozenset().union(*(s.explicit_write_slots for s in target_arrival.steps))
         target_imp_w = frozenset().union(*(s.implicit_write_slots for s in target_arrival.steps))
         adapt_tools = config.arrival_stream.revision_adaptation_tool_calls.sample_int(
@@ -473,7 +744,6 @@ def _build_revision_arrival_and_bind_target(
                 )
             )
 
-        # Final synthesis/update turn of the coalesced revision:
         coalesced_suffix.append(
             StepBlueprint(
                 step_index=adapt_tools,
@@ -491,8 +761,6 @@ def _build_revision_arrival_and_bind_target(
             )
         )
 
-        # If NOT coalesced into `target_arrival`, a standalone revision must perform the
-        # modified work itself on the target's state slots plus `policy_slot` (work conservation).
         for idx, orig in enumerate(target_arrival.steps):
             standalone_steps.append(
                 StepBlueprint(
@@ -525,6 +793,7 @@ def _build_revision_arrival_and_bind_target(
             )
             for s in standalone_steps
         ],
+        initial_history_tokens=episode_history_tokens,
     )
 
     revision_arrival = TaskArrival(
@@ -532,6 +801,7 @@ def _build_revision_arrival_and_bind_target(
         arrival_time_seconds=arrival_time_seconds,
         arrival_input_tokens=arrival_input_tokens,
         tool_call_count=len(coalesced_suffix) - 1,
+        semantic_vector=revision_semantic_vector,
         revision_invalidation_ratio=invalidation_beta,
         revision_target_arrival_id=target_arrival.arrival_id,
         revision_policy_slot=policy_slot,
@@ -542,51 +812,6 @@ def _build_revision_arrival_and_bind_target(
         standalone_cost_usd=standalone_usd,
     )
     return revision_arrival, updated_target
-
-
-def _sample_task_working_set_slots(
-    arrival_id: int,
-    has_tools: bool,
-    config: SimulationExperimentConfig,
-    rng: np.random.Generator,
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Sample a coherent task-level working set of state slots from the Zipfian resource pool."""
-    if not has_tools:
-        return (), ()
-    read_count = config.task.read_slots_per_tool_step.sample_int(rng, minimum=0)
-    write_count = config.task.write_slots_per_write_step.sample_int(rng, minimum=1)
-    pool_size = max(read_count, write_count)
-    if pool_size <= 0:
-        return (), ()
-
-    if config.state_contention.force_disjoint_private_slots:
-        private_slot = _PRIVATE_SLOT_NAMESPACE_OFFSET + arrival_id
-        return ((private_slot,) if read_count > 0 else ()), (
-            (private_slot,) if write_count > 0 else ()
-        )
-
-    sampled = sample_unique_slot_indices(
-        rng=rng,
-        total_slots=config.state_contention.total_state_slots,
-        sample_count=pool_size,
-        zipf_exponent=config.state_contention.slot_access_skew_zipf_exponent,
-    )
-    return sampled[:read_count], sampled[:write_count]
-
-
-def _partition_step_working_set_slots(
-    task_read_pool: tuple[int, ...],
-    task_write_pool: tuple[int, ...],
-    effect_timing: EffectTiming,
-    implicit_probability: float,
-    rng: np.random.Generator,
-) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int]]:
-    """Partition a step's working-set reads and writes into explicit vs. implicit dependencies."""
-    raw_reads = task_read_pool
-    raw_writes = () if effect_timing == EffectTiming.READ_ONLY else task_write_pool
-    exp_reads, imp_reads = _partition_explicit_vs_implicit(raw_reads, implicit_probability, rng)
-    exp_writes, imp_writes = _partition_explicit_vs_implicit(raw_writes, implicit_probability, rng)
-    return exp_reads, imp_reads, exp_writes, imp_writes
 
 
 def _partition_explicit_vs_implicit(

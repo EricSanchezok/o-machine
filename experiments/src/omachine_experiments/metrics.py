@@ -3,9 +3,9 @@
 Reports both the mathematical ratios in Section 2.3 (Equations 2-3: rho, eps_incons, |A_leak|,
 eta) AND immediately intuitive physical units:
   - Extra waiting / blocking delay in seconds (actual completion - standalone duration)
-  - Interactive request response time in seconds (naturally emerging short requests <= 30s)
+  - Interactive request response time in seconds (naturally lightweight turns with M <= 1 tool call)
   - Total, ideal, wasted, and validator API costs in US Dollars ($)
-  - Empirical ground-truth pairwise state conflict rate (%)
+  - Organically evolved resource universe count |S(T)| and empirical pairwise state conflict (%)
 """
 
 from __future__ import annotations
@@ -45,6 +45,8 @@ class EpisodeMetrics:
 
     # --- Detailed Diagnostic Counters ---
     empirical_pairwise_conflict_rate: float
+    initial_resource_count: int
+    evolved_resource_count: int
     total_arrivals: int
     total_commits: int
     inconsistent_commit_count: int
@@ -130,6 +132,7 @@ class AggregatedStrategyReport:
     wasted_cost_usd: MetricSummary
     validator_cost_usd: MetricSummary
     empirical_pairwise_conflict_rate: MetricSummary
+    evolved_resource_count: MetricSummary
 
     rebranch_count: MetricSummary
     coalesced_arrival_count: MetricSummary
@@ -164,6 +167,7 @@ class AggregatedStrategyReport:
             "wasted_cost_usd_ci95": self.wasted_cost_usd.ci95_half_width,
             "validator_cost_usd_mean": self.validator_cost_usd.mean,
             "empirical_pairwise_conflict_rate_mean": self.empirical_pairwise_conflict_rate.mean,
+            "evolved_resource_count_mean": self.evolved_resource_count.mean,
             "mean_latency_amplification_mean": self.mean_latency_amplification.mean,
             "mean_latency_amplification_ci95": self.mean_latency_amplification.ci95_half_width,
             "serializability_violation_rate_mean": self.serializability_violation_rate.mean,
@@ -237,6 +241,9 @@ def aggregate_episodes(
         validator_cost_usd=summarize_scalar_values([ep.validator_cost_usd for ep in episodes]),
         empirical_pairwise_conflict_rate=summarize_scalar_values(
             [ep.empirical_pairwise_conflict_rate for ep in episodes]
+        ),
+        evolved_resource_count=summarize_scalar_values(
+            [float(ep.evolved_resource_count) for ep in episodes]
         ),
         rebranch_count=summarize_scalar_values([float(ep.rebranch_count) for ep in episodes]),
         coalesced_arrival_count=summarize_scalar_values(

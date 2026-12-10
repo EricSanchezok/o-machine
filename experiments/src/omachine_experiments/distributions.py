@@ -518,29 +518,3 @@ def distribution_from_dict(payload: dict[str, Any]) -> DistributionSpec:
             max_value=None if payload.get("max_value") is None else int(payload["max_value"]),
         )
     raise ValueError(f"Unsupported distribution kind: {kind!r}")
-
-
-def sample_unique_slot_indices(
-    rng: np.random.Generator,
-    total_slots: int,
-    sample_count: int,
-    zipf_exponent: float = 0.0,
-) -> tuple[int, ...]:
-    """Sample distinct abstract state-slot indices in [0, total_slots - 1].
-
-    When `zipf_exponent == 0.0`, slots are sampled uniformly.
-    When `zipf_exponent > 0.0`, lower-numbered slots act as realistic hot-spots
-    with probability proportional to 1 / (slot_id + 1) ** zipf_exponent.
-    """
-    if total_slots <= 0 or sample_count <= 0:
-        return ()
-    effective_count = min(total_slots, sample_count)
-    if zipf_exponent <= 0.0:
-        chosen = rng.choice(total_slots, size=effective_count, replace=False)
-        return tuple(sorted(int(slot) for slot in chosen))
-
-    ranks = np.arange(1, total_slots + 1, dtype=np.float64)
-    weights = np.power(ranks, -zipf_exponent)
-    probabilities = weights / np.sum(weights)
-    chosen = rng.choice(total_slots, size=effective_count, replace=False, p=probabilities)
-    return tuple(sorted(int(slot) for slot in chosen))

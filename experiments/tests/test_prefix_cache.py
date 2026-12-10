@@ -5,12 +5,13 @@ from __future__ import annotations
 import pytest
 
 from omachine_experiments.config import PrefixCachePricingConfig
+from omachine_experiments.distributions import ConstantDist
 from omachine_experiments.simulation.prefix_cache import PrefixCacheTree
 
 
 def test_million_token_prefix_caching_ttft_and_usd_billing() -> None:
     pricing = PrefixCachePricingConfig(
-        initial_history_tokens=1_000_000,
+        initial_history_tokens=ConstantDist(1_000_000.0),
         initial_history_prewarmed=True,
         usd_per_million_uncached_input_tokens=2.50,
         cached_prefill_discount=0.10,
@@ -52,7 +53,7 @@ def test_million_token_prefix_caching_ttft_and_usd_billing() -> None:
 
 def test_partial_preemption_billing_across_prefill_and_decode_phases() -> None:
     pricing = PrefixCachePricingConfig(
-        initial_history_tokens=100_000,
+        initial_history_tokens=ConstantDist(100_000.0),
         initial_history_prewarmed=True,
         usd_per_million_uncached_input_tokens=2.00,
         cached_prefill_discount=0.10,

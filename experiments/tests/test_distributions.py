@@ -21,9 +21,9 @@ from omachine_experiments.distributions import (
     distribution_from_dict,
     sample_float_from_normal_copula,
     sample_int_from_normal_copula,
-    sample_unique_slot_indices,
 )
 from omachine_experiments.simulation.presets import build_preset_config
+from omachine_experiments.simulation.workload import generate_episode_workload
 
 
 def test_distribution_sampling_bounds_and_empirical_means() -> None:
@@ -89,15 +89,34 @@ def test_gaussian_copula_induces_positive_correlation_while_preserving_marginals
     assert corr > 0.45
 
 
-def test_zipf_slot_sampler_concentrates_on_hotspot_slots() -> None:
-    rng = np.random.default_rng(123)
-    hotspot_hits_uniform = sum(
-        1 for _ in range(2000) if 0 in sample_unique_slot_indices(rng, 20, 1, zipf_exponent=0.0)
+def test_pitman_yor_resource_world_grows_organically_and_scales_contention() -> None:
+    base_cfg = build_preset_config("canonical_mixed_stream", trials=10).with_override(
+        "arrival_stream.revision_hazard_rate", 0.0
     )
-    hotspot_hits_zipf = sum(
-        1 for _ in range(2000) if 0 in sample_unique_slot_indices(rng, 20, 1, zipf_exponent=1.3)
+    open_cfg = base_cfg.with_override("state_contention.crp_innovation_concentration", 24.0)
+    tight_cfg = base_cfg.with_override("state_contention.crp_innovation_concentration", 0.25)
+
+    open_workloads = [generate_episode_workload(open_cfg, episode_seed=100 + s) for s in range(30)]
+    tight_workloads = [
+        generate_episode_workload(tight_cfg, episode_seed=100 + s) for s in range(30)
+    ]
+
+    # World resource universe grows organically beyond initial seed resources |S(0)|:
+    mean_growth = float(
+        np.mean([w.evolved_resource_count - w.initial_resource_count for w in open_workloads])
     )
-    assert hotspot_hits_zipf > hotspot_hits_uniform * 3
+    assert mean_growth > 3.0
+    assert all(w.evolved_resource_count >= w.initial_resource_count for w in tight_workloads)
+
+    # Contention scales monotonically with Pitman-Yor innovation concentration theta_crp:
+    open_conflict = float(np.mean([w.empirical_pairwise_conflict_rate for w in open_workloads]))
+    tight_conflict = float(np.mean([w.empirical_pairwise_conflict_rate for w in tight_workloads]))
+    assert tight_conflict > open_conflict * 2.5
+
+    # Every arrival carries a normalized unit semantic vector on S^(d-1):
+    for arr in open_workloads[0].arrivals:
+        assert len(arr.semantic_vector) == open_cfg.state_contention.semantic_embedding_dim
+        assert float(np.linalg.norm(arr.semantic_vector)) == pytest.approx(1.0, abs=1e-6)
 
 
 def test_config_yaml_roundtrip_and_dot_path_override(tmp_path: Path) -> None:
