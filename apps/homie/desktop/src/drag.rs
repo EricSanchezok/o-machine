@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Native 120Hz OS-cursor window dragging and Pet click-vs-hold-vs-drag arbitration.
+//! Native 120Hz OS-cursor window dragging with live tactile pendulum tilt and pre-release
+//! magnetic screen-edge preview for Box 1 (`pet`).
 //!
 //! Bypasses both `tao 0.38.0`'s macOS `drag_window()` teleport bug and `WebKit`'s `WKWebView`
 //! `setPointerCapture` / `PointerEvent.screenX` quirks by tracking live desktop cursor positions
@@ -12,20 +13,23 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use o_machine_homie_core::contract::{AvatarInteraction, PetDockSide, WindowDragOutcome};
-use tauri::{AppHandle, LogicalPosition, Manager as _, WebviewWindow};
+use o_machine_homie_core::contract::{
+    EVENT_WINDOW_PET_DRAG, PetDockSide, PetDragFeedback, WindowDragOutcome,
+};
+use tauri::{AppHandle, Emitter as _, LogicalPosition, Manager as _, WebviewWindow};
 
 use crate::app::{DesktopDragState, HomieAppState};
-use crate::windows::{self, WINDOW_PET};
+use crate::windows::{self, PET_COMPACT_WIDTH_PT, WINDOW_PET};
 
 const DRAG_TICK: Duration = Duration::from_millis(8);
 const MAX_DRAG_DURATION: Duration = Duration::from_secs(60);
-const DRAG_ACTIVATION_PT: f64 = 4.5;
-const CLICK_MAX_HOLD_MS: u32 = 320;
+const DRAG_ACTIVATION_PT: f64 = 4.0;
+const DRAG_FEEDBACK_INTERVAL: Duration = Duration::from_millis(32);
 const BUTTON_FALLBACK_TIMEOUT: Duration = Duration::from_millis(120);
 const SHAKE_MIN_STEP_PT: f64 = 10.0;
 const SHAKE_WINDOW: Duration = Duration::from_millis(750);
 const SHAKE_FLIPS_TO_DIZZY: u8 = 3;
+const MAX_TILT_DEG: f64 = 13.0;
 
 struct DragActiveGuard {
     drag_state: Arc<DesktopDragState>,
@@ -108,6 +112,10 @@ fn logical_cursor(app: &AppHandle, fallback_scale: f64) -> Option<Point> {
     })
 }
 
+fn emit_pet_drag_feedback(app: &AppHandle, feedback: PetDragFeedback) {
+    let _ = app.emit_to(WINDOW_PET, EVENT_WINDOW_PET_DRAG, feedback);
+}
+
 #[derive(Default)]
 struct ShakeTracker {
     last_dir: i8,
@@ -172,6 +180,10 @@ struct DragStepState {
     last_sent: Option<Point>,
     moved: bool,
     moved_dist: f64,
+    smoothed_vx: f64,
+    last_feedback_at: Instant,
+    last_near_edge: PetDockSide,
+    last_tilt_sent: f32,
     shake: ShakeTracker,
 }
 
@@ -180,6 +192,7 @@ impl DragStepState {
         &mut self,
         app: &AppHandle,
         window: &WebviewWindow,
+        win_scale: f64,
         generation: u64,
         ticks: u32,
         cursor: Point,
@@ -189,10 +202,14 @@ impl DragStepState {
         self.prev_cursor = cursor;
         self.moved_dist += step_x.hypot(step_y);
 
-        let offset_x = cursor.x - self.origin_cursor.x;
-        let offset_y = cursor.y - self.origin_cursor.y;
+        let is_pet = window.label() == WINDOW_PET;
+        let mut offset_x = cursor.x - self.origin_cursor.x;
+        let mut offset_y = cursor.y - self.origin_cursor.y;
+        let mut just_activated = false;
+
         if !self.moved && offset_x.hypot(offset_y) >= DRAG_ACTIVATION_PT {
             self.moved = true;
+            just_activated = true;
             tracing::debug!(
                 label = window.label(),
                 generation,
@@ -202,13 +219,30 @@ impl DragStepState {
                 btn_raw = raw_pressed_mouse_buttons(),
                 "homie drag activated"
             );
-            if window.label() == WINDOW_PET {
+            if is_pet {
                 let app_state = app.state::<HomieAppState>();
+                if app_state.pet_layout().is_expanded() {
+                    windows::set_pet_tray_expanded(app, false);
+                    // Re-anchor smoothly to the freshly collapsed frame so there is zero 14pt hop.
+                    if let Ok(collapsed_phys) = window.outer_position() {
+                        self.origin_win = Point {
+                            x: f64::from(collapsed_phys.x) / win_scale,
+                            y: f64::from(collapsed_phys.y) / win_scale,
+                        };
+                        self.origin_cursor = cursor;
+                        offset_x = 0.0;
+                        offset_y = 0.0;
+                    }
+                }
                 let _ = app_state.runtime().set_pet_dock(PetDockSide::None, false);
             }
         }
+
         if self.moved {
-            self.shake.record(step_x, Instant::now());
+            let now = Instant::now();
+            self.shake.record(step_x, now);
+            self.smoothed_vx = self.smoothed_vx * 0.72 + step_x * 0.28;
+
             let next = Point {
                 x: (self.origin_win.x + offset_x).round(),
                 y: (self.origin_win.y + offset_y).round(),
@@ -223,14 +257,41 @@ impl DragStepState {
                     );
                 }
             }
+
+            if is_pet {
+                #[allow(clippy::cast_possible_truncation)]
+                let tilt_deg = (self.smoothed_vx * 0.85).clamp(-MAX_TILT_DEG, MAX_TILT_DEG) as f32;
+                let near_edge = windows::detect_near_edge(window, next.x, PET_COMPACT_WIDTH_PT);
+                let edge_changed = near_edge != self.last_near_edge;
+                let tilt_changed = (tilt_deg - self.last_tilt_sent).abs() >= 0.4;
+                if just_activated
+                    || edge_changed
+                    || (tilt_changed
+                        && now.duration_since(self.last_feedback_at) >= DRAG_FEEDBACK_INTERVAL)
+                {
+                    self.last_feedback_at = now;
+                    self.last_near_edge = near_edge;
+                    self.last_tilt_sent = tilt_deg;
+                    emit_pet_drag_feedback(
+                        app,
+                        PetDragFeedback {
+                            lifting: true,
+                            tilt_deg,
+                            near_edge,
+                        },
+                    );
+                }
+            }
         }
     }
 }
 
 /// Tracks a native OS-cursor press/drag on `window` until mouse button release or cancellation.
 ///
-/// For Box 1 (`pet`), also arbitrates crisp clicks (toggle anchored Panel + `AvatarInteraction::Click`),
-/// long holds (preserve `BoopFace` native `press-squeeze`), and drags (120Hz reposition + edge-dock snap).
+/// For Box 1 (`pet`), immediately lifts on `>= 4pt` travel with velocity-driven tilt & magnetic
+/// edge preview (`EVENT_WINDOW_PET_DRAG`), and snaps flush to left/right screen edges on release.
+/// Stationary clicks and holds are returned cleanly via [`WindowDragOutcome`] so `PetSurface`
+/// arbitrates Tap (Pet Action Bar) vs Hold (`BoopFace` `press-squeeze`) without ever forcing `panel`.
 pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowDragOutcome {
     let drag_state = Arc::clone(app.state::<HomieAppState>().drag_state());
     let generation = drag_state.begin(window.label());
@@ -279,6 +340,10 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         last_sent: None,
         moved: false,
         moved_dist: 0.0,
+        smoothed_vx: 0.0,
+        last_feedback_at: started_at,
+        last_near_edge: PetDockSide::None,
+        last_tilt_sent: 0.0,
         shake: ShakeTracker::default(),
     };
     let mut saw_button_down = primary_mouse_button_down();
@@ -294,7 +359,7 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         }
         ticks = ticks.saturating_add(1);
         if let Some(cursor) = logical_cursor(&app, win_scale) {
-            state.step(&app, &window, generation, ticks, cursor);
+            state.step(&app, &window, win_scale, generation, ticks, cursor);
         }
         interval.tick().await;
     };
@@ -312,7 +377,7 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         end_btn_raw = raw_pressed_mouse_buttons(),
         "homie drag finished"
     );
-    finalize_pet_release(&app, window.label(), state.moved, hold_ms);
+    finalize_pet_release(&app, window.label(), state.moved);
 
     WindowDragOutcome {
         moved: state.moved,
@@ -322,17 +387,13 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
     }
 }
 
-fn finalize_pet_release(app: &AppHandle, label: &str, moved: bool, hold_ms: u32) {
-    if label != WINDOW_PET {
+fn finalize_pet_release(app: &AppHandle, label: &str, moved: bool) {
+    if label != WINDOW_PET || !moved {
         return;
     }
+    emit_pet_drag_feedback(app, PetDragFeedback::default());
     let app_state = app.state::<HomieAppState>();
     let runtime = app_state.runtime();
-    if moved {
-        let side = windows::sync_pet_dock(app);
-        let _ = runtime.set_pet_dock(side, side != PetDockSide::None);
-    } else if hold_ms < CLICK_MAX_HOLD_MS {
-        windows::toggle_panel_near_pet(app);
-        let _ = runtime.interact_avatar(&AvatarInteraction::Click);
-    }
+    let side = windows::sync_pet_dock(app);
+    let _ = runtime.set_pet_dock(side, side != PetDockSide::None);
 }

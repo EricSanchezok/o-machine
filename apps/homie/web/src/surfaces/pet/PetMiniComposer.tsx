@@ -1,0 +1,256 @@
+import { AnimatePresence, motion } from 'motion/react';
+import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { formatBridgeError } from '@/bridge/client';
+import type { ConnectionState } from '@/bridge/generated';
+import { cn } from '@/design/cn';
+import { ArrowUpIcon, CloseIcon, FileIcon, PlusIcon, StopIcon } from '@/design/icons';
+import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+
+function fileBasename(rawPath: string): string {
+  const parts = rawPath.split(/[/\\]/);
+  return parts.at(-1) || rawPath;
+}
+
+export interface PetMiniComposerProps {
+  connection: ConnectionState;
+  streaming: boolean;
+  draft: string;
+  attachments: string[];
+  onDraftChange: (value: string) => void;
+  onRemoveAttachment: (path: string) => void;
+  onPickFiles: () => void;
+  onSubmit: () => Promise<void>;
+  onCancelTurn: () => void;
+  onOpenPanel: () => void;
+  onTypingChange: (active: boolean) => void;
+  onClose: () => void;
+}
+
+/**
+ * Lightweight inline quick-chat capsule anchored directly beneath Homie (`PetMiniComposer`).
+ *
+ * Keeps 95% of everyday chat and Drop-to-Ask file queries right on the desktop companion without
+ * forcing Box 2 (`panel`) open. Strictly tokenized against `tokens.css` with zero Panel chunk deps.
+ */
+export function PetMiniComposer({
+  connection,
+  streaming,
+  draft,
+  attachments,
+  onDraftChange,
+  onRemoveAttachment,
+  onPickFiles,
+  onSubmit,
+  onCancelTurn,
+  onOpenPanel,
+  onTypingChange,
+  onClose,
+}: PetMiniComposerProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const typingActiveRef = useRef(false);
+  const typingTimerRef = useRef<number | null>(null);
+  const onTypingRef = useRef(onTypingChange);
+  onTypingRef.current = onTypingChange;
+
+  const [sending, setSending] = useState(false);
+  const [errorNote, setErrorNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (typingTimerRef.current !== null) {
+        window.clearTimeout(typingTimerRef.current);
+      }
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        onTypingRef.current(false);
+      }
+    };
+  }, []);
+
+  function setTypingSignal(active: boolean) {
+    if (typingTimerRef.current !== null) {
+      window.clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    if (typingActiveRef.current !== active) {
+      typingActiveRef.current = active;
+      onTypingRef.current(active);
+    }
+    if (active) {
+      typingTimerRef.current = window.setTimeout(() => {
+        typingTimerRef.current = null;
+        if (typingActiveRef.current) {
+          typingActiveRef.current = false;
+          onTypingRef.current(false);
+        }
+      }, 1_600);
+    }
+  }
+
+  async function handleFormSubmit(ev: FormEvent) {
+    ev.preventDefault();
+    const hasContent = draft.trim().length > 0 || attachments.length > 0;
+    if (streaming && !hasContent) {
+      onCancelTurn();
+      return;
+    }
+    if (!hasContent || sending) return;
+    setErrorNote(null);
+    setTypingSignal(false);
+    setSending(true);
+    try {
+      await onSubmit();
+    } catch (err) {
+      setErrorNote(formatBridgeError(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function handleKeyDown(ev: KeyboardEvent<HTMLInputElement>) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setTypingSignal(false);
+      onClose();
+      return;
+    }
+    if (ev.key === 'Enter' && ev.nativeEvent.isComposing) {
+      ev.preventDefault();
+    }
+  }
+
+  if (connection === 'unpaired') {
+    return (
+      <motion.div
+        data-no-drag="true"
+        initial={{ opacity: 0, y: -8, scale: 0.92 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: -6, scale: 0.94 }}
+        transition={SPRING_FLUID}
+        className="flex w-[256px] items-center justify-between gap-2 rounded-pill bg-floating py-1.5 pr-1.5 pl-3.5 shadow-popover backdrop-blur-2xl"
+      >
+        <span className="truncate text-xs text-secondary">尚未连接 O-Machine</span>
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.94 }}
+          transition={SPRING_SNAPPY}
+          onClick={onOpenPanel}
+          className="shrink-0 cursor-pointer rounded-pill bg-accent px-3 py-1 text-2xs font-medium text-accent-fg transition-colors outline-none hover:bg-accent-hover focus:outline-none"
+        >
+          去连接
+        </motion.button>
+      </motion.div>
+    );
+  }
+
+  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const showStop = streaming && !hasContent;
+
+  return (
+    <motion.div
+      data-no-drag="true"
+      initial={{ opacity: 0, y: -8, scale: 0.92 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: -6, scale: 0.94 }}
+      transition={SPRING_FLUID}
+      className="w-[264px] space-y-1.5"
+    >
+      <AnimatePresence initial={false}>
+        {attachments.length > 0 ? (
+          <motion.div
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 4 }}
+            transition={SPRING_FLUID}
+            className="flex max-h-12 flex-wrap justify-center gap-1 overflow-hidden px-1"
+          >
+            {attachments.slice(0, 3).map((filePath) => (
+              <span
+                key={filePath}
+                className="inline-flex max-w-[120px] items-center gap-1 rounded-pill bg-floating px-2 py-0.5 text-2xs text-secondary shadow-float backdrop-blur-xl"
+              >
+                <FileIcon className="h-2.5 w-2.5 shrink-0 text-accent" />
+                <span className="min-w-0 flex-1 truncate">{fileBasename(filePath)}</span>
+                <button
+                  type="button"
+                  aria-label="移除附件"
+                  onClick={() => onRemoveAttachment(filePath)}
+                  className="shrink-0 cursor-pointer text-muted transition-colors hover:text-primary"
+                >
+                  <CloseIcon className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+            {attachments.length > 3 ? (
+              <span className="inline-flex items-center rounded-pill bg-floating px-2 py-0.5 text-2xs text-muted shadow-float">
+                +{attachments.length - 3}
+              </span>
+            ) : null}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      <form
+        onSubmit={(ev) => void handleFormSubmit(ev)}
+        className={cn(
+          'flex items-center gap-1 rounded-pill bg-floating p-1 backdrop-blur-2xl transition-shadow',
+          streaming ? 'shadow-glow' : 'shadow-popover',
+        )}
+      >
+        <motion.button
+          type="button"
+          title="添加文件"
+          aria-label="添加文件"
+          whileTap={{ scale: 0.9 }}
+          transition={SPRING_SNAPPY}
+          onClick={onPickFiles}
+          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash hover:text-primary focus:outline-none"
+        >
+          <PlusIcon className="h-3.5 w-3.5" />
+        </motion.button>
+
+        <input
+          ref={inputRef}
+          type="text"
+          value={draft}
+          onChange={(ev) => {
+            const next = ev.target.value;
+            onDraftChange(next);
+            setErrorNote(null);
+            setTypingSignal(next.trim().length > 0);
+          }}
+          onBlur={() => setTypingSignal(false)}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            attachments.length > 0 ? '问点什么…' : streaming ? '插一句话…' : '跟 Homie 说点什么…'
+          }
+          aria-label="桌宠快捷消息"
+          className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-primary placeholder:text-muted outline-none"
+        />
+
+        <motion.button
+          type="submit"
+          disabled={!showStop && (!hasContent || sending)}
+          whileTap={{ scale: 0.9 }}
+          transition={SPRING_SNAPPY}
+          aria-label={showStop ? '停止' : '发送'}
+          className={cn(
+            'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none disabled:pointer-events-none disabled:opacity-35',
+            showStop ? 'bg-err text-accent-fg' : 'bg-accent text-accent-fg hover:bg-accent-hover',
+          )}
+        >
+          {showStop ? <StopIcon className="h-3 w-3" /> : <ArrowUpIcon className="h-3.5 w-3.5" />}
+        </motion.button>
+      </form>
+
+      {errorNote ? (
+        <p className="truncate px-2 text-center text-2xs text-err">{errorNote}</p>
+      ) : null}
+    </motion.div>
+  );
+}

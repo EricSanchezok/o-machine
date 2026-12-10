@@ -308,8 +308,15 @@ impl ChatState {
     }
 }
 
-/// Extracts a concise single-line preview snippet from an assistant [`Event`] for a `PetBubble`.
-pub fn extract_bubble_preview(event: &Event) -> Option<String> {
+const MAX_BUBBLE_PREVIEW_CHARS: usize = 260;
+
+/// Extracts a clean multi-line preview snippet and truncation flag from an assistant [`Event`]
+/// for a `PetBubble`.
+///
+/// Preserves up to ~260 characters across compact lines so short-to-medium replies read completely
+/// right above Homie without forcing Box 2 (`panel`) open; sets `truncated = true` when the full
+/// response is longer or contains fenced code blocks.
+pub fn extract_bubble_preview(event: &Event) -> Option<(String, bool)> {
     let EventKind::Assistant(turn) = &event.kind else {
         return None;
     };
@@ -319,12 +326,22 @@ pub fn extract_bubble_preview(event: &Event) -> Option<String> {
         .find_map(Part::as_text)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let single_line = text.lines().next().unwrap_or(text).trim();
-    if single_line.chars().count() <= 120 {
-        Some(single_line.to_owned())
+    let has_code_fence = text.contains("```");
+    let compact: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if compact.is_empty() {
+        return None;
+    }
+    let char_count = compact.chars().count();
+    if char_count <= MAX_BUBBLE_PREVIEW_CHARS {
+        Some((compact, has_code_fence))
     } else {
-        let truncated: String = single_line.chars().take(117).collect();
-        Some(format!("{truncated}..."))
+        let preview: String = compact.chars().take(MAX_BUBBLE_PREVIEW_CHARS - 1).collect();
+        Some((format!("{preview}…"), true))
     }
 }
 

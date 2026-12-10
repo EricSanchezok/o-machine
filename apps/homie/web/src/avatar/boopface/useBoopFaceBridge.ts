@@ -63,6 +63,7 @@ export interface UseBoopFaceBridgeOptions {
   avatarSkin: string;
   avatarRoundness: number;
   pressActive: boolean;
+  lifting: boolean;
   onInteract: (interaction: AvatarInteraction) => void;
 }
 
@@ -76,6 +77,7 @@ export function useBoopFaceBridge({
   avatarSkin,
   avatarRoundness,
   pressActive,
+  lifting,
   onInteract,
 }: UseBoopFaceBridgeOptions): BoopFaceBridgeHandle {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -282,13 +284,14 @@ export function useBoopFaceBridge({
     el.setView('3d');
   }, [avatarRoundness]);
 
-  // When Rust hardware polling confirms left-button release (`pressActive -> false`), unlatch
-  // `<boop-face>` immediately if WKWebView suppressed `pointerup`.
+  // Release `<boop-face>`'s native `press-squeeze` immediately the moment window dragging engages
+  // (`lifting = true`) OR when Rust hardware polling confirms left-button release (`pressActive = false`),
+  // so squishing never visually fights lifting/moving Homie across the desktop.
   useEffect(() => {
-    if (!pressActive) {
+    if (!pressActive || lifting) {
       sessionRef.current?.reset(true);
     }
-  }, [pressActive]);
+  }, [lifting, pressActive]);
 
   return {
     hostRef,

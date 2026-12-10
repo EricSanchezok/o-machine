@@ -20,7 +20,7 @@ const PET_MENU_HIDE_PET: &str = "pet_hide_pet";
 pub fn attach_pet_menu_handler(app: &AppHandle, pet: &WebviewWindow) {
     let handle = app.clone();
     pet.on_menu_event(move |_win, event| match event.id().as_ref() {
-        PET_MENU_TOGGLE_PANEL => windows::toggle_panel_near_pet(&handle),
+        PET_MENU_TOGGLE_PANEL => windows::toggle_panel_visibility(&handle),
         PET_MENU_TOGGLE_DND => {
             let app_state = handle.state::<HomieAppState>();
             let runtime = app_state.runtime();

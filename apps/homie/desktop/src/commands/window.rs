@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for Domain 8 (`window`): OS-level Pet & Panel window visibility, dragging, and menu.
+//! IPC commands for Domain 8 (`window`): OS-level Pet & Panel window visibility, tray geometry,
+//! edge-docking, dragging, and native menu.
 
 use o_machine_homie_core::contract::WindowDragOutcome;
 use tauri::{AppHandle, WebviewWindow};
@@ -28,6 +29,20 @@ pub fn homie_window_hide_panel(app: AppHandle) {
 #[allow(clippy::needless_pass_by_value)]
 pub fn homie_window_toggle_pet(app: AppHandle) {
     windows::toggle_pet(&app);
+}
+
+/// Toggles Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_toggle_pet_dock(app: AppHandle) {
+    windows::toggle_pet_dock(&app);
+}
+
+/// Dynamically expands or collapses Box 1 (`pet`)'s bottom micro-interaction tray.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_set_pet_tray(app: AppHandle, expanded: bool) {
+    windows::set_pet_tray_expanded(&app, expanded);
 }
 
 /// Displays Homie's native OS right-click context menu anchored to Box 1 (`pet`).

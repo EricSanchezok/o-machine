@@ -30,7 +30,7 @@ pub use avatar::{
 pub use bot::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
 pub use chat::{
     ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput, ChatSearchResult,
-    ChatSnapshot, SendMessageInput, StagedAttachmentsEvent, StreamPreview,
+    ChatSnapshot, SendMessageInput, StreamPreview,
 };
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
@@ -45,17 +45,18 @@ pub use ipc::{
     CMD_EXTENSION_CONTROL_CALL, CMD_EXTENSION_REFRESH, CMD_EXTENSION_SIGNAL_EMIT,
     CMD_EXTENSION_SNAPSHOT, CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT,
     CMD_MACHINE_REMOVE, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_SETTINGS_PATCH,
-    CMD_SETTINGS_SNAPSHOT, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_SHOW_PET_MENU,
-    CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PET, CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE,
-    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_ATTACHMENTS_STAGED,
-    EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED,
-    EVENT_SETTINGS_CHANGED, EVENT_WORKSPACE_CHANGED,
+    CMD_SETTINGS_SNAPSHOT, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_SET_PET_TRAY,
+    CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PET,
+    CMD_WINDOW_TOGGLE_PET_DOCK, CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE,
+    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_CHANGED,
+    EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_SETTINGS_CHANGED,
+    EVENT_WINDOW_PET_DRAG, EVENT_WINDOW_PET_SUMMON, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
 };
 pub use settings::{HomiePreferences, SettingsPatchInput, SettingsSnapshot, ThemeMode};
-pub use window::WindowDragOutcome;
+pub use window::{PetDragFeedback, WindowDragOutcome};
 pub use workspace::{LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput};
 
 use crate::error::HomieErrorPayload;
@@ -68,8 +69,6 @@ pub enum HomieEvent {
     MachineChanged(MachineSnapshot),
     /// Channel timeline messages or live stream preview changed.
     ChatChanged(ChatSnapshot),
-    /// Files dropped onto `pet` were staged into `panel`'s chat composer (Drop-to-Ask).
-    ChatAttachmentsStaged(StagedAttachmentsEvent),
     /// Specialist Bot roster or status changed.
     BotChanged(BotsSnapshot),
     /// Remote extension catalog, control services, or signal catalog changed.
@@ -91,7 +90,6 @@ impl HomieEvent {
         match self {
             Self::MachineChanged(_) => EVENT_MACHINE_CHANGED,
             Self::ChatChanged(_) => EVENT_CHAT_CHANGED,
-            Self::ChatAttachmentsStaged(_) => EVENT_CHAT_ATTACHMENTS_STAGED,
             Self::BotChanged(_) => EVENT_BOT_CHANGED,
             Self::ExtensionChanged(_) => EVENT_EXTENSION_CHANGED,
             Self::ExtensionSignal(_) => EVENT_EXTENSION_SIGNAL,
@@ -168,7 +166,6 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<ChatHistoryInput>(&mut out, cfg);
     push_decl::<ChatSearchInput>(&mut out, cfg);
     push_decl::<ChatSearchResult>(&mut out, cfg);
-    push_decl::<StagedAttachmentsEvent>(&mut out, cfg);
 
     // Domain 3: bot
     push_decl::<BotRunState>(&mut out, cfg);
@@ -217,6 +214,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
 
     // Domain 8: window
     push_decl::<WindowDragOutcome>(&mut out, cfg);
+    push_decl::<PetDragFeedback>(&mut out, cfg);
 
     out
 }

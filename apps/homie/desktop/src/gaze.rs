@@ -10,7 +10,7 @@ use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState};
 use tauri::{AppHandle, Manager as _};
 
 use crate::app::HomieAppState;
-use crate::windows::WINDOW_PET;
+use crate::windows::{PET_AVATAR_CENTER_Y_PT, WINDOW_PET};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAZE_RADIUS_PT: f64 = 480.0;
@@ -72,7 +72,9 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 last_move_at = now;
             }
 
-            let runtime = app.state::<HomieAppState>().runtime().clone();
+            let app_state = app.state::<HomieAppState>();
+            let runtime = app_state.runtime().clone();
+            let tray_expanded = app_state.pet_layout().is_expanded();
             let snapshot = runtime.avatar_snapshot();
 
             // Local cursor coordinates relative to the `pet` window top-left corner.
@@ -86,6 +88,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 local_y,
                 pet_w,
                 pet_h,
+                tray_expanded,
                 now,
                 &mut leave_peek_at,
             );
@@ -95,7 +98,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 AvatarGaze::default()
             } else {
                 let center_x = pet_x + pet_w * 0.5;
-                let center_y = pet_y + pet_h * 0.64;
+                let center_y = pet_y + PET_AVATAR_CENTER_Y_PT;
                 let offset_x = cx - center_x;
                 let offset_y = cy - center_y;
                 let dist = offset_x.hypot(offset_y);
@@ -113,18 +116,28 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_dock_peek(
     current: PetDockState,
     local_x: f64,
     local_y: f64,
     pet_w: f64,
     pet_h: f64,
+    tray_expanded: bool,
     now: Instant,
     leave_peek_at: &mut Option<Instant>,
 ) -> PetDockState {
     if current.side == PetDockSide::None {
         *leave_peek_at = None;
         return current;
+    }
+
+    if tray_expanded {
+        *leave_peek_at = None;
+        return PetDockState {
+            side: current.side,
+            peeking: true,
+        };
     }
 
     let in_vertical_band = local_y >= 48.0 && local_y <= pet_h + 16.0;

@@ -240,12 +240,6 @@ hasMore: boolean,
  */
 nextBeforeId: number | null, };
 
-export type StagedAttachmentsEvent = { 
-/**
- * Deduplicated local file paths staged into Box 2 (`panel`)'s chat composer.
- */
-paths: Array<string>, };
-
 export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
 
 export type BotSummary = { 
@@ -573,11 +567,15 @@ export type PetBubble = {
  */
 id: string, 
 /**
- * Short human-readable text snippet.
+ * Multi-line human-readable text snippet (up to ~260 characters).
  */
 text: string, 
 /**
- * Whether clicking the bubble opens the `panel` chat view.
+ * `true` when the underlying reply was longer than the bubble preview or contains code blocks.
+ */
+truncated: boolean, 
+/**
+ * Whether the bubble supports quick follow-up or expansion into Box 2 (`panel`).
  */
 actionable: boolean, };
 
@@ -631,15 +629,11 @@ dnd: boolean,
  */
 bubble: PetBubble | null, };
 
-export type AvatarInteraction = { "kind": "click" } | { "kind": "poke" } | { "kind": "typing", 
+export type AvatarInteraction = { "kind": "poke" } | { "kind": "typing", 
 /**
  * `true` while actively typing; `false` when idle/submitted/blurred.
  */
-active: boolean, } | { "kind": "drop_files", 
-/**
- * Absolute local file paths staged for upload.
- */
-paths: Array<string>, };
+active: boolean, };
 
 export type ThemeMode = "system" | "light" | "dark";
 
@@ -738,4 +732,18 @@ holdMs: number,
  * Whether rapid horizontal oscillations occurred during the drag (triggers dizzy Easter egg).
  */
 shook: boolean, };
+
+export type PetDragFeedback = { 
+/**
+ * `true` once pointer movement exceeds the drag threshold and Homie is actively lifted.
+ */
+lifting: boolean, 
+/**
+ * Smoothed horizontal pendulum tilt in degrees (`-13.0..=13.0`) derived from drag velocity.
+ */
+tiltDeg: number, 
+/**
+ * Screen edge currently primed for magnetic half-peek dock upon release.
+ */
+nearEdge: PetDockSide, };
 

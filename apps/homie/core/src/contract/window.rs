@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain 8 (`window`): native OS window drag and click-vs-hold outcome contracts.
+//! Domain 8 (`window`): native OS window drag outcome and live tactile lift/magnet feedback DTOs.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+use crate::contract::avatar::PetDockSide;
 
 /// Outcome returned when a native OS-cursor window drag/press interaction completes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -19,4 +21,16 @@ pub struct WindowDragOutcome {
     pub hold_ms: u32,
     /// Whether rapid horizontal oscillations occurred during the drag (triggers dizzy Easter egg).
     pub shook: bool,
+}
+
+/// Live tactile physics & magnetic edge-dock preview emitted while Box 1 (`pet`) is being dragged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PetDragFeedback {
+    /// `true` once pointer movement exceeds the drag threshold and Homie is actively lifted.
+    pub lifting: bool,
+    /// Smoothed horizontal pendulum tilt in degrees (`-13.0..=13.0`) derived from drag velocity.
+    pub tilt_deg: f32,
+    /// Screen edge currently primed for magnetic half-peek dock upon release.
+    pub near_edge: PetDockSide,
 }

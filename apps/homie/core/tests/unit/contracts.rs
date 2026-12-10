@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction,
     AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DirectConnectInput, ExtensionsSnapshot,
-    HomieEvent, LocalWorkspaceState, MachineSnapshot, PairMachineInput, PetDockSide, PetDockState,
-    SendMessageInput, SettingsPatchInput, SettingsSnapshot, ThemeMode,
+    LocalWorkspaceState, MachineSnapshot, PairMachineInput, PetDockSide, PetDockState,
+    PetDragFeedback, SendMessageInput, SettingsPatchInput, SettingsSnapshot, ThemeMode,
 };
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
 use tempfile::TempDir;
@@ -17,8 +17,8 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 35);
-    assert_eq!(ALL_IPC_EVENTS.len(), 9);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 37);
+    assert_eq!(ALL_IPC_EVENTS.len(), 10);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -104,11 +104,18 @@ fn default_snapshots_round_trip_json() -> TestResult {
         serde_json::from_str(&serde_json::to_string(&SettingsSnapshot::default())?)?;
     assert_eq!(settings, SettingsSnapshot::default());
 
-    let interaction = AvatarInteraction::DropFiles {
-        paths: vec!["/tmp/sample.png".to_owned()],
-    };
+    let interaction = AvatarInteraction::Typing { active: true };
     let decoded: AvatarInteraction = serde_json::from_str(&serde_json::to_string(&interaction)?)?;
     assert_eq!(decoded, interaction);
+
+    let drag_feedback = PetDragFeedback {
+        lifting: true,
+        tilt_deg: -6.5,
+        near_edge: PetDockSide::Right,
+    };
+    let decoded_drag: PetDragFeedback =
+        serde_json::from_str(&serde_json::to_string(&drag_feedback)?)?;
+    assert_eq!(decoded_drag, drag_feedback);
     Ok(())
 }
 
@@ -189,28 +196,12 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
 }
 
 #[tokio::test]
-async fn drop_files_stages_attachments_and_gaze_deadband_deduplicates() -> TestResult {
+async fn poke_happy_boost_and_gaze_deadband_deduplicates() -> TestResult {
     let dir = TempDir::new()?;
     let runtime = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
-    let mut rx = runtime.subscribe();
 
-    let avatar = runtime.interact_avatar(&AvatarInteraction::DropFiles {
-        paths: vec![
-            " /tmp/photo.png ".to_owned(),
-            String::new(),
-            "/tmp/photo.png".to_owned(),
-            "/tmp/spec.pdf".to_owned(),
-        ],
-    });
+    let avatar = runtime.interact_avatar(&AvatarInteraction::Poke);
     assert_eq!(avatar.mood, AvatarMood::Happy);
-
-    let staged_event = rx.recv().await?;
-    match staged_event {
-        HomieEvent::ChatAttachmentsStaged(ev) => {
-            assert_eq!(ev.paths, vec!["/tmp/photo.png", "/tmp/spec.pdf"]);
-        }
-        other => panic!("expected ChatAttachmentsStaged, got {other:?}"),
-    }
 
     // Gaze deadband deduplicates tiny jitter but emits meaningful updates & dock transitions.
     assert!(runtime.update_gaze_and_dock(

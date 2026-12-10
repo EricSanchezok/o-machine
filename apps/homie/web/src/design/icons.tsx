@@ -82,10 +82,14 @@ export function PreferencesIcon({ className, ...props }: GlyphProps) {
 }
 
 export {
+  AppWindow as PanelExpandIcon,
   Archive as ArchiveIcon,
+  ArrowBendUpLeft as ReplyIcon,
   ArrowClockwise as RefreshIcon,
   ArrowDown as ArrowDownIcon,
+  ArrowLineRight as DockEdgeIcon,
   ArrowRight as ArrowRightIcon,
+  ArrowsOutSimple as ExpandDetailIcon,
   ArrowUp as ArrowUpIcon,
   BellSlash as DndIcon,
   Broadcast as SignalIcon,

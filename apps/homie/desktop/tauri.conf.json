@@ -16,8 +16,8 @@
         "label": "pet",
         "title": "Homie",
         "url": "index.html",
-        "width": 240,
-        "height": 260,
+        "width": 260,
+        "height": 268,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -25,7 +25,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "acceptFirstMouse": true,
-        "visible": true
+        "visible": false
       },
       {
         "label": "panel",
@@ -40,7 +40,7 @@
         "transparent": true,
         "shadow": true,
         "acceptFirstMouse": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {

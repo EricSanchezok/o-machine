@@ -275,8 +275,7 @@ export const homieBridge = {
           : interaction.kind === 'typing' && interaction.active
             ? 'typing'
             : 'idle',
-        mood:
-          interaction.kind === 'poke' || interaction.kind === 'drop_files' ? 'happy' : 'curious',
+        mood: interaction.kind === 'poke' ? 'happy' : 'curious',
       };
     }
     return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { interaction });
@@ -328,6 +327,16 @@ export const homieBridge = {
   async togglePet(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET);
+  },
+
+  async togglePetDock(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET_DOCK);
+  },
+
+  async setPetTrayExpanded(expanded: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_SET_PET_TRAY, { expanded });
   },
 
   async showPetContextMenu(): Promise<void> {

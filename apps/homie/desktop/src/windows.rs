@@ -2,11 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Strictly two-window (`pet` + `panel`) lifecycle management, native OS vibrancy,
-//! smart pet-anchored panel positioning, and edge-dock snapping.
+//! Strictly two-window (`pet` + `panel`) lifecycle management, Pet-First startup posture,
+//! zero-jump dynamic Pet tray expansion, native OS vibrancy, and edge-dock snapping.
 
-use o_machine_homie_core::contract::PetDockSide;
-use tauri::{AppHandle, LogicalPosition, Manager as _, WebviewWindow, WindowEvent};
+use o_machine_homie_core::contract::{ConnectionState, EVENT_WINDOW_PET_SUMMON, PetDockSide};
+use tauri::{
+    AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _, WebviewWindow, WindowEvent,
+};
 
 use crate::app::HomieAppState;
 use crate::{drag, menu};
@@ -16,9 +18,20 @@ pub const WINDOW_PET: &str = "pet";
 /// Canonical Tauri window label for Box 2 (focused companion panel).
 pub const WINDOW_PANEL: &str = "panel";
 
-const EDGE_SNAP_THRESHOLD_PT: f64 = 24.0;
+/// Compact resting dimensions of Box 1 (`pet`): `84pt` bubble slot + `184pt` 3D avatar stage.
+pub(crate) const PET_COMPACT_WIDTH_PT: f64 = 260.0;
+pub(crate) const PET_COMPACT_HEIGHT_PT: f64 = 268.0;
+/// Expanded dimensions when `PetActionBar` or `PetMiniComposer` (`108pt` bottom slot) is open.
+pub(crate) const PET_EXPANDED_WIDTH_PT: f64 = 288.0;
+pub(crate) const PET_EXPANDED_HEIGHT_PT: f64 = 376.0;
+/// Constant vertical offset from window top to Homie's eye/head center (`84 + 92 = 176pt`).
+pub(crate) const PET_AVATAR_CENTER_Y_PT: f64 = 176.0;
+/// Unified left/right horizontal edge threshold for both magnetic drag preview and release snap.
+pub(crate) const EDGE_SNAP_THRESHOLD_PT: f64 = 32.0;
+
 const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
+const TRAY_BOTTOM_MARGIN_PT: f64 = 8.0;
 const FIRST_RUN_PET_MARGIN_PT: f64 = 28.0;
 const UNDOCK_INSET_PT: f64 = 56.0;
 
@@ -49,12 +62,34 @@ fn monitor_work_area_logical(win: &WebviewWindow, scale: f64) -> Option<WorkArea
     })
 }
 
-/// Applies initial platform-native visual effects (macOS frosted glass / Windows Mica) to `panel`,
-/// places `pet` cleanly at the bottom-right corner on first run if overlapping `panel`, and
-/// registers window focus and native context-menu handlers.
+/// Evaluates whether a window at logical `(win_x, win_w)` lies inside the magnetic left/right
+/// screen-edge dock band (`EDGE_SNAP_THRESHOLD_PT`).
+pub(crate) fn detect_near_edge(win: &WebviewWindow, win_x: f64, win_w: f64) -> PetDockSide {
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let Some(area) = monitor_work_area_logical(win, scale) else {
+        return PetDockSide::None;
+    };
+    if win_x <= area.left + EDGE_SNAP_THRESHOLD_PT {
+        PetDockSide::Left
+    } else if win_x + win_w >= area.right - EDGE_SNAP_THRESHOLD_PT {
+        PetDockSide::Right
+    } else {
+        PetDockSide::None
+    }
+}
+
+/// Applies platform-native vibrancy to `panel`, enforces Pet-First startup visibility (hiding
+/// `panel` when already paired and showing it only for first-run onboarding), normalizes `pet`
+/// to its compact resting frame, and attaches window/menu listeners.
 pub fn configure_windows(app: &AppHandle) {
+    let is_unpaired = app
+        .state::<HomieAppState>()
+        .runtime()
+        .machine_snapshot()
+        .connection
+        == ConnectionState::Unpaired;
+
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
-        // Always enforce frameless glass chrome even if an older window-state file stored `decorated: true`.
         let _ = panel.set_decorations(false);
 
         let panel_handle = panel.clone();
@@ -64,14 +99,8 @@ pub fn configure_windows(app: &AppHandle) {
                 api.prevent_close();
                 let _ = panel_handle.hide();
             }
-            WindowEvent::Focused(focused) => {
-                panel_app
-                    .state::<HomieAppState>()
-                    .window_state()
-                    .record_panel_focus(*focused);
-                if !focused {
-                    drag::cancel_active_drag_for(&panel_app, WINDOW_PANEL);
-                }
+            WindowEvent::Focused(false) => {
+                drag::cancel_active_drag_for(&panel_app, WINDOW_PANEL);
             }
             _ => {}
         });
@@ -95,29 +124,37 @@ pub fn configure_windows(app: &AppHandle) {
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let _ = panel;
+        let _ = &panel;
+
+        if is_unpaired {
+            let _ = panel.show();
+            let _ = panel.set_focus();
+        } else {
+            let _ = panel.hide();
+        }
     } else {
         tracing::warn!("panel window missing during desktop setup");
     }
 
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         let _ = pet.set_decorations(false);
+        // Always normalize `pet` back to its compact resting frame on startup even if the
+        // window-state plugin previously persisted an expanded tray size.
+        let _ = pet.set_size(LogicalSize::new(
+            PET_COMPACT_WIDTH_PT,
+            PET_COMPACT_HEIGHT_PT,
+        ));
+        app.state::<HomieAppState>().pet_layout().reset_compact();
+
         let pet_app = app.clone();
         pet.on_window_event(move |event| {
-            if let WindowEvent::Focused(focused) = event {
-                pet_app
-                    .state::<HomieAppState>()
-                    .window_state()
-                    .record_pet_focus(*focused);
-                if !focused {
-                    drag::cancel_active_drag_for(&pet_app, WINDOW_PET);
-                }
+            if let WindowEvent::Focused(false) = event {
+                drag::cancel_active_drag_for(&pet_app, WINDOW_PET);
             }
         });
-        place_pet_cleanly_if_overlapping(app, &pet);
+        place_pet_cleanly_on_first_run(app, &pet, is_unpaired);
         menu::attach_pet_menu_handler(app, &pet);
 
-        // Synchronize initial dock state in case saved window-state sits flush on an edge.
         let initial_side = sync_pet_dock(app);
         let _ = app
             .state::<HomieAppState>()
@@ -126,7 +163,7 @@ pub fn configure_windows(app: &AppHandle) {
     }
 }
 
-fn place_pet_cleanly_if_overlapping(app: &AppHandle, pet: &WebviewWindow) {
+fn place_pet_cleanly_on_first_run(app: &AppHandle, pet: &WebviewWindow, panel_visible: bool) {
     let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
     let Some(area) = monitor_work_area_logical(pet, scale) else {
         return;
@@ -134,32 +171,104 @@ fn place_pet_cleanly_if_overlapping(app: &AppHandle, pet: &WebviewWindow) {
     let Ok(pet_pos) = pet.outer_position() else {
         return;
     };
-    let Ok(pet_size) = pet.outer_size() else {
-        return;
-    };
     let pet_x = f64::from(pet_pos.x) / scale;
     let pet_y = f64::from(pet_pos.y) / scale;
-    let pet_w = f64::from(pet_size.width) / scale;
-    let pet_h = f64::from(pet_size.height) / scale;
 
-    let overlaps_panel = app.get_webview_window(WINDOW_PANEL).is_some_and(|panel| {
-        let Ok(p_pos) = panel.outer_position() else {
-            return false;
-        };
-        let Ok(p_size) = panel.outer_size() else {
-            return false;
-        };
-        let px = f64::from(p_pos.x) / scale;
-        let py = f64::from(p_pos.y) / scale;
-        let pw = f64::from(p_size.width) / scale;
-        let ph = f64::from(p_size.height) / scale;
-        pet_x < px + pw && pet_x + pet_w > px && pet_y < py + ph && pet_y + pet_h > py
-    });
+    let overlaps_visible_panel = panel_visible
+        && app.get_webview_window(WINDOW_PANEL).is_some_and(|panel| {
+            let Ok(p_pos) = panel.outer_position() else {
+                return false;
+            };
+            let Ok(p_size) = panel.outer_size() else {
+                return false;
+            };
+            let px = f64::from(p_pos.x) / scale;
+            let py = f64::from(p_pos.y) / scale;
+            let pw = f64::from(p_size.width) / scale;
+            let ph = f64::from(p_size.height) / scale;
+            pet_x < px + pw
+                && pet_x + PET_COMPACT_WIDTH_PT > px
+                && pet_y < py + ph
+                && pet_y + PET_COMPACT_HEIGHT_PT > py
+        });
 
-    if overlaps_panel || (pet_x <= area.left + 2.0 && pet_y <= area.top + 2.0) {
-        let target_x = (area.right - pet_w - FIRST_RUN_PET_MARGIN_PT).max(area.left);
-        let target_y = (area.bottom - pet_h - FIRST_RUN_PET_MARGIN_PT).max(area.top);
+    if overlaps_visible_panel || (pet_x <= area.left + 2.0 && pet_y <= area.top + 2.0) {
+        let target_x = (area.right - PET_COMPACT_WIDTH_PT - FIRST_RUN_PET_MARGIN_PT).max(area.left);
+        let target_y =
+            (area.bottom - PET_COMPACT_HEIGHT_PT - FIRST_RUN_PET_MARGIN_PT).max(area.top);
         let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
+    }
+}
+
+/// Dynamically expands or collapses Box 1 (`pet`)'s bottom micro-interaction tray while keeping
+/// Homie's 3D body pinned in place horizontally (and vertically unless near the bottom screen edge).
+pub fn set_pet_tray_expanded(app: &AppHandle, expanded: bool) {
+    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
+        return;
+    };
+    let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
+    let Some(area) = monitor_work_area_logical(&pet, scale) else {
+        return;
+    };
+    let app_state = app.state::<HomieAppState>();
+    let layout = app_state.pet_layout();
+
+    if expanded {
+        let Ok(pos) = pet.outer_position() else {
+            return;
+        };
+        let pet_x = f64::from(pos.x) / scale;
+        let pet_y = f64::from(pos.y) / scale;
+        if !layout.mark_expanded((pet_x, pet_y)) {
+            return;
+        }
+
+        let half_width_delta = (PET_EXPANDED_WIDTH_PT - PET_COMPACT_WIDTH_PT) * 0.5;
+        let max_x = (area.right - PET_EXPANDED_WIDTH_PT).max(area.left);
+        let target_x = (pet_x - half_width_delta).clamp(area.left, max_x);
+        let max_y = (area.bottom - PET_EXPANDED_HEIGHT_PT - TRAY_BOTTOM_MARGIN_PT).max(area.top);
+        let target_y = pet_y.clamp(area.top, max_y);
+
+        let _ = pet.set_size(LogicalSize::new(
+            PET_EXPANDED_WIDTH_PT,
+            PET_EXPANDED_HEIGHT_PT,
+        ));
+        let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
+        let _ = pet.set_focus();
+    } else if let Some((saved_x, saved_y)) = layout.take_collapsed() {
+        let max_x = (area.right - PET_COMPACT_WIDTH_PT).max(area.left);
+        let max_y = (area.bottom - PET_COMPACT_HEIGHT_PT).max(area.top);
+        let target_x = saved_x.clamp(area.left, max_x);
+        let target_y = saved_y.clamp(area.top, max_y);
+
+        let _ = pet.set_size(LogicalSize::new(
+            PET_COMPACT_WIDTH_PT,
+            PET_COMPACT_HEIGHT_PT,
+        ));
+        let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
+    }
+}
+
+/// Summons Box 1 (`pet`)'s inline mini composer via the global wake shortcut (`Alt+Space`).
+///
+/// Ensures `pet` is visible and peeked out from any docked edge, focuses `pet`, and emits
+/// [`EVENT_WINDOW_PET_SUMMON`] so `PetSurface` opens (or cleanly toggles closed) `PetMiniComposer`.
+pub fn summon_pet_composer(app: &AppHandle) {
+    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
+        return;
+    };
+    let app_state = app.state::<HomieAppState>();
+    let runtime = app_state.runtime();
+
+    let _ = pet.show();
+    let _ = pet.unminimize();
+    let dock = runtime.avatar_snapshot().dock;
+    if dock.side != PetDockSide::None && !dock.peeking {
+        let _ = runtime.set_pet_dock(dock.side, true);
+    }
+    let _ = pet.set_focus();
+    if let Err(err) = app.emit_to(WINDOW_PET, EVENT_WINDOW_PET_SUMMON, ()) {
+        tracing::warn!(error = %err, "failed to emit pet summon event");
     }
 }
 
@@ -243,43 +352,15 @@ pub fn hide_panel(app: &AppHandle) {
     }
 }
 
-/// Toggles Box 2 (`panel`) without re-anchoring (used by global shortcut).
-pub fn toggle_panel(app: &AppHandle) {
-    if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
-        let visible = panel.is_visible().unwrap_or(false);
-        let focused = panel.is_focused().unwrap_or(false);
-        if visible && focused {
-            let _ = panel.hide();
-        } else {
-            open_panel_near_pet(app);
-        }
-    }
-}
-
-/// Toggles Box 2 (`panel`) anchored smartly beside Box 1 (`pet`) when clicking the companion.
-///
-/// Only hides `panel` when it was actively front-and-center right before the pet was clicked;
-/// if `panel` is hidden or buried behind another OS app (such as a browser or PDF reader),
-/// clicking the pet brings `panel` cleanly to the front beside `pet`.
-pub fn toggle_panel_near_pet(app: &AppHandle) {
-    if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
-        let visible = panel.is_visible().unwrap_or(false);
-        let focused = panel.is_focused().unwrap_or(false);
-        let was_front = app
-            .state::<HomieAppState>()
-            .window_state()
-            .take_panel_was_front();
-        let action = if visible && (focused || was_front) {
-            "hide"
-        } else {
-            "open"
-        };
-        tracing::debug!(visible, focused, was_front, action, "toggle_panel_near_pet");
-        if action == "hide" {
-            let _ = panel.hide();
-        } else {
-            open_panel_near_pet(app);
-        }
+/// Toggles Box 2 (`panel`) visibility cleanly for the native pet context menu.
+pub fn toggle_panel_visibility(app: &AppHandle) {
+    let visible = app
+        .get_webview_window(WINDOW_PANEL)
+        .is_some_and(|panel| panel.is_visible().unwrap_or(false));
+    if visible {
+        hide_panel(app);
+    } else {
+        open_panel_near_pet(app);
     }
 }
 
@@ -303,22 +384,25 @@ pub fn sync_pet_dock(app: &AppHandle) -> PetDockSide {
     let pet_h = f64::from(size.height) / scale;
     let clamped_y = pet_y.clamp(area.top, (area.bottom - pet_h).max(area.top));
 
-    if pet_x <= area.left + EDGE_SNAP_THRESHOLD_PT {
-        let _ = pet.set_position(LogicalPosition::new(area.left, clamped_y));
-        PetDockSide::Left
-    } else if pet_x + pet_w >= area.right - EDGE_SNAP_THRESHOLD_PT {
-        let _ = pet.set_position(LogicalPosition::new(
-            (area.right - pet_w).max(area.left),
-            clamped_y,
-        ));
-        PetDockSide::Right
-    } else {
-        PetDockSide::None
+    match detect_near_edge(&pet, pet_x, pet_w) {
+        PetDockSide::Left => {
+            let _ = pet.set_position(LogicalPosition::new(area.left, clamped_y));
+            PetDockSide::Left
+        }
+        PetDockSide::Right => {
+            let _ = pet.set_position(LogicalPosition::new(
+                (area.right - pet_w).max(area.left),
+                clamped_y,
+            ));
+            PetDockSide::Right
+        }
+        PetDockSide::None => PetDockSide::None,
     }
 }
 
-/// Toggles edge-docking manually from the native pet context menu.
+/// Toggles edge-docking manually from the Pet Action Bar or native pet context menu.
 pub fn toggle_pet_dock(app: &AppHandle) {
+    set_pet_tray_expanded(app, false);
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };
@@ -379,6 +463,7 @@ pub fn toggle_pet(app: &AppHandle) {
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         match pet.is_visible() {
             Ok(true) => {
+                set_pet_tray_expanded(app, false);
                 let _ = pet.hide();
             }
             Ok(false) | Err(_) => {

@@ -327,12 +327,13 @@ fn handle_data_frame(
                 let avatar = if is_assistant {
                     guard.unread_count = guard.unread_count.saturating_add(1);
                     if !guard.preferences.dnd
-                        && let Some(text) = bubble_preview
+                        && let Some((text, truncated)) = bubble_preview
                     {
                         let seq = shared.next_bubble_id();
                         guard.bubble = Some(PetBubble {
                             id: seq,
                             text,
+                            truncated,
                             actionable: true,
                         });
                     }

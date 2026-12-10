@@ -12,8 +12,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 #[cfg(desktop)]
 use crate::windows;
 
-/// Replaces any active global wake shortcut with `accelerator` (e.g. `Alt+Space`), toggling Box 2
-/// (`panel`) focus when pressed.
+/// Replaces any active global wake shortcut with `accelerator` (e.g. `Alt+Space`), summoning
+/// Box 1 (`pet`)'s inline mini composer directly on the desktop.
 #[cfg(desktop)]
 pub fn register_wake_shortcut(app: &AppHandle, accelerator: &str) {
     let trimmed = accelerator.trim();
@@ -26,7 +26,7 @@ pub fn register_wake_shortcut(app: &AppHandle, accelerator: &str) {
     }
     if let Err(err) = manager.on_shortcut(trimmed, |app_handle, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
-            windows::toggle_panel(app_handle);
+            windows::summon_pet_composer(app_handle);
         }
     }) {
         tracing::warn!(

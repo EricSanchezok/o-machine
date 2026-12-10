@@ -3,60 +3,67 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Shared Tauri managed application state wrapping [`o_machine_homie_core::HomieRuntime`],
-//! desktop window focus-handoff tracking, and active native drag coordination.
+//! dynamic Pet tray geometry state, and active native drag coordination.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::HomieEvent;
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
 
-const DIRECT_FOCUS_HANDOFF_WINDOW: Duration = Duration::from_millis(400);
-
-/// Managed focus-handoff tracker for deciding whether clicking `pet` should hide `panel` or bring
-/// it cleanly to the front.
 #[derive(Debug, Default)]
-pub struct DesktopWindowState {
-    panel_was_front_before_pet: AtomicBool,
-    panel_last_blurred_at: Mutex<Option<Instant>>,
+struct PetLayoutInner {
+    expanded: bool,
+    compact_anchor: Option<(f64, f64)>,
 }
 
-impl DesktopWindowState {
-    /// Records a focus transition on Box 2 (`panel`).
-    pub fn record_panel_focus(&self, focused: bool) {
-        if focused {
-            self.panel_was_front_before_pet
-                .store(false, Ordering::Relaxed);
-            if let Ok(mut guard) = self.panel_last_blurred_at.lock() {
-                *guard = None;
-            }
-        } else if let Ok(mut guard) = self.panel_last_blurred_at.lock() {
-            *guard = Some(Instant::now());
-        }
+/// Managed layout state tracking Box 1 (`pet`)'s dynamic compact ↔ expanded micro-interaction tray.
+#[derive(Debug, Default)]
+pub struct DesktopPetLayoutState {
+    inner: Mutex<PetLayoutInner>,
+}
+
+impl DesktopPetLayoutState {
+    /// Returns `true` while Box 1 (`pet`)'s bottom micro-interaction tray is currently expanded.
+    pub fn is_expanded(&self) -> bool {
+        self.inner.lock().is_ok_and(|guard| guard.expanded)
     }
 
-    /// Records a focus transition on Box 1 (`pet`), detecting immediate focus handoff from `panel`.
-    pub fn record_pet_focus(&self, focused: bool) {
-        if focused {
-            let handed_off_from_panel = self
-                .panel_last_blurred_at
-                .lock()
-                .ok()
-                .and_then(|guard| *guard)
-                .is_some_and(|blurred_at| blurred_at.elapsed() <= DIRECT_FOCUS_HANDOFF_WINDOW);
-            self.panel_was_front_before_pet
-                .store(handed_off_from_panel, Ordering::Relaxed);
+    /// Marks the tray expanded and records `compact_anchor` (`(x, y)` before expansion).
+    /// Returns `true` only on a genuine `false -> true` transition.
+    pub fn mark_expanded(&self, compact_anchor: (f64, f64)) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard.expanded {
+            return false;
         }
+        guard.expanded = true;
+        guard.compact_anchor = Some(compact_anchor);
+        true
     }
 
-    /// Atomically consumes and returns whether `panel` was active immediately before `pet` gained focus.
-    pub fn take_panel_was_front(&self) -> bool {
-        self.panel_was_front_before_pet
-            .swap(false, Ordering::Relaxed)
+    /// Marks the tray collapsed and returns the saved compact `(x, y)` anchor if previously expanded.
+    pub fn take_collapsed(&self) -> Option<(f64, f64)> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        if !guard.expanded {
+            return None;
+        }
+        guard.expanded = false;
+        guard.compact_anchor.take()
+    }
+
+    /// Resets layout tracking to compact resting state (used on startup normalization).
+    pub fn reset_compact(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.expanded = false;
+            guard.compact_anchor = None;
+        }
     }
 }
 
@@ -116,7 +123,7 @@ impl DesktopDragState {
 #[derive(Debug, Clone)]
 pub struct HomieAppState {
     runtime: HomieRuntime,
-    window_state: Arc<DesktopWindowState>,
+    pet_layout: Arc<DesktopPetLayoutState>,
     drag_state: Arc<DesktopDragState>,
 }
 
@@ -131,7 +138,7 @@ impl HomieAppState {
         let layout = HomieLayout::new(homie_dir);
         Self {
             runtime: HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir),
-            window_state: Arc::new(DesktopWindowState::default()),
+            pet_layout: Arc::new(DesktopPetLayoutState::default()),
             drag_state: Arc::new(DesktopDragState::default()),
         }
     }
@@ -142,10 +149,10 @@ impl HomieAppState {
         &self.runtime
     }
 
-    /// Borrows the managed window focus-handoff state.
+    /// Borrows the managed Pet tray geometry tracker.
     #[inline]
-    pub fn window_state(&self) -> &DesktopWindowState {
-        &self.window_state
+    pub fn pet_layout(&self) -> &DesktopPetLayoutState {
+        &self.pet_layout
     }
 
     /// Borrows the managed native drag coordinator.
@@ -194,7 +201,6 @@ fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
     let res = match event {
         HomieEvent::MachineChanged(payload) => app.emit(channel, payload),
         HomieEvent::ChatChanged(payload) => app.emit(channel, payload),
-        HomieEvent::ChatAttachmentsStaged(payload) => app.emit(channel, payload),
         HomieEvent::BotChanged(payload) => app.emit(channel, payload),
         HomieEvent::ExtensionChanged(payload) => app.emit(channel, payload),
         HomieEvent::ExtensionSignal(payload) => app.emit(channel, payload),

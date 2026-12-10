@@ -91,9 +91,12 @@ pub struct AvatarBotIndicator {
 pub struct PetBubble {
     /// Monotonic bubble identifier used for animated transitions.
     pub id: String,
-    /// Short human-readable text snippet.
+    /// Multi-line human-readable text snippet (up to ~260 characters).
     pub text: String,
-    /// Whether clicking the bubble opens the `panel` chat view.
+    /// `true` when the underlying reply was longer than the bubble preview or contains code blocks.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Whether the bubble supports quick follow-up or expansion into Box 2 (`panel`).
     pub actionable: bool,
 }
 
@@ -181,22 +184,15 @@ pub struct AvatarIntent {
     pub bubble: Option<PetBubble>,
 }
 
-/// Local physical interactions emitted from `BoopFaceAvatar` or `ChatComposer` back to `core`.
+/// Local physical interactions emitted from `PetSurface` or `ChatComposer` back to `core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AvatarInteraction {
-    /// Primary click to open or toggle the `panel` window.
-    Click,
-    /// Playful poke or forehead-petting reaction emitted by `BoopFace`.
+    /// Playful poke, double-click, or Drop-to-Ask happy reaction on the companion.
     Poke,
-    /// User started or stopped typing inside Box 2 (`panel`)'s chat composer.
+    /// User started or stopped typing inside `PetMiniComposer` or Box 2 (`panel`)'s chat composer.
     Typing {
         /// `true` while actively typing; `false` when idle/submitted/blurred.
         active: bool,
-    },
-    /// User dropped local files onto the companion body.
-    DropFiles {
-        /// Absolute local file paths staged for upload.
-        paths: Vec<String>,
     },
 }

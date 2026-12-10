@@ -78,7 +78,7 @@ pub const CMD_WORKSPACE_CONFIGURE: &str = "homie_workspace_configure";
 // ---------------------------------------------------------------------------
 /// Fetch the current [`super::AvatarIntent`].
 pub const CMD_AVATAR_SNAPSHOT: &str = "homie_avatar_snapshot";
-/// Forward a local avatar micro-interaction (`click`, `poke`, `typing`, `drop_files`).
+/// Forward a local avatar micro-interaction (`poke`, `typing`).
 pub const CMD_AVATAR_INTERACT: &str = "homie_avatar_interact";
 /// Dismiss any active floating `PetBubble` and mark unread notifications seen.
 pub const CMD_AVATAR_DISMISS_BUBBLE: &str = "homie_avatar_dismiss_bubble";
@@ -100,6 +100,10 @@ pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
 /// Toggle Box 1 (`pet`) visibility.
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
+/// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
+pub const CMD_WINDOW_TOGGLE_PET_DOCK: &str = "homie_window_toggle_pet_dock";
+/// Expand or collapse Box 1 (`pet`)'s bottom micro-interaction tray without shifting the avatar body.
+pub const CMD_WINDOW_SET_PET_TRAY: &str = "homie_window_set_pet_tray";
 /// Open the native OS right-click context menu anchored to Box 1 (`pet`).
 pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 /// Track a native OS-cursor window drag (and Pet click-vs-hold-vs-drag arbitration) until release.
@@ -116,8 +120,6 @@ pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 pub const EVENT_MACHINE_CHANGED: &str = "homie://machine/changed";
 /// Pushed whenever [`super::ChatSnapshot`] changes.
 pub const EVENT_CHAT_CHANGED: &str = "homie://chat/changed";
-/// Pushed when local files dropped onto Box 1 (`pet`) are staged into Box 2 (`panel`) for Drop-to-Ask.
-pub const EVENT_CHAT_ATTACHMENTS_STAGED: &str = "homie://chat/attachments_staged";
 /// Pushed whenever [`super::BotsSnapshot`] changes.
 pub const EVENT_BOT_CHANGED: &str = "homie://bot/changed";
 /// Pushed whenever [`super::ExtensionsSnapshot`] changes.
@@ -130,6 +132,10 @@ pub const EVENT_WORKSPACE_CHANGED: &str = "homie://workspace/changed";
 pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar/changed";
 /// Pushed whenever [`super::SettingsSnapshot`] changes.
 pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
+/// Pushed live while Box 1 (`pet`) is being dragged for 60fps lift tilt & magnetic edge preview.
+pub const EVENT_WINDOW_PET_DRAG: &str = "homie://window/pet_drag";
+/// Pushed when the global wake shortcut summons Box 1 (`pet`)'s inline mini composer.
+pub const EVENT_WINDOW_PET_SUMMON: &str = "homie://window/pet_summon";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
@@ -165,6 +171,8 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
+    ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
+    ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
@@ -174,11 +182,12 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
 pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("MACHINE_CHANGED", EVENT_MACHINE_CHANGED),
     ("CHAT_CHANGED", EVENT_CHAT_CHANGED),
-    ("CHAT_ATTACHMENTS_STAGED", EVENT_CHAT_ATTACHMENTS_STAGED),
     ("BOT_CHANGED", EVENT_BOT_CHANGED),
     ("EXTENSION_CHANGED", EVENT_EXTENSION_CHANGED),
     ("EXTENSION_SIGNAL", EVENT_EXTENSION_SIGNAL),
     ("WORKSPACE_CHANGED", EVENT_WORKSPACE_CHANGED),
     ("AVATAR_CHANGED", EVENT_AVATAR_CHANGED),
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
+    ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
+    ("WINDOW_PET_SUMMON", EVENT_WINDOW_PET_SUMMON),
 ];

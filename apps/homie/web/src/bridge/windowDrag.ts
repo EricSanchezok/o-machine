@@ -1,14 +1,15 @@
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
-import type { WindowDragOutcome } from '@/bridge/generated';
+import type { PetDragFeedback, WindowDragOutcome } from '@/bridge/generated';
 import { bindPrimaryPointerSession } from '@/design/pointer';
 
 const INTERACTIVE_SELECTOR =
   'button, a, input, textarea, select, label, [role="button"], [role="switch"], [role="slider"], [data-no-drag="true"]';
 
-const DRAG_ACTIVATION_PX = 5;
+const DRAG_ACTIVATION_PX = 4;
 const SHAKE_MIN_VX = 10;
 const SHAKE_WINDOW_MS = 750;
 const SHAKE_FLIPS_TO_DIZZY = 3;
+const MAX_TILT_DEG = 13;
 
 export interface WindowDragSurfaceOptions {
   /**
@@ -20,6 +21,8 @@ export interface WindowDragSurfaceOptions {
   shouldIgnore?: (clientX: number, clientY: number, detail: number) => boolean;
   /** Invoked when a primary press/drag session starts. */
   onStart?: () => void;
+  /** Invoked during browser-preview dragging to mirror native `EVENT_WINDOW_PET_DRAG` physics. */
+  onBrowserDragFeedback?: (feedback: PetDragFeedback) => void;
   /** Invoked when the primary press/drag session completes on button release. */
   onEnd?: (outcome: WindowDragOutcome) => void;
 }
@@ -43,12 +46,17 @@ interface BrowserDragTracker {
   finish: () => WindowDragOutcome;
 }
 
-function createBrowserDragTracker(originX: number, originY: number): BrowserDragTracker {
+function createBrowserDragTracker(
+  originX: number,
+  originY: number,
+  onFeedback?: (feedback: PetDragFeedback) => void,
+): BrowserDragTracker {
   const downAt = performance.now();
   let prevX = originX;
   let prevY = originY;
   let movedDist = 0;
   let moved = false;
+  let smoothedVx = 0;
   let lastDir = 0;
   let flips = 0;
   let windowStart = downAt;
@@ -63,6 +71,11 @@ function createBrowserDragTracker(originX: number, originY: number): BrowserDrag
       movedDist += Math.hypot(vx, vy);
       if (!moved && Math.hypot(clientX - originX, clientY - originY) >= DRAG_ACTIVATION_PX) {
         moved = true;
+      }
+      if (moved) {
+        smoothedVx = smoothedVx * 0.72 + vx * 0.28;
+        const tiltDeg = Math.max(-MAX_TILT_DEG, Math.min(MAX_TILT_DEG, smoothedVx * 0.85));
+        onFeedback?.({ lifting: true, tiltDeg, nearEdge: 'none' });
       }
       if (moved && !shook && Math.abs(vx) >= SHAKE_MIN_VX) {
         const now = performance.now();
@@ -81,6 +94,9 @@ function createBrowserDragTracker(originX: number, originY: number): BrowserDrag
       }
     },
     finish() {
+      if (moved) {
+        onFeedback?.({ lifting: false, tiltDeg: 0, nearEdge: 'none' });
+      }
       return {
         moved,
         movedDist,
@@ -120,7 +136,11 @@ export function bindWindowDragSurface(
       options?.onStart?.();
 
       if (!isTauriRuntime()) {
-        browserTracker = createBrowserDragTracker(ev.clientX, ev.clientY);
+        browserTracker = createBrowserDragTracker(
+          ev.clientX,
+          ev.clientY,
+          options?.onBrowserDragFeedback,
+        );
         return;
       }
 

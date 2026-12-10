@@ -17,6 +17,7 @@ fn dnd_forces_sleepy_phase_and_suppresses_proactive_bubbles() {
         bubble: Some(PetBubble {
             id: "b1".to_owned(),
             text: "Reminder".to_owned(),
+            truncated: false,
             actionable: true,
         }),
         ..RuntimeSignals::default()

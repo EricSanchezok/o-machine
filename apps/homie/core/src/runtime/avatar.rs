@@ -5,19 +5,16 @@
 //! Domain 6 (`avatar`) runtime operations: semantic companion snapshot, local physical
 //! interactions, deadband-deduplicated gaze/dock updates, happy boost relaxation, and bubbles.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::contract::{
     AvatarGaze, AvatarIntent, AvatarInteraction, HomieEvent, PetDockSide, PetDockState,
-    StagedAttachmentsEvent,
 };
 use crate::runtime::HomieRuntime;
 
 const GAZE_EPSILON: f32 = 0.025;
 const POKE_HAPPY_BOOST: Duration = Duration::from_millis(2_200);
-const DROP_HAPPY_BOOST: Duration = Duration::from_millis(1_800);
 
 impl HomieRuntime {
     /// Returns the deterministic [`AvatarIntent`] derived from current runtime signals.
@@ -25,23 +22,9 @@ impl HomieRuntime {
         self.shared.read_state().avatar_intent()
     }
 
-    /// Handles a local companion interaction (`click`, `poke`, `typing`, or `drop_files`).
-    ///
-    /// `DropFiles` stages deduplicated local file paths into Box 2 (`panel`)'s chat composer
-    /// (Drop-to-Ask) rather than submitting an empty message immediately.
+    /// Handles a local companion interaction (`poke` or `typing`).
     pub fn interact_avatar(&self, interaction: &AvatarInteraction) -> AvatarIntent {
         match interaction {
-            AvatarInteraction::Click => {
-                let avatar = {
-                    let mut guard = self.shared.write_state();
-                    guard.bubble = None;
-                    guard.unread_count = 0;
-                    guard.awaiting_approval = false;
-                    guard.avatar_intent()
-                };
-                self.shared.emit(HomieEvent::AvatarChanged(avatar.clone()));
-                avatar
-            }
             AvatarInteraction::Poke => {
                 tracing::debug!(?interaction, "received local companion interaction");
                 self.trigger_happy_boost(POKE_HAPPY_BOOST)
@@ -57,24 +40,6 @@ impl HomieRuntime {
                 };
                 self.shared.emit(HomieEvent::AvatarChanged(changed.clone()));
                 changed
-            }
-            AvatarInteraction::DropFiles { paths } => {
-                let mut seen = BTreeSet::new();
-                let staged: Vec<String> = paths
-                    .iter()
-                    .map(|raw| raw.trim())
-                    .filter(|trimmed| !trimmed.is_empty())
-                    .filter(|trimmed| seen.insert((*trimmed).to_owned()))
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if staged.is_empty() {
-                    return self.avatar_snapshot();
-                }
-                self.shared
-                    .emit(HomieEvent::ChatAttachmentsStaged(StagedAttachmentsEvent {
-                        paths: staged,
-                    }));
-                self.trigger_happy_boost(DROP_HAPPY_BOOST)
             }
         }
     }
@@ -168,6 +133,7 @@ impl HomieRuntime {
             let mut guard = self.shared.write_state();
             guard.bubble = None;
             guard.unread_count = 0;
+            guard.awaiting_approval = false;
             guard.avatar_intent()
         };
         self.shared.emit(HomieEvent::AvatarChanged(avatar.clone()));

@@ -16,7 +16,6 @@ import type {
   SendMessageInput,
   SettingsPatchInput,
   SettingsSnapshot,
-  StagedAttachmentsEvent,
   ThemeMode,
   WorkspaceConfigureInput,
 } from '@/bridge/generated';
@@ -29,7 +28,6 @@ interface HomieStoreState {
   activeTab: PanelTabId;
   commandOpen: boolean;
   hasUnreadSignal: boolean;
-  stagedAttachments: string[];
   machine: MachineSnapshot;
   avatar: AvatarIntent;
   chat: ChatSnapshot;
@@ -63,8 +61,6 @@ interface HomieStoreState {
   patchSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
   dismissAvatarBubble: () => Promise<void>;
-  appendStagedAttachments: (paths: string[]) => void;
-  consumeStagedAttachments: () => string[];
 }
 
 function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
@@ -106,6 +102,7 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
       next.bubble !== null &&
       prev.bubble.id === next.bubble.id &&
       prev.bubble.text === next.bubble.text &&
+      prev.bubble.truncated === next.bubble.truncated &&
       prev.bubble.actionable === next.bubble.actionable)
       ? prev.bubble
       : next.bubble;
@@ -155,7 +152,6 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   activeTab: 'chat',
   commandOpen: false,
   hasUnreadSignal: false,
-  stagedAttachments: [],
   machine: {
     connection: 'unpaired',
     activeMachine: null,
@@ -255,16 +251,6 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
         set({ chat });
       }),
-      homieBridge.onEvent<StagedAttachmentsEvent>(
-        HOMIE_EVENTS.CHAT_ATTACHMENTS_STAGED,
-        (payload) => {
-          if (payload.paths.length === 0) return;
-          set((prev) => ({
-            activeTab: 'chat',
-            stagedAttachments: Array.from(new Set([...prev.stagedAttachments, ...payload.paths])),
-          }));
-        },
-      ),
       homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
         const prevFailedIds = new Set(
           get()
@@ -400,21 +386,5 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   dismissAvatarBubble: async () => {
     const avatar = await homieBridge.dismissAvatarBubble();
     set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
-  },
-
-  appendStagedAttachments: (paths) => {
-    if (paths.length === 0) return;
-    set((prev) => ({
-      activeTab: 'chat',
-      stagedAttachments: Array.from(new Set([...prev.stagedAttachments, ...paths])),
-    }));
-  },
-
-  consumeStagedAttachments: () => {
-    const current = get().stagedAttachments;
-    if (current.length > 0) {
-      set({ stagedAttachments: [] });
-    }
-    return current;
   },
 }));
