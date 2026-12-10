@@ -1009,11 +1009,18 @@ impl HomieRuntime {
 
     /// Applies and atomically persists partial desktop preference updates into `settings.toml`.
     pub fn patch_settings(&self, patch: &SettingsPatchInput) -> Result<SettingsSnapshot> {
+        let validated_skin = match patch.skin.as_deref() {
+            Some(raw) => Some(validate_skin_id(raw)?),
+            None => None,
+        };
         let data_dir = self.shared.store.layout().root_dir().display().to_string();
         let (doc, settings_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
             if let Some(theme) = patch.theme {
                 guard.preferences.theme = theme;
+            }
+            if let Some(ref skin) = validated_skin {
+                skin.clone_into(&mut guard.preferences.skin);
             }
             if let Some(ref shortcut) = patch.wake_shortcut
                 && !shortcut.trim().is_empty()
@@ -1199,4 +1206,19 @@ fn parse_extension_id(raw: &str) -> Result<ExtensionId> {
     let trimmed = raw.trim();
     ExtensionId::new(trimmed)
         .map_err(|err| HomieError::InvalidArgument(format!("invalid extension_id '{raw}': {err}")))
+}
+
+fn validate_skin_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return Err(HomieError::InvalidArgument(format!(
+            "invalid skin id '{raw}' (expected 1..=32 [a-z0-9-])"
+        )));
+    }
+    Ok(trimmed)
 }

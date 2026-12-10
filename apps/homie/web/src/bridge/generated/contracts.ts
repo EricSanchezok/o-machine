@@ -599,9 +599,13 @@ export type ThemeMode = "system" | "light" | "dark";
 
 export type WindowPreferences = { 
 /**
- * Active UI theme mode.
+ * Active UI light/dark mode.
  */
 theme: ThemeMode, 
+/**
+ * Active extensible visual skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
+ */
+skin: string, 
 /**
  * Global wake hotkey accelerator (e.g. `Alt+Space`).
  */
@@ -631,9 +635,13 @@ dataDir: string, };
 
 export type SettingsPatchInput = { 
 /**
- * Optional updated theme mode.
+ * Optional updated light/dark mode.
  */
 theme: ThemeMode | null, 
+/**
+ * Optional updated extensible visual skin identifier (`[a-z0-9-]`, 1–32 chars).
+ */
+skin: string | null, 
 /**
  * Optional updated global wake shortcut.
  */

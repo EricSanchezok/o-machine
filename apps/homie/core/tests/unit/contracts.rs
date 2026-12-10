@@ -112,12 +112,20 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
 
     let updated = runtime.patch_settings(&SettingsPatchInput {
         theme: Some(ThemeMode::Dark),
+        skin: Some("glass".to_owned()),
         dnd: Some(true),
         ..SettingsPatchInput::default()
     })?;
     assert_eq!(updated.preferences.theme, ThemeMode::Dark);
+    assert_eq!(updated.preferences.skin, "glass");
     assert!(updated.preferences.dnd);
     assert!(runtime.avatar_snapshot().dnd);
+
+    let bad_skin = runtime.patch_settings(&SettingsPatchInput {
+        skin: Some("../invalid".to_owned()),
+        ..SettingsPatchInput::default()
+    });
+    assert!(matches!(bad_skin, Err(HomieError::InvalidArgument(_))));
 
     // Reloading a fresh runtime from the same directory preserves persisted settings.
     let reloaded = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
@@ -125,6 +133,7 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
         reloaded.settings_snapshot().preferences.theme,
         ThemeMode::Dark
     );
+    assert_eq!(reloaded.settings_snapshot().preferences.skin, "glass");
     assert!(reloaded.settings_snapshot().preferences.dnd);
 
     let send_err = runtime

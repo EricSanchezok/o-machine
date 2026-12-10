@@ -2,12 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Desktop preferences and semantic theme contracts persisted in `settings.toml`.
+//! Desktop preferences, extensible theme skin, and semantic appearance contracts persisted in
+//! `settings.toml`.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Supported semantic theme modes bound to `web/src/design/tokens.css`.
+/// Default built-in visual skin identifier (`ivory` = Warm Ivory).
+pub const DEFAULT_THEME_SKIN: &str = "ivory";
+
+fn default_theme_skin() -> String {
+    DEFAULT_THEME_SKIN.to_owned()
+}
+
+/// Supported semantic light/dark theme modes bound to `web/src/design/tokens.css`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -24,8 +32,11 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowPreferences {
-    /// Active UI theme mode.
+    /// Active UI light/dark mode.
     pub theme: ThemeMode,
+    /// Active extensible visual skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
+    #[serde(default = "default_theme_skin")]
+    pub skin: String,
     /// Global wake hotkey accelerator (e.g. `Alt+Space`).
     pub wake_shortcut: String,
     /// Keep the `pet` floating stage visible above other windows.
@@ -40,6 +51,7 @@ impl Default for WindowPreferences {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            skin: default_theme_skin(),
             wake_shortcut: "Alt+Space".to_owned(),
             pet_always_on_top: true,
             dnd: false,
@@ -48,7 +60,7 @@ impl Default for WindowPreferences {
     }
 }
 
-/// Settings snapshot pushed to `SettingsView`.
+/// Settings snapshot pushed to `SettingsView` and both desktop windows.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
@@ -62,8 +74,10 @@ pub struct SettingsSnapshot {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatchInput {
-    /// Optional updated theme mode.
+    /// Optional updated light/dark mode.
     pub theme: Option<ThemeMode>,
+    /// Optional updated extensible visual skin identifier (`[a-z0-9-]`, 1–32 chars).
+    pub skin: Option<String>,
     /// Optional updated global wake shortcut.
     pub wake_shortcut: Option<String>,
     /// Optional updated always-on-top toggle.

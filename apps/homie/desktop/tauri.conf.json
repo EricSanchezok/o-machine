@@ -30,12 +30,14 @@
         "label": "panel",
         "title": "Homie",
         "url": "index.html",
-        "width": 440,
-        "height": 620,
+        "width": 500,
+        "height": 640,
         "minWidth": 380,
-        "minHeight": 480,
+        "minHeight": 500,
         "resizable": true,
         "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
         "transparent": true,
         "visible": true
       }
