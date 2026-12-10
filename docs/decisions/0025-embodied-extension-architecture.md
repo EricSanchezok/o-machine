@@ -112,3 +112,4 @@ Chosen option: **Option 1** — implement `extensions/embodied` (`om-ext-embodie
   - Google DeepMind, *Gemini Robotics 1.5* (2025, embodied reasoning + action model separation): https://deepmind.google/discover/blog/gemini-robotics-15-brings-ai-agents-into-the-physical-world/
   - AllenAI / NVIDIA, *NitroGen: An Open Foundation Model for Generalist Gaming Agents* (`arXiv:2512.23674`): https://arxiv.org/abs/2512.23674
   - Microsoft Research, *MANGO / GameDojo* & *DJev / NanoJev* single-forward parallel option evaluation architecture (`POST /api/evaluate`)
+  - TypeSafe AI *SystemOne* (`POST https://api.typesafe.ai/v1/systemone`, `jev-latest`, `TypeSafe-Danger-Zone-Images` header) & OpenRouter *Decisions Alpha* (`POST https://openrouter.ai/api/alpha/decisions`): https://openrouter.ai/docs/overview/models

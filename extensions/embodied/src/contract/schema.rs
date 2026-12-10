@@ -212,7 +212,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "api_key": { "type": "string", "description": "Write-only API key stored encrypted in EmbodiedVault (never echoed)." },
                     "clear_api_key": { "type": "boolean", "default": false, "description": "Delete any stored API key from EmbodiedVault." },
                     "auth_header_name": { "type": "string", "description": "Optional custom auth header name (defaults to Authorization: Bearer)." },
-                    "extra": { "type": "object", "description": "Optional non-secret driver options (e.g. deep-merged into open_ai_chat request body protecting model/messages/stream, or djev_evaluate 'dialect')." },
+                    "extra": { "type": "object", "description": "Optional non-secret driver options (e.g. deep-merged into open_ai_chat request body protecting model/messages/stream, or djev_evaluate 'dialect': 'typesafe_systemone' | 'openrouter_decisions' | 'local_evaluate')." },
                     "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to bind this Cerebellum as global default for." }
                 },
                 "additionalProperties": false

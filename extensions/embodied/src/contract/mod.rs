@@ -1771,6 +1771,13 @@ pub fn default_modes_for_protocol(protocol: CerebellumProtocol) -> Vec<ActionMod
     }
 }
 
+/// Canonical `extra.dialect` values supported by `CerebellumProtocol::DjevEvaluate`.
+pub const DJEV_DIALECT_TYPESAFE_SYSTEMONE: &str = "typesafe_systemone";
+/// Canonical `extra.dialect` value for `OpenRouter` Decisions (`/api/alpha/decisions`).
+pub const DJEV_DIALECT_OPENROUTER_DECISIONS: &str = "openrouter_decisions";
+/// Canonical `extra.dialect` value for self-hosted `DJev-serve` / `NanoJev` (`/api/evaluate`).
+pub const DJEV_DIALECT_LOCAL_EVALUATE: &str = "local_evaluate";
+
 /// Validates that `spec` satisfies protocol and transport invariants.
 pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
     validate_identifier(&spec.id, "cerebellum")?;
@@ -1794,6 +1801,28 @@ pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
             "cerebellum '{}' with protocol open_ai_chat requires non-empty 'model'",
             spec.id
         )));
+    }
+    if spec.protocol == CerebellumProtocol::DjevEvaluate
+        && let Some(raw_dialect) = spec.extra.get("dialect")
+    {
+        let Some(dialect_str) = raw_dialect.as_str() else {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "cerebellum '{}' extra.dialect must be a string ('{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
+                spec.id
+            )));
+        };
+        let normalized = dialect_str.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            DJEV_DIALECT_TYPESAFE_SYSTEMONE
+                | DJEV_DIALECT_OPENROUTER_DECISIONS
+                | DJEV_DIALECT_LOCAL_EVALUATE
+        ) {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "cerebellum '{}' has invalid extra.dialect '{dialect_str}' (expected '{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
+                spec.id
+            )));
+        }
     }
     if let Some(timeout_ms) = spec.timeout_ms
         && !(50..=60_000).contains(&timeout_ms)

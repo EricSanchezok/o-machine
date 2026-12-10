@@ -311,6 +311,67 @@ fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
         }))
         .is_err()
     );
+
+    // Regression: `djev_evaluate` `extra.dialect` enforces canonical enum values fail-closed.
+    for valid_dialect in [
+        "typesafe_systemone",
+        "openrouter_decisions",
+        "local_evaluate",
+    ] {
+        let mut extra = serde_json::Map::new();
+        extra.insert("dialect".to_owned(), json!(valid_dialect));
+        let spec = om_ext_embodied::CerebellumSpec {
+            id: "jev_test".to_owned(),
+            display_name: None,
+            protocol: CerebellumProtocol::DjevEvaluate,
+            endpoint: "https://api.typesafe.ai/v1".to_owned(),
+            model: None,
+            supported_action_modes: vec![om_ext_embodied::ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            observation_space_id: None,
+            stateful_session: false,
+            timeout_ms: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            auth_secret_ref: None,
+            auth_header_name: None,
+            extra,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        om_ext_embodied::validate_cerebellum_spec(&spec)?;
+    }
+    for invalid_dialect in [json!("type_safe"), json!("typesafe"), json!(42)] {
+        let mut extra = serde_json::Map::new();
+        extra.insert("dialect".to_owned(), invalid_dialect);
+        let spec = om_ext_embodied::CerebellumSpec {
+            id: "jev_bad".to_owned(),
+            display_name: None,
+            protocol: CerebellumProtocol::DjevEvaluate,
+            endpoint: "https://api.typesafe.ai".to_owned(),
+            model: None,
+            supported_action_modes: vec![om_ext_embodied::ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            observation_space_id: None,
+            stateful_session: false,
+            timeout_ms: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            auth_secret_ref: None,
+            auth_header_name: None,
+            extra,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert!(
+            om_ext_embodied::validate_cerebellum_spec(&spec).is_err(),
+            "expected invalid extra.dialect to be rejected fail-closed"
+        );
+    }
     Ok(())
 }
 

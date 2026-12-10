@@ -9,6 +9,9 @@
 //!
 //! All questions are constructed purely from Body-declared `options`, `decision_axes[]`, and
 //! `escalation_codes[]` with zero hardcoded domain priors.
+// Source: TypeSafe AI SystemOne API (`POST /v1/systemone`, `TypeSafe-Danger-Zone-Images` header) — https://api.typesafe.ai/v1/systemone
+// Source: OpenRouter Decisions Alpha API (`POST /api/alpha/decisions`, `choices` envelope) — https://openrouter.ai/api/alpha/decisions
+// Derived: wire dialect payload formatting (`state`, `questions.<name>.criteria`) and response parsing.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -25,7 +28,8 @@ use crate::cerebellum::driver::{
 use crate::contract::{
     ActionMode, CerebellumConfidence, CerebellumDecision, CerebellumEscalation, CerebellumProtocol,
     CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse, CerebellumTestReport,
-    EmbodiedError, EscalationUrgency, Result,
+    DJEV_DIALECT_LOCAL_EVALUATE, DJEV_DIALECT_OPENROUTER_DECISIONS,
+    DJEV_DIALECT_TYPESAFE_SYSTEMONE, EmbodiedError, EscalationUrgency, Result,
 };
 
 const QUESTION_ACTION: &str = "action";
@@ -45,57 +49,77 @@ enum DjevDialect {
 }
 
 impl DjevDialect {
-    fn detect(spec: &CerebellumSpec) -> Self {
-        if let Some(explicit) = spec.extra.get("dialect").and_then(Value::as_str) {
-            match explicit.trim().to_ascii_lowercase().as_str() {
-                "typesafe_systemone" | "systemone" | "typesafe" => return Self::TypeSafeSystemOne,
-                "openrouter_decisions" | "openrouter" | "decisions" => {
-                    return Self::OpenRouterDecisions;
-                }
-                "local_evaluate" | "djev_evaluate" | "local" => return Self::LocalEvaluate,
-                _ => {}
+    fn detect(spec: &CerebellumSpec) -> Result<Self> {
+        if let Some(raw_dialect) = spec.extra.get("dialect") {
+            let Some(explicit) = raw_dialect.as_str() else {
+                return Err(EmbodiedError::InvalidArgument(format!(
+                    "cerebellum '{}' extra.dialect must be a string ('{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
+                    spec.id
+                )));
+            };
+            return match explicit.trim().to_ascii_lowercase().as_str() {
+                DJEV_DIALECT_TYPESAFE_SYSTEMONE => Ok(Self::TypeSafeSystemOne),
+                DJEV_DIALECT_OPENROUTER_DECISIONS => Ok(Self::OpenRouterDecisions),
+                DJEV_DIALECT_LOCAL_EVALUATE => Ok(Self::LocalEvaluate),
+                other => Err(EmbodiedError::InvalidArgument(format!(
+                    "cerebellum '{}' has invalid extra.dialect '{other}' (expected '{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
+                    spec.id
+                ))),
+            };
+        }
+        if let Ok(parsed) = url::Url::parse(spec.endpoint.trim()) {
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+            if host == "typesafe.ai"
+                || host.ends_with(".typesafe.ai")
+                || path.ends_with("/v1/systemone")
+                || path.ends_with("/systemone")
+            {
+                return Ok(Self::TypeSafeSystemOne);
+            }
+            if host == "openrouter.ai"
+                || host.ends_with(".openrouter.ai")
+                || path.ends_with("/api/alpha/decisions")
+                || path.ends_with("/decisions")
+            {
+                return Ok(Self::OpenRouterDecisions);
             }
         }
-        let lower = spec
-            .endpoint
-            .trim()
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        if lower.contains("typesafe.ai")
-            || lower.ends_with("/v1/systemone")
-            || lower.ends_with("/systemone")
-        {
-            Self::TypeSafeSystemOne
-        } else if lower.contains("openrouter.ai")
-            || lower.ends_with("/api/alpha/decisions")
-            || lower.ends_with("/decisions")
-        {
-            Self::OpenRouterDecisions
-        } else {
-            Self::LocalEvaluate
-        }
+        Ok(Self::LocalEvaluate)
     }
 
     fn target_url(self, endpoint: &str) -> String {
         let trimmed = endpoint.trim().trim_end_matches('/');
+        let lower_path = url::Url::parse(trimmed)
+            .ok()
+            .map(|u| u.path().trim_end_matches('/').to_ascii_lowercase())
+            .unwrap_or_default();
         match self {
             Self::TypeSafeSystemOne => {
-                if trimmed.ends_with("/v1/systemone") || trimmed.ends_with("/systemone") {
+                if lower_path.ends_with("/v1/systemone") || lower_path.ends_with("/systemone") {
                     trimmed.to_owned()
+                } else if lower_path.ends_with("/v1") {
+                    format!("{trimmed}/systemone")
                 } else {
                     format!("{trimmed}/v1/systemone")
                 }
             }
             Self::OpenRouterDecisions => {
-                if trimmed.ends_with("/decisions") {
+                if lower_path.ends_with("/decisions") {
                     trimmed.to_owned()
+                } else if lower_path.ends_with("/api/alpha") {
+                    format!("{trimmed}/decisions")
+                } else if lower_path.ends_with("/api") {
+                    format!("{trimmed}/alpha/decisions")
                 } else {
                     format!("{trimmed}/api/alpha/decisions")
                 }
             }
             Self::LocalEvaluate => {
-                if trimmed.ends_with("/api/evaluate") || trimmed.ends_with("/evaluate") {
+                if lower_path.ends_with("/api/evaluate") || lower_path.ends_with("/evaluate") {
                     trimmed.to_owned()
+                } else if lower_path.ends_with("/api") {
+                    format!("{trimmed}/evaluate")
                 } else {
                     format!("{trimmed}/api/evaluate")
                 }
@@ -359,7 +383,7 @@ impl CerebellumDriver for DjevDriver {
         }
 
         let started = Instant::now();
-        let dialect = DjevDialect::detect(spec);
+        let dialect = DjevDialect::detect(spec)?;
         let url = dialect.target_url(&spec.endpoint);
         let (prefix, suffix, questions) = build_prompt_sections(req);
         let (payload, needs_typesafe_images_hdr) =

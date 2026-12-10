@@ -36,11 +36,11 @@ use crate::body::{BodyConnectionHandle, BodyRegistry, ToolProgressSender};
 use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame, BodySenseRpcResponse, BodySpec,
-    BodyStopCommand, BodyStopMode, CerebellumConfidence, CerebellumEscalation,
-    CerebellumMediaFrame, CerebellumStepRequest, CerebellumStepResponse, DEFAULT_EMBODIED_GROUP,
-    Directive, EMBODIED_CONTROL_NAMESPACE, EmbodiedEmergencySource, EmbodiedError,
-    EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
+    ActionMode, BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame,
+    BodySenseRpcResponse, BodySpec, BodyStopCommand, BodyStopMode, CerebellumConfidence,
+    CerebellumEscalation, CerebellumMediaFrame, CerebellumStepRequest, CerebellumStepResponse,
+    DEFAULT_EMBODIED_GROUP, Directive, EMBODIED_CONTROL_NAMESPACE, EmbodiedEmergencySource,
+    EmbodiedError, EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
     EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal, EmbodiedSessionEscalatedSignal,
     EscalationUrgency, HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES,
     Result, SIGNAL_SUFFIX_SESSION_CHANGED, SIGNAL_SUFFIX_SESSION_EMERGENCY,
@@ -1993,7 +1993,7 @@ impl SessionCoordinator {
     pub(crate) async fn prepare_control_tick(
         &self,
         body_id: &str,
-        _frame: &BodyPerceptionFrame,
+        frame: &BodyPerceptionFrame,
     ) -> Option<ControlTickContext> {
         let body_spec = self.bodies.get_spec(body_id)?;
         let handshake = self.bodies.handshake(body_id)?;
@@ -2005,35 +2005,43 @@ impl SessionCoordinator {
             .clone();
 
         let now_ms = self.now_ms();
-        let (
-            directive,
-            session_override,
-            step_sequence,
-            remote_session_id,
-            step_cancel,
-            rtc_frozen_prefix,
-        ) = {
-            let mut sessions = self
+        let (directive, session_override, remote_session_id, step_cancel, rtc_frozen_prefix) = {
+            let sessions = self
                 .sessions
-                .write()
+                .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let session = sessions.get_mut(body_id)?;
+            let session = sessions.get(body_id)?;
             if session.state != SessionState::CerebellumActive || session.safety_locked {
                 return None;
             }
             let directive = session.directive.clone()?;
-            session.step_sequence = session.step_sequence.saturating_add(1);
-            session.total_steps = session.total_steps.saturating_add(1);
             let rtc_prefix = session.compute_rtc_frozen_prefix(now_ms);
             (
                 directive,
                 session.session_cerebellum_override.clone(),
-                session.step_sequence,
                 session.remote_session_id.clone(),
                 session.active_step_cancel.clone(),
                 rtc_prefix,
             )
         };
+
+        // Check Directive TTL expiration before skipping empty options or invoking remote Cerebellum.
+        if let Some(exp) = directive.expires_at_ms
+            && now_ms >= exp
+        {
+            self.handle_directive_expired(body_id, directive.directive_revision)
+                .await;
+            return None;
+        }
+
+        // Fast-path skip for DiscreteChoice-only Bodies with empty `options[]` before resolving a
+        // remote Cerebellum so offline endpoints do not falsely escalate and counters stay exact.
+        if frame.options.is_empty()
+            && handshake.supported_action_modes.as_slice() == [ActionMode::DiscreteChoice]
+        {
+            debug!(body_id = %body_id, perception_sequence = frame.sequence, "skipping discrete_choice tick with empty options[]");
+            return None;
+        }
 
         let resolved = match self.cerebellums.resolve_for_session(
             &body_spec,
@@ -2051,19 +2059,31 @@ impl SessionCoordinator {
             }
         };
 
-        // Track active cerebellum ID for inspection & stateful reset — bail out if a newer
-        // directive landed while resolving so a stale tick can never clobber `last_used_cerebellum_id`.
-        {
+        // Hybrid Bodies may still resolve to `DiscreteChoice` with empty `options[]`.
+        if resolved.action_mode == ActionMode::DiscreteChoice && frame.options.is_empty() {
+            debug!(body_id = %body_id, perception_sequence = frame.sequence, "skipping discrete_choice tick with empty options[]");
+            return None;
+        }
+
+        // Commit step counters and active cerebellum ID atomically — bail out if the session
+        // paused, locked, or switched directive_revision while resolving.
+        let step_sequence = {
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let s = sessions.get_mut(body_id)?;
-            if s.directive_revision != directive.directive_revision {
+            if s.state != SessionState::CerebellumActive
+                || s.safety_locked
+                || s.directive_revision != directive.directive_revision
+            {
                 return None;
             }
+            s.step_sequence = s.step_sequence.saturating_add(1);
+            s.total_steps = s.total_steps.saturating_add(1);
             s.last_used_cerebellum_id = Some(resolved.spec.id.clone());
-        }
+            s.step_sequence
+        };
 
         let hysteresis = HysteresisPolicy::resolve(
             runtime_cfg.default_switch_margin,

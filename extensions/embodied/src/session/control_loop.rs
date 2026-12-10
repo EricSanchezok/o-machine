@@ -164,29 +164,6 @@ async fn process_single_tick(
         return;
     };
 
-    // Check Directive TTL expiration before invoking remote Cerebellum.
-    let now_ms = coordinator.now_ms();
-    if let Some(exp) = ctx.directive.expires_at_ms
-        && now_ms >= exp
-    {
-        coordinator
-            .handle_directive_expired(body_id, ctx.directive.directive_revision)
-            .await;
-        return;
-    }
-
-    // When a DiscreteChoice Body reports zero physically valid options (for example, a game
-    // Body in Lobby/disconnected state or transitioning worlds), skip remote Cerebellum
-    // invocation cleanly instead of failing the step and tripping the circuit breaker.
-    if ctx.resolved.action_mode == ActionMode::DiscreteChoice && frame.options.is_empty() {
-        debug!(
-            body_id = %body_id,
-            perception_sequence = frame.sequence,
-            "skipping discrete_choice cerebellum step with empty options[]"
-        );
-        return;
-    }
-
     // Resolve frames only when Cerebellum declares `supports_vision = true`.
     let frames = if ctx.resolved.spec.supports_vision {
         coordinator.resolve_cerebellum_frames(body_id, &frame.frames)

@@ -3934,14 +3934,20 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
     let cereb_cfg = MockCerebellumConfig::default();
     let cereb_server = MockCerebellumServer::start(cereb_cfg.clone()).await?;
 
-    // 1. Register TypeSafe SystemOne dialect (`/v1/systemone`) and verify live `cerebellum.test`.
+    // 1. Register TypeSafe SystemOne dialect using `/v1` base prefix + explicit `extra.dialect`
+    //    (verifies no `/v1/v1/systemone` double-path regression) and verify live `cerebellum.test`.
+    let mut ts_extra = Map::new();
+    ts_extra.insert(
+        "dialect".to_owned(),
+        serde_json::Value::String("typesafe_systemone".to_owned()),
+    );
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "typesafe_jev".to_owned(),
             display_name: Some("TypeSafe Jev".to_owned()),
             protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: format!("{}/v1/systemone", cereb_server.base_url),
+            endpoint: format!("{}/v1", cereb_server.base_url),
             model: Some("jev-latest".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -3955,7 +3961,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             api_key: Some("apikey_mock_typesafe".to_owned()),
             clear_api_key: false,
             auth_header_name: None,
-            extra: Map::new(),
+            extra: ts_extra,
             set_default_for_mode: None,
         })
         .await?;
@@ -3966,14 +3972,20 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         .await?;
     assert!(probe.ok, "TypeSafe SystemOne probe failed: {probe:?}");
 
-    // Also verify OpenRouter Decisions dialect (`/api/alpha/decisions` returning `choices`).
+    // Also verify OpenRouter Decisions dialect using `/api/alpha` base prefix + explicit `extra.dialect`
+    // (verifies no `/api/alpha/api/alpha/decisions` double-path regression and `choices` parsing).
+    let mut or_extra = Map::new();
+    or_extra.insert(
+        "dialect".to_owned(),
+        serde_json::Value::String("openrouter_decisions".to_owned()),
+    );
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "openrouter_jev".to_owned(),
             display_name: Some("OpenRouter Decisions".to_owned()),
             protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: format!("{}/api/alpha/decisions", cereb_server.base_url),
+            endpoint: format!("{}/api/alpha", cereb_server.base_url),
             model: Some("~typesafe/jev-latest".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -3987,7 +3999,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             api_key: None,
             clear_api_key: false,
             auth_header_name: None,
-            extra: Map::new(),
+            extra: or_extra,
             set_default_for_mode: None,
         })
         .await?;
@@ -4107,6 +4119,11 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         "expected no StepFailed trace entries while options[] is empty, got {:?}",
         trace_empty.entries
     );
+    let session_lobby = harness.admin.embodied_session_inspect("mc_lobby").await?;
+    assert_eq!(
+        session_lobby.total_steps, 0,
+        "empty options[] Lobby ticks must not inflate session total_steps"
+    );
 
     // 4. Transition to Connected state with non-empty `options[]` -> TypeSafe SystemOne fires
     //    with `state` + object `questions` (`action`, `axis:pace`, `escalation`) and executes!
@@ -4118,6 +4135,11 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         })
         .await,
         "expected Body to receive execute command once options[] became non-empty"
+    );
+    let session_connected = harness.admin.embodied_session_inspect("mc_lobby").await?;
+    assert_eq!(
+        session_connected.total_steps, 1,
+        "first connected tick after Lobby skip must be recorded as total_steps == 1"
     );
 
     let captured = cereb_cfg.step_requests.lock().await;

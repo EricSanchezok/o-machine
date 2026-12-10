@@ -740,8 +740,16 @@ impl CerebellumRegistry {
     }
 
     /// Records a successful inference or live health probe. Returns `true` if a previously open
-    /// circuit breaker was closed.
+    /// circuit breaker was closed. Ignores entries removed concurrently while a probe was in flight.
     fn record_success(&self, id: &str, latency_ms: u64) -> bool {
+        let still_registered = self
+            .specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id);
+        if !still_registered {
+            return false;
+        }
         let mut health = self
             .health
             .write()
