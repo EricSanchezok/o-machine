@@ -26,6 +26,10 @@ class ActionEffectRecord:
     # True if this effect was already released under old intent before an in-batch revision arrived.
     superseded_by_revision: bool = False
 
+    # True if this effect originated from a target arrival during an execution attempt that had
+    # neither coalesced its revision nor started on a history snapshot containing its revision.
+    emitted_under_superseded_intent: bool = False
+
 
 @dataclass(frozen=True)
 class CommittedBatchRecord:
@@ -48,7 +52,7 @@ class GroundTruthWorldVerifier:
     def __init__(self) -> None:
         self._committed_slot_versions: dict[int, int] = {}
         self._released_effect_ids: set[int] = set()
-        self._released_effects_by_arrival: dict[int, set[int]] = {}
+        self._old_intent_released_effects_by_arrival: dict[int, set[int]] = {}
         self._superseded_released_effect_ids: set[int] = set()
         self._commits: list[CommittedBatchRecord] = []
         self._next_effect_id = 1
@@ -73,15 +77,16 @@ class GroundTruthWorldVerifier:
     ) -> None:
         """Record an irreversible external effect entering W_R."""
         self._released_effect_ids.add(effect.effect_id)
-        self._released_effects_by_arrival.setdefault(effect.source_arrival_id, set()).add(
-            effect.effect_id
-        )
+        if effect.emitted_under_superseded_intent or effect.superseded_by_revision or is_superseded:
+            self._old_intent_released_effects_by_arrival.setdefault(
+                effect.source_arrival_id, set()
+            ).add(effect.effect_id)
         if is_superseded or effect.superseded_by_revision:
             self._superseded_released_effect_ids.add(effect.effect_id)
 
-    def released_effect_count_for_arrival(self, arrival_id: int) -> int:
-        """Return total number of distinct effects emitted to W_R originating from `arrival_id`."""
-        return len(self._released_effects_by_arrival.get(arrival_id, ()))
+    def old_intent_released_effects_for_arrival(self, arrival_id: int) -> frozenset[int]:
+        """Return distinct released effect IDs emitted under pre-revision intent for `arrival_id`."""
+        return frozenset(self._old_intent_released_effects_by_arrival.get(arrival_id, ()))
 
     def mark_released_effects_superseded(self, effect_ids: set[int]) -> None:
         """Mark already-released eager effects as superseded by an arriving mid-flight revision."""
@@ -125,12 +130,7 @@ class GroundTruthWorldVerifier:
         # Ensure all effects in sigma_m enter W_R and advance committed slot versions.
         written_slots: set[int] = set(additional_written_slots)
         for effect in committed_effects:
-            self._released_effect_ids.add(effect.effect_id)
-            self._released_effects_by_arrival.setdefault(effect.source_arrival_id, set()).add(
-                effect.effect_id
-            )
-            if effect.superseded_by_revision:
-                self._superseded_released_effect_ids.add(effect.effect_id)
+            self.record_released_effect(effect)
             written_slots.update(effect.write_slots)
 
         for slot_id in written_slots:
@@ -170,9 +170,8 @@ class GroundTruthWorldVerifier:
         return len(self._released_effect_ids - committed_effect_ids)
 
     @property
-    def unretracted_superseded_effect_count(self) -> int:
-        """Count of released effects that were superseded by an in-flight revision before completion."""
-        return len(self._superseded_released_effect_ids)
+    def direct_superseded_effect_ids(self) -> frozenset[int]:
+        return frozenset(self._superseded_released_effect_ids)
 
     @property
     def inconsistent_commit_count(self) -> int:

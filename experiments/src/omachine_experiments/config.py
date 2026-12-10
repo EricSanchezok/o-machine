@@ -204,10 +204,15 @@ class ArrivalStreamConfig:
         default_factory=lambda: UniformDist(low=0.25, high=0.75)
     )
 
-    # Number of remaining suffix steps needed after in-place coalescing modifies an active task.
-    # Typically fewer than restarting from scratch because drafted context stays cached.
+    # Fraction of already-completed steps whose drafted context is preserved without rework
+    # when a MODIFY_IN_PLACE revision coalesces into an active trajectory (1.0 = zero rework on
+    # already-completed steps, only finish remaining steps + suffix; 0.0 = redo all completed steps).
+    coalesced_draft_reuse_ratio: float = 0.85
+
+    # Extra adaptation steps appended after in-place modification coalescing (e.g., converting
+    # buffered drafts to the updated format/policy).
     coalesced_revision_suffix_steps: DistributionSpec = field(
-        default_factory=lambda: IntegerDist(ConstantDist(2.0), min_value=1, max_value=4)
+        default_factory=lambda: IntegerDist(ConstantDist(1.0), min_value=1, max_value=3)
     )
 
     # Number of steps executed if a revision arrives separately (no coalescing) and commits on its own.
@@ -232,6 +237,7 @@ class ArrivalStreamConfig:
             ("long_task_probability", self.long_task_probability),
             ("mid_flight_revision_probability", self.mid_flight_revision_probability),
             ("full_cancellation_probability", self.full_cancellation_probability),
+            ("coalesced_draft_reuse_ratio", self.coalesced_draft_reuse_ratio),
         ):
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"arrival_stream.{name} must be in [0.0, 1.0], got {value}")
@@ -388,10 +394,14 @@ class ValidatorPredicateConfig:
     # Higher d' represents a stronger Tier 2 judge model.
     discriminability_d_prime: float = 3.2
 
-    # Fail-closed decision threshold theta in (0, 1) from Section 3.2:
+    # Fail-closed decision threshold theta in (0, 1) from Section 3.2 for commit validator D_val:
     # Tier 2 returns COMMUTE iff estimated conflict probability <= theta (confidence >= 1 - theta).
     # Smaller theta => safer (lower p_fn, higher p_fp); larger theta => faster (higher p_fn, lower p_fp).
     commutativity_threshold: float = 0.15
+
+    # Optional separate fail-closed threshold theta_arr in (0, 1) for arrival classifier D_arr
+    # under GAUSSIAN_ROC mode. When None, D_arr shares `commutativity_threshold` above.
+    arrival_commutativity_threshold: float | None = None
 
     # Prior conflict probability assumed by the Bayesian posterior score inside GAUSSIAN_ROC mode.
     roc_prior_conflict_probability: float = 0.5
@@ -418,6 +428,12 @@ class ValidatorPredicateConfig:
             raise ValueError("validator.discriminability_d_prime must be > 0.0")
         if not 0.0 < self.commutativity_threshold < 1.0:
             raise ValueError("validator.commutativity_threshold must be strictly inside (0.0, 1.0)")
+        if self.arrival_commutativity_threshold is not None and not (
+            0.0 < self.arrival_commutativity_threshold < 1.0
+        ):
+            raise ValueError(
+                "validator.arrival_commutativity_threshold must be strictly inside (0.0, 1.0)"
+            )
 
 
 # ============================================================================
@@ -519,6 +535,67 @@ class ProtocolRuntimeConfig:
 
 
 @dataclass(frozen=True)
+class RandomizedEnsembleConfig:
+    """Bounds for sampling random environment configurations (Main Comparison W4 robustness test).
+
+    When attached to `SimulationExperimentConfig.randomized_ensemble`, each Monte Carlo trial
+    first samples an entire operating environment across these parameter ranges and distribution
+    families (TruncatedNormal, heavy-tailed LogNormal, and Bimodal thinking latencies), then
+    evaluates all compared strategies on that identical sampled world.
+    """
+
+    enabled: bool = False
+    arrival_count_range: tuple[int, int] = (16, 32)
+    mean_inter_arrival_seconds_range: tuple[float, float] = (3.5, 14.0)
+    long_task_probability_range: tuple[float, float] = (0.15, 0.50)
+    long_task_mean_steps_range: tuple[float, float] = (5.0, 12.0)
+    long_task_mean_thinking_seconds_range: tuple[float, float] = (5.0, 18.0)
+    short_task_mean_thinking_seconds_range: tuple[float, float] = (1.2, 4.0)
+    pairwise_conflict_probability_range: tuple[float, float] = (0.0, 0.45)
+    implicit_dependency_probability_range: tuple[float, float] = (0.10, 0.65)
+    mid_flight_revision_probability_range: tuple[float, float] = (0.0, 0.30)
+    immediate_write_fraction_range: tuple[float, float] = (0.0, 0.40)
+    cached_prefill_discount_range: tuple[float, float] = (0.05, 0.25)
+    output_token_cost_weight_range: tuple[float, float] = (3.0, 5.0)
+    tier2_mean_latency_seconds_range: tuple[float, float] = (0.12, 0.50)
+    thinking_distribution_families: tuple[str, ...] = (
+        "truncated_normal",
+        "log_normal",
+        "bimodal",
+    )
+
+    def validate(self) -> None:
+        if (
+            self.arrival_count_range[0] < 2
+            or self.arrival_count_range[0] > self.arrival_count_range[1]
+        ):
+            raise ValueError(f"Invalid arrival_count_range: {self.arrival_count_range}")
+        for name, (low, high) in (
+            ("mean_inter_arrival_seconds_range", self.mean_inter_arrival_seconds_range),
+            ("long_task_probability_range", self.long_task_probability_range),
+            ("long_task_mean_steps_range", self.long_task_mean_steps_range),
+            ("long_task_mean_thinking_seconds_range", self.long_task_mean_thinking_seconds_range),
+            ("short_task_mean_thinking_seconds_range", self.short_task_mean_thinking_seconds_range),
+            ("pairwise_conflict_probability_range", self.pairwise_conflict_probability_range),
+            ("implicit_dependency_probability_range", self.implicit_dependency_probability_range),
+            ("mid_flight_revision_probability_range", self.mid_flight_revision_probability_range),
+            ("immediate_write_fraction_range", self.immediate_write_fraction_range),
+            ("cached_prefill_discount_range", self.cached_prefill_discount_range),
+            ("output_token_cost_weight_range", self.output_token_cost_weight_range),
+            ("tier2_mean_latency_seconds_range", self.tier2_mean_latency_seconds_range),
+        ):
+            if low > high:
+                raise ValueError(
+                    f"randomized_ensemble.{name} requires low <= high, got {(low, high)}"
+                )
+        valid_families = {"truncated_normal", "log_normal", "bimodal"}
+        if not self.thinking_distribution_families or not set(
+            self.thinking_distribution_families
+        ).issubset(valid_families):
+            raise ValueError(f"thinking_distribution_families must be subset of {valid_families}")
+
+
+@dataclass(frozen=True)
 class ParameterSweepAxis:
     """Defines a 1D parameter sweep over any dot-separated field in SimulationExperimentConfig.
 
@@ -602,6 +679,9 @@ class SimulationExperimentConfig:
     # Optional 1D parameter sweep axis.
     sweep_axis: ParameterSweepAxis | None = None
 
+    # Optional multi-distribution randomized hyperparameter ensemble (Main Comparison W4).
+    randomized_ensemble: RandomizedEnsembleConfig | None = None
+
     def validate(self) -> None:
         if self.num_monte_carlo_trials < 1:
             raise ValueError("num_monte_carlo_trials must be >= 1")
@@ -614,6 +694,8 @@ class SimulationExperimentConfig:
         self.prefix_cache_cost.validate()
         self.validator.validate()
         self.protocol.validate()
+        if self.randomized_ensemble is not None:
+            self.randomized_ensemble.validate()
 
     def with_strategy(self, strategy: ConcurrencyStrategy) -> SimulationExperimentConfig:
         """Return a copy targeting a specific ConcurrencyStrategy while preserving overrides."""
@@ -668,6 +750,10 @@ class SimulationExperimentConfig:
             if sweep_raw is not None
             else None
         )
+        ensemble_raw = raw.get("randomized_ensemble")
+        randomized_ensemble = (
+            _deserialize_randomized_ensemble(ensemble_raw) if ensemble_raw is not None else None
+        )
         cfg = cls(
             experiment_name=str(raw.get("experiment_name", "custom_simulation")),
             description=str(raw.get("description", "")),
@@ -686,6 +772,7 @@ class SimulationExperimentConfig:
             validator=_deserialize_validator(raw.get("validator", {})),
             protocol=_deserialize_protocol(raw.get("protocol", {})),
             sweep_axis=sweep_axis,
+            randomized_ensemble=randomized_ensemble,
         )
         cfg.validate()
         return cfg
@@ -780,6 +867,9 @@ def _deserialize_arrival_stream(raw: dict[str, Any]) -> ArrivalStreamConfig:
         revision_arrival_progress_ratio=_maybe_dist(
             raw.get("revision_arrival_progress_ratio"), defaults.revision_arrival_progress_ratio
         ),
+        coalesced_draft_reuse_ratio=float(
+            raw.get("coalesced_draft_reuse_ratio", defaults.coalesced_draft_reuse_ratio)
+        ),
         coalesced_revision_suffix_steps=_maybe_dist(
             raw.get("coalesced_revision_suffix_steps"), defaults.coalesced_revision_suffix_steps
         ),
@@ -869,6 +959,7 @@ def _deserialize_validator(raw: dict[str, Any]) -> ValidatorPredicateConfig:
     defaults = ValidatorPredicateConfig()
     arr_fn = raw.get("arrival_false_negative_rate", defaults.arrival_false_negative_rate)
     arr_fp = raw.get("arrival_false_positive_rate", defaults.arrival_false_positive_rate)
+    arr_theta = raw.get("arrival_commutativity_threshold", defaults.arrival_commutativity_threshold)
     return ValidatorPredicateConfig(
         tier1_latency_seconds=float(
             raw.get("tier1_latency_seconds", defaults.tier1_latency_seconds)
@@ -889,6 +980,7 @@ def _deserialize_validator(raw: dict[str, Any]) -> ValidatorPredicateConfig:
         commutativity_threshold=float(
             raw.get("commutativity_threshold", defaults.commutativity_threshold)
         ),
+        arrival_commutativity_threshold=None if arr_theta is None else float(arr_theta),
         roc_prior_conflict_probability=float(
             raw.get("roc_prior_conflict_probability", defaults.roc_prior_conflict_probability)
         ),
@@ -916,4 +1008,74 @@ def _deserialize_protocol(raw: dict[str, Any]) -> ProtocolRuntimeConfig:
             defaults.override_enable_early_immediate_barrier,
         ),
         max_simulation_events=int(raw.get("max_simulation_events", defaults.max_simulation_events)),
+    )
+
+
+def _pair_floats(values: Any) -> tuple[float, float]:
+    return (float(values[0]), float(values[1]))
+
+
+def _deserialize_randomized_ensemble(raw: dict[str, Any]) -> RandomizedEnsembleConfig:
+    defaults = RandomizedEnsembleConfig()
+    arr_range = raw.get("arrival_count_range", defaults.arrival_count_range)
+    return RandomizedEnsembleConfig(
+        enabled=bool(raw.get("enabled", defaults.enabled)),
+        arrival_count_range=(int(arr_range[0]), int(arr_range[1])),
+        mean_inter_arrival_seconds_range=_pair_floats(
+            raw.get("mean_inter_arrival_seconds_range", defaults.mean_inter_arrival_seconds_range)
+        ),
+        long_task_probability_range=_pair_floats(
+            raw.get("long_task_probability_range", defaults.long_task_probability_range)
+        ),
+        long_task_mean_steps_range=_pair_floats(
+            raw.get("long_task_mean_steps_range", defaults.long_task_mean_steps_range)
+        ),
+        long_task_mean_thinking_seconds_range=_pair_floats(
+            raw.get(
+                "long_task_mean_thinking_seconds_range",
+                defaults.long_task_mean_thinking_seconds_range,
+            )
+        ),
+        short_task_mean_thinking_seconds_range=_pair_floats(
+            raw.get(
+                "short_task_mean_thinking_seconds_range",
+                defaults.short_task_mean_thinking_seconds_range,
+            )
+        ),
+        pairwise_conflict_probability_range=_pair_floats(
+            raw.get(
+                "pairwise_conflict_probability_range",
+                defaults.pairwise_conflict_probability_range,
+            )
+        ),
+        implicit_dependency_probability_range=_pair_floats(
+            raw.get(
+                "implicit_dependency_probability_range",
+                defaults.implicit_dependency_probability_range,
+            )
+        ),
+        mid_flight_revision_probability_range=_pair_floats(
+            raw.get(
+                "mid_flight_revision_probability_range",
+                defaults.mid_flight_revision_probability_range,
+            )
+        ),
+        immediate_write_fraction_range=_pair_floats(
+            raw.get("immediate_write_fraction_range", defaults.immediate_write_fraction_range)
+        ),
+        cached_prefill_discount_range=_pair_floats(
+            raw.get("cached_prefill_discount_range", defaults.cached_prefill_discount_range)
+        ),
+        output_token_cost_weight_range=_pair_floats(
+            raw.get("output_token_cost_weight_range", defaults.output_token_cost_weight_range)
+        ),
+        tier2_mean_latency_seconds_range=_pair_floats(
+            raw.get("tier2_mean_latency_seconds_range", defaults.tier2_mean_latency_seconds_range)
+        ),
+        thinking_distribution_families=tuple(
+            str(x)
+            for x in raw.get(
+                "thinking_distribution_families", defaults.thinking_distribution_families
+            )
+        ),
     )

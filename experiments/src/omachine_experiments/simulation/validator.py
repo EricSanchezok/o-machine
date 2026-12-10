@@ -283,5 +283,10 @@ class TwoTierValidator:
             exp_term = math.exp(log_posterior_odds)
             posterior_conflict = exp_term / (1.0 + exp_term)
 
-        # Fail-closed rule: return COMMUTE (False) only if P(conflict | score) <= theta.
-        return posterior_conflict > self._config.commutativity_threshold
+        # Fail-closed rule: return COMMUTE (False) only if P(conflict | score) <= active_theta.
+        active_theta = (
+            self._config.arrival_commutativity_threshold
+            if is_arrival_check and self._config.arrival_commutativity_threshold is not None
+            else self._config.commutativity_threshold
+        )
+        return posterior_conflict > active_theta

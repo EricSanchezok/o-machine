@@ -1,8 +1,8 @@
 """Batch CRN experiment runner and CLI entrypoint (`om-sim`).
 
-Executes single presets, custom YAML configs, or all paper regimes with deterministic
-Common Random Numbers, writing self-contained config snapshots, raw episode JSONL, and
-aggregated summary CSV files into `experiments/results/`.
+Executes single presets, custom YAML configs, randomized parameter ensembles, or all paper
+suites with deterministic Common Random Numbers, writing config snapshots, raw episode JSONL,
+and aggregated summary CSV files into `experiments/results/`.
 """
 
 from __future__ import annotations
@@ -16,8 +16,19 @@ from typing import Any
 
 import numpy as np
 
-from omachine_experiments.config import SimulationExperimentConfig
-from omachine_experiments.distributions import DistributionSpec
+from omachine_experiments.config import (
+    ImmediateStepPlacement,
+    RandomizedEnsembleConfig,
+    SimulationExperimentConfig,
+)
+from omachine_experiments.distributions import (
+    BimodalDist,
+    DistributionSpec,
+    ExponentialDist,
+    IntegerDist,
+    LogNormalDist,
+    TruncatedNormalDist,
+)
 from omachine_experiments.metrics import (
     AggregatedStrategyReport,
     EpisodeMetrics,
@@ -40,6 +51,121 @@ def _format_sweep_value_label(value: Any) -> Any:
     return value
 
 
+def _build_thinking_distribution(
+    family: str, mean_seconds: float, max_seconds: float
+) -> DistributionSpec:
+    """Construct a thinking-duration distribution of the requested family around `mean_seconds`."""
+    if family == "log_normal":
+        # Heavy-tailed right-skewed thinking latency (median below mean, long upper tail).
+        return LogNormalDist(
+            median=max(0.4, 0.80 * mean_seconds),
+            sigma=0.55,
+            low=0.3,
+            high=max_seconds,
+        )
+    if family == "bimodal":
+        # Fast conversational response (75%) mixed with deep reasoning spikes (25%).
+        fast = TruncatedNormalDist(
+            mean=max(0.4, 0.55 * mean_seconds),
+            std=0.20 * mean_seconds,
+            low=0.3,
+            high=max_seconds,
+        )
+        deep = TruncatedNormalDist(
+            mean=min(max_seconds * 0.9, 2.35 * mean_seconds),
+            std=0.45 * mean_seconds,
+            low=0.5,
+            high=max_seconds,
+        )
+        return BimodalDist(primary=fast, secondary=deep, secondary_probability=0.25)
+
+    # Default: TruncatedNormalDist
+    return TruncatedNormalDist(
+        mean=mean_seconds,
+        std=0.35 * mean_seconds,
+        low=max(0.3, 0.25 * mean_seconds),
+        high=max_seconds,
+    )
+
+
+def sample_randomized_world_config(
+    base_config: SimulationExperimentConfig,
+    ensemble: RandomizedEnsembleConfig,
+    world_seed: int,
+) -> SimulationExperimentConfig:
+    """Sample one complete operating-world configuration from `RandomizedEnsembleConfig`."""
+    rng = np.random.default_rng(world_seed)
+    family_idx = int(rng.integers(0, len(ensemble.thinking_distribution_families)))
+    family = ensemble.thinking_distribution_families[family_idx]
+
+    arrival_count = int(
+        rng.integers(ensemble.arrival_count_range[0], ensemble.arrival_count_range[1] + 1)
+    )
+    mean_iat = float(rng.uniform(*ensemble.mean_inter_arrival_seconds_range))
+    long_prob = float(rng.uniform(*ensemble.long_task_probability_range))
+    long_steps_mean = float(rng.uniform(*ensemble.long_task_mean_steps_range))
+    long_think_mean = float(rng.uniform(*ensemble.long_task_mean_thinking_seconds_range))
+    short_think_mean = float(rng.uniform(*ensemble.short_task_mean_thinking_seconds_range))
+    p_conf = float(rng.uniform(*ensemble.pairwise_conflict_probability_range))
+    implicit_prob = float(rng.uniform(*ensemble.implicit_dependency_probability_range))
+    rev_prob = float(rng.uniform(*ensemble.mid_flight_revision_probability_range))
+    p_imm = float(rng.uniform(*ensemble.immediate_write_fraction_range))
+    gamma = float(rng.uniform(*ensemble.cached_prefill_discount_range))
+    omega = float(rng.uniform(*ensemble.output_token_cost_weight_range))
+    tier2_mean_lat = float(rng.uniform(*ensemble.tier2_mean_latency_seconds_range))
+
+    sampled_cfg = replace(
+        base_config,
+        arrival_stream=replace(
+            base_config.arrival_stream,
+            arrival_count=arrival_count,
+            inter_arrival_seconds=ExponentialDist(mean=mean_iat, low=0.2, high=mean_iat * 6.0),
+            long_task_probability=long_prob,
+            mid_flight_revision_probability=rev_prob,
+        ),
+        short_task_profile=replace(
+            base_config.short_task_profile,
+            thinking_duration_seconds=_build_thinking_distribution(
+                family=family, mean_seconds=short_think_mean, max_seconds=18.0
+            ),
+        ),
+        long_task_profile=replace(
+            base_config.long_task_profile,
+            step_count=IntegerDist(
+                TruncatedNormalDist(mean=long_steps_mean, std=2.0, low=3.0, high=20.0),
+                min_value=3,
+                max_value=20,
+            ),
+            thinking_duration_seconds=_build_thinking_distribution(
+                family=family, mean_seconds=long_think_mean, max_seconds=60.0
+            ),
+            immediate_fraction_of_writes=p_imm,
+            immediate_step_placement=ImmediateStepPlacement.FINAL_STEP,
+        ),
+        state_contention=replace(
+            base_config.state_contention,
+            explicit_pairwise_conflict_probability=p_conf,
+            implicit_dependency_probability=implicit_prob,
+        ),
+        prefix_cache_cost=replace(
+            base_config.prefix_cache_cost,
+            cached_prefill_discount=gamma,
+            output_token_cost_weight=omega,
+        ),
+        validator=replace(
+            base_config.validator,
+            tier2_latency_seconds=TruncatedNormalDist(
+                mean=tier2_mean_lat,
+                std=0.25 * tier2_mean_lat,
+                low=0.04,
+                high=tier2_mean_lat * 2.5,
+            ),
+        ),
+    )
+    sampled_cfg.validate()
+    return sampled_cfg
+
+
 def run_experiment_suite(
     config: SimulationExperimentConfig,
     output_dir: Path | None = None,
@@ -47,10 +173,13 @@ def run_experiment_suite(
     """Run all Monte Carlo trials across all strategies and sweep points using CRN."""
     config.validate()
     is_ablation_suite = config.experiment_name == "component_ablations"
+    is_randomized_ensemble = (
+        config.randomized_ensemble is not None and config.randomized_ensemble.enabled
+    )
 
     sweep_values: list[Any]
     sweep_path: str | None
-    if config.sweep_axis is not None:
+    if config.sweep_axis is not None and not is_randomized_ensemble:
         sweep_path = config.sweep_axis.parameter_path
         sweep_values = list(config.sweep_axis.values)
     else:
@@ -69,24 +198,35 @@ def run_experiment_suite(
         )
         sweep_label_value = _format_sweep_value_label(raw_sweep_value)
 
-        # Spawn independent deterministic seeds per trial: (workload_seed, validator_seed).
+        # Spawn independent deterministic seeds per trial: (world_seed, workload_seed, validator_seed).
         trial_seqs = point_seed_seqs[point_index].spawn(point_config.num_monte_carlo_trials)
+        trial_configs: list[SimulationExperimentConfig] = []
         workloads = []
-        validator_seeds = []
+        validator_seeds: list[int] = []
+
         for trial_seq in trial_seqs:
-            workload_child, validator_child = trial_seq.spawn(2)
+            world_child, workload_child, validator_child = trial_seq.spawn(3)
+            world_seed = int(world_child.generate_state(1, dtype=np.uint64)[0])
             workload_seed = int(workload_child.generate_state(1, dtype=np.uint64)[0])
             validator_seed = int(validator_child.generate_state(1, dtype=np.uint64)[0])
-            workloads.append(generate_episode_workload(point_config, episode_seed=workload_seed))
+
+            trial_cfg = (
+                sample_randomized_world_config(
+                    point_config, point_config.randomized_ensemble, world_seed
+                )
+                if is_randomized_ensemble and point_config.randomized_ensemble is not None
+                else point_config
+            )
+            trial_configs.append(trial_cfg)
+            workloads.append(generate_episode_workload(trial_cfg, episode_seed=workload_seed))
             validator_seeds.append(validator_seed)
 
         if is_ablation_suite:
             variants = component_ablation_variants(point_config.protocol)
             for variant in variants:
-                variant_cfg = replace(point_config, protocol=variant.protocol)
                 variant_episodes = [
                     run_single_episode(
-                        config=variant_cfg,
+                        config=replace(trial_configs[t], protocol=variant.protocol),
                         workload=workloads[t],
                         trial_index=t,
                         validator_seed=validator_seeds[t],
@@ -106,10 +246,9 @@ def run_experiment_suite(
                 )
         else:
             for strategy in point_config.compared_strategies:
-                strategy_cfg = point_config.with_strategy(strategy)
                 strategy_episodes = [
                     run_single_episode(
-                        config=strategy_cfg,
+                        config=trial_configs[t].with_strategy(strategy),
                         workload=workloads[t],
                         trial_index=t,
                         validator_seed=validator_seeds[t],
@@ -148,10 +287,8 @@ def _persist_experiment_outputs(
     exp_dir = output_dir / config.experiment_name
     exp_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Exact YAML config snapshot for 100% reproducibility.
     config.to_yaml(exp_dir / "config_snapshot.yaml")
 
-    # 2. Aggregated summary CSV (consumed by plotting scripts and LaTeX tables).
     summary_path = exp_dir / "summary.csv"
     rows = [report.to_flat_row() for report in reports]
     if rows:
@@ -160,7 +297,6 @@ def _persist_experiment_outputs(
             writer.writeheader()
             writer.writerows(rows)
 
-    # 3. Per-episode raw JSONL for deep post-run inspection.
     episodes_path = exp_dir / "episodes.jsonl"
     with episodes_path.open("w", encoding="utf-8") as handle:
         for episode in episodes:
@@ -175,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--list-presets",
         action="store_true",
-        help="List all built-in Section 5.1 & 5.3 experiment presets and exit.",
+        help="List all built-in simulation presets and exit.",
     )
     parser.add_argument(
         "--preset",
@@ -220,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Available simulation presets:")
         for name in list_preset_names():
             cfg = build_preset_config(name, trials=10)
-            print(f"  - {name:<26} {cfg.description}")
+            print(f"  - {name:<30} {cfg.description}")
         return 0
 
     configs_to_run: list[SimulationExperimentConfig] = []
