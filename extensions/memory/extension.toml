@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/memory"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 name = "Cognitive Long-Term Memory"
 description = "Tape-native bi-temporal cognitive long-term memory with semantic-free ACL banks, multi-channel hybrid recall, and declarative hot-reloadable configuration"
 protocol = "om-ext/1"
