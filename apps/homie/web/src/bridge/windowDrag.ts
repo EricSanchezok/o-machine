@@ -2,7 +2,7 @@ import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { WindowDragOutcome } from '@/bridge/generated';
 
 const INTERACTIVE_SELECTOR =
-  'button, a, input, textarea, select, label, [role="button"], [role="switch"], [data-no-drag="true"]';
+  'button, a, input, textarea, select, label, [role="button"], [role="switch"], [role="slider"], [data-no-drag="true"]';
 
 const DRAG_ACTIVATION_PX = 5;
 const SHAKE_MIN_VX = 10;

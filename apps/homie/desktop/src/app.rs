@@ -82,6 +82,6 @@ fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
         HomieEvent::SettingsChanged(payload) => app.emit(channel, payload),
     };
     if let Err(err) = res {
-        tracing::debug!(channel, error = %err, "failed to emit runtime event to webviews");
+        tracing::warn!(channel, error = %err, "failed to emit runtime event to webviews");
     }
 }

@@ -227,7 +227,11 @@ export function BoopFaceAvatar({
   useEffect(() => {
     const el = avatarRef.current;
     if (!el) return;
-    el.setHeadRoundness(Math.max(0, Math.min(1, avatarRoundness / 100)));
+    const clamped = Math.max(0, Math.min(100, Math.round(avatarRoundness)));
+    el.setHeadRoundness(clamped);
+    // `setHeadRoundness` does not wake paused sleep frames, whereas `setView('3d')` calls
+    // `_resumeFrames()` so live roundness edits repaint immediately even while in DND sleep.
+    el.setView('3d');
   }, [avatarRoundness]);
 
   // Drive continuous semantic phases (`sleepy`, `awaiting_approval`, `fileDropHover`, `typing`,

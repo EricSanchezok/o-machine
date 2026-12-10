@@ -38,6 +38,12 @@ fn ipc_command_and_event_names_are_unique_and_prefixed() {
             name.starts_with("homie://"),
             "event {key} ({name}) must start with 'homie://'"
         );
+        // Tauri v2 `EventName` strictly rejects any character outside `[A-Za-z0-9:/_-]` (notably `.`).
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | ':' | '_')),
+            "event {key} ({name}) contains a character rejected by Tauri v2 EventName"
+        );
         assert!(
             event_names.insert(*name),
             "duplicate IPC event name '{name}'"

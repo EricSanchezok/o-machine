@@ -1,5 +1,5 @@
 import { motion } from 'motion/react';
-import { useState } from 'react';
+import { useEffect, useRef, useState, type WheelEvent } from 'react';
 import {
   CURATED_AVATAR_SKINS,
   getAvatarSkinTitle,
@@ -10,7 +10,9 @@ import {
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CheckIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { Popover, ScrollArea } from '@/design/primitives';
+import { Popover, ScrollArea, Slider } from '@/design/primitives';
+
+const ROUNDNESS_SYNC_THROTTLE_MS = 75;
 
 export interface AvatarSkinPickerProps {
   uiSkin: string;
@@ -50,7 +52,72 @@ export function AvatarSkinPicker({
 }: AvatarSkinPickerProps) {
   const [open, setOpen] = useState(false);
   const [activeSeriesId, setActiveSeriesId] = useState<string>('curated');
+  const [localRoundness, setLocalRoundness] = useState<number>(avatarRoundness);
 
+  const lastSentAtRef = useRef(0);
+  const lastSentValueRef = useRef(avatarRoundness);
+  const pendingRoundnessRef = useRef<number | null>(null);
+  const trailingTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (pendingRoundnessRef.current !== null && avatarRoundness !== pendingRoundnessRef.current) {
+      return;
+    }
+    pendingRoundnessRef.current = null;
+    lastSentValueRef.current = avatarRoundness;
+    setLocalRoundness(avatarRoundness);
+  }, [avatarRoundness]);
+
+  useEffect(() => {
+    return () => {
+      if (trailingTimerRef.current !== null) {
+        window.clearTimeout(trailingTimerRef.current);
+      }
+    };
+  }, []);
+
+  function flushRoundness(value: number) {
+    if (trailingTimerRef.current !== null) {
+      window.clearTimeout(trailingTimerRef.current);
+      trailingTimerRef.current = null;
+    }
+    if (value === lastSentValueRef.current) return;
+    lastSentAtRef.current = performance.now();
+    lastSentValueRef.current = value;
+    pendingRoundnessRef.current = value;
+    onChangeRoundness(value);
+  }
+
+  function handleRoundnessChange(next: number) {
+    setLocalRoundness(next);
+    const now = performance.now();
+    const elapsed = now - lastSentAtRef.current;
+    if (elapsed >= ROUNDNESS_SYNC_THROTTLE_MS) {
+      flushRoundness(next);
+    } else {
+      if (trailingTimerRef.current !== null) {
+        window.clearTimeout(trailingTimerRef.current);
+      }
+      trailingTimerRef.current = window.setTimeout(() => {
+        trailingTimerRef.current = null;
+        flushRoundness(next);
+      }, ROUNDNESS_SYNC_THROTTLE_MS - elapsed);
+    }
+  }
+
+  function handleRoundnessCommit(finalValue: number) {
+    setLocalRoundness(finalValue);
+    flushRoundness(finalValue);
+  }
+
+  function handleSeriesWheel(ev: WheelEvent<HTMLDivElement>) {
+    const el = ev.currentTarget;
+    if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX) && el.scrollWidth > el.clientWidth) {
+      el.scrollLeft += ev.deltaY;
+    }
+  }
+
+  const displayedRoundness = localRoundness;
   const currentTitle = getAvatarSkinTitle(avatarSkin, uiSkin);
   const activeSeries = SKIN_SERIES.find((s) => s.id === activeSeriesId);
 
@@ -60,13 +127,14 @@ export function AvatarSkinPicker({
       onOpenChange={setOpen}
       side="bottom"
       align="end"
+      initialFocus={false}
       className="w-80 space-y-3 p-3"
       trigger={
         <motion.button
           type="button"
           whileTap={{ scale: 0.95 }}
           transition={SPRING_SNAPPY}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-pill bg-floating px-3 py-1 text-xs font-medium text-primary shadow-float transition-colors hover:bg-wash-hover"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-pill bg-floating px-3 py-1 text-xs font-medium text-primary shadow-float transition-colors outline-none hover:bg-wash-hover focus:outline-none"
         >
           <SkinSwatchDot skinId={avatarSkin} uiSkin={uiSkin} />
           <span className="max-w-28 truncate">{currentTitle}</span>
@@ -75,12 +143,15 @@ export function AvatarSkinPicker({
       }
     >
       {/* Series filter strip: Curated + all 17 BoopFace Chinese material series */}
-      <div className="homie-scroll flex items-center gap-1 overflow-x-auto pb-1">
+      <div
+        onWheel={handleSeriesWheel}
+        className="homie-scroll flex items-center gap-1 overflow-x-auto py-0.5"
+      >
         <button
           type="button"
           onClick={() => setActiveSeriesId('curated')}
           className={cn(
-            'shrink-0 cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors',
+            'shrink-0 cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors outline-none focus:outline-none',
             activeSeriesId === 'curated'
               ? 'bg-accent text-accent-fg'
               : 'bg-wash text-muted hover:text-primary',
@@ -94,7 +165,7 @@ export function AvatarSkinPicker({
             type="button"
             onClick={() => setActiveSeriesId(series.id)}
             className={cn(
-              'shrink-0 cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors',
+              'shrink-0 cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors outline-none focus:outline-none',
               activeSeriesId === series.id
                 ? 'bg-accent text-accent-fg'
                 : 'bg-wash text-muted hover:text-primary',
@@ -117,7 +188,7 @@ export function AvatarSkinPicker({
                     type="button"
                     onClick={() => onChangeSkin(item.id)}
                     className={cn(
-                      'flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1.5 text-left text-2xs transition-colors',
+                      'flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1.5 text-left text-2xs transition-colors outline-none focus:outline-none',
                       selected
                         ? 'bg-accent-wash font-medium text-primary'
                         : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
@@ -139,7 +210,7 @@ export function AvatarSkinPicker({
                     title={`${code} · ${info.title}`}
                     onClick={() => onChangeSkin(code)}
                     className={cn(
-                      'flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1.5 text-left text-2xs transition-colors',
+                      'flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1.5 text-left text-2xs transition-colors outline-none focus:outline-none',
                       selected
                         ? 'bg-accent-wash font-medium text-primary'
                         : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
@@ -155,19 +226,18 @@ export function AvatarSkinPicker({
       </ScrollArea>
 
       {/* Head roundness tactile slider */}
-      <div className="flex items-center justify-between gap-3 pt-1">
-        <span className="text-2xs text-muted">圆润度</span>
-        <input
-          type="range"
-          aria-label="桌宠圆润度"
+      <div className="flex items-center justify-between gap-2 pt-1">
+        <span className="shrink-0 text-2xs text-muted select-none">圆润度</span>
+        <Slider
+          label="桌宠圆润度"
           min={0}
           max={100}
-          value={avatarRoundness}
-          onChange={(ev) => onChangeRoundness(Number(ev.target.value))}
-          className="h-1.5 flex-1 cursor-pointer accent-accent"
+          value={displayedRoundness}
+          onChange={handleRoundnessChange}
+          onCommit={handleRoundnessCommit}
         />
-        <span className="w-7 text-right font-mono text-2xs text-secondary tabular-nums">
-          {avatarRoundness}
+        <span className="w-7 shrink-0 text-right font-mono text-2xs text-secondary tabular-nums select-none">
+          {displayedRoundness}
         </span>
       </div>
     </Popover>

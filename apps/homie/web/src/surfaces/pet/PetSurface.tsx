@@ -32,11 +32,19 @@ export function PetSurface() {
 
   useEffect(() => {
     void hydrate();
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     void subscribe().then((unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
       cleanup = unlisten;
     });
-    return () => cleanup?.();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
   }, [hydrate, subscribe]);
 
   // Native 120Hz OS-cursor drag + click/hold arbitration (supports both normal and chorded mice).

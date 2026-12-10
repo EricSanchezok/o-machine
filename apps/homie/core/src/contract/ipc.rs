@@ -111,25 +111,27 @@ pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 
 // ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
+// Tauri v2 EventName permits only `[A-Za-z0-9:/_-]` (never `.`), so every
+// canonical channel uses `homie://<domain>/<fact>`.
 // ---------------------------------------------------------------------------
 /// Pushed whenever [`super::MachineSnapshot`] changes.
-pub const EVENT_MACHINE_CHANGED: &str = "homie://machine.changed";
+pub const EVENT_MACHINE_CHANGED: &str = "homie://machine/changed";
 /// Pushed whenever [`super::ChatSnapshot`] changes.
-pub const EVENT_CHAT_CHANGED: &str = "homie://chat.changed";
+pub const EVENT_CHAT_CHANGED: &str = "homie://chat/changed";
 /// Pushed when local files dropped onto Box 1 (`pet`) are staged into Box 2 (`panel`) for Drop-to-Ask.
-pub const EVENT_CHAT_ATTACHMENTS_STAGED: &str = "homie://chat.attachments_staged";
+pub const EVENT_CHAT_ATTACHMENTS_STAGED: &str = "homie://chat/attachments_staged";
 /// Pushed whenever [`super::BotsSnapshot`] changes.
-pub const EVENT_BOT_CHANGED: &str = "homie://bot.changed";
+pub const EVENT_BOT_CHANGED: &str = "homie://bot/changed";
 /// Pushed whenever [`super::ExtensionsSnapshot`] changes.
-pub const EVENT_EXTENSION_CHANGED: &str = "homie://extension.changed";
+pub const EVENT_EXTENSION_CHANGED: &str = "homie://extension/changed";
 /// Pushed live whenever any extension emits a `Signal::Custom` on `WS /v1/signal`.
-pub const EVENT_EXTENSION_SIGNAL: &str = "homie://extension.signal";
+pub const EVENT_EXTENSION_SIGNAL: &str = "homie://extension/signal";
 /// Pushed whenever [`super::LocalWorkspaceState`] changes.
-pub const EVENT_WORKSPACE_CHANGED: &str = "homie://workspace.changed";
+pub const EVENT_WORKSPACE_CHANGED: &str = "homie://workspace/changed";
 /// Pushed whenever [`super::AvatarIntent`] changes.
-pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar.changed";
+pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar/changed";
 /// Pushed whenever [`super::SettingsSnapshot`] changes.
-pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings.changed";
+pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[

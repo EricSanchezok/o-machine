@@ -44,15 +44,15 @@ export const HOMIE_COMMANDS = {
 export type HomieCommandName = (typeof HOMIE_COMMANDS)[keyof typeof HOMIE_COMMANDS];
 
 export const HOMIE_EVENTS = {
-  MACHINE_CHANGED: 'homie://machine.changed',
-  CHAT_CHANGED: 'homie://chat.changed',
-  CHAT_ATTACHMENTS_STAGED: 'homie://chat.attachments_staged',
-  BOT_CHANGED: 'homie://bot.changed',
-  EXTENSION_CHANGED: 'homie://extension.changed',
-  EXTENSION_SIGNAL: 'homie://extension.signal',
-  WORKSPACE_CHANGED: 'homie://workspace.changed',
-  AVATAR_CHANGED: 'homie://avatar.changed',
-  SETTINGS_CHANGED: 'homie://settings.changed',
+  MACHINE_CHANGED: 'homie://machine/changed',
+  CHAT_CHANGED: 'homie://chat/changed',
+  CHAT_ATTACHMENTS_STAGED: 'homie://chat/attachments_staged',
+  BOT_CHANGED: 'homie://bot/changed',
+  EXTENSION_CHANGED: 'homie://extension/changed',
+  EXTENSION_SIGNAL: 'homie://extension/signal',
+  WORKSPACE_CHANGED: 'homie://workspace/changed',
+  AVATAR_CHANGED: 'homie://avatar/changed',
+  SETTINGS_CHANGED: 'homie://settings/changed',
 } as const;
 
 export type HomieEventName = (typeof HOMIE_EVENTS)[keyof typeof HOMIE_EVENTS];

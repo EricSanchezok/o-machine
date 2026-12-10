@@ -44,11 +44,19 @@ export function PanelSurface() {
 
   useEffect(() => {
     void hydrate();
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     void subscribe().then((unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
       cleanup = unlisten;
     });
-    return () => cleanup?.();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
   }, [hydrate, subscribe]);
 
   useEffect(() => {

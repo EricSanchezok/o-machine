@@ -111,7 +111,7 @@ export function SettingsView() {
                 transition={SPRING_SNAPPY}
                 onClick={() => void applyPatch({ theme: opt.id })}
                 className={cn(
-                  'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-colors',
+                  'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
                   active
                     ? 'bg-floating text-primary shadow-float'
                     : 'text-muted hover:text-primary',
@@ -141,7 +141,7 @@ export function SettingsView() {
                 transition={SPRING_SNAPPY}
                 onClick={() => void applyPatch({ skin: entry.id })}
                 className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-colors',
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-colors outline-none focus:outline-none',
                   active
                     ? 'bg-floating text-primary shadow-float'
                     : 'bg-wash text-muted hover:text-primary',

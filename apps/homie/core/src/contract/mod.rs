@@ -85,7 +85,7 @@ pub enum HomieEvent {
 }
 
 impl HomieEvent {
-    /// Canonical IPC event channel name (`homie://<domain>.<fact>`).
+    /// Canonical IPC event channel name (`homie://<domain>/<fact>`).
     #[inline]
     pub const fn ipc_name(&self) -> &'static str {
         match self {
