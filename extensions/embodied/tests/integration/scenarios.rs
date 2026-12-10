@@ -145,6 +145,7 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
+            ..Default::default()
         })
         .await?;
     let tok = harness
@@ -454,6 +455,7 @@ async fn scenario_3_safety_unlock_kill_switch_and_realtime_floor_control() -> Te
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
     let tok = harness.admin.embodied_body_token_create("arm_safe").await?;
@@ -718,6 +720,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
     let tok = harness.admin.embodied_body_token_create("craftbot").await?;
@@ -1171,6 +1174,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
+            ..Default::default()
         })
         .await?;
     let tok = harness
@@ -1426,6 +1430,7 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
     let tok = harness.admin.embodied_body_token_create("cam_body").await?;
@@ -1588,6 +1593,7 @@ done"#
                 force_require_safety_unlock: false,
                 hysteresis_override: None,
                 max_rate_hz_override: None,
+                ..Default::default()
             })
             .await?;
 
@@ -1638,6 +1644,7 @@ async fn scenario_8_directive_schema_foreground_isolation_token_revoked_and_cli(
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
     let tok = harness
@@ -1908,6 +1915,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
+            ..Default::default()
         })
         .await?;
     let tok_a = harness
@@ -2024,6 +2032,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
+            ..Default::default()
         })
         .await?;
     let tok_b = harness.admin.embodied_body_token_create("rtc_arm").await?;
@@ -2158,6 +2167,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
 
@@ -2239,6 +2249,7 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
+            ..Default::default()
         })
         .await?;
 
@@ -2497,6 +2508,7 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(10),
+            ..Default::default()
         })
         .await?;
     let tok = harness
@@ -2952,6 +2964,7 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
             force_require_safety_unlock: true,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
     let tok = harness.admin.embodied_body_token_create("dual_arm").await?;
@@ -3297,7 +3310,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         embodied_svc.interface,
         Some(expected_embodied_iface.clone())
     );
-    assert_eq!(embodied_svc.actions.len(), 24);
+    assert_eq!(embodied_svc.actions.len(), 25);
     for act in &embodied_svc.actions {
         assert!(
             act.input_schema.is_some(),
@@ -3495,6 +3508,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(10),
+            ..Default::default()
         })
         .await?;
     let tok = harness
@@ -3556,6 +3570,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         .admin
         .embodied_body_list(&BodyListRequest {
             online: Some(true),
+            enabled: Some(true),
             state: None,
             bot_id: None,
         })
@@ -3565,6 +3580,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         .admin
         .embodied_body_list(&BodyListRequest {
             online: Some(false),
+            enabled: None,
             state: None,
             bot_id: None,
         })
@@ -3769,6 +3785,13 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             .is_err(),
         "sibling extension must be denied OperatorOnly body.patch"
     );
+    assert!(
+        sibling_client
+            .embodied_body_set_enabled("sense_arm", false)
+            .await
+            .is_err(),
+        "sibling extension must be denied OperatorOnly body.set_enabled"
+    );
 
     // Verify live `WS /v1/signal` received typed `registry.changed`, `session.changed`, and unified `session.emergency`.
     assert!(
@@ -3885,6 +3908,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: None,
+            ..Default::default()
         })
         .await?;
 
@@ -4027,6 +4051,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
+            ..Default::default()
         })
         .await?;
     let tok = harness.admin.embodied_body_token_create("mc_lobby").await?;
@@ -4174,6 +4199,272 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
 
     body.disconnect().await;
     cereb_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 15: `body.set_enabled` hot-toggle (preserving config, Reverse-WS Bearer token, and
+/// `stdio` `EmbodiedVault` secrets while immediately disconnecting/rejecting disabled Bodies) +
+/// write-only `stdio` `secret_env` injection, vault redaction, and secret rotation via `body.patch`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_15_body_set_enabled_and_stdio_secret_env() -> TestResult {
+    use om_ext_embodied::{BodyListRequest, BodyPatchRequest, BodySenseRpcRequest};
+
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    // 1. Non-stdio Body rejects `secret_env` fail-closed.
+    assert!(
+        harness
+            .admin
+            .embodied_body_upsert(&BodyUpsertRequest {
+                body_id: "rev_bad_secret".to_owned(),
+                transport: BodyTransportSpec::ReverseWs,
+                secret_env: Some(BTreeMap::from([(
+                    "TOKEN".to_owned(),
+                    "should-fail".to_owned(),
+                )])),
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        "reverse_ws body must reject secret_env fail-closed"
+    );
+
+    // 2. Reverse-WS Body: enable -> connect -> disable (drops socket, rejects reconnect with
+    //    preserved token) -> re-enable (same token reconnects cleanly).
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "toggle_rev".to_owned(),
+            display_name: Some("Toggle Reverse Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            cerebellum_disabled: true,
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("toggle_rev")
+        .await?;
+
+    let mut hs = make_handshake(
+        "toggle_rev",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.domain_tools.push(CapabilitySpec {
+        name: "ping_body".to_owned(),
+        description: "Test tool".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+    });
+    let rev_body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("toggle_rev")
+                .await
+                .is_ok_and(|b| b.online && b.dynamic_group_name.is_some())
+        })
+        .await
+    );
+
+    let disabled_summary = harness
+        .admin
+        .embodied_body_set_enabled("toggle_rev", false)
+        .await?;
+    assert!(!disabled_summary.spec.enabled);
+    assert!(!disabled_summary.online);
+    assert!(
+        disabled_summary.has_token,
+        "disable must preserve Reverse-WS token"
+    );
+    assert!(
+        disabled_summary.dynamic_group_name.is_none(),
+        "disable must immediately unmount dynamic capability group"
+    );
+
+    let disabled_list = harness
+        .admin
+        .embodied_body_list(&BodyListRequest {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(disabled_list.bodies.len(), 1);
+    assert_eq!(disabled_list.bodies[0].spec.id, "toggle_rev");
+
+    // Disabled Reverse-WS Body must reject inbound connections even with a valid preserved token.
+    rev_body.disconnect().await;
+    assert!(
+        MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone())
+            .await
+            .is_err(),
+        "disabled Reverse-WS Body must reject inbound upgrade"
+    );
+
+    // Re-enabling allows the exact same preserved Bearer token to reconnect cleanly.
+    let reenabled = harness
+        .admin
+        .embodied_body_set_enabled("toggle_rev", true)
+        .await?;
+    assert!(reenabled.spec.enabled);
+    let rev_body_2 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("toggle_rev")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+    rev_body_2.disconnect().await;
+
+    // 3. Managed `stdio` Body: encrypted `secret_env` injection + redaction + rotation + toggle.
+    #[cfg(unix)]
+    {
+        let script = format!(
+            r#"printf '{{"type":"body.handshake","protocol_version":"{BODY_PROTOCOL_VERSION}","body_id":"stdio_secret_bot","display_name":"Stdio Secret Body","supported_action_modes":["discrete_choice"],"require_safety_unlock":false,"max_rate_hz":5}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"body.sense"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{{"type":"body.sense_result","request_id":"%s","perception":{{"sequence":1,"timestamp_ms":1000,"summary_text":"tok=%s extra=%s","state":{{"has_tok":true}}}}}}\n' "$req_id" "${{BODY_SECRET_TOKEN:-unset}}" "${{EXTRA_SECRET:-unset}}"
+      ;;
+  esac
+done"#
+        );
+        let created = harness
+            .admin
+            .embodied_body_upsert(&BodyUpsertRequest {
+                body_id: "stdio_secret_bot".to_owned(),
+                display_name: Some("Stdio Secret Body".to_owned()),
+                transport: BodyTransportSpec::Stdio {
+                    command: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), script],
+                    cwd: None,
+                    env: BTreeMap::from([(
+                        "BODY_SECRET_TOKEN".to_owned(),
+                        "plain-placeholder".to_owned(),
+                    )]),
+                },
+                enabled: true,
+                secret_env: Some(BTreeMap::from([
+                    ("BODY_SECRET_TOKEN".to_owned(), "secret-v1".to_owned()),
+                    ("EXTRA_SECRET".to_owned(), "extra-v1".to_owned()),
+                ])),
+                cerebellum_disabled: true,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(
+            created.secret_env_keys,
+            vec!["BODY_SECRET_TOKEN".to_owned(), "EXTRA_SECRET".to_owned()]
+        );
+        let serialized = serde_json::to_string(&created)?;
+        assert!(!serialized.contains("secret-v1"));
+        assert!(!serialized.contains("extra-v1"));
+
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                harness
+                    .admin
+                    .embodied_body_get("stdio_secret_bot")
+                    .await
+                    .is_ok_and(|b| b.online)
+            })
+            .await
+        );
+        let sense_v1 = harness
+            .admin
+            .embodied_body_sense(&BodySenseRpcRequest {
+                body_id: "stdio_secret_bot".to_owned(),
+                include_media: false,
+                stream_ids: Vec::new(),
+            })
+            .await?;
+        assert_eq!(sense_v1.summary_text, "tok=secret-v1 extra=extra-v1");
+
+        // Rotate one key and unset the other via `body.patch` -> child restarts with updated env.
+        let patched = harness
+            .admin
+            .embodied_body_patch(&BodyPatchRequest {
+                body_id: "stdio_secret_bot".to_owned(),
+                secret_env: Some(BTreeMap::from([(
+                    "BODY_SECRET_TOKEN".to_owned(),
+                    "secret-v2".to_owned(),
+                )])),
+                unset_secret_env: vec!["EXTRA_SECRET".to_owned()],
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(
+            patched.secret_env_keys,
+            vec!["BODY_SECRET_TOKEN".to_owned()]
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                harness
+                    .admin
+                    .embodied_body_sense(&BodySenseRpcRequest {
+                        body_id: "stdio_secret_bot".to_owned(),
+                        include_media: false,
+                        stream_ids: Vec::new(),
+                    })
+                    .await
+                    .is_ok_and(|s| s.summary_text == "tok=secret-v2 extra=unset")
+            })
+            .await,
+            "stdio child must restart with rotated secret_env"
+        );
+
+        // Disable stops child process while preserving vault secret keys.
+        let disabled_stdio = harness
+            .admin
+            .embodied_body_set_enabled("stdio_secret_bot", false)
+            .await?;
+        assert!(!disabled_stdio.spec.enabled);
+        assert!(!disabled_stdio.online);
+        assert_eq!(
+            disabled_stdio.secret_env_keys,
+            vec!["BODY_SECRET_TOKEN".to_owned()]
+        );
+
+        // Re-enable respawns child automatically with preserved vault secret.
+        let reenabled_stdio = harness
+            .admin
+            .embodied_body_set_enabled("stdio_secret_bot", true)
+            .await?;
+        assert!(reenabled_stdio.spec.enabled);
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                harness
+                    .admin
+                    .embodied_body_sense(&BodySenseRpcRequest {
+                        body_id: "stdio_secret_bot".to_owned(),
+                        include_media: false,
+                        stream_ids: Vec::new(),
+                    })
+                    .await
+                    .is_ok_and(|s| s.summary_text == "tok=secret-v2 extra=unset")
+            })
+            .await,
+            "re-enabled stdio child must receive preserved secret_env"
+        );
+    }
+
     harness.shutdown().await;
     Ok(())
 }

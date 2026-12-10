@@ -85,6 +85,8 @@ pub const CONTROL_BODY_UPSERT: &str = "body.upsert";
 pub const CONTROL_BODY_PATCH: &str = "body.patch";
 /// Remove a Body registry entry (disconnects and unregisters its dynamic tools).
 pub const CONTROL_BODY_REMOVE: &str = "body.remove";
+/// Hot-enable or disable a Body without deleting its config, token, or vault secrets.
+pub const CONTROL_BODY_SET_ENABLED: &str = "body.set_enabled";
 /// Bind or clear a Body's default remote Cerebellum (`null` = Brain-only `none` mode).
 pub const CONTROL_BODY_BIND_CEREBELLUM: &str = "body.bind_cerebellum";
 /// Mint a fresh Bearer token for a Reverse-WS Body (returned once; stored hashed).
@@ -879,6 +881,10 @@ pub struct BodySpec {
     pub display_name: Option<String>,
     /// Transport configuration.
     pub transport: BodyTransportSpec,
+    /// Whether this Body is enabled (`false` stops managed connectors and rejects inbound sessions
+    /// without deleting persisted config, Reverse-WS tokens, or `stdio` vault secrets).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Optional default remote Cerebellum ID (`None` means Brain-only unless overridden or mode-default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_cerebellum_id: Option<String>,
@@ -1681,7 +1687,7 @@ pub struct ObserveToolArgs {
 // Pure Validators, Naming Helpers & Prompt-Injection Boundary
 // ---------------------------------------------------------------------------
 
-const fn default_true() -> bool {
+pub(crate) const fn default_true() -> bool {
     true
 }
 
@@ -1695,6 +1701,34 @@ const fn default_body_max_rate_hz() -> u32 {
 
 pub(crate) const fn default_body_transport() -> BodyTransportSpec {
     BodyTransportSpec::ReverseWs
+}
+
+/// Validates a POSIX environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn validate_env_key(key: &str) -> Result<()> {
+    let mut bytes = key.bytes();
+    let valid_key = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_key {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid environment variable name '{key}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates every key and value in a `stdio` environment map (POSIX key names, no NUL bytes).
+pub fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
+    for (key, val) in env {
+        validate_env_key(key)?;
+        if val.contains('\0') {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "environment variable '{key}' value cannot contain NUL bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a Body or Cerebellum identifier: `1..=64` ASCII `[a-zA-Z0-9._-]`, no leading/trailing

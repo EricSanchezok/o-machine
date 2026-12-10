@@ -11,15 +11,16 @@ use serde_json::json;
 
 use super::{
     CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK,
-    CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE,
-    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET,
-    CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE,
-    CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH,
-    CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST,
-    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, EMBODIED_CONTROL_NAMESPACE,
-    MAX_IDENTIFIER_LEN, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE,
-    SIGNAL_SUFFIX_REGISTRY_CHANGED, SIGNAL_SUFFIX_SESSION_CHANGED, SIGNAL_SUFFIX_SESSION_EMERGENCY,
-    SIGNAL_SUFFIX_SESSION_ESCALATED, SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, signal_name,
+    CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_SET_ENABLED,
+    CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT,
+    CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH,
+    CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT,
+    CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT,
+    CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    EMBODIED_CONTROL_NAMESPACE, MAX_IDENTIFIER_LEN, SIGNAL_SUFFIX_BODY_OFFLINE,
+    SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED, SIGNAL_SUFFIX_SESSION_CHANGED,
+    SIGNAL_SUFFIX_SESSION_EMERGENCY, SIGNAL_SUFFIX_SESSION_ESCALATED,
+    SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, signal_name,
 };
 
 fn empty_object_schema() -> Value {
@@ -138,6 +139,19 @@ fn safety_lock_schema() -> Value {
     })
 }
 
+fn body_list_filter_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "online": { "type": "boolean", "description": "Optional live connection filter (true = online only, false = offline only)." },
+            "enabled": { "type": "boolean", "description": "Optional persisted enabled filter (true = enabled only, false = disabled only)." },
+            "state": { "type": "string", "enum": session_state_enum(), "description": "Optional session state machine phase filter." },
+            "bot_id": { "type": "string", "minLength": 1, "description": "Optional bound specialist BotId filter." }
+        },
+        "additionalProperties": false
+    })
+}
+
 fn list_filter_schema() -> Value {
     json!({
         "type": "object",
@@ -150,7 +164,7 @@ fn list_filter_schema() -> Value {
     })
 }
 
-/// Builds the complete self-described [`ControlServiceSpec`] (24 actions, `interface = "embodied@1.0"`)
+/// Builds the complete self-described [`ControlServiceSpec`] (25 actions, `interface = "embodied@1.0"`)
 /// for the given Control Plane `namespace`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -260,7 +274,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                 CONTROL_BODY_LIST,
                 "List registered Bodies with live connectivity, handshake metadata, and session state (with optional filters)",
             )
-            .with_input_schema(list_filter_schema()),
+            .with_input_schema(body_list_filter_schema()),
             ControlActionSpec::new(
                 CONTROL_BODY_GET,
                 "Inspect one registered Body together with live handshake metadata and session snapshot",
@@ -268,7 +282,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             .with_input_schema(body_id_schema("Target Body identifier.")),
             ControlActionSpec::new(
                 CONTROL_BODY_UPSERT,
-                "Register or replace an external Body Adapter entry and transport configuration",
+                "Register or replace an external Body Adapter entry, transport configuration, and optional vault-encrypted stdio secret_env",
             )
             .with_input_schema(json!({
                 "type": "object",
@@ -277,6 +291,9 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "body_id": id_prop("Unique Body identifier."),
                     "display_name": { "type": "string", "description": "Optional human-friendly display name." },
                     "transport": transport_schema(),
+                    "enabled": { "type": "boolean", "default": true, "description": "Whether this Body is enabled (false registers without starting managed connectors or accepting inbound sessions)." },
+                    "secret_env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Write-only stdio secret environment variables stored encrypted in EmbodiedVault (never echoed; stdio transport only)." },
+                    "clear_secret_env": { "type": "boolean", "default": false, "description": "Delete all stored stdio secret environment variables for this Body from EmbodiedVault." },
                     "default_cerebellum_id": id_prop("Optional default remote Cerebellum ID."),
                     "cerebellum_disabled": { "type": "boolean", "default": false, "description": "Explicitly run this Body in Brain-only mode." },
                     "force_require_safety_unlock": { "type": "boolean", "default": false, "description": "Force SafetyLocked on attach regardless of handshake." },
@@ -287,7 +304,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             })),
             ControlActionSpec::new(
                 CONTROL_BODY_PATCH,
-                "Partially update an existing Body Adapter entry while preserving omitted fields (pass null to clear nullable fields)",
+                "Partially update an existing Body Adapter entry and optional stdio secret_env while preserving omitted fields (pass null to clear nullable fields)",
             )
             .with_input_schema(json!({
                 "type": "object",
@@ -296,6 +313,10 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "body_id": id_prop("Existing Body identifier."),
                     "display_name": nullable_string_prop("Replace or clear (null) display_name."),
                     "transport": transport_schema(),
+                    "enabled": { "type": "boolean", "description": "Hot-enable or disable this Body without deleting config or vault secrets." },
+                    "secret_env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Write-only stdio secret environment variables to upsert in EmbodiedVault while preserving untouched sibling keys (stdio transport only)." },
+                    "unset_secret_env": { "type": "array", "items": { "type": "string", "minLength": 1, "description": "Secret environment variable key to delete." }, "description": "Specific stdio secret environment variable keys to remove from EmbodiedVault." },
+                    "clear_secret_env": { "type": "boolean", "default": false, "description": "Delete all stored stdio secret environment variables for this Body from EmbodiedVault." },
                     "default_cerebellum_id": nullable_string_prop("Replace or clear (null) default Cerebellum binding."),
                     "cerebellum_disabled": { "type": "boolean", "description": "Update Brain-only mode flag." },
                     "force_require_safety_unlock": { "type": "boolean", "description": "Update safety-unlock enforcement override." },
@@ -306,9 +327,22 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             })),
             ControlActionSpec::new(
                 CONTROL_BODY_REMOVE,
-                "Remove a Body, revoke its Reverse-WS token, stop its session, and unmount its dynamic tools",
+                "Remove a Body, revoke its Reverse-WS token, delete its vault secrets, stop its session, and unmount its dynamic tools",
             )
             .with_input_schema(body_id_schema("Target Body identifier.")),
+            ControlActionSpec::new(
+                CONTROL_BODY_SET_ENABLED,
+                "Hot-enable or disable a Body without deleting its config, Reverse-WS token, or stdio vault secrets",
+            )
+            .with_input_schema(json!({
+                "type": "object",
+                "required": ["body_id", "enabled"],
+                "properties": {
+                    "body_id": id_prop("Target Body identifier."),
+                    "enabled": { "type": "boolean", "description": "Desired enabled state (true = start/accept transport; false = stop/reject and unmount dynamic tools)." }
+                },
+                "additionalProperties": false
+            })),
             ControlActionSpec::new(
                 CONTROL_BODY_BIND_CEREBELLUM,
                 "Bind a Body to a registered remote Cerebellum (pass null or 'none' for Brain-only mode)",
@@ -550,7 +584,7 @@ pub fn signal_specs(namespace: &str) -> Vec<SignalSpec> {
         attach(
             SignalSpec::new(signal_name(namespace, SIGNAL_SUFFIX_REGISTRY_CHANGED))
                 .with_description(
-                    "Emitted whenever a Cerebellum or Body registry record is created, patched, removed, bound, or has its token rotated/revoked",
+                    "Emitted whenever a Cerebellum or Body registry record is created, patched, enabled, disabled, removed, bound, or has its token rotated/revoked",
                 )
                 .with_payload_schema(json!({
                     "type": "object",
@@ -558,7 +592,7 @@ pub fn signal_specs(namespace: &str) -> Vec<SignalSpec> {
                     "properties": {
                         "entity": { "type": "string", "enum": ["cerebellum", "body"] },
                         "id": id_prop("Mutated Cerebellum or Body identifier."),
-                        "action": { "type": "string", "enum": ["upserted", "patched", "removed", "bound", "token_created", "token_revoked"] },
+                        "action": { "type": "string", "enum": ["upserted", "patched", "removed", "enabled", "disabled", "bound", "token_created", "token_revoked"] },
                         "changed_at_ms": { "type": "integer" }
                     }
                 })),

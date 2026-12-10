@@ -16,6 +16,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use crate::body::transport::ws_server::dispatch_inbound_envelope;
 use crate::body::transport::{
@@ -27,13 +28,27 @@ use crate::contract::{BodyInboundEnvelope, BodyOutboundEnvelope};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_QUEUE_CAP: usize = 128;
 
-/// Supervised local `stdio` Body process specification.
-#[derive(Debug, Clone)]
+/// Supervised local `stdio` Body process specification (redacted `Debug` for `secret_env`).
+#[derive(Clone)]
 pub(crate) struct StdioLaunchSpec {
     pub(crate) command: String,
     pub(crate) args: Vec<String>,
     pub(crate) cwd: Option<String>,
     pub(crate) env: BTreeMap<String, String>,
+    pub(crate) secret_env: BTreeMap<String, Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for StdioLaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret_keys: Vec<&str> = self.secret_env.keys().map(String::as_str).collect();
+        f.debug_struct("StdioLaunchSpec")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("secret_env_keys", &secret_keys)
+            .finish()
+    }
 }
 
 /// Supervised local `stdio` Body transport handle.
@@ -108,6 +123,9 @@ async fn run_child(
         }
         for (k, v) in &spec.env {
             cmd.env(k, v);
+        }
+        for (k, v) in &spec.secret_env {
+            cmd.env(k, v.as_str());
         }
     });
     #[cfg(unix)]

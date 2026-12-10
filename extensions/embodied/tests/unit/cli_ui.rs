@@ -13,11 +13,11 @@ mod client_ui_tests {
         SessionCommand, ui,
     };
     use om_ext_embodied::{
-        ActionMode, BodyListResponse, BodySenseRpcResponse, BodyTokenCreateResponse,
-        BodyTransportSpec, CerebellumListResponse, CerebellumProtocol, CerebellumTestReport,
-        EmbodiedConfigTestReport, EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind,
-        SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry,
-        SessionTraceResponse,
+        ActionMode, BodyListResponse, BodySenseRpcResponse, BodySpec, BodySummary,
+        BodyTokenCreateResponse, BodyTransportSpec, CerebellumListResponse, CerebellumProtocol,
+        CerebellumTestReport, EmbodiedConfigTestReport, EmbodiedSenseFrame, EmbodiedStatusReport,
+        HysteresisDecisionKind, SessionListResponse, SessionSnapshot, SessionState,
+        SessionTraceEntry, SessionTraceResponse,
     };
     use proto::control::{DoctorCheck, DoctorStatus};
     use proto::{BlobId, ReasoningEffort};
@@ -650,5 +650,168 @@ mod client_ui_tests {
             other => return Err(format!("unexpected orphan patch parse: {other:?}").into()),
         }
         Ok(())
+    }
+
+    #[test]
+    fn cli_body_enable_disable_and_secret_env_redaction() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let enable_cmd =
+            EmbodiedCli::try_parse_from(["om-embodied", "body", "enable", "minecraft"])?;
+        assert!(matches!(
+            enable_cmd.command,
+            EmbodiedCommand::Body {
+                action: BodyCommand::Enable { ref body_id }
+            } if body_id == "minecraft"
+        ));
+
+        let disable_cmd =
+            EmbodiedCli::try_parse_from(["om-embodied", "body", "disable", "minecraft"])?;
+        assert!(matches!(
+            disable_cmd.command,
+            EmbodiedCommand::Body {
+                action: BodyCommand::Disable { ref body_id }
+            } if body_id == "minecraft"
+        ));
+
+        let secret_add = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "add",
+            "minecraft",
+            "--disabled",
+            "--command",
+            "npx",
+            "--secret-env",
+            "MY_SECRET=super-secret-value-xyz",
+            "--",
+            "-y",
+            "@omachine/body-minecraft",
+        ])?;
+        match secret_add.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => {
+                assert!(args.disabled);
+                let dbg = format!("{args:?}");
+                assert!(!dbg.contains("super-secret-value-xyz"));
+                let _ = args.resolve_transport()?;
+                let secrets = args.resolve_secret_env()?.ok_or("missing secret_env")?;
+                assert_eq!(
+                    secrets.get("MY_SECRET").map(String::as_str),
+                    Some("super-secret-value-xyz")
+                );
+            }
+            other => return Err(format!("unexpected add parse: {other:?}").into()),
+        }
+
+        // Non-stdio body add with --secret-env must fail cleanly.
+        let bad_secret_add = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "add",
+            "edge_bot",
+            "--secret-env",
+            "MY_SECRET=val",
+        ])?;
+        match bad_secret_add.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => assert!(args.resolve_transport().is_err()),
+            other => return Err(format!("unexpected bad add parse: {other:?}").into()),
+        }
+
+        // Body patch allows rotating secret_env & toggling enabled without re-specifying --command.
+        let secret_patch = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "patch",
+            "minecraft",
+            "--enabled",
+            "false",
+            "--secret-env",
+            "ROTATED_KEY=new-secret-abc",
+            "--unset-secret-env",
+            "OLD_KEY",
+        ])?;
+        match secret_patch.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Patch(args),
+            } => {
+                assert_eq!(args.enabled, Some(false));
+                assert_eq!(args.unset_secret_env, vec!["OLD_KEY".to_owned()]);
+                assert!(args.resolve_transport()?.is_none());
+                let dbg = format!("{args:?}");
+                assert!(!dbg.contains("new-secret-abc"));
+                let secrets = args.resolve_secret_env()?.ok_or("missing secret_env")?;
+                assert_eq!(
+                    secrets.get("ROTATED_KEY").map(String::as_str),
+                    Some("new-secret-abc")
+                );
+            }
+            other => return Err(format!("unexpected patch parse: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_body_ui_renders_disabled_and_secret_env_keys() {
+        let summary = BodySummary {
+            spec: BodySpec {
+                id: "minecraft".to_owned(),
+                display_name: Some("Minecraft".to_owned()),
+                transport: BodyTransportSpec::Stdio {
+                    command: "npx".to_owned(),
+                    args: vec!["-y".to_owned(), "@omachine/body-minecraft".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                },
+                enabled: false,
+                default_cerebellum_id: None,
+                cerebellum_disabled: false,
+                force_require_safety_unlock: false,
+                hysteresis_override: None,
+                max_rate_hz_override: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            has_token: false,
+            secret_env_keys: vec!["API_TOKEN".to_owned(), "MC_SECRET".to_owned()],
+            online: false,
+            handshake: None,
+            dynamic_group_name: None,
+            session: SessionSnapshot {
+                body_id: "minecraft".to_owned(),
+                display_name: "Minecraft".to_owned(),
+                kind_label: None,
+                online: false,
+                state: SessionState::Detached,
+                bound_bot_id: None,
+                require_safety_unlock: false,
+                safety_locked: false,
+                active_cerebellum_id: None,
+                directive_revision: 0,
+                directive: None,
+                dynamic_group_name: None,
+                namespaced_group_name: None,
+                last_perception_sequence: 0,
+                last_perception_at_ms: None,
+                last_summary_preview: None,
+                total_steps: 0,
+                stale_dropped_steps: 0,
+                total_escalations: 0,
+                hold_reason: None,
+            },
+            grace_expires_at_ms: None,
+        };
+        let list_rendered = ui::render_body_list(
+            &BodyListResponse {
+                bodies: vec![summary.clone()],
+            },
+            ColorMode::Plain,
+        );
+        assert!(list_rendered.contains("disabled"));
+        let detail_rendered = ui::render_body_detail(&summary, ColorMode::Plain);
+        assert!(detail_rendered.contains("no (disabled)"));
+        assert!(detail_rendered.contains("API_TOKEN, MC_SECRET"));
     }
 }

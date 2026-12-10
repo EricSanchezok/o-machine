@@ -47,7 +47,7 @@ use crate::contract::{
     EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, MediaFrameRef,
     Result, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
     STATE_PREFIX_BODY, TOOL_ATTACH, body_dynamic_group_name, sanitize_untrusted_text,
-    validate_identifier, wrap_untrusted_body_telemetry,
+    validate_env_key, validate_env_map, validate_identifier, wrap_untrusted_body_telemetry,
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
@@ -242,6 +242,16 @@ impl BodyRegistry {
             .cloned()
     }
 
+    /// Returns `true` when `body_id` is registered and enabled (`spec.enabled == true`).
+    #[must_use]
+    pub(crate) fn is_enabled(&self, body_id: &str) -> bool {
+        self.specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .is_some_and(|spec| spec.enabled)
+    }
+
     /// Returns `true` when `body_id` has a live active transport connection.
     #[must_use]
     pub(crate) fn is_online(&self, body_id: &str) -> bool {
@@ -332,11 +342,19 @@ impl BodyRegistry {
             .collect()
     }
 
-    /// Upserts a validated Body registry entry into `StateStore` and reconciles any managed
-    /// `Stdio` / `ForwardWs` connector.
-    pub(crate) async fn upsert(&self, req: BodyUpsertRequest) -> Result<BodySpec> {
+    /// Upserts a validated Body registry entry into `StateStore`, updates `EmbodiedVault` `stdio`
+    /// `secret_env` (if supplied or cleared), and reconciles any managed `Stdio` / `ForwardWs`
+    /// connector. Returns `(spec, caps_changed, skills_changed)`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn upsert(&self, req: BodyUpsertRequest) -> Result<(BodySpec, bool, bool)> {
         validate_identifier(&req.body_id, "body")?;
         validate_transport_spec(&req.transport)?;
+        validate_secret_env_update(
+            &req.transport,
+            req.secret_env.as_ref(),
+            &[],
+            req.clear_secret_env,
+        )?;
 
         if let Some(ref cereb_id) = req.default_cerebellum_id {
             validate_identifier(cereb_id, "cerebellum")?;
@@ -368,6 +386,7 @@ impl BodyRegistry {
                 .display_name
                 .or_else(|| existing.as_ref().and_then(|e| e.display_name.clone())),
             transport: req.transport,
+            enabled: req.enabled,
             default_cerebellum_id,
             cerebellum_disabled: req.cerebellum_disabled,
             force_require_safety_unlock: req.force_require_safety_unlock,
@@ -376,6 +395,12 @@ impl BodyRegistry {
             created_at_ms: existing.as_ref().map_or(now_ms, |e| e.created_at_ms),
             updated_at_ms: now_ms,
         };
+
+        if !matches!(spec.transport, BodyTransportSpec::Stdio { .. }) || req.clear_secret_env {
+            let _ = self.vault.delete_body_secret_env(&spec.id)?;
+        } else if let Some(secret_env) = req.secret_env {
+            self.vault.set_body_secret_env(&spec.id, secret_env)?;
+        }
 
         let val = serde_json::to_value(&spec)
             .map_err(|err| EmbodiedError::Internal(format!("serialize BodySpec: {err}")))?;
@@ -387,7 +412,13 @@ impl BodyRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(spec.id.clone(), spec.clone());
 
-        self.reconcile_connector(&spec).await;
+        let (caps_changed, skills_changed) = if spec.enabled {
+            self.reconcile_connector(&spec).await;
+            (false, false)
+        } else {
+            self.disconnect_and_unmount(&spec.id, "body disabled by operator")
+                .await
+        };
         emit_typed_signal(
             &*self.host,
             SIGNAL_SUFFIX_REGISTRY_CHANGED,
@@ -399,15 +430,18 @@ impl BodyRegistry {
             },
         )
         .await;
-        Ok(spec)
+        Ok((spec, caps_changed, skills_changed))
     }
 
     /// Partially updates an existing Body registry entry while preserving omitted fields.
-    pub(crate) async fn patch(&self, req: BodyPatchRequest) -> Result<BodySpec> {
+    /// Returns `(spec, caps_changed, skills_changed)`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn patch(&self, req: BodyPatchRequest) -> Result<(BodySpec, bool, bool)> {
         validate_identifier(&req.body_id, "body")?;
         let mut spec = self
             .get_spec(&req.body_id)
             .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{}'", req.body_id)))?;
+        let prev_enabled = spec.enabled;
 
         match req.display_name {
             FieldPatch::Unchanged => {}
@@ -425,6 +459,16 @@ impl BodyRegistry {
         } else {
             false
         };
+        validate_secret_env_update(
+            &spec.transport,
+            req.secret_env.as_ref(),
+            &req.unset_secret_env,
+            req.clear_secret_env,
+        )?;
+        if let Some(enabled) = req.enabled {
+            spec.enabled = enabled;
+        }
+        let enabled_changed = spec.enabled != prev_enabled;
         self.apply_cerebellum_binding_patch(
             &mut spec,
             req.cerebellum_disabled,
@@ -451,6 +495,22 @@ impl BodyRegistry {
             }
         }
 
+        let secret_env_changed = if !matches!(spec.transport, BodyTransportSpec::Stdio { .. }) {
+            self.vault.delete_body_secret_env(&spec.id)?
+        } else if req.clear_secret_env
+            || req.secret_env.is_some()
+            || !req.unset_secret_env.is_empty()
+        {
+            self.vault.patch_body_secret_env(
+                &spec.id,
+                req.secret_env.as_ref(),
+                &req.unset_secret_env,
+                req.clear_secret_env,
+            )?
+        } else {
+            false
+        };
+
         let now_ms = self.host.now_ms();
         spec.updated_at_ms = now_ms;
         let val = serde_json::to_value(&spec)
@@ -462,9 +522,15 @@ impl BodyRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(spec.id.clone(), spec.clone());
-        if transport_changed {
-            self.reconcile_connector(&spec).await;
-        }
+        let (caps_changed, skills_changed) = if spec.enabled {
+            if enabled_changed || transport_changed || secret_env_changed {
+                self.reconcile_connector(&spec).await;
+            }
+            (false, false)
+        } else {
+            self.disconnect_and_unmount(&spec.id, "body disabled by operator")
+                .await
+        };
         emit_typed_signal(
             &*self.host,
             SIGNAL_SUFFIX_REGISTRY_CHANGED,
@@ -476,7 +542,61 @@ impl BodyRegistry {
             },
         )
         .await;
-        Ok(spec)
+        Ok((spec, caps_changed, skills_changed))
+    }
+
+    /// Hot-enables or disables an existing Body without deleting its config, Reverse-WS token,
+    /// or `stdio` vault secrets. Returns `(spec, caps_changed, skills_changed)`.
+    pub(crate) async fn set_enabled(
+        &self,
+        body_id: &str,
+        enabled: bool,
+    ) -> Result<(BodySpec, bool, bool)> {
+        validate_identifier(body_id, "body")?;
+        let mut spec = self
+            .get_spec(body_id)
+            .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{body_id}'")))?;
+        if spec.enabled == enabled {
+            return Ok((spec, false, false));
+        }
+
+        let now_ms = self.host.now_ms();
+        spec.enabled = enabled;
+        spec.updated_at_ms = now_ms;
+        let val = serde_json::to_value(&spec)
+            .map_err(|err| EmbodiedError::Internal(format!("serialize BodySpec: {err}")))?;
+        self.host
+            .state_set(&format!("{STATE_PREFIX_BODY}{}", spec.id), val)
+            .await?;
+        self.specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.id.clone(), spec.clone());
+
+        let (caps_changed, skills_changed) = if enabled {
+            self.reconcile_connector(&spec).await;
+            (false, false)
+        } else {
+            self.disconnect_and_unmount(body_id, "body disabled by operator")
+                .await
+        };
+
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Body,
+                id: spec.id.clone(),
+                action: if enabled {
+                    EmbodiedRegistryAction::Enabled
+                } else {
+                    EmbodiedRegistryAction::Disabled
+                },
+                changed_at_ms: now_ms,
+            },
+        )
+        .await;
+        Ok((spec, caps_changed, skills_changed))
     }
 
     fn apply_cerebellum_binding_patch(
@@ -586,7 +706,8 @@ impl BodyRegistry {
     }
 
     /// Removes a Body completely: stops supervised connector, closes live socket, revokes token,
-    /// unregisters its dynamic `CapabilityGroup` & remote `Skill`s, and deletes `StateStore` row.
+    /// deletes `stdio` vault secrets, unregisters its dynamic `CapabilityGroup` & remote `Skill`s,
+    /// and deletes `StateStore` row.
     pub(crate) async fn remove(&self, body_id: &str) -> Result<(bool, bool)> {
         validate_identifier(body_id, "body")?;
         let existed = self
@@ -596,30 +717,11 @@ impl BodyRegistry {
             .remove(body_id)
             .is_some();
 
-        self.stop_connector(body_id).await;
-        let removed_slot = self
-            .live
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(body_id);
-        if let Some(slot) = removed_slot {
-            let _ = slot
-                .handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
-                    directive_revision: 0,
-                    reason: "body removed by operator".to_owned(),
-                })
-                .await;
-            slot.handle.close();
-        }
+        let (group_removed, _skills_removed) = self
+            .disconnect_and_unmount(body_id, "body removed by operator")
+            .await;
         let _ = self.vault.revoke_body_token(body_id);
-        self.media_frames
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(body_id);
-        self.cached_skills.lock().await.remove(body_id);
-        let group_removed = self.unmount_dynamic_group(body_id);
+        let _ = self.vault.delete_body_secret_env(body_id);
 
         if existed {
             self.host
@@ -638,6 +740,33 @@ impl BodyRegistry {
             .await;
         }
         Ok((existed, group_removed))
+    }
+
+    async fn disconnect_and_unmount(&self, body_id: &str, reason: &str) -> (bool, bool) {
+        self.stop_connector(body_id).await;
+        let removed_slot = self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(body_id);
+        if let Some(slot) = removed_slot {
+            let _ = slot
+                .handle
+                .stop(BodyStopCommand {
+                    mode: BodyStopMode::SoftPause,
+                    directive_revision: 0,
+                    reason: reason.to_owned(),
+                })
+                .await;
+            slot.handle.close();
+        }
+        self.media_frames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(body_id);
+        let skills_removed = self.cached_skills.lock().await.remove(body_id).is_some();
+        let group_removed = self.unmount_dynamic_group(body_id);
+        (group_removed, skills_removed)
     }
 
     /// Mints a fresh Reverse-WS Bearer token for a registered Body.
@@ -1273,6 +1402,9 @@ impl BodyRegistry {
 
     async fn reconcile_connector(&self, spec: &BodySpec) {
         self.stop_connector(&spec.id).await;
+        if !spec.enabled {
+            return;
+        }
         match &spec.transport {
             BodyTransportSpec::ReverseWs => {}
             BodyTransportSpec::Stdio {
@@ -1281,6 +1413,7 @@ impl BodyRegistry {
                 cwd,
                 env,
             } => {
+                let secret_env = self.vault.get_body_secret_env(&spec.id);
                 let transport = StdioTransport::spawn(
                     spec.id.clone(),
                     StdioLaunchSpec {
@@ -1288,6 +1421,7 @@ impl BodyRegistry {
                         args: args.clone(),
                         cwd: cwd.clone(),
                         env: env.clone(),
+                        secret_env,
                     },
                     Arc::clone(&self.runtime_config),
                     self.transport_event_tx.clone(),
@@ -1360,12 +1494,13 @@ fn build_dynamic_body_group(
 fn validate_transport_spec(transport: &BodyTransportSpec) -> Result<()> {
     match transport {
         BodyTransportSpec::ReverseWs => Ok(()),
-        BodyTransportSpec::Stdio { command, .. } => {
+        BodyTransportSpec::Stdio { command, env, .. } => {
             if command.trim().is_empty() {
                 return Err(EmbodiedError::InvalidArgument(
                     "stdio transport requires non-empty command".to_owned(),
                 ));
             }
+            validate_env_map(env)?;
             Ok(())
         }
         BodyTransportSpec::ForwardWs { url } => {
@@ -1378,6 +1513,33 @@ fn validate_transport_spec(transport: &BodyTransportSpec) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn validate_secret_env_update(
+    transport: &BodyTransportSpec,
+    secret_env: Option<&BTreeMap<String, String>>,
+    unset_secret_env: &[String],
+    clear_secret_env: bool,
+) -> Result<()> {
+    if clear_secret_env && secret_env.is_some_and(|m| !m.is_empty()) {
+        return Err(EmbodiedError::InvalidArgument(
+            "cannot set both 'secret_env' and 'clear_secret_env=true'".to_owned(),
+        ));
+    }
+    if secret_env.is_some_and(|m| !m.is_empty())
+        && !matches!(transport, BodyTransportSpec::Stdio { .. })
+    {
+        return Err(EmbodiedError::InvalidArgument(
+            "'secret_env' is only supported for stdio transport".to_owned(),
+        ));
+    }
+    if let Some(map) = secret_env {
+        validate_env_map(map)?;
+    }
+    for key in unset_secret_env {
+        validate_env_key(key)?;
+    }
+    Ok(())
 }
 
 fn mime_extension(mime: &str) -> &'static str {

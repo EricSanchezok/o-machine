@@ -398,7 +398,7 @@ fn embodied_registration_declares_metadata_and_control_interface()
             proto::ContractVersion::new(1, 0),
         )?)
     );
-    assert_eq!(reg.control_services[0].actions.len(), 24);
+    assert_eq!(reg.control_services[0].actions.len(), 25);
     assert_eq!(reg.signal_specs.len(), 7);
 
     // `--no-control-namespace` registers zero control services while preserving `<source-suffix>.*` signals.
@@ -434,7 +434,7 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
             proto::ContractVersion::new(1, 0),
         )?)
     );
-    assert_eq!(svc.actions.len(), 24);
+    assert_eq!(svc.actions.len(), 25);
     for action in &svc.actions {
         let schema = action
             .input_schema
@@ -513,11 +513,42 @@ fn patch_requests_redacted_debug_and_typed_signal_roundtrip() -> TestResult {
     let bpatch: BodyPatchRequest = serde_json::from_value(json!({
         "body_id": "arm_01",
         "display_name": null,
+        "enabled": false,
+        "secret_env": { "MC_TOKEN": "super-secret-body-val" },
+        "unset_secret_env": ["OLD_SECRET"],
         "max_rate_hz_override": 20
     }))?;
     assert_eq!(bpatch.display_name, FieldPatch::Clear);
+    assert_eq!(bpatch.enabled, Some(false));
     assert_eq!(bpatch.max_rate_hz_override, FieldPatch::Set(20));
     assert_eq!(bpatch.default_cerebellum_id, FieldPatch::Unchanged);
+    let bpatch_dbg = format!("{bpatch:?}");
+    assert!(!bpatch_dbg.contains("super-secret-body-val"));
+    assert!(bpatch_dbg.contains("MC_TOKEN"));
+
+    let bupsert = om_ext_embodied::BodyUpsertRequest {
+        body_id: "mc".to_owned(),
+        secret_env: Some(BTreeMap::from([(
+            "BODY_KEY".to_owned(),
+            "never-log-this-secret".to_owned(),
+        )])),
+        ..Default::default()
+    };
+    assert!(bupsert.enabled);
+    let bupsert_dbg = format!("{bupsert:?}");
+    assert!(!bupsert_dbg.contains("never-log-this-secret"));
+    assert!(bupsert_dbg.contains("BODY_KEY"));
+
+    let set_en: om_ext_embodied::BodySetEnabledRequest = serde_json::from_value(json!({
+        "body_id": "arm_01",
+        "enabled": true
+    }))?;
+    assert_eq!(set_en.body_id, "arm_01");
+    assert!(set_en.enabled);
+
+    assert!(om_ext_embodied::validate_env_key("VALID_KEY_1").is_ok());
+    assert!(om_ext_embodied::validate_env_key("1BAD").is_err());
+    assert!(om_ext_embodied::validate_env_key("BAD=KEY").is_err());
 
     let emerg = EmbodiedSessionEmergencySignal {
         body_id: "arm_01".to_owned(),
