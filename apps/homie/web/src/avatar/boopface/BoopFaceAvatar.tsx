@@ -8,10 +8,26 @@ import { SPRING_FLUID } from '@/design/motion';
 
 const BOOPFACE_SIZE_PX = 160;
 const BORED_IDLE_MS = 35_000;
+const BORED_CHECK_INTERVAL_MS = 5_000;
+// Optimal synthetic pointer radii for `size = 160px` (`near = 408px` in `boopface-core.js`):
+// keeps `influence >= 0.64` across the entire desktop (even diagonals) while achieving ~97%
+// of BoopFace's full eye reach (`48 × 34`) without triggering distance falloff toward center.
+const GAZE_SYNTHETIC_RADIUS_X = 148;
+const GAZE_SYNTHETIC_RADIUS_Y = 114;
+// Refresh synthetic gaze well inside BoopFace's 900ms `pointerFresh` window so holding the cursor
+// steadily or moving beyond `GAZE_RADIUS_PT` never snaps the eyes back to center.
+const GAZE_KEEPALIVE_MS = 380;
+const LOCAL_HOVER_IDLE_RELAX_MS = 6_000;
+const CHORD_HIT_PADDING_PX = 18;
+
+type ContinuousAvatarMode = 'idle' | 'waiting' | 'typing' | 'sleep' | 'voice' | 'continuous';
 
 /**
- * Hit-tests whether a pointer coordinate lands on BoopFace's top antenna stem/tip so `PetSurface`
+ * Hit-tests whether a pointer coordinate lands on BoopFace's top antenna ball so `PetSurface`
  * lets BoopFace handle its playful native `antenna-drag` gesture instead of moving the OS window.
+ *
+ * Reads the live 3D camera-projected `.layer.antenna` (or SVG `#antennaDot`) bounding box first
+ * so hit-testing stays accurate even while Homie's 3D head is turned or bobbing.
  */
 export function isBoopFaceAntennaHit(
   stageEl: HTMLElement | null,
@@ -21,11 +37,33 @@ export function isBoopFaceAntennaHit(
   if (!stageEl) return false;
   const boop = stageEl.querySelector('boop-face');
   if (!boop) return false;
+
+  const view3d = boop.shadowRoot?.querySelector('.view-3d');
+  const antennaLayer =
+    view3d?.shadowRoot?.querySelector('.layer.antenna') ??
+    view3d?.querySelector('.layer.antenna') ??
+    boop.shadowRoot?.getElementById('antennaDot');
+  if (antennaLayer) {
+    const ar = antennaLayer.getBoundingClientRect();
+    if (ar.width > 0 && ar.height > 0) {
+      const cx = ar.left + ar.width * 0.5;
+      const cy = ar.top + ar.height * 0.5;
+      const hitRadius = Math.max(18, Math.max(ar.width, ar.height) * 0.65);
+      if (Math.hypot(clientX - cx, clientY - cy) <= hitRadius) {
+        return true;
+      }
+    }
+  }
+
   const rect = boop.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return false;
   const nx = (clientX - rect.left) / rect.width;
   const ny = (clientY - rect.top) / rect.height;
-  return nx >= 0.42 && nx <= 0.58 && ny >= 0.0 && ny <= 0.15;
+  return nx >= 0.36 && nx <= 0.64 && ny >= -0.06 && ny <= 0.18;
+}
+
+function dispatchSyntheticPointerMove(clientX: number, clientY: number): void {
+  window.dispatchEvent(new PointerEvent('pointermove', { clientX, clientY }));
 }
 
 /**
@@ -44,17 +82,21 @@ export function BoopFaceAvatar({
   pressActive,
   tapNonce,
   dizzyNonce,
-  releaseNonce,
   onInteract,
 }: AvatarViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const avatarRef = useRef<BoopFace | null>(null);
   const localHoverRef = useRef(false);
+  const localPointerRef = useRef<{ x: number; y: number; movedAt: number }>({
+    x: 0,
+    y: 0,
+    movedAt: 0,
+  });
+  const gestureActiveRef = useRef(false);
+  const lastUserActivityAtRef = useRef<number>(performance.now());
   const lastCueIdRef = useRef<number>(intent.cue?.id ?? 0);
-  const lastPetEmitRef = useRef<number>(0);
   const lastTapNonceRef = useRef<number>(tapNonce);
   const lastDizzyNonceRef = useRef<number>(dizzyNonce);
-  const lastReleaseNonceRef = useRef<number>(releaseNonce);
   const boopChordRef = useRef<{
     leftDown: boolean;
     pointerId: number;
@@ -66,7 +108,17 @@ export function BoopFaceAvatar({
     lastX: 0,
     lastY: 0,
   });
-  const activeModeRef = useRef<'waiting' | 'typing' | 'sleep' | 'voice' | 'other'>('other');
+  const activeModeRef = useRef<ContinuousAvatarMode>('idle');
+  const prevMoodRef = useRef(intent.mood);
+  const gazeTargetRef = useRef<{ active: boolean; dx: number; dy: number }>({
+    active: false,
+    dx: 0,
+    dy: 0,
+  });
+  const pressActiveRef = useRef(pressActive);
+  pressActiveRef.current = pressActive;
+  const idleBlockedRef = useRef(false);
+  idleBlockedRef.current = intent.dnd || intent.phase === 'sleepy';
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
 
@@ -100,29 +152,28 @@ export function BoopFaceAvatar({
     motionQuery.addEventListener('change', applyMotionPref);
 
     const onActionState = (ev: CustomEvent<BoopFaceActionStateDetail>) => {
-      if (
-        ev.detail.action === 'reaction' &&
-        ev.detail.phase === 'start' &&
-        ev.detail.source === 'interaction'
-      ) {
-        const now = performance.now();
-        if (now - lastPetEmitRef.current > 1800) {
-          lastPetEmitRef.current = now;
-          onInteractRef.current({ kind: 'pet' });
-        }
+      const { action, phase } = ev.detail;
+      if (action === 'antenna-drag' || action === 'squeeze') {
+        gestureActiveRef.current = phase === 'start';
+        lastUserActivityAtRef.current = performance.now();
+      } else if (action === 'reaction' && phase === 'start') {
+        lastUserActivityAtRef.current = performance.now();
       }
     };
     const onDblClick = () => {
-      void el.play('love');
+      lastUserActivityAtRef.current = performance.now();
       onInteractRef.current({ kind: 'poke' });
     };
 
     // Bridge W3C chorded-button `pointermove` transitions (`buttons: 16 <-> 17` when a secondary
     // macOS mouse/HID button bit is held) into crisp `pointerdown`/`pointerup` events for
-    // `<boop-face>` so `press-squeeze`, `antenna-drag`, and release spring-back never get latched.
+    // `<boop-face>`. Dispatches `pointerdown` onto the inner `.view-3d` layer with
+    // `bubbles: true, composed: true` so BoopFace's 3D camera antenna hit-box updater runs before
+    // bubbling to `<boop-face>`'s own `_startGesture` handler.
     const chord = boopChordRef.current;
     const onWindowPointerDown = (ev: PointerEvent) => {
       if (!ev.isTrusted || ev.button !== 0) return;
+      lastUserActivityAtRef.current = performance.now();
       chord.leftDown = true;
       chord.pointerId = ev.pointerId;
       chord.lastX = ev.clientX;
@@ -130,20 +181,24 @@ export function BoopFaceAvatar({
     };
     const onWindowPointerMove = (ev: PointerEvent) => {
       if (!ev.isTrusted) return;
+      const now = performance.now();
+      lastUserActivityAtRef.current = now;
+      localPointerRef.current = { x: ev.clientX, y: ev.clientY, movedAt: now };
       chord.lastX = ev.clientX;
       chord.lastY = ev.clientY;
       const leftNow = (ev.buttons & 1) !== 0;
       if (!chord.leftDown && leftNow) {
         const rect = el.getBoundingClientRect();
         const inside =
-          ev.clientX >= rect.left &&
-          ev.clientX <= rect.right &&
-          ev.clientY >= rect.top &&
-          ev.clientY <= rect.bottom;
+          ev.clientX >= rect.left - CHORD_HIT_PADDING_PX &&
+          ev.clientX <= rect.right + CHORD_HIT_PADDING_PX &&
+          ev.clientY >= rect.top - CHORD_HIT_PADDING_PX &&
+          ev.clientY <= rect.bottom + CHORD_HIT_PADDING_PX;
         if (!inside) return;
         chord.leftDown = true;
         chord.pointerId = ev.pointerId;
-        el.dispatchEvent(
+        const dispatchTarget = el.shadowRoot?.querySelector('.view-3d') ?? el;
+        dispatchTarget.dispatchEvent(
           new PointerEvent('pointerdown', {
             pointerId: ev.pointerId,
             pointerType: ev.pointerType || 'mouse',
@@ -152,7 +207,8 @@ export function BoopFaceAvatar({
             buttons: 1,
             clientX: ev.clientX,
             clientY: ev.clientY,
-            bubbles: false,
+            bubbles: true,
+            composed: true,
           }),
         );
       } else if (chord.leftDown && !leftNow) {
@@ -174,6 +230,7 @@ export function BoopFaceAvatar({
             clientX: ev.clientX,
             clientY: ev.clientY,
             bubbles: true,
+            composed: true,
           }),
         );
       }
@@ -200,6 +257,7 @@ export function BoopFaceAvatar({
       window.removeEventListener('pointerup', onWindowPointerEnd, true);
       window.removeEventListener('pointercancel', onWindowPointerEnd, true);
       motionQuery.removeEventListener('change', applyMotionPref);
+      gestureActiveRef.current = false;
       host.replaceChildren();
       avatarRef.current = null;
     };
@@ -236,14 +294,18 @@ export function BoopFaceAvatar({
 
   // Drive continuous semantic phases (`sleepy`, `awaiting_approval`, `fileDropHover`, `typing`,
   // `listening`, `speaking`, `inspecting`, `thinking`, `proactive`, `idle`) and moods.
-  // Only tears down `waiting` or `input` when actually leaving those modes so BoopFace's internal
-  // `_transitionToken` never stomps `sleep()`, `wake()`, or one-shot cues.
+  // Crucially, NEVER calls `el.reset()` on `idle -> idle` mood relaxation (e.g. after a 2.6s
+  // happy boost expires): finite one-shot actions settle cleanly on their own, whereas calling
+  // `el.reset()` cancels any active `antenna-drag` gesture and snaps gaze back to center.
   useEffect(() => {
     const el = avatarRef.current;
     if (!el) return;
 
     const prevMode = activeModeRef.current;
-    const leavePreviousMode = (nextMode: typeof prevMode) => {
+    const prevMood = prevMoodRef.current;
+    prevMoodRef.current = intent.mood;
+
+    const leavePreviousMode = (nextMode: ContinuousAvatarMode) => {
       if (prevMode === 'waiting' && nextMode !== 'waiting') {
         el.stopWaiting();
       }
@@ -261,14 +323,14 @@ export function BoopFaceAvatar({
     }
 
     if (fileDropHover) {
-      leavePreviousMode('other');
+      leavePreviousMode('continuous');
       void el.play('observe');
       return;
     }
 
     switch (intent.phase) {
       case 'awaiting_approval':
-        leavePreviousMode('other');
+        leavePreviousMode('continuous');
         void el.play('wary');
         return;
       case 'speaking':
@@ -280,7 +342,7 @@ export function BoopFaceAvatar({
         void el.startListening();
         return;
       case 'inspecting':
-        leavePreviousMode('other');
+        leavePreviousMode('continuous');
         void el.play('inspect');
         return;
       case 'thinking':
@@ -292,19 +354,28 @@ export function BoopFaceAvatar({
         void el.input(true);
         return;
       case 'proactive':
-        leavePreviousMode('other');
+        leavePreviousMode('idle');
         void el.play('bounce');
         return;
       case 'idle': {
         const wakingFromSleep = prevMode === 'sleep';
-        leavePreviousMode('other');
+        const leavingContinuous = prevMode === 'voice' || prevMode === 'continuous';
+        leavePreviousMode('idle');
         if (wakingFromSleep) {
           void el.wake();
-        } else if (intent.mood === 'happy') {
-          void el.play('love');
-        } else if (intent.mood === 'concerned') {
-          void el.play('failure');
-        } else {
+        } else if (intent.mood === 'happy' && prevMood !== 'happy') {
+          if (!gestureActiveRef.current && !boopChordRef.current.leftDown) {
+            void el.play('love');
+          }
+        } else if (intent.mood === 'concerned' && prevMood !== 'concerned') {
+          if (!gestureActiveRef.current && !boopChordRef.current.leftDown) {
+            void el.play('failure');
+          }
+        } else if (
+          leavingContinuous &&
+          !gestureActiveRef.current &&
+          !boopChordRef.current.leftDown
+        ) {
           el.reset();
         }
         return;
@@ -321,16 +392,30 @@ export function BoopFaceAvatar({
     }
   }, [intent.audioLevel, intent.phase]);
 
-  // Quiet idle "bored" micro-glance after 35s of stillness (non-distracting ambient life).
+  // Quiet idle "bored" micro-glance ONLY after 35s of true stillness (zero pointer movement,
+  // zero active gesture/drag, and idle neutral state) so it never interrupts mouse following or
+  // antenna tugging.
   useEffect(() => {
     if (intent.phase !== 'idle' || intent.dnd || intent.mood !== 'neutral' || fileDropHover) {
       return;
     }
-    const timer = window.setTimeout(() => {
+    const timer = window.setInterval(() => {
       const el = avatarRef.current;
-      if (el) void el.play('bored');
-    }, BORED_IDLE_MS);
-    return () => window.clearTimeout(timer);
+      if (!el) return;
+      if (
+        pressActiveRef.current ||
+        gestureActiveRef.current ||
+        boopChordRef.current.leftDown ||
+        gazeTargetRef.current.active
+      ) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastUserActivityAtRef.current < BORED_IDLE_MS) return;
+      lastUserActivityAtRef.current = now;
+      void el.play('bored');
+    }, BORED_CHECK_INTERVAL_MS);
+    return () => window.clearInterval(timer);
   }, [fileDropHover, intent.dnd, intent.mood, intent.phase]);
 
   // Monotonic one-shot AvatarCue dispatcher (`celebrate`, `noted`, `nudge`, `reconnected`,
@@ -342,6 +427,7 @@ export function BoopFaceAvatar({
 
     const el = avatarRef.current;
     if (!el) return;
+    if (gestureActiveRef.current || boopChordRef.current.leftDown) return;
 
     switch (cue.kind) {
       case 'celebrate':
@@ -373,6 +459,7 @@ export function BoopFaceAvatar({
     if (tapNonce === lastTapNonceRef.current) return;
     lastTapNonceRef.current = tapNonce;
     if (intent.phase !== 'idle' || intent.dnd) return;
+    if (gestureActiveRef.current || boopChordRef.current.leftDown) return;
     const el = avatarRef.current;
     if (el) void el.play('bounce');
   }, [intent.dnd, intent.phase, tapNonce]);
@@ -410,52 +497,120 @@ export function BoopFaceAvatar({
         clientX: chord.lastX,
         clientY: chord.lastY,
         bubbles: true,
+        composed: true,
       }),
     );
   }, [pressActive]);
 
-  // After a native OS window drag or long hold finishes, wait for BoopFace's ~450ms mochi
-  // spring-back ripple to complete, then guarantee any lingering internal gesture lock clears
-  // if WebKit dropped `pointerup` (only while idle so active cognitive phases are never disturbed).
-  useEffect(() => {
-    if (releaseNonce === lastReleaseNonceRef.current) return;
-    lastReleaseNonceRef.current = releaseNonce;
-    if (intent.phase !== 'idle' || intent.dnd || pressActive) return;
-    const el = avatarRef.current;
-    if (!el) return;
-    const timer = window.setTimeout(() => {
-      if (avatarRef.current === el) {
-        el.reset();
-      }
-    }, 520);
-    return () => window.clearTimeout(timer);
-  }, [intent.dnd, intent.phase, pressActive, releaseNonce]);
-
   // Global OS cursor gaze bridge (`gaze.rs` -> BoopFace 3D head & pointer-lit skin reflections).
+  //
+  // Three critical invariants prevent sudden mid-follow centering:
+  // 1. Disables BoopFace's random `idleGaze` while tracking an active cursor, and re-enables it
+  //    when the cursor relaxes (instead of dispatching a synthetic pointer at nose center `(0,0)`).
+  // 2. Maps `(dx, dy)` onto a circular `148 × 114` ellipse inside BoopFace's `408px` `near` zone
+  //    so `influence` stays strong (`>= 0.64`) even at screen corners.
+  // 3. Keeps BoopFace's 900ms `pointerFresh` clock alive via a 380ms heartbeat while gaze is
+  //    active, and stays completely quiet during drags or `antenna-drag` gestures.
   useEffect(() => {
-    if (pressActive || localHoverRef.current || intent.dnd || intent.phase === 'sleepy') return;
     const el = avatarRef.current;
     if (!el) return;
+
+    const dockTucked = intent.dock.side !== 'none' && !intent.dock.peeking;
+    const hasRemoteGaze =
+      dockTucked || Math.hypot(intent.gaze.dx, intent.gaze.dy) > 0.02 || intent.gaze.isNear;
+
+    if (intent.dnd || intent.phase === 'sleepy') {
+      gazeTargetRef.current = { active: false, dx: 0, dy: 0 };
+      return;
+    }
+
+    if (!hasRemoteGaze) {
+      gazeTargetRef.current = { active: false, dx: 0, dy: 0 };
+      if (!localHoverRef.current) {
+        el.setIdleGaze(true);
+      }
+      return;
+    }
+
+    lastUserActivityAtRef.current = performance.now();
+
+    // Auto-clear stale `localHoverRef` if macOS WKWebView dropped `pointerleave` on a fast exit
+    // from an unfocused transparent window (`> 170pt` away is strictly outside the 240x198 stage).
+    if (
+      localHoverRef.current &&
+      !intent.gaze.isNear &&
+      Math.hypot(intent.gaze.dx, intent.gaze.dy) > 0.36
+    ) {
+      localHoverRef.current = false;
+    }
+
+    let dx = dockTucked ? (intent.dock.side === 'left' ? 0.65 : -0.65) : intent.gaze.dx;
+    let dy = dockTucked ? -0.1 : intent.gaze.dy;
+    const mag = Math.hypot(dx, dy);
+    if (mag > 1) {
+      dx /= mag;
+      dy /= mag;
+    }
+    gazeTargetRef.current = { active: true, dx, dy };
+    el.setIdleGaze(false);
+
+    if (
+      pressActive ||
+      localHoverRef.current ||
+      gestureActiveRef.current ||
+      boopChordRef.current.leftDown
+    ) {
+      return;
+    }
+
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-
-    // When tucked on an edge, glance curiously outward into the desktop.
-    const dockTucked = intent.dock.side !== 'none' && !intent.dock.peeking;
-    const dx = dockTucked ? (intent.dock.side === 'left' ? 0.65 : -0.65) : intent.gaze.dx;
-    const dy = dockTucked ? -0.1 : intent.gaze.dy;
-
-    const clientX = rect.left + rect.width * 0.5 + dx * 260;
-    const clientY = rect.top + rect.height * 0.5 + dy * 220;
-    window.dispatchEvent(new PointerEvent('pointermove', { clientX, clientY }));
+    dispatchSyntheticPointerMove(
+      rect.left + rect.width * 0.5 + dx * GAZE_SYNTHETIC_RADIUS_X,
+      rect.top + rect.height * 0.5 + dy * GAZE_SYNTHETIC_RADIUS_Y,
+    );
   }, [
     intent.dnd,
     intent.dock.peeking,
     intent.dock.side,
     intent.gaze.dx,
     intent.gaze.dy,
+    intent.gaze.isNear,
     intent.phase,
     pressActive,
   ]);
+
+  // 380ms keep-alive heartbeat so BoopFace's 900ms `pointerFresh` window never expires mid-follow.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const el = avatarRef.current;
+      if (!el || idleBlockedRef.current) return;
+      if (pressActiveRef.current || gestureActiveRef.current || boopChordRef.current.leftDown) {
+        return;
+      }
+
+      if (localHoverRef.current) {
+        const lp = localPointerRef.current;
+        if (lp.movedAt > 0 && performance.now() - lp.movedAt < LOCAL_HOVER_IDLE_RELAX_MS) {
+          el.setIdleGaze(false);
+          dispatchSyntheticPointerMove(lp.x, lp.y);
+        } else {
+          el.setIdleGaze(true);
+        }
+        return;
+      }
+
+      const target = gazeTargetRef.current;
+      if (!target.active) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      dispatchSyntheticPointerMove(
+        rect.left + rect.width * 0.5 + target.dx * GAZE_SYNTHETIC_RADIUS_X,
+        rect.top + rect.height * 0.5 + target.dy * GAZE_SYNTHETIC_RADIUS_Y,
+      );
+    }, GAZE_KEEPALIVE_MS);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Edge-dock half-peek transform
   const dockTucked = intent.dock.side !== 'none' && !intent.dock.peeking;
@@ -472,9 +627,13 @@ export function BoopFaceAvatar({
     <div
       onPointerEnter={() => {
         localHoverRef.current = true;
+        avatarRef.current?.setIdleGaze(false);
       }}
       onPointerLeave={() => {
         localHoverRef.current = false;
+        if (!gazeTargetRef.current.active) {
+          avatarRef.current?.setIdleGaze(true);
+        }
       }}
       className="relative flex h-[198px] w-[240px] items-center justify-center overflow-visible select-none"
     >

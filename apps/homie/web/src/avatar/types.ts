@@ -9,6 +9,5 @@ export interface AvatarViewProps {
   pressActive: boolean;
   tapNonce: number;
   dizzyNonce: number;
-  releaseNonce: number;
   onInteract: (interaction: AvatarInteraction) => void;
 }

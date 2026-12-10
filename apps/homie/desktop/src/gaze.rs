@@ -15,7 +15,7 @@ use crate::windows::WINDOW_PET;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAZE_RADIUS_PT: f64 = 480.0;
 const NEAR_RADIUS_PT: f64 = 135.0;
-const CURSOR_IDLE_RELAX: Duration = Duration::from_secs(4);
+const CURSOR_IDLE_RELAX: Duration = Duration::from_secs(6);
 const PEEK_TUCK_DELAY: Duration = Duration::from_millis(1_100);
 const PEEK_TRIGGER_DEPTH_PT: f64 = 78.0;
 
