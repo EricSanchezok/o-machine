@@ -18,6 +18,12 @@ deploy/backups/
 /data/
 /dist/
 /paper/
+/experiments/results/
+/experiments/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
 *.db
 *.db-shm
 *.db-wal

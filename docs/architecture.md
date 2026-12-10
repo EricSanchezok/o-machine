@@ -45,6 +45,7 @@ o-machine/
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
 ├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`, `Dockerfile.browser` — reused directly by CI via BuildKit `--build-context`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`, `docker-compose.browser.yml`, `docker-compose.livekit.yml`, `livekit.yaml.example`), `Caddyfile` + zero-domain `Caddyfile.ip`, zero-toolchain client installer (`install.sh`), cloud-agnostic operational scripts (`setup.sh`, `backup.sh`), `systemd` (`oms.service`, `oms-backup.{service,timer}`)/`launchd` units, and cloud quickstart guide
+├── experiments/            # Standalone Python (`uv`) evaluation and discrete-event simulation suite decoupled from the Rust Cargo workspace (`config.py`, `simulation/`, `plotting/`, `tests/`)
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
 ├── .github/workflows/      # Multi-contributor CI (`ci.yml` incl. `actionlint`/PR title/conditional Docker checks), cloud Release PR automation (`prepare-release.yml`), and atomic Draft→Verify→SLSA→Publish pipeline (`release.yml`)
 ├── scripts/                # Deterministic repository governance gates, SemVer/Changelog release manager (`release-version.mjs`), and pure-Node Ed25519 extension packager/verifier (`build-extension-bundle.mjs`)

@@ -7,6 +7,8 @@ dist
 backups
 deploy/secrets
 deploy/.env
+experiments
+paper
 *.log
 .DS_Store
 Thumbs.db
