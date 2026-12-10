@@ -9,7 +9,7 @@ export interface PanelNavItem {
   icon: ComponentType<{ className?: string }>;
 }
 
-/** Curated 4-icon navigation cluster using Phosphor soft-solid glyphs (zero AI clichés). */
+/** Curated 4-icon navigation cluster using soft-solid glyphs (iOS / Things 3 style, zero AI clichés). */
 export const PANEL_NAV_ITEMS: readonly PanelNavItem[] = [
   { id: 'chat', label: '对话', shortcut: '⌘1', icon: ChatIcon },
   { id: 'bots', label: '分身', shortcut: '⌘2', icon: BotsIcon },

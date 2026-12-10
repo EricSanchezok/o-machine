@@ -6,13 +6,14 @@ import type { ThemeMode } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
+  AppearanceIcon,
   AutostartIcon,
-  CommandIcon,
   CopyIcon,
   DarkThemeIcon,
   DndIcon,
   LightThemeIcon,
   PinIcon,
+  ShortcutIcon,
   SkinIcon,
   SystemThemeIcon,
 } from '@/design/icons';
@@ -91,7 +92,7 @@ export function SettingsView() {
       {/* Appearance (System / Light / Dark) */}
       <SurfaceRow className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <LightThemeIcon className="h-4 w-4 text-secondary" />
+          <AppearanceIcon className="h-4 w-4 text-secondary" />
           <span className="text-sm font-medium text-primary">外观</span>
         </div>
         <div className="flex items-center gap-0.5 rounded-pill bg-wash p-0.5">
@@ -194,7 +195,7 @@ export function SettingsView() {
       {/* Interactive Global Wake Shortcut Recorder */}
       <SurfaceRow className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <CommandIcon className="h-4 w-4 text-secondary" />
+          <ShortcutIcon className="h-4 w-4 text-secondary" />
           <span className="text-sm font-medium text-primary">唤醒键</span>
         </div>
         <motion.button

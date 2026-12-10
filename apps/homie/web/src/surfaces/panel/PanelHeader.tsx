@@ -60,7 +60,12 @@ export function PanelHeader() {
                 tooltipSide="bottom"
                 onClick={() => setActiveTab(item.id)}
               >
-                <Icon className="relative z-10 h-4 w-4" />
+                <Icon
+                  className={cn(
+                    'relative z-10 h-4.5 w-4.5 transition-opacity',
+                    isActive ? 'opacity-100' : 'opacity-65 group-hover:opacity-100',
+                  )}
+                />
               </IconButton>
             </div>
           );

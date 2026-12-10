@@ -13,7 +13,7 @@
 // 5. No inline style color/typography overrides (`style={{ color / background / fontFamily /
 //    fontSize }}`) outside `src/design/**` and `src/avatar/**`.
 // 6. Single icon library discipline: only `@phosphor-icons/react` (re-exported via
-//    `src/design/icons.ts`) is permitted; mixed icon libraries (`lucide-react`, etc.) are forbidden.
+//    `src/design/icons.tsx`) is permitted; mixed icon libraries (`lucide-react`, etc.) are forbidden.
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
