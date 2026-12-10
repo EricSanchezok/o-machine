@@ -117,6 +117,6 @@ must_use_candidate = "allow"
 missing_errors_doc = "allow"
 
 [profile.release]
-lto = "thin"
-codegen-units = 16
+# Strip debug symbols for ~40-60% smaller release binaries/containers while keeping
+# default parallel codegen (no ThinLTO bottleneck across 18 MSVC release binaries).
 strip = "symbols"

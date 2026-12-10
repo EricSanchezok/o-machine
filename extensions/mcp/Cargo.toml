@@ -51,6 +51,7 @@ host = [
     "dep:async-trait",
     "dep:base64",
     "dep:bytes",
+    "dep:clap",
     "dep:futures-util",
     "sdk/ext-daemon",
     "host/process",

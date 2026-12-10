@@ -422,6 +422,15 @@ jobs:
           tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
           "${SMOKE_DIR}/oms" --version
           "${SMOKE_DIR}/om" --version
+          EXT_VER="$(node -e 'const fs=require("node:fs");const m=fs.readFileSync("Cargo.toml","utf8").match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);console.log(m[1]);')"
+          for ext in mcp workspace memory browser scheduler todo realtime embodied; do
+            EXT_DIR="${SMOKE_DIR}/ext-${ext}"
+            mkdir -p "${EXT_DIR}"
+            tar -xzf "release-files/om-ext-${ext}-${EXT_VER}-linux-x86_64.tar.gz" -C "${EXT_DIR}"
+            test -f "${EXT_DIR}/extension.toml"
+            test -x "${EXT_DIR}/bin/oms-ext-${ext}"
+            "${EXT_DIR}/bin/oms-ext-${ext}" --version
+          done
           rm -rf "${SMOKE_DIR}"
 
       - name: Upload dry-run assembled artifacts

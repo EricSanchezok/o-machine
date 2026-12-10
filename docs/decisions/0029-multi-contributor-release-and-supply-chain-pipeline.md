@@ -28,7 +28,7 @@ We need a single-track, zero-shim release architecture that runs fast and cleanl
 ## Considered Options
 
 1. **Option 1 — Cloud Release PR + Protected `release` Environment + BuildKit Context Reuse + Atomic Draft→Verify→SLSA→Publish (Chosen)**
-   - Pin `rust-toolchain.toml` (`1.98.1`) and add `[profile.release]` (`lto = "thin"`, `codegen-units = 16`, `strip = "symbols"`).
+   - Pin `rust-toolchain.toml` (`1.98.1`) and add `[profile.release]` (`strip = "symbols"` for smaller artifacts without ThinLTO link bottlenecks across 18 release binaries).
    - Centralize SemVer parsing, workspace/extension lockstep checks, `CHANGELOG.md` updates, and `crates/proto` trust-root extraction in `scripts/release-version.mjs`; add `verify` to `scripts/build-extension-bundle.mjs`.
    - Prepare releases via cloud `prepare-release.yml` (opens a reviewed Release PR); cut signed releases only via protected `v*` tags enforced by GitHub Rulesets (`Protect main`, `Protect release tags (v*)`).
    - Isolate `OMACHINE_RELEASE_SIGNING_KEY` (`omachine-release-v2`) strictly inside the `release` Environment (`tag: v*` policy only), isolate CI/Release Rust caches, batch release compilation into 3 workspace builds (core + `host`-only daemons + `client`-only CLIs), reuse Linux binaries in Docker via BuildKit `--build-context builder=./prebuilt`, verify checksums + Ed25519 signatures + binary `--version` before publishing, attach SLSA Build Provenance (`actions/attest-build-provenance@v2`), enforce strict stable (`Latest`/`:latest`/`:slim`) vs pre-release (`--prerelease`/`:edge`/`:edge-slim`) channels, and run weekly scheduled 4-platform dry-runs alongside `actionlint`/`shellcheck`/Conventional Commit PR title checks in `ci.yml`.
