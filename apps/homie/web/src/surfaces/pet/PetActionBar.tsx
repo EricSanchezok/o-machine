@@ -7,10 +7,11 @@ import { SPRING_SNAPPY } from '@/design/motion';
 export interface PetActionBarProps {
   dnd: boolean;
   docked: boolean;
+  panelOpen: boolean;
   onOpenComposer: () => void;
   onToggleDnd: () => void;
   onToggleDock: () => void;
-  onOpenPanel: () => void;
+  onTogglePanel: () => void;
   onPointerActivity: () => void;
 }
 
@@ -79,10 +80,11 @@ const ORB_SLOT_VARIANTS: Variants = {
 export function PetActionBar({
   dnd,
   docked,
+  panelOpen,
   onOpenComposer,
   onToggleDnd,
   onToggleDock,
-  onOpenPanel,
+  onTogglePanel,
   onPointerActivity,
 }: PetActionBarProps) {
   const orbs: OrbSpec[] = [
@@ -118,13 +120,13 @@ export function PetActionBar({
     },
     {
       id: 'panel',
-      title: '打开主面板',
+      title: panelOpen ? '收起主面板' : '打开主面板',
       icon: PanelExpandIcon,
       tone: 'default',
-      active: false,
+      active: panelOpen,
       arcY: -5,
       fromCenterX: -69,
-      onClick: onOpenPanel,
+      onClick: onTogglePanel,
     },
   ];
 
@@ -143,7 +145,7 @@ export function PetActionBar({
     >
       {orbs.map((orb, index) => {
         const Icon = orb.icon;
-        const isToggle = orb.id === 'dnd' || orb.id === 'dock';
+        const isToggle = orb.id === 'dnd' || orb.id === 'dock' || orb.id === 'panel';
         return (
           <motion.div
             key={orb.id}

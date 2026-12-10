@@ -41,6 +41,7 @@ export function PetSurface() {
   );
   const machineConnection = useHomieStore((s) => s.machine.connection);
   const streaming = useHomieStore((s) => s.chat.stream.active);
+  const panelOpen = useHomieStore((s) => s.panelOpen);
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
   const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
@@ -51,6 +52,7 @@ export function PetSurface() {
   const patchSettings = useHomieStore((s) => s.patchSettings);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
+  const togglePanel = useHomieStore((s) => s.togglePanel);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
@@ -356,6 +358,16 @@ export function PetSurface() {
     void homieBridge.openPanel();
   }
 
+  function handleTogglePanel() {
+    if (!panelOpen) {
+      setTrayMode('closed');
+      void dismissAvatarBubble();
+    } else {
+      scheduleActionBarIdleClose();
+    }
+    void togglePanel();
+  }
+
   function handleBubbleReply() {
     setTrayMode('composer');
   }
@@ -419,6 +431,7 @@ export function PetSurface() {
                   key="actions"
                   dnd={avatar.dnd}
                   docked={avatar.dock.side !== 'none'}
+                  panelOpen={panelOpen}
                   onOpenComposer={() => setTrayMode('composer')}
                   onToggleDnd={() => {
                     void patchSettings({ dnd: !avatar.dnd });
@@ -428,7 +441,7 @@ export function PetSurface() {
                     setTrayMode('closed');
                     void homieBridge.togglePetDock();
                   }}
-                  onOpenPanel={handleOpenPanel}
+                  onTogglePanel={handleTogglePanel}
                   onPointerActivity={scheduleActionBarIdleClose}
                 />
               ) : trayMode === 'composer' ? (

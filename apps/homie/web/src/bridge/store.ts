@@ -13,6 +13,7 @@ import type {
   LocalWorkspaceState,
   MachineSnapshot,
   PairMachineInput,
+  PanelWindowState,
   SendMessageInput,
   SettingsPatchInput,
   SettingsSnapshot,
@@ -25,6 +26,7 @@ export type PanelTabId = 'chat' | 'bots' | 'extensions' | 'settings';
 
 interface HomieStoreState {
   hydrated: boolean;
+  panelOpen: boolean;
   activeTab: PanelTabId;
   commandOpen: boolean;
   hasUnreadSignal: boolean;
@@ -61,6 +63,7 @@ interface HomieStoreState {
   patchSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
   dismissAvatarBubble: () => Promise<void>;
+  togglePanel: () => Promise<boolean>;
 }
 
 function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
@@ -149,6 +152,7 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
 
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   hydrated: false,
+  panelOpen: false,
   activeTab: 'chat',
   commandOpen: false,
   hasUnreadSignal: false,
@@ -222,17 +226,29 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
   hydrate: async () => {
-    const [machine, avatar, chat, bots, extensions, workspace, settings] = await Promise.all([
-      homieBridge.getMachineSnapshot(),
-      homieBridge.getAvatarIntent(),
-      homieBridge.getChatSnapshot(),
-      homieBridge.getBotsSnapshot(),
-      homieBridge.getExtensionsSnapshot(),
-      homieBridge.getWorkspaceSnapshot(),
-      homieBridge.getSettingsSnapshot(),
-    ]);
+    const [machine, avatar, chat, bots, extensions, workspace, settings, panelState] =
+      await Promise.all([
+        homieBridge.getMachineSnapshot(),
+        homieBridge.getAvatarIntent(),
+        homieBridge.getChatSnapshot(),
+        homieBridge.getBotsSnapshot(),
+        homieBridge.getExtensionsSnapshot(),
+        homieBridge.getWorkspaceSnapshot(),
+        homieBridge.getSettingsSnapshot(),
+        homieBridge.getPanelWindowState(),
+      ]);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
-    set({ hydrated: true, machine, avatar, chat, bots, extensions, workspace, settings });
+    set({
+      hydrated: true,
+      panelOpen: panelState.open,
+      machine,
+      avatar,
+      chat,
+      bots,
+      extensions,
+      workspace,
+      settings,
+    });
   },
 
   subscribe: async () => {
@@ -314,6 +330,9 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       homieBridge.onEvent<SettingsSnapshot>(HOMIE_EVENTS.SETTINGS_CHANGED, (settings) => {
         applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
         set({ settings });
+      }),
+      homieBridge.onEvent<PanelWindowState>(HOMIE_EVENTS.WINDOW_PANEL_STATE, (state) => {
+        set({ panelOpen: state.open });
       }),
     ]);
     return () => {
@@ -419,5 +438,11 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   dismissAvatarBubble: async () => {
     const avatar = await homieBridge.dismissAvatarBubble();
     set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
+  },
+
+  togglePanel: async () => {
+    const next = await homieBridge.togglePanel();
+    set({ panelOpen: next.open });
+    return next.open;
   },
 }));

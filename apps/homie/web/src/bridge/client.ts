@@ -21,6 +21,7 @@ import {
   type LocalWorkspaceState,
   type MachineSnapshot,
   type PairMachineInput,
+  type PanelWindowState,
   type SendMessageInput,
   type SettingsPatchInput,
   type SettingsSnapshot,
@@ -112,6 +113,8 @@ let browserSettings: SettingsSnapshot = {
   },
   dataDir: '~/.o-machine-homie',
 };
+
+let browserPanelOpen = false;
 
 export const homieBridge = {
   // Domain 1: machine
@@ -314,14 +317,33 @@ export const homieBridge = {
   },
 
   // Domain 8: window
+  async getPanelWindowState(): Promise<PanelWindowState> {
+    if (!isTauriRuntime()) return { open: browserPanelOpen };
+    return invoke<PanelWindowState>(HOMIE_COMMANDS.WINDOW_PANEL_STATE);
+  },
+
   async openPanel(): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      browserPanelOpen = true;
+      return;
+    }
     await invoke<void>(HOMIE_COMMANDS.WINDOW_OPEN_PANEL);
   },
 
   async hidePanel(): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      browserPanelOpen = false;
+      return;
+    }
     await invoke<void>(HOMIE_COMMANDS.WINDOW_HIDE_PANEL);
+  },
+
+  async togglePanel(): Promise<PanelWindowState> {
+    if (!isTauriRuntime()) {
+      browserPanelOpen = !browserPanelOpen;
+      return { open: browserPanelOpen };
+    }
+    return invoke<PanelWindowState>(HOMIE_COMMANDS.WINDOW_TOGGLE_PANEL);
   },
 
   async togglePet(): Promise<void> {

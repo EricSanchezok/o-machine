@@ -6,7 +6,8 @@
 //! native macOS Overlay traffic lights + vibrancy, Pet-First startup, and edge-dock snapping.
 
 use o_machine_homie_core::contract::{
-    ConnectionState, EVENT_WINDOW_PANEL_PRESENT, EVENT_WINDOW_PET_SUMMON, PetDockSide,
+    ConnectionState, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_SUMMON, PanelWindowState,
+    PetDockSide,
 };
 use tauri::{
     AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _, WebviewWindow, WindowEvent,
@@ -98,9 +99,14 @@ pub fn configure_windows(app: &AppHandle) {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = panel_handle.hide();
+                publish_panel_open(&panel_app, false);
             }
             WindowEvent::Focused(false) => {
                 drag::cancel_active_drag_for(&panel_app, WINDOW_PANEL);
+                sync_panel_state(&panel_app);
+            }
+            WindowEvent::Focused(true) => {
+                sync_panel_state(&panel_app);
             }
             _ => {}
         });
@@ -130,6 +136,7 @@ pub fn configure_windows(app: &AppHandle) {
             focus_panel(app);
         } else {
             let _ = panel.hide();
+            publish_panel_open(app, false);
         }
     } else {
         tracing::warn!("panel window missing during desktop setup");
@@ -281,14 +288,35 @@ pub fn position_panel_near_pet(app: &AppHandle) {
     let _ = panel.set_position(LogicalPosition::new(target_x, target_y));
 }
 
-/// Shows and focuses Box 2 (`panel`), emitting [`EVENT_WINDOW_PANEL_PRESENT`] so its inner content
-/// plays a fluid spring entrance animation.
+/// Returns the current live OS visibility state of Box 2 (`panel`).
+pub fn panel_window_state(app: &AppHandle) -> PanelWindowState {
+    let open = app.get_webview_window(WINDOW_PANEL).is_some_and(|panel| {
+        panel.is_visible().unwrap_or(false) && !panel.is_minimized().unwrap_or(false)
+    });
+    PanelWindowState { open }
+}
+
+fn publish_panel_open(app: &AppHandle, open: bool) {
+    if app.state::<HomieAppState>().record_panel_open(open) {
+        let _ = app.emit(EVENT_WINDOW_PANEL_STATE, PanelWindowState { open });
+    }
+}
+
+/// Synchronizes Box 2 (`panel`)'s real OS visibility (`visible && !minimized`) with both windows,
+/// catching native macOS yellow-minimize, Dock restore, and `Cmd+H` transitions automatically.
+pub(crate) fn sync_panel_state(app: &AppHandle) {
+    let open = panel_window_state(app).open;
+    publish_panel_open(app, open);
+}
+
+/// Shows and focuses Box 2 (`panel`), broadcasting [`EVENT_WINDOW_PANEL_STATE`] (`open: true`)
+/// whenever `panel` transitions from hidden/minimized to open.
 pub fn focus_panel(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let _ = panel.show();
         let _ = panel.unminimize();
         let _ = panel.set_focus();
-        let _ = app.emit_to(WINDOW_PANEL, EVENT_WINDOW_PANEL_PRESENT, ());
+        publish_panel_open(app, true);
     }
 }
 
@@ -298,22 +326,22 @@ pub fn open_panel_near_pet(app: &AppHandle) {
     focus_panel(app);
 }
 
-/// Hides Box 2 (`panel`) back to background/tray.
+/// Hides Box 2 (`panel`) back to background/tray and broadcasts [`EVENT_WINDOW_PANEL_STATE`] (`open: false`).
 pub fn hide_panel(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let _ = panel.hide();
+        publish_panel_open(app, false);
     }
 }
 
-/// Toggles Box 2 (`panel`) visibility cleanly for the native pet context menu.
-pub fn toggle_panel_visibility(app: &AppHandle) {
-    let visible = app
-        .get_webview_window(WINDOW_PANEL)
-        .is_some_and(|panel| panel.is_visible().unwrap_or(false));
-    if visible {
+/// Toggles Box 2 (`panel`) open or closed cleanly for the Pet Panel orb and native context menu.
+pub fn toggle_panel_visibility(app: &AppHandle) -> PanelWindowState {
+    if panel_window_state(app).open {
         hide_panel(app);
+        PanelWindowState { open: false }
     } else {
         open_panel_near_pet(app);
+        PanelWindowState { open: true }
     }
 }
 

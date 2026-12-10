@@ -20,6 +20,8 @@ function messagePreviewText(msg: ChatMessage): string {
 }
 
 export function ChatView() {
+  const hydrated = useHomieStore((s) => s.hydrated);
+  const panelOpen = useHomieStore((s) => s.panelOpen);
   const connection = useHomieStore((s) => s.machine.connection);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
@@ -30,12 +32,13 @@ export function ChatView() {
   const [matches, setMatches] = useState<ChatMessage[] | null>(null);
   const [searching, setSearching] = useState(false);
 
-  // Clear pending Pet unread indicator once the user is actively viewing Chat.
+  // Clear pending Pet unread indicator ONLY while Panel is actually open and viewing Chat
+  // (never dismiss Pet's bubble from the background while Panel is hidden!).
   useEffect(() => {
-    if (unreadCount > 0) {
+    if (panelOpen && unreadCount > 0) {
       void dismissAvatarBubble();
     }
-  }, [unreadCount, dismissAvatarBubble]);
+  }, [panelOpen, unreadCount, dismissAvatarBubble]);
 
   // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.
   // Listen in capture phase so Escape consumes the keystroke before PanelSurface's hide handler.
@@ -72,6 +75,11 @@ export function ChatView() {
     } finally {
       setSearching(false);
     }
+  }
+
+  // Avoid flashing the unpaired onboarding card before initial store hydration finishes.
+  if (!hydrated) {
+    return null;
   }
 
   // Serene zero-fluff onboarding when unpaired with no messages.

@@ -9,7 +9,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Manager as _, WebviewWindow};
 
 use crate::app::HomieAppState;
-use crate::windows::{self, WINDOW_PANEL, WINDOW_PET};
+use crate::windows::{self, WINDOW_PET};
 
 const PET_MENU_TOGGLE_PANEL: &str = "pet_toggle_panel";
 const PET_MENU_TOGGLE_DND: &str = "pet_toggle_dnd";
@@ -20,7 +20,9 @@ const PET_MENU_HIDE_PET: &str = "pet_hide_pet";
 pub fn attach_pet_menu_handler(app: &AppHandle, pet: &WebviewWindow) {
     let handle = app.clone();
     pet.on_menu_event(move |_win, event| match event.id().as_ref() {
-        PET_MENU_TOGGLE_PANEL => windows::toggle_panel_visibility(&handle),
+        PET_MENU_TOGGLE_PANEL => {
+            let _ = windows::toggle_panel_visibility(&handle);
+        }
         PET_MENU_TOGGLE_DND => {
             let app_state = handle.state::<HomieAppState>();
             let runtime = app_state.runtime();
@@ -45,9 +47,7 @@ pub fn show_pet_context_menu(app: &AppHandle) {
     let runtime = app_state.runtime();
     let dnd = runtime.settings_snapshot().preferences.dnd;
     let docked = runtime.avatar_snapshot().dock.side != PetDockSide::None;
-    let panel_visible = app
-        .get_webview_window(WINDOW_PANEL)
-        .is_some_and(|panel| panel.is_visible().unwrap_or(false));
+    let panel_visible = windows::panel_window_state(app).open;
 
     let panel_label = if panel_visible {
         "收起主面板"

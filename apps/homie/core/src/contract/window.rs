@@ -34,3 +34,11 @@ pub struct PetDragFeedback {
     /// Screen edge currently primed for magnetic half-peek dock upon release.
     pub near_edge: PetDockSide,
 }
+
+/// Current visibility posture of Box 2 (`panel`) synchronized across OS window chrome and Pet UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelWindowState {
+    /// `true` while Box 2 (`panel`) is visible and unminimized on screen.
+    pub open: bool,
+}

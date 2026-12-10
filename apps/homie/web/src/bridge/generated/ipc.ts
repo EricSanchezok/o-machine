@@ -32,8 +32,10 @@ export const HOMIE_COMMANDS = {
   AVATAR_DISMISS_BUBBLE: 'homie_avatar_dismiss_bubble',
   SETTINGS_SNAPSHOT: 'homie_settings_snapshot',
   SETTINGS_PATCH: 'homie_settings_patch',
+  WINDOW_PANEL_STATE: 'homie_window_panel_state',
   WINDOW_OPEN_PANEL: 'homie_window_open_panel',
   WINDOW_HIDE_PANEL: 'homie_window_hide_panel',
+  WINDOW_TOGGLE_PANEL: 'homie_window_toggle_panel',
   WINDOW_TOGGLE_PET: 'homie_window_toggle_pet',
   WINDOW_TOGGLE_PET_DOCK: 'homie_window_toggle_pet_dock',
   WINDOW_SHOW_PET_MENU: 'homie_window_show_pet_menu',
@@ -54,7 +56,7 @@ export const HOMIE_EVENTS = {
   SETTINGS_CHANGED: 'homie://settings/changed',
   WINDOW_PET_DRAG: 'homie://window/pet_drag',
   WINDOW_PET_SUMMON: 'homie://window/pet_summon',
-  WINDOW_PANEL_PRESENT: 'homie://window/panel_present',
+  WINDOW_PANEL_STATE: 'homie://window/panel_state',
 } as const;
 
 export type HomieEventName = (typeof HOMIE_EVENTS)[keyof typeof HOMIE_EVENTS];

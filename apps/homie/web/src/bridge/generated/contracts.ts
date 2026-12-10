@@ -747,3 +747,9 @@ tiltDeg: number,
  */
 nearEdge: PetDockSide, };
 
+export type PanelWindowState = { 
+/**
+ * `true` while Box 2 (`panel`) is visible and unminimized on screen.
+ */
+open: boolean, };
+

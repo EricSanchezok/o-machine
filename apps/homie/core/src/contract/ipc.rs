@@ -94,10 +94,14 @@ pub const CMD_SETTINGS_PATCH: &str = "homie_settings_patch";
 // ---------------------------------------------------------------------------
 // Domain 8: window (OS-level Pet & Panel window focus/visibility)
 // ---------------------------------------------------------------------------
+/// Query the current visibility state of Box 2 (`panel`).
+pub const CMD_WINDOW_PANEL_STATE: &str = "homie_window_panel_state";
 /// Show and focus Box 2 (`panel`).
 pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
 /// Hide Box 2 (`panel`) back to background/tray.
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
+/// Toggle Box 2 (`panel`) open or closed cleanly, returning its updated [`super::PanelWindowState`].
+pub const CMD_WINDOW_TOGGLE_PANEL: &str = "homie_window_toggle_panel";
 /// Toggle Box 1 (`pet`) visibility.
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 /// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
@@ -134,8 +138,8 @@ pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
 pub const EVENT_WINDOW_PET_DRAG: &str = "homie://window/pet_drag";
 /// Pushed when the global wake shortcut summons Box 1 (`pet`)'s inline mini composer.
 pub const EVENT_WINDOW_PET_SUMMON: &str = "homie://window/pet_summon";
-/// Pushed whenever Box 2 (`panel`) is presented so its inner view plays a fluid spring entrance.
-pub const EVENT_WINDOW_PANEL_PRESENT: &str = "homie://window/panel_present";
+/// Pushed whenever Box 2 (`panel`)'s visibility (`open: true | false`) changes via Pet UI, OS chrome, or shortcuts.
+pub const EVENT_WINDOW_PANEL_STATE: &str = "homie://window/panel_state";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
@@ -168,8 +172,10 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("AVATAR_DISMISS_BUBBLE", CMD_AVATAR_DISMISS_BUBBLE),
     ("SETTINGS_SNAPSHOT", CMD_SETTINGS_SNAPSHOT),
     ("SETTINGS_PATCH", CMD_SETTINGS_PATCH),
+    ("WINDOW_PANEL_STATE", CMD_WINDOW_PANEL_STATE),
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
+    ("WINDOW_TOGGLE_PANEL", CMD_WINDOW_TOGGLE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
     ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
@@ -189,5 +195,5 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
     ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
     ("WINDOW_PET_SUMMON", EVENT_WINDOW_PET_SUMMON),
-    ("WINDOW_PANEL_PRESENT", EVENT_WINDOW_PANEL_PRESENT),
+    ("WINDOW_PANEL_STATE", EVENT_WINDOW_PANEL_STATE),
 ];

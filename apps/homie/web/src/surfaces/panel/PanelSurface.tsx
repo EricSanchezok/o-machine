@@ -2,10 +2,10 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, MotionConfig, motion, useAnimationControls } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
-import { HOMIE_EVENTS, homieBridge } from '@/bridge/client';
+import { homieBridge } from '@/bridge/client';
 import { type PanelTabId, useHomieStore } from '@/bridge/store';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
-import { SPRING_FLUID, VIEW_VARIANTS } from '@/design/motion';
+import { SPRING_FLUID, SPRING_SNAPPY, VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster } from '@/design/primitives';
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
@@ -30,6 +30,7 @@ function renderTabView(tab: PanelTabId) {
 }
 
 export function PanelSurface() {
+  const panelOpen = useHomieStore((s) => s.panelOpen);
   const activeTab = useHomieStore((s) => s.activeTab);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const commandOpen = useHomieStore((s) => s.commandOpen);
@@ -43,79 +44,88 @@ export function PanelSurface() {
 
   const surfaceControls = useAnimationControls();
   const hideTimerRef = useRef<number | null>(null);
-  const presentRafRef = useRef<number | null>(null);
+  const prevPanelOpenRef = useRef(false);
 
-  const clearPendingMotion = useCallback(() => {
+  const clearPendingHide = useCallback(() => {
     if (hideTimerRef.current !== null) {
       window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-    if (presentRafRef.current !== null) {
-      cancelAnimationFrame(presentRafRef.current);
-      presentRafRef.current = null;
-    }
   }, []);
 
   const playPanelEntrance = useCallback(() => {
-    clearPendingMotion();
+    clearPendingHide();
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    surfaceControls.set(
-      reduced ? { opacity: 0, y: 0, scale: 1 } : { opacity: 0, y: 12, scale: 0.97 },
-    );
-    presentRafRef.current = requestAnimationFrame(() => {
-      presentRafRef.current = null;
-      void surfaceControls.start({
-        opacity: 1,
-        y: 0,
-        scale: 1,
-        transition: reduced ? { duration: 0.14 } : SPRING_FLUID,
-      });
+    if (reduced) {
+      surfaceControls.set({ opacity: 1, y: 0, scale: 1 });
+      return;
+    }
+    // Keep content immediately legible on Frame 0 (never blank-flash to opacity 0) while giving
+    // a crisp, native sheet-like lift as Panel opens.
+    surfaceControls.set({ opacity: 0.9, y: 7, scale: 0.988 });
+    void surfaceControls.start({
+      opacity: 1,
+      y: 0,
+      scale: 1,
+      transition: SPRING_SNAPPY,
     });
-  }, [clearPendingMotion, surfaceControls]);
+  }, [clearPendingHide, surfaceControls]);
 
   const hidePanelSmoothly = useCallback(() => {
-    clearPendingMotion();
+    clearPendingHide();
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      void homieBridge.hidePanel();
+      return;
+    }
     void surfaceControls.start({
       opacity: 0,
-      y: reduced ? 0 : 8,
-      scale: reduced ? 1 : 0.975,
-      transition: { duration: 0.13, ease: 'easeIn' },
+      y: 6,
+      scale: 0.982,
+      transition: { duration: 0.12, ease: 'easeIn' },
     });
     hideTimerRef.current = window.setTimeout(() => {
       hideTimerRef.current = null;
-      void homieBridge.hidePanel();
-    }, 130);
-  }, [clearPendingMotion, surfaceControls]);
+      void homieBridge.hidePanel().finally(() => {
+        // Restore full opacity while hidden so the next OS window reveal is never blank.
+        surfaceControls.set({ opacity: 1, y: 0, scale: 1 });
+      });
+    }, 120);
+  }, [clearPendingHide, surfaceControls]);
 
   useEffect(() => {
-    playPanelEntrance();
-    return clearPendingMotion;
-  }, [clearPendingMotion, playPanelEntrance]);
+    const wasOpen = prevPanelOpenRef.current;
+    prevPanelOpenRef.current = panelOpen;
+    if (panelOpen && !wasOpen) {
+      playPanelEntrance();
+    } else if (!panelOpen) {
+      clearPendingHide();
+      surfaceControls.set({ opacity: 1, y: 0, scale: 1 });
+    }
+  }, [clearPendingHide, panelOpen, playPanelEntrance, surfaceControls]);
+
+  useEffect(() => clearPendingHide, [clearPendingHide]);
 
   useEffect(() => {
     void hydrate();
     let disposed = false;
-    let cleanups: Array<() => void> = [];
-    void Promise.all([
-      subscribe(),
-      homieBridge.onEvent<void>(HOMIE_EVENTS.WINDOW_PANEL_PRESENT, playPanelEntrance),
-    ]).then((unlisteners) => {
+    let cleanup: (() => void) | undefined;
+    void subscribe().then((unlisten) => {
       if (disposed) {
-        for (const fn of unlisteners) fn();
+        unlisten();
         return;
       }
-      cleanups = unlisteners;
+      cleanup = unlisten;
     });
     return () => {
       disposed = true;
-      for (const fn of cleanups) fn();
+      cleanup?.();
     };
-  }, [hydrate, playPanelEntrance, subscribe]);
+  }, [hydrate, subscribe]);
 
   useEffect(() => {
     let escapeBlockedByOverlay = false;
@@ -220,7 +230,7 @@ export function PanelSurface() {
         <Tooltip.Provider delay={260}>
           <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
             <motion.div
-              initial={{ opacity: 0, y: 12, scale: 0.97 }}
+              initial={{ opacity: 1, y: 0, scale: 1 }}
               animate={surfaceControls}
               className="relative flex h-full w-full flex-col overflow-hidden"
             >

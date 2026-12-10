@@ -6,7 +6,7 @@
 //! and active native drag coordination.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use o_machine_homie_core::contract::HomieEvent;
@@ -71,6 +71,7 @@ impl DesktopDragState {
 pub struct HomieAppState {
     runtime: HomieRuntime,
     drag_state: Arc<DesktopDragState>,
+    panel_open: Arc<AtomicBool>,
 }
 
 impl HomieAppState {
@@ -85,6 +86,7 @@ impl HomieAppState {
         Self {
             runtime: HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir),
             drag_state: Arc::new(DesktopDragState::default()),
+            panel_open: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -98,6 +100,13 @@ impl HomieAppState {
     #[inline]
     pub const fn drag_state(&self) -> &Arc<DesktopDragState> {
         &self.drag_state
+    }
+
+    /// Updates the tracked Box 2 (`panel`) visibility flag, returning `true` only when the state
+    /// actually transitioned so callers avoid emitting duplicate `EVENT_WINDOW_PANEL_STATE` events.
+    #[inline]
+    pub fn record_panel_open(&self, open: bool) -> bool {
+        self.panel_open.swap(open, Ordering::AcqRel) != open
     }
 
     /// Subscribes to [`HomieRuntime::subscribe`] and spawns the single event-bridge task that

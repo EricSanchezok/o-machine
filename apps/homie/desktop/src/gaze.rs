@@ -10,7 +10,7 @@ use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState};
 use tauri::{AppHandle, Manager as _};
 
 use crate::app::HomieAppState;
-use crate::windows::{PET_AVATAR_CENTER_Y_PT, WINDOW_PET};
+use crate::windows::{self, PET_AVATAR_CENTER_Y_PT, WINDOW_PET};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAZE_RADIUS_PT: f64 = 480.0;
@@ -33,6 +33,10 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
 
         loop {
             interval.tick().await;
+
+            // Keep `panelOpen` synced automatically even when OS chrome (e.g. macOS yellow
+            // minimize, Dock restore, Cmd+H) transitions `panel` without invoking our IPC.
+            windows::sync_panel_state(&app);
 
             let Some(pet) = app.get_webview_window(WINDOW_PET) else {
                 continue;
