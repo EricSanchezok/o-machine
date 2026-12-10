@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+
+## [v0.1.0-alpha.4] - 2026-12-10
+
+### Other Changes
+
+- pin actionlint v1.7.12 with SHA-256 and pass explicit 1.98.1 toolchain input (`8d33933`)
+- **release**: adopt multi-contributor release pipeline, channel isolation, and SLSA provenance (ADR 0029) (`f2f68d3`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 ## [v0.1.0-alpha.3] - 2026-12-09
 
 ### Features

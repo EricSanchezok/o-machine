@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/scheduler"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 name = "Persistent Scheduler & Proactive Wake"
 description = "Durable event-driven cron, reminder, idle, signal-watch, adaptive Bot self-wakeup, and default-ON proactive Heartbeat engine with client-ready calendar and preview APIs"
 protocol = "om-ext/1"
