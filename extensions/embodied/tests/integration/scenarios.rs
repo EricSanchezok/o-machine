@@ -1045,7 +1045,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
 
     let primary_cfg = MockCerebellumConfig::default();
     primary_cfg.fail_requests.store(true, Ordering::Relaxed);
-    let primary_srv = MockCerebellumServer::start(primary_cfg).await?;
+    let primary_srv = MockCerebellumServer::start(primary_cfg.clone()).await?;
 
     let fallback_cfg = MockCerebellumConfig::default();
     *fallback_cfg
@@ -1271,6 +1271,55 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         "circuit breaker must fail over to openai_fb and execute opt_b"
     );
 
+    // Verify primary circuit is open, a failing `cerebellum.test` keeps it open, and a passing
+    // `cerebellum.test` closes the circuit so the primary immediately resumes handling ticks.
+    let tripped = harness
+        .admin
+        .embodied_cerebellum_get("custom_primary")
+        .await?;
+    assert!(tripped.circuit_open);
+    assert!(tripped.consecutive_failures >= 2);
+
+    let failed_probe = harness
+        .admin
+        .embodied_cerebellum_test("custom_primary")
+        .await?;
+    assert!(!failed_probe.ok);
+    let still_tripped = harness
+        .admin
+        .embodied_cerebellum_get("custom_primary")
+        .await?;
+    assert!(still_tripped.circuit_open);
+
+    primary_cfg.fail_requests.store(false, Ordering::Relaxed);
+    let healthy_probe = harness
+        .admin
+        .embodied_cerebellum_test("custom_primary")
+        .await?;
+    assert!(
+        healthy_probe.ok,
+        "recovered primary probe should pass: {healthy_probe:?}"
+    );
+    let recovered = harness
+        .admin
+        .embodied_cerebellum_get("custom_primary")
+        .await?;
+    assert!(!recovered.circuit_open);
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert!(recovered.last_error.is_none());
+
+    body.send_perception(simple_perception(3, "primary recovered tick", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(4), || async {
+            body.executes.lock().await.iter().any(|e| {
+                matches!(&e.payload, BodyExecutePayload::Discrete { option_id, .. } if option_id == "opt_a")
+            })
+        })
+        .await,
+        "recovered custom_primary must resume executing opt_a after passing cerebellum.test"
+    );
+
     // Switch per-directive to stateful `vla_arm` (`ActionChunk`), verify chunk execution + `/reset` on detach!
     harness.oracle.push_turn(vec![CapabilityCall::new(
         "c3",
@@ -1289,7 +1338,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         .await?;
     let _ = harness.wait_bot_call_idle(&bot.id, "c3").await?;
 
-    body.send_perception(simple_perception(3, "vla tick", None))
+    body.send_perception(simple_perception(4, "vla tick", None))
         .await?;
     assert!(
         wait_until(Duration::from_secs(4), || async {

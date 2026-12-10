@@ -253,7 +253,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             .with_input_schema(cerebellum_id_schema("Target Cerebellum identifier.")),
             ControlActionSpec::new(
                 CONTROL_CEREBELLUM_TEST,
-                "Probe live connectivity and inference latency of a registered remote Cerebellum",
+                "Probe live connectivity and inference latency of a registered remote Cerebellum, resetting its circuit breaker if healthy",
             )
             .with_input_schema(cerebellum_id_schema("Target Cerebellum identifier.")),
             ControlActionSpec::new(

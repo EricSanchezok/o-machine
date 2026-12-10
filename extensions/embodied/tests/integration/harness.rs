@@ -400,10 +400,7 @@ impl MockCerebellumServer {
         cfg: MockCerebellumConfig,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let app = Router::new()
-            .route(
-                "/health",
-                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
-            )
+            .route("/health", get(handle_health))
             .route("/api/evaluate", post(handle_djev))
             .route("/v1/systemone", post(handle_typesafe_systemone))
             .route("/api/alpha/decisions", post(handle_openrouter_decisions))
@@ -411,10 +408,7 @@ impl MockCerebellumServer {
             .route("/step", post(handle_action_chunk))
             .route("/reset", post(handle_reset))
             .route("/custom", post(handle_custom))
-            .route(
-                "/custom/health",
-                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
-            )
+            .route("/custom/health", get(handle_health))
             .route("/custom/reset", post(handle_reset))
             .with_state(cfg.clone());
 
@@ -457,6 +451,13 @@ async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode,
         ));
     }
     None
+}
+
+async fn handle_health(State(cfg): State<MockCerebellumConfig>) -> (StatusCode, Json<Value>) {
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
 async fn handle_djev(
