@@ -18,7 +18,7 @@ export const CURATED_AVATAR_SKINS: readonly CuratedAvatarSkin[] = [
   { id: '106', label: '鸢尾紫' },
 ];
 
-const AUTO_SKIN_BY_UI_SKIN: Record<string, BoopFaceSkin> = {
+const AUTO_SKIN_BY_PANEL_SKIN: Record<string, BoopFaceSkin> = {
   ivory: '1010', // 磨砂陶土 (Gems · Clay)
   glass: '201', // 冰透蓝 (Ice glass · Blue)
 };
@@ -29,18 +29,18 @@ export function isValidBoopFaceSkin(code: string): code is BoopFaceSkin {
 
 /**
  * Resolves Homie's persisted `avatarSkin` preference (`"auto"` or a permanent 3–4 digit skin ID)
- * into a concrete BoopFace skin code harmonized with the active UI skin.
+ * into a concrete BoopFace skin code harmonized with the active panel skin.
  */
-export function resolveBoopFaceSkin(avatarSkinPref: string, uiSkin: string): BoopFaceSkin {
+export function resolveBoopFaceSkin(avatarSkinPref: string, panelSkin: string): BoopFaceSkin {
   if (avatarSkinPref !== 'auto' && isValidBoopFaceSkin(avatarSkinPref)) {
     return avatarSkinPref;
   }
-  return AUTO_SKIN_BY_UI_SKIN[uiSkin] ?? '1010';
+  return AUTO_SKIN_BY_PANEL_SKIN[panelSkin] ?? '1010';
 }
 
-export function getAvatarSkinTitle(avatarSkinPref: string, uiSkin: string): string {
+export function getAvatarSkinTitle(avatarSkinPref: string, panelSkin: string): string {
   if (avatarSkinPref === 'auto') {
-    const resolved = resolveBoopFaceSkin('auto', uiSkin);
+    const resolved = resolveBoopFaceSkin('auto', panelSkin);
     const info = SKINS[resolved];
     return info ? `自动 · ${info.title}` : '自动';
   }

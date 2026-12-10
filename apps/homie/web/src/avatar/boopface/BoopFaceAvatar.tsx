@@ -17,7 +17,7 @@ export { isBoopFaceAntennaHit };
  */
 export function BoopFaceAvatar({
   intent,
-  uiSkin,
+  panelSkin,
   avatarSkin,
   avatarRoundness,
   fileDropHover,
@@ -27,7 +27,7 @@ export function BoopFaceAvatar({
   onInteract,
 }: AvatarViewProps) {
   const bridge = useBoopFaceBridge({
-    uiSkin,
+    panelSkin,
     avatarSkin,
     avatarRoundness,
     pressActive,
@@ -61,7 +61,7 @@ export function BoopFaceAvatar({
   const activeBots = !dockTucked ? intent.activeBots.slice(0, 3) : [];
   const showUnread = intent.unreadCount > 0 && !intent.dnd;
   const showWarn = intent.connection === 'reconnecting' || intent.connection === 'offline';
-  const accentColor = uiSkin === 'glass' ? '#5258E8' : '#C96C3A';
+  const accentColor = panelSkin === 'glass' ? '#5258E8' : '#C96C3A';
 
   return (
     <div className="relative flex h-[198px] w-[240px] items-center justify-center overflow-visible select-none">

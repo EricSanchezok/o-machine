@@ -6,9 +6,8 @@
 //! `OMACHINE_HOMIE_*` definitions from [`o_machine_homie_core::env`].
 
 pub use o_machine_homie_core::env::{
-    EnvVarSpec, OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_ENDPOINT, OMACHINE_HOMIE_DIR,
-    OMACHINE_HOMIE_LOG_LEVEL, OMACHINE_HOMIE_WORKSPACE_BIN, OMACHINE_TOKEN, ResolvedHomieEnv,
-    resolve_process_env,
+    EnvVarSpec, OMACHINE_HOMIE_DIR, OMACHINE_HOMIE_LOG_LEVEL, OMACHINE_HOMIE_WORKSPACE_BIN,
+    ResolvedHomieEnv, resolve_process_env,
 };
 
 /// Authoritative list of environment variables inspected by the `homie` desktop binary.

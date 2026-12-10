@@ -51,15 +51,15 @@ function formatRecordedShortcut(ev: KeyboardEvent<HTMLButtonElement>): string | 
 
 export function SettingsView() {
   const settings = useHomieStore((s) => s.settings);
-  const updateSettings = useHomieStore((s) => s.updateSettings);
+  const patchSettings = useHomieStore((s) => s.patchSettings);
   const { preferences } = settings;
-  const activeSkin = resolveSkinId(preferences.skin);
+  const activePanelSkin = resolveSkinId(preferences.panelSkin);
 
   const [recordingShortcut, setRecordingShortcut] = useState(false);
 
-  async function applyPatch(patch: Parameters<typeof updateSettings>[0]) {
+  async function applyPatch(patch: Parameters<typeof patchSettings>[0]) {
     try {
-      await updateSettings(patch);
+      await patchSettings(patch);
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
@@ -133,14 +133,14 @@ export function SettingsView() {
         </div>
         <div className="flex items-center gap-1.5">
           {HOMIE_SKINS.map((entry) => {
-            const active = activeSkin === entry.id;
+            const active = activePanelSkin === entry.id;
             return (
               <motion.button
                 key={entry.id}
                 type="button"
                 whileTap={{ scale: 0.94 }}
                 transition={SPRING_SNAPPY}
-                onClick={() => void applyPatch({ skin: entry.id })}
+                onClick={() => void applyPatch({ panelSkin: entry.id })}
                 className={cn(
                   'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-colors outline-none focus:outline-none',
                   active
@@ -166,7 +166,7 @@ export function SettingsView() {
           fallback={<span className="inline-flex h-7 w-24 rounded-pill bg-wash" aria-hidden />}
         >
           <AvatarSkinPicker
-            uiSkin={activeSkin}
+            panelSkin={activePanelSkin}
             avatarSkin={preferences.avatarSkin}
             avatarRoundness={preferences.avatarRoundness}
             onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}

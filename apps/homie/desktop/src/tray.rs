@@ -16,10 +16,10 @@ const TRAY_QUIT: &str = "quit";
 
 /// Registers Homie's native system tray icon and minimal 3-item menu.
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_panel = MenuItem::with_id(app, TRAY_OPEN_PANEL, "Open Homie", true, None::<&str>)?;
+    let open_panel = MenuItem::with_id(app, TRAY_OPEN_PANEL, "打开 Homie", true, None::<&str>)?;
     let toggle_pet =
-        MenuItem::with_id(app, TRAY_TOGGLE_PET, "Show / Hide Pet", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, TRAY_QUIT, "Quit Homie", true, None::<&str>)?;
+        MenuItem::with_id(app, TRAY_TOGGLE_PET, "显示 / 隐藏桌宠", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, TRAY_QUIT, "退出 Homie", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open_panel, &toggle_pet, &quit])?;
 
     let mut builder = TrayIconBuilder::new()

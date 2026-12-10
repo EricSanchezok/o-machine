@@ -2,8 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Authoritative environment variable registry (`OMACHINE_HOMIE_*` and shared `OMACHINE_*`
-//! overrides) for `apps/homie`.
+//! Authoritative environment variable registry (`OMACHINE_HOMIE_*`) for `apps/homie`.
 
 use std::path::PathBuf;
 
@@ -13,12 +12,6 @@ pub const OMACHINE_HOMIE_DIR: &str = "OMACHINE_HOMIE_DIR";
 pub const OMACHINE_HOMIE_WORKSPACE_BIN: &str = "OMACHINE_HOMIE_WORKSPACE_BIN";
 /// Tracing filter override for Homie's desktop host logs (e.g. `info`, `debug`).
 pub const OMACHINE_HOMIE_LOG_LEVEL: &str = "OMACHINE_HOMIE_LOG_LEVEL";
-/// Optional endpoint override (`http://` or `https://`) for direct server connection.
-pub const OMACHINE_ENDPOINT: &str = "OMACHINE_ENDPOINT";
-/// Optional bearer token override for direct server connection.
-pub const OMACHINE_TOKEN: &str = "OMACHINE_TOKEN";
-/// Explicit opt-in allowing non-loopback plaintext `http://`/`ws://` endpoints.
-pub const OMACHINE_ALLOW_INSECURE_HTTP: &str = "OMACHINE_ALLOW_INSECURE_HTTP";
 
 /// Default directory name inside the user's home directory (`~/.o-machine-homie`).
 pub const DEFAULT_HOMIE_DIR_NAME: &str = ".o-machine-homie";
@@ -26,7 +19,7 @@ pub const DEFAULT_HOMIE_DIR_NAME: &str = ".o-machine-homie";
 /// Metadata descriptor for one supported environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvVarSpec {
-    /// Canonical `OMACHINE_*` environment variable name.
+    /// Canonical `OMACHINE_HOMIE_*` environment variable name.
     pub name: &'static str,
     /// Human-readable summary of the variable's effect.
     pub description: &'static str,
@@ -51,21 +44,6 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         description: "Diagnostic tracing filter level for Homie (e.g. info, debug)",
         secret: false,
     },
-    EnvVarSpec {
-        name: OMACHINE_ENDPOINT,
-        description: "Optional O-Machine server endpoint override",
-        secret: false,
-    },
-    EnvVarSpec {
-        name: OMACHINE_TOKEN,
-        description: "Optional O-Machine bearer token override",
-        secret: true,
-    },
-    EnvVarSpec {
-        name: OMACHINE_ALLOW_INSECURE_HTTP,
-        description: "Allow non-loopback plaintext http:// or ws:// server endpoints (1/true)",
-        secret: false,
-    },
 ];
 
 /// Snapshot of resolved non-secret environment configuration for `apps/homie`.
@@ -77,12 +55,6 @@ pub struct ResolvedHomieEnv {
     pub workspace_bin: Option<PathBuf>,
     /// Optional log filter override.
     pub log_level: Option<String>,
-    /// Optional server endpoint override.
-    pub endpoint: Option<String>,
-    /// Whether `OMACHINE_TOKEN` is populated (secret value stays out of debug snapshots).
-    pub has_token_override: bool,
-    /// Whether non-loopback insecure HTTP is explicitly enabled.
-    pub allow_insecure_http: bool,
 }
 
 /// Computes the default Homie local data directory (`~/.o-machine-homie`) from an injectable
@@ -102,17 +74,11 @@ pub fn resolve_env_from(lookup: impl Fn(&str) -> Option<String>) -> ResolvedHomi
     let homie_dir = default_homie_dir(&lookup);
     let workspace_bin = non_empty(lookup(OMACHINE_HOMIE_WORKSPACE_BIN)).map(PathBuf::from);
     let log_level = non_empty(lookup(OMACHINE_HOMIE_LOG_LEVEL));
-    let endpoint = non_empty(lookup(OMACHINE_ENDPOINT));
-    let has_token_override = non_empty(lookup(OMACHINE_TOKEN)).is_some();
-    let allow_insecure_http = parse_truthy(lookup(OMACHINE_ALLOW_INSECURE_HTTP).as_deref());
 
     ResolvedHomieEnv {
         homie_dir,
         workspace_bin,
         log_level,
-        endpoint,
-        has_token_override,
-        allow_insecure_http,
     }
 }
 
@@ -129,14 +95,5 @@ fn non_empty(raw: Option<String>) -> Option<String> {
         } else {
             Some(trimmed.to_owned())
         }
-    })
-}
-
-fn parse_truthy(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
     })
 }

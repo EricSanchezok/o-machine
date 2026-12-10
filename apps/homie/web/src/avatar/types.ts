@@ -9,7 +9,7 @@ export type AvatarVisualIntent = Omit<AvatarIntent, 'gaze'>;
 
 export interface AvatarViewProps {
   intent: AvatarVisualIntent;
-  uiSkin: string;
+  panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
   fileDropHover: boolean;

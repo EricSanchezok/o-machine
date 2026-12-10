@@ -18,9 +18,9 @@ pub mod store;
 
 pub use contract::HomieEvent;
 pub use env::{
-    ENV_SPECS, EnvVarSpec, OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_ENDPOINT, OMACHINE_HOMIE_DIR,
-    OMACHINE_HOMIE_LOG_LEVEL, OMACHINE_HOMIE_WORKSPACE_BIN, OMACHINE_TOKEN, ResolvedHomieEnv,
-    default_homie_dir, resolve_env_from, resolve_process_env,
+    ENV_SPECS, EnvVarSpec, OMACHINE_HOMIE_DIR, OMACHINE_HOMIE_LOG_LEVEL,
+    OMACHINE_HOMIE_WORKSPACE_BIN, ResolvedHomieEnv, default_homie_dir, resolve_env_from,
+    resolve_process_env,
 };
 pub use error::{HomieError, HomieErrorPayload, Result};
 pub use layout::{

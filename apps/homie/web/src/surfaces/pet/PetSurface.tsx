@@ -33,13 +33,13 @@ export function PetSurface() {
       }),
     ),
   );
-  const uiSkin = useHomieStore((s) => s.settings.preferences.skin);
+  const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
   const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
-  const dismissBubble = useHomieStore((s) => s.dismissBubble);
+  const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
@@ -245,7 +245,7 @@ export function PetSurface() {
   }
 
   function handleBubbleOpen() {
-    void dismissBubble();
+    void dismissAvatarBubble();
     void homieBridge.openPanel();
   }
 
@@ -262,12 +262,12 @@ export function PetSurface() {
           <PetBubble
             bubble={avatar.bubble}
             onOpen={handleBubbleOpen}
-            onDismiss={() => void dismissBubble()}
+            onDismiss={() => void dismissAvatarBubble()}
           />
 
           <BoopFaceAvatar
             intent={avatar}
-            uiSkin={uiSkin}
+            panelSkin={panelSkin}
             avatarSkin={avatarSkin}
             avatarRoundness={avatarRoundness}
             fileDropHover={fileDropHover}

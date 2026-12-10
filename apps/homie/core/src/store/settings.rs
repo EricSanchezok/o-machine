@@ -9,7 +9,7 @@ use std::fs;
 use host::fs::{ensure_secure_dir, write_bytes_atomic};
 use serde::{Deserialize, Serialize};
 
-use crate::contract::WindowPreferences;
+use crate::contract::HomiePreferences;
 use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 
@@ -39,7 +39,7 @@ pub struct PersistedSettings {
     pub schema_version: u32,
     /// Desktop UI, hotkey, theme, and Do-Not-Disturb preferences.
     #[serde(default)]
-    pub preferences: WindowPreferences,
+    pub preferences: HomiePreferences,
     /// Local workspace sidecar opt-in preferences.
     #[serde(default)]
     pub local_workspace: PersistedWorkspacePrefs,
@@ -53,7 +53,7 @@ impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
-            preferences: WindowPreferences::default(),
+            preferences: HomiePreferences::default(),
             local_workspace: PersistedWorkspacePrefs::default(),
         }
     }

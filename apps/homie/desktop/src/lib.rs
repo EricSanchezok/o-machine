@@ -9,10 +9,12 @@ pub mod commands;
 pub mod drag;
 pub mod env;
 pub mod gaze;
+pub mod menu;
 pub mod shortcuts;
 pub mod tray;
 pub mod windows;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use tauri::{Manager as _, RunEvent};
@@ -37,7 +39,14 @@ fn init_tracing(log_level: Option<&str>) {
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
     init_tracing(resolved_env.log_level.as_deref());
-    let state = HomieAppState::new(resolved_env.homie_dir);
+    let current_exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let state = HomieAppState::new(
+        resolved_env.homie_dir,
+        resolved_env.workspace_bin,
+        current_exe_dir,
+    );
 
     let builder = tauri::Builder::default()
         .manage(state)

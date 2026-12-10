@@ -102,7 +102,7 @@ const DEFAULT_WORKSPACE: LocalWorkspaceState = {
 let browserSettings: SettingsSnapshot = {
   preferences: {
     theme: 'system',
-    skin: DEFAULT_SKIN_ID,
+    panelSkin: DEFAULT_SKIN_ID,
     avatarSkin: 'auto',
     avatarRoundness: 50,
     wakeShortcut: 'Alt+Space',
@@ -276,11 +276,7 @@ export const homieBridge = {
             ? 'typing'
             : 'idle',
         mood:
-          interaction.kind === 'pet' ||
-          interaction.kind === 'poke' ||
-          interaction.kind === 'drop_files'
-            ? 'happy'
-            : 'curious',
+          interaction.kind === 'poke' || interaction.kind === 'drop_files' ? 'happy' : 'curious',
       };
     }
     return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { interaction });
@@ -297,14 +293,14 @@ export const homieBridge = {
     return invoke<SettingsSnapshot>(HOMIE_COMMANDS.SETTINGS_SNAPSHOT);
   },
 
-  async updateSettings(patch: SettingsPatchInput): Promise<SettingsSnapshot> {
+  async patchSettings(patch: SettingsPatchInput): Promise<SettingsSnapshot> {
     if (!isTauriRuntime()) {
       browserSettings = {
         ...browserSettings,
         preferences: {
           ...browserSettings.preferences,
           ...(patch.theme !== null ? { theme: patch.theme } : {}),
-          ...(patch.skin !== null ? { skin: patch.skin } : {}),
+          ...(patch.panelSkin !== null ? { panelSkin: patch.panelSkin } : {}),
           ...(patch.avatarSkin !== null ? { avatarSkin: patch.avatarSkin } : {}),
           ...(patch.avatarRoundness !== null ? { avatarRoundness: patch.avatarRoundness } : {}),
           ...(patch.wakeShortcut !== null ? { wakeShortcut: patch.wakeShortcut } : {}),
@@ -332,11 +328,6 @@ export const homieBridge = {
   async togglePet(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET);
-  },
-
-  async syncPetDock(): Promise<AvatarIntent> {
-    if (!isTauriRuntime()) return DEFAULT_AVATAR;
-    return invoke<AvatarIntent>(HOMIE_COMMANDS.WINDOW_SYNC_PET_DOCK);
   },
 
   async showPetContextMenu(): Promise<void> {

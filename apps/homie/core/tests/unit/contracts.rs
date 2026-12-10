@@ -17,7 +17,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 36);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 35);
     assert_eq!(ALL_IPC_EVENTS.len(), 9);
 
     let mut cmd_names = BTreeSet::new();
@@ -119,21 +119,21 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
 
     let updated = runtime.patch_settings(&SettingsPatchInput {
         theme: Some(ThemeMode::Dark),
-        skin: Some("glass".to_owned()),
+        panel_skin: Some("glass".to_owned()),
         avatar_skin: Some("1010".to_owned()),
         avatar_roundness: Some(72),
         dnd: Some(true),
         ..SettingsPatchInput::default()
     })?;
     assert_eq!(updated.preferences.theme, ThemeMode::Dark);
-    assert_eq!(updated.preferences.skin, "glass");
+    assert_eq!(updated.preferences.panel_skin, "glass");
     assert_eq!(updated.preferences.avatar_skin, "1010");
     assert_eq!(updated.preferences.avatar_roundness, 72);
     assert!(updated.preferences.dnd);
     assert!(runtime.avatar_snapshot().dnd);
 
     let bad_skin = runtime.patch_settings(&SettingsPatchInput {
-        skin: Some("../invalid".to_owned()),
+        panel_skin: Some("../invalid".to_owned()),
         ..SettingsPatchInput::default()
     });
     assert!(matches!(bad_skin, Err(HomieError::InvalidArgument(_))));
@@ -163,7 +163,7 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
         reloaded.settings_snapshot().preferences.theme,
         ThemeMode::Dark
     );
-    assert_eq!(reloaded.settings_snapshot().preferences.skin, "glass");
+    assert_eq!(reloaded.settings_snapshot().preferences.panel_skin, "glass");
     assert_eq!(reloaded.settings_snapshot().preferences.avatar_skin, "1010");
     assert_eq!(
         reloaded.settings_snapshot().preferences.avatar_roundness,

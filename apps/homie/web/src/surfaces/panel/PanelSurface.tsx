@@ -36,9 +36,9 @@ export function PanelSurface() {
   const commandOpen = useHomieStore((s) => s.commandOpen);
   const setCommandOpen = useHomieStore((s) => s.setCommandOpen);
   const theme = useHomieStore((s) => s.settings.preferences.theme);
-  const skin = useHomieStore((s) => s.settings.preferences.skin);
+  const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const dnd = useHomieStore((s) => s.settings.preferences.dnd);
-  const updateSettings = useHomieStore((s) => s.updateSettings);
+  const patchSettings = useHomieStore((s) => s.patchSettings);
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
 
@@ -129,16 +129,16 @@ export function PanelSurface() {
           ),
         onSelect: () => {
           const next = theme === 'dark' ? 'light' : 'dark';
-          void updateSettings({ theme: next });
+          void patchSettings({ theme: next });
         },
       },
-      ...HOMIE_SKINS.filter((entry) => entry.id !== skin).map((entry) => ({
+      ...HOMIE_SKINS.filter((entry) => entry.id !== panelSkin).map((entry) => ({
         id: `skin-${entry.id}`,
         label: `切换皮肤 · ${entry.label}`,
         group: '外观',
         icon: <SkinIcon className="h-3.5 w-3.5" />,
         onSelect: () => {
-          void updateSettings({ skin: entry.id });
+          void patchSettings({ panelSkin: entry.id });
         },
       })),
       {
@@ -148,12 +148,12 @@ export function PanelSurface() {
         icon: <DndIcon className="h-3.5 w-3.5" />,
         onSelect: () => {
           const next = !dnd;
-          void updateSettings({ dnd: next });
+          void patchSettings({ dnd: next });
           toast(next ? '已进入勿扰休眠' : '已恢复提醒');
         },
       },
     ],
-    [dnd, setActiveTab, skin, theme, updateSettings],
+    [dnd, panelSkin, patchSettings, setActiveTab, theme],
   );
 
   return (

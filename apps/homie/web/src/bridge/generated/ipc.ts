@@ -35,7 +35,6 @@ export const HOMIE_COMMANDS = {
   WINDOW_OPEN_PANEL: 'homie_window_open_panel',
   WINDOW_HIDE_PANEL: 'homie_window_hide_panel',
   WINDOW_TOGGLE_PET: 'homie_window_toggle_pet',
-  WINDOW_SYNC_PET_DOCK: 'homie_window_sync_pet_dock',
   WINDOW_SHOW_PET_MENU: 'homie_window_show_pet_menu',
   WINDOW_TRACK_DRAG: 'homie_window_track_drag',
   WINDOW_STOP_DRAG: 'homie_window_stop_drag',

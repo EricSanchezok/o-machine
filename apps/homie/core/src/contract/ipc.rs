@@ -78,7 +78,7 @@ pub const CMD_WORKSPACE_CONFIGURE: &str = "homie_workspace_configure";
 // ---------------------------------------------------------------------------
 /// Fetch the current [`super::AvatarIntent`].
 pub const CMD_AVATAR_SNAPSHOT: &str = "homie_avatar_snapshot";
-/// Forward a local avatar micro-interaction (`click`, `pet`, `poke`, `drop_files`).
+/// Forward a local avatar micro-interaction (`click`, `poke`, `typing`, `drop_files`).
 pub const CMD_AVATAR_INTERACT: &str = "homie_avatar_interact";
 /// Dismiss any active floating `PetBubble` and mark unread notifications seen.
 pub const CMD_AVATAR_DISMISS_BUBBLE: &str = "homie_avatar_dismiss_bubble";
@@ -100,8 +100,6 @@ pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
 /// Toggle Box 1 (`pet`) visibility.
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
-/// Snap or undock Box 1 (`pet`) relative to the active monitor's left/right work-area edge.
-pub const CMD_WINDOW_SYNC_PET_DOCK: &str = "homie_window_sync_pet_dock";
 /// Open the native OS right-click context menu anchored to Box 1 (`pet`).
 pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 /// Track a native OS-cursor window drag (and Pet click-vs-hold-vs-drag arbitration) until release.
@@ -167,7 +165,6 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
-    ("WINDOW_SYNC_PET_DOCK", CMD_WINDOW_SYNC_PET_DOCK),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),

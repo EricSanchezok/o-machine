@@ -6,10 +6,16 @@
 
 use std::collections::BTreeMap;
 
+use proto::BotId;
+use proto::control::BotTalkRequest;
+use proto::event::{Part, Priority};
 use proto::store::{BotStatus, BotSummary as ProtoBotSummary};
 
-use crate::contract::{BotRunState, BotSummary, BotsSnapshot};
-use crate::runtime::chat::now_epoch_ms;
+use crate::contract::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
+use crate::error::{HomieError, Result};
+use crate::runtime::HomieRuntime;
+use crate::runtime::chat::{generate_idempotency_key, now_epoch_ms};
+use crate::runtime::session::refresh_bots_roster;
 
 /// In-memory projection of specialist Bots mirrored from `oms`.
 #[derive(Debug, Default)]
@@ -133,4 +139,62 @@ const fn map_bot_status(status: BotStatus) -> BotRunState {
         BotStatus::Cancelled => BotRunState::Cancelled,
         BotStatus::Closed => BotRunState::Closed,
     }
+}
+
+impl HomieRuntime {
+    /// Returns the current [`BotsSnapshot`].
+    pub fn bot_snapshot(&self) -> BotsSnapshot {
+        self.shared.read_state().bots.snapshot()
+    }
+
+    /// Delivers an asynchronous message directly to a specialist Bot via `bot.talk`.
+    pub async fn talk_bot(&self, input: &BotTalkInput) -> Result<BotsSnapshot> {
+        let session = self.active_session()?;
+        let bot_id = parse_bot_id(&input.bot_id)?;
+        let text = input.text.trim();
+        if text.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "bot message text must not be empty".to_owned(),
+            ));
+        }
+        let req = BotTalkRequest {
+            bot_id,
+            parts: vec![Part::Text {
+                text: input.text.clone(),
+            }],
+            priority: if input.urgent {
+                Priority::Urgent
+            } else {
+                Priority::Normal
+            },
+            idempotency_key: Some(generate_idempotency_key()),
+        };
+        let _ = session.client.bots().talk(&req).await?;
+        let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
+        Ok(self.bot_snapshot())
+    }
+
+    /// Stops an actively running specialist Bot via `bot.stop`.
+    pub async fn stop_bot(&self, bot_id: &str) -> Result<bool> {
+        let session = self.active_session()?;
+        let parsed = parse_bot_id(bot_id)?;
+        let stopped = session.client.bots().stop(&parsed).await?;
+        let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
+        Ok(stopped)
+    }
+
+    /// Permanently closes/archives a specialist Bot via `bot.close`.
+    pub async fn close_bot(&self, bot_id: &str) -> Result<BotsSnapshot> {
+        let session = self.active_session()?;
+        let parsed = parse_bot_id(bot_id)?;
+        let _ = session.client.bots().close(&parsed).await?;
+        let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
+        Ok(self.bot_snapshot())
+    }
+}
+
+fn parse_bot_id(raw: &str) -> Result<BotId> {
+    let trimmed = raw.trim();
+    BotId::new(trimmed)
+        .map_err(|err| HomieError::InvalidArgument(format!("invalid bot_id '{raw}': {err}")))
 }

@@ -181,15 +181,13 @@ pub struct AvatarIntent {
     pub bubble: Option<PetBubble>,
 }
 
-/// Local physical interactions emitted from `AvatarView` or `ChatComposer` back to `core`.
+/// Local physical interactions emitted from `BoopFaceAvatar` or `ChatComposer` back to `core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AvatarInteraction {
     /// Primary click to open or toggle the `panel` window.
     Click,
-    /// Gentle hover/pet gesture on the companion.
-    Pet,
-    /// Playful poke gesture.
+    /// Playful poke or forehead-petting reaction emitted by `BoopFace`.
     Poke,
     /// User started or stopped typing inside Box 2 (`panel`)'s chat composer.
     Typing {

@@ -17,15 +17,15 @@ import { Slider } from '@/design/primitives/Slider';
 const ROUNDNESS_SYNC_THROTTLE_MS = 75;
 
 export interface AvatarSkinPickerProps {
-  uiSkin: string;
+  panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
   onChangeSkin: (skin: string) => void;
   onChangeRoundness: (roundness: number) => void;
 }
 
-function SkinSwatchDot({ skinId, uiSkin }: { skinId: string; uiSkin: string }) {
-  const resolved = resolveBoopFaceSkin(skinId, uiSkin);
+function SkinSwatchDot({ skinId, panelSkin }: { skinId: string; panelSkin: string }) {
+  const resolved = resolveBoopFaceSkin(skinId, panelSkin);
   const info = SKINS[resolved];
   const c0 = info?.base[0] ?? '#e6b59a';
   const c1 = info?.base[2] ?? info?.base[1] ?? '#c58065';
@@ -46,7 +46,7 @@ function SkinSwatchDot({ skinId, uiSkin }: { skinId: string; uiSkin: string }) {
  * encapsulated inside the avatar visual sandbox.
  */
 export function AvatarSkinPicker({
-  uiSkin,
+  panelSkin,
   avatarSkin,
   avatarRoundness,
   onChangeSkin,
@@ -120,7 +120,7 @@ export function AvatarSkinPicker({
   }
 
   const displayedRoundness = localRoundness;
-  const currentTitle = getAvatarSkinTitle(avatarSkin, uiSkin);
+  const currentTitle = getAvatarSkinTitle(avatarSkin, panelSkin);
   const activeSeries = SKIN_SERIES.find((s) => s.id === activeSeriesId);
 
   return (
@@ -138,7 +138,7 @@ export function AvatarSkinPicker({
           transition={SPRING_SNAPPY}
           className="inline-flex cursor-pointer items-center gap-1.5 rounded-pill bg-floating px-3 py-1 text-xs font-medium text-primary shadow-float transition-colors outline-none hover:bg-wash-hover focus:outline-none"
         >
-          <SkinSwatchDot skinId={avatarSkin} uiSkin={uiSkin} />
+          <SkinSwatchDot skinId={avatarSkin} panelSkin={panelSkin} />
           <span className="max-w-28 truncate">{currentTitle}</span>
           <CaretDownIcon className="h-3 w-3 text-muted" />
         </motion.button>
@@ -196,7 +196,7 @@ export function AvatarSkinPicker({
                         : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
                     )}
                   >
-                    <SkinSwatchDot skinId={item.id} uiSkin={uiSkin} />
+                    <SkinSwatchDot skinId={item.id} panelSkin={panelSkin} />
                     <span className="min-w-0 flex-1 truncate">{item.label}</span>
                     {selected ? <CheckIcon className="h-3 w-3 shrink-0 text-accent" /> : null}
                   </button>
@@ -218,7 +218,7 @@ export function AvatarSkinPicker({
                         : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
                     )}
                   >
-                    <SkinSwatchDot skinId={code} uiSkin={uiSkin} />
+                    <SkinSwatchDot skinId={code} panelSkin={panelSkin} />
                     <span className="min-w-0 flex-1 truncate">{info.title}</span>
                     {selected ? <CheckIcon className="h-3 w-3 shrink-0 text-accent" /> : null}
                   </button>

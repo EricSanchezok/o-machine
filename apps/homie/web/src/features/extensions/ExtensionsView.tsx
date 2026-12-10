@@ -124,7 +124,7 @@ export function ExtensionsView() {
           <div className="flex min-w-0 items-center gap-3">
             <FolderIcon className="h-4 w-4 shrink-0 text-accent" />
             <div className="min-w-0">
-              <p className="truncate text-sm font-medium text-primary">Local Workspace</p>
+              <p className="truncate text-sm font-medium text-primary">本地工作区</p>
               {workspace.rootDir ? (
                 <p className="truncate font-mono text-2xs text-muted">{workspace.rootDir}</p>
               ) : null}

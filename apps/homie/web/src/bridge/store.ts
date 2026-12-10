@@ -60,18 +60,17 @@ interface HomieStoreState {
   refreshExtensions: () => Promise<ExtensionsSnapshot>;
   configureWorkspace: (input: WorkspaceConfigureInput) => Promise<LocalWorkspaceState>;
 
-  updateSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
+  patchSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
-  dismissBubble: () => Promise<void>;
-  syncPetDock: () => Promise<void>;
+  dismissAvatarBubble: () => Promise<void>;
   appendStagedAttachments: (paths: string[]) => void;
   consumeStagedAttachments: () => string[];
 }
 
-function applyAppearanceToDocument(theme: ThemeMode, skin: string): void {
+function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
   if (typeof document !== 'undefined') {
     document.documentElement.setAttribute('data-theme', theme);
-    document.documentElement.setAttribute('data-skin', resolveSkinId(skin));
+    document.documentElement.setAttribute('data-skin', resolveSkinId(panelSkin));
   }
 }
 
@@ -207,7 +206,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   settings: {
     preferences: {
       theme: 'system',
-      skin: DEFAULT_SKIN_ID,
+      panelSkin: DEFAULT_SKIN_ID,
       avatarSkin: 'auto',
       avatarRoundness: 50,
       wakeShortcut: 'Alt+Space',
@@ -236,7 +235,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       homieBridge.getWorkspaceSnapshot(),
       homieBridge.getSettingsSnapshot(),
     ]);
-    applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
+    applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
     set({ hydrated: true, machine, avatar, chat, bots, extensions, workspace, settings });
   },
 
@@ -295,7 +294,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         set({ workspace });
       }),
       homieBridge.onEvent<SettingsSnapshot>(HOMIE_EVENTS.SETTINGS_CHANGED, (settings) => {
-        applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
+        applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
         set({ settings });
       }),
     ]);
@@ -376,10 +375,10 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return workspace;
   },
 
-  updateSettings: async (partial) => {
+  patchSettings: async (partial) => {
     const patch: SettingsPatchInput = {
       theme: partial.theme ?? null,
-      skin: partial.skin ?? null,
+      panelSkin: partial.panelSkin ?? null,
       avatarSkin: partial.avatarSkin ?? null,
       avatarRoundness: partial.avatarRoundness ?? null,
       wakeShortcut: partial.wakeShortcut ?? null,
@@ -387,8 +386,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       dnd: partial.dnd ?? null,
       launchAtLogin: partial.launchAtLogin ?? null,
     };
-    const settings = await homieBridge.updateSettings(patch);
-    applyAppearanceToDocument(settings.preferences.theme, settings.preferences.skin);
+    const settings = await homieBridge.patchSettings(patch);
+    applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
     const avatar = await homieBridge.getAvatarIntent();
     set((prev) => ({ settings, avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
@@ -398,14 +397,9 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 
-  dismissBubble: async () => {
+  dismissAvatarBubble: async () => {
     const avatar = await homieBridge.dismissAvatarBubble();
     set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
-  },
-
-  syncPetDock: async () => {
-    const avatar = await homieBridge.syncPetDock();
-    set({ avatar });
   },
 
   appendStagedAttachments: (paths) => {

@@ -3,17 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Strictly two-window (`pet` + `panel`) lifecycle management, native OS vibrancy,
-//! smart pet-anchored panel positioning, edge-dock snapping, and native pet context menu.
+//! smart pet-anchored panel positioning, and edge-dock snapping.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
-use o_machine_homie_core::contract::{PetDockSide, SettingsPatchInput};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use o_machine_homie_core::contract::PetDockSide;
 use tauri::{AppHandle, LogicalPosition, Manager as _, WebviewWindow, WindowEvent};
 
 use crate::app::HomieAppState;
+use crate::{drag, menu};
 
 /// Canonical Tauri window label for Box 1 (ambient floating companion stage).
 pub const WINDOW_PET: &str = "pet";
@@ -25,37 +21,6 @@ const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
 const FIRST_RUN_PET_MARGIN_PT: f64 = 28.0;
 const UNDOCK_INSET_PT: f64 = 56.0;
-const DIRECT_FOCUS_HANDOFF_WINDOW: Duration = Duration::from_millis(400);
-
-static PANEL_WAS_FRONT_BEFORE_PET: AtomicBool = AtomicBool::new(false);
-static PANEL_LAST_BLURRED_AT: Mutex<Option<Instant>> = Mutex::new(None);
-
-fn record_panel_focus(focused: bool) {
-    if focused {
-        PANEL_WAS_FRONT_BEFORE_PET.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = PANEL_LAST_BLURRED_AT.lock() {
-            *guard = None;
-        }
-    } else if let Ok(mut guard) = PANEL_LAST_BLURRED_AT.lock() {
-        *guard = Some(Instant::now());
-    }
-}
-
-fn record_pet_focus(focused: bool) {
-    if focused {
-        let handed_off_from_panel = PANEL_LAST_BLURRED_AT
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
-            .is_some_and(|blurred_at| blurred_at.elapsed() <= DIRECT_FOCUS_HANDOFF_WINDOW);
-        PANEL_WAS_FRONT_BEFORE_PET.store(handed_off_from_panel, Ordering::Relaxed);
-    }
-}
-
-const PET_MENU_TOGGLE_PANEL: &str = "pet_toggle_panel";
-const PET_MENU_TOGGLE_DND: &str = "pet_toggle_dnd";
-const PET_MENU_TOGGLE_DOCK: &str = "pet_toggle_dock";
-const PET_MENU_HIDE_PET: &str = "pet_hide_pet";
 
 #[derive(Debug, Clone, Copy)]
 struct WorkAreaLogical {
@@ -86,22 +51,26 @@ fn monitor_work_area_logical(win: &WebviewWindow, scale: f64) -> Option<WorkArea
 
 /// Applies initial platform-native visual effects (macOS frosted glass / Windows Mica) to `panel`,
 /// places `pet` cleanly at the bottom-right corner on first run if overlapping `panel`, and
-/// registers the native right-click context menu handler on `pet`.
+/// registers window focus and native context-menu handlers.
 pub fn configure_windows(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         // Always enforce frameless glass chrome even if an older window-state file stored `decorated: true`.
         let _ = panel.set_decorations(false);
 
         let panel_handle = panel.clone();
+        let panel_app = app.clone();
         panel.on_window_event(move |event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = panel_handle.hide();
             }
             WindowEvent::Focused(focused) => {
-                record_panel_focus(*focused);
+                panel_app
+                    .state::<HomieAppState>()
+                    .window_state()
+                    .record_panel_focus(*focused);
                 if !focused {
-                    crate::drag::cancel_active_drag_for(WINDOW_PANEL);
+                    drag::cancel_active_drag_for(&panel_app, WINDOW_PANEL);
                 }
             }
             _ => {}
@@ -133,33 +102,20 @@ pub fn configure_windows(app: &AppHandle) {
 
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         let _ = pet.set_decorations(false);
-        pet.on_window_event(|event| {
+        let pet_app = app.clone();
+        pet.on_window_event(move |event| {
             if let WindowEvent::Focused(focused) = event {
-                record_pet_focus(*focused);
+                pet_app
+                    .state::<HomieAppState>()
+                    .window_state()
+                    .record_pet_focus(*focused);
                 if !focused {
-                    crate::drag::cancel_active_drag_for(WINDOW_PET);
+                    drag::cancel_active_drag_for(&pet_app, WINDOW_PET);
                 }
             }
         });
         place_pet_cleanly_if_overlapping(app, &pet);
-
-        // Register native context menu event dispatcher once on the `pet` window.
-        let handle = app.clone();
-        pet.on_menu_event(move |_win, event| match event.id().as_ref() {
-            PET_MENU_TOGGLE_PANEL => toggle_panel_near_pet(&handle),
-            PET_MENU_TOGGLE_DND => {
-                let app_state = handle.state::<HomieAppState>();
-                let runtime = app_state.runtime();
-                let next_dnd = !runtime.settings_snapshot().preferences.dnd;
-                let _ = runtime.patch_settings(&SettingsPatchInput {
-                    dnd: Some(next_dnd),
-                    ..SettingsPatchInput::default()
-                });
-            }
-            PET_MENU_TOGGLE_DOCK => toggle_pet_dock(&handle),
-            PET_MENU_HIDE_PET => toggle_pet(&handle),
-            _ => {}
-        });
+        menu::attach_pet_menu_handler(app, &pet);
 
         // Synchronize initial dock state in case saved window-state sits flush on an edge.
         let initial_side = sync_pet_dock(app);
@@ -309,7 +265,10 @@ pub fn toggle_panel_near_pet(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let visible = panel.is_visible().unwrap_or(false);
         let focused = panel.is_focused().unwrap_or(false);
-        let was_front = PANEL_WAS_FRONT_BEFORE_PET.swap(false, Ordering::Relaxed);
+        let was_front = app
+            .state::<HomieAppState>()
+            .window_state()
+            .take_panel_was_front();
         let action = if visible && (focused || was_front) {
             "hide"
         } else {
@@ -413,74 +372,6 @@ pub fn toggle_pet_dock(app: &AppHandle) {
     };
 
     let _ = runtime.set_pet_dock(next_side, false);
-}
-
-/// Pops up Homie's native OS right-click context menu anchored to Box 1 (`pet`).
-pub fn show_pet_context_menu(app: &AppHandle) {
-    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
-        return;
-    };
-    let app_state = app.state::<HomieAppState>();
-    let runtime = app_state.runtime();
-    let dnd = runtime.settings_snapshot().preferences.dnd;
-    let docked = runtime.avatar_snapshot().dock.side != PetDockSide::None;
-    let panel_visible = app
-        .get_webview_window(WINDOW_PANEL)
-        .is_some_and(|panel| panel.is_visible().unwrap_or(false));
-
-    let panel_label = if panel_visible {
-        "收起主面板"
-    } else {
-        "打开主面板"
-    };
-    let dock_label = if docked {
-        "取消贴边躲藏"
-    } else {
-        "贴边半探头躲藏"
-    };
-
-    let Ok(toggle_panel_item) =
-        MenuItem::with_id(app, PET_MENU_TOGGLE_PANEL, panel_label, true, None::<&str>)
-    else {
-        return;
-    };
-    let Ok(toggle_dnd_item) = CheckMenuItem::with_id(
-        app,
-        PET_MENU_TOGGLE_DND,
-        "勿扰休眠",
-        true,
-        dnd,
-        None::<&str>,
-    ) else {
-        return;
-    };
-    let Ok(toggle_dock_item) =
-        MenuItem::with_id(app, PET_MENU_TOGGLE_DOCK, dock_label, true, None::<&str>)
-    else {
-        return;
-    };
-    let Ok(separator) = PredefinedMenuItem::separator(app) else {
-        return;
-    };
-    let Ok(hide_pet_item) =
-        MenuItem::with_id(app, PET_MENU_HIDE_PET, "隐藏桌宠", true, None::<&str>)
-    else {
-        return;
-    };
-
-    if let Ok(menu) = Menu::with_items(
-        app,
-        &[
-            &toggle_panel_item,
-            &toggle_dnd_item,
-            &toggle_dock_item,
-            &separator,
-            &hide_pet_item,
-        ],
-    ) && let Err(err) = pet.popup_menu(&menu)
-    {
-        tracing::debug!(error = %err, "failed to show pet context menu");
-    }
 }
 
 /// Toggles Box 1 (`pet`) visibility.

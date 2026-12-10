@@ -631,7 +631,7 @@ dnd: boolean,
  */
 bubble: PetBubble | null, };
 
-export type AvatarInteraction = { "kind": "click" } | { "kind": "pet" } | { "kind": "poke" } | { "kind": "typing", 
+export type AvatarInteraction = { "kind": "click" } | { "kind": "poke" } | { "kind": "typing", 
 /**
  * `true` while actively typing; `false` when idle/submitted/blurred.
  */
@@ -643,15 +643,15 @@ paths: Array<string>, };
 
 export type ThemeMode = "system" | "light" | "dark";
 
-export type WindowPreferences = { 
+export type HomiePreferences = { 
 /**
  * Active UI light/dark mode.
  */
 theme: ThemeMode, 
 /**
- * Active extensible visual skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
+ * Active extensible panel skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
  */
-skin: string, 
+panelSkin: string, 
 /**
  * Active companion surface skin (`"auto"` or a permanent `BoopFace` skin code such as `"1010"`).
  */
@@ -681,7 +681,7 @@ export type SettingsSnapshot = {
 /**
  * Active desktop preferences.
  */
-preferences: WindowPreferences, 
+preferences: HomiePreferences, 
 /**
  * Resolved local Homie data directory path (`~/.o-machine-homie`).
  */
@@ -693,9 +693,9 @@ export type SettingsPatchInput = {
  */
 theme: ThemeMode | null, 
 /**
- * Optional updated extensible visual skin identifier (`[a-z0-9-]`, 1–32 chars).
+ * Optional updated panel skin identifier (`[a-z0-9-]`, 1–32 chars).
  */
-skin: string | null, 
+panelSkin: string | null, 
 /**
  * Optional updated companion surface skin (`"auto"` or 3–4 ASCII digits).
  */

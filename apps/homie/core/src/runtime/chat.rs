@@ -7,14 +7,27 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use proto::BlobId;
-use proto::event::{Event, EventKind, Part, StreamFrame};
+use bytes::Bytes;
+use proto::control::{BlobDisposition, EventSearchRequest};
+use proto::event::{BlobData, Event, EventKind, Part, Priority, StreamFrame};
+use proto::wire::DataClientFrame;
+use proto::{BlobId, Map};
 use rand::RngExt as _;
 
-use crate::contract::{ChatMessage, ChatMessageRole, ChatPart, ChatSnapshot, StreamPreview};
+use crate::contract::{
+    AvatarCueKind, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput,
+    ChatSearchResult, ChatSnapshot, HomieEvent, SendMessageInput, StreamPreview,
+};
+use crate::error::{HomieError, Result};
+use crate::runtime::HomieRuntime;
 use crate::runtime::reducer::ForegroundActivity;
+use crate::runtime::session::spawn_blob_hydration;
+
+const DEFAULT_HISTORY_LIMIT: usize = 50;
+const DEFAULT_SEARCH_LIMIT: usize = 25;
 
 /// Minimum remaining lifetime (`30s`) before a cached presigned blob ticket is refreshed.
 const PRESIGN_REFRESH_MARGIN_MS: i64 = 30_000;
@@ -388,4 +401,202 @@ pub(crate) fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |d| d.as_millis());
     i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+impl HomieRuntime {
+    /// Returns the current [`ChatSnapshot`].
+    pub fn chat_snapshot(&self) -> ChatSnapshot {
+        self.shared.read_state().chat.snapshot()
+    }
+
+    /// Uploads any attached local files via `BlobsApi::upload`, records an optimistic message,
+    /// and transmits an idempotent `DataClientFrame::Send` frame over the Data Plane.
+    pub async fn send_message(&self, input: &SendMessageInput) -> Result<ChatSnapshot> {
+        let session = self.active_session()?;
+        let trimmed_text = input.text.trim();
+        if trimmed_text.is_empty() && input.attachment_paths.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "message must contain text or at least one attachment".to_owned(),
+            ));
+        }
+
+        let mut proto_parts = Vec::new();
+        let mut ui_parts = Vec::new();
+
+        if !trimmed_text.is_empty() {
+            proto_parts.push(Part::Text {
+                text: input.text.clone(),
+            });
+            ui_parts.push(ChatPart::Text {
+                text: input.text.clone(),
+            });
+        }
+
+        for raw_path in &input.attachment_paths {
+            let path = Path::new(raw_path);
+            let raw_bytes = tokio::fs::read(path).await?;
+            let mime = detect_attachment_mime(path, &raw_bytes);
+            let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+            let receipt = session
+                .client
+                .blobs()
+                .upload(BlobData::new(mime, name, Bytes::from(raw_bytes)))
+                .await?;
+            let presigned_url = match session
+                .client
+                .blobs()
+                .presign(
+                    &receipt.id,
+                    Some(DEFAULT_PRESIGN_TTL_SECS),
+                    BlobDisposition::Inline,
+                )
+                .await
+            {
+                Ok(ticket) => {
+                    let full =
+                        resolve_presigned_url(&session.client.active_endpoint(), &ticket.url_path);
+                    self.shared.write_state().chat.record_presigned_url(
+                        receipt.id.as_str(),
+                        &full,
+                        ticket.expires_at_ms,
+                    );
+                    Some(full)
+                }
+                Err(_) => None,
+            };
+            proto_parts.push(Part::Blob {
+                id: receipt.id.clone(),
+                mime: receipt.mime.clone(),
+                name: receipt.name.clone(),
+            });
+            ui_parts.push(ChatPart::Attachment {
+                blob_id: receipt.id.as_str().to_owned(),
+                mime: receipt.mime,
+                name: receipt.name,
+                presigned_url,
+            });
+        }
+
+        let idempotency_key = generate_idempotency_key();
+        let optimistic_snap = {
+            let mut guard = self.shared.write_state();
+            guard.chat.record_pending(idempotency_key.clone(), ui_parts);
+            guard.chat.snapshot()
+        };
+        self.shared.emit(HomieEvent::ChatChanged(optimistic_snap));
+
+        let priority = if input.urgent {
+            Priority::Urgent
+        } else {
+            Priority::High
+        };
+        let frame = DataClientFrame::Send {
+            idempotency_key: idempotency_key.clone(),
+            parts: proto_parts,
+            priority,
+            meta: Map::new(),
+        };
+        if session.data_tx.send(frame).await.is_err() {
+            let rolled_back = {
+                let mut guard = self.shared.write_state();
+                guard.chat.rollback_pending(&idempotency_key);
+                guard.chat.snapshot()
+            };
+            self.shared.emit(HomieEvent::ChatChanged(rolled_back));
+            return Err(HomieError::NotConnected);
+        }
+
+        Ok(self.chat_snapshot())
+    }
+
+    /// Cancels the active Foreground turn and purges queued inputs for Homie's channel.
+    pub async fn cancel_turn(&self) -> Result<()> {
+        let session = self.active_session()?;
+        let _ = session.data_tx.send(DataClientFrame::Cancel).await;
+        let _ = session.client.timeline().cancel(None).await?;
+        let (chat_snap, avatar_snap) = {
+            let mut guard = self.shared.write_state();
+            guard.chat.clear_stream();
+            self.shared.record_cue(&mut guard, AvatarCueKind::Cancelled);
+            (guard.chat.snapshot(), guard.avatar_intent())
+        };
+        self.shared.emit(HomieEvent::ChatChanged(chat_snap));
+        self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+        Ok(())
+    }
+
+    /// Paginates older persisted `Timeline::Channel` messages strictly before `input.before_id`.
+    pub async fn load_history(&self, input: &ChatHistoryInput) -> Result<ChatSnapshot> {
+        let session = self.active_session()?;
+        let timeline = format!("channel:{}", session.source_id);
+        let limit = input
+            .limit
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_HISTORY_LIMIT);
+        let before = input
+            .before_id
+            .or_else(|| self.shared.read_state().chat.snapshot().oldest_event_id);
+
+        let page = session
+            .client
+            .timeline()
+            .events_before(&timeline, before, Some(limit))
+            .await?;
+
+        let (chat_snap, uncached) = {
+            let mut guard = self.shared.write_state();
+            let uncached = guard.chat.ingest_events(&page.events, Some(page.has_more));
+            (guard.chat.snapshot(), uncached)
+        };
+        self.shared.emit(HomieEvent::ChatChanged(chat_snap.clone()));
+        spawn_blob_hydration(
+            Arc::clone(&self.shared),
+            session.client,
+            session.generation,
+            uncached,
+            session.cancel,
+        );
+        Ok(chat_snap)
+    }
+
+    /// Searches persisted messages across Homie's channel timeline via Control Plane `event.search`.
+    pub async fn search_history(&self, input: &ChatSearchInput) -> Result<ChatSearchResult> {
+        let session = self.active_session()?;
+        let query = input.query.trim();
+        if query.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "search query must not be empty".to_owned(),
+            ));
+        }
+        let limit = input
+            .limit
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_SEARCH_LIMIT);
+
+        let req = EventSearchRequest {
+            timeline: format!("channel:{}", session.source_id),
+            query: Some(query.to_owned()),
+            kinds: Vec::new(),
+            since_ms: None,
+            until_ms: None,
+            before_id: None,
+            limit: Some(limit),
+        };
+        let page = session.client.timeline().event_search(&req).await?;
+        let next_before_id = page.events.first().map(|ev| ev.id);
+        let matches = {
+            let guard = self.shared.read_state();
+            page.events
+                .iter()
+                .map(|ev| guard.chat.project_event(ev).0)
+                .collect()
+        };
+        Ok(ChatSearchResult {
+            matches,
+            has_more: page.has_more,
+            next_before_id,
+        })
+    }
 }

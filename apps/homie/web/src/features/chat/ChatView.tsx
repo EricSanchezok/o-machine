@@ -23,7 +23,7 @@ export function ChatView() {
   const connection = useHomieStore((s) => s.machine.connection);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
-  const dismissBubble = useHomieStore((s) => s.dismissBubble);
+  const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -33,9 +33,9 @@ export function ChatView() {
   // Clear pending Pet unread indicator once the user is actively viewing Chat.
   useEffect(() => {
     if (unreadCount > 0) {
-      void dismissBubble();
+      void dismissAvatarBubble();
     }
-  }, [unreadCount, dismissBubble]);
+  }, [unreadCount, dismissAvatarBubble]);
 
   // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.
   // Listen in capture phase so Escape consumes the keystroke before PanelSurface's hide handler.

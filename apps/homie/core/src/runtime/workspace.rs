@@ -22,9 +22,12 @@ use proto::permissions::{CreateTokenRequest, ExtensionPermissions, SyscallScope,
 use sdk::OMachineClient;
 use tokio::process::{Child, Command};
 
-use crate::contract::{LocalWorkspaceState, LocalWorkspaceStatus};
+use crate::contract::{
+    HomieEvent, LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput,
+};
 use crate::error::{HomieError, Result};
-use crate::store::{HomieStore, StoredToken};
+use crate::runtime::HomieRuntime;
+use crate::store::{HomieStore, PersistedSettings, SETTINGS_SCHEMA_VERSION, StoredToken};
 
 /// Canonical executable filename for the bundled workspace sidecar binary.
 #[cfg(windows)]
@@ -259,5 +262,103 @@ impl WorkspaceSupervisor {
         self.state.status = LocalWorkspaceStatus::Error;
         self.state.last_error = Some(message.clone());
         HomieError::Workspace(message)
+    }
+}
+
+impl HomieRuntime {
+    /// Returns the current [`LocalWorkspaceState`].
+    pub fn workspace_snapshot(&self) -> LocalWorkspaceState {
+        self.shared.read_state().workspace_state.clone()
+    }
+
+    /// Enables, disables, or retargets Homie's optional bundled `oms-ext-workspace` sidecar,
+    /// persisting the user's opt-in preference to `settings.toml`.
+    pub async fn configure_workspace(
+        &self,
+        input: &WorkspaceConfigureInput,
+    ) -> Result<LocalWorkspaceState> {
+        let normalized_root = input
+            .root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let persisted_doc = {
+            let mut guard = self.shared.write_state();
+            guard.workspace_prefs.enabled = input.enabled;
+            if input.root_dir.is_some() {
+                guard.workspace_prefs.root_dir.clone_from(&normalized_root);
+            }
+            PersistedSettings {
+                schema_version: SETTINGS_SCHEMA_VERSION,
+                preferences: guard.preferences.clone(),
+                local_workspace: guard.workspace_prefs.clone(),
+            }
+        };
+        self.shared.store.save_settings(&persisted_doc)?;
+
+        if !input.enabled {
+            let ws_state = {
+                let mut ws = self.shared.workspace.lock().await;
+                ws.stop().await
+            };
+            self.shared.write_state().workspace_state = ws_state.clone();
+            self.shared
+                .emit(HomieEvent::WorkspaceChanged(ws_state.clone()));
+            return Ok(ws_state);
+        }
+
+        let effective_root = persisted_doc.local_workspace.root_dir.as_deref();
+        self.start_workspace_if_connected(effective_root).await
+    }
+
+    pub(crate) async fn start_workspace_if_connected(
+        &self,
+        configured_root: Option<&str>,
+    ) -> Result<LocalWorkspaceState> {
+        let session = self.active_session()?;
+        let loaded = self.shared.store.load_machine(&session.machine_name)?;
+        let extension_id = match loaded.profile.workspace_extension_id {
+            Some(ref saved) => ExtensionId::new(saved.clone()).map_err(|err| {
+                HomieError::Store(format!("corrupt workspace_extension_id '{saved}': {err}"))
+            })?,
+            None => derive_workspace_extension_id(&session.machine_name)?,
+        };
+        let root_dir = configured_root
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    self.shared
+                        .store
+                        .layout()
+                        .default_workspace_dir()
+                        .to_path_buf()
+                },
+                PathBuf::from,
+            );
+        let endpoints = session.client.endpoints();
+
+        let (result, latest_state) = {
+            let mut ws = self.shared.workspace.lock().await;
+            let res = ws
+                .start(
+                    &self.shared.store,
+                    &session.client,
+                    &session.machine_name,
+                    &endpoints,
+                    session.allow_insecure_http,
+                    &extension_id,
+                    &root_dir,
+                    self.shared.workspace_bin_override.as_deref(),
+                    self.shared.current_exe_dir.as_deref(),
+                )
+                .await;
+            (res, ws.state())
+        };
+        self.shared.write_state().workspace_state = latest_state.clone();
+        self.shared.emit(HomieEvent::WorkspaceChanged(latest_state));
+        result
     }
 }

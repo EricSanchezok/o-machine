@@ -59,7 +59,7 @@ export interface BoopFaceBridgeHandle {
 }
 
 export interface UseBoopFaceBridgeOptions {
-  uiSkin: string;
+  panelSkin: string;
   avatarSkin: string;
   avatarRoundness: number;
   pressActive: boolean;
@@ -72,7 +72,7 @@ export interface UseBoopFaceBridgeOptions {
  * (including forehead petting forwarding when a secondary HID button bit such as `16` is held).
  */
 export function useBoopFaceBridge({
-  uiSkin,
+  panelSkin,
   avatarSkin,
   avatarRoundness,
   pressActive,
@@ -257,7 +257,7 @@ export function useBoopFaceBridge({
   // Sync BoopFace 188 pointer-lit material skins live.
   useEffect(() => {
     let cancelled = false;
-    const targetSkin = resolveBoopFaceSkin(avatarSkin, uiSkin);
+    const targetSkin = resolveBoopFaceSkin(avatarSkin, panelSkin);
     void ensureBoopFaceSkinsLoaded().then(() => {
       if (cancelled) return;
       const el = avatarRef.current;
@@ -271,7 +271,7 @@ export function useBoopFaceBridge({
     return () => {
       cancelled = true;
     };
-  }, [avatarSkin, uiSkin]);
+  }, [avatarSkin, panelSkin]);
 
   // Sync head roundness (`0..100`) and wake paused sleep frames if needed.
   useEffect(() => {

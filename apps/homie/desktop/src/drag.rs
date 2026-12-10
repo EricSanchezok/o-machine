@@ -9,14 +9,13 @@
 //! directly from `AppHandle::cursor_position()` and reading hardware button release state via
 //! safe `objc2_app_kit::NSEvent::pressedMouseButtons()` on macOS.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::{AvatarInteraction, PetDockSide, WindowDragOutcome};
 use tauri::{AppHandle, LogicalPosition, Manager as _, WebviewWindow};
 
-use crate::app::HomieAppState;
+use crate::app::{DesktopDragState, HomieAppState};
 use crate::windows::{self, WINDOW_PET};
 
 const DRAG_TICK: Duration = Duration::from_millis(8);
@@ -28,43 +27,23 @@ const SHAKE_MIN_STEP_PT: f64 = 10.0;
 const SHAKE_WINDOW: Duration = Duration::from_millis(750);
 const SHAKE_FLIPS_TO_DIZZY: u8 = 3;
 
-static ACTIVE_DRAG_GEN: AtomicU64 = AtomicU64::new(0);
-static IS_DRAGGING: AtomicBool = AtomicBool::new(false);
-static ACTIVE_DRAG_LABEL: Mutex<Option<String>> = Mutex::new(None);
-
 struct DragActiveGuard {
+    drag_state: Arc<DesktopDragState>,
     generation: u64,
 }
 
 impl Drop for DragActiveGuard {
     fn drop(&mut self) {
-        if ACTIVE_DRAG_GEN.load(Ordering::Acquire) == self.generation {
-            IS_DRAGGING.store(false, Ordering::Release);
-            if let Ok(mut guard) = ACTIVE_DRAG_LABEL.lock() {
-                *guard = None;
-            }
-        }
+        self.drag_state.finish_if_current(self.generation);
     }
 }
 
-/// Returns `true` while either desktop window is actively tracking a native OS-cursor drag.
-#[inline]
-pub fn is_dragging() -> bool {
-    IS_DRAGGING.load(Ordering::Acquire)
-}
-
 /// Immediately stops any in-flight native OS-cursor window drag.
-pub fn cancel_active_drag(source: &'static str) {
-    let prev_gen = ACTIVE_DRAG_GEN.fetch_add(1, Ordering::AcqRel);
-    let was_dragging = IS_DRAGGING.swap(false, Ordering::AcqRel);
-    let prev_label = ACTIVE_DRAG_LABEL
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take());
-    if was_dragging {
+pub fn cancel_active_drag(app: &AppHandle, source: &'static str) {
+    if let Some((label, prev_gen)) = app.state::<HomieAppState>().drag_state().cancel() {
         tracing::debug!(
             source,
-            label = prev_label.as_deref().unwrap_or("none"),
+            label = label.as_str(),
             generation = prev_gen,
             btn_raw = raw_pressed_mouse_buttons(),
             "homie drag cancelled"
@@ -74,12 +53,19 @@ pub fn cancel_active_drag(source: &'static str) {
 
 /// Stops an in-flight drag ONLY if it belongs to `window_label` (preventing a blurring sibling
 /// window like `panel` from killing a newly started drag on `pet`, or vice versa).
-pub fn cancel_active_drag_for(window_label: &str) {
-    let matches = ACTIVE_DRAG_LABEL
-        .lock()
-        .is_ok_and(|guard| guard.as_deref() == Some(window_label));
-    if matches {
-        cancel_active_drag("window_blur");
+pub fn cancel_active_drag_for(app: &AppHandle, window_label: &str) {
+    if let Some((label, prev_gen)) = app
+        .state::<HomieAppState>()
+        .drag_state()
+        .cancel_for(window_label)
+    {
+        tracing::debug!(
+            source = "window_blur",
+            label = label.as_str(),
+            generation = prev_gen,
+            btn_raw = raw_pressed_mouse_buttons(),
+            "homie drag cancelled"
+        );
     }
 }
 
@@ -156,11 +142,12 @@ impl ShakeTracker {
 }
 
 fn poll_stop_reason(
+    drag_state: &DesktopDragState,
     generation: u64,
     started_at: Instant,
     saw_button_down: &mut bool,
 ) -> Option<&'static str> {
-    if ACTIVE_DRAG_GEN.load(Ordering::Acquire) != generation {
+    if !drag_state.is_current(generation) {
         return Some("cancelled_gen");
     }
     if started_at.elapsed() >= MAX_DRAG_DURATION {
@@ -245,14 +232,12 @@ impl DragStepState {
 /// For Box 1 (`pet`), also arbitrates crisp clicks (toggle anchored Panel + `AvatarInteraction::Click`),
 /// long holds (preserve `BoopFace` native `press-squeeze`), and drags (120Hz reposition + edge-dock snap).
 pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowDragOutcome {
-    let generation = ACTIVE_DRAG_GEN
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1);
-    IS_DRAGGING.store(true, Ordering::Release);
-    if let Ok(mut guard) = ACTIVE_DRAG_LABEL.lock() {
-        *guard = Some(window.label().to_owned());
-    }
-    let _guard = DragActiveGuard { generation };
+    let drag_state = Arc::clone(app.state::<HomieAppState>().drag_state());
+    let generation = drag_state.begin(window.label());
+    let _guard = DragActiveGuard {
+        drag_state: Arc::clone(&drag_state),
+        generation,
+    };
 
     let win_scale = window.scale_factor().unwrap_or(1.0).max(0.5);
     let Ok(win_pos_phys) = window.outer_position() else {
@@ -302,7 +287,9 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let stop_reason = loop {
-        if let Some(reason) = poll_stop_reason(generation, started_at, &mut saw_button_down) {
+        if let Some(reason) =
+            poll_stop_reason(&drag_state, generation, started_at, &mut saw_button_down)
+        {
             break reason;
         }
         ticks = ticks.saturating_add(1);

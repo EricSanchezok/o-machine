@@ -2,21 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Desktop preferences, extensible theme skin, and semantic appearance contracts persisted in
+//! Desktop preferences, extensible panel skin, and companion appearance contracts persisted in
 //! `settings.toml`.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Default built-in visual skin identifier (`ivory` = Warm Ivory).
-pub const DEFAULT_THEME_SKIN: &str = "ivory";
-/// Default avatar material skin (`auto` = harmonized automatically with the active UI skin).
+/// Default built-in panel skin identifier (`ivory` = Warm Ivory).
+pub const DEFAULT_PANEL_SKIN: &str = "ivory";
+/// Default avatar material skin (`auto` = harmonized automatically with the active panel skin).
 pub const DEFAULT_AVATAR_SKIN: &str = "auto";
 /// Default avatar head roundness percentage (`0..=100`).
 pub const DEFAULT_AVATAR_ROUNDNESS: u8 = 50;
 
-fn default_theme_skin() -> String {
-    DEFAULT_THEME_SKIN.to_owned()
+fn default_panel_skin() -> String {
+    DEFAULT_PANEL_SKIN.to_owned()
 }
 
 fn default_avatar_skin() -> String {
@@ -40,15 +40,15 @@ pub enum ThemeMode {
     Dark,
 }
 
-/// Non-secret desktop behavior preferences persisted in `settings.toml`.
+/// Non-secret desktop behavior and appearance preferences persisted in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct WindowPreferences {
+pub struct HomiePreferences {
     /// Active UI light/dark mode.
     pub theme: ThemeMode,
-    /// Active extensible visual skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
-    #[serde(default = "default_theme_skin")]
-    pub skin: String,
+    /// Active extensible panel skin identifier (e.g. `"ivory"`, `"glass"`, or future custom skins).
+    #[serde(default = "default_panel_skin")]
+    pub panel_skin: String,
     /// Active companion surface skin (`"auto"` or a permanent `BoopFace` skin code such as `"1010"`).
     #[serde(default = "default_avatar_skin")]
     pub avatar_skin: String,
@@ -65,11 +65,11 @@ pub struct WindowPreferences {
     pub launch_at_login: bool,
 }
 
-impl Default for WindowPreferences {
+impl Default for HomiePreferences {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            skin: default_theme_skin(),
+            panel_skin: default_panel_skin(),
             avatar_skin: default_avatar_skin(),
             avatar_roundness: default_avatar_roundness(),
             wake_shortcut: "Alt+Space".to_owned(),
@@ -85,7 +85,7 @@ impl Default for WindowPreferences {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
     /// Active desktop preferences.
-    pub preferences: WindowPreferences,
+    pub preferences: HomiePreferences,
     /// Resolved local Homie data directory path (`~/.o-machine-homie`).
     pub data_dir: String,
 }
@@ -96,8 +96,8 @@ pub struct SettingsSnapshot {
 pub struct SettingsPatchInput {
     /// Optional updated light/dark mode.
     pub theme: Option<ThemeMode>,
-    /// Optional updated extensible visual skin identifier (`[a-z0-9-]`, 1–32 chars).
-    pub skin: Option<String>,
+    /// Optional updated panel skin identifier (`[a-z0-9-]`, 1–32 chars).
+    pub panel_skin: Option<String>,
     /// Optional updated companion surface skin (`"auto"` or 3–4 ASCII digits).
     pub avatar_skin: Option<String>,
     /// Optional updated companion head roundness (`0..=100`).

@@ -6,16 +6,23 @@
 //! `Signal::Custom` ring buffer supporting `memory@1.0`, `scheduler@1.0`, `todo@1.0`, and any
 //! future third-party extension with zero compile-time coupling.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use proto::control::ControlServiceSummary;
-use proto::extension::{ExtensionManagement, ExtensionRuntimeState, ExtensionSummary};
+use proto::extension::{
+    ExtensionConfigPatchRequest, ExtensionManagement, ExtensionRuntimeState, ExtensionSummary,
+};
 use proto::signal::{CustomSignal, SignalSummary};
+use proto::{ExtensionId, Value};
 
 use crate::contract::{
-    ControlActionItem, ControlServiceItem, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
-    ExtensionSignalEvent, ExtensionsSnapshot, SignalDescriptor,
+    ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
+    ExtensionControlCallOutput, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
+    ExtensionSignalEmitInput, ExtensionSignalEvent, ExtensionsSnapshot, SignalDescriptor,
 };
+use crate::error::{HomieError, Result};
+use crate::runtime::HomieRuntime;
+use crate::runtime::session::refresh_extensions_catalog;
 
 /// Maximum number of recent custom extension signals retained in memory.
 pub const MAX_RECENT_EXTENSION_SIGNALS: usize = 64;
@@ -199,4 +206,143 @@ fn map_signal_summary(summary: &SignalSummary) -> SignalDescriptor {
         owner: summary.owner.as_ref().map(|s| s.as_str().to_owned()),
         description: summary.description.clone(),
     }
+}
+
+impl HomieRuntime {
+    /// Returns the current [`ExtensionsSnapshot`].
+    pub fn extension_snapshot(&self) -> ExtensionsSnapshot {
+        self.shared.read_state().extensions.snapshot()
+    }
+
+    /// Forces a fresh reload of `ext.list`, `control.list(Extensions)`, and `signal.list`.
+    pub async fn refresh_extensions(&self) -> Result<ExtensionsSnapshot> {
+        let session = self.active_session()?;
+        refresh_extensions_catalog(&self.shared, &session.client, session.generation).await?;
+        Ok(self.extension_snapshot())
+    }
+
+    /// Fetches an extension's declarative `[config]` schema and redacted state (`ext.config.get`)
+    /// as serialized JSON.
+    pub async fn extension_config_get(&self, id: &str) -> Result<String> {
+        let session = self.active_session()?;
+        let valid_id = parse_extension_id(id)?;
+        let view = session
+            .client
+            .extensions()
+            .config_get(valid_id.as_str())
+            .await?;
+        serde_json::to_string(&view)
+            .map_err(|err| HomieError::InvalidArgument(format!("encode config view failed: {err}")))
+    }
+
+    /// Applies an atomic delta patch to an extension's host-managed declarative config
+    /// (`ext.config.patch`) and returns the serialized result JSON.
+    pub async fn extension_config_patch(
+        &self,
+        input: &ExtensionConfigPatchInput,
+    ) -> Result<String> {
+        let session = self.active_session()?;
+        let id = parse_extension_id(&input.id)?;
+        let set_map: BTreeMap<String, Value> = if input.set_json.trim().is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_str(&input.set_json).map_err(|err| {
+                HomieError::InvalidArgument(format!("invalid set_json object: {err}"))
+            })?
+        };
+        let unset: BTreeSet<String> = input
+            .unset
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let req = ExtensionConfigPatchRequest {
+            id,
+            set: set_map,
+            unset,
+        };
+        let result = session.client.extensions().config_patch(&req).await?;
+        let _ = refresh_extensions_catalog(&self.shared, &session.client, session.generation).await;
+        serde_json::to_string(&result).map_err(|err| {
+            HomieError::InvalidArgument(format!("encode config patch result failed: {err}"))
+        })
+    }
+
+    /// Runs an extension's connectivity probe (`ext.config.test`) and returns the serialized JSON.
+    pub async fn extension_config_test(&self, id: &str) -> Result<String> {
+        let session = self.active_session()?;
+        let valid_id = parse_extension_id(id)?;
+        let result = session
+            .client
+            .extensions()
+            .config_test(valid_id.as_str())
+            .await?;
+        serde_json::to_string(&result).map_err(|err| {
+            HomieError::InvalidArgument(format!("encode config test result failed: {err}"))
+        })
+    }
+
+    /// Invokes any live extension Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`,
+    /// `scheduler.list`, `todo.list`), decoupled from compile-time extension knowledge.
+    pub async fn extension_control_call(
+        &self,
+        input: &ExtensionControlCallInput,
+    ) -> Result<ExtensionControlCallOutput> {
+        let session = self.active_session()?;
+        let namespace = input.namespace.trim();
+        let action = input.action.trim();
+        if namespace.is_empty() || namespace.contains('.') {
+            return Err(HomieError::InvalidArgument(format!(
+                "invalid extension control namespace '{}'",
+                input.namespace
+            )));
+        }
+        if action.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "extension control action must not be empty".to_owned(),
+            ));
+        }
+        let payload: Value = if input.payload_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&input.payload_json).map_err(|err| {
+                HomieError::InvalidArgument(format!("invalid payload_json: {err}"))
+            })?
+        };
+        let op = format!("{namespace}.{action}");
+        let resp = session.client.control_ok(&op, payload).await?;
+        let payload_json = serde_json::to_string(&resp).map_err(|err| {
+            HomieError::InvalidArgument(format!("encode control output failed: {err}"))
+        })?;
+        Ok(ExtensionControlCallOutput { op, payload_json })
+    }
+
+    /// Emits a custom signal onto the unified Signal Bus (`signal.emit`) and returns the receipt JSON.
+    pub async fn extension_signal_emit(&self, input: &ExtensionSignalEmitInput) -> Result<String> {
+        let session = self.active_session()?;
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "signal name must not be empty".to_owned(),
+            ));
+        }
+        let payload: Value = if input.payload_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&input.payload_json).map_err(|err| {
+                HomieError::InvalidArgument(format!("invalid payload_json: {err}"))
+            })?
+        };
+        let receipt = session.client.signals().emit_simple(name, payload).await?;
+        serde_json::to_string(&receipt).map_err(|err| {
+            HomieError::InvalidArgument(format!("encode signal emit receipt failed: {err}"))
+        })
+    }
+}
+
+fn parse_extension_id(raw: &str) -> Result<ExtensionId> {
+    let trimmed = raw.trim();
+    ExtensionId::new(trimmed)
+        .map_err(|err| HomieError::InvalidArgument(format!("invalid extension_id '{raw}': {err}")))
 }
