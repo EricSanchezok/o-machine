@@ -15,6 +15,7 @@ import { IconContext } from '@/design/icons';
 import { PetBubble } from '@/surfaces/pet/PetBubble';
 
 const CLICK_MAX_TRAVEL_PX = 6;
+const CLICK_MAX_HOLD_MS = 280;
 const SHAKE_MIN_VX = 14;
 const SHAKE_WINDOW_MS = 750;
 const SHAKE_FLIPS_TO_DIZZY = 3;
@@ -32,6 +33,7 @@ export function PetSurface() {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [fileDropHover, setFileDropHover] = useState(false);
+  const [tapNonce, setTapNonce] = useState(0);
   const [dizzyNonce, setDizzyNonce] = useState(0);
   const [previewOverride, setPreviewOverride] = useState<Partial<AvatarIntent> | null>(null);
 
@@ -219,9 +221,14 @@ export function PetSurface() {
         }
         tracker.lastDir = dir;
       },
-      onDragEnd: (movedDist) => {
+      onDragEnd: (movedDist, holdMs) => {
         if (movedDist < CLICK_MAX_TRAVEL_PX) {
-          void interactAvatar({ kind: 'click' });
+          // Crisp click wakes/toggles Panel + gives an instant happy tap bounce; longer holds let
+          // BoopFace play its native mochi `press-squeeze` without toggling the panel on release.
+          if (holdMs < CLICK_MAX_HOLD_MS) {
+            setTapNonce((n) => n + 1);
+            void interactAvatar({ kind: 'click' });
+          }
         } else {
           void syncPetDock();
         }
@@ -262,6 +269,7 @@ export function PetSurface() {
             avatarSkin={avatarSkin}
             avatarRoundness={avatarRoundness}
             fileDropHover={fileDropHover}
+            tapNonce={tapNonce}
             dizzyNonce={dizzyNonce}
             onInteract={(interaction) => void interactAvatar(interaction)}
           />

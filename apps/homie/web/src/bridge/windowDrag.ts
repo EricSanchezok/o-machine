@@ -6,12 +6,12 @@ import { isMacOsDesktop, isTauriRuntime } from '@/bridge/client';
 const INTERACTIVE_SELECTOR =
   'button, a, input, textarea, select, label, [role="button"], [role="switch"], [data-no-drag="true"]';
 
-const DRAG_ACTIVATION_PX = 4;
+const DRAG_ACTIVATION_PX = 5;
 
 export interface WindowDragCallbacks {
   onDragStart?: () => void;
   onDragMove?: (vx: number, vy: number, movedDist: number) => void;
-  onDragEnd?: (movedDist: number) => void;
+  onDragEnd?: (movedDist: number, holdMs: number) => void;
 }
 
 /**
@@ -39,11 +39,13 @@ export function beginWindowDrag(
   const pointerId = ev.pointerId;
   const originScreenX = ev.screenX;
   const originScreenY = ev.screenY;
+  const downAt = performance.now();
 
   if (!isTauriRuntime()) {
     // Allow lightweight drag-velocity & click-vs-drag testing in browser preview.
     if (!callbacks) return;
     let active = true;
+    let started = false;
     let prevX = originScreenX;
     let prevY = originScreenY;
     let movedDist = 0;
@@ -55,7 +57,13 @@ export function beginWindowDrag(
       movedDist += Math.hypot(vx, vy);
       prevX = moveEv.screenX;
       prevY = moveEv.screenY;
-      callbacks.onDragMove?.(vx, vy, movedDist);
+      if (!started && movedDist >= DRAG_ACTIVATION_PX) {
+        started = true;
+        callbacks.onDragStart?.();
+      }
+      if (started) {
+        callbacks.onDragMove?.(vx, vy, movedDist);
+      }
     };
 
     const finish = () => {
@@ -64,17 +72,21 @@ export function beginWindowDrag(
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
-      callbacks.onDragEnd?.(movedDist);
+      callbacks.onDragEnd?.(movedDist, performance.now() - downAt);
     };
 
-    callbacks.onDragStart?.();
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', finish);
     return;
   }
 
-  ev.preventDefault();
+  // Only suppress native mouse default for pure drag chrome (e.g. Panel header); on Pet surface,
+  // preserving the initial pointerdown lets BoopFace's native press-squeeze and dblclick work
+  // seamlessly until movement crosses `DRAG_ACTIVATION_PX`.
+  if (!callbacks) {
+    ev.preventDefault();
+  }
 
   const win = getCurrentWebviewWindow();
   if (!isMacOsDesktop()) {
@@ -102,7 +114,7 @@ export function beginWindowDrag(
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
-      callbacks.onDragEnd?.(movedDist);
+      callbacks.onDragEnd?.(movedDist, performance.now() - downAt);
     };
 
     window.addEventListener('pointermove', onMove);
@@ -114,6 +126,7 @@ export function beginWindowDrag(
   let active = true;
   let ready = false;
   let started = false;
+  let captured = false;
   let originWinX = 0;
   let originWinY = 0;
   let prevScreenX = originScreenX;
@@ -125,12 +138,6 @@ export function beginWindowDrag(
   let lastSentY = Number.NaN;
   let inFlight = false;
   let dirty = false;
-
-  try {
-    host.setPointerCapture(pointerId);
-  } catch {
-    // Non-fatal if pointer capture is rejected by the element.
-  }
 
   const flush = () => {
     if (!active || !ready || !started || inFlight) return;
@@ -147,6 +154,40 @@ export function beginWindowDrag(
     });
   };
 
+  const cleanup = () => {
+    if (!active) return;
+    active = false;
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', cleanup);
+    window.removeEventListener('pointercancel', cleanup);
+    if (captured) {
+      host.removeEventListener('lostpointercapture', cleanup);
+      try {
+        if (host.hasPointerCapture(pointerId)) {
+          host.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Already released.
+      }
+    }
+    callbacks?.onDragEnd?.(movedDist, performance.now() - downAt);
+  };
+
+  const acquireCapture = () => {
+    if (captured) return;
+    try {
+      host.setPointerCapture(pointerId);
+      captured = true;
+      host.addEventListener('lostpointercapture', cleanup);
+    } catch {
+      // Non-fatal if pointer capture is rejected by the element.
+    }
+  };
+
+  if (!callbacks) {
+    acquireCapture();
+  }
+
   const onMove = (moveEv: PointerEvent) => {
     if (!active || moveEv.pointerId !== pointerId) return;
     const vx = moveEv.screenX - prevScreenX;
@@ -159,6 +200,7 @@ export function beginWindowDrag(
 
     if (!started && movedDist >= DRAG_ACTIVATION_PX) {
       started = true;
+      acquireCapture();
       callbacks?.onDragStart?.();
     }
     if (started) {
@@ -168,27 +210,9 @@ export function beginWindowDrag(
     }
   };
 
-  const cleanup = () => {
-    if (!active) return;
-    active = false;
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', cleanup);
-    window.removeEventListener('pointercancel', cleanup);
-    host.removeEventListener('lostpointercapture', cleanup);
-    try {
-      if (host.hasPointerCapture(pointerId)) {
-        host.releasePointerCapture(pointerId);
-      }
-    } catch {
-      // Already released.
-    }
-    callbacks?.onDragEnd?.(movedDist);
-  };
-
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', cleanup);
   window.addEventListener('pointercancel', cleanup);
-  host.addEventListener('lostpointercapture', cleanup);
 
   void Promise.all([win.outerPosition(), win.scaleFactor()])
     .then(([pos, scale]) => {
@@ -200,6 +224,6 @@ export function beginWindowDrag(
       if (dirty) flush();
     })
     .catch(() => {
-      cleanup();
+      // Leave click release intact even if outerPosition could not be queried.
     });
 }

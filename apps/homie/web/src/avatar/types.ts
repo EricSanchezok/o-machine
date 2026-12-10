@@ -6,6 +6,7 @@ export interface AvatarViewProps {
   avatarSkin: string;
   avatarRoundness: number;
   fileDropHover: boolean;
+  tapNonce: number;
   dizzyNonce: number;
   onInteract: (interaction: AvatarInteraction) => void;
 }

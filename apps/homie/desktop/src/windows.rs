@@ -5,9 +5,13 @@
 //! Strictly two-window (`pet` + `panel`) lifecycle management, native OS vibrancy,
 //! smart pet-anchored panel positioning, edge-dock snapping, and native pet context menu.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use o_machine_homie_core::contract::{PetDockSide, SettingsPatchInput};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::{AppHandle, LogicalPosition, Manager as _, WebviewWindow};
+use tauri::{AppHandle, LogicalPosition, Manager as _, WebviewWindow, WindowEvent};
 
 use crate::app::HomieAppState;
 
@@ -21,6 +25,32 @@ const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
 const FIRST_RUN_PET_MARGIN_PT: f64 = 28.0;
 const UNDOCK_INSET_PT: f64 = 56.0;
+const DIRECT_FOCUS_HANDOFF_WINDOW: Duration = Duration::from_millis(250);
+
+static PANEL_WAS_FRONT_BEFORE_PET: AtomicBool = AtomicBool::new(false);
+static PANEL_LAST_BLURRED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn record_panel_focus(focused: bool) {
+    if focused {
+        PANEL_WAS_FRONT_BEFORE_PET.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = PANEL_LAST_BLURRED_AT.lock() {
+            *guard = None;
+        }
+    } else if let Ok(mut guard) = PANEL_LAST_BLURRED_AT.lock() {
+        *guard = Some(Instant::now());
+    }
+}
+
+fn record_pet_focus(focused: bool) {
+    if focused {
+        let handed_off_from_panel = PANEL_LAST_BLURRED_AT
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|blurred_at| blurred_at.elapsed() <= DIRECT_FOCUS_HANDOFF_WINDOW);
+        PANEL_WAS_FRONT_BEFORE_PET.store(handed_off_from_panel, Ordering::Relaxed);
+    }
+}
 
 const PET_MENU_TOGGLE_PANEL: &str = "pet_toggle_panel";
 const PET_MENU_TOGGLE_DND: &str = "pet_toggle_dnd";
@@ -59,6 +89,19 @@ fn monitor_work_area_logical(win: &WebviewWindow, scale: f64) -> Option<WorkArea
 /// registers the native right-click context menu handler on `pet`.
 pub fn configure_windows(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
+        // Always enforce frameless glass chrome even if an older window-state file stored `decorated: true`.
+        let _ = panel.set_decorations(false);
+
+        let panel_handle = panel.clone();
+        panel.on_window_event(move |event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                let _ = panel_handle.hide();
+            }
+            WindowEvent::Focused(focused) => record_panel_focus(*focused),
+            _ => {}
+        });
+
         #[cfg(target_os = "macos")]
         {
             use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
@@ -84,6 +127,12 @@ pub fn configure_windows(app: &AppHandle) {
     }
 
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
+        let _ = pet.set_decorations(false);
+        pet.on_window_event(|event| {
+            if let WindowEvent::Focused(focused) = event {
+                record_pet_focus(*focused);
+            }
+        });
         place_pet_cleanly_if_overlapping(app, &pet);
 
         // Register native context menu event dispatcher once on the `pet` window.
@@ -244,10 +293,16 @@ pub fn toggle_panel(app: &AppHandle) {
 }
 
 /// Toggles Box 2 (`panel`) anchored smartly beside Box 1 (`pet`) when clicking the companion.
+///
+/// Only hides `panel` when it was actively front-and-center right before the pet was clicked;
+/// if `panel` is hidden or buried behind another OS app (such as a browser or PDF reader),
+/// clicking the pet brings `panel` cleanly to the front beside `pet`.
 pub fn toggle_panel_near_pet(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let visible = panel.is_visible().unwrap_or(false);
-        if visible {
+        let focused = panel.is_focused().unwrap_or(false);
+        let was_front = PANEL_WAS_FRONT_BEFORE_PET.swap(false, Ordering::Relaxed);
+        if visible && (focused || was_front) {
             let _ = panel.hide();
         } else {
             open_panel_near_pet(app);

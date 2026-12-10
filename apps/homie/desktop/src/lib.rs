@@ -55,7 +55,14 @@ pub fn run() -> ExitCode {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             windows::focus_panel(app);
         }))
-        .plugin(tauri_plugin_window_state::Builder::new().build());
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::SIZE,
+                )
+                .build(),
+        );
 
     let built = builder
         .setup(|app| {

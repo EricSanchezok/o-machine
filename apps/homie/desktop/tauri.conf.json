@@ -24,6 +24,7 @@
         "shadow": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
+        "acceptFirstMouse": true,
         "visible": true
       },
       {
@@ -38,6 +39,7 @@
         "decorations": false,
         "transparent": true,
         "shadow": true,
+        "acceptFirstMouse": true,
         "visible": true
       }
     ],

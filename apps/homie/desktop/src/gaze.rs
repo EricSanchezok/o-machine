@@ -19,7 +19,6 @@ const NEAR_RADIUS_PT: f64 = 135.0;
 const CURSOR_IDLE_RELAX: Duration = Duration::from_secs(4);
 const PEEK_TUCK_DELAY: Duration = Duration::from_millis(1_100);
 const PEEK_TRIGGER_DEPTH_PT: f64 = 78.0;
-const HIT_PADDING_PT: f64 = 38.0;
 
 #[derive(Debug, Clone, Copy)]
 struct LogicalRect {
@@ -63,14 +62,21 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
             let Ok(pet_size_phys) = pet.outer_size() else {
                 continue;
             };
-            let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
+            let pet_scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
+            // `tao`'s macOS `cursor_position()` converts logical desktop coordinates using the
+            // primary monitor's backing scale factor rather than the target window's scale factor.
+            let primary_scale = app
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .map_or(pet_scale, |m| m.scale_factor().max(0.5));
 
-            let cx = cursor_phys.x / scale;
-            let cy = cursor_phys.y / scale;
-            let pet_x = f64::from(pet_pos_phys.x) / scale;
-            let pet_y = f64::from(pet_pos_phys.y) / scale;
-            let pet_w = f64::from(pet_size_phys.width) / scale;
-            let pet_h = f64::from(pet_size_phys.height) / scale;
+            let cx = cursor_phys.x / primary_scale;
+            let cy = cursor_phys.y / primary_scale;
+            let pet_x = f64::from(pet_pos_phys.x) / pet_scale;
+            let pet_y = f64::from(pet_pos_phys.y) / pet_scale;
+            let pet_w = f64::from(pet_size_phys.width) / pet_scale;
+            let pet_h = f64::from(pet_size_phys.height) / pet_scale;
 
             let now = Instant::now();
             if last_cursor.is_none_or(|(lx, ly)| (lx - cx).hypot(ly - cy) > 1.5) {
@@ -96,9 +102,12 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 &mut leave_peek_at,
             );
 
-            // Compute whether cursor is over an interactive silhouette/bubble region (padded
-            // generously so clicks, drags, petting, and Finder file drops activate smoothly,
-            // while empty transparent corners / tucked void stay click-through).
+            // Only enable click-through when the cursor is over a transparent void *inside* the
+            // pet window (empty top bubble slot or tucked edge-dock void). Keeping
+            // `ignoresMouseEvents = false` while outside the window eliminates the 50ms race where
+            // flicking from another app onto Homie clicks straight through to the background app.
+            let inside_window =
+                local_x >= 0.0 && local_x <= pet_w && local_y >= 0.0 && local_y <= pet_h;
             let interactive = is_over_pet_hit_region(
                 local_x,
                 local_y,
@@ -107,7 +116,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 next_dock,
                 snapshot.bubble.is_some(),
             );
-            let want_ignore = !interactive;
+            let want_ignore = inside_window && !interactive;
             if last_ignore_cursor != Some(want_ignore) {
                 if let Err(err) = pet.set_ignore_cursor_events(want_ignore) {
                     tracing::debug!(error = %err, want_ignore, "failed to toggle pet click-through");
@@ -229,10 +238,10 @@ fn is_over_pet_hit_region(
             h: (pet_h - 72.0).max(0.0),
         },
         _ => LogicalRect {
-            x: (28.0 - HIT_PADDING_PT).max(0.0),
-            y: (76.0 - HIT_PADDING_PT * 0.5).max(0.0),
-            w: (pet_w - 40.0 + HIT_PADDING_PT).min(pet_w),
-            h: (pet_h - 60.0).max(0.0),
+            x: 0.0,
+            y: 56.0,
+            w: pet_w,
+            h: (pet_h - 56.0).max(0.0),
         },
     };
     body_rect.contains(local_x, local_y)

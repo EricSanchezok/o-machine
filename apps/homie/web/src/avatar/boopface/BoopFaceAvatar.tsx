@@ -41,6 +41,7 @@ export function BoopFaceAvatar({
   avatarSkin,
   avatarRoundness,
   fileDropHover,
+  tapNonce,
   dizzyNonce,
   onInteract,
 }: AvatarViewProps) {
@@ -49,6 +50,7 @@ export function BoopFaceAvatar({
   const localHoverRef = useRef(false);
   const lastCueIdRef = useRef<number>(intent.cue?.id ?? 0);
   const lastPetEmitRef = useRef<number>(0);
+  const lastTapNonceRef = useRef<number>(tapNonce);
   const lastDizzyNonceRef = useRef<number>(dizzyNonce);
   const activeModeRef = useRef<'waiting' | 'typing' | 'sleep' | 'voice' | 'other'>('other');
   const onInteractRef = useRef(onInteract);
@@ -270,6 +272,15 @@ export function BoopFaceAvatar({
         break;
     }
   }, [intent.cue]);
+
+  // Instant lively tap bounce when clicking Homie in idle state.
+  useEffect(() => {
+    if (tapNonce === lastTapNonceRef.current) return;
+    lastTapNonceRef.current = tapNonce;
+    if (intent.phase !== 'idle' || intent.dnd) return;
+    const el = avatarRef.current;
+    if (el) void el.play('bounce');
+  }, [intent.dnd, intent.phase, tapNonce]);
 
   // Fast-shake dizzy Easter egg triggered by high-speed drag oscillations in `PetSurface`.
   useEffect(() => {
