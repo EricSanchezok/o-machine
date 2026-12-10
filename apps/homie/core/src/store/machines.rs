@@ -25,6 +25,7 @@ use crate::layout::HomieLayout;
 pub const MACHINES_SCHEMA_VERSION: u32 = 1;
 
 const MAX_MACHINE_NAME_LEN: usize = 64;
+const MAX_MACHINE_LABEL_CHARS: usize = 64;
 
 const MACHINES_HEADER: &str = "\
 # O-Machine Homie paired server registry (non-secret metadata).\n\
@@ -89,6 +90,27 @@ pub fn validate_machine_name(name: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+/// Validates and normalizes an optional local UTF-8 machine nickname.
+///
+/// Empty or whitespace-only inputs normalize to `None` (clearing any custom label so the UI
+/// falls back cleanly to the server identity display name or endpoint host).
+pub fn normalize_machine_label(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > MAX_MACHINE_LABEL_CHARS {
+        return Err(HomieError::InvalidArgument(format!(
+            "machine label must be at most {MAX_MACHINE_LABEL_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(HomieError::InvalidArgument(
+            "machine label must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Derives a clean, unique machine alias from an optional user preference or server hint.
 pub fn derive_machine_name(
     preferred: Option<&str>,
@@ -145,6 +167,9 @@ pub struct MachineProfile {
     pub device_label: Option<String>,
     /// Server-assigned token identifier.
     pub token_id: String,
+    /// Optional user-assigned local nickname (UTF-8, independent of server identity and token filename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Optional human-readable server display name from the verified identity profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -171,6 +196,7 @@ impl MachineProfile {
     pub fn to_summary(&self, name: &str, active: bool) -> MachineSummary {
         MachineSummary {
             name: name.to_owned(),
+            label: self.label.clone(),
             machine_id: self
                 .machine_id
                 .as_ref()

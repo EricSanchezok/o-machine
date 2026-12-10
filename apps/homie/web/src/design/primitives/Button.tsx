@@ -4,7 +4,7 @@ import { cn } from '@/design/cn';
 import { SPRING_SNAPPY } from '@/design/motion';
 
 const buttonVariants = cva(
-  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-pill font-medium transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-45',
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-pill font-medium transition-colors outline-none select-none disabled:pointer-events-none disabled:opacity-45',
   {
     variants: {
       variant: {

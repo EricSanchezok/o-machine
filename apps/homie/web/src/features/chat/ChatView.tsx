@@ -9,7 +9,7 @@ import { SPRING_FLUID } from '@/design/motion';
 import { IconButton, Input } from '@/design/primitives';
 import { ChatComposer } from '@/features/chat/ChatComposer';
 import { MessageStream } from '@/features/chat/MessageStream';
-import { MachineConnectForm } from '@/features/machine/MachinePopover';
+import { MachineConnectForm } from '@/features/machine/MachineConnectForm';
 
 function messagePreviewText(msg: ChatMessage): string {
   return msg.parts
@@ -23,6 +23,7 @@ export function ChatView() {
   const hydrated = useHomieStore((s) => s.hydrated);
   const panelOpen = useHomieStore((s) => s.panelOpen);
   const connection = useHomieStore((s) => s.machine.connection);
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
@@ -31,6 +32,14 @@ export function ChatView() {
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<ChatMessage[] | null>(null);
   const [searching, setSearching] = useState(false);
+
+  // Clear inline search state whenever the active O-Machine switches so results never leak across hosts.
+  useEffect(() => {
+    void activeMachine;
+    setSearchOpen(false);
+    setQuery('');
+    setMatches(null);
+  }, [activeMachine]);
 
   // Clear pending Pet unread indicator ONLY when Panel is actually focused and viewing Chat
   // (never dismiss Pet's reply bubble while the user is interacting with Pet on the side!).

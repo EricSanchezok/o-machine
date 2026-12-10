@@ -10,6 +10,8 @@ import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/des
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
 import { ChatView } from '@/features/chat/ChatView';
+import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
+import { MachinesView } from '@/features/machine/MachinesView';
 import { SettingsView } from '@/features/settings/SettingsView';
 import { AmbientAura } from '@/surfaces/panel/AmbientAura';
 import { PANEL_NAV_ITEMS } from '@/surfaces/panel/navigation';
@@ -62,6 +64,8 @@ function renderTabView(tab: PanelTabId) {
           <ExtensionsHubView />
         </Suspense>
       );
+    case 'machines':
+      return <MachinesView />;
     case 'models':
       return (
         <Suspense fallback={<LazyViewFallback />}>
@@ -77,6 +81,9 @@ export function PanelSurface() {
   const panelOpen = useHomieStore((s) => s.panelOpen);
   const activeTab = useHomieStore((s) => s.activeTab);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const extensions = useHomieStore((s) => s.extensions);
+  const workspace = useHomieStore((s) => s.workspace);
   const commandOpen = useHomieStore((s) => s.commandOpen);
   const setCommandOpen = useHomieStore((s) => s.setCommandOpen);
   const theme = useHomieStore((s) => s.settings.preferences.theme);
@@ -94,6 +101,27 @@ export function PanelSurface() {
   const surfaceControls = useAnimationControls();
   const hideTimerRef = useRef<number | null>(null);
   const prevPanelOpenRef = useRef(false);
+  const prevActiveMachineRef = useRef<string | null>(activeMachine);
+
+  // Guard against stale extension sub-pages when switching O-Machine hosts or disabling an extension.
+  useEffect(() => {
+    const prevMachine = prevActiveMachineRef.current;
+    prevActiveMachineRef.current = activeMachine;
+    if (!activeTab.startsWith('ext:')) return;
+
+    if (prevMachine !== null && prevMachine !== activeMachine) {
+      setActiveTab('chat');
+      return;
+    }
+
+    if (extensions.extensions.length > 0) {
+      const slotId = activeTab.slice(4);
+      const liveItems = resolveLiveExtensionNavItems(extensions, workspace);
+      if (!liveItems.some((item) => item.slotId === slotId)) {
+        setActiveTab('extensions');
+      }
+    }
+  }, [activeMachine, activeTab, extensions, setActiveTab, workspace]);
 
   useEffect(() => {
     function handleResize() {
@@ -207,7 +235,7 @@ export function PanelSurface() {
         setSidebarCollapsed((v) => !v);
         return;
       }
-      if (mod && ['1', '2', '3', '4', '5', '6'].includes(ev.key)) {
+      if (mod && ['1', '2', '3', '4', '5', '6', '7'].includes(ev.key)) {
         ev.preventDefault();
         const idx = Number(ev.key) - 1;
         const target = PANEL_NAV_ITEMS[idx];
@@ -283,6 +311,13 @@ export function PanelSurface() {
     [dnd, panelSkin, patchSettings, setActiveTab, theme],
   );
 
+  const isRemoteBackedTab =
+    activeTab === 'overview' ||
+    activeTab === 'models' ||
+    activeTab === 'extensions' ||
+    activeTab.startsWith('ext:');
+  const viewMotionKey = isRemoteBackedTab ? `${activeMachine ?? 'none'}:${activeTab}` : activeTab;
+
   return (
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
@@ -327,7 +362,7 @@ export function PanelSurface() {
                 <main className="relative min-h-0 flex-1 overflow-hidden">
                   <AnimatePresence mode="popLayout" initial={false}>
                     <motion.div
-                      key={activeTab}
+                      key={viewMotionKey}
                       variants={VIEW_VARIANTS}
                       initial="initial"
                       animate="animate"

@@ -25,7 +25,7 @@ export function Switch({
       disabled={disabled}
       onCheckedChange={onCheckedChange}
       className={cn(
-        'inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-pill p-0.5 transition-all outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-45',
+        'inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-pill p-0.5 transition-all outline-none disabled:cursor-not-allowed disabled:opacity-45',
         checked ? 'homie-tactile-accent justify-end' : 'justify-start bg-wash-hover',
         className,
       )}

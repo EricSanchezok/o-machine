@@ -200,7 +200,7 @@ export function PetMiniComposer({
       <form
         onSubmit={(ev) => void handleFormSubmit(ev)}
         className={cn(
-          'homie-tactile homie-tactile-focus flex items-center gap-1.5 rounded-pill p-1 transition-shadow',
+          'homie-tactile flex items-center gap-1.5 rounded-pill p-1 transition-shadow',
           streaming && 'homie-tactile-glow',
         )}
       >

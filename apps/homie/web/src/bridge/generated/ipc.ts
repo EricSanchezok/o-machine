@@ -7,6 +7,7 @@ export const HOMIE_COMMANDS = {
   MACHINE_PAIR: 'homie_machine_pair',
   MACHINE_CONNECT_DIRECT: 'homie_machine_connect_direct',
   MACHINE_SELECT: 'homie_machine_select',
+  MACHINE_RENAME: 'homie_machine_rename',
   MACHINE_REMOVE: 'homie_machine_remove',
   MACHINE_RECONNECT: 'homie_machine_reconnect',
   CHAT_SNAPSHOT: 'homie_chat_snapshot',

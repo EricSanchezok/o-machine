@@ -8,9 +8,37 @@
  *   `<IconContext.Provider>` in `PanelSurface`.
  */
 
+import {
+  Check as PhosphorCheck,
+  Command as PhosphorCommand,
+  type Icon as PhosphorIcon,
+  type IconProps as PhosphorIconProps,
+  LinkSimple as PhosphorLinkSimple,
+  Plus as PhosphorPlus,
+  Pulse as PhosphorPulse,
+  X as PhosphorX,
+} from '@phosphor-icons/react';
 import type { SVGProps } from 'react';
 
 type GlyphProps = SVGProps<SVGSVGElement>;
+
+/**
+ * Phosphor renders certain pure-symbol glyphs (`Check`, `Command`, `Plus`, `X`, `LinkSimple`,
+ * `Pulse`) inside an opaque filled square box whenever `weight="fill"` is inherited from context.
+ * Locking them to crisp `bold` stroke weight keeps every symbol clean across the entire app.
+ */
+function withStrokeWeight(Icon: PhosphorIcon, defaultWeight: PhosphorIconProps['weight'] = 'bold') {
+  return function StrokeGlyph({ weight = defaultWeight, ...props }: PhosphorIconProps) {
+    return <Icon weight={weight} {...props} />;
+  };
+}
+
+export const CheckIcon = withStrokeWeight(PhosphorCheck, 'bold');
+export const CommandKeyIcon = withStrokeWeight(PhosphorCommand, 'bold');
+export const PlusIcon = withStrokeWeight(PhosphorPlus, 'bold');
+export const CloseIcon = withStrokeWeight(PhosphorX, 'bold');
+export const PairIcon = withStrokeWeight(PhosphorLinkSimple, 'bold');
+export const PulseIcon = withStrokeWeight(PhosphorPulse, 'bold');
 
 /** Soft-solid rounded speech pill (Chat). */
 export function ChatIcon({ className, ...props }: GlyphProps) {
@@ -97,11 +125,9 @@ export {
   CaretRight as CaretRightIcon,
   CaretUpDown as SortIcon,
   ChartBar as OverviewIcon,
-  Check as CheckIcon,
   CheckCircle as CheckCircleIcon,
   CircleHalf as AppearanceIcon,
   Clock as SchedulerIcon,
-  Command as CommandKeyIcon,
   Compass as DiscoverIcon,
   Copy as CopyIcon,
   Cpu as ModelsIcon,
@@ -116,19 +142,17 @@ export {
   Key as KeyIcon,
   Keyboard as ShortcutIcon,
   Lightning as UrgentIcon,
-  LinkSimple as PairIcon,
   ListChecks as TodoIcon,
   MagnifyingGlass as SearchIcon,
   Monitor as SystemThemeIcon,
   Moon as DarkThemeIcon,
   Palette as SkinIcon,
   PaperPlaneTilt as SendBotIcon,
+  PencilSimple as EditIcon,
   Play as PlayIcon,
   Plug as DirectConnectIcon,
   PlugsConnected as McpIcon,
-  Plus as PlusIcon,
   Power as AutostartIcon,
-  Pulse as PulseIcon,
   PushPin as PinIcon,
   SidebarSimple as SidebarToggleIcon,
   SlidersHorizontal as ConfigIcon,
@@ -137,5 +161,4 @@ export {
   Sun as LightThemeIcon,
   TerminalWindow as RpcIcon,
   Trash as TrashIcon,
-  X as CloseIcon,
 } from '@phosphor-icons/react';

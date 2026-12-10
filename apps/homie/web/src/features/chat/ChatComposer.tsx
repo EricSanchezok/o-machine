@@ -180,7 +180,7 @@ export function ChatComposer() {
       <form
         onSubmit={handleFormSubmit}
         className={cn(
-          'homie-tactile homie-tactile-focus flex items-end gap-1.5 rounded-lg px-2.5 py-1.5 transition-shadow',
+          'homie-tactile flex items-end gap-1.5 rounded-lg px-2.5 py-1.5 transition-shadow',
           (streaming || dragHover) && 'homie-tactile-glow',
         )}
       >

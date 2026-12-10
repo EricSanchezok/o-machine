@@ -9,10 +9,11 @@ use sdk::{ClientConfig, OMachineClient, PairOptions};
 
 use crate::contract::{
     ConnectionState, DirectConnectInput, HomieEvent, MachineSnapshot, PairMachineInput,
+    RenameMachineInput,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::{HomieRuntime, chat};
-use crate::store::{MachineProfile, StoredToken, derive_machine_name};
+use crate::store::{MachineProfile, StoredToken, derive_machine_name, normalize_machine_label};
 
 impl HomieRuntime {
     /// Returns the current [`MachineSnapshot`].
@@ -40,6 +41,7 @@ impl HomieRuntime {
         let mut opts = PairOptions::for_surface("desktop", Some(label));
         opts.allow_insecure_http = input.allow_insecure_http;
 
+        let custom_label = normalize_machine_label(input.label.as_deref())?;
         let paired = OMachineClient::pair_from_uri(uri, opts).await?;
         let existing = self.shared.store.load_machines()?;
         let hint = paired
@@ -59,6 +61,7 @@ impl HomieRuntime {
             source_id: paired.source_id,
             device_label: paired.label,
             token_id: paired.token_id,
+            label: custom_label,
             display_name: paired.identity.profile.profile.display_name,
             handle: paired.identity.profile.profile.handle,
             planes: paired.planes,
@@ -93,6 +96,7 @@ impl HomieRuntime {
             ));
         }
 
+        let custom_label = normalize_machine_label(input.label.as_deref())?;
         let mut cfg = ClientConfig::new(endpoint, raw_token);
         cfg.allow_insecure_http = input.allow_insecure_http;
         let probe_client = OMachineClient::new(cfg)?;
@@ -131,6 +135,7 @@ impl HomieRuntime {
             source_id: whoami.source_id,
             device_label: whoami.label,
             token_id: whoami.token_id,
+            label: custom_label,
             display_name,
             handle,
             planes: whoami.planes,
@@ -152,6 +157,24 @@ impl HomieRuntime {
     pub async fn select_machine(&self, name: &str) -> Result<MachineSnapshot> {
         let loaded = self.shared.store.select_machine(name)?;
         self.switch_active_session(&loaded).await
+    }
+
+    /// Updates or clears the local user-assigned display nickname for any paired machine profile
+    /// (works offline and for standby machines) and broadcasts the refreshed [`MachineSnapshot`].
+    pub fn rename_machine(&self, input: &RenameMachineInput) -> Result<MachineSnapshot> {
+        self.shared
+            .store
+            .rename_machine(&input.name, input.label.as_deref())?;
+        let (active, machines) = self.shared.store.list_machine_summaries()?;
+        let machine_snap = {
+            let mut guard = self.shared.write_state();
+            guard.active_machine = active;
+            guard.machines = machines;
+            guard.machine_snapshot()
+        };
+        self.shared
+            .emit(HomieEvent::MachineChanged(machine_snap.clone()));
+        Ok(machine_snap)
     }
 
     /// Removes a paired machine profile and its `0600` device/workspace token files.

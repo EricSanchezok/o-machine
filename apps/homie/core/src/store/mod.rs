@@ -19,7 +19,7 @@ use crate::layout::HomieLayout;
 
 pub use machines::{
     LoadedMachine, MACHINES_SCHEMA_VERSION, MachineProfile, MachinesConfig, StoredToken,
-    derive_machine_name, validate_machine_name,
+    derive_machine_name, normalize_machine_label, validate_machine_name,
 };
 pub use settings::{PersistedSettings, PersistedWorkspacePrefs, SETTINGS_SCHEMA_VERSION};
 
@@ -152,6 +152,23 @@ impl HomieStore {
         machines::delete_token_file_if_exists(&token_path)?;
         machines::delete_token_file_if_exists(&ws_token_path)?;
         Ok(cfg.active)
+    }
+
+    /// Updates or clears the local user-assigned display label for a paired machine profile
+    /// atomically without modifying its `0600` bearer token file.
+    pub fn rename_machine(&self, name: &str, label: Option<&str>) -> Result<()> {
+        let valid = validate_machine_name(name)?;
+        let normalized = normalize_machine_label(label)?;
+        let mut cfg = self.load_machines()?;
+        let profile = cfg
+            .machines
+            .get_mut(valid)
+            .ok_or_else(|| HomieError::NotFound(format!("paired machine '{valid}'")))?;
+        if profile.label != normalized {
+            profile.label = normalized;
+            machines::save_machines_config(&self.layout, &cfg)?;
+        }
+        Ok(())
     }
 
     /// Persists verified server identity profile updates (endpoints, display name, handle, version).

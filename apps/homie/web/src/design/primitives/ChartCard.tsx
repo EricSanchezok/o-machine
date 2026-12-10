@@ -71,7 +71,7 @@ export function ChartCard({ title, subtitle, legend, children, className }: Char
           </div>
         ) : null}
       </div>
-      <div className="h-[190px] w-full">{children}</div>
+      <div className="h-[190px] w-full select-none">{children}</div>
     </div>
   );
 }

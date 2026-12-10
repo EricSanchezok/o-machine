@@ -8,7 +8,7 @@ import { SidebarToggleIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
-import { MachinePopover } from '@/features/machine/MachinePopover';
+import { MachineSwitcher } from '@/features/machine/MachineSwitcher';
 import { PANEL_NAV_ITEMS, type PanelNavItem } from '@/surfaces/panel/navigation';
 
 const MAC_TRAFFIC_LIGHT_CLEARANCE_PX = 80;
@@ -174,8 +174,8 @@ export function PanelSidebar({ onCollapse }: PanelSidebarProps) {
       </nav>
 
       {/* Bottom active machine switcher */}
-      <div className="shrink-0 border-t border-hairline px-2 py-2">
-        <MachinePopover />
+      <div className="shrink-0 border-t border-hairline p-2">
+        <MachineSwitcher />
       </div>
     </aside>
   );

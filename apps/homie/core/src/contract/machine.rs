@@ -30,6 +30,8 @@ pub enum ConnectionState {
 pub struct MachineSummary {
     /// Local profile alias (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).
     pub name: String,
+    /// Optional user-assigned local UTF-8 nickname (takes display precedence over server name/IP).
+    pub label: Option<String>,
     /// Verified immutable KERI `MachineId` (empty only if unverified direct-connect fallback).
     pub machine_id: String,
     /// Primary server endpoint URL.
@@ -66,6 +68,9 @@ pub struct PairMachineInput {
     pub pairing_uri: String,
     /// Optional local profile alias (derived automatically if omitted).
     pub machine_name: Option<String>,
+    /// Optional user-assigned local UTF-8 display nickname.
+    #[serde(default)]
+    pub label: Option<String>,
     /// Optional human-readable device label persisted on `oms` (defaults to `"Homie"`).
     pub device_label: Option<String>,
     /// Explicitly permit non-loopback plaintext `http://`/`ws://` endpoints.
@@ -78,6 +83,7 @@ impl fmt::Debug for PairMachineInput {
         f.debug_struct("PairMachineInput")
             .field("pairing_uri", &"[REDACTED]")
             .field("machine_name", &self.machine_name)
+            .field("label", &self.label)
             .field("device_label", &self.device_label)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
@@ -96,6 +102,9 @@ pub struct DirectConnectInput {
     pub token: String,
     /// Optional local profile alias (derived automatically if omitted).
     pub machine_name: Option<String>,
+    /// Optional user-assigned local UTF-8 display nickname.
+    #[serde(default)]
+    pub label: Option<String>,
     /// Explicitly permit non-loopback plaintext `http://`/`ws://` endpoints.
     #[serde(default)]
     pub allow_insecure_http: bool,
@@ -107,7 +116,18 @@ impl fmt::Debug for DirectConnectInput {
             .field("endpoint", &self.endpoint)
             .field("token", &"[REDACTED]")
             .field("machine_name", &self.machine_name)
+            .field("label", &self.label)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
+}
+
+/// Input payload to set or clear the local user-assigned display nickname for a paired server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameMachineInput {
+    /// Local profile key identifying the paired server.
+    pub name: String,
+    /// New UTF-8 nickname (`None` or empty string clears the nickname and falls back to IP/name).
+    pub label: Option<String>,
 }

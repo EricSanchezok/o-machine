@@ -14,6 +14,8 @@
 //    fontSize }}`) outside `src/design/**` and `src/avatar/**`.
 // 6. Single icon library discipline: only `@phosphor-icons/react` (re-exported via
 //    `src/design/icons.tsx`) is permitted; mixed icon libraries (`lucide-react`, etc.) are forbidden.
+// 7. Zero click/focus highlight borders: `focus*:ring-*`, `focus*:border-*`, `focus-visible:outline-*`,
+//    and `ring-accent` are forbidden across `src/` so clicks never draw colored rings or boxes.
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -39,6 +41,9 @@ const INLINE_STYLE_DRIFT_RE =
 
 const FORBIDDEN_ICON_LIB_RE =
   /from\s+['"](?:lucide-react|react-icons(?:\/[^'"]*)?|@heroicons\/[^'"]+|@tabler\/icons-react)['"]/g;
+
+const FORBIDDEN_FOCUS_RING_RE =
+  /\b(?:(?:focus|focus-visible|focus-within):(?:ring(?:-[^\s'"]+)?|border(?:-[^\s'"]+)?|outline-(?!none\b)[^\s'"]+)|ring-accent)\b/g;
 
 async function collectFiles(dir, predicate, out = []) {
   let entries;
@@ -142,6 +147,11 @@ export async function verifyHomieUi(homieRoot) {
       for (const m of text.matchAll(FORBIDDEN_ICON_LIB_RE)) {
         errors.push(
           `${rel}:${lineNumberAt(text, m.index)}: mixed icon library import forbidden (use curated soft-solid icons from '@/design/icons')`,
+        );
+      }
+      for (const m of text.matchAll(FORBIDDEN_FOCUS_RING_RE)) {
+        errors.push(
+          `${rel}:${lineNumberAt(text, m.index)}: click/focus border or ring utility '${m[0]}' forbidden (Homie locks zero focus-ring outlines)`,
         );
       }
     }

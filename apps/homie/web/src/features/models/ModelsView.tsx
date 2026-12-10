@@ -58,6 +58,7 @@ function originLabel(origin: OracleOrigin): string {
 
 export default function ModelsView() {
   const connection = useHomieStore((s) => s.machine.connection);
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const [snapshot, setSnapshot] = useState<OracleSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [probingAlias, setProbingAlias] = useState<string | null>(null);
@@ -69,7 +70,10 @@ export default function ModelsView() {
   const [editingRoute, setEditingRoute] = useState<OracleRouteItem | null>(null);
 
   const loadSnapshot = useCallback(async () => {
-    if (connection !== 'connected') return;
+    if (connection !== 'connected' || !activeMachine) {
+      setSnapshot(null);
+      return;
+    }
     setLoading(true);
     try {
       const data = await homieBridge.getOracleSnapshot();
@@ -79,7 +83,7 @@ export default function ModelsView() {
     } finally {
       setLoading(false);
     }
-  }, [connection]);
+  }, [activeMachine, connection]);
 
   useEffect(() => {
     void loadSnapshot();

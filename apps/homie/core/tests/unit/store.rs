@@ -9,7 +9,7 @@ use o_machine_homie_core::contract::ThemeMode;
 use o_machine_homie_core::store::{
     HomieStore, MACHINES_SCHEMA_VERSION, MachineProfile, PersistedSettings,
     PersistedWorkspacePrefs, SETTINGS_SCHEMA_VERSION, StoredToken, derive_machine_name,
-    validate_machine_name,
+    normalize_machine_label, validate_machine_name,
 };
 use o_machine_homie_core::{HomieError, HomieLayout};
 use proto::{PlaneAccess, SourceId};
@@ -24,6 +24,7 @@ fn sample_profile(endpoint: &str, source_id: &str) -> TestResult<MachineProfile>
         source_id: SourceId::new(source_id)?,
         device_label: Some("Homie Test".to_owned()),
         token_id: "tok_test_1".to_owned(),
+        label: None,
         display_name: Some("Home Server".to_owned()),
         handle: Some("home.local".to_owned()),
         planes: PlaneAccess::FULL,
@@ -152,6 +153,28 @@ fn machine_store_enforces_0600_tokens_and_cleans_up_on_remove() -> TestResult {
         vec!["https://alpha-v3.example.com".to_owned()]
     );
     assert_eq!(loaded.token.as_str(), "om1_secret_alpha");
+
+    // Local display label persists atomically, clears on blank input, rejects invalid control chars,
+    // and never disturbs 0600 bearer token files or server display_name.
+    assert_eq!(normalize_machine_label(Some("   "))?, None);
+    assert!(matches!(
+        normalize_machine_label(Some("bad\nlabel")),
+        Err(HomieError::InvalidArgument(_))
+    ));
+    store.rename_machine("alpha", Some("  阿里云主脑  "))?;
+    let renamed = store.load_machine("alpha")?;
+    assert_eq!(renamed.profile.label.as_deref(), Some("阿里云主脑"));
+    assert_eq!(renamed.profile.display_name.as_deref(), Some("Alpha New"));
+    assert_eq!(renamed.token.as_str(), "om1_secret_alpha");
+    let (_, summaries) = store.list_machine_summaries()?;
+    let alpha_summary = summaries
+        .iter()
+        .find(|m| m.name == "alpha")
+        .ok_or("alpha summary missing")?;
+    assert_eq!(alpha_summary.label.as_deref(), Some("阿里云主脑"));
+
+    store.rename_machine("alpha", Some("   "))?;
+    assert_eq!(store.load_machine("alpha")?.profile.label, None);
 
     // Removing active machine deletes both token files and promotes remaining machine.
     let next_active = store.remove_machine("alpha")?;

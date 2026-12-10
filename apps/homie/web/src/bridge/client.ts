@@ -30,6 +30,7 @@ import {
   type OracleSnapshot,
   type PairMachineInput,
   type PanelWindowState,
+  type RenameMachineInput,
   type SendMessageInput,
   type SettingsPatchInput,
   type SettingsSnapshot,
@@ -182,6 +183,11 @@ export const homieBridge = {
   async selectMachine(name: string): Promise<MachineSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_MACHINE;
     return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_SELECT, { name });
+  },
+
+  async renameMachine(input: RenameMachineInput): Promise<MachineSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_MACHINE;
+    return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_RENAME, { input });
   },
 
   async removeMachine(name: string): Promise<MachineSnapshot> {

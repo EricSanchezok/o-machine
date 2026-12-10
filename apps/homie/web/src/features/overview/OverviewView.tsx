@@ -138,13 +138,17 @@ const USAGE_COLUMNS: HomieColumnDef<TelemetryUsageItem>[] = [
 
 export default function OverviewView() {
   const connection = useHomieStore((s) => s.machine.connection);
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const [windowRange, setWindowRange] = useState<TelemetryWindow>('day');
   const [overview, setOverview] = useState<TelemetryOverview | null>(null);
   const [loading, setLoading] = useState(false);
 
   const loadOverview = useCallback(
     async (win: TelemetryWindow) => {
-      if (connection !== 'connected') return;
+      if (connection !== 'connected' || !activeMachine) {
+        setOverview(null);
+        return;
+      }
       setLoading(true);
       try {
         const snap = await homieBridge.getTelemetryOverview({ window: win });
@@ -155,7 +159,7 @@ export default function OverviewView() {
         setLoading(false);
       }
     },
-    [connection],
+    [activeMachine, connection],
   );
 
   useEffect(() => {
@@ -318,6 +322,7 @@ export default function OverviewView() {
             ) : (
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart
+                  accessibilityLayer={false}
                   data={tokenTrendData}
                   margin={{ top: 6, right: 8, left: -18, bottom: 0 }}
                 >
@@ -335,6 +340,7 @@ export default function OverviewView() {
                     tickLine={false}
                   />
                   <Tooltip
+                    cursor={{ stroke: 'var(--border-hairline)', strokeWidth: 1 }}
                     content={
                       <TokenizedChartTooltip
                         formatValue={(val) => `${formatCompactNumber(val)} tok`}
@@ -386,6 +392,7 @@ export default function OverviewView() {
             ) : (
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
+                  accessibilityLayer={false}
                   data={modelBreakdownData}
                   margin={{ top: 6, right: 8, left: -18, bottom: 0 }}
                 >
@@ -403,6 +410,7 @@ export default function OverviewView() {
                     tickLine={false}
                   />
                   <Tooltip
+                    cursor={false}
                     content={
                       <TokenizedChartTooltip
                         formatValue={(val) => `${formatCompactNumber(val)} tok`}

@@ -4,7 +4,9 @@
 
 //! IPC commands for Domain 1 (`machine`): pairing, direct connect, and multi-machine switching.
 
-use o_machine_homie_core::contract::{DirectConnectInput, MachineSnapshot, PairMachineInput};
+use o_machine_homie_core::contract::{
+    DirectConnectInput, MachineSnapshot, PairMachineInput, RenameMachineInput,
+};
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
 
@@ -54,6 +56,19 @@ pub async fn homie_machine_select(
         .runtime()
         .select_machine(&name)
         .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Updates or clears the local display nickname for a paired O-Machine server profile.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_machine_rename(
+    state: State<'_, HomieAppState>,
+    input: RenameMachineInput,
+) -> Result<MachineSnapshot, HomieErrorPayload> {
+    state
+        .runtime()
+        .rename_machine(&input)
         .map_err(|err| map_err(&err))
 }
 

@@ -16,6 +16,8 @@ pub const CMD_MACHINE_PAIR: &str = "homie_machine_pair";
 pub const CMD_MACHINE_CONNECT_DIRECT: &str = "homie_machine_connect_direct";
 /// Switch the active paired O-Machine server profile.
 pub const CMD_MACHINE_SELECT: &str = "homie_machine_select";
+/// Update or clear the local display nickname for a paired O-Machine server profile.
+pub const CMD_MACHINE_RENAME: &str = "homie_machine_rename";
 /// Remove a paired O-Machine server profile and its local `0600` token.
 pub const CMD_MACHINE_REMOVE: &str = "homie_machine_remove";
 /// Force a clean reconnection to the active paired O-Machine server.
@@ -181,6 +183,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("MACHINE_PAIR", CMD_MACHINE_PAIR),
     ("MACHINE_CONNECT_DIRECT", CMD_MACHINE_CONNECT_DIRECT),
     ("MACHINE_SELECT", CMD_MACHINE_SELECT),
+    ("MACHINE_RENAME", CMD_MACHINE_RENAME),
     ("MACHINE_REMOVE", CMD_MACHINE_REMOVE),
     ("MACHINE_RECONNECT", CMD_MACHINE_RECONNECT),
     ("CHAT_SNAPSHOT", CMD_CHAT_SNAPSHOT),

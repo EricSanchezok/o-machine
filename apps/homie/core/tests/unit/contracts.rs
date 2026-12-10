@@ -9,8 +9,8 @@ use o_machine_homie_core::contract::{
     AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, DEFAULT_AVATAR_SIZE, DirectConnectInput,
     ExtensionsSnapshot, LocalWorkspaceState, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, MachineSnapshot,
     OracleProbeInput, OracleProviderPutInput, OracleSnapshot, OracleWireProtocol, PairMachineInput,
-    PanelWindowState, PetDockSide, PetDockState, PetDragFeedback, SendMessageInput,
-    SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode,
+    PanelWindowState, PetDockSide, PetDockState, PetDragFeedback, RenameMachineInput,
+    SendMessageInput, SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode,
 };
 use o_machine_homie_core::runtime::extract_bubble_preview;
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
@@ -21,7 +21,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 51);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 52);
     assert_eq!(ALL_IPC_EVENTS.len(), 11);
 
     let mut cmd_names = BTreeSet::new();
@@ -60,6 +60,7 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
     let pair = PairMachineInput {
         pairing_uri: "om://p/top-secret-ticket-123".to_owned(),
         machine_name: Some("home-mac".to_owned()),
+        label: Some("云端主脑".to_owned()),
         device_label: Some("Homie Mac".to_owned()),
         allow_insecure_http: false,
     };
@@ -71,6 +72,7 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
         endpoint: "https://machine.example.com".to_owned(),
         token: "om1_super_secret_bearer_token".to_owned(),
         machine_name: Some("prod".to_owned()),
+        label: None,
         allow_insecure_http: false,
     };
     let direct_dbg = format!("{direct:?}");
@@ -106,6 +108,13 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let machine: MachineSnapshot =
         serde_json::from_str(&serde_json::to_string(&MachineSnapshot::default())?)?;
     assert_eq!(machine, MachineSnapshot::default());
+
+    let rename = RenameMachineInput {
+        name: "prod".to_owned(),
+        label: Some("工作室主机".to_owned()),
+    };
+    let rename_rt: RenameMachineInput = serde_json::from_str(&serde_json::to_string(&rename)?)?;
+    assert_eq!(rename_rt, rename);
 
     let avatar: AvatarIntent =
         serde_json::from_str(&serde_json::to_string(&AvatarIntent::default())?)?;

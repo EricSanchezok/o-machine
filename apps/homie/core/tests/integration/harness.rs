@@ -265,6 +265,7 @@ impl HomieTestRig {
             .pair_machine(&PairMachineInput {
                 pairing_uri: uri,
                 machine_name: Some(machine_name.to_owned()),
+                label: None,
                 device_label: Some("Homie Integration".to_owned()),
                 allow_insecure_http: false,
             })

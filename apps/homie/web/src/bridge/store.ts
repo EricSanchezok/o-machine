@@ -15,6 +15,7 @@ import type {
   MachineSnapshot,
   PairMachineInput,
   PanelWindowState,
+  RenameMachineInput,
   SendMessageInput,
   SettingsPatchInput,
   SettingsSnapshot,
@@ -28,6 +29,7 @@ export type PanelTabId =
   | 'bots'
   | 'overview'
   | 'extensions'
+  | 'machines'
   | 'models'
   | 'settings'
   | `ext:${string}`;
@@ -54,6 +56,7 @@ interface HomieStoreState {
   pairMachine: (input: PairMachineInput) => Promise<MachineSnapshot>;
   connectDirect: (input: DirectConnectInput) => Promise<MachineSnapshot>;
   selectMachine: (name: string) => Promise<MachineSnapshot>;
+  renameMachine: (input: RenameMachineInput) => Promise<MachineSnapshot>;
   removeMachine: (name: string) => Promise<MachineSnapshot>;
   reconnectMachine: () => Promise<MachineSnapshot>;
 
@@ -369,6 +372,12 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   selectMachine: async (name) => {
     const machine = await homieBridge.selectMachine(name);
+    set({ machine });
+    return machine;
+  },
+
+  renameMachine: async (input) => {
+    const machine = await homieBridge.renameMachine(input);
     set({ machine });
     return machine;
   },

@@ -87,9 +87,12 @@
     0 0 0 0.5px rgba(56, 38, 22, 0.09),
     0 12px 28px rgba(38, 24, 12, 0.11),
     0 3px 8px rgba(38, 24, 12, 0.05);
-  --tactile-focus-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 0 0 1.5px rgba(201, 108, 58, 0.42),
-    0 14px 32px rgba(201, 108, 58, 0.18), 0 3px 8px rgba(38, 24, 12, 0.06);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(56, 38, 22, 0.07),
+    0 0 0 0.5px rgba(56, 38, 22, 0.09),
+    0 14px 32px rgba(201, 108, 58, 0.16),
+    0 3px 8px rgba(38, 24, 12, 0.06);
   --accent-tactile-fill: linear-gradient(180deg, #d97d4a 0%, #bd5e2c 100%);
   --accent-tactile-shadow:
     inset 0 1px 0 rgba(255, 246, 236, 0.45), inset 0 -1px 0 rgba(88, 34, 8, 0.25),
@@ -152,9 +155,12 @@
     0 0 0 0.5px rgba(255, 238, 216, 0.12),
     0 16px 36px rgba(0, 0, 0, 0.54),
     0 4px 10px rgba(0, 0, 0, 0.3);
-  --tactile-focus-shadow:
-    inset 0 1px 0 rgba(255, 244, 228, 0.22), 0 0 0 1.5px rgba(229, 147, 98, 0.52),
-    0 16px 36px rgba(229, 147, 98, 0.18), 0 4px 10px rgba(0, 0, 0, 0.34);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(255, 244, 228, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 0 0 0.5px rgba(255, 238, 216, 0.12),
+    0 16px 36px rgba(229, 147, 98, 0.16),
+    0 4px 10px rgba(0, 0, 0, 0.34);
   --accent-tactile-fill: linear-gradient(180deg, #f2a879 0%, #d97f4c 100%);
   --accent-tactile-shadow:
     inset 0 1px 0 rgba(255, 248, 238, 0.48), inset 0 -1px 0 rgba(92, 36, 10, 0.32),
@@ -220,9 +226,12 @@
       0 0 0 0.5px rgba(255, 238, 216, 0.12),
       0 16px 36px rgba(0, 0, 0, 0.54),
       0 4px 10px rgba(0, 0, 0, 0.3);
-    --tactile-focus-shadow:
-      inset 0 1px 0 rgba(255, 244, 228, 0.22), 0 0 0 1.5px rgba(229, 147, 98, 0.52),
-      0 16px 36px rgba(229, 147, 98, 0.18), 0 4px 10px rgba(0, 0, 0, 0.34);
+    --tactile-glow-shadow:
+      inset 0 1px 0 rgba(255, 244, 228, 0.2),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+      0 0 0 0.5px rgba(255, 238, 216, 0.12),
+      0 16px 36px rgba(229, 147, 98, 0.16),
+      0 4px 10px rgba(0, 0, 0, 0.34);
     --accent-tactile-fill: linear-gradient(180deg, #f2a879 0%, #d97f4c 100%);
     --accent-tactile-shadow:
       inset 0 1px 0 rgba(255, 248, 238, 0.48), inset 0 -1px 0 rgba(92, 36, 10, 0.32),
@@ -296,9 +305,12 @@
     0 0 0 0.5px rgba(15, 28, 60, 0.09),
     0 12px 28px rgba(15, 28, 60, 0.11),
     0 3px 8px rgba(15, 28, 60, 0.05);
-  --tactile-focus-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 0 0 1.5px rgba(82, 88, 232, 0.4),
-    0 14px 32px rgba(82, 88, 232, 0.18), 0 3px 8px rgba(15, 28, 60, 0.06);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(15, 28, 60, 0.07),
+    0 0 0 0.5px rgba(15, 28, 60, 0.09),
+    0 14px 32px rgba(82, 88, 232, 0.16),
+    0 3px 8px rgba(15, 28, 60, 0.06);
   --accent-tactile-fill: linear-gradient(180deg, #686ef2 0%, #464cd8 100%);
   --accent-tactile-shadow:
     inset 0 1px 0 rgba(240, 244, 255, 0.45), inset 0 -1px 0 rgba(24, 28, 120, 0.28),
@@ -360,9 +372,12 @@
     0 0 0 0.5px rgba(196, 218, 255, 0.14),
     0 16px 36px rgba(0, 0, 0, 0.56),
     0 4px 10px rgba(0, 0, 0, 0.32);
-  --tactile-focus-shadow:
-    inset 0 1px 0 rgba(214, 230, 255, 0.26), 0 0 0 1.5px rgba(138, 148, 255, 0.54),
-    0 16px 36px rgba(138, 148, 255, 0.2), 0 4px 10px rgba(0, 0, 0, 0.36);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(214, 230, 255, 0.24),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.44),
+    0 0 0 0.5px rgba(196, 218, 255, 0.14),
+    0 16px 36px rgba(138, 148, 255, 0.18),
+    0 4px 10px rgba(0, 0, 0, 0.36);
   --accent-tactile-fill: linear-gradient(180deg, #9fa8ff 0%, #6f7bf0 100%);
   --accent-tactile-shadow:
     inset 0 1px 0 rgba(242, 246, 255, 0.52), inset 0 -1px 0 rgba(24, 30, 110, 0.34),
@@ -427,9 +442,12 @@
       0 0 0 0.5px rgba(196, 218, 255, 0.14),
       0 16px 36px rgba(0, 0, 0, 0.56),
       0 4px 10px rgba(0, 0, 0, 0.32);
-    --tactile-focus-shadow:
-      inset 0 1px 0 rgba(214, 230, 255, 0.26), 0 0 0 1.5px rgba(138, 148, 255, 0.54),
-      0 16px 36px rgba(138, 148, 255, 0.2), 0 4px 10px rgba(0, 0, 0, 0.36);
+    --tactile-glow-shadow:
+      inset 0 1px 0 rgba(214, 230, 255, 0.24),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.44),
+      0 0 0 0.5px rgba(196, 218, 255, 0.14),
+      0 16px 36px rgba(138, 148, 255, 0.18),
+      0 4px 10px rgba(0, 0, 0, 0.36);
     --accent-tactile-fill: linear-gradient(180deg, #9fa8ff 0%, #6f7bf0 100%);
     --accent-tactile-shadow:
       inset 0 1px 0 rgba(242, 246, 255, 0.52), inset 0 -1px 0 rgba(24, 30, 110, 0.34),
@@ -518,6 +536,22 @@ body,
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
+}
+
+/* Global zero click-border / zero WebKit focus-ring lockdown (enforced with verify-ui Rule 7) */
+*,
+*::before,
+*::after,
+*:focus,
+*:focus-visible,
+*:focus-within,
+svg:focus,
+.recharts-wrapper,
+.recharts-wrapper *,
+.recharts-surface {
+  outline: none;
+  outline-offset: 0;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* Feathered scroll viewport — text dissolves into air with zero divider lines */
@@ -646,9 +680,9 @@ body,
   box-shadow: var(--tactile-shadow);
 }
 
-.homie-tactile-focus:focus-within,
+/* Ambient soft glow reserved for active streaming or file drag-hover (never click focus) */
 .homie-tactile-glow {
-  box-shadow: var(--tactile-focus-shadow);
+  box-shadow: var(--tactile-glow-shadow);
 }
 
 /* Tier 1 Accent: Luminous sculpted orb / primary CTA jewel */

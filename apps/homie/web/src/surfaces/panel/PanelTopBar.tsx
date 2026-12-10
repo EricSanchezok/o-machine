@@ -5,7 +5,7 @@ import { cn } from '@/design/cn';
 import { CommandKeyIcon, SidebarToggleIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives';
 import { resolveExtensionSlotMeta } from '@/features/extensions/views/registry';
-import { MachinePopover } from '@/features/machine/MachinePopover';
+import { MachineSwitcher } from '@/features/machine/MachineSwitcher';
 import { resolveCoreNavItem } from '@/surfaces/panel/navigation';
 import { isMacDesktopRuntime } from '@/surfaces/panel/PanelSidebar';
 
@@ -63,7 +63,7 @@ export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarPr
             >
               <SidebarToggleIcon className="h-4 w-4" />
             </IconButton>
-            <MachinePopover />
+            <MachineSwitcher compact />
             <span aria-hidden="true" className="text-muted">
               /
             </span>

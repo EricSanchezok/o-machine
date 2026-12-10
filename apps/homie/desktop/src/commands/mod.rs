@@ -31,6 +31,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         machine::homie_machine_pair,
         machine::homie_machine_connect_direct,
         machine::homie_machine_select,
+        machine::homie_machine_rename,
         machine::homie_machine_remove,
         machine::homie_machine_reconnect,
         // Domain 2: chat

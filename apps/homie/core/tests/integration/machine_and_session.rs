@@ -4,7 +4,7 @@
 
 use std::fs;
 
-use o_machine_homie_core::contract::{ConnectionState, DirectConnectInput};
+use o_machine_homie_core::contract::{ConnectionState, DirectConnectInput, RenameMachineInput};
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tempfile::TempDir;
 
@@ -64,14 +64,28 @@ async fn direct_connect_reconnect_and_remove_machine_lifecycle() -> TestResult {
             endpoint: rig.base_url.clone(),
             token: TOKEN_ADMIN.to_owned(),
             machine_name: Some("direct-local".to_owned()),
+            label: Some("测试主脑".to_owned()),
             allow_insecure_http: false,
         })
         .await?;
     wait_for_connected(&runtime, &mut rx).await?;
-    assert_eq!(
-        runtime.machine_snapshot().active_machine.as_deref(),
-        Some("direct-local")
-    );
+    let snap = runtime.machine_snapshot();
+    assert_eq!(snap.active_machine.as_deref(), Some("direct-local"));
+    assert_eq!(snap.machines[0].label.as_deref(), Some("测试主脑"));
+
+    // Live rename persists and updates MachineSnapshot immediately without disconnecting.
+    let renamed = runtime.rename_machine(&RenameMachineInput {
+        name: "direct-local".to_owned(),
+        label: Some("工作室主机".to_owned()),
+    })?;
+    assert_eq!(renamed.machines[0].label.as_deref(), Some("工作室主机"));
+
+    // Clearing label falls back cleanly to None.
+    let cleared = runtime.rename_machine(&RenameMachineInput {
+        name: "direct-local".to_owned(),
+        label: Some("   ".to_owned()),
+    })?;
+    assert_eq!(cleared.machines[0].label, None);
 
     // Explicit reconnect keeps profile active and re-establishes Connected state.
     let _ = runtime.reconnect_machine()?;

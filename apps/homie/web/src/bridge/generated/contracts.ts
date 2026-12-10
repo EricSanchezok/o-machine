@@ -20,6 +20,10 @@ export type MachineSummary = {
  */
 name: string, 
 /**
+ * Optional user-assigned local UTF-8 nickname (takes display precedence over server name/IP).
+ */
+label: string | null, 
+/**
  * Verified immutable KERI `MachineId` (empty only if unverified direct-connect fallback).
  */
 machineId: string, 
@@ -68,6 +72,10 @@ pairingUri: string,
  */
 machineName: string | null, 
 /**
+ * Optional user-assigned local UTF-8 display nickname.
+ */
+label: string | null, 
+/**
  * Optional human-readable device label persisted on `oms` (defaults to `"Homie"`).
  */
 deviceLabel: string | null, 
@@ -90,9 +98,23 @@ token: string,
  */
 machineName: string | null, 
 /**
+ * Optional user-assigned local UTF-8 display nickname.
+ */
+label: string | null, 
+/**
  * Explicitly permit non-loopback plaintext `http://`/`ws://` endpoints.
  */
 allowInsecureHttp: boolean, };
+
+export type RenameMachineInput = { 
+/**
+ * Local profile key identifying the paired server.
+ */
+name: string, 
+/**
+ * New UTF-8 nickname (`None` or empty string clears the nickname and falls back to IP/name).
+ */
+label: string | null, };
 
 export type ChatMessageRole = "user" | "assistant" | "system";
 

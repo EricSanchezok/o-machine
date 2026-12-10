@@ -43,7 +43,7 @@ export function IconButton({
             whileTap={{ scale: 0.91 }}
             transition={SPRING_SNAPPY}
             className={cn(
-              'group relative flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-40',
+              'group relative flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none select-none disabled:pointer-events-none disabled:opacity-40',
               active ? 'text-primary' : 'text-muted hover:bg-wash hover:text-primary',
               className,
             )}

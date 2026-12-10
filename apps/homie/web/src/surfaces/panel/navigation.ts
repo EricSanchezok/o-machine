@@ -7,9 +7,17 @@ import {
   ModelsIcon,
   OverviewIcon,
   PreferencesIcon,
+  ServerIcon,
 } from '@/design/icons';
 
-export type CorePanelTabId = 'chat' | 'bots' | 'overview' | 'extensions' | 'models' | 'settings';
+export type CorePanelTabId =
+  | 'chat'
+  | 'bots'
+  | 'overview'
+  | 'extensions'
+  | 'machines'
+  | 'models'
+  | 'settings';
 
 export interface PanelNavItem {
   id: CorePanelTabId;
@@ -30,8 +38,9 @@ export const PANEL_NAV_ITEMS: readonly PanelNavItem[] = [
     group: 'capabilities',
     icon: CapabilitiesIcon,
   },
-  { id: 'models', label: '模型', shortcut: '⌘5', group: 'system', icon: ModelsIcon },
-  { id: 'settings', label: '设置', shortcut: '⌘6', group: 'system', icon: PreferencesIcon },
+  { id: 'machines', label: '主机', shortcut: '⌘5', group: 'system', icon: ServerIcon },
+  { id: 'models', label: '模型', shortcut: '⌘6', group: 'system', icon: ModelsIcon },
+  { id: 'settings', label: '设置', shortcut: '⌘7', group: 'system', icon: PreferencesIcon },
 ];
 
 export function resolveCoreNavItem(tab: PanelTabId): PanelNavItem | undefined {
