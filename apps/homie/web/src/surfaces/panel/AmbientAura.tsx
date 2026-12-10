@@ -14,7 +14,7 @@ export function AmbientAura() {
   const streaming = useHomieStore((s) => s.chat.stream.active);
 
   const active = streaming || phase === 'thinking' || phase === 'speaking';
-  const targetOpacity = dnd ? 0.16 : active ? 0.95 : connection === 'connected' ? 0.62 : 0.35;
+  const targetOpacity = dnd ? 0.18 : active ? 1 : connection === 'connected' ? 0.72 : 0.42;
   const toneClass =
     connection === 'reconnecting' || connection === 'offline' ? 'bg-warn-wash' : 'bg-accent-glow';
 

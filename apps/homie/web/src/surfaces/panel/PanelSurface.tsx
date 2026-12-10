@@ -228,7 +228,7 @@ export function PanelSurface() {
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <Tooltip.Provider delay={260}>
-          <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
+          <div className="homie-panel-shell relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
             <motion.div
               initial={{ opacity: 1, y: 0, scale: 1 }}
               animate={surfaceControls}

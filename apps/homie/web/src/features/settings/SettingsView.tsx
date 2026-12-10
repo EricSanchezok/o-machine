@@ -112,10 +112,8 @@ export function SettingsView() {
                 transition={SPRING_SNAPPY}
                 onClick={() => void applyPatch({ theme: opt.id })}
                 className={cn(
-                  'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
-                  active
-                    ? 'bg-floating text-primary shadow-float'
-                    : 'text-muted hover:text-primary',
+                  'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-all outline-none focus:outline-none',
+                  active ? 'homie-tactile text-primary' : 'text-muted hover:text-primary',
                 )}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -142,10 +140,8 @@ export function SettingsView() {
                 transition={SPRING_SNAPPY}
                 onClick={() => void applyPatch({ panelSkin: entry.id })}
                 className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-colors outline-none focus:outline-none',
-                  active
-                    ? 'bg-floating text-primary shadow-float'
-                    : 'bg-wash text-muted hover:text-primary',
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-all outline-none focus:outline-none',
+                  active ? 'homie-tactile text-primary' : 'bg-wash text-muted hover:text-primary',
                 )}
               >
                 <span className={cn('h-2.5 w-2.5 rounded-pill', entry.swatchClass)} />
@@ -229,10 +225,10 @@ export function SettingsView() {
           onBlur={() => setRecordingShortcut(false)}
           onKeyDown={handleShortcutKeyDown}
           className={cn(
-            'cursor-pointer rounded-pill px-3 py-1 font-mono text-xs transition-colors outline-none',
+            'cursor-pointer rounded-pill px-3 py-1 font-mono text-xs transition-all outline-none',
             recordingShortcut
-              ? 'bg-accent text-accent-fg shadow-glow'
-              : 'bg-floating text-primary shadow-float',
+              ? 'homie-tactile-accent text-accent-fg'
+              : 'homie-tactile text-primary',
           )}
         >
           {recordingShortcut ? '按下组合键…' : preferences.wakeShortcut}

@@ -72,7 +72,7 @@ export function PanelHeader() {
                 <motion.div
                   layoutId="homie-nav-puddle"
                   transition={SPRING_SNAPPY}
-                  className="pointer-events-none absolute inset-0 rounded-pill bg-wash"
+                  className="homie-row-luminous pointer-events-none absolute inset-0 rounded-pill"
                 />
               ) : null}
               <IconButton

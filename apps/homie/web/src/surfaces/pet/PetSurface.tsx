@@ -403,8 +403,10 @@ export function PetSurface() {
           <PetBubble
             bubble={avatar.bubble}
             dnd={avatar.dnd}
+            composerOpen={trayMode === 'composer'}
             onReply={handleBubbleReply}
             onOpenPanel={handleOpenPanel}
+            onCancelTurn={() => void cancelTurn()}
             onDismiss={() => void dismissAvatarBubble()}
           />
 

@@ -25,8 +25,8 @@ export function Switch({
       disabled={disabled}
       onCheckedChange={onCheckedChange}
       className={cn(
-        'inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-pill p-0.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-45',
-        checked ? 'justify-end bg-accent' : 'justify-start bg-wash-hover',
+        'inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-pill p-0.5 transition-all outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-45',
+        checked ? 'homie-tactile-accent justify-end' : 'justify-start bg-wash-hover',
         className,
       )}
     >
@@ -35,7 +35,7 @@ export function Switch({
           <motion.span
             layout
             transition={SPRING_SNAPPY}
-            className="block h-5 w-5 rounded-pill bg-thumb shadow-float"
+            className="homie-knob block h-5 w-5 rounded-pill"
           />
         }
       />

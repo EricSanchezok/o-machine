@@ -11,7 +11,7 @@ export function SurfaceRow({ lifted = false, className, ...props }: SurfaceRowPr
     <div
       className={cn(
         'rounded-md px-4 py-3 text-primary transition-colors',
-        lifted ? 'bg-floating shadow-float' : 'bg-wash',
+        lifted ? 'homie-tactile' : 'homie-row-luminous',
         className,
       )}
       {...props}

@@ -140,7 +140,7 @@ fn evaluate_dock_peek(
         return current;
     }
 
-    let in_vertical_band = local_y >= 48.0 && local_y <= pet_h + 16.0;
+    let in_vertical_band = local_y >= 110.0 && local_y <= pet_h + 16.0;
     let in_trigger_zone = match current.side {
         PetDockSide::Left => in_vertical_band && (-12.0..=PEEK_TRIGGER_DEPTH_PT).contains(&local_x),
         PetDockSide::Right => {

@@ -149,11 +149,14 @@ export function Slider({
       )}
     >
       <div ref={trackRef} className="relative h-1.5 w-full rounded-pill bg-wash">
-        <div className="h-full rounded-pill bg-accent" style={{ width: `${percent}%` }} />
+        <div
+          className="homie-tactile-accent h-full rounded-pill"
+          style={{ width: `${percent}%` }}
+        />
         <span
           aria-hidden="true"
           className={cn(
-            'pointer-events-none absolute top-1/2 block h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-pill bg-thumb shadow-float transition-transform duration-150',
+            'homie-knob pointer-events-none absolute top-1/2 block h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-pill transition-transform duration-150',
             dragging && 'scale-110',
           )}
           style={{ left: `${percent}%` }}

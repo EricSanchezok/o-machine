@@ -79,12 +79,11 @@ export function BoopFaceAvatar({
 
   // Orbiting Bot micro-orbs (1..3 calm companion orbs)
   const activeBots = !dockTucked ? intent.activeBots.slice(0, 3) : [];
-  const showUnread = intent.unreadCount > 0 && !intent.dnd;
   const showWarn = intent.connection === 'reconnecting' || intent.connection === 'offline';
   const accentColor = panelSkin === 'glass' ? '#5258E8' : '#C96C3A';
 
   return (
-    <div className="relative flex h-[180px] w-full shrink-0 items-center justify-center overflow-visible select-none">
+    <div className="relative flex h-[176px] w-full shrink-0 items-center justify-center overflow-visible select-none">
       {/* Pre-release magnetic screen-edge preview ribbon (`<= 32pt` from left or right edge) */}
       <AnimatePresence>
         {lifting && nearEdge !== 'none' ? (
@@ -176,14 +175,11 @@ export function BoopFaceAvatar({
             }}
           />
 
-          {/* Ultra-discreet status dot ONLY for unread or offline/reconnecting alerts */}
-          {showUnread || showWarn ? (
+          {/* Discreet connection warning dot ONLY when reconnecting/offline (zero white-ringed unread badge) */}
+          {showWarn ? (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute top-5 right-3 z-20 h-2 w-2 rounded-full ring-2 ring-white/80"
-              style={{
-                background: showUnread ? accentColor : '#C77D17',
-              }}
+              className="pointer-events-none absolute top-5 right-3 z-20 h-2 w-2 rounded-pill bg-warn shadow-float"
             />
           ) : null}
         </motion.div>

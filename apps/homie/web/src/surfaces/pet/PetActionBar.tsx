@@ -163,12 +163,12 @@ export function PetActionBar({
               transition={SPRING_SNAPPY}
               onClick={orb.onClick}
               className={cn(
-                'flex h-9 w-9 cursor-pointer items-center justify-center rounded-pill backdrop-blur-2xl transition-colors outline-none focus:outline-none',
+                'flex h-9 w-9 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
                 orb.active
-                  ? 'bg-accent text-accent-fg shadow-glow'
+                  ? 'homie-tactile-accent text-accent-fg'
                   : orb.tone === 'primary'
-                    ? 'bg-floating text-accent shadow-float hover:bg-accent hover:text-accent-fg'
-                    : 'bg-floating text-secondary shadow-float hover:text-primary',
+                    ? 'homie-tactile text-accent hover:text-accent-hover'
+                    : 'homie-tactile text-secondary hover:text-primary',
               )}
             >
               <Icon className="h-4 w-4" />

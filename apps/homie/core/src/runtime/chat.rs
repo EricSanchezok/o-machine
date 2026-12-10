@@ -308,14 +308,14 @@ impl ChatState {
     }
 }
 
-const MAX_BUBBLE_PREVIEW_CHARS: usize = 260;
+const MAX_BUBBLE_PREVIEW_CHARS: usize = 900;
 
-/// Extracts a clean multi-line preview snippet and truncation flag from an assistant [`Event`]
-/// for a `PetBubble`.
+/// Extracts a clean multi-paragraph Markdown preview snippet and truncation flag from an assistant
+/// [`Event`] for a `PetBubble`.
 ///
-/// Preserves up to ~260 characters across compact lines so short-to-medium replies read completely
-/// right above Homie without forcing Box 2 (`panel`) open; sets `truncated = true` when the full
-/// response is longer or contains fenced code blocks.
+/// Preserves paragraph rhythm up to 900 characters so 95% of everyday replies read completely right
+/// inside the scrollable Pet bubble without forcing Box 2 (`panel`) open; sets `truncated = true`
+/// when the full response exceeds the preview budget or contains fenced code blocks.
 pub fn extract_bubble_preview(event: &Event) -> Option<(String, bool)> {
     let EventKind::Assistant(turn) = &event.kind else {
         return None;
@@ -327,12 +327,25 @@ pub fn extract_bubble_preview(event: &Event) -> Option<(String, bool)> {
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let has_code_fence = text.contains("```");
-    let compact: String = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+
+    let mut normalized_lines = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.trim().is_empty() {
+            if !normalized_lines.is_empty() && !prev_blank {
+                normalized_lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            normalized_lines.push(trimmed);
+            prev_blank = false;
+        }
+    }
+    while normalized_lines.last().is_some_and(|line| line.is_empty()) {
+        normalized_lines.pop();
+    }
+    let compact = normalized_lines.join("\n");
     if compact.is_empty() {
         return None;
     }

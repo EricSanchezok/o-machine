@@ -132,7 +132,7 @@ export function PetMiniComposer({
         animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
         exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: -10 }}
         transition={SPRING_FLUID}
-        className="flex w-[256px] items-center justify-between gap-2 rounded-pill bg-floating py-1.5 pr-1.5 pl-3.5 shadow-popover backdrop-blur-2xl"
+        className="homie-tactile flex w-[268px] items-center justify-between gap-2 rounded-pill py-1.5 pr-1.5 pl-3.5"
       >
         <span className="truncate text-xs text-secondary">尚未连接 O-Machine</span>
         <motion.button
@@ -140,7 +140,7 @@ export function PetMiniComposer({
           whileTap={{ scale: 0.94 }}
           transition={SPRING_SNAPPY}
           onClick={onOpenPanel}
-          className="shrink-0 cursor-pointer rounded-pill bg-accent px-3 py-1 text-2xs font-medium text-accent-fg transition-colors outline-none hover:bg-accent-hover focus:outline-none"
+          className="homie-tactile-accent shrink-0 cursor-pointer rounded-pill px-3 py-1 text-2xs font-medium text-accent-fg transition-transform outline-none focus:outline-none"
         >
           去连接
         </motion.button>
@@ -158,7 +158,7 @@ export function PetMiniComposer({
       animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
       exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: -10 }}
       transition={SPRING_FLUID}
-      className="w-[264px] space-y-1.5"
+      className="w-[276px] space-y-1.5"
     >
       <AnimatePresence initial={false}>
         {attachments.length > 0 ? (
@@ -172,7 +172,7 @@ export function PetMiniComposer({
             {attachments.slice(0, 3).map((filePath) => (
               <span
                 key={filePath}
-                className="inline-flex max-w-[120px] items-center gap-1 rounded-pill bg-floating px-2 py-0.5 text-2xs text-secondary shadow-float backdrop-blur-xl"
+                className="homie-tactile inline-flex max-w-[126px] items-center gap-1 rounded-pill px-2.5 py-0.5 text-2xs text-secondary"
               >
                 <FileIcon className="h-2.5 w-2.5 shrink-0 text-accent" />
                 <span className="min-w-0 flex-1 truncate">{fileBasename(filePath)}</span>
@@ -187,7 +187,7 @@ export function PetMiniComposer({
               </span>
             ))}
             {attachments.length > 3 ? (
-              <span className="inline-flex items-center rounded-pill bg-floating px-2 py-0.5 text-2xs text-muted shadow-float">
+              <span className="homie-tactile inline-flex items-center rounded-pill px-2 py-0.5 text-2xs text-muted">
                 +{attachments.length - 3}
               </span>
             ) : null}
@@ -198,8 +198,8 @@ export function PetMiniComposer({
       <form
         onSubmit={(ev) => void handleFormSubmit(ev)}
         className={cn(
-          'flex items-center gap-1 rounded-pill bg-floating p-1 backdrop-blur-2xl transition-shadow',
-          streaming ? 'shadow-glow' : 'shadow-popover',
+          'homie-tactile homie-tactile-focus flex items-center gap-1.5 rounded-pill p-1 transition-shadow',
+          streaming && 'homie-tactile-glow',
         )}
       >
         <motion.button
@@ -209,7 +209,7 @@ export function PetMiniComposer({
           whileTap={{ scale: 0.9 }}
           transition={SPRING_SNAPPY}
           onClick={onPickFiles}
-          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash hover:text-primary focus:outline-none"
+          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary focus:outline-none"
         >
           <PlusIcon className="h-3.5 w-3.5" />
         </motion.button>
@@ -230,7 +230,7 @@ export function PetMiniComposer({
             attachments.length > 0 ? '问点什么…' : streaming ? '插一句话…' : '跟 Homie 说点什么…'
           }
           aria-label="桌宠快捷消息"
-          className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-primary placeholder:text-muted outline-none"
+          className="min-w-0 flex-1 bg-transparent px-0.5 py-1 text-xs text-primary placeholder:text-muted outline-none"
         />
 
         <motion.button
@@ -240,8 +240,12 @@ export function PetMiniComposer({
           transition={SPRING_SNAPPY}
           aria-label={showStop ? '停止' : '发送'}
           className={cn(
-            'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none disabled:pointer-events-none disabled:opacity-35',
-            showStop ? 'bg-err text-accent-fg' : 'bg-accent text-accent-fg hover:bg-accent-hover',
+            'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
+            showStop
+              ? 'bg-err text-accent-fg shadow-float'
+              : hasContent && !sending
+                ? 'homie-tactile-accent text-accent-fg'
+                : 'bg-wash-hover text-muted',
           )}
         >
           {showStop ? <StopIcon className="h-3 w-3" /> : <ArrowUpIcon className="h-3.5 w-3.5" />}

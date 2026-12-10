@@ -180,8 +180,8 @@ export function ChatComposer() {
       <form
         onSubmit={handleFormSubmit}
         className={cn(
-          'flex items-end gap-1.5 rounded-lg bg-floating px-2.5 py-1.5 backdrop-blur-xl transition-shadow',
-          streaming || dragHover ? 'shadow-glow' : 'shadow-float',
+          'homie-tactile homie-tactile-focus flex items-end gap-1.5 rounded-lg px-2.5 py-1.5 transition-shadow',
+          (streaming || dragHover) && 'homie-tactile-glow',
         )}
       >
         <IconButton
@@ -231,8 +231,12 @@ export function ChatComposer() {
           transition={SPRING_SNAPPY}
           aria-label={showStop ? '停止' : '发送'}
           className={cn(
-            'flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none disabled:pointer-events-none disabled:opacity-35',
-            showStop ? 'bg-err text-accent-fg' : 'bg-accent text-accent-fg hover:bg-accent-hover',
+            'flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
+            showStop
+              ? 'bg-err text-accent-fg shadow-float'
+              : !disabled && hasContent && !sending
+                ? 'homie-tactile-accent text-accent-fg'
+                : 'bg-wash-hover text-muted',
           )}
         >
           {showStop ? <StopIcon className="h-3.5 w-3.5" /> : <ArrowUpIcon className="h-4 w-4" />}

@@ -11,7 +11,9 @@ use o_machine_homie_core::contract::{
     PetDockState, PetDragFeedback, SendMessageInput, SettingsPatchInput, SettingsSnapshot,
     ThemeMode,
 };
+use o_machine_homie_core::runtime::extract_bubble_preview;
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
+use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part};
 use tempfile::TempDir;
 
 use crate::TestResult;
@@ -235,5 +237,49 @@ async fn poke_happy_boost_and_gaze_deadband_deduplicates() -> TestResult {
     let snap = runtime.avatar_snapshot();
     assert_eq!(snap.dock.side, PetDockSide::Right);
     assert!(snap.dock.peeking);
+    Ok(())
+}
+
+#[test]
+fn bubble_preview_preserves_paragraphs_and_enforces_900_char_budget() -> TestResult {
+    let make_assistant = |text: &str| Event {
+        id: 1,
+        stream: EventStream::Foreground,
+        created_at: 0,
+        source: None,
+        kind: EventKind::Assistant(AssistantTurn {
+            parts: vec![Part::Text {
+                text: text.to_owned(),
+            }],
+            calls: Vec::new(),
+            reasoning: Vec::new(),
+        }),
+        interrupted: false,
+        idempotency_key: None,
+    };
+
+    // Multi-paragraph Markdown under 900 chars keeps paragraph breaks intact without truncating.
+    let multi_para = "这问题好 👇\n\n\n**1. 先干一件小事**\n\n比如摸一下西红柿。";
+    let (preview, truncated) =
+        extract_bubble_preview(&make_assistant(multi_para)).ok_or("missing assistant preview")?;
+    assert_eq!(
+        preview,
+        "这问题好 👇\n\n**1. 先干一件小事**\n\n比如摸一下西红柿。"
+    );
+    assert!(!truncated);
+
+    // Fenced code blocks mark `truncated = true` so the user gets an explicit Panel expand cue.
+    let with_code = "示例：\n```rust\nfn main() {}\n```";
+    let (_, code_truncated) =
+        extract_bubble_preview(&make_assistant(with_code)).ok_or("missing code preview")?;
+    assert!(code_truncated);
+
+    // Over-budget replies (> 900 chars) truncate cleanly with an ellipsis.
+    let long = "啊".repeat(950);
+    let (clipped, long_truncated) =
+        extract_bubble_preview(&make_assistant(&long)).ok_or("missing long preview")?;
+    assert!(long_truncated);
+    assert_eq!(clipped.chars().count(), 900);
+    assert!(clipped.ends_with('…'));
     Ok(())
 }

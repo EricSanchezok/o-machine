@@ -21,11 +21,11 @@ pub const WINDOW_PET: &str = "pet";
 /// Canonical Tauri window label for Box 2 (focused companion panel).
 pub const WINDOW_PANEL: &str = "panel";
 
-/// Single fixed dimensions of Box 1 (`pet`): `76pt` bubble + `180pt` 3D avatar + `88pt` bottom orb/composer slot.
-pub(crate) const PET_STAGE_WIDTH_PT: f64 = 280.0;
-pub(crate) const PET_STAGE_HEIGHT_PT: f64 = 344.0;
-/// Vertical offset from window top to Homie's eye/head center (`76 + 90 = 166pt`).
-pub(crate) const PET_AVATAR_CENTER_Y_PT: f64 = 166.0;
+/// Single fixed dimensions of Box 1 (`pet`): `160pt` elastic scrollable bubble + `176pt` 3D avatar + `88pt` bottom orb/composer slot.
+pub(crate) const PET_STAGE_WIDTH_PT: f64 = 312.0;
+pub(crate) const PET_STAGE_HEIGHT_PT: f64 = 424.0;
+/// Vertical offset from window top to Homie's eye/head center (`160 + 88 = 248pt`).
+pub(crate) const PET_AVATAR_CENTER_Y_PT: f64 = 248.0;
 /// Unified left/right horizontal edge threshold for both magnetic drag preview and release snap.
 pub(crate) const EDGE_SNAP_THRESHOLD_PT: f64 = 32.0;
 
@@ -79,7 +79,7 @@ pub(crate) fn detect_near_edge(win: &WebviewWindow, win_x: f64, win_w: f64) -> P
 
 /// Applies native macOS Overlay traffic lights & vibrancy to `panel`, enforces Pet-First startup
 /// visibility (hiding `panel` when paired, showing only when unpaired), normalizes `pet` to its
-/// fixed `280×344` stage cleanly inside the monitor work area, and attaches window/menu handlers.
+/// fixed `312×424` stage cleanly inside the monitor work area, and attaches window/menu handlers.
 pub fn configure_windows(app: &AppHandle) {
     let is_unpaired = app
         .state::<HomieAppState>()

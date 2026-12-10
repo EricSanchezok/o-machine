@@ -136,7 +136,7 @@ export function AvatarSkinPicker({
           type="button"
           whileTap={{ scale: 0.95 }}
           transition={SPRING_SNAPPY}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-pill bg-floating px-3 py-1 text-xs font-medium text-primary shadow-float transition-colors outline-none hover:bg-wash-hover focus:outline-none"
+          className="homie-tactile inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium text-primary transition-all outline-none focus:outline-none"
         >
           <SkinSwatchDot skinId={avatarSkin} panelSkin={panelSkin} />
           <span className="max-w-28 truncate">{currentTitle}</span>
@@ -155,7 +155,7 @@ export function AvatarSkinPicker({
           className={cn(
             'shrink-0 cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors outline-none focus:outline-none',
             activeSeriesId === 'curated'
-              ? 'bg-accent text-accent-fg'
+              ? 'homie-tactile-accent text-accent-fg'
               : 'bg-wash text-muted hover:text-primary',
           )}
         >
@@ -169,7 +169,7 @@ export function AvatarSkinPicker({
             className={cn(
               'shrink-0 cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors outline-none focus:outline-none',
               activeSeriesId === series.id
-                ? 'bg-accent text-accent-fg'
+                ? 'homie-tactile-accent text-accent-fg'
                 : 'bg-wash text-muted hover:text-primary',
             )}
           >

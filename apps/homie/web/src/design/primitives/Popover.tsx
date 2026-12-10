@@ -33,7 +33,7 @@ export function Popover({
           <BasePopover.Popup
             initialFocus={initialFocus}
             className={cn(
-              'origin-(--transform-origin) rounded-lg bg-floating p-2 text-primary shadow-popover backdrop-blur-2xl outline-none transition-all duration-200 ease-out data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0',
+              'homie-tactile origin-(--transform-origin) rounded-lg p-2 text-primary outline-none transition-all duration-200 ease-out data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0',
               className,
             )}
           >
