@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag label for dry-run packaging (e.g. v0.1.0-rc.1)"
+        description: "Dry-run tag label for packaging verification (never publishes or pushes)"
         required: false
-        default: "v0.1.0-dev"
+        default: "v0.0.0-dryrun"
+        type: string
+  schedule:
+    # Weekly Monday 03:17 UTC 4-platform dry-run to catch runner retirements or OS breakage early.
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -18,8 +22,113 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Release Preflight
+    runs-on: ubuntu-latest
+    outputs:
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      major: ${{ steps.meta.outputs.major }}
+      minor: ${{ steps.meta.outputs.minor }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_stable: ${{ steps.meta.outputs.is_stable }}
+      docker_alias_tag: ${{ steps.meta.outputs.docker_alias_tag }}
+      workspace_slim_alias: ${{ steps.meta.outputs.workspace_slim_alias }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Parse SemVer release channel and validate version lockstep
+        id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "is_tag_release=true" >> "$GITHUB_OUTPUT"
+            node scripts/release-version.mjs parse "${GITHUB_REF_NAME}" --github-output "$GITHUB_OUTPUT"
+            node scripts/release-version.mjs check --tag "${GITHUB_REF_NAME}" --require-changelog
+          else
+            echo "is_tag_release=false" >> "$GITHUB_OUTPUT"
+            DRY_TAG="${INPUT_RELEASE_TAG:-v0.0.0-dryrun}"
+            node scripts/release-version.mjs parse "${DRY_TAG}" --github-output "$GITHUB_OUTPUT"
+            node scripts/release-version.mjs check
+          fi
+          node scripts/release-version.mjs extract-trust-root
+
+      - name: Verify required CI checks passed on tagged commit
+        if: steps.meta.outputs.is_tag_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          python3 -u - <<'PY'
+          import json, os, subprocess, sys, time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["TARGET_SHA"]
+          required = [
+              "Governance Gates",
+              "Rust Lint & Test",
+              "Workflow & Release Lint",
+          ]
+          deadline = time.time() + 480  # wait up to 8m if CI is still finishing on a fresh merge
+          startup_grace = time.time() + 90
+
+          while True:
+              raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"],
+                  text=True,
+              )
+              runs = json.loads(raw).get("check_runs", [])
+              latest = {}
+              for r in runs:
+                  name = r.get("name")
+                  if name in required:
+                      prev = latest.get(name)
+                      if prev is None or r.get("id", 0) > prev.get("id", 0):
+                          latest[name] = r
+
+              missing = [n for n in required if n not in latest]
+              failed = [
+                  f"{n}={latest[n].get('conclusion')}"
+                  for n in required
+                  if n in latest
+                  and latest[n].get("status") == "completed"
+                  and latest[n].get("conclusion") != "success"
+              ]
+              pending = [
+                  f"{n}={latest[n].get('status')}"
+                  for n in required
+                  if n in latest and latest[n].get("status") != "completed"
+              ]
+
+              if failed:
+                  print(f"ERROR: required CI checks failed on {sha}: {failed}", file=sys.stderr)
+                  sys.exit(1)
+              if not missing and not pending:
+                  print(f"All required CI checks passed on {sha}: {required}")
+                  sys.exit(0)
+              if missing and not pending and time.time() > startup_grace:
+                  print(f"ERROR: required CI checks never ran on {sha}: missing={missing}", file=sys.stderr)
+                  sys.exit(1)
+              if time.time() > deadline:
+                  print(f"ERROR: timed out waiting for CI on {sha}: missing={missing} pending={pending}", file=sys.stderr)
+                  sys.exit(1)
+
+              print(f"Waiting for CI on {sha[:7]}: missing={missing} pending={pending}", flush=True)
+              time.sleep(15)
+          PY
+
   build-artifacts:
     name: Build (${{ matrix.platform }})
+    needs: preflight
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -45,29 +154,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
-      - name: Rust build cache
+      - name: Rust build cache (release-isolated)
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-release
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Build release binaries
+      - name: Build release binaries (3 batched workspace invocations)
+        shell: bash
         run: |
-          cargo build --release --locked --workspace --bins
-          # Rebuild all 8 companion CLIs client-only (zero host runtime bloat).
-          cargo build --release --locked --package om-ext-mcp --no-default-features --features client --bin om-mcp
-          cargo build --release --locked --package om-ext-workspace --no-default-features --features client --bin om-workspace
-          cargo build --release --locked --package om-ext-memory --no-default-features --features client --bin om-memory
-          cargo build --release --locked --package om-ext-browser --no-default-features --features client --bin om-browser
-          cargo build --release --locked --package om-ext-scheduler --no-default-features --features client --bin om-scheduler
-          cargo build --release --locked --package om-ext-todo --no-default-features --features client --bin om-todo
-          cargo build --release --locked --package om-ext-realtime --no-default-features --features client --bin om-realtime
-          cargo build --release --locked --package om-ext-embodied --no-default-features --features client --bin om-embodied
+          set -euo pipefail
+          # 1. Core server + CLI (`oms`, `om`)
+          cargo build --release --locked \
+            -p o-machine-server -p o-machine-cli --bins
+
+          # 2. All 8 lean `host`-only extension daemons (`oms-ext-*`)
+          cargo build --release --locked --no-default-features --features host \
+            -p om-ext-mcp -p om-ext-workspace -p om-ext-memory -p om-ext-browser \
+            -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied \
+            --bins
+
+          # 3. All 8 lean `client`-only companion CLIs (`om-*`)
+          cargo build --release --locked --no-default-features --features client \
+            -p om-ext-mcp -p om-ext-workspace -p om-ext-memory -p om-ext-browser \
+            -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied \
+            --bins
 
       - name: Package core binaries and official extensions
         shell: bash
@@ -75,7 +193,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
           EXE_EXT: ${{ matrix.exe_ext }}
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'v0.1.0-dev' }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist/core dist/extensions
@@ -100,6 +218,12 @@ jobs:
               --out-dir dist/extensions
           done
 
+          # 3. Stage Linux daemon binaries for zero-recompile container packaging
+          if [[ "${PLATFORM}" == linux-* ]]; then
+            mkdir -p linux-container-bins
+            cp target/release/oms target/release/oms-ext-workspace target/release/oms-ext-browser linux-container-bins/
+          fi
+
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -107,12 +231,24 @@ jobs:
           path: dist/
           retention-days: 7
 
-  publish-release:
-    name: Assemble Registry & Publish Release
-    needs: build-artifacts
+      - name: Upload prebuilt Linux binaries for container packaging
+        if: startsWith(matrix.platform, 'linux-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bins-${{ matrix.platform }}
+          path: linux-container-bins/
+          retention-days: 1
+
+  assemble-and-draft:
+    name: Assemble, Sign, Verify & Draft Release
+    needs: [preflight, build-artifacts]
+    if: needs.preflight.outputs.is_tag_release == 'true'
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -125,59 +261,177 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: staged-artifacts
 
-      - name: Flatten artifacts and generate registry.json + SHA256SUMS
+      - name: Extract built-in official Ed25519 trust root
+        id: trust
+        run: node scripts/release-version.mjs extract-trust-root --github-output "$GITHUB_OUTPUT"
+
+      - name: Flatten, sign registry.json, and generate SHA256SUMS
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'v0.1.0-dev' }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           OMACHINE_RELEASE_SIGNING_KEY: ${{ secrets.OMACHINE_RELEASE_SIGNING_KEY }}
-          OMACHINE_RELEASE_KEY_ID: ${{ vars.OMACHINE_RELEASE_KEY_ID || 'omachine-release-v1' }}
+          OFFICIAL_KEY_ID: ${{ steps.trust.outputs.key_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OMACHINE_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "Error: OMACHINE_RELEASE_SIGNING_KEY secret is missing in 'release' environment." >&2
+            exit 1
+          fi
+          mkdir -p release-files
+          find staged-artifacts -type f ! -name '*.meta.json' -exec cp {} release-files/ \;
+
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          node scripts/build-extension-bundle.mjs index \
+            --input-dir staged-artifacts \
+            --base-url "${BASE_URL}" \
+            --out release-files/registry.json \
+            --key-id "${OFFICIAL_KEY_ID}" \
+            --signing-key-env OMACHINE_RELEASE_SIGNING_KEY
+
+          (cd release-files && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS release-files/SHA256SUMS
+          ls -lh release-files/
+
+      - name: Verify checksums, Ed25519 signatures, and Linux binary ABI
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          OFFICIAL_KEY_ID: ${{ steps.trust.outputs.key_id }}
+          OFFICIAL_PUBLIC_KEY: ${{ steps.trust.outputs.public_key }}
+        run: |
+          set -euo pipefail
+          (cd release-files && sha256sum -c SHA256SUMS)
+
+          node scripts/build-extension-bundle.mjs verify \
+            --registry release-files/registry.json \
+            --dir release-files \
+            --key-id "${OFFICIAL_KEY_ID}" \
+            --public-key "${OFFICIAL_PUBLIC_KEY}" \
+            --expected-extensions 8
+
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
+          OMS_VER="$("${SMOKE_DIR}/oms" --version)"
+          OM_VER="$("${SMOKE_DIR}/om" --version)"
+          echo "Verified core binaries: ${OMS_VER} | ${OM_VER}"
+          [[ "${OMS_VER}" == *"${VERSION}"* ]] || { echo "oms --version mismatch: ${OMS_VER}" >&2; exit 1; }
+          [[ "${OM_VER}" == *"${VERSION}"* ]] || { echo "om --version mismatch: ${OM_VER}" >&2; exit 1; }
+
+          for ext in mcp workspace memory browser scheduler todo realtime embodied; do
+            EXT_DIR="${SMOKE_DIR}/ext-${ext}"
+            mkdir -p "${EXT_DIR}"
+            tar -xzf "release-files/om-ext-${ext}-${VERSION}-linux-x86_64.tar.gz" -C "${EXT_DIR}"
+            test -f "${EXT_DIR}/extension.toml"
+            test -x "${EXT_DIR}/bin/oms-ext-${ext}"
+            "${EXT_DIR}/bin/oms-ext-${ext}" --version
+          done
+          rm -rf "${SMOKE_DIR}"
+
+      - name: Attest SLSA Build Provenance for release assets
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-files/*
+
+      - name: Create or update Draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          node scripts/release-version.mjs extract-notes "${VERSION}" --out release-notes.md
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "O-Machine ${TAG}" \
+              --notes-file release-notes.md \
+              --draft=true \
+              --prerelease="${IS_PRERELEASE}"
+            gh release upload "${TAG}" release-files/* --clobber
+          else
+            PRERELEASE_ARGS=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              PRERELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" release-files/* \
+              --title "O-Machine ${TAG}" \
+              --notes-file release-notes.md \
+              --draft \
+              "${PRERELEASE_ARGS[@]}"
+          fi
+
+  verify-dryrun:
+    name: Assemble & Verify Dry-Run (No Publish)
+    needs: [preflight, build-artifacts]
+    if: needs.preflight.outputs.is_tag_release != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: staged-artifacts
+
+      - name: Sign with ephemeral key and run full verification suite
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p release-files
           find staged-artifacts -type f ! -name '*.meta.json' -exec cp {} release-files/ \;
 
+          KEY_JSON="$(node scripts/build-extension-bundle.mjs keygen --json)"
+          EPHEMERAL_SEED="$(node -e 'console.log(JSON.parse(process.argv[1]).secret_seed)' "${KEY_JSON}")"
+          EPHEMERAL_PUB="$(node -e 'console.log(JSON.parse(process.argv[1]).public_key)' "${KEY_JSON}")"
+
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
-          SIGN_ARGS=()
-          if [ -n "${OMACHINE_RELEASE_SIGNING_KEY:-}" ]; then
-            SIGN_ARGS+=(--key-id "${OMACHINE_RELEASE_KEY_ID}" --signing-key-env OMACHINE_RELEASE_SIGNING_KEY)
-          fi
-          node scripts/build-extension-bundle.mjs index \
+          EPHEMERAL_RELEASE_KEY="${EPHEMERAL_SEED}" node scripts/build-extension-bundle.mjs index \
             --input-dir staged-artifacts \
             --base-url "${BASE_URL}" \
             --out release-files/registry.json \
-            "${SIGN_ARGS[@]}"
+            --key-id "dryrun-ephemeral-v1" \
+            --signing-key-env EPHEMERAL_RELEASE_KEY
 
-          # Compute SHA256SUMS across the exact flat release-files directory (including registry.json)
-          (cd release-files && sha256sum * > SHA256SUMS)
-          ls -lh release-files/
+          (cd release-files && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS release-files/SHA256SUMS
+          (cd release-files && sha256sum -c SHA256SUMS)
+          node scripts/build-extension-bundle.mjs verify \
+            --registry release-files/registry.json \
+            --dir release-files \
+            --key-id "dryrun-ephemeral-v1" \
+            --public-key "${EPHEMERAL_PUB}" \
+            --expected-extensions 8
 
-      - name: Upload assembled release bundle (dry-run inspection)
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
+          "${SMOKE_DIR}/oms" --version
+          "${SMOKE_DIR}/om" --version
+          rm -rf "${SMOKE_DIR}"
+
+      - name: Upload dry-run assembled artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-assembled
+          name: release-dryrun-assembled
           path: release-files/
-          retention-days: 14
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-files/* --clobber
-          else
-            gh release create "${TAG}" release-files/* \
-              --title "O-Machine ${TAG}" \
-              --generate-notes
-          fi
+          retention-days: 7
 
   publish-containers:
-    name: Build Native Container (${{ matrix.name }}${{ matrix.tag_suffix }} · ${{ matrix.arch }})
-    needs: build-artifacts
+    name: Package Native Container (${{ matrix.name }}${{ matrix.tag_suffix }} · ${{ matrix.arch }})
+    needs: [preflight, build-artifacts]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -190,87 +444,114 @@ jobs:
             dockerfile: deploy/Dockerfile.oms
             target: runtime
             tag_suffix: ""
+            binary: oms
             arch: amd64
+            artifact_platform: linux-x86_64
             platform: linux/amd64
             runner: ubuntu-22.04
           - name: o-machine-server
             dockerfile: deploy/Dockerfile.oms
             target: runtime
             tag_suffix: ""
+            binary: oms
             arch: arm64
+            artifact_platform: linux-aarch64
             platform: linux/arm64
             runner: ubuntu-22.04-arm
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
             target: runtime
             tag_suffix: ""
+            binary: oms-ext-workspace
             arch: amd64
+            artifact_platform: linux-x86_64
             platform: linux/amd64
             runner: ubuntu-22.04
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
             target: runtime
             tag_suffix: ""
+            binary: oms-ext-workspace
             arch: arm64
+            artifact_platform: linux-aarch64
             platform: linux/arm64
             runner: ubuntu-22.04-arm
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
             target: slim
             tag_suffix: "-slim"
+            binary: oms-ext-workspace
             arch: amd64
+            artifact_platform: linux-x86_64
             platform: linux/amd64
             runner: ubuntu-22.04
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
             target: slim
             tag_suffix: "-slim"
+            binary: oms-ext-workspace
             arch: arm64
+            artifact_platform: linux-aarch64
             platform: linux/arm64
             runner: ubuntu-22.04-arm
           - name: o-machine-browser
             dockerfile: deploy/Dockerfile.browser
             target: runtime
             tag_suffix: ""
+            binary: oms-ext-browser
             arch: amd64
+            artifact_platform: linux-x86_64
             platform: linux/amd64
             runner: ubuntu-22.04
           - name: o-machine-browser
             dockerfile: deploy/Dockerfile.browser
             target: runtime
             tag_suffix: ""
+            binary: oms-ext-browser
             arch: arm64
+            artifact_platform: linux-aarch64
             platform: linux/arm64
             runner: ubuntu-22.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download prebuilt Linux binary (zero Rust recompile)
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-bins-${{ matrix.artifact_platform }}
+          path: prebuilt/usr/local/bin
+
+      - name: Mark prebuilt binary executable
+        shell: bash
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          chmod 0755 "prebuilt/usr/local/bin/${BINARY}"
+          ls -lh "prebuilt/usr/local/bin/${BINARY}"
+
       - name: Compute lowercase GHCR repository
         id: meta
         shell: bash
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          IMAGE="ghcr.io/${OWNER_LOWER}/${{ matrix.name }}"
-          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "push=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "push=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "image=ghcr.io/${OWNER_LOWER}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        if: steps.meta.outputs.push == 'true'
+        if: needs.preflight.outputs.is_tag_release == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build native OCI image (push by digest on tags)
+      - name: Package native OCI image using prebuilt builder context
         id: build
         uses: docker/build-push-action@v6
         with:
@@ -279,19 +560,25 @@ jobs:
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platform }}
           provenance: false
-          outputs: ${{ steps.meta.outputs.push == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.meta.outputs.image) || '' }}
-          cache-from: type=gha,scope=${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
+          build-contexts: |
+            builder=./prebuilt
+          outputs: ${{ needs.preflight.outputs.is_tag_release == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.meta.outputs.image) || '' }}
+          cache-from: type=gha,scope=release-${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
 
       - name: Export image digest for multi-arch manifest merge
-        if: steps.meta.outputs.push == 'true'
+        if: needs.preflight.outputs.is_tag_release == 'true'
         shell: bash
+        env:
+          IMAGE_KEY: ${{ matrix.name }}${{ matrix.tag_suffix }}
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          mkdir -p "digests/${{ matrix.name }}${{ matrix.tag_suffix }}"
-          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.name }}${{ matrix.tag_suffix }}/${{ matrix.arch }}"
+          mkdir -p "digests/${IMAGE_KEY}"
+          printf '%s\n' "${DIGEST}" > "digests/${IMAGE_KEY}/${ARCH}"
 
       - name: Upload digest artifact
-        if: steps.meta.outputs.push == 'true'
+        if: needs.preflight.outputs.is_tag_release == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.name }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
@@ -299,13 +586,15 @@ jobs:
           retention-days: 1
 
   merge-containers:
-    name: Merge Multi-Arch Container Manifests
-    needs: publish-containers
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Merge Multi-Arch Manifests & Attest Containers
+    needs: [preflight, publish-containers]
+    if: needs.preflight.outputs.is_tag_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download image digests
         uses: actions/download-artifact@v4
@@ -324,30 +613,102 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create and push multi-arch manifests
+      - name: Create and push channel-isolated multi-arch manifests
+        id: merge
         shell: bash
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+          MAJOR: ${{ needs.preflight.outputs.major }}
+          MINOR: ${{ needs.preflight.outputs.minor }}
+          IS_STABLE: ${{ needs.preflight.outputs.is_stable }}
+          DOCKER_ALIAS: ${{ needs.preflight.outputs.docker_alias_tag }}
+          SLIM_ALIAS: ${{ needs.preflight.outputs.workspace_slim_alias }}
         run: |
           set -euo pipefail
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          VER="${GITHUB_REF_NAME#v}"
+          echo "owner_lower=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
 
           merge_image() {
-            local name="$1"
-            local suffix="$2"
-            local alias_tag="$3"
+            local out_key="$1"
+            local name="$2"
+            local suffix="$3"
+            local alias_tag="$4"
             local image="ghcr.io/${OWNER_LOWER}/${name}"
-            local amd64_digest arm64_digest
+            local amd64_digest arm64_digest merged_digest
             amd64_digest="$(tr -d '[:space:]' < "digests/${name}${suffix}/amd64")"
             arm64_digest="$(tr -d '[:space:]' < "digests/${name}${suffix}/arm64")"
+
+            local tag_args=(
+              -t "${image}:${VER}${suffix}"
+              -t "${image}:${alias_tag}"
+            )
+            if [ "${IS_STABLE}" = "true" ]; then
+              tag_args+=(-t "${image}:${MAJOR}.${MINOR}${suffix}")
+            fi
+
             docker buildx imagetools create \
-              -t "${image}:${VER}${suffix}" \
-              -t "${image}:${alias_tag}" \
+              "${tag_args[@]}" \
               "${image}@${amd64_digest}" \
               "${image}@${arm64_digest}"
-            docker buildx imagetools inspect "${image}:${VER}${suffix}"
+
+            merged_digest="$(docker buildx imagetools inspect "${image}:${VER}${suffix}" --format '{{.Manifest.Digest}}')"
+            echo "Merged ${image}:${VER}${suffix} -> ${merged_digest} (alias=${alias_tag})"
+            echo "${out_key}_digest=${merged_digest}" >> "$GITHUB_OUTPUT"
           }
 
-          merge_image o-machine-server "" latest
-          merge_image o-machine-workspace "" latest
-          merge_image o-machine-workspace "-slim" slim
-          merge_image o-machine-browser "" latest
+          merge_image server o-machine-server "" "${DOCKER_ALIAS}"
+          merge_image workspace o-machine-workspace "" "${DOCKER_ALIAS}"
+          merge_image workspace_slim o-machine-workspace "-slim" "${SLIM_ALIAS}"
+          merge_image browser o-machine-browser "" "${DOCKER_ALIAS}"
+
+      - name: Attest SLSA Build Provenance (o-machine-server)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.merge.outputs.owner_lower }}/o-machine-server
+          subject-digest: ${{ steps.merge.outputs.server_digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA Build Provenance (o-machine-workspace)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.merge.outputs.owner_lower }}/o-machine-workspace
+          subject-digest: ${{ steps.merge.outputs.workspace_digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA Build Provenance (o-machine-workspace-slim)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.merge.outputs.owner_lower }}/o-machine-workspace
+          subject-digest: ${{ steps.merge.outputs.workspace_slim_digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA Build Provenance (o-machine-browser)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.merge.outputs.owner_lower }}/o-machine-browser
+          subject-digest: ${{ steps.merge.outputs.browser_digest }}
+          push-to-registry: true
+
+  finalize-release:
+    name: Atomically Publish GitHub Release
+    needs: [preflight, assemble-and-draft, merge-containers]
+    if: needs.preflight.outputs.is_tag_release == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Promote Draft Release to Published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          IS_STABLE: ${{ needs.preflight.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          gh release edit "${TAG}" \
+            --draft=false \
+            --prerelease="${IS_PRERELEASE}" \
+            --latest="${IS_STABLE}"
+          gh release view "${TAG}" --json tagName,isDraft,isPrerelease,url

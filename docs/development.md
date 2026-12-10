@@ -113,6 +113,24 @@ Example:
 // Derived: full jitter prevents synchronized retries.
 ```
 
+## Releasing & multi-contributor governance
+
+O-Machine's release pipeline is designed for multi-contributor, branch-protected collaboration and zero-trust supply-chain integrity (see [ADR 0029](decisions/0029-multi-contributor-release-and-supply-chain-pipeline.md)):
+
+1. **Pinned toolchain & PR hygiene**: `rust-toolchain.toml` pins Rust `1.98.1` (`rustfmt` + `clippy`) for reproducible builds across contributors and CI. Every Pull Request runs `Governance Gates`, `Rust Lint & Test` (isolated `v1-ci` cache), `Workflow & Release Lint` (`actionlint`, `shellcheck`, `node scripts/release-version.mjs self-check`, and Conventional Commit PR title validation `feat|fix|docs|chore|refactor|perf|test|ci|build|revert`), plus conditional `Dockerfile Build Check` when `deploy/Dockerfile.*` changes.
+2. **Cloud-prepared Release PRs (never bump versions directly on `main`)**:
+   - Dispatch `.github/workflows/prepare-release.yml` (via GitHub Actions UI or `gh workflow run prepare-release.yml -f version=0.1.0 -f base_ref=main`) to atomically bump `Cargo.toml`, all 8 `extensions/*/extension.toml`, `Cargo.lock`, and `CHANGELOG.md` via `scripts/release-version.mjs bump`, verify gates, and open a reviewed `chore(release): prepare v<ver>` Pull Request.
+   - Review the Release PR, wait for full CI green under the `Protect main` Ruleset, and merge.
+3. **Protected tagging & atomic Draft → Verify → SLSA → Publish**:
+   - After the Release PR merges, an authorized maintainer creates and pushes the annotated tag (`git tag -a v<ver> origin/<base_ref> -m "O-Machine v<ver>" && git push origin v<ver>`), protected by the `Protect release tags (v*)` Ruleset.
+   - `.github/workflows/release.yml` executes `preflight` (verifying `tag == Cargo.toml == extensions/*/extension.toml`, `CHANGELOG.md` entry, and green CI check-runs on the tagged commit) → 4-platform 3-batch release builds (isolated `v1-release` cache; `[profile.release]` `lto = "thin"`, `strip = "symbols"`) → parallel Ed25519 signing/verification (`omachine-release-v2` inside the tag-restricted `release` Environment, verifying `SHA256SUMS`, `build-extension-bundle.mjs verify` against `crates/proto`'s embedded public key, and Linux binary `--version` ABI) + zero-recompile native multi-arch container packaging (`--build-context builder=./prebuilt`) + SLSA Build Provenance attestations (`actions/attest-build-provenance@v2`) → atomic promotion from Draft to Published.
+4. **Strict channel isolation**:
+   - **Stable (`vX.Y.Z`)**: promotes GitHub `Latest` and GHCR `:X.Y.Z`, `:X.Y`, `:latest` (plus `:slim` for `o-machine-workspace`).
+   - **Pre-release (`vX.Y.Z-<pre>`)**: marks GitHub `--prerelease` and pushes GHCR `:X.Y.Z-<pre>` and `:edge` (plus `:edge-slim`), never touching `Latest` or `:latest`/`:slim`.
+5. **Continuous drift detection & multi-maintainer scaling**:
+   - `.github/workflows/release.yml` runs a weekly Monday `03:17 UTC` 4-platform dry-run (ephemeral key, zero publish) to surface runner retirements or cross-OS breakage early.
+   - When adding additional maintainers, raise `required_approving_review_count` on `Protect main` from `0` to `1`, enable `Required reviewers` on the `release` Environment, and cut `release/vX.Y` hotfix branches (`prepare-release.yml -f base_ref=release/vX.Y`) without modifying any workflow code.
+
 ## Working tree
 
 Seeded governance files (`AGENTS.md`, `CLAUDE.md`, `docs/`, `scripts/`, `.agents/skills/`, `.github/`, `CONTRIBUTING.md`, `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CODEOWNERS`, `.editorconfig`, `.gitattributes`, `.repo-seed/`) are tracked by `.repo-seed/manifest.json`. Hand-edit them only with intent; the manifest records their hash and update mode preserves intentional edits.

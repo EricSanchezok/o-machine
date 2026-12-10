@@ -12,6 +12,21 @@ This directory contains production-ready container images, Docker Compose preset
 
 ---
 
+## Installing the Client CLI (`deploy/install.sh`)
+
+Install the prebuilt `om` CLI on Linux (`x86_64`/`aarch64`) or macOS Apple Silicon (`aarch64`) without installing Rust — downloads directly from GitHub Releases and verifies `SHA256SUMS` before extracting:
+
+```bash
+# Install latest stable `om` into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh
+
+# Install a specific pre-release or both `om` + `oms`
+curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh \
+  | sh -s -- --version v0.1.0-alpha.4 --bin om
+```
+
+---
+
 ## Quickstart 0: One-Command Guided Setup (`./deploy/setup.sh`)
 
 Works identically on any Linux VPS (**Alibaba Cloud ECS**, **AWS EC2**, **Hetzner**, **DigitalOcean**, **Tencent/Huawei Cloud**) or self-hosted Linux/macOS host (`amd64` and `arm64`):
@@ -229,7 +244,24 @@ om ext list
 Operator security & snapshot controls:
 - **Trust policy (`OMACHINE_EXT_TRUST_POLICY` / `[extensions].trust_policy`)**: defaults to `strict` (remote registries & URLs require trusted Ed25519 signatures and monotonic non-expired `sequence` watermarks; local unsigned bundles require explicit `--allow-unsigned`). Set `enforced` in production to reject unsigned bundles everywhere, including local uploads.
 - **Cold-state 4-in-1 rollback snapshot ceiling (`OMACHINE_EXT_MAX_SNAPSHOT_MB` / `[extensions].max_snapshot_mb`)**: defaults to `1024` MiB on non-CoW filesystems (APFS `clonefile` and Linux Btrfs/XFS `FICLONE` reflinks are near-instant with negligible extra blocks). Pass `--skip-data-snapshot` only when explicitly opting out of `data/` capture for giant caches.
-- **Self-hosted / air-gapped mirrors & signing**: generate an Ed25519 keypair with `node scripts/build-extension-bundle.mjs keygen`, sign mirrors with `build-extension-bundle.mjs index --key-id <id> --signing-key-env OMACHINE_RELEASE_SIGNING_KEY`, trust the public key via `om ext trust add`, point `OMACHINE_EXT_REGISTRY` (or `--registry`) at your mirror, and restrict download hosts via `[extensions].allowed_install_hosts` / `OMACHINE_EXT_ALLOWED_INSTALL_HOSTS`.
+- **Self-hosted / air-gapped mirrors & signing**: generate an Ed25519 keypair with `node scripts/build-extension-bundle.mjs keygen`, sign mirrors with `build-extension-bundle.mjs index --key-id <id> --signing-key-env OMACHINE_RELEASE_SIGNING_KEY`, verify offline with `build-extension-bundle.mjs verify`, trust the public key via `om ext trust add`, point `OMACHINE_EXT_REGISTRY` (or `--registry`) at your mirror, and restrict download hosts via `[extensions].allowed_install_hosts` / `OMACHINE_EXT_ALLOWED_INSTALL_HOSTS`.
+
+### Release Channels, Built-In Trust Root & SLSA Provenance
+
+O-Machine strictly isolates stable releases from pre-releases across GitHub Releases, extension registries, and GHCR containers (see [ADR 0029](../docs/decisions/0029-multi-contributor-release-and-supply-chain-pipeline.md)):
+
+| Channel | Git Tag | GitHub Release | GHCR Container Tags | Extension Registry URL |
+| --- | --- | --- | --- | --- |
+| **Stable** | `vX.Y.Z` | `Latest` | `:X.Y.Z`, `:X.Y`, `:latest` (`:slim` for minimal workspace) | `.../releases/latest/download/registry.json` (default) |
+| **Pre-release (`edge`)** | `vX.Y.Z-alpha.N` / `-rc.N` | `Pre-release` | `:X.Y.Z-<pre>`, `:edge` (`:edge-slim` for minimal workspace) | `.../releases/download/<tag>/registry.json` |
+
+- **Built-in official trust root**: Fresh hosts automatically trust `omachine-release-v2` (Ed25519 verifying key embedded in `crates/proto/src/extension/trust.rs`; signing seed isolated exclusively inside the tag-restricted GitHub `release` Environment).
+- **SLSA Build Provenance verification**: Every official release archive and multi-arch GHCR container carries zero-key GitHub Artifact Attestations (`actions/attest-build-provenance@v2`). Verify any downloaded artifact or container image independently with the GitHub CLI:
+  ```bash
+  gh attestation verify o-machine-core-v0.1.0-linux-x86_64.tar.gz --repo EricSanchezok/o-machine
+  gh attestation verify oci://ghcr.io/ericsanchezok/o-machine-server:latest --repo EricSanchezok/o-machine
+  ```
+- **Testing pre-release (`edge`) builds**: Set `OMS_IMAGE=ghcr.io/ericsanchezok/o-machine-server:edge` (and `OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:edge`) in `deploy/.env`, and pass `--registry https://github.com/EricSanchezok/o-machine/releases/download/<tag>/registry.json` (or `OMACHINE_EXT_REGISTRY`) to `om ext search` / `om ext install`.
 
 ---
 

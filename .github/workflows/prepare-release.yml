@@ -1,0 +1,126 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target SemVer without leading 'v' (e.g. 0.1.0-alpha.4 or 0.1.0)"
+        required: true
+        type: string
+      base_ref:
+        description: "Base branch to release from (default: main; or release/vX.Y for hotfixes)"
+        required: false
+        default: main
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  prepare-release-pr:
+    name: Prepare Release PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_ref }}
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Parse and validate target version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/release-version.mjs parse "${INPUT_VERSION}" --github-output "$GITHUB_OUTPUT"
+
+      - name: Ensure target tag does not already exist
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Error: tag '${TAG}' already exists." >&2
+            exit 1
+          fi
+
+      - name: Bump workspace versions, Cargo.lock, and CHANGELOG.md
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/release-version.mjs bump "${VERSION}"
+          node scripts/release-version.mjs check --tag "${TAG}" --require-changelog
+          node scripts/run-gates.mjs
+          node scripts/release-version.mjs extract-notes "${VERSION}" --out release-notes.md
+
+      - name: Push release preparation branch and open Pull Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ inputs.base_ref }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.is_prerelease }}
+          DOCKER_ALIAS: ${{ steps.ver.outputs.docker_alias_tag }}
+        run: |
+          set -euo pipefail
+          BRANCH="release/prepare-${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "${BRANCH}"
+          git add Cargo.toml Cargo.lock CHANGELOG.md extensions/*/extension.toml
+          git commit -m "chore(release): prepare ${TAG}"
+          git push -u origin "${BRANCH}" --force-with-lease
+
+          CHANNEL_DESC="Stable (promotes GitHub \`Latest\` and GHCR \`:latest\` / \`:slim\`)"
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            CHANNEL_DESC="Pre-release (publishes \`--prerelease\` and GHCR \`:edge\` / \`:edge-slim\`; leaves \`Latest\` and \`:latest\` untouched)"
+          fi
+
+          {
+            echo "## Release Preparation: \`${TAG}\`"
+            echo ""
+            echo "- **Base branch**: \`${BASE_REF}\`"
+            echo "- **Channel**: ${CHANNEL_DESC}"
+            echo "- **GHCR alias**: \`:${DOCKER_ALIAS}\`"
+            echo ""
+            echo "### Release Notes Preview"
+            echo ""
+            cat release-notes.md
+            echo ""
+            echo "### After Merging This PR"
+            echo ""
+            echo "Once CI is green and this PR is merged into \`${BASE_REF}\`, cut the signed release tag from the merged commit:"
+            echo ""
+            echo '```bash'
+            echo "git fetch origin ${BASE_REF}"
+            echo "git tag -a ${TAG} origin/${BASE_REF} -m \"O-Machine ${TAG}\""
+            echo "git push origin ${TAG}"
+            echo '```'
+          } > pr-body.md
+
+          EXISTING_PR="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --base "${BASE_REF}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --repo "${GITHUB_REPOSITORY}" \
+              --title "chore(release): prepare ${TAG}" \
+              --body-file pr-body.md
+            echo "Updated existing Release PR #${EXISTING_PR}"
+          else
+            gh pr create --repo "${GITHUB_REPOSITORY}" \
+              --base "${BASE_REF}" \
+              --head "${BRANCH}" \
+              --title "chore(release): prepare ${TAG}" \
+              --body-file pr-body.md
+          fi

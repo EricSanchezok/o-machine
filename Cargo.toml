@@ -115,3 +115,8 @@ dbg_macro = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

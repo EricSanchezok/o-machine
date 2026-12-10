@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "release/v*"
   pull_request:
 
 permissions:
@@ -25,18 +27,74 @@ jobs:
       - name: Run repository governance gates
         run: node scripts/run-gates.mjs
 
+  workflow-lint:
+    name: Workflow & Release Lint
+    runs-on: ubuntu-latest
+    outputs:
+      docker_changed: ${{ steps.changes.outputs.docker_changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install actionlint
+        uses: taiki-e/install-action@v2
+        with:
+          tool: actionlint
+      - name: Lint GitHub Actions workflows
+        run: actionlint
+      - name: Lint deploy shell scripts
+        run: shellcheck deploy/setup.sh deploy/backup.sh deploy/install.sh
+      - name: Verify workspace version lockstep and release signing round-trip
+        run: node scripts/release-version.mjs self-check
+      - name: Validate Conventional Commit PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node - <<'JS'
+          const title = (process.env.PR_TITLE || "").trim();
+          const re = /^(feat|fix|docs|chore|refactor|perf|test|ci|build|revert)(\([a-z0-9._/-]+\))?!?: .+$/;
+          if (!re.test(title)) {
+            console.error("Invalid PR title: " + JSON.stringify(title));
+            console.error("Expected Conventional Commit format: <type>[(<scope>)][!]: <summary>");
+            console.error("Examples: feat(kernel): add label filter | fix(cli): align ANSI tables | chore(release): prepare v0.1.0");
+            process.exit(1);
+          }
+          console.log("PR title OK: " + title);
+          JS
+      - name: Detect Dockerfile changes on pull requests
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            echo "docker_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json files --jq '.files[].path' \
+            | grep -Eq '^deploy/Dockerfile\.'; then
+            echo "docker_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   rust:
     name: Rust Lint & Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Rust build cache
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+      - name: Rust build cache (CI-isolated)
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-ci
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Check formatting
@@ -47,3 +105,38 @@ jobs:
         run: cargo nextest run --workspace --all-features --no-fail-fast
       - name: Run workspace doctests
         run: cargo test --doc --workspace --all-features
+
+  docker-check:
+    name: Dockerfile Build Check (${{ matrix.name }})
+    needs: workflow-lint
+    if: github.event_name == 'pull_request' && needs.workflow-lint.outputs.docker_changed == 'true'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: o-machine-server
+            dockerfile: deploy/Dockerfile.oms
+            target: runtime
+          - name: o-machine-workspace
+            dockerfile: deploy/Dockerfile.workspace
+            target: runtime
+          - name: o-machine-browser
+            dockerfile: deploy/Dockerfile.browser
+            target: runtime
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Validate Dockerfile build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=ci-docker-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.name }}

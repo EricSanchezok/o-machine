@@ -114,7 +114,9 @@ Every architectural contract, risk-boundary specification, and durable decision 
 - **[docs/roadmap.md](docs/roadmap.md)** — Phased release milestones and four-layer zero-downtime migration ownership.
 - **[docs/decisions/](docs/decisions/README.md)** — MADR architectural and process decision log (see [0005 — Unified `run_turn` runtime](docs/decisions/0005-unified-runtime-and-bot-architecture.md), [0008 — Unified `ExtensionPlane`](docs/decisions/0008-extension-plane-and-hot-plug-architecture.md), [0010 — Per-device channels and `OracleHost`](docs/decisions/0010-remote-oracle-readonly-observe-and-channel-isolation.md), and [0011 — Unified `Signal` Bus and Inter-Extension Pub/Sub](docs/decisions/0011-unified-signal-bus-and-inter-extension-pubsub.md)).
 - **[docs/testing.md](docs/testing.md)** — Risk-driven testing policy, evidence rules, and Rust test topology.
-- **[docs/development.md](docs/development.md)** — Contributor prerequisites, daily workflow, naming alignment, and source-attribution rules.
+- **[docs/development.md](docs/development.md)** — Contributor prerequisites, daily workflow, naming alignment, multi-contributor release governance ([ADR 0029](docs/decisions/0029-multi-contributor-release-and-supply-chain-pipeline.md)), and source-attribution rules.
+- **[deploy/README.md](deploy/README.md)** — Zero-toolchain `om` client installation (`deploy/install.sh`), cloud Docker/Auto-HTTPS deployment, release channels (`:latest` vs `:edge`), and SLSA provenance verification.
+- **[CHANGELOG.md](CHANGELOG.md)** — Release history and upgrade notes.
 - **[AGENTS.md](AGENTS.md)** — Standing repository instructions and resident governance skill router.
 
 Run the deterministic repository verification gates locally (requires Node.js >= 18):
