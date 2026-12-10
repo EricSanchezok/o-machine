@@ -35,10 +35,9 @@
         "minWidth": 380,
         "minHeight": 500,
         "resizable": true,
-        "decorations": true,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
+        "decorations": false,
         "transparent": true,
+        "shadow": true,
         "visible": true
       }
     ],

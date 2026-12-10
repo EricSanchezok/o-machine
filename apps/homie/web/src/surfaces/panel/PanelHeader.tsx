@@ -1,6 +1,6 @@
 import { motion } from 'motion/react';
-import { isMacOsDesktop } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
+import { beginWindowDrag } from '@/bridge/windowDrag';
 import { cn } from '@/design/cn';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
@@ -16,22 +16,18 @@ export function PanelHeader() {
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const runningBots = useHomieStore((s) => s.bots.runningCount);
   const hasUnreadSignal = useHomieStore((s) => s.hasUnreadSignal);
-  const macOverlay = isMacOsDesktop();
 
   return (
     <header
-      data-tauri-drag-region
-      className={cn(
-        'relative z-20 flex h-13 shrink-0 items-center justify-between select-none',
-        macOverlay ? 'pr-4 pl-20' : 'px-4',
-      )}
+      onPointerDown={beginWindowDrag}
+      className="relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between px-4 select-none active:cursor-grabbing"
     >
       <div className="flex items-center">
         <MachinePopover />
       </div>
 
       {/* Wide calm center intentionally left open as window drag grip */}
-      <div data-tauri-drag-region className="h-full flex-1" />
+      <div className="h-full flex-1" />
 
       <nav aria-label="视图切换" className="relative flex items-center gap-0.5">
         {PANEL_NAV_ITEMS.map((item) => {

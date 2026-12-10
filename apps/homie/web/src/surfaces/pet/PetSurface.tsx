@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { AvatarView } from '@/avatar';
 import { homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
+import { beginWindowDrag } from '@/bridge/windowDrag';
 import { SPRING_FLUID } from '@/design/motion';
 
 export function PetSurface() {
@@ -29,7 +30,10 @@ export function PetSurface() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="flex h-full w-full flex-col items-center justify-end gap-2 bg-transparent p-3 select-none">
+      <div
+        onPointerDown={beginWindowDrag}
+        className="flex h-full w-full cursor-grab flex-col items-center justify-end gap-2 bg-transparent p-3 select-none active:cursor-grabbing"
+      >
         {/* Top non-activating bubble slot */}
         <div className="flex min-h-10 items-end justify-center">
           <AnimatePresence>

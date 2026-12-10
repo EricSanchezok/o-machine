@@ -2,8 +2,9 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { useEffect, useMemo } from 'react';
 import { toast } from 'sonner';
-import { homieBridge } from '@/bridge/client';
+import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import { type PanelTabId, useHomieStore } from '@/bridge/store';
+import { cn } from '@/design/cn';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { SPRING_FLUID, VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster } from '@/design/primitives';
@@ -129,7 +130,12 @@ export function PanelSurface() {
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <Tooltip.Provider delay={260}>
-          <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
+          <div
+            className={cn(
+              'relative flex h-full w-full flex-col overflow-hidden bg-canvas text-primary backdrop-blur-3xl',
+              isTauriRuntime() && 'rounded-lg',
+            )}
+          >
             <AmbientAura />
             <PanelHeader />
 

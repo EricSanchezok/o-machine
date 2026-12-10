@@ -22,7 +22,7 @@ pub fn configure_windows(app: &AppHandle) {
     {
         use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
         if let Err(err) =
-            apply_vibrancy(&panel, NSVisualEffectMaterial::HudWindow, None, Some(14.0))
+            apply_vibrancy(&panel, NSVisualEffectMaterial::HudWindow, None, Some(20.0))
         {
             tracing::warn!(error = %err, "failed to apply macOS HudWindow vibrancy to panel");
         }
