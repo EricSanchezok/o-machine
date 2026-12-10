@@ -4,8 +4,9 @@ import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ControlServiceItem, ExtensionItem } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
-import { PlayIcon, RpcIcon, SignalIcon } from '@/design/icons';
-import { Button, Dialog, EmptyState, Input, SegmentedTabs, Select } from '@/design/primitives';
+import { CopyIcon, PlayIcon, RpcIcon, SignalIcon } from '@/design/icons';
+import { Button, Dialog, EmptyState, SegmentedTabs, Select } from '@/design/primitives';
+import { formatFriendlyExtensionName } from '@/features/extensions/views/registry';
 
 export interface ExtensionDevConsoleDialogProps {
   open: boolean;
@@ -15,8 +16,9 @@ export interface ExtensionDevConsoleDialogProps {
 }
 
 /**
- * Opt-in developer diagnostics drawer (`variant="sheet"`), reachable strictly from an extension's
- * overflow menu so everyday users never encounter raw RPC methods or `{}` JSON payloads.
+ * Opt-in extension metadata & developer diagnostics drawer (`variant="sheet"`), reachable strictly
+ * from an extension card's overflow menu so primary surfaces stay completely free of raw IDs,
+ * package strings, protocol contracts, and JSON RPC forms.
  */
 export function ExtensionDevConsoleDialog({
   open,
@@ -54,10 +56,29 @@ export function ExtensionDevConsoleDialog({
   }, [extension, open, services]);
 
   const activeService = services.find((s) => s.namespace === selectedNs) ?? services[0];
+  const activeActionSpec = activeService?.actions.find((a) => a.action === selectedAction) ?? null;
   const extSignals = recentSignals
     .filter((sig) => !extension || sig.sourceLabel.includes(extension.id))
     .slice()
     .reverse();
+
+  function handleFormatPayload() {
+    try {
+      const parsed = JSON.parse(payloadJson.trim() || '{}');
+      setPayloadJson(JSON.stringify(parsed, null, 2));
+    } catch {
+      toast.error('JSON 格式无效');
+    }
+  }
+
+  async function handleCopyOutput(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success('已复制');
+    } catch {
+      toast.error('复制失败');
+    }
+  }
 
   async function handleInvoke(ev: FormEvent) {
     ev.preventDefault();
@@ -81,28 +102,33 @@ export function ExtensionDevConsoleDialog({
     }
   }
 
+  const title = extension ? formatFriendlyExtensionName(extension) : '扩展详情';
+
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
       variant="sheet"
-      title={`开发者调试 · ${extension?.name ?? ''}`}
-      description={extension ? `${extension.id} · v${extension.version}` : undefined}
+      title={title}
+      description={extension ? `${extension.packageId} · v${extension.version}` : undefined}
     >
-      <div className="space-y-4">
+      <div className="flex h-full flex-col gap-4">
         <SegmentedTabs
           value={tab}
           onValueChange={setTab}
           options={[
-            { value: 'rpc', label: 'Control RPC', icon: <RpcIcon className="h-3 w-3" /> },
+            { value: 'rpc', label: '调用动作', icon: <RpcIcon className="h-3 w-3" /> },
             { value: 'signals', label: '实时信号', icon: <SignalIcon className="h-3 w-3" /> },
-            { value: 'inspect', label: '清单与日志' },
+            { value: 'inspect', label: '详情与清单' },
           ]}
         />
 
         {tab === 'rpc' ? (
           activeService ? (
-            <form onSubmit={(ev) => void handleInvoke(ev)} className="space-y-3">
+            <form
+              onSubmit={(ev) => void handleInvoke(ev)}
+              className="flex min-h-0 flex-1 flex-col gap-3.5"
+            >
               {services.length > 1 ? (
                 <Select
                   value={selectedNs}
@@ -121,58 +147,100 @@ export function ExtensionDevConsoleDialog({
                 />
               ) : null}
 
-              <div className="flex flex-wrap gap-1.5">
-                {activeService.actions.map((act) => (
-                  <button
-                    key={act.action}
-                    type="button"
-                    title={act.description}
-                    onClick={() => setSelectedAction(act.action)}
-                    className={cn(
-                      'cursor-pointer rounded-pill px-2.5 py-1 font-mono text-2xs transition-colors',
-                      selectedAction === act.action
-                        ? 'homie-tactile-accent text-accent-fg'
-                        : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
-                    )}
-                  >
-                    {act.action}
-                  </button>
-                ))}
+              <div className="space-y-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {activeService.actions.map((act) => (
+                    <button
+                      key={act.action}
+                      type="button"
+                      title={act.description}
+                      onClick={() => setSelectedAction(act.action)}
+                      className={cn(
+                        'cursor-pointer rounded-pill px-2.5 py-1 font-mono text-2xs whitespace-nowrap transition-colors',
+                        selectedAction === act.action
+                          ? 'homie-tactile-accent text-accent-fg'
+                          : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
+                      )}
+                    >
+                      {act.action}
+                    </button>
+                  ))}
+                </div>
+                {activeActionSpec?.description ? (
+                  <p className="text-2xs leading-relaxed text-muted">
+                    {activeActionSpec.description}
+                  </p>
+                ) : null}
               </div>
 
-              <div className="flex items-center gap-2">
-                <Input
+              <div className="space-y-2">
+                <textarea
+                  rows={4}
                   value={payloadJson}
                   onChange={(ev) => setPayloadJson(ev.target.value)}
                   placeholder="{}"
-                  className="h-8 font-mono text-xs"
+                  spellCheck={false}
+                  className="homie-scroll w-full resize-none rounded-md bg-wash p-3 font-mono text-xs leading-relaxed text-primary placeholder:text-muted transition-colors focus:bg-floating"
                 />
-                <Button
-                  type="submit"
-                  size="sm"
-                  variant="primary"
-                  disabled={calling || !selectedAction}
-                >
-                  <PlayIcon className="h-3 w-3" />
-                  <span>调用</span>
-                </Button>
+                <div className="flex items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="shrink-0 whitespace-nowrap"
+                    onClick={handleFormatPayload}
+                  >
+                    格式化 JSON
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    disabled={calling || !selectedAction}
+                    className="shrink-0 whitespace-nowrap"
+                  >
+                    <PlayIcon className="h-3 w-3 shrink-0" />
+                    <span>{calling ? '执行中…' : '执行'}</span>
+                  </Button>
+                </div>
               </div>
 
-              {rpcOutput !== null ? (
-                <pre className="homie-scroll max-h-72 overflow-auto rounded-md bg-wash p-3 font-mono text-2xs text-secondary">
-                  {rpcOutput}
-                </pre>
-              ) : null}
+              <div className="flex min-h-[160px] flex-1 flex-col overflow-hidden rounded-md bg-wash">
+                <div className="flex shrink-0 items-center justify-between border-b border-hairline px-3 py-1.5">
+                  <span className="font-mono text-2xs text-muted">
+                    {selectedAction ? `${selectedNs}.${selectedAction}` : '响应'}
+                  </span>
+                  {rpcOutput !== null ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyOutput(rpcOutput)}
+                      className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted transition-colors hover:text-primary"
+                    >
+                      <CopyIcon className="h-3 w-3" />
+                      <span>复制</span>
+                    </button>
+                  ) : null}
+                </div>
+                {rpcOutput !== null ? (
+                  <pre className="homie-scroll min-h-0 flex-1 overflow-auto p-3 font-mono text-2xs leading-relaxed text-secondary">
+                    {rpcOutput}
+                  </pre>
+                ) : (
+                  <div className="flex flex-1 items-center justify-center p-4 text-2xs text-muted">
+                    选择动作并执行以查看响应
+                  </div>
+                )}
+              </div>
             </form>
           ) : (
-            <EmptyState label="此扩展未注册 Control Plane 动作" className="py-10" />
+            <EmptyState label="此扩展未注册可调用动作" className="py-12" />
           )
         ) : tab === 'signals' ? (
           extSignals.length === 0 ? (
             <EmptyState
               icon={<SignalIcon className="h-6 w-6" />}
               label="暂未收到该扩展的自定义信号"
-              className="py-10"
+              className="py-12"
             />
           ) : (
             <div className="space-y-2">
@@ -191,12 +259,39 @@ export function ExtensionDevConsoleDialog({
               ))}
             </div>
           )
-        ) : detailJson ? (
-          <pre className="homie-scroll max-h-[420px] overflow-auto rounded-md bg-wash p-3 font-mono text-2xs text-secondary">
-            {detailJson}
-          </pre>
         ) : (
-          <EmptyState label="外部接入扩展无托管清单详情" className="py-10" />
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            {extension ? (
+              <div className="grid grid-cols-2 gap-2 rounded-md bg-wash p-3 text-2xs">
+                <div>
+                  <p className="text-muted">挂载 ID</p>
+                  <p className="mt-0.5 truncate font-mono text-primary">{extension.id}</p>
+                </div>
+                <div>
+                  <p className="text-muted">接入方式</p>
+                  <p className="mt-0.5 text-primary">
+                    {extension.management === 'supervised' ? '云端托管' : '外部节点'}
+                  </p>
+                </div>
+                {extension.provides.length > 0 ? (
+                  <div className="col-span-2">
+                    <p className="text-muted">接口契约</p>
+                    <p className="mt-0.5 break-all font-mono text-secondary">
+                      {extension.provides.join(' · ')}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {detailJson ? (
+              <pre className="homie-scroll min-h-0 flex-1 overflow-auto rounded-md bg-wash p-3 font-mono text-2xs leading-relaxed text-secondary">
+                {detailJson}
+              </pre>
+            ) : (
+              <EmptyState label="外部接入扩展无托管清单详情" className="py-10" />
+            )}
+          </div>
         )}
       </div>
     </Dialog>

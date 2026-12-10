@@ -11,22 +11,28 @@
 //! 4. Spawns `oms-ext-workspace serve --endpoint ... --token-file ... --source ext:<id> --workdir ...`
 //!    with `kill_on_drop(true)` and clean teardown on disable or app shutdown.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use host::fs::ensure_secure_dir;
 use proto::ExtensionId;
+use proto::cancel::CancelToken;
 use proto::hook::HookPoint;
 use proto::permissions::{CreateTokenRequest, ExtensionPermissions, SyscallScope, UpcallKind};
 use sdk::OMachineClient;
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::process::{ChildStderr, Command};
+use tokio::task::JoinHandle;
 
 use crate::contract::{
     HomieEvent, LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput,
 };
 use crate::error::{HomieError, Result};
-use crate::runtime::HomieRuntime;
+use crate::runtime::{HomieRuntime, SharedRuntime};
 use crate::store::{HomieStore, PersistedSettings, SETTINGS_SCHEMA_VERSION, StoredToken};
 
 /// Canonical executable filename for the bundled workspace sidecar binary.
@@ -38,6 +44,9 @@ pub const WORKSPACE_SIDECAR_BINARY: &str = "oms-ext-workspace";
 
 const MAX_EXTENSION_ID_LEN: usize = 30;
 const EXTENSION_ID_PREFIX: &str = "ws-homie-";
+const MAX_STDERR_TAIL_LINES: usize = 16;
+const MAX_STDERR_LINE_CHARS: usize = 256;
+const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Derives a valid, deterministic [`ExtensionId`] (`ws-homie-<slug>`, `1..=30` `[a-z0-9-]`) from
 /// a host or machine hint.
@@ -112,7 +121,9 @@ pub fn resolve_workspace_binary(
 /// Supervised child-process holder for Homie's optional bundled `oms-ext-workspace` sidecar.
 #[derive(Debug, Default)]
 pub struct WorkspaceSupervisor {
-    child: Option<Child>,
+    generation: Arc<AtomicU64>,
+    stop_cancel: Option<CancelToken>,
+    watcher: Option<JoinHandle<()>>,
     state: LocalWorkspaceState,
 }
 
@@ -120,27 +131,6 @@ impl WorkspaceSupervisor {
     /// Returns a snapshot of the current sidecar posture.
     pub fn state(&self) -> LocalWorkspaceState {
         self.state.clone()
-    }
-
-    /// Reconciles child liveness if a previously started process exited unexpectedly.
-    pub fn poll_child_exit(&mut self) -> Option<LocalWorkspaceState> {
-        let child = self.child.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                self.child = None;
-                self.state.status = LocalWorkspaceStatus::Error;
-                self.state.last_error =
-                    Some(format!("oms-ext-workspace exited unexpectedly ({status})"));
-                Some(self.state.clone())
-            }
-            Ok(None) => None,
-            Err(err) => {
-                self.child = None;
-                self.state.status = LocalWorkspaceStatus::Error;
-                self.state.last_error = Some(format!("failed to poll sidecar status: {err}"));
-                Some(self.state.clone())
-            }
-        }
     }
 
     /// Ensures a least-privilege `0600` sidecar token exists for `machine_name` and `extension_id`,
@@ -162,11 +152,12 @@ impl WorkspaceSupervisor {
         store.save_workspace_token(machine_name, extension_id.as_str(), &stored)
     }
 
-    /// Starts (or restarts) the bundled `oms-ext-workspace` sidecar bound strictly to `root_dir`.
+    /// Starts (or restarts) the bundled `oms-ext-workspace` sidecar bound strictly to `root_dir`,
+    /// piping stderr into tracing + a bounded diagnostic ring and watching for unexpected exits.
     #[allow(clippy::too_many_arguments)]
-    pub async fn start(
+    pub(crate) async fn start(
         &mut self,
-        store: &HomieStore,
+        shared: &Arc<SharedRuntime>,
         client: &OMachineClient,
         machine_name: &str,
         endpoints: &[String],
@@ -178,11 +169,13 @@ impl WorkspaceSupervisor {
     ) -> Result<LocalWorkspaceState> {
         self.stop().await;
 
+        let ext_id_str = extension_id.as_str().to_owned();
+        let root_dir_str = root_dir.display().to_string();
         self.state = LocalWorkspaceState {
             enabled: true,
             status: LocalWorkspaceStatus::Starting,
-            extension_id: Some(extension_id.as_str().to_owned()),
-            root_dir: Some(root_dir.display().to_string()),
+            extension_id: Some(ext_id_str.clone()),
+            root_dir: Some(root_dir_str.clone()),
             last_error: None,
         };
 
@@ -191,7 +184,9 @@ impl WorkspaceSupervisor {
         })?;
 
         let token_path =
-            match Self::ensure_sidecar_token(store, client, machine_name, extension_id).await {
+            match Self::ensure_sidecar_token(&shared.store, client, machine_name, extension_id)
+                .await
+            {
                 Ok(path) => path,
                 Err(err) => {
                     self.state.status = LocalWorkspaceStatus::Error;
@@ -224,13 +219,13 @@ impl WorkspaceSupervisor {
             .arg("auto")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if allow_insecure_http {
             cmd.arg("--allow-insecure-http");
         }
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 let msg = format!("failed to launch '{}': {err}", binary.display());
@@ -240,17 +235,43 @@ impl WorkspaceSupervisor {
             }
         };
 
-        self.child = Some(child);
+        let run_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let stop_cancel = CancelToken::new();
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|pipe| spawn_stderr_collector(pipe, ext_id_str.clone(), Arc::clone(&stderr_tail)));
+
+        let watcher = spawn_exit_watcher(
+            child,
+            stderr_task,
+            stderr_tail,
+            stop_cancel.clone(),
+            Arc::clone(&self.generation),
+            run_gen,
+            Arc::downgrade(shared),
+            ext_id_str,
+            root_dir_str,
+        );
+
+        self.stop_cancel = Some(stop_cancel);
+        self.watcher = Some(watcher);
         self.state.status = LocalWorkspaceStatus::Running;
         self.state.last_error = None;
         Ok(self.state.clone())
     }
 
-    /// Gracefully terminates any running sidecar child process and marks state disabled.
+    /// Gracefully terminates any running sidecar child process, reaps its watcher task, and marks
+    /// state disabled without emitting spurious exit errors.
     pub async fn stop(&mut self) -> LocalWorkspaceState {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(cancel) = self.stop_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.await;
         }
         self.state.enabled = false;
         self.state.status = LocalWorkspaceStatus::Disabled;
@@ -262,6 +283,135 @@ impl WorkspaceSupervisor {
         self.state.status = LocalWorkspaceStatus::Error;
         self.state.last_error = Some(message.clone());
         HomieError::Workspace(message)
+    }
+}
+
+fn spawn_stderr_collector(
+    stderr: ChildStderr,
+    extension_id: String,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(raw)) = lines.next_line().await {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let clipped: String = trimmed.chars().take(MAX_STDERR_LINE_CHARS).collect();
+            tracing::warn!(
+                target: "homie::workspace_sidecar",
+                extension_id = %extension_id,
+                line = %clipped,
+                "oms-ext-workspace"
+            );
+            let mut guard = tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_STDERR_TAIL_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(clipped);
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_exit_watcher(
+    mut child: tokio::process::Child,
+    mut stderr_task: Option<JoinHandle<()>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stop_cancel: CancelToken,
+    generation: Arc<AtomicU64>,
+    my_gen: u64,
+    shared_weak: Weak<SharedRuntime>,
+    extension_id: String,
+    root_dir: String,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = stop_cancel.cancelled() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                if let Some(handle) = stderr_task.take() {
+                    handle.abort();
+                }
+            }
+            exit_res = child.wait() => {
+                if let Some(ref mut handle) = stderr_task {
+                    let _ = tokio::time::timeout(STDERR_FLUSH_TIMEOUT, handle).await;
+                }
+                if let Some(handle) = stderr_task.take() {
+                    handle.abort();
+                }
+                if generation.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let diagnostic = format_exit_diagnostic(&exit_res, &stderr_tail);
+                tracing::warn!(
+                    extension_id = %extension_id,
+                    diagnostic = %diagnostic,
+                    "local workspace sidecar exited unexpectedly"
+                );
+                let Some(shared) = shared_weak.upgrade() else {
+                    return;
+                };
+                let err_state = {
+                    let mut guard = shared.write_state();
+                    if generation.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    let next = LocalWorkspaceState {
+                        enabled: guard.workspace_prefs.enabled,
+                        status: LocalWorkspaceStatus::Error,
+                        extension_id: Some(extension_id),
+                        root_dir: Some(root_dir),
+                        last_error: Some(diagnostic),
+                    };
+                    guard.workspace_state = next.clone();
+                    next
+                };
+                shared.emit(HomieEvent::WorkspaceChanged(err_state));
+            }
+        }
+    })
+}
+
+fn format_exit_diagnostic(
+    exit_res: &std::io::Result<ExitStatus>,
+    stderr_tail: &Arc<Mutex<VecDeque<String>>>,
+) -> String {
+    let lines = stderr_tail
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let preferred = lines
+        .iter()
+        .rev()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            (lower.contains("panicked")
+                || lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("could not")
+                || lower.contains("unauthorized")
+                || lower.contains("refused"))
+                && !lower.contains("stopped cleanly")
+        })
+        .or_else(|| {
+            lines
+                .iter()
+                .rev()
+                .find(|line| !line.to_ascii_lowercase().contains("stopped cleanly"))
+        })
+        .cloned();
+    drop(lines);
+
+    match (preferred, exit_res) {
+        (Some(detail), Ok(status)) => format!("oms-ext-workspace exited ({status}): {detail}"),
+        (Some(detail), Err(_)) => format!("oms-ext-workspace exited: {detail}"),
+        (None, Ok(status)) => format!("oms-ext-workspace exited unexpectedly ({status})"),
+        (None, Err(err)) => format!("failed to monitor oms-ext-workspace: {err}"),
     }
 }
 
@@ -344,7 +494,7 @@ impl HomieRuntime {
             let mut ws = self.shared.workspace.lock().await;
             let res = ws
                 .start(
-                    &self.shared.store,
+                    &self.shared,
                     &session.client,
                     &session.machine_name,
                     &endpoints,

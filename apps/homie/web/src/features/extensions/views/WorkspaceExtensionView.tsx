@@ -94,6 +94,7 @@ const PROC_COLUMNS: HomieColumnDef<WorkspaceProcRow>[] = [
 export default function WorkspaceExtensionView({ extension, services }: ExtensionViewProps) {
   const workspace = useHomieStore((s) => s.workspace);
   const configureWorkspace = useHomieStore((s) => s.configureWorkspace);
+  const refreshExtensions = useHomieStore((s) => s.refreshExtensions);
 
   const [workspaces, setWorkspaces] = useState<MountedWorkspaceRow[]>([]);
   const [procs, setProcs] = useState<WorkspaceProcRow[]>([]);
@@ -229,9 +230,13 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
                 label="启用本机工作区"
                 checked={workspace.enabled}
                 onCheckedChange={(enabled) =>
-                  void configureWorkspace({ enabled, rootDir: workspace.rootDir }).catch((err) =>
-                    toast.error(formatBridgeError(err)),
-                  )
+                  void configureWorkspace({ enabled, rootDir: workspace.rootDir })
+                    .then(() => {
+                      window.setTimeout(() => {
+                        void refreshExtensions();
+                      }, 800);
+                    })
+                    .catch((err) => toast.error(formatBridgeError(err)))
                 }
               />
             </div>
@@ -255,21 +260,28 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
               className="py-8"
             />
           ) : (
-            workspaces.map((ws) => (
-              <div
-                key={`${ws.node}-${ws.workspaceId}`}
-                className="flex items-center justify-between gap-3 px-4 py-3"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium text-primary">{ws.name}</span>
-                    <Badge tone="neutral">{ws.node}</Badge>
+            workspaces.map((ws) => {
+              const isLocalNode =
+                (workspace.extensionId && ws.node === workspace.extensionId) ||
+                ws.node.startsWith('ws-homie-');
+              return (
+                <div
+                  key={`${ws.node}-${ws.workspaceId}`}
+                  className="flex items-center justify-between gap-3 px-4 py-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-sm font-medium text-primary">{ws.name}</span>
+                      <Badge tone={isLocalNode ? 'accent' : 'neutral'}>
+                        {isLocalNode ? '本机' : '云端'}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 truncate font-mono text-2xs text-muted">{ws.root}</p>
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-2xs text-muted">{ws.root}</p>
+                  <span className="h-2 w-2 shrink-0 rounded-pill bg-ok" />
                 </div>
-                <Badge tone="ok">在线</Badge>
-              </div>
-            ))
+              );
+            })
           )}
         </SectionGroup>
 

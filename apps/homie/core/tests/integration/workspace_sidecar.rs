@@ -4,14 +4,18 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::Duration;
 
-use o_machine_homie_core::contract::{LocalWorkspaceStatus, WorkspaceConfigureInput};
-use o_machine_homie_core::{HomieError, HomieLayout};
+use o_machine_homie_core::contract::{
+    HomieEvent, LocalWorkspaceStatus, PairMachineInput, WorkspaceConfigureInput,
+};
+use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
 use proto::hook::HookPoint;
 use proto::permissions::{SyscallScope, UpcallKind};
+use tempfile::TempDir;
 
 use crate::TestResult;
-use crate::harness::HomieTestRig;
+use crate::harness::{HomieTestRig, wait_for_connected};
 
 #[tokio::test]
 async fn configure_workspace_mints_least_privilege_token_and_reports_missing_binary() -> TestResult
@@ -83,6 +87,77 @@ async fn configure_workspace_mints_least_privilege_token_and_reports_missing_bin
         .await?;
     assert!(!disabled.enabled);
     assert_eq!(disabled.status, LocalWorkspaceStatus::Disabled);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sidecar_early_exit_transitions_to_error_with_stderr_diagnostic() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rig = HomieTestRig::start().await?;
+    let dir = TempDir::new()?;
+    let fake_bin = dir.path().join("fake-oms-ext-workspace");
+    fs::write(
+        &fake_bin,
+        "#!/bin/sh\necho 'thread panicked: simulated tls provider failure' >&2\necho 'INFO oms-ext-workspace stopped cleanly' >&2\nexit 0\n",
+    )?;
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
+
+    let runtime = HomieRuntime::with_options(
+        HomieLayout::new(dir.path().join("homie")),
+        Some(fake_bin),
+        None,
+    );
+    let mut rx = runtime.subscribe();
+    let uri = rig.mint_pairing_uri().await?;
+    let _ = runtime
+        .pair_machine(&PairMachineInput {
+            pairing_uri: uri,
+            machine_name: Some("ws-exit".to_owned()),
+            label: None,
+            device_label: Some("Homie Sidecar Test".to_owned()),
+            allow_insecure_http: false,
+        })
+        .await?;
+    wait_for_connected(&runtime, &mut rx).await?;
+
+    let _ = runtime
+        .configure_workspace(&WorkspaceConfigureInput {
+            enabled: true,
+            root_dir: None,
+        })
+        .await?;
+
+    // Even though the failing sidecar exits with status 0, Homie's exit watcher must catch the
+    // unexpected termination, prefer the panic stderr line over the trailing 'stopped cleanly'
+    // line, update workspace_snapshot() to Error, and emit WorkspaceChanged.
+    let err_state = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(HomieEvent::WorkspaceChanged(state))
+                    if state.status == LocalWorkspaceStatus::Error =>
+                {
+                    return Ok::<_, Box<dyn std::error::Error>>(state);
+                }
+                Ok(_) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    })
+    .await??;
+
+    let msg = err_state.last_error.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("simulated tls provider failure"),
+        "expected stderr diagnostic in last_error, got: {msg}"
+    );
+    assert_eq!(
+        runtime.workspace_snapshot().status,
+        LocalWorkspaceStatus::Error
+    );
 
     runtime.shutdown().await;
     Ok(())
