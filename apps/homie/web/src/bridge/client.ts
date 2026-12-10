@@ -60,6 +60,7 @@ const DEFAULT_AVATAR: AvatarIntent = {
   mood: 'neutral',
   activeBots: [],
   gaze: { dx: 0, dy: 0, isNear: false },
+  dock: { side: 'none', peeking: false },
   audioLevel: 0,
   unreadCount: 0,
   dnd: false,
@@ -270,7 +271,12 @@ export const homieBridge = {
         ...DEFAULT_AVATAR,
         dnd: browserSettings.preferences.dnd,
         phase: browserSettings.preferences.dnd ? 'sleepy' : 'idle',
-        mood: interaction.kind === 'pet' ? 'happy' : 'curious',
+        mood:
+          interaction.kind === 'pet' || interaction.kind === 'poke'
+            ? 'happy'
+            : interaction.kind === 'drop_files'
+              ? 'happy'
+              : 'curious',
       };
     }
     return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { interaction });
@@ -320,6 +326,16 @@ export const homieBridge = {
   async togglePet(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET);
+  },
+
+  async syncPetDock(): Promise<AvatarIntent> {
+    if (!isTauriRuntime()) return DEFAULT_AVATAR;
+    return invoke<AvatarIntent>(HOMIE_COMMANDS.WINDOW_SYNC_PET_DOCK);
+  },
+
+  async showPetContextMenu(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_SHOW_PET_MENU);
   },
 
   // Native OS plugins (strictly encapsulated in bridge/)

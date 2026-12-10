@@ -1,2 +1,2 @@
-export { PlaceholderAvatar as AvatarView } from '@/avatar/PlaceholderAvatar';
-export type { AvatarViewProps } from '@/avatar/types';
+export { CapybaraAvatar as AvatarView } from '@/avatar/capybara/CapybaraAvatar';
+export type { AvatarViewProps, DragVelocitySample } from '@/avatar/types';

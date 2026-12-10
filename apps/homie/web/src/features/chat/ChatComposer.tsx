@@ -18,6 +18,8 @@ export function ChatComposer() {
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const streaming = useHomieStore((s) => s.chat.stream.active);
   const connection = useHomieStore((s) => s.machine.connection);
+  const stagedAttachments = useHomieStore((s) => s.stagedAttachments);
+  const consumeStagedAttachments = useHomieStore((s) => s.consumeStagedAttachments);
 
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -41,6 +43,17 @@ export function ChatComposer() {
       });
     return () => cleanup?.();
   }, []);
+
+  // Consume Drop-to-Ask files handed off from Box 1 (`pet`) and focus the composer immediately.
+  useEffect(() => {
+    if (stagedAttachments.length === 0) return;
+    const incoming = consumeStagedAttachments();
+    if (incoming.length === 0) return;
+    setAttachments((prev) => Array.from(new Set([...prev, ...incoming])));
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [consumeStagedAttachments, stagedAttachments]);
 
   // Auto-grow textarea cleanly up to 5 lines.
   const adjustHeight = () => {
