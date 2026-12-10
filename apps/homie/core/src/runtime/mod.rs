@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proto::control::{BlobDisposition, BotTalkRequest, EventSearchRequest};
@@ -33,8 +34,8 @@ use crate::contract::{
     ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
     ExtensionSignalEmitInput, ExtensionsSnapshot, HomieEvent, LocalWorkspaceState,
     LocalWorkspaceStatus, MachineSnapshot, MachineSummary, PairMachineInput, PetBubble,
-    SendMessageInput, SettingsPatchInput, SettingsSnapshot, WindowPreferences,
-    WorkspaceConfigureInput,
+    PetDockSide, PetDockState, SendMessageInput, SettingsPatchInput, SettingsSnapshot,
+    StagedAttachmentsEvent, WindowPreferences, WorkspaceConfigureInput,
 };
 use crate::env::resolve_process_env;
 use crate::error::{HomieError, Result};
@@ -64,6 +65,9 @@ use session::{
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const DEFAULT_SEARCH_LIMIT: usize = 25;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
+const GAZE_EPSILON: f32 = 0.025;
+const PET_HAPPY_BOOST: Duration = Duration::from_millis(2_200);
+const DROP_HAPPY_BOOST: Duration = Duration::from_millis(1_800);
 
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
@@ -78,6 +82,8 @@ pub(crate) struct RuntimeState {
     pub(crate) workspace_prefs: PersistedWorkspacePrefs,
     pub(crate) workspace_state: LocalWorkspaceState,
     pub(crate) gaze: AvatarGaze,
+    pub(crate) dock: PetDockState,
+    pub(crate) happy_until: Option<Instant>,
     pub(crate) audio_level: f32,
     pub(crate) unread_count: u32,
     pub(crate) bubble: Option<PetBubble>,
@@ -94,12 +100,15 @@ impl RuntimeState {
     }
 
     pub(crate) fn avatar_intent(&self) -> AvatarIntent {
+        let happy_boost = self.happy_until.is_some_and(|until| Instant::now() < until);
         let signals = RuntimeSignals {
             connection: self.connection,
             dnd: self.preferences.dnd,
             activity: self.chat.activity(),
             bots: self.bots.snapshot().bots,
             gaze: self.gaze,
+            dock: self.dock,
+            happy_boost,
             audio_level: self.audio_level,
             unread_count: self.unread_count,
             bubble: self.bubble.clone(),
@@ -239,6 +248,8 @@ impl HomieRuntime {
                 workspace_prefs: persisted.local_workspace,
                 workspace_state,
                 gaze: AvatarGaze::default(),
+                dock: PetDockState::default(),
+                happy_until: None,
                 audio_level: 0.0,
                 unread_count: 0,
                 bubble: None,
@@ -962,27 +973,118 @@ impl HomieRuntime {
     }
 
     /// Handles a local companion interaction (`click`, `pet`, `poke`, or `drop_files`).
-    pub async fn interact_avatar(&self, interaction: &AvatarInteraction) -> Result<AvatarIntent> {
+    ///
+    /// `DropFiles` stages deduplicated local file paths into Box 2 (`panel`)'s chat composer
+    /// (Drop-to-Ask) rather than submitting an empty message immediately.
+    pub fn interact_avatar(&self, interaction: &AvatarInteraction) -> AvatarIntent {
         match interaction {
-            AvatarInteraction::Click => Ok(self.dismiss_bubble()),
+            AvatarInteraction::Click => self.dismiss_bubble(),
             AvatarInteraction::Pet | AvatarInteraction::Poke => {
                 tracing::debug!(?interaction, "received local companion interaction");
-                Ok(self.avatar_snapshot())
+                self.trigger_happy_boost(PET_HAPPY_BOOST)
             }
             AvatarInteraction::DropFiles { paths } => {
-                if paths.is_empty() {
-                    return Ok(self.avatar_snapshot());
+                let mut seen = BTreeSet::new();
+                let staged: Vec<String> = paths
+                    .iter()
+                    .map(|raw| raw.trim())
+                    .filter(|trimmed| !trimmed.is_empty())
+                    .filter(|trimmed| seen.insert((*trimmed).to_owned()))
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if staged.is_empty() {
+                    return self.avatar_snapshot();
                 }
-                let _ = self
-                    .send_message(&SendMessageInput {
-                        text: String::new(),
-                        attachment_paths: paths.clone(),
-                        urgent: false,
-                    })
-                    .await?;
-                Ok(self.avatar_snapshot())
+                self.shared
+                    .emit(HomieEvent::ChatAttachmentsStaged(StagedAttachmentsEvent {
+                        paths: staged,
+                    }));
+                self.trigger_happy_boost(DROP_HAPPY_BOOST)
             }
         }
+    }
+
+    /// Updates global cursor gaze (with deadband deduplication) and optional screen-edge dock state.
+    ///
+    /// Returns `true` if a new [`HomieEvent::AvatarChanged`] snapshot was emitted.
+    pub fn update_gaze_and_dock(&self, gaze: AvatarGaze, dock: Option<PetDockState>) -> bool {
+        let clamped = AvatarGaze {
+            dx: gaze.dx.clamp(-1.0, 1.0),
+            dy: gaze.dy.clamp(-1.0, 1.0),
+            is_near: gaze.is_near,
+        };
+        let next_avatar = {
+            let mut guard = self.shared.write_state();
+            let gaze_changed = (guard.gaze.dx - clamped.dx).abs() >= GAZE_EPSILON
+                || (guard.gaze.dy - clamped.dy).abs() >= GAZE_EPSILON
+                || guard.gaze.is_near != clamped.is_near;
+            let dock_changed = dock.is_some_and(|next| guard.dock != next);
+            if !gaze_changed && !dock_changed {
+                return false;
+            }
+            if gaze_changed {
+                guard.gaze = clamped;
+            }
+            if let Some(next_dock) = dock {
+                guard.dock = next_dock;
+            }
+            guard.avatar_intent()
+        };
+        self.shared.emit(HomieEvent::AvatarChanged(next_avatar));
+        true
+    }
+
+    /// Explicitly sets Homie's screen-edge docking posture and emits [`HomieEvent::AvatarChanged`].
+    pub fn set_pet_dock(&self, side: PetDockSide, peeking: bool) -> AvatarIntent {
+        let next = PetDockState {
+            side,
+            peeking: side != PetDockSide::None && peeking,
+        };
+        let avatar = {
+            let mut guard = self.shared.write_state();
+            if guard.dock == next {
+                return guard.avatar_intent();
+            }
+            guard.dock = next;
+            guard.avatar_intent()
+        };
+        self.shared.emit(HomieEvent::AvatarChanged(avatar.clone()));
+        avatar
+    }
+
+    /// Triggers a brief [`crate::contract::AvatarMood::Happy`] boost that relaxes automatically.
+    pub fn trigger_happy_boost(&self, duration: Duration) -> AvatarIntent {
+        let deadline = Instant::now() + duration;
+        let avatar = {
+            let mut guard = self.shared.write_state();
+            guard.happy_until = Some(deadline);
+            guard.avatar_intent()
+        };
+        self.shared.emit(HomieEvent::AvatarChanged(avatar.clone()));
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let shared = Arc::clone(&self.shared);
+            handle.spawn(async move {
+                tokio::time::sleep(duration).await;
+                let relaxed = {
+                    let mut guard = shared.write_state();
+                    if guard
+                        .happy_until
+                        .is_some_and(|until| Instant::now() >= until)
+                    {
+                        guard.happy_until = None;
+                        Some(guard.avatar_intent())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next) = relaxed {
+                    shared.emit(HomieEvent::AvatarChanged(next));
+                }
+            });
+        }
+
+        avatar
     }
 
     /// Dismisses any active floating `PetBubble` and clears unread notification badges.

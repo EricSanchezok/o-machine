@@ -6,7 +6,7 @@
 
 use crate::contract::{
     AvatarBotIndicator, AvatarBotStatus, AvatarGaze, AvatarIntent, AvatarMood, AvatarPhase,
-    BotRunState, BotSummary, ConnectionState, PetBubble,
+    BotRunState, BotSummary, ConnectionState, PetBubble, PetDockState,
 };
 
 /// Orthogonal Foreground conversational activity state.
@@ -36,6 +36,10 @@ pub struct RuntimeSignals {
     pub bots: Vec<BotSummary>,
     /// Current normalized pointer gaze vector.
     pub gaze: AvatarGaze,
+    /// Current screen-edge docking & peek state.
+    pub dock: PetDockState,
+    /// Whether a transient joy boost (e.g. head-rub petting or Drop-to-Ask) is active.
+    pub happy_boost: bool,
     /// Normalized audio amplitude (`0.0..=1.0`).
     pub audio_level: f32,
     /// Count of unread incoming messages.
@@ -88,6 +92,8 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
     ) || has_failed_bot
     {
         AvatarMood::Concerned
+    } else if signals.happy_boost && !signals.dnd {
+        AvatarMood::Happy
     } else if has_running_bot {
         AvatarMood::Focused
     } else if signals.gaze.is_near {
@@ -108,6 +114,7 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
         mood,
         active_bots,
         gaze: signals.gaze,
+        dock: signals.dock,
         audio_level: signals.audio_level.clamp(0.0, 1.0),
         unread_count: signals.unread_count,
         dnd: signals.dnd,

@@ -5,8 +5,9 @@
 use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotsSnapshot, ChatSnapshot,
-    DirectConnectInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot, PairMachineInput,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarGaze, AvatarIntent, AvatarInteraction, AvatarMood,
+    BotsSnapshot, ChatSnapshot, DirectConnectInput, ExtensionsSnapshot, HomieEvent,
+    LocalWorkspaceState, MachineSnapshot, PairMachineInput, PetDockSide, PetDockState,
     SendMessageInput, SettingsPatchInput, SettingsSnapshot, ThemeMode,
 };
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
@@ -16,8 +17,8 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 32);
-    assert_eq!(ALL_IPC_EVENTS.len(), 8);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 34);
+    assert_eq!(ALL_IPC_EVENTS.len(), 9);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -144,5 +145,58 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
         })
         .await;
     assert!(matches!(send_err, Err(HomieError::NotConnected)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn drop_files_stages_attachments_and_gaze_deadband_deduplicates() -> TestResult {
+    let dir = TempDir::new()?;
+    let runtime = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
+    let mut rx = runtime.subscribe();
+
+    let avatar = runtime.interact_avatar(&AvatarInteraction::DropFiles {
+        paths: vec![
+            " /tmp/photo.png ".to_owned(),
+            String::new(),
+            "/tmp/photo.png".to_owned(),
+            "/tmp/spec.pdf".to_owned(),
+        ],
+    });
+    assert_eq!(avatar.mood, AvatarMood::Happy);
+
+    let staged_event = rx.recv().await?;
+    match staged_event {
+        HomieEvent::ChatAttachmentsStaged(ev) => {
+            assert_eq!(ev.paths, vec!["/tmp/photo.png", "/tmp/spec.pdf"]);
+        }
+        other => panic!("expected ChatAttachmentsStaged, got {other:?}"),
+    }
+
+    // Gaze deadband deduplicates tiny jitter but emits meaningful updates & dock transitions.
+    assert!(runtime.update_gaze_and_dock(
+        AvatarGaze {
+            dx: 0.4,
+            dy: -0.2,
+            is_near: true,
+        },
+        Some(PetDockState {
+            side: PetDockSide::Right,
+            peeking: true,
+        }),
+    ));
+    assert!(!runtime.update_gaze_and_dock(
+        AvatarGaze {
+            dx: 0.405,
+            dy: -0.195,
+            is_near: true,
+        },
+        Some(PetDockState {
+            side: PetDockSide::Right,
+            peeking: true,
+        }),
+    ));
+    let snap = runtime.avatar_snapshot();
+    assert_eq!(snap.dock.side, PetDockSide::Right);
+    assert!(snap.dock.peeking);
     Ok(())
 }

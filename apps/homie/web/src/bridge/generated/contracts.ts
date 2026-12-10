@@ -240,6 +240,12 @@ hasMore: boolean,
  */
 nextBeforeId: number | null, };
 
+export type StagedAttachmentsEvent = { 
+/**
+ * Deduplicated local file paths staged into Box 2 (`panel`)'s chat composer.
+ */
+paths: Array<string>, };
+
 export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
 
 export type BotSummary = { 
@@ -521,6 +527,18 @@ dy: number,
  */
 isNear: boolean, };
 
+export type PetDockSide = "none" | "left" | "right";
+
+export type PetDockState = { 
+/**
+ * Active screen edge (`none`, `left`, or `right`).
+ */
+side: PetDockSide, 
+/**
+ * `true` while the cursor is hovering near the docked edge so Homie slides out cleanly.
+ */
+peeking: boolean, };
+
 export type AvatarBotStatus = "running" | "failed";
 
 export type AvatarBotIndicator = { 
@@ -572,6 +590,10 @@ activeBots: Array<AvatarBotIndicator>,
  * Normalized cursor gaze vector.
  */
 gaze: AvatarGaze, 
+/**
+ * Screen-edge docking and peek posture.
+ */
+dock: PetDockState, 
 /**
  * Normalized audio amplitude (`0.0..=1.0`) reserved for voice/realtime mode.
  */

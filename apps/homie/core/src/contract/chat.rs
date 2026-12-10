@@ -148,3 +148,11 @@ pub struct ChatSearchResult {
     #[ts(type = "number | null")]
     pub next_before_id: Option<u64>,
 }
+
+/// Cross-window attachment handoff emitted when files are dropped onto Box 1 (`pet`) for Drop-to-Ask.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedAttachmentsEvent {
+    /// Deduplicated local file paths staged into Box 2 (`panel`)'s chat composer.
+    pub paths: Vec<String>,
+}

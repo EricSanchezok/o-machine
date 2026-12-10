@@ -91,6 +91,29 @@ pub struct PetBubble {
     pub actionable: bool,
 }
 
+/// Horizontal screen edge against which the `pet` companion is currently docked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PetDockSide {
+    /// Freely floating anywhere on the desktop.
+    #[default]
+    None,
+    /// Snapped flush to the left edge of the active monitor work area.
+    Left,
+    /// Snapped flush to the right edge of the active monitor work area.
+    Right,
+}
+
+/// Edge-docking posture driving the companion's half-peek tuck animation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PetDockState {
+    /// Active screen edge (`none`, `left`, or `right`).
+    pub side: PetDockSide,
+    /// `true` while the cursor is hovering near the docked edge so Homie slides out cleanly.
+    pub peeking: bool,
+}
+
 /// Complete, art-style-agnostic semantic snapshot driving `apps/homie/web/src/avatar/`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +128,8 @@ pub struct AvatarIntent {
     pub active_bots: Vec<AvatarBotIndicator>,
     /// Normalized cursor gaze vector.
     pub gaze: AvatarGaze,
+    /// Screen-edge docking and peek posture.
+    pub dock: PetDockState,
     /// Normalized audio amplitude (`0.0..=1.0`) reserved for voice/realtime mode.
     pub audio_level: f32,
     /// Number of unread proactive/incoming channel messages.

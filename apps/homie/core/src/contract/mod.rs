@@ -24,12 +24,12 @@ use ts_rs::{Config, TS};
 
 pub use avatar::{
     AvatarBotIndicator, AvatarBotStatus, AvatarGaze, AvatarIntent, AvatarInteraction, AvatarMood,
-    AvatarPhase, PetBubble,
+    AvatarPhase, PetBubble, PetDockSide, PetDockState,
 };
 pub use bot::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
 pub use chat::{
     ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput, ChatSearchResult,
-    ChatSnapshot, SendMessageInput, StreamPreview,
+    ChatSnapshot, SendMessageInput, StagedAttachmentsEvent, StreamPreview,
 };
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
@@ -44,8 +44,9 @@ pub use ipc::{
     CMD_EXTENSION_CONTROL_CALL, CMD_EXTENSION_REFRESH, CMD_EXTENSION_SIGNAL_EMIT,
     CMD_EXTENSION_SNAPSHOT, CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT,
     CMD_MACHINE_REMOVE, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_SETTINGS_PATCH,
-    CMD_SETTINGS_SNAPSHOT, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_TOGGLE_PET,
-    CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED,
+    CMD_SETTINGS_SNAPSHOT, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_SHOW_PET_MENU,
+    CMD_WINDOW_SYNC_PET_DOCK, CMD_WINDOW_TOGGLE_PET, CMD_WORKSPACE_CONFIGURE,
+    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_ATTACHMENTS_STAGED,
     EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED,
     EVENT_SETTINGS_CHANGED, EVENT_WORKSPACE_CHANGED,
 };
@@ -65,6 +66,8 @@ pub enum HomieEvent {
     MachineChanged(MachineSnapshot),
     /// Channel timeline messages or live stream preview changed.
     ChatChanged(ChatSnapshot),
+    /// Files dropped onto `pet` were staged into `panel`'s chat composer (Drop-to-Ask).
+    ChatAttachmentsStaged(StagedAttachmentsEvent),
     /// Specialist Bot roster or status changed.
     BotChanged(BotsSnapshot),
     /// Remote extension catalog, control services, or signal catalog changed.
@@ -86,6 +89,7 @@ impl HomieEvent {
         match self {
             Self::MachineChanged(_) => EVENT_MACHINE_CHANGED,
             Self::ChatChanged(_) => EVENT_CHAT_CHANGED,
+            Self::ChatAttachmentsStaged(_) => EVENT_CHAT_ATTACHMENTS_STAGED,
             Self::BotChanged(_) => EVENT_BOT_CHANGED,
             Self::ExtensionChanged(_) => EVENT_EXTENSION_CHANGED,
             Self::ExtensionSignal(_) => EVENT_EXTENSION_SIGNAL,
@@ -162,6 +166,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<ChatHistoryInput>(&mut out, cfg);
     push_decl::<ChatSearchInput>(&mut out, cfg);
     push_decl::<ChatSearchResult>(&mut out, cfg);
+    push_decl::<StagedAttachmentsEvent>(&mut out, cfg);
 
     // Domain 3: bot
     push_decl::<BotRunState>(&mut out, cfg);
@@ -192,6 +197,8 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<AvatarPhase>(&mut out, cfg);
     push_decl::<AvatarMood>(&mut out, cfg);
     push_decl::<AvatarGaze>(&mut out, cfg);
+    push_decl::<PetDockSide>(&mut out, cfg);
+    push_decl::<PetDockState>(&mut out, cfg);
     push_decl::<AvatarBotStatus>(&mut out, cfg);
     push_decl::<AvatarBotIndicator>(&mut out, cfg);
     push_decl::<PetBubble>(&mut out, cfg);

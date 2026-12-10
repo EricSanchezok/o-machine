@@ -100,6 +100,10 @@ pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
 /// Toggle Box 1 (`pet`) visibility.
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
+/// Snap or undock Box 1 (`pet`) relative to the active monitor's left/right work-area edge.
+pub const CMD_WINDOW_SYNC_PET_DOCK: &str = "homie_window_sync_pet_dock";
+/// Open the native OS right-click context menu anchored to Box 1 (`pet`).
+pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 
 // ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
@@ -108,6 +112,8 @@ pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 pub const EVENT_MACHINE_CHANGED: &str = "homie://machine.changed";
 /// Pushed whenever [`super::ChatSnapshot`] changes.
 pub const EVENT_CHAT_CHANGED: &str = "homie://chat.changed";
+/// Pushed when local files dropped onto Box 1 (`pet`) are staged into Box 2 (`panel`) for Drop-to-Ask.
+pub const EVENT_CHAT_ATTACHMENTS_STAGED: &str = "homie://chat.attachments_staged";
 /// Pushed whenever [`super::BotsSnapshot`] changes.
 pub const EVENT_BOT_CHANGED: &str = "homie://bot.changed";
 /// Pushed whenever [`super::ExtensionsSnapshot`] changes.
@@ -155,12 +161,15 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
+    ("WINDOW_SYNC_PET_DOCK", CMD_WINDOW_SYNC_PET_DOCK),
+    ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.
 pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("MACHINE_CHANGED", EVENT_MACHINE_CHANGED),
     ("CHAT_CHANGED", EVENT_CHAT_CHANGED),
+    ("CHAT_ATTACHMENTS_STAGED", EVENT_CHAT_ATTACHMENTS_STAGED),
     ("BOT_CHANGED", EVENT_BOT_CHANGED),
     ("EXTENSION_CHANGED", EVENT_EXTENSION_CHANGED),
     ("EXTENSION_SIGNAL", EVENT_EXTENSION_SIGNAL),

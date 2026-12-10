@@ -61,7 +61,7 @@ pub fn run() -> ExitCode {
         .setup(|app| {
             windows::configure_windows(app.handle());
             tray::setup_tray(app.handle())?;
-            gaze::init_placeholder();
+            gaze::spawn_gaze_sampler(app.handle().clone());
 
             let app_state = app.state::<HomieAppState>();
             let settings = app_state.runtime().settings_snapshot();

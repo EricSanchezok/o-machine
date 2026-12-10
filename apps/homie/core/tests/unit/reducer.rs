@@ -4,7 +4,7 @@
 
 use o_machine_homie_core::contract::{
     AvatarBotStatus, AvatarGaze, AvatarMood, AvatarPhase, BotRunState, BotSummary, ConnectionState,
-    PetBubble,
+    PetBubble, PetDockSide, PetDockState,
 };
 use o_machine_homie_core::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 
@@ -62,4 +62,29 @@ fn reducer_maps_bot_states_and_clamps_audio_level() {
     assert_eq!(intent.active_bots.len(), 1);
     assert_eq!(intent.active_bots[0].status, AvatarBotStatus::Running);
     assert!((intent.audio_level - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn happy_boost_overrides_focused_and_propagates_dock_state() {
+    let intent = reduce_avatar_intent(&RuntimeSignals {
+        connection: ConnectionState::Connected,
+        happy_boost: true,
+        dock: PetDockState {
+            side: PetDockSide::Left,
+            peeking: false,
+        },
+        ..RuntimeSignals::default()
+    });
+    assert_eq!(intent.mood, AvatarMood::Happy);
+    assert_eq!(intent.dock.side, PetDockSide::Left);
+    assert!(!intent.dock.peeking);
+
+    let dnd_intent = reduce_avatar_intent(&RuntimeSignals {
+        connection: ConnectionState::Connected,
+        dnd: true,
+        happy_boost: true,
+        ..RuntimeSignals::default()
+    });
+    assert_eq!(dnd_intent.phase, AvatarPhase::Sleepy);
+    assert_ne!(dnd_intent.mood, AvatarMood::Happy);
 }

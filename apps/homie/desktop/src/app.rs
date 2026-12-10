@@ -73,6 +73,7 @@ fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
     let res = match event {
         HomieEvent::MachineChanged(payload) => app.emit(channel, payload),
         HomieEvent::ChatChanged(payload) => app.emit(channel, payload),
+        HomieEvent::ChatAttachmentsStaged(payload) => app.emit(channel, payload),
         HomieEvent::BotChanged(payload) => app.emit(channel, payload),
         HomieEvent::ExtensionChanged(payload) => app.emit(channel, payload),
         HomieEvent::ExtensionSignal(payload) => app.emit(channel, payload),

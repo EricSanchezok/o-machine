@@ -5,11 +5,9 @@
 //! IPC commands for Domain 6 (`avatar`): semantic companion intent and local physical interactions.
 
 use o_machine_homie_core::contract::{AvatarIntent, AvatarInteraction};
-use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, State};
 
 use crate::app::HomieAppState;
-use crate::commands::map_err;
 use crate::windows;
 
 /// Returns the current [`AvatarIntent`] snapshot.
@@ -21,22 +19,20 @@ pub fn homie_avatar_snapshot(state: State<'_, HomieAppState>) -> AvatarIntent {
 
 /// Handles a local physical interaction emitted by `AvatarView`.
 #[tauri::command]
-pub async fn homie_avatar_interact(
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_avatar_interact(
     app: AppHandle,
     state: State<'_, HomieAppState>,
     interaction: AvatarInteraction,
-) -> Result<AvatarIntent, HomieErrorPayload> {
-    if matches!(
-        interaction,
-        AvatarInteraction::Click | AvatarInteraction::DropFiles { .. }
-    ) {
-        windows::focus_panel(&app);
+) -> AvatarIntent {
+    match &interaction {
+        AvatarInteraction::Click => windows::toggle_panel_near_pet(&app),
+        AvatarInteraction::DropFiles { paths } if !paths.is_empty() => {
+            windows::open_panel_near_pet(&app);
+        }
+        AvatarInteraction::Pet | AvatarInteraction::Poke | AvatarInteraction::DropFiles { .. } => {}
     }
-    state
-        .runtime()
-        .interact_avatar(&interaction)
-        .await
-        .map_err(|err| map_err(&err))
+    state.runtime().interact_avatar(&interaction)
 }
 
 /// Dismisses any active floating `PetBubble` and marks unread notifications seen.
