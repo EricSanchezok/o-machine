@@ -612,19 +612,26 @@ pub struct BodyAddArgs {
     #[arg(long)]
     pub name: Option<String>,
     /// Transport driver (`reverse-ws`, `stdio`, `forward-ws`).
-    #[arg(long, value_enum, default_value_t = CliBodyTransport::ReverseWs)]
-    pub transport: CliBodyTransport,
-    /// For `--transport stdio`: executable command path/name.
-    #[arg(long)]
+    /// Inferred automatically when omitted (`--command` -> `stdio`, `--url` -> `forward-ws`, otherwise `reverse-ws`).
+    #[arg(long, value_enum)]
+    pub transport: Option<CliBodyTransport>,
+    /// Local `stdio` executable command path/name (infers `--transport stdio`; conflicts with `--url`).
+    #[arg(long, conflicts_with = "url")]
     pub command: Option<String>,
-    /// For `--transport stdio`: repeatable command arguments.
-    #[arg(long = "arg")]
+    /// Positional argument passed to `--command` (repeatable; accepts values starting with `-`).
+    #[arg(long = "arg", allow_hyphen_values = true)]
     pub args: Vec<String>,
-    /// For `--transport stdio`: optional working directory.
+    /// Optional trailing arguments passed to `--command` after `--` (e.g. `-- -y @omachine/body-minecraft --transport stdio`).
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub trailing_args: Vec<String>,
+    /// Working directory for `--command` (`stdio` transport).
     #[arg(long)]
     pub cwd: Option<String>,
-    /// For `--transport forward-ws`: target `ws://` or `wss://` URL.
-    #[arg(long)]
+    /// Non-secret environment variable passed to `--command` (`KEY=VALUE`; repeatable, `stdio` transport).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Outbound WebSocket `ws://` or `wss://` URL (infers `--transport forward-ws`; conflicts with `--command`).
+    #[arg(long, conflicts_with = "command")]
     pub url: Option<String>,
     /// Optional default remote Cerebellum ID.
     #[arg(long)]
@@ -640,6 +647,32 @@ pub struct BodyAddArgs {
     pub max_rate_hz: Option<u32>,
 }
 
+impl BodyAddArgs {
+    /// Resolves and validates the target [`BodyTransportSpec`] from CLI flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbodiedError::InvalidArgument`] when transport-specific options conflict or
+    /// required fields (`--command` for `stdio`, `--url` for `forward-ws`) are missing.
+    pub fn resolve_transport(&self) -> Result<BodyTransportSpec> {
+        let inferred_kind = match self.transport {
+            Some(kind) => kind,
+            None if self.command.is_some() => CliBodyTransport::Stdio,
+            None if self.url.is_some() => CliBodyTransport::ForwardWs,
+            None => CliBodyTransport::ReverseWs,
+        };
+        build_transport(
+            inferred_kind,
+            self.command.as_deref(),
+            &self.args,
+            &self.trailing_args,
+            self.cwd.as_deref(),
+            &self.env,
+            self.url.as_deref(),
+        )
+    }
+}
+
 /// Arguments for `om embodied body patch`.
 #[derive(Debug, Args)]
 pub struct BodyPatchArgs {
@@ -652,19 +685,26 @@ pub struct BodyPatchArgs {
     #[arg(long)]
     pub clear_name: bool,
     /// Replace transport driver (`reverse-ws`, `stdio`, `forward-ws`).
+    /// Inferred automatically when omitted and `--command` or `--url` is provided.
     #[arg(long, value_enum)]
     pub transport: Option<CliBodyTransport>,
-    /// For `--transport stdio`: executable command path/name.
-    #[arg(long)]
+    /// Replacement `stdio` executable command path/name (infers `--transport stdio`; conflicts with `--url`).
+    #[arg(long, conflicts_with = "url")]
     pub command: Option<String>,
-    /// For `--transport stdio`: repeatable command arguments.
-    #[arg(long = "arg")]
+    /// Positional argument passed to `--command` (repeatable; accepts values starting with `-`).
+    #[arg(long = "arg", allow_hyphen_values = true)]
     pub args: Vec<String>,
-    /// For `--transport stdio`: optional working directory.
+    /// Optional trailing arguments passed to `--command` after `--`.
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub trailing_args: Vec<String>,
+    /// Working directory for `--command` (`stdio` transport).
     #[arg(long)]
     pub cwd: Option<String>,
-    /// For `--transport forward-ws`: target `ws://` or `wss://` URL.
-    #[arg(long)]
+    /// Non-secret environment variable passed to `--command` (`KEY=VALUE`; repeatable, `stdio` transport).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Replacement `forward-ws` target `ws://` or `wss://` URL (infers `--transport forward-ws`; conflicts with `--command`).
+    #[arg(long, conflicts_with = "command")]
     pub url: Option<String>,
     /// Replace default remote Cerebellum ID.
     #[arg(long, conflicts_with = "clear_cerebellum")]
@@ -684,6 +724,45 @@ pub struct BodyPatchArgs {
     /// Clear max cadence cap override.
     #[arg(long)]
     pub clear_max_rate_hz: bool,
+}
+
+impl BodyPatchArgs {
+    /// Resolves and validates an optional replacement [`BodyTransportSpec`] from CLI flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbodiedError::InvalidArgument`] when stdio-only flags are passed without
+    /// `--command`, or when transport-specific flags conflict.
+    pub fn resolve_transport(&self) -> Result<Option<BodyTransportSpec>> {
+        let has_stdio_extras = !self.args.is_empty()
+            || !self.trailing_args.is_empty()
+            || self.cwd.is_some()
+            || !self.env.is_empty();
+        let kind = match self.transport {
+            Some(kind) => Some(kind),
+            None if self.command.is_some() => Some(CliBodyTransport::Stdio),
+            None if self.url.is_some() => Some(CliBodyTransport::ForwardWs),
+            None if has_stdio_extras => {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--command is required when specifying stdio flags (--arg, -- <args>, --cwd, or --env)"
+                        .to_owned(),
+                ));
+            }
+            None => None,
+        };
+        kind.map(|resolved| {
+            build_transport(
+                resolved,
+                self.command.as_deref(),
+                &self.args,
+                &self.trailing_args,
+                self.cwd.as_deref(),
+                &self.env,
+                self.url.as_deref(),
+            )
+        })
+        .transpose()
+    }
 }
 
 /// Executes a parsed [`EmbodiedCli`] command against the connected O-Machine server.
@@ -1063,8 +1142,7 @@ async fn dispatch_body(
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::Add(args) => {
-            let transport =
-                build_transport(args.transport, args.command, args.args, args.cwd, args.url)?;
+            let transport = args.resolve_transport()?;
             let req = BodyUpsertRequest {
                 body_id: args.body_id,
                 display_name: args.name,
@@ -1079,16 +1157,7 @@ async fn dispatch_body(
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::Patch(args) => {
-            let transport = match args.transport {
-                Some(kind) => Some(build_transport(
-                    kind,
-                    args.command,
-                    args.args,
-                    args.cwd,
-                    args.url,
-                )?),
-                None => None,
-            };
+            let transport = args.resolve_transport()?;
             let req = BodyPatchRequest {
                 body_id: args.body_id,
                 display_name: field_patch_opt(args.name, args.clear_name),
@@ -1323,35 +1392,97 @@ async fn dispatch_session(
 
 fn build_transport(
     kind: CliBodyTransport,
-    command: Option<String>,
-    args: Vec<String>,
-    cwd: Option<String>,
-    url: Option<String>,
+    command: Option<&str>,
+    args: &[String],
+    trailing_args: &[String],
+    cwd: Option<&str>,
+    env_entries: &[String],
+    url: Option<&str>,
 ) -> Result<BodyTransportSpec> {
+    let has_stdio_flags = command.is_some()
+        || !args.is_empty()
+        || !trailing_args.is_empty()
+        || cwd.is_some()
+        || !env_entries.is_empty();
     match kind {
-        CliBodyTransport::ReverseWs => Ok(BodyTransportSpec::ReverseWs),
+        CliBodyTransport::ReverseWs => {
+            if has_stdio_flags {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--command/--arg/-- <args>/--cwd/--env are only valid for stdio transport"
+                        .to_owned(),
+                ));
+            }
+            if url.is_some() {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--url is only valid for forward-ws transport".to_owned(),
+                ));
+            }
+            Ok(BodyTransportSpec::ReverseWs)
+        }
         CliBodyTransport::Stdio => {
-            let command = command.ok_or_else(|| {
-                EmbodiedError::InvalidArgument(
-                    "--command is required when --transport stdio".to_owned(),
-                )
-            })?;
+            if url.is_some() {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--url cannot be combined with --transport stdio".to_owned(),
+                ));
+            }
+            let command = command
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    EmbodiedError::InvalidArgument(
+                        "--command is required when --transport stdio".to_owned(),
+                    )
+                })?
+                .to_owned();
+            let mut merged_args = Vec::with_capacity(args.len() + trailing_args.len());
+            merged_args.extend(args.iter().cloned());
+            merged_args.extend(trailing_args.iter().cloned());
+            let mut env = BTreeMap::new();
+            for entry in env_entries {
+                let (k, v) = parse_env_kv(entry)?;
+                env.insert(k, v);
+            }
             Ok(BodyTransportSpec::Stdio {
                 command,
-                args,
-                cwd,
-                env: BTreeMap::new(),
+                args: merged_args,
+                cwd: cwd.map(ToOwned::to_owned),
+                env,
             })
         }
         CliBodyTransport::ForwardWs => {
-            let url = url.ok_or_else(|| {
-                EmbodiedError::InvalidArgument(
-                    "--url is required when --transport forward-ws".to_owned(),
-                )
-            })?;
+            if has_stdio_flags {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--command/--arg/-- <args>/--cwd/--env cannot be combined with --transport forward-ws"
+                        .to_owned(),
+                ));
+            }
+            let url = url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    EmbodiedError::InvalidArgument(
+                        "--url is required when --transport forward-ws".to_owned(),
+                    )
+                })?
+                .to_owned();
             Ok(BodyTransportSpec::ForwardWs { url })
         }
     }
+}
+
+fn parse_env_kv(raw: &str) -> Result<(String, String)> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid --env '{raw}': expected KEY=VALUE"
+        )));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid --env '{raw}': key cannot be empty"
+        )));
+    }
+    Ok((key.to_owned(), v.to_owned()))
 }
 
 fn field_patch_opt<T>(value: Option<T>, clear: bool) -> FieldPatch<T> {

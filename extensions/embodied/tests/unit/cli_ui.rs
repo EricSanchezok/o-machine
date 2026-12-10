@@ -14,9 +14,10 @@ mod client_ui_tests {
     };
     use om_ext_embodied::{
         ActionMode, BodyListResponse, BodySenseRpcResponse, BodyTokenCreateResponse,
-        CerebellumListResponse, CerebellumProtocol, CerebellumTestReport, EmbodiedConfigTestReport,
-        EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind, SessionListResponse,
-        SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceResponse,
+        BodyTransportSpec, CerebellumListResponse, CerebellumProtocol, CerebellumTestReport,
+        EmbodiedConfigTestReport, EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind,
+        SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry,
+        SessionTraceResponse,
     };
     use proto::control::{DoctorCheck, DoctorStatus};
     use proto::{BlobId, ReasoningEffort};
@@ -474,5 +475,180 @@ mod client_ui_tests {
             om_ext_embodied::cli::next_trace_follow_cursor(Some(10), &empty_initial),
             Some(10)
         );
+    }
+
+    #[test]
+    fn cli_body_add_infers_transport_and_merges_trailing_args()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stdio_add = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "add",
+            "minecraft",
+            "--cerebellum",
+            "typesafe_jev",
+            "--command",
+            "npx",
+            "--arg",
+            "--yes",
+            "--cwd",
+            "/tmp/mc",
+            "--env",
+            "NODE_ENV=production",
+            "--env",
+            "EXTRA=a=b",
+            "--",
+            "@omachine/body-minecraft",
+            "--transport",
+            "stdio",
+            "--viewer-port",
+            "3007",
+        ])?;
+        match stdio_add.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => {
+                assert_eq!(
+                    args.resolve_transport()?,
+                    BodyTransportSpec::Stdio {
+                        command: "npx".to_owned(),
+                        args: vec![
+                            "--yes".to_owned(),
+                            "@omachine/body-minecraft".to_owned(),
+                            "--transport".to_owned(),
+                            "stdio".to_owned(),
+                            "--viewer-port".to_owned(),
+                            "3007".to_owned(),
+                        ],
+                        cwd: Some("/tmp/mc".to_owned()),
+                        env: BTreeMap::from([
+                            ("EXTRA".to_owned(), "a=b".to_owned()),
+                            ("NODE_ENV".to_owned(), "production".to_owned()),
+                        ]),
+                    }
+                );
+            }
+            other => return Err(format!("unexpected body add parse: {other:?}").into()),
+        }
+
+        let fwd_add = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "add",
+            "lan_arm",
+            "--url",
+            "ws://192.168.1.50:9000/v1/body",
+        ])?;
+        match fwd_add.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => {
+                assert_eq!(
+                    args.resolve_transport()?,
+                    BodyTransportSpec::ForwardWs {
+                        url: "ws://192.168.1.50:9000/v1/body".to_owned(),
+                    }
+                );
+            }
+            other => return Err(format!("unexpected forward-ws add parse: {other:?}").into()),
+        }
+
+        let rev_add = EmbodiedCli::try_parse_from(["om-embodied", "body", "add", "edge_bot"])?;
+        match rev_add.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => {
+                assert_eq!(args.resolve_transport()?, BodyTransportSpec::ReverseWs);
+            }
+            other => return Err(format!("unexpected reverse-ws add parse: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_body_patch_infers_stdio_and_rejects_conflicting_transport_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bad_reverse = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "add",
+            "bad_rev",
+            "--transport",
+            "reverse-ws",
+            "--command",
+            "npx",
+        ])?;
+        match bad_reverse.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => assert!(args.resolve_transport().is_err()),
+            other => return Err(format!("unexpected parse: {other:?}").into()),
+        }
+
+        let bad_env = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "add",
+            "bad_env",
+            "--command",
+            "node",
+            "--env",
+            "MISSING_EQUALS",
+        ])?;
+        match bad_env.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Add(args),
+            } => assert!(args.resolve_transport().is_err()),
+            other => return Err(format!("unexpected parse: {other:?}").into()),
+        }
+
+        let stdio_patch = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "patch",
+            "minecraft",
+            "--command",
+            "node",
+            "--",
+            "dist/main.js",
+            "--transport",
+            "stdio",
+        ])?;
+        match stdio_patch.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Patch(args),
+            } => {
+                assert_eq!(
+                    args.resolve_transport()?,
+                    Some(BodyTransportSpec::Stdio {
+                        command: "node".to_owned(),
+                        args: vec![
+                            "dist/main.js".to_owned(),
+                            "--transport".to_owned(),
+                            "stdio".to_owned(),
+                        ],
+                        cwd: None,
+                        env: BTreeMap::new(),
+                    })
+                );
+            }
+            other => return Err(format!("unexpected body patch parse: {other:?}").into()),
+        }
+
+        let orphan_patch = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "body",
+            "patch",
+            "minecraft",
+            "--env",
+            "FOO=bar",
+        ])?;
+        match orphan_patch.command {
+            EmbodiedCommand::Body {
+                action: BodyCommand::Patch(args),
+            } => assert!(args.resolve_transport().is_err()),
+            other => return Err(format!("unexpected orphan patch parse: {other:?}").into()),
+        }
+        Ok(())
     }
 }
