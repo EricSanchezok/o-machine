@@ -39,10 +39,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install actionlint
-        uses: taiki-e/install-action@v2
-        with:
-          tool: actionlint
+      - name: Install pinned actionlint (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o /tmp/actionlint.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /usr/local/bin actionlint
+          rm -f /tmp/actionlint.tar.gz
+          actionlint -version
       - name: Lint GitHub Actions workflows
         run: actionlint
       - name: Lint deploy shell scripts
@@ -91,6 +95,9 @@ jobs:
         uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
       - name: Rust build cache (CI-isolated)
         uses: Swatinem/rust-cache@v2
         with:

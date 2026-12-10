@@ -35,6 +35,8 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
 
       - name: Parse and validate target version
         id: ver
