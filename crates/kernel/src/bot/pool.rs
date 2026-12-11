@@ -54,7 +54,6 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSu
 const DEFAULT_MAX_STATUS_NOTE_BYTES: usize = 240;
 const MAX_BOT_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_STATUS_NOTE_INPUT_BYTES: usize = 8 * 1024;
-const STATUS_NOTE_MAX_TOKENS: u32 = 128;
 const STATUS_NOTE_EXCERPT_MARKER: &str = "\n[...omitted...]\n";
 const RESTART_INTERRUPTED_NOTE: &str = "interrupted by kernel restart";
 const BOT_STATUS_NOTE_SYSTEM_PROMPT: &str =
@@ -1401,7 +1400,6 @@ impl BotPool {
             BOT_STATUS_NOTE_SYSTEM_PROMPT,
             excerpt,
         )
-        .with_max_tokens(STATUS_NOTE_MAX_TOKENS)
         .with_temperature(0.0);
 
         match self.infer.generate_text(req, close_cancel).await {

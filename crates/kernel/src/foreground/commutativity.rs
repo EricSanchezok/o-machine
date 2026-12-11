@@ -31,24 +31,22 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 use crate::text::{collapse_whitespace, excerpt_head_tail, truncate_utf8};
 
 /// Default wall-clock budget for a single Tier-2 semantic arbiter call before fail-closed fallback.
-pub const DEFAULT_ARBITER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_ARBITER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum intervening committed Foreground turns evaluated by Tier 2 before Tier 1 conservatively
 /// forces a rebase (`ValidationVerdict::Conflict`).
 pub const MAX_VALIDATION_COMMITS: usize = 16;
 
-const MAX_FOOTPRINT_INPUTS: usize = 6;
-const MAX_INPUT_PREVIEW_BYTES: usize = 512;
-const MAX_FOOTPRINT_STAGED: usize = 16;
-const MAX_STAGED_ARGS_BYTES: usize = 320;
-const MAX_FOOTPRINT_EXECUTED_ACTIONS: usize = 8;
-const MAX_EXECUTED_ACTION_ARGS_BYTES: usize = 200;
-const MAX_REPLY_PREVIEW_BYTES: usize = 512;
-const MAX_PROMPT_RESOURCES: usize = 32;
-const MAX_TRACE_REASON_BYTES: usize = 200;
+const MAX_FOOTPRINT_INPUTS: usize = 12;
+const MAX_INPUT_PREVIEW_BYTES: usize = 2048;
+const MAX_FOOTPRINT_STAGED: usize = 32;
+const MAX_STAGED_ARGS_BYTES: usize = 1024;
+const MAX_FOOTPRINT_EXECUTED_ACTIONS: usize = 16;
+const MAX_EXECUTED_ACTION_ARGS_BYTES: usize = 512;
+const MAX_REPLY_PREVIEW_BYTES: usize = 2048;
+const MAX_PROMPT_RESOURCES: usize = 64;
+const MAX_TRACE_REASON_BYTES: usize = 512;
 const EXCERPT_MARKER: &str = " ... ";
-const ARRIVAL_MAX_TOKENS: u32 = 200;
-const VALIDATION_MAX_TOKENS: u32 = 160;
 
 const ARRIVAL_ARBITER_SYSTEM_PROMPT: &str =
     include_str!("../../prompts/foreground_arbiter_arrival_system.md").trim_ascii();
@@ -62,7 +60,7 @@ pub struct StagedActionDigest {
     pub call_id: String,
     /// Encoded capability name (`send`, `talk`, `<group>__<tool>`, etc.).
     pub tool: String,
-    /// Whitespace-collapsed, head/tail UTF-8-bounded JSON argument preview (`<= 320` bytes).
+    /// Whitespace-collapsed, head/tail UTF-8-bounded JSON argument preview (`<= 1024` bytes).
     pub args_preview: String,
 }
 
@@ -72,17 +70,17 @@ pub struct StagedActionDigest {
 /// while keeping scoped `reads` and `writes` lossless for exact Tier-1 intersection checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrajectoryFootprint {
-    /// Recent user input previews (newest up to 6 entries, each `<= 512` UTF-8 bytes).
+    /// Recent user input previews (newest up to 12 entries, each `<= 2048` UTF-8 bytes).
     pub inputs: Vec<String>,
     /// Lossless deduplicated sorted scoped read resource keys (`R^res`).
     pub reads: Vec<String>,
     /// Lossless deduplicated sorted scoped write resource keys (`W^res`).
     pub writes: Vec<String>,
-    /// Recent executed non-`B_u` capability action summaries (newest up to 8 entries).
+    /// Recent executed non-`B_u` capability action summaries (newest up to 16 entries).
     pub executed_actions: Vec<String>,
-    /// Pending `Deferrable` staged actions currently buffered in `B_u` (up to 16 entries).
+    /// Pending `Deferrable` staged actions currently buffered in `B_u` (up to 32 entries).
     pub staged_actions: Vec<StagedActionDigest>,
-    /// Latest non-empty assistant reply preview (`<= 512` UTF-8 bytes, omitting reasoning).
+    /// Latest non-empty assistant reply preview (`<= 2048` UTF-8 bytes, omitting reasoning).
     pub latest_reply: Option<String>,
 }
 
@@ -458,7 +456,6 @@ impl CommutativityArbiter {
                 model,
                 ARRIVAL_ARBITER_SYSTEM_PROMPT,
                 user_prompt,
-                ARRIVAL_MAX_TOKENS,
                 cancel,
             )
             .await
@@ -568,7 +565,6 @@ impl CommutativityArbiter {
                 model,
                 VALIDATION_ARBITER_SYSTEM_PROMPT,
                 user_prompt,
-                VALIDATION_MAX_TOKENS,
                 cancel,
             )
             .await
@@ -638,16 +634,17 @@ impl CommutativityArbiter {
         model: &str,
         system_prompt: &str,
         user_prompt: String,
-        max_tokens: u32,
         cancel: &CancelToken,
     ) -> std::result::Result<String, Tier2Failure> {
         if cancel.is_cancelled() {
             return Err(Tier2Failure::Cancelled);
         }
         let call_cancel = cancel.child();
+        // Leave `max_tokens` unset (`None`) so providers apply each model's full native output
+        // ceiling instead of truncating reasoning-by-default models mid-JSON or triggering HTTP 400
+        // on smaller models; non-reasoning models still stop naturally at `}`.
         let mut req = GenerateRequest::prompt(caller, model, system_prompt, user_prompt)
-            .with_temperature(0.0)
-            .with_max_tokens(max_tokens);
+            .with_temperature(0.0);
         if self
             .oracle
             .model(model)

@@ -53,7 +53,7 @@ fn trajectory_footprint_omits_reasoning_and_tool_outputs_bounds_text_and_keeps_l
 -> TestResult {
     let long_cjk = format!(
         "开头约束：{}结尾约束：绝对不要直接发送",
-        "中文长输入内容".repeat(40)
+        "中文长输入内容".repeat(140)
     );
     let mut traj = SpeculativeTrajectory::new(
         1,
@@ -111,7 +111,7 @@ fn trajectory_footprint_omits_reasoning_and_tool_outputs_bounds_text_and_keeps_l
     traj.stage_action(StagedAction {
         call_id: "c2".to_owned(),
         name: "talk".to_owned(),
-        args: json!({"to": "bot_1", "body": format!("HEAD_{}_TAIL", "a".repeat(400))}),
+        args: json!({"to": "bot_1", "body": format!("HEAD_{}_TAIL", "a".repeat(1200))}),
         access: ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:bot:bot_1".to_owned()],
@@ -124,7 +124,7 @@ fn trajectory_footprint_omits_reasoning_and_tool_outputs_bounds_text_and_keeps_l
 
     let fp = TrajectoryFootprint::from_trajectory(&traj);
     assert_eq!(fp.inputs.len(), 2);
-    assert!(fp.inputs[0].len() <= 512);
+    assert!(fp.inputs[0].len() <= 2048);
     assert!(fp.inputs[0].contains("开头约束"));
     assert!(fp.inputs[0].contains("绝对不要直接发送"));
     assert_eq!(fp.reads.len(), 40, "Tier-1 reads must remain lossless");
@@ -133,7 +133,7 @@ fn trajectory_footprint_omits_reasoning_and_tool_outputs_bounds_text_and_keeps_l
     assert!(fp.executed_actions[0].starts_with("query_bots("));
     assert_eq!(fp.staged_actions.len(), 1);
     assert_eq!(fp.staged_actions[0].call_id, "c2");
-    assert!(fp.staged_actions[0].args_preview.len() <= 320);
+    assert!(fp.staged_actions[0].args_preview.len() <= 1024);
     assert!(fp.staged_actions[0].args_preview.contains("HEAD_"));
     assert!(fp.staged_actions[0].args_preview.contains("_TAIL"));
     assert_eq!(fp.latest_reply.as_deref(), Some("准备给老板发周报"));

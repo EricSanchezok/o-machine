@@ -417,5 +417,9 @@ async fn arbiter_gates_reasoning_effort_off_strictly_on_supports_reasoning() -> 
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].reasoning_effort, Some(ReasoningEffort::Off));
     assert_eq!(reqs[1].reasoning_effort, None);
+    assert_eq!(
+        reqs[0].max_tokens, None,
+        "arbiter must leave max_tokens unset so providers apply native output limits without mid-JSON truncation"
+    );
     Ok(())
 }

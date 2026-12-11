@@ -24,6 +24,7 @@ use tokio::sync::Notify;
 pub(crate) struct RecordedInfer {
     pub(crate) model: String,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) max_tokens: Option<u32>,
     pub(crate) is_generate: bool,
     pub(crate) system: Vec<Part>,
     pub(crate) items: Vec<EventKind>,
@@ -324,6 +325,7 @@ impl Oracle for ScriptedOracle {
             .push(RecordedInfer {
                 model: req.model.to_owned(),
                 reasoning_effort: req.reasoning_effort,
+                max_tokens: req.max_tokens,
                 is_generate,
                 system: req.context.system.clone(),
                 items: req.context.items.clone(),
