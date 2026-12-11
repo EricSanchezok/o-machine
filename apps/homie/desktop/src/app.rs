@@ -98,6 +98,7 @@ pub struct HomieAppState {
     runtime: HomieRuntime,
     drag_state: Arc<DesktopDragState>,
     panel_open: Arc<AtomicBool>,
+    panel_frontmost: Arc<AtomicBool>,
     pet_overlay: Arc<Mutex<PetOverlayController>>,
     oauth_loopback: Arc<OAuthLoopbackRegistry>,
 }
@@ -116,6 +117,7 @@ impl HomieAppState {
             runtime,
             drag_state: Arc::new(DesktopDragState::default()),
             panel_open: Arc::new(AtomicBool::new(false)),
+            panel_frontmost: Arc::new(AtomicBool::new(false)),
             pet_overlay: Arc::new(Mutex::new(PetOverlayController::default())),
             oauth_loopback: Arc::new(OAuthLoopbackRegistry::default()),
         }
@@ -162,6 +164,20 @@ impl HomieAppState {
     #[inline]
     pub fn record_panel_open(&self, open: bool) -> bool {
         self.panel_open.swap(open, Ordering::AcqRel) != open
+    }
+
+    /// Records whether Box 2 (`panel`) is currently active/frontmost relative to external OS apps
+    /// (transitions to `pet`/`pet-tray` within Homie keep this `true`; switching to another app
+    /// or minimizing/hiding resets it to `false`).
+    #[inline]
+    pub fn set_panel_frontmost(&self, frontmost: bool) {
+        self.panel_frontmost.store(frontmost, Ordering::Release);
+    }
+
+    /// Returns whether Box 2 (`panel`) is currently considered frontmost relative to external apps.
+    #[inline]
+    pub fn is_panel_frontmost(&self) -> bool {
+        self.panel_frontmost.load(Ordering::Acquire)
     }
 
     /// Subscribes to [`HomieRuntime::subscribe`] and spawns the single event-bridge task that
