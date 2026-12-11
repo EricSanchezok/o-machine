@@ -4,12 +4,19 @@
 
 //! Singleton Foreground mind projection, compaction, static prompt composition, and turn driver.
 
+mod commutativity;
 mod compactor;
 mod context;
 mod driver;
 mod prompt;
 mod trajectory;
 
+pub use commutativity::{
+    ArrivalVerdict, CommutativityArbiter, DEFAULT_ARBITER_TIMEOUT, MAX_VALIDATION_COMMITS,
+    ParsedArrivalResponse, ParsedValidationResponse, StagedActionDigest, Tier1ValidationVerdict,
+    TrajectoryFootprint, ValidationVerdict, check_tier1_validation, parse_arrival_response,
+    parse_validation_response,
+};
 pub use compactor::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 pub use context::ForegroundHistorySnapshot;
 pub use trajectory::{CommitBatch, SpeculativeTrajectory, TrajectoryEntry};
