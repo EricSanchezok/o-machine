@@ -334,8 +334,13 @@ async fn verify_unbound_other_node_and_missing_bot_routing(
         .call_raw(exec_cap, json!({ "cmd": "pwd" }))
         .await?;
     assert!(
-        other_err && other_msg.starts_with("[not_found]") && other_msg.contains("other-mac"),
-        "misrouted workspace.node must fail closed with [not_found], got ({other_err}, {other_msg})"
+        other_err
+            && other_msg.starts_with("[not_found]")
+            && other_msg.contains("other-mac")
+            && other_msg.contains("do not retry on this node")
+            && other_msg.contains("offline")
+            && other_msg.contains("`groups`"),
+        "misrouted workspace.node must fail closed with actionable [not_found], got ({other_err}, {other_msg})"
     );
     assert!(
         oracle

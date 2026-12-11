@@ -1308,6 +1308,14 @@ fn assert_foreground_before_infer_xml(manager: &WorkspaceManager) -> TestResult 
     assert!(fg_xml.contains("Older &amp; &lt;Project&gt;"));
     assert!(fg_xml.contains("spawn") && fg_xml.contains("patch_bot"));
     assert!(fg_xml.contains(LABEL_WORKSPACE_NODE) && fg_xml.contains(LABEL_WORKSPACE_ID));
+    assert!(
+        fg_xml.contains("and groups [\"ext_workspace_ws\"]"),
+        "Foreground workspace_context must reference exact spawn/patch_bot `groups` field: {fg_xml}"
+    );
+    assert!(
+        !fg_xml.contains("and capabilities ["),
+        "Foreground workspace_context must not advertise stale `capabilities` parameter name: {fg_xml}"
+    );
 
     let pos_default = fg_xml.find("- default").ok_or("missing default")?;
     let pos_new = fg_xml.find("- proj-new").ok_or("missing proj-new")?;
