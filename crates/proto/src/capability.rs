@@ -257,6 +257,35 @@ impl CapabilityEffect {
             Self::Deferrable { writes, .. } | Self::Immediate { writes, .. } => writes,
         }
     }
+
+    /// Returns the canonical `snake_case` wire/UI label (`"read_only"`, `"deferrable"`, or `"immediate"`).
+    #[inline]
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::ReadOnly { .. } => "read_only",
+            Self::Deferrable { .. } => "deferrable",
+            Self::Immediate { .. } => "immediate",
+        }
+    }
+
+    /// Validates every declared `reads` and `writes` resource pattern via
+    /// [`is_valid_resource_pattern`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((field, invalid_pattern))` naming the first invalid pattern in `"reads"` or
+    /// `"writes"`.
+    pub fn validate_patterns(&self) -> std::result::Result<(), (&'static str, &str)> {
+        for (field, patterns) in [("reads", self.reads()), ("writes", self.writes())] {
+            for pattern in patterns {
+                if !is_valid_resource_pattern(pattern) {
+                    return Err((field, pattern));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Declarative specification of a single callable tool inside a [`CapabilityGroup`].

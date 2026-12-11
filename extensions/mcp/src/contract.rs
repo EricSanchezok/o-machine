@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use proto::capability::{
-    AgentExposure, KERNEL_GROUP_NAME, MAX_GROUP_NAME_LEN, is_valid_group_name,
+    AgentExposure, CapabilityEffect, KERNEL_GROUP_NAME, MAX_GROUP_NAME_LEN, is_valid_group_name,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -254,6 +254,12 @@ pub struct McpServerSpec {
     /// Optional hard per-tool-call timeout ceiling in seconds (in addition to sliding `Heartbeat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_timeout_secs: Option<u64>,
+    /// Optional per-tool [`CapabilityEffect`] overrides keyed by raw upstream MCP tool name.
+    ///
+    /// Overrides take precedence over MCP `annotations.readOnlyHint` auto-mapping and the
+    /// fail-closed [`CapabilityEffect::Immediate`] default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_effects: BTreeMap<String, CapabilityEffect>,
 }
 
 /// Write-only secret payload accepted by `mcp.put` and `mcp.patch` and stored strictly in the
@@ -377,6 +383,10 @@ pub struct McpToolSummary {
     /// Diagnostic explanation when `mounted == false` (e.g. `"denied by deny_tools"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_reason: Option<String>,
+    /// Effective [`CapabilityEffect`] resolved from explicit `tool_effects` override, upstream
+    /// MCP `annotations.readOnlyHint`, or the fail-closed `Immediate` default.
+    #[serde(default)]
+    pub effect: CapabilityEffect,
 }
 
 /// Bounded upstream MCP `notifications/message` log entry captured for remote diagnostics.
@@ -745,6 +755,15 @@ pub struct McpServerPatchRequest {
     /// Optional hard tool-call timeout override (`null` clears back to global default / sliding heartbeat).
     #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
     pub request_timeout_secs: PatchValue<u64>,
+    /// Optional per-tool [`CapabilityEffect`] override upserts keyed by raw upstream MCP tool name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_effects: BTreeMap<String, CapabilityEffect>,
+    /// Raw upstream MCP tool names whose explicit `tool_effects` overrides should be removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_tool_effects: Vec<String>,
+    /// When `true`, clears all explicit `tool_effects` overrides before applying any upserts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_tool_effects: bool,
     /// Optional targeted secret upserts/removals applied atomically in host `SecretStore`.
     #[serde(default, skip_serializing_if = "McpSecretUpdate::is_empty")]
     pub secrets: McpSecretUpdate,
@@ -766,6 +785,9 @@ impl McpServerPatchRequest {
             && self.deny_skills.is_none()
             && self.pin_policy.is_none()
             && self.request_timeout_secs.is_unchanged()
+            && self.tool_effects.is_empty()
+            && self.unset_tool_effects.is_empty()
+            && !self.clear_tool_effects
             && self.secrets.is_empty()
     }
 }
@@ -786,6 +808,9 @@ impl fmt::Debug for McpServerPatchRequest {
             .field("deny_skills", &self.deny_skills)
             .field("pin_policy", &self.pin_policy)
             .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("tool_effects", &self.tool_effects)
+            .field("unset_tool_effects", &self.unset_tool_effects)
+            .field("clear_tool_effects", &self.clear_tool_effects)
             .field("secrets", &self.secrets)
             .finish()
     }
@@ -940,6 +965,7 @@ pub fn validate_server_spec(spec: &McpServerSpec) -> Result<()> {
             "request_timeout_secs must be within 1..={MAX_REQUEST_TIMEOUT_SECS}"
         )));
     }
+    validate_tool_effects(&spec.tool_effects)?;
 
     match &spec.transport {
         McpTransportSpec::Stdio { command, env, .. } => {
@@ -1034,6 +1060,21 @@ pub fn apply_server_patch(
     patch
         .request_timeout_secs
         .apply_to(&mut next.request_timeout_secs);
+    if patch.clear_tool_effects {
+        next.tool_effects.clear();
+    }
+    for tool_name in &patch.unset_tool_effects {
+        let trimmed = tool_name.trim();
+        if trimmed.is_empty() {
+            return Err(McpError::InvalidArgument(
+                "unset_tool_effects entries must not be empty".to_owned(),
+            ));
+        }
+        next.tool_effects.remove(trimmed);
+    }
+    for (tool_name, effect) in &patch.tool_effects {
+        next.tool_effects.insert(tool_name.clone(), effect.clone());
+    }
 
     if let Some(tp) = &patch.transport {
         apply_transport_patch(&mut next.transport, tp)?;
@@ -1041,6 +1082,23 @@ pub fn apply_server_patch(
 
     validate_server_spec(&next)?;
     Ok(next)
+}
+
+fn validate_tool_effects(tool_effects: &BTreeMap<String, CapabilityEffect>) -> Result<()> {
+    for (raw_name, effect) in tool_effects {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed != raw_name || raw_name.len() > 128 {
+            return Err(McpError::InvalidArgument(format!(
+                "invalid tool_effects key '{raw_name}' (must be 1..=128 trimmed characters)"
+            )));
+        }
+        if let Err((field, pattern)) = effect.validate_patterns() {
+            return Err(McpError::InvalidArgument(format!(
+                "tool_effects['{raw_name}'] has invalid effect.{field} resource pattern '{pattern}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn apply_transport_patch(target: &mut McpTransportSpec, patch: &McpTransportPatch) -> Result<()> {
@@ -1438,6 +1496,7 @@ fn parse_standard_mcp_server_entry(raw_name: &str, item: &Value) -> Result<McpIm
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     validate_server_spec(&spec)?;
     validate_secret_update(&secrets)?;

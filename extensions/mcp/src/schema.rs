@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
-use proto::capability::MAX_CAPABILITY_NAME_LEN;
+use proto::capability::{CapabilityEffect, MAX_CAPABILITY_NAME_LEN};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
+
+use crate::contract::McpServerSpec;
 
 const MAX_SCHEMA_DEPTH: usize = 12;
 
@@ -45,6 +47,29 @@ pub struct ToolManifestEntry {
     pub description: String,
     /// Normalized cross-provider JSON Schema.
     pub params_schema: Value,
+    /// Upstream MCP `annotations.readOnlyHint` value (pinned against silent rug-pull flips).
+    pub read_only_hint: Option<bool>,
+}
+
+/// Resolves the effective [`CapabilityEffect`] for one upstream MCP tool using deterministic
+/// fail-closed precedence:
+///
+/// 1. Explicit per-tool override in [`McpServerSpec::tool_effects`] (wins over upstream hints).
+/// 2. Upstream MCP `annotations.readOnlyHint == Some(true)` → [`CapabilityEffect::ReadOnly`].
+/// 3. Fail-closed default → [`CapabilityEffect::Immediate`].
+#[must_use]
+pub fn resolve_mcp_tool_effect(
+    spec: &McpServerSpec,
+    raw_name: &str,
+    read_only_hint: Option<bool>,
+) -> CapabilityEffect {
+    if let Some(overridden) = spec.tool_effects.get(raw_name) {
+        return overridden.clone();
+    }
+    if read_only_hint == Some(true) {
+        return CapabilityEffect::read_only(Vec::new());
+    }
+    CapabilityEffect::default()
 }
 
 /// Canonical descriptor of one SEP-2640 skill used to compute a stable anti-rug-pull manifest hash.
@@ -172,6 +197,12 @@ pub fn compute_manifest_sha256(
         if let Ok(encoded) = serde_json::to_vec(&canonical) {
             hasher.update(&encoded);
         }
+        hasher.update(b"\x1f");
+        match entry.read_only_hint {
+            Some(true) => hasher.update(b"ro=true"),
+            Some(false) => hasher.update(b"ro=false"),
+            None => hasher.update(b"ro=none"),
+        }
         hasher.update(b"\n");
     }
     if !skills.is_empty() {
@@ -223,22 +254,36 @@ fn hash_skill_manifest_entries(hasher: &mut Sha256, skills: &[SkillManifestEntry
 }
 
 /// Computes a deterministic SHA-256 hex digest covering everything registered in a
-/// `CapabilityGroup` (`exposure`, `claim`, `instructions`, and normalized tool specs) so
-/// unchanged `tools/list_changed` refreshes can skip `CapabilityRegistry::register_group`.
+/// `CapabilityGroup` (`exposure`, `claim`, `instructions`, local `tool_effects`, and normalized
+/// tool manifest) so unchanged `tools/list_changed` refreshes skip `CapabilityRegistry::register_group`
+/// while local operator `tool_effects` edits trigger immediate re-registration without false pin drift.
 #[must_use]
 pub fn compute_group_snapshot_sha256(
     exposure_tag: &str,
     claim: Option<&str>,
     instructions: Option<&str>,
+    tool_effects: &BTreeMap<String, CapabilityEffect>,
     manifest_sha256: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"o-machine-mcp-group-v1\n");
+    hasher.update(b"o-machine-mcp-group-v2\n");
     hasher.update(exposure_tag.as_bytes());
     hasher.update(b"\x1f");
     hasher.update(claim.unwrap_or("").as_bytes());
     hasher.update(b"\x1f");
     hasher.update(instructions.unwrap_or("").as_bytes());
+    hasher.update(b"\x1f");
+    for (raw_name, effect) in tool_effects {
+        hasher.update(b"\x1d");
+        hasher.update(raw_name.as_bytes());
+        hasher.update(b"=");
+        if let Ok(val) = serde_json::to_value(effect) {
+            let canonical = canonicalize_json(&val);
+            if let Ok(encoded) = serde_json::to_vec(&canonical) {
+                hasher.update(&encoded);
+            }
+        }
+    }
     hasher.update(b"\x1f");
     hasher.update(manifest_sha256.as_bytes());
     encode_hex(&hasher.finalize())

@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use proto::actor::Actor;
 use proto::capability::{
-    AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_SEND,
-    KERNEL_CAPABILITY_TALK, encode_remote_capability_name, namespace_remote_group,
+    AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+    KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_TALK, encode_remote_capability_name,
+    namespace_remote_group,
 };
 use proto::event::{Priority, Source};
 use proto::hook::{
@@ -211,7 +212,10 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
-                        effect: proto::capability::CapabilityEffect::default(),
+                        effect: CapabilityEffect::deferrable(
+                            Vec::new(),
+                            vec!["job:{key}".to_owned()],
+                        ),
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_LIST.to_owned(),
@@ -230,7 +234,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
-                        effect: proto::capability::CapabilityEffect::default(),
+                        effect: CapabilityEffect::read_only(vec!["job:*".to_owned()]),
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_UPDATE.to_owned(),
@@ -259,7 +263,10 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
-                        effect: proto::capability::CapabilityEffect::default(),
+                        effect: CapabilityEffect::deferrable(
+                            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+                            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+                        ),
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_CANCEL.to_owned(),
@@ -275,7 +282,10 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
-                        effect: proto::capability::CapabilityEffect::default(),
+                        effect: CapabilityEffect::deferrable(
+                            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+                            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+                        ),
                     },
                 ],
             },
@@ -332,7 +342,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
-                        effect: proto::capability::CapabilityEffect::default(),
+                        effect: CapabilityEffect::read_only(vec!["job:*".to_owned()]),
                     },
                     CapabilitySpec {
                         name: TOOL_WAKE_CANCEL.to_owned(),

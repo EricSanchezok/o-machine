@@ -334,3 +334,97 @@ fn assert_all_schema_properties_described(schema: &serde_json::Value, path: &str
     }
     Ok(())
 }
+
+#[test]
+fn scheduler_capability_effects_are_valid_and_semantically_honest() -> TestResult {
+    use om_ext_scheduler::{
+        SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SchedulerManager, TOOL_JOBS_CANCEL,
+        TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_LIST,
+    };
+    use proto::capability::{CapabilityEffect, resolve_effect_resources, resource_sets_overlap};
+    use serde_json::json;
+
+    let groups = SchedulerManager::capability_groups();
+    for group in &groups {
+        for entry in &group.entries {
+            assert_eq!(
+                entry.effect.validate_patterns(),
+                Ok(()),
+                "invalid effect pattern on scheduler tool '{}::{}'",
+                group.name,
+                entry.name
+            );
+        }
+    }
+
+    let jobs = groups
+        .iter()
+        .find(|g| g.name == SCHEDULER_JOBS_GROUP)
+        .ok_or("missing jobs group")?;
+    let job_effect = |name: &str| {
+        jobs.entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| &e.effect)
+            .ok_or_else(|| format!("missing jobs tool {name}"))
+    };
+
+    assert_eq!(
+        job_effect(TOOL_JOBS_LIST)?,
+        &CapabilityEffect::read_only(vec!["job:*".to_owned()])
+    );
+    assert_eq!(
+        job_effect(TOOL_JOBS_CREATE)?,
+        &CapabilityEffect::deferrable(Vec::new(), vec!["job:{key}".to_owned()])
+    );
+    assert_eq!(
+        job_effect(TOOL_JOBS_UPDATE)?,
+        &CapabilityEffect::deferrable(
+            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+        )
+    );
+    assert_eq!(
+        job_effect(TOOL_JOBS_CANCEL)?,
+        &CapabilityEffect::deferrable(
+            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
+        )
+    );
+
+    // Distinct keyed creates commute; updating by job_id (omitting key) widens to job:* fail-closed.
+    let c1 = resolve_effect_resources(
+        job_effect(TOOL_JOBS_CREATE)?.writes(),
+        &json!({ "key": "a" }),
+    );
+    let c2 = resolve_effect_resources(
+        job_effect(TOOL_JOBS_CREATE)?.writes(),
+        &json!({ "key": "b" }),
+    );
+    let u_by_id = resolve_effect_resources(
+        job_effect(TOOL_JOBS_UPDATE)?.writes(),
+        &json!({ "job_id": "job_123" }),
+    );
+    assert!(!resource_sets_overlap(&c1, &c2));
+    assert!(resource_sets_overlap(&c1, &u_by_id));
+
+    let wake = groups
+        .iter()
+        .find(|g| g.name == SCHEDULER_WAKE_GROUP)
+        .ok_or("missing wake group")?;
+    for entry in &wake.entries {
+        if entry.name == TOOL_WAKE_LIST {
+            assert_eq!(
+                entry.effect,
+                CapabilityEffect::read_only(vec!["job:*".to_owned()])
+            );
+        } else {
+            assert!(
+                entry.effect.is_immediate(),
+                "Bot wake mutation '{}' must stay Immediate",
+                entry.name
+            );
+        }
+    }
+    Ok(())
+}

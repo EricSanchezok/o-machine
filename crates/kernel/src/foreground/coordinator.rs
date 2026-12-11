@@ -557,6 +557,18 @@ impl CoordinatorCore {
     }
 }
 
+enum ArrivalAction {
+    SpawnFresh,
+    Defer,
+    BargeInLeased(Arc<ActiveTrajectory>),
+    CoalesceSingle(Arc<ActiveTrajectory>, BTreeSet<String>),
+    MergeMultiple {
+        merged_turn_id: u64,
+        superseded: Vec<Arc<ActiveTrajectory>>,
+        merged_envelopes: Vec<TrackedEnvelope>,
+    },
+}
+
 /// Concurrent Foreground trajectory coordinator replacing serial single-turn execution.
 pub(crate) struct TrajectoryCoordinator {
     core: Arc<CoordinatorCore>,
@@ -859,84 +871,7 @@ impl TrajectoryCoordinator {
         tasks: &mut JoinSet<WorkerExit>,
         deferred: &mut DeferredQueue,
     ) {
-        enum ArrivalAction {
-            SpawnFresh,
-            Defer,
-            BargeInLeased(Arc<ActiveTrajectory>),
-            CoalesceSingle(Arc<ActiveTrajectory>, BTreeSet<String>),
-            MergeMultiple {
-                merged_turn_id: u64,
-                superseded: Vec<Arc<ActiveTrajectory>>,
-                merged_envelopes: Vec<TrackedEnvelope>,
-            },
-        }
-
-        let action = {
-            let mut state = self
-                .core
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-            // Re-validate conflicting IDs against still-active unleased trajectories (TOCTOU-safe).
-            let live_conflicts: Vec<(Arc<ActiveTrajectory>, BTreeSet<String>)> = conflicts
-                .into_iter()
-                .filter_map(|(id, revoked)| {
-                    if state.lease_holder == Some(id) {
-                        return None;
-                    }
-                    state
-                        .active
-                        .get(&id)
-                        .cloned()
-                        .map(|handle| (handle, revoked))
-                })
-                .collect();
-
-            let mut live_iter = live_conflicts.into_iter();
-            match live_iter.len() {
-                0 => {
-                    if tracked.envelope.priority == Priority::Urgent
-                        && let Some(leased_id) = state.lease_holder
-                        && let Some(leased) = state.active.get(&leased_id).cloned()
-                    {
-                        ArrivalAction::BargeInLeased(leased)
-                    } else if state.active.len() < max_conc {
-                        ArrivalAction::SpawnFresh
-                    } else {
-                        ArrivalAction::Defer
-                    }
-                }
-                1 => {
-                    if let Some((handle, revoked)) = live_iter.next() {
-                        ArrivalAction::CoalesceSingle(handle, revoked)
-                    } else {
-                        ArrivalAction::SpawnFresh
-                    }
-                }
-                _ => {
-                    let merged_turn_id = self.core.next_turn_id();
-                    let mut superseded = Vec::with_capacity(live_iter.len());
-                    let mut merged_envelopes = Vec::new();
-                    for (handle, _) in live_iter {
-                        state.active.remove(&handle.turn_id);
-                        merged_envelopes.extend(handle.mark_coalesced_into(merged_turn_id));
-                        superseded.push(handle);
-                    }
-                    merged_envelopes.push(tracked.clone());
-                    merged_envelopes.sort_by_key(|item| item.arrival_seq);
-                    self.core
-                        .metrics
-                        .set_foreground_busy(!state.active.is_empty());
-                    ArrivalAction::MergeMultiple {
-                        merged_turn_id,
-                        superseded,
-                        merged_envelopes,
-                    }
-                }
-            }
-        };
-
+        let action = self.select_arrival_action(&tracked, conflicts, max_conc);
         match action {
             ArrivalAction::SpawnFresh => {
                 let turn_id = self.core.next_turn_id();
@@ -949,8 +884,12 @@ impl TrajectoryCoordinator {
             ArrivalAction::CoalesceSingle(handle, revoked) => {
                 // Algorithm 1 Line 7: preempt superseded step even for non-Urgent revisions.
                 if !self.deliver_direct_into_active(&handle, tracked.clone(), revoked, true) {
-                    let turn_id = self.core.next_turn_id();
-                    self.spawn_trajectory(turn_id, vec![tracked], false, tasks);
+                    if self.core.active_count() < max_conc {
+                        let turn_id = self.core.next_turn_id();
+                        self.spawn_trajectory(turn_id, vec![tracked], false, tasks);
+                    } else {
+                        deferred.push(tracked);
+                    }
                 }
             }
             ArrivalAction::MergeMultiple {
@@ -962,6 +901,77 @@ impl TrajectoryCoordinator {
                     old.turn_abort.cancel();
                 }
                 self.spawn_trajectory(merged_turn_id, merged_envelopes, false, tasks);
+            }
+        }
+    }
+
+    fn select_arrival_action(
+        &self,
+        tracked: &TrackedEnvelope,
+        conflicts: Vec<(u64, BTreeSet<String>)>,
+        max_conc: usize,
+    ) -> ArrivalAction {
+        let mut state = self
+            .core
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Re-validate conflicting IDs against still-active unleased trajectories (TOCTOU-safe).
+        let live_conflicts: Vec<(Arc<ActiveTrajectory>, BTreeSet<String>)> = conflicts
+            .into_iter()
+            .filter_map(|(id, revoked)| {
+                if state.lease_holder == Some(id) {
+                    return None;
+                }
+                state
+                    .active
+                    .get(&id)
+                    .cloned()
+                    .map(|handle| (handle, revoked))
+            })
+            .collect();
+
+        let mut live_iter = live_conflicts.into_iter();
+        match live_iter.len() {
+            0 => {
+                if tracked.envelope.priority == Priority::Urgent
+                    && let Some(leased_id) = state.lease_holder
+                    && let Some(leased) = state.active.get(&leased_id).cloned()
+                {
+                    ArrivalAction::BargeInLeased(leased)
+                } else if state.active.len() < max_conc {
+                    ArrivalAction::SpawnFresh
+                } else {
+                    ArrivalAction::Defer
+                }
+            }
+            1 => {
+                if let Some((handle, revoked)) = live_iter.next() {
+                    ArrivalAction::CoalesceSingle(handle, revoked)
+                } else {
+                    ArrivalAction::SpawnFresh
+                }
+            }
+            _ => {
+                let merged_turn_id = self.core.next_turn_id();
+                let mut superseded = Vec::with_capacity(live_iter.len());
+                let mut merged_envelopes = Vec::new();
+                for (handle, _) in live_iter {
+                    state.active.remove(&handle.turn_id);
+                    merged_envelopes.extend(handle.mark_coalesced_into(merged_turn_id));
+                    superseded.push(handle);
+                }
+                merged_envelopes.push(tracked.clone());
+                merged_envelopes.sort_by_key(|item| item.arrival_seq);
+                self.core
+                    .metrics
+                    .set_foreground_busy(!state.active.is_empty());
+                ArrivalAction::MergeMultiple {
+                    merged_turn_id,
+                    superseded,
+                    merged_envelopes,
+                }
             }
         }
     }

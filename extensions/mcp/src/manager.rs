@@ -1140,6 +1140,9 @@ fn patch_action_schema() -> Value {
             "deny_skills": { "type": "array", "items": { "type": "string" } },
             "pin_policy": { "type": "string", "enum": ["warn", "strict", "off"] },
             "request_timeout_secs": { "type": ["integer", "null"], "minimum": 1, "maximum": 86400 },
+            "tool_effects": { "type": "object", "description": "Per-tool CapabilityEffect override upserts keyed by raw MCP tool name" },
+            "unset_tool_effects": { "type": "array", "items": { "type": "string" } },
+            "clear_tool_effects": { "type": "boolean" },
             "secrets": { "type": "object" }
         },
         "additionalProperties": false

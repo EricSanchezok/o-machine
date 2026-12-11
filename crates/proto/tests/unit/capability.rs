@@ -518,3 +518,28 @@ fn resource_pattern_validation_resolution_scoping_and_overlap() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn capability_effect_kind_name_and_validate_patterns() {
+    let ro = CapabilityEffect::read_only(vec!["bank:{bank}".to_owned()]);
+    assert_eq!(ro.kind_name(), "read_only");
+    assert_eq!(ro.validate_patterns(), Ok(()));
+
+    let def = CapabilityEffect::deferrable(
+        vec!["job:{job_id}".to_owned()],
+        vec!["job:{key}".to_owned()],
+    );
+    assert_eq!(def.kind_name(), "deferrable");
+    assert_eq!(def.validate_patterns(), Ok(()));
+
+    let imm = CapabilityEffect::default();
+    assert_eq!(imm.kind_name(), "immediate");
+    assert_eq!(imm.validate_patterns(), Ok(()));
+
+    let bad_read = CapabilityEffect::read_only(vec!["bad*mid".to_owned()]);
+    assert_eq!(bad_read.validate_patterns(), Err(("reads", "bad*mid")));
+
+    let bad_write =
+        CapabilityEffect::deferrable(vec!["job:*".to_owned()], vec!["job:{}".to_owned()]);
+    assert_eq!(bad_write.validate_patterns(), Err(("writes", "job:{}")));
+}

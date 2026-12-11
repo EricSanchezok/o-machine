@@ -17,7 +17,8 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
+    AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+    encode_remote_capability_name,
 };
 use proto::event::{Event, EventKind, EventStream, Part, Source};
 use proto::hook::{
@@ -316,7 +317,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::read_only(vec!["bank:{bank}".to_owned()]),
                 },
                 CapabilitySpec {
                     name: TOOL_DRILL_DOWN.to_owned(),
@@ -333,7 +334,10 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::read_only(vec![
+                        "memory:{memory_id}".to_owned(),
+                        "episode:{episode_id}".to_owned(),
+                    ]),
                 },
                 CapabilitySpec {
                     name: TOOL_REMEMBER.to_owned(),
@@ -354,7 +358,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::deferrable(Vec::new(), vec!["bank:{bank}".to_owned()]),
                 },
                 CapabilitySpec {
                     name: TOOL_FORGET.to_owned(),
@@ -372,7 +376,10 @@ impl MemoryManager {
                     exposure: Some(AgentExposure::Foreground),
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::deferrable(
+                        vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+                        vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+                    ),
                 },
             ],
         }]

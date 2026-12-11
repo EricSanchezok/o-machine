@@ -260,3 +260,65 @@ fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn memory_capability_effects_are_valid_and_fail_closed() -> TestResult {
+    use om_ext_memory::{MemoryManager, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER};
+    use proto::capability::{CapabilityEffect, resolve_effect_resources, resource_sets_overlap};
+    use serde_json::json;
+
+    let groups = MemoryManager::capability_groups();
+    assert_eq!(groups.len(), 1);
+    let entries = &groups[0].entries;
+    for entry in entries {
+        assert_eq!(
+            entry.effect.validate_patterns(),
+            Ok(()),
+            "invalid effect pattern on memory tool '{}'",
+            entry.name
+        );
+    }
+
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| &e.effect)
+            .ok_or_else(|| format!("missing tool {name}"))
+    };
+
+    assert_eq!(
+        find(TOOL_RECALL)?,
+        &CapabilityEffect::read_only(vec!["bank:{bank}".to_owned()])
+    );
+    assert_eq!(
+        find(TOOL_DRILL_DOWN)?,
+        &CapabilityEffect::read_only(vec![
+            "memory:{memory_id}".to_owned(),
+            "episode:{episode_id}".to_owned(),
+        ])
+    );
+    assert_eq!(
+        find(TOOL_REMEMBER)?,
+        &CapabilityEffect::deferrable(Vec::new(), vec!["bank:{bank}".to_owned()])
+    );
+    assert_eq!(
+        find(TOOL_FORGET)?,
+        &CapabilityEffect::deferrable(
+            vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+            vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+        )
+    );
+
+    // Disjoint explicit banks commute; omitted bank widens fail-closed to `bank:*`.
+    let w_prefs = resolve_effect_resources(
+        find(TOOL_REMEMBER)?.writes(),
+        &json!({ "bank": "self/prefs" }),
+    );
+    let r_work =
+        resolve_effect_resources(find(TOOL_RECALL)?.reads(), &json!({ "bank": "work/api" }));
+    let r_any = resolve_effect_resources(find(TOOL_RECALL)?.reads(), &json!({ "query": "pref" }));
+    assert!(!resource_sets_overlap(&w_prefs, &r_work));
+    assert!(resource_sets_overlap(&w_prefs, &r_any));
+    Ok(())
+}

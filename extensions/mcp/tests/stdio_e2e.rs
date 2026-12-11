@@ -341,6 +341,7 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: Some(15),
+        tool_effects: BTreeMap::new(),
     };
     let mut secrets = McpSecretUpdate::default();
     secrets.secret_env = Some(BTreeMap::from([(

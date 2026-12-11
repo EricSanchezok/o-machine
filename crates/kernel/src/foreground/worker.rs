@@ -86,6 +86,7 @@ pub(crate) async fn run_trajectory_worker(
     let mut held_lease: Option<LeaseGuard> = None;
     let mut next_leased = start_leased;
     let mut retry_count: u32 = 0;
+    let mut announced_envelopes: usize = 0;
 
     loop {
         if next_leased && held_lease.is_none() {
@@ -97,7 +98,10 @@ pub(crate) async fn run_trajectory_worker(
                 Err(KernelError::Cancelled) => {
                     return finish_cancelled_before_run(&core, &handle);
                 }
-                Err(err) => return finish_error(&core, &handle, &[], err).await,
+                Err(err) => {
+                    let ch_ids = collect_envelope_channel_ids(&handle.current_envelopes());
+                    return finish_error(&core, &handle, &ch_ids, err).await;
+                }
             }
         } else if !next_leased
             && let Err(KernelError::Cancelled) = core
@@ -108,15 +112,23 @@ pub(crate) async fn run_trajectory_worker(
         }
 
         let cfg = core.live_config.snapshot();
-        let (mut host, mut ctx, surface) =
-            match prepare_attempt(&core, &handle, &cfg, held_lease.take(), retry_count).await {
-                Ok(ready) => ready,
-                Err(KernelError::Cancelled) => return finish_cancelled_before_run(&core, &handle),
-                Err(err) => {
-                    let ch_ids = collect_envelope_channel_ids(&handle.current_envelopes());
-                    return finish_error(&core, &handle, &ch_ids, err).await;
-                }
-            };
+        let (mut host, mut ctx, surface) = match prepare_attempt(
+            &core,
+            &handle,
+            &cfg,
+            held_lease.take(),
+            retry_count,
+            announced_envelopes,
+        )
+        .await
+        {
+            Ok(ready) => ready,
+            Err(KernelError::Cancelled) => return finish_cancelled_before_run(&core, &handle),
+            Err(err) => {
+                let ch_ids = collect_envelope_channel_ids(&handle.current_envelopes());
+                return finish_error(&core, &handle, &ch_ids, err).await;
+            }
+        };
 
         let deps = TurnDeps {
             model: &cfg.default_model,
@@ -169,6 +181,7 @@ pub(crate) async fn run_trajectory_worker(
                     retry_count = next_retry;
                     next_leased = keep_lease.is_some();
                     held_lease = keep_lease;
+                    announced_envelopes = host.announced_envelopes;
                     break;
                 }
             }
@@ -182,6 +195,7 @@ async fn prepare_attempt(
     cfg: &Arc<LiveConfigSnapshot>,
     held_lease: Option<LeaseGuard>,
     retry_count: u32,
+    previously_announced: usize,
 ) -> Result<(ForegroundTurnHost, Context, TurnSurface)> {
     let model_spec = core
         .oracle
@@ -190,7 +204,14 @@ async fn prepare_attempt(
     let snapshot = capture_foreground_snapshot(core.events.as_ref(), &core.compactor).await?;
     let base_version = snapshot.version;
     let initial_envelopes = handle.snapshot_for_attempt();
-    let triggers = envelopes_to_triggers(&initial_envelopes);
+    let announced_envelopes = initial_envelopes.len();
+    let new_triggers = if retry_count == 0 {
+        envelopes_to_triggers(&initial_envelopes)
+    } else if initial_envelopes.len() > previously_announced {
+        envelopes_to_triggers(&initial_envelopes[previously_announced..])
+    } else {
+        Vec::new()
+    };
 
     let trajectory = SpeculativeTrajectory::new(
         handle.turn_id,
@@ -204,7 +225,7 @@ async fn prepare_attempt(
         core.data_plane.broadcast_stream(
             handle.turn_id,
             &StreamFrame::TrajectoryBound {
-                triggers,
+                triggers: new_triggers,
                 base_version,
             },
         );
@@ -216,6 +237,15 @@ async fn prepare_attempt(
                 retry: retry_count,
             },
         );
+        if !new_triggers.is_empty() {
+            core.data_plane.broadcast_stream(
+                handle.turn_id,
+                &StreamFrame::TrajectoryBound {
+                    triggers: new_triggers,
+                    base_version,
+                },
+            );
+        }
     }
 
     let surface =
@@ -257,6 +287,7 @@ async fn prepare_attempt(
         max_context_tokens: model_spec.max_context_tokens,
         last_used_tokens: 0,
         media_pruned_through_id: next_media_watermark,
+        announced_envelopes,
         trajectory,
         held_lease,
     };
@@ -732,6 +763,7 @@ struct ForegroundTurnHost {
     max_context_tokens: usize,
     last_used_tokens: u64,
     media_pruned_through_id: u64,
+    announced_envelopes: usize,
     trajectory: SpeculativeTrajectory,
     held_lease: Option<LeaseGuard>,
 }
@@ -929,6 +961,7 @@ impl TurnHost for ForegroundTurnHost {
         envelopes: Vec<Envelope>,
     ) -> Result<()> {
         let triggers = envelopes_to_triggers(&envelopes);
+        self.announced_envelopes = self.announced_envelopes.saturating_add(envelopes.len());
         let revoked_ids = self.handle.take_pending_revocations();
         if revoked_ids.is_empty() {
             let items = self.trajectory.record_envelopes(envelopes);

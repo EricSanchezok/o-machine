@@ -49,7 +49,8 @@ use crate::host_port::GatewayMcpHostPort;
 use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
 use crate::schema::{
     ToolManifestEntry, compute_group_snapshot_sha256, compute_manifest_sha256,
-    compute_skills_snapshot_sha256, normalize_mcp_input_schema, sanitize_mcp_tool_name,
+    compute_skills_snapshot_sha256, normalize_mcp_input_schema, resolve_mcp_tool_effect,
+    sanitize_mcp_tool_name,
 };
 use crate::skills::{
     VerifiedSkillBlobCache, materialize_server_skills, plan_server_skills, summaries_blocked_by_pin,
@@ -1195,6 +1196,7 @@ impl ServerActor {
             &exposure_tag,
             effective_claim.as_deref(),
             effective_instructions.as_deref(),
+            &self.spec.tool_effects,
             manifest_sha,
         );
         if self.last_group_hash.as_deref() == Some(group_hash.as_str()) {
@@ -1615,6 +1617,8 @@ fn build_tool_bundle(
         };
         let params_schema = normalize_mcp_input_schema(&tool.input_schema);
         let encoded_name = encode_remote_capability_name(source_id, &spec.name, &cap_name);
+        let read_only_hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+        let effect = resolve_mcp_tool_effect(spec, &raw_name, read_only_hint);
 
         let cap_spec = CapabilitySpec {
             name: cap_name.clone(),
@@ -1623,13 +1627,14 @@ fn build_tool_bundle(
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: proto::capability::InterruptPolicy::Cancel,
-            effect: proto::capability::CapabilityEffect::default(),
+            effect: effect.clone(),
         };
         manifest_entries.push(ToolManifestEntry {
             raw_name: raw_name.clone(),
             capability_name: cap_name.clone(),
             description: description.clone(),
             params_schema: params_schema.clone(),
+            read_only_hint,
         });
         summaries.push(McpToolSummary {
             raw_name: raw_name.clone(),
@@ -1639,6 +1644,7 @@ fn build_tool_bundle(
             input_schema: Some(params_schema),
             mounted: true,
             filter_reason: None,
+            effect,
         });
         specs.push((raw_name, cap_spec));
     }
@@ -1655,6 +1661,8 @@ fn build_tool_bundle(
             .unwrap_or("MCP tool")
             .to_owned();
         let params_schema = normalize_mcp_input_schema(&tool.input_schema);
+        let read_only_hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+        let effect = resolve_mcp_tool_effect(spec, &raw_name, read_only_hint);
         summaries.push(McpToolSummary {
             raw_name,
             capability_name: String::new(),
@@ -1663,6 +1671,7 @@ fn build_tool_bundle(
             input_schema: Some(params_schema),
             mounted: false,
             filter_reason: Some(reason.to_owned()),
+            effect,
         });
     }
 

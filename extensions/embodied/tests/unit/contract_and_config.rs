@@ -632,6 +632,37 @@ fn base_capability_group_links_cleanly_and_avoids_jargon_or_cli_commands() -> Te
     Ok(())
 }
 
+#[test]
+fn embodied_base_capability_effects_distinguish_pure_reads_from_physical_controls() {
+    use om_ext_embodied::{EmbodiedManager, TOOL_LIST_BODIES, TOOL_OBSERVE};
+    use proto::capability::CapabilityEffect;
+
+    let group = EmbodiedManager::base_capability_group();
+    for entry in &group.entries {
+        assert_eq!(
+            entry.effect.validate_patterns(),
+            Ok(()),
+            "invalid effect pattern on embodied tool '{}'",
+            entry.name
+        );
+        match entry.name.as_str() {
+            TOOL_LIST_BODIES => assert_eq!(
+                entry.effect,
+                CapabilityEffect::read_only(vec!["body:*".to_owned()])
+            ),
+            TOOL_OBSERVE => assert_eq!(
+                entry.effect,
+                CapabilityEffect::read_only(vec!["body:{body_id}".to_owned()])
+            ),
+            _ => assert!(
+                entry.effect.is_immediate(),
+                "embodied physical control tool '{}' must remain Immediate",
+                entry.name
+            ),
+        }
+    }
+}
+
 fn sample_handshake(body_id: &str) -> BodyHandshake {
     BodyHandshake {
         protocol_version: BODY_PROTOCOL_VERSION.to_owned(),

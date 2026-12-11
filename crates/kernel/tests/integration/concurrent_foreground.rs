@@ -1262,3 +1262,225 @@ async fn concurrency_cap_admits_high_priority_ahead_of_low() -> TestResult {
     assert_eq!(order, vec!["high".to_owned(), "low".to_owned()]);
     Ok(())
 }
+
+struct HoldCapability {
+    spec: CapabilitySpec,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl HoldCapability {
+    fn new(entered: Arc<Notify>, release: Arc<Notify>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                name: "hold".to_owned(),
+                description: "Hold exclusive lease until released".to_owned(),
+                params_schema: json!({ "type": "object", "additionalProperties": false }),
+                exposure: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::immediate(Vec::new(), vec!["hold:lock".to_owned()]),
+            },
+            entered,
+            release,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for HoldCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<CapabilityOutput> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(CapabilityOutput::text("held"))
+    }
+}
+
+struct RebaseCoalesceGates {
+    reader_paused: Notify,
+    reader_release: Notify,
+    holder_infer_paused: Notify,
+    holder_infer_release: Notify,
+    val_paused: Notify,
+    val_release: Notify,
+    coalesced_checked: Notify,
+    reader_attempt: AtomicUsize,
+}
+
+impl RebaseCoalesceGates {
+    fn new() -> Self {
+        Self {
+            reader_paused: Notify::new(),
+            reader_release: Notify::new(),
+            holder_infer_paused: Notify::new(),
+            holder_infer_release: Notify::new(),
+            val_paused: Notify::new(),
+            val_release: Notify::new(),
+            coalesced_checked: Notify::new(),
+            reader_attempt: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn build_rebase_coalesce_oracle(gates: Arc<RebaseCoalesceGates>) -> Arc<dyn Oracle> {
+    Arc::new(CallbackOracle::new(move |model, _is_gen, ctx, _cancel| {
+        let g = Arc::clone(&gates);
+        async move {
+            if model == "arbiter" {
+                let prompt = join_user_items(&ctx);
+                if prompt.contains("recently_completed_updates") {
+                    if prompt.contains("reader first draft") {
+                        g.val_paused.notify_one();
+                        g.val_release.notified().await;
+                        return Ok(outcome_text(
+                            &model,
+                            r#"{"conflict_probability": 0.95, "reason": "stale vs writer-first"}"#,
+                        ));
+                    }
+                    return Ok(arbiter_commute(&model));
+                }
+                if prompt.contains("rebase-followup") {
+                    g.coalesced_checked.notify_one();
+                    return Ok(outcome_text(
+                        &model,
+                        r#"{"conflict_probability": 0.95, "revoked_call_ids": [], "reason": "followup"}"#,
+                    ));
+                }
+                return Ok(arbiter_commute(&model));
+            }
+            if latest_user_contains(&ctx, "writer-first") {
+                return Ok(outcome_text(&model, "writer-first done"));
+            }
+            if latest_user_contains(&ctx, "lease-holder") {
+                if !has_tool_result(&ctx, "h1") {
+                    g.holder_infer_paused.notify_one();
+                    g.holder_infer_release.notified().await;
+                    return Ok(outcome_ok(&model, call_turn("h1", "gate__hold", json!({}))));
+                }
+                return Ok(outcome_text(&model, "holder committed"));
+            }
+            if g.reader_attempt.fetch_add(1, Ordering::AcqRel) == 0 {
+                g.reader_paused.notify_one();
+                g.reader_release.notified().await;
+                return Ok(outcome_text(&model, "reader first draft"));
+            }
+            Ok(outcome_text(&model, "reader rebased with followup"))
+        }
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebased() -> TestResult {
+    let gates = Arc::new(RebaseCoalesceGates::new());
+    let hold_entered = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+
+    let h = ConcurrentHarness::new(
+        KernelConfig::default(),
+        build_rebase_coalesce_oracle(Arc::clone(&gates)),
+    );
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "gate".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![Arc::new(HoldCapability::new(
+            Arc::clone(&hold_entered),
+            Arc::clone(&hold_release),
+        ))],
+    )?;
+
+    let (session, mut rx) = h.connect("cli:rebase", "tok-r")?;
+    let runner = Arc::clone(&h.kernel);
+    let run_task = tokio::spawn(async move { runner.run().await });
+
+    // Start `reader` and `lease-holder` concurrently at v=0 before any lease is held.
+    h.send(&session, "r1", "reader-orig", Priority::High)
+        .await?;
+    gates.reader_paused.notified().await;
+    h.send(&session, "h1", "lease-holder", Priority::High)
+        .await?;
+    gates.holder_infer_paused.notified().await;
+
+    // Commit `writer-first` to advance history to v=1 so `reader` hits Tier-2 validation.
+    h.send(&session, "w1", "writer-first", Priority::High)
+        .await?;
+    h.wait_for_version(1).await?;
+
+    // Let `reader` enter Tier-2 validation holding lease `L`, then queue `holder` onto `L`.
+    gates.reader_release.notify_one();
+    gates.val_paused.notified().await;
+    gates.holder_infer_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Fail `reader` validation -> `reader` drops lease `L` and blocks for retry 1 while `holder` takes `L`.
+    gates.val_release.notify_one();
+    hold_entered.notified().await;
+
+    // Coalesce `rebase-followup` into unleased `reader` while it waits before `prepare_attempt(retry=1)`.
+    h.send(&session, "f2", "rebase-followup", Priority::High)
+        .await?;
+    gates.coalesced_checked.notified().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Release `holder` -> commits v=2 -> `reader` rebases onto v=2 and commits v=3 with `followup`.
+    hold_release.notify_one();
+    h.wait_for_version(3).await?;
+
+    h.kernel.shutdown();
+    run_task.await??;
+
+    let frames = drain_channel(&mut rx);
+    let ack_for = |key: &str| {
+        frames.iter().find_map(|f| match f {
+            DataServerFrame::Ack {
+                idempotency_key,
+                event_id,
+            } if idempotency_key == key => Some(*event_id),
+            _ => None,
+        })
+    };
+    let reader_ack = ack_for("r1").ok_or("missing Ack for r1")?;
+    let followup_ack = ack_for("f2").ok_or("missing Ack for f2")?;
+
+    let mut reader_turn_id: Option<u64> = None;
+    let mut saw_rebased = false;
+    let mut followup_bound_turn: Option<u64> = None;
+    for frame in frames {
+        if let DataServerFrame::Stream { turn_id, frame } = frame {
+            match frame {
+                StreamFrame::TrajectoryBound { triggers, .. } => {
+                    if triggers
+                        .iter()
+                        .any(|t| t.channel_event_id == Some(reader_ack))
+                    {
+                        reader_turn_id = Some(turn_id);
+                    }
+                    if triggers
+                        .iter()
+                        .any(|t| t.channel_event_id == Some(followup_ack))
+                    {
+                        followup_bound_turn = Some(turn_id);
+                    }
+                }
+                StreamFrame::TrajectoryRebased { retry, .. } if Some(turn_id) == reader_turn_id => {
+                    assert_eq!(retry, 1);
+                    saw_rebased = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_rebased, "reader must emit TrajectoryRebased on retry 1");
+    assert_eq!(
+        followup_bound_turn, reader_turn_id,
+        "coalesced arrival absorbed during rebase window must emit TrajectoryBound on the rebased turn"
+    );
+    Ok(())
+}

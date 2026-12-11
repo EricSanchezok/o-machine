@@ -39,8 +39,8 @@ pub enum SlashCommand {
     Surface,
     /// `/think [on|off]` — toggles or explicitly sets live reasoning/monologue telemetry display.
     Think(Option<bool>),
-    /// `/cancel` — sends `DataClientFrame::Cancel` (`AbortTurn`).
-    Cancel,
+    /// `/cancel [turn_id]` — cancels this channel's active turn or a specific Foreground `turn_id`.
+    Cancel(Option<u64>),
     /// `/help` — prints concise in-session command guide.
     Help,
     /// `/exit` or `/quit` — disconnects cleanly and exits chat.
@@ -87,7 +87,22 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
             "off" | "false" | "0" => Some(SlashCommand::Think(Some(false))),
             _ => Some(SlashCommand::Unknown(trimmed.to_owned())),
         },
-        "/cancel" => Some(SlashCommand::Cancel),
+        "/cancel" => {
+            if rest.is_empty() {
+                Some(SlashCommand::Cancel(None))
+            } else {
+                let parsed = rest
+                    .strip_prefix('#')
+                    .unwrap_or(rest)
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&id| id >= 1);
+                match parsed {
+                    Some(turn_id) => Some(SlashCommand::Cancel(Some(turn_id))),
+                    None => Some(SlashCommand::Unknown(trimmed.to_owned())),
+                }
+            }
+        }
         "/help" | "/?" => Some(SlashCommand::Help),
         "/exit" | "/quit" | "/q" => Some(SlashCommand::Exit),
         _ => Some(SlashCommand::Unknown(cmd.to_owned())),
@@ -109,7 +124,7 @@ Commands:
   /compact [focus]       Compact Foreground context
   /surface               Show active Foreground surface
   /think [on|off]        Toggle live thinking stream
-  /cancel                Cancel active turn (or Ctrl+C)
+  /cancel [turn_id]      Cancel active turn (or #turn_id)
   /help                  Show this help
   /exit                  Disconnect and leave chat"
 }

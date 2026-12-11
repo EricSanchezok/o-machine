@@ -18,7 +18,7 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::cli::attach::upload_attachment;
 use crate::cli::chat::next_idempotency_key;
-use crate::cli::chat::stream::{StreamRenderer, write_stream_outputs};
+use crate::cli::chat::stream::{StreamRenderer, TrajectoryTracker, write_stream_outputs};
 use crate::cli::ui::{format_parts_text, print_json};
 use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
@@ -222,67 +222,57 @@ async fn collect_ask_turn(
     mode: ColorMode,
 ) -> Result<(u64, Vec<Event>, Option<String>)> {
     let mut renderer = StreamRenderer::new(mode, show_thinking_stderr);
-    let mut ack_event_id: Option<u64> = None;
-    let mut replies: Vec<Event> = Vec::new();
-    let mut stream_err: Option<String> = None;
-    let mut completed_turn = false;
+    let mut tracker = TrajectoryTracker::new();
+    tracker.track_submission(idempotency_key);
+    let mut candidate_replies: Vec<Event> = Vec::new();
 
     while let Some(frame_res) = conn.recv().await {
         let frame = frame_res?;
+        let was_tracked_stream = matches!(
+            &frame,
+            DataServerFrame::Stream { turn_id, .. } if tracker.is_tracked_turn(*turn_id)
+        );
+        tracker.observe(&frame);
+
         match &frame {
-            DataServerFrame::Ack {
-                idempotency_key: key,
-                event_id,
-            } if key == idempotency_key => {
-                ack_event_id = Some(*event_id);
-            }
-            DataServerFrame::Event { event }
-                if matches!(event.kind, EventKind::Assistant(_)) && ack_event_id.is_some() =>
-            {
-                replies.push(event.clone());
+            DataServerFrame::Event { event } if matches!(event.kind, EventKind::Assistant(_)) => {
+                candidate_replies.push(event.clone());
             }
             DataServerFrame::Stream {
                 turn_id,
                 frame: StreamFrame::Error { code, message, .. },
-            } => {
-                stream_err = Some(format!("{code}: {message}"));
+            } if *turn_id == 0 || was_tracked_stream || tracker.is_tracked_turn(*turn_id) => {
                 if show_thinking_stderr {
                     eprintln!("{}", error_badge(&format!("{code}: {message}"), mode));
                 }
-                if *turn_id == 0 && ack_event_id.is_none() {
-                    break;
-                }
-                continue;
             }
-            DataServerFrame::Stream {
-                frame: StreamFrame::End { .. },
-                ..
-            } => {
-                if show_thinking_stderr {
-                    let out = renderer.handle_frame(frame);
-                    write_stream_outputs(&mut std::io::stderr().lock(), &out);
-                }
-                if ack_event_id.is_some() {
-                    completed_turn = true;
-                    break;
-                }
-                continue;
+            DataServerFrame::Stream { turn_id, .. }
+                if show_thinking_stderr
+                    && (was_tracked_stream || tracker.is_tracked_turn(*turn_id)) =>
+            {
+                let out = renderer.handle_frame(frame);
+                write_stream_outputs(&mut std::io::stderr().lock(), &out);
             }
             _ => {}
         }
 
-        if show_thinking_stderr && matches!(frame, DataServerFrame::Stream { .. }) {
-            let out = renderer.handle_frame(frame);
-            write_stream_outputs(&mut std::io::stderr().lock(), &out);
+        if tracker.is_settled() {
+            break;
         }
     }
 
-    if stream_err.is_none() && !completed_turn {
+    let stream_err = tracker.error().map(str::to_owned);
+    if stream_err.is_none() && !tracker.is_settled() {
         return Err(CliError::Gateway(sdk::GatewayError::WebSocket(
             "data plane connection closed before turn completed".to_owned(),
         )));
     }
-    Ok((ack_event_id.unwrap_or(0), replies, stream_err))
+    let ack_event_id = tracker.ack_event_id().unwrap_or(0);
+    let replies = candidate_replies
+        .into_iter()
+        .filter(|ev| ack_event_id > 0 && ev.id > ack_event_id)
+        .collect();
+    Ok((ack_event_id, replies, stream_err))
 }
 
 fn join_reply_text(replies: &[Event]) -> String {

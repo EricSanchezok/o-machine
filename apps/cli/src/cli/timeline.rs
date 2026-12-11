@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Timeline context, manual compaction, static surface, and channel ledger commands:
-//! `om timeline { context | compact | surface | channels }`.
+//! Timeline context, manual compaction, static surface, channel ledger, and cancel commands:
+//! `om timeline { context | compact | surface | channels | cancel }`.
 
 use clap::{Args, Subcommand};
+use host::theme::success_badge;
+use proto::SourceId;
 use sdk::TimelineCompactRequest;
 use serde_json::json;
 
@@ -13,7 +15,8 @@ use crate::cli::ui::{
     print_channels_table, print_json, print_timeline_compact_card, print_timeline_context_card,
     print_timeline_surface_card,
 };
-use crate::error::Result;
+use crate::env::detect_color_mode;
+use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
 /// Subcommands under `om timeline`.
@@ -27,6 +30,8 @@ pub enum TimelineCommand {
     Surface(TimelineSurfaceArgs),
     /// List merged persisted and online external Channel ledgers (`timeline.channels`).
     Channels(TimelineChannelsArgs),
+    /// Cancel active Foreground trajectory/turn(s), optionally scoped by source or `turn_id` (`timeline.cancel`).
+    Cancel(TimelineCancelArgs),
 }
 
 /// CLI arguments for `om timeline context`.
@@ -71,6 +76,17 @@ pub struct TimelineChannelsArgs {
     /// Maximum number of channel ledgers to return (`1..=500`).
     #[arg(long, default_value_t = 100)]
     pub limit: usize,
+}
+
+/// CLI arguments for `om timeline cancel`.
+#[derive(Debug, Args)]
+pub struct TimelineCancelArgs {
+    /// Optional triggering channel/extension `SourceId` to scope cancellation.
+    #[arg(long)]
+    pub source_id: Option<String>,
+    /// Optional specific active Foreground `turn_id` (`>= 1`) to cancel.
+    #[arg(long)]
+    pub turn_id: Option<u64>,
 }
 
 /// Executes a `timeline` subcommand.
@@ -124,6 +140,45 @@ pub async fn run_timeline(
                 print_json(&json!({ "channels": channels }))?;
             } else {
                 print_channels_table(&channels);
+            }
+        }
+        TimelineCommand::Cancel(args) => {
+            if args.turn_id == Some(0) {
+                return Err(CliError::InvalidArgument(
+                    "--turn-id must be >= 1".to_owned(),
+                ));
+            }
+            let source_id = args
+                .source_id
+                .as_deref()
+                .map(|raw| {
+                    SourceId::new(raw.trim()).map_err(|err| {
+                        CliError::InvalidArgument(format!("invalid --source-id '{raw}': {err}"))
+                    })
+                })
+                .transpose()?;
+            let cancelled_source = target
+                .client
+                .timeline()
+                .cancel(source_id.as_ref(), args.turn_id)
+                .await?;
+            if json_out {
+                print_json(&json!({
+                    "cancelled": true,
+                    "source_id": cancelled_source,
+                    "turn_id": args.turn_id,
+                }))?;
+            } else {
+                let mode = detect_color_mode();
+                let detail = match args.turn_id {
+                    Some(tid) => format!(
+                        "Requested cancellation of Foreground turn #{tid} (source: {cancelled_source})."
+                    ),
+                    None => format!(
+                        "Requested cancellation of active Foreground turn(s) (source: {cancelled_source})."
+                    ),
+                };
+                println!("{}", success_badge(&detail, mode));
             }
         }
     }

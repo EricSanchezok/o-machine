@@ -373,6 +373,7 @@ fn append_tools_section(
             vec![
                 t.raw_name.clone(),
                 status_cell,
+                t.effect.kind_name().to_owned(),
                 summarize_tool_params(t),
                 truncate_single_line(&t.description, 52),
             ]
@@ -400,11 +401,12 @@ fn append_tools_section(
         &[
             "Raw MCP Tool",
             "Capability / Filter",
+            "Effect",
             "Params",
             "Description",
         ],
         &tool_rows,
-        &[0, 1, 2],
+        &[0, 1, 2, 3],
         mode,
         max_width,
     ));
@@ -518,6 +520,15 @@ fn build_mcp_detail_rows(detail: &McpServerDetail, mode: ColorMode) -> Vec<(&'st
     ];
     if let Some(secs) = detail.spec.request_timeout_secs {
         rows.push(("Request Timeout", format!("{secs}s")));
+    }
+    if !detail.spec.tool_effects.is_empty() {
+        let preview: Vec<String> = detail
+            .spec
+            .tool_effects
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.kind_name()))
+            .collect();
+        rows.push(("Tool Effects", preview.join(", ")));
     }
     if let Some(since) = s.connected_since_ms {
         rows.push(("Connected Since", format!("{since} ms")));

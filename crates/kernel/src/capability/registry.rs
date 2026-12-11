@@ -12,8 +12,7 @@ use async_trait::async_trait;
 use proto::capability::{
     AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
     decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
-    is_valid_resource_pattern, link_capability_template, link_schema_descriptions,
-    namespace_remote_group, resolve_lock_keys,
+    link_capability_template, link_schema_descriptions, namespace_remote_group, resolve_lock_keys,
 };
 use proto::policy::BotPolicy;
 use proto::{Actor, BotId, CapabilityOutput, SourceId, Value};
@@ -873,18 +872,11 @@ fn resolve_entry_exposure(
 }
 
 fn validate_capability_effect(group_name: &str, spec: &CapabilitySpec) -> Result<()> {
-    for (field, patterns) in [
-        ("reads", spec.effect.reads()),
-        ("writes", spec.effect.writes()),
-    ] {
-        for pattern in patterns {
-            if !is_valid_resource_pattern(pattern) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "capability '{}' in group '{}' has invalid effect.{field} resource pattern '{pattern}'",
-                    spec.name, group_name
-                )));
-            }
-        }
+    if let Err((field, pattern)) = spec.effect.validate_patterns() {
+        return Err(KernelError::InvalidArgument(format!(
+            "capability '{}' in group '{}' has invalid effect.{field} resource pattern '{pattern}'",
+            spec.name, group_name
+        )));
     }
     Ok(())
 }

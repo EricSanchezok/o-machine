@@ -12,6 +12,7 @@ Every string that enters an LLM context window — system protocols, `StaticSlot
 - [ADR 0019](../../../docs/decisions/0019-semantic-capability-error-architecture.md): semantic capability error diagnostics and schema validation.
 - [ADR 0022](../../../docs/decisions/0022-dynamic-capability-linking-and-surface-driven-prompts.md): link-time capability symbol resolution and `TurnSurface`-driven prompt assembly.
 - [ADR 0023](../../../docs/decisions/0023-agent-native-tool-surface-and-output-projections.md): per-entry capability exposure narrowing, hybrid tool output projections, and ISO/RFC 3339 time inputs.
+- [ADR 0030](../../../docs/decisions/0030-concurrent-foreground-trajectory-execution.md): algebraic `CapabilityEffect` (`ReadOnly` / `Deferrable` / `Immediate` fail-closed default) and scoped `{field}` resource footprints for concurrent Foreground trajectories.
 - [proto::capability](../../../crates/proto/src/capability.rs) & [proto::time](../../../crates/proto/src/time.rs): single-source linking, exposure, and UTC time helpers.
 - [repo-review](../repo-review/SKILL.md): blocking review gate #9 enforces this skill on every model-facing diff.
 
@@ -57,7 +58,7 @@ Design parameters so the model gets the call right on the first attempt without 
 
 - Accept and return human-readable UTC/ISO-8601/RFC 3339 strings via `proto::time` (`format_utc_rfc3339`, `format_utc_rfc3339_with_weekday`, `parse_utc_date_or_rfc3339_ms`) — never ask the LLM to compute 13-digit Unix epoch milliseconds or interpret raw `now_ms`.
 - Every schema parameter (including nested object properties inside `items`) MUST carry a concise `description`.
-- Tool descriptions MUST clarify **when to use**, **when not to use**, **async/blocking semantics**, **mutating vs read-only effects**, **irreversibility** (e.g., permanent `close`), and **selector/ID constraints** (e.g., CSS `selector` vs ARIA `ref`, exact target string format).
+- Tool descriptions MUST clarify **when to use**, **when not to use**, **async/blocking semantics**, **mutating vs read-only effects**, **irreversibility** (e.g., permanent `close`), and **selector/ID constraints** (e.g., CSS `selector` vs ARIA `ref`, exact target string format), and `CapabilitySpec.effect` MUST truthfully declare `ReadOnly`, `Deferrable` (with valid `{field}` resource patterns), or fail-closed `Immediate`.
 
 ### 6. Preserve unified XML envelopes, authority hierarchy, and `Zone 0` KV-cache
 
@@ -93,7 +94,7 @@ Every error, degradation placeholder, or truncation notice must give the agent a
 Before finalizing any change touching prompts, hooks, capability specs, or tool outputs:
 
 1. Scan changed model-facing strings for internal jargon (`Zone`, `Timeline::`, `EventStore`, `Part::Blob`, `cap-std`, `oom_score_adj`, HTTP status codes, `{:?}`, `OMS`, operator config keys).
-2. Confirm every tool, enum variant, and field exposed in `params_schema` is genuinely callable by the receiving actor tier under the active config, and every parameter has a clear `description`.
+2. Confirm every tool, enum variant, and field exposed in `params_schema` is genuinely callable by the receiving actor tier under the active config, every parameter has a clear `description`, and `CapabilitySpec.effect` truthfully declares `ReadOnly`, `Deferrable` (passing `validate_patterns()`), or fail-closed `Immediate`.
 3. Confirm all tool references use `{{group}}`/`{{tool:<raw>}}`/`{{builtin:<name>}}`, `KERNEL_CAPABILITY_*`, or `encode_remote_capability_name` with zero unresolved tokens.
 4. Confirm long textual tool outputs avoid JSON string escaping and short receipts omit internal/oversized DTO fields while Control Plane RPCs stay lossless.
 5. Confirm all model-facing timestamps use ISO/RFC 3339 (no raw epoch milliseconds) and `Context.system` remains 100% static across turns.

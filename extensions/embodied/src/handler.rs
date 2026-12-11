@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::actor::Actor;
-use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{
+    AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+};
 use proto::control::{DoctorCheck, DoctorStatus};
 use proto::event::{Part, Source};
 use proto::hook::{
@@ -390,7 +392,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::read_only(vec!["body:*".to_owned()]),
                 },
                 CapabilitySpec {
                     name: TOOL_ATTACH.to_owned(),
@@ -476,7 +478,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::read_only(vec!["body:{body_id}".to_owned()]),
                 },
             ],
         }

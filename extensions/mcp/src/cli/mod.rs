@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::theme::{accent, muted, success_badge, warning_badge};
-use proto::capability::AgentExposure;
+use proto::capability::{AgentExposure, CapabilityEffect};
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 use serde_json::json;
@@ -216,6 +216,9 @@ pub struct McpAddArgs {
     /// Optional hard per-tool-call timeout ceiling in seconds.
     #[arg(long)]
     pub request_timeout_secs: Option<u64>,
+    /// Override per-tool `CapabilityEffect` (`RAW_TOOL=read_only|deferrable|immediate|<json>`; repeatable).
+    #[arg(long = "tool-effect", value_name = "TOOL=SPEC")]
+    pub tool_effects: Vec<String>,
     /// Optional pre-registered OAuth 2.1 `client_id`.
     #[arg(long)]
     pub oauth_client_id: Option<String>,
@@ -339,6 +342,19 @@ pub struct McpUpdateArgs {
     /// Clear explicit per-tool-call timeout ceiling back to global default / sliding heartbeat.
     #[arg(long, conflicts_with = "request_timeout_secs")]
     pub clear_request_timeout: bool,
+    /// Upsert per-tool `CapabilityEffect` override (`RAW_TOOL=read_only|deferrable|immediate|<json>`; repeatable).
+    #[arg(
+        long = "tool-effect",
+        value_name = "TOOL=SPEC",
+        conflicts_with = "clear_tool_effects"
+    )]
+    pub tool_effects: Vec<String>,
+    /// Remove explicit per-tool `CapabilityEffect` override for raw MCP tool name (repeatable).
+    #[arg(long = "unset-tool-effect", conflicts_with = "clear_tool_effects")]
+    pub unset_tool_effects: Vec<String>,
+    /// Clear all explicit per-tool `CapabilityEffect` overrides back to automatic detection.
+    #[arg(long, conflicts_with_all = ["tool_effects", "unset_tool_effects"])]
+    pub clear_tool_effects: bool,
     /// Set explicit Foreground `Zone 0B` claim override.
     #[arg(long, conflicts_with = "clear_claim")]
     pub claim: Option<String>,
@@ -946,6 +962,7 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
         }
     };
 
+    let tool_effects = parse_tool_effects_map(&args.tool_effects)?;
     let spec = McpServerSpec {
         name: args.name.clone(),
         enabled: !args.disabled,
@@ -960,6 +977,7 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
         deny_skills: args.deny_skills.clone(),
         pin_policy: args.pin_policy.into(),
         request_timeout_secs: args.request_timeout_secs,
+        tool_effects,
     };
     Ok((spec, secrets))
 }
@@ -1068,6 +1086,7 @@ pub fn build_patch_from_update(args: &McpUpdateArgs) -> Result<McpServerPatchReq
 
     let transport = build_transport_patch_from_update(args)?;
     let secrets = build_secrets_from_update(args)?;
+    let tool_effects = parse_tool_effects_map(&args.tool_effects)?;
 
     Ok(McpServerPatchRequest {
         name: args.name.clone(),
@@ -1098,8 +1117,58 @@ pub fn build_patch_from_update(args: &McpUpdateArgs) -> Result<McpServerPatchReq
             args.request_timeout_secs.as_ref(),
             args.clear_request_timeout,
         ),
+        tool_effects,
+        unset_tool_effects: args.unset_tool_effects.clone(),
+        clear_tool_effects: args.clear_tool_effects,
         secrets,
     })
+}
+
+/// Parses one `--tool-effect <TOOL>=<SPEC>` flag accepting either shorthand
+/// (`read_only` / `deferrable` / `immediate`) or a JSON [`CapabilityEffect`] object.
+///
+/// # Errors
+///
+/// Returns [`McpError::InvalidArgument`] when the flag omits `=`, has an invalid tool name,
+/// fails JSON parsing, or contains an invalid resource pattern.
+pub fn parse_tool_effect_arg(raw: &str) -> Result<(String, CapabilityEffect)> {
+    let Some((raw_tool, raw_spec)) = raw.split_once('=') else {
+        return Err(McpError::InvalidArgument(format!(
+            "invalid --tool-effect '{raw}' (expected TOOL=read_only|deferrable|immediate|<json>)"
+        )));
+    };
+    let tool_name = raw_tool.trim();
+    if tool_name.is_empty() || tool_name.len() > 128 {
+        return Err(McpError::InvalidArgument(format!(
+            "invalid --tool-effect tool name '{raw_tool}' (must be 1..=128 characters)"
+        )));
+    }
+    let spec_str = raw_spec.trim();
+    let effect = match spec_str {
+        "read_only" => CapabilityEffect::read_only(Vec::new()),
+        "deferrable" => CapabilityEffect::deferrable(Vec::new(), Vec::new()),
+        "immediate" => CapabilityEffect::default(),
+        _ => serde_json::from_str::<CapabilityEffect>(spec_str).map_err(|err| {
+            McpError::InvalidArgument(format!(
+                "invalid --tool-effect spec for '{tool_name}': {err} (expected read_only, deferrable, immediate, or CapabilityEffect JSON)"
+            ))
+        })?,
+    };
+    if let Err((field, pattern)) = effect.validate_patterns() {
+        return Err(McpError::InvalidArgument(format!(
+            "--tool-effect for '{tool_name}' has invalid effect.{field} resource pattern '{pattern}'"
+        )));
+    }
+    Ok((tool_name.to_owned(), effect))
+}
+
+fn parse_tool_effects_map(entries: &[String]) -> Result<BTreeMap<String, CapabilityEffect>> {
+    let mut map = BTreeMap::new();
+    for raw in entries {
+        let (name, effect) = parse_tool_effect_arg(raw)?;
+        map.insert(name, effect);
+    }
+    Ok(map)
 }
 
 fn build_transport_patch_from_update(args: &McpUpdateArgs) -> Result<Option<McpTransportPatch>> {

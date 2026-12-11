@@ -1526,3 +1526,196 @@ async fn verify_cli_hardening_slots_signal_file_and_idle_watch(
     .await??;
     Ok(())
 }
+
+struct ConcurrentAskOracle {
+    slow_started: Arc<tokio::sync::Notify>,
+    slow_release: Arc<tokio::sync::Notify>,
+    fast_done: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Oracle for ConcurrentAskOracle {
+    fn model(&self, id: &str) -> Option<ModelSpec> {
+        Some(ModelSpec::fallback(id))
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec::fallback("default")]
+    }
+
+    async fn infer(
+        &self,
+        req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        _cancel: &CancelToken,
+        _on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        if req.capabilities.is_empty() {
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: vec![Part::text(
+                        r#"{"conflict_probability": 0.01, "revoked_call_ids": [], "reason": "independent"}"#,
+                    )],
+                    reasoning: Vec::new(),
+                    calls: Vec::new(),
+                },
+                usage: fake_usage(req.model),
+                finish_reason: FinishReason::Stop,
+            });
+        }
+        let already_sent = req
+            .context
+            .items
+            .last()
+            .is_some_and(|item| matches!(item, EventKind::CapabilityResult { .. }));
+        if already_sent {
+            let (_, _, _, prompt_text) = extract_latest_user_info(&req.context.items);
+            if prompt_text.contains("fast-other") {
+                self.fast_done.notify_one();
+            }
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: Vec::new(),
+                    reasoning: Vec::new(),
+                    calls: Vec::new(),
+                },
+                usage: fake_usage(req.model),
+                finish_reason: FinishReason::Stop,
+            });
+        }
+
+        let (target_source, _, _, prompt_text) = extract_latest_user_info(&req.context.items);
+        if prompt_text.contains("ask-slow") {
+            self.slow_started.notify_one();
+            self.slow_release.notified().await;
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: Vec::new(),
+                    reasoning: Vec::new(),
+                    calls: vec![CapabilityCall::new(
+                        "call_slow",
+                        "send",
+                        json!({
+                            "target": target_source,
+                            "parts": [{ "type": "text", "text": "slow-answer" }],
+                        }),
+                    )],
+                },
+                usage: fake_usage(req.model),
+                finish_reason: FinishReason::ToolCalls,
+            });
+        }
+
+        Ok(InferOutcome {
+            turn: AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![CapabilityCall::new(
+                    "call_fast",
+                    "send",
+                    json!({
+                        "target": target_source,
+                        "parts": [{ "type": "text", "text": "fast-answer" }],
+                    }),
+                )],
+            },
+            usage: fake_usage(req.model),
+            finish_reason: FinishReason::ToolCalls,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ask_ignores_unrelated_concurrent_turn_end_and_timeline_cancel_cli_works() -> TestResult {
+    let server_dir = TempDir::new("ask-conc-srv")?;
+    let cli_dir = TempDir::new("ask-conc-cli")?;
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let slow_release = Arc::new(tokio::sync::Notify::new());
+    let fast_done = Arc::new(tokio::sync::Notify::new());
+
+    let mut cfg = DaemonConfig::default();
+    cfg.server.bind = "127.0.0.1:0".to_owned();
+    cfg.storage = o_machine_server::StorageSection::InMemory {};
+    cfg.oracle.discover_from_env = false;
+
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir.0.clone(),
+        config: cfg,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(ConcurrentAskOracle {
+            slow_started: Arc::clone(&slow_started),
+            slow_release: Arc::clone(&slow_release),
+            fast_done: Arc::clone(&fast_done),
+        })),
+    })
+    .await?;
+
+    let pair_uri = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
+        .uri
+        .clone();
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+        allow_insecure_http: false,
+    };
+    let _ = execute_pair_join(&target_opts, &pair_uri, Some("conc-test"), None, None).await?;
+    let target = ConnectionTarget::resolve(&target_opts)?;
+    let cli_dir_str = cli_dir.0.to_string_lossy().into_owned();
+
+    // Launch slow `om ask` in background.
+    let target_for_ask = ConnectionTarget::resolve(&target_opts)?;
+    let ask_task = tokio::spawn(async move {
+        execute_ask(
+            &target_for_ask,
+            &AskRequest {
+                prompt: Some("ask-slow"),
+                attachments: &[],
+                priority: Priority::High,
+                reply_to: None,
+                timeout: Duration::from_secs(10),
+                show_thinking_stderr: false,
+                mode: ColorMode::Plain,
+            },
+        )
+        .await
+    });
+
+    // Wait until slow trajectory is in-flight, then submit an unrelated fast turn that finishes first.
+    slow_started.notified().await;
+    let submit_req = proto::control::TimelineSubmitRequest {
+        parts: vec![Part::text("fast-other")],
+        priority: Priority::Normal,
+        source_kind: Some("cron".to_owned()),
+        source_id: Some(proto::SourceId::new("ext:cron")?),
+        idempotency_key: None,
+        reply_to: None,
+        meta: serde_json::Map::new(),
+    };
+    let _ = target.client.timeline().submit(&submit_req).await?;
+    fast_done.notified().await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !ask_task.is_finished(),
+        "om ask must NOT exit prematurely when an unrelated concurrent trajectory emits StreamFrame::End"
+    );
+
+    // Release slow turn -> `om ask` collects its real reply cleanly.
+    slow_release.notify_one();
+    let outcome = ask_task.await??;
+    assert_eq!(outcome.text, "slow-answer");
+
+    // Verify `om timeline cancel --turn-id` and `om capability list -v` CLI subcommands execute cleanly.
+    run_cli(
+        &cli_dir_str,
+        &["timeline", "cancel", "--turn-id", "999", "--json"],
+    )
+    .await?;
+    run_cli(&cli_dir_str, &["capability", "list", "-v"]).await?;
+
+    daemon.shutdown().await?;
+    Ok(())
+}

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use host::theme::ColorMode;
 use o_machine_cli::cli::chat::commands::{SlashCommand, parse_slash_command, slash_help_text};
-use o_machine_cli::cli::chat::stream::{StreamOutput, StreamRenderer};
+use o_machine_cli::cli::chat::stream::{StreamOutput, StreamRenderer, TrajectoryTracker};
 use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part, StreamFrame};
 use proto::wire::DataServerFrame;
 use proto::{BlobId, SourceId};
@@ -90,7 +90,10 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
         parse_slash_command("/think off"),
         Some(SlashCommand::Think(Some(false)))
     );
-    assert_eq!(parse_slash_command("/cancel"), Some(SlashCommand::Cancel));
+    assert_eq!(
+        parse_slash_command("/cancel"),
+        Some(SlashCommand::Cancel(None))
+    );
     assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
     assert_eq!(parse_slash_command("/exit"), Some(SlashCommand::Exit));
     assert_eq!(parse_slash_command("/quit"), Some(SlashCommand::Exit));
@@ -104,6 +107,30 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
             "slash help line should fit 60-col split panes: `{line}`"
         );
     }
+}
+
+#[test]
+fn slash_cancel_command_parses_optional_turn_id() {
+    assert_eq!(
+        parse_slash_command("/cancel"),
+        Some(SlashCommand::Cancel(None))
+    );
+    assert_eq!(
+        parse_slash_command("/cancel 42"),
+        Some(SlashCommand::Cancel(Some(42)))
+    );
+    assert_eq!(
+        parse_slash_command("/cancel #7"),
+        Some(SlashCommand::Cancel(Some(7)))
+    );
+    assert_eq!(
+        parse_slash_command("/cancel 0"),
+        Some(SlashCommand::Unknown("/cancel 0".to_owned()))
+    );
+    assert_eq!(
+        parse_slash_command("/cancel nope"),
+        Some(SlashCommand::Unknown("/cancel nope".to_owned()))
+    );
 }
 
 #[test]
@@ -416,4 +443,152 @@ fn stream_renderer_surfaces_trajectory_lifecycle_and_staged_results() {
         coalesced.as_slice(),
         [StreamOutput::Block(b)] if b.contains("#22")
     ));
+}
+
+#[test]
+fn stream_renderer_disambiguates_interleaved_concurrent_turns_and_stays_clean_when_single() {
+    let mut renderer = StreamRenderer::new(ColorMode::Plain, true);
+
+    // Single active turn keeps clean zero-noise gutter without `[#turn_id]`.
+    let single = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::Reasoning {
+            text: "solo".to_owned(),
+        },
+    });
+    assert_eq!(single, vec![StreamOutput::Token("  │ solo".to_owned())]);
+
+    // Second concurrent turn arrives -> closes open line and prefixes `[#11] `.
+    let second = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 11,
+        frame: StreamFrame::Reasoning {
+            text: "parallel".to_owned(),
+        },
+    });
+    assert_eq!(
+        second,
+        vec![
+            StreamOutput::Token("\n".to_owned()),
+            StreamOutput::Token("  │ [#11] parallel".to_owned()),
+        ]
+    );
+
+    // Tool call on turn #10 while #11 is still active carries `[#10] `.
+    let call = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::CapabilityCall {
+            call_id: "c1".to_owned(),
+            name: "query_bots".to_owned(),
+            args: json!({}),
+        },
+    });
+    assert!(matches!(
+        call.as_slice(),
+        [StreamOutput::Token(nl), StreamOutput::Block(b)]
+            if nl == "\n" && b.contains("[#10] query_bots")
+    ));
+
+    // Turn #11 ends -> concurrency drops back to 1 -> clean zero-noise prefix resumes.
+    let _ = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 11,
+        frame: StreamFrame::End { event_id: Some(2) },
+    });
+    let back_to_solo = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::Reasoning {
+            text: "done".to_owned(),
+        },
+    });
+    assert_eq!(
+        back_to_solo,
+        vec![StreamOutput::Token("  │ done".to_owned())]
+    );
+}
+
+#[test]
+fn trajectory_tracker_handles_out_of_order_bound_unrelated_end_and_coalesce_chains() {
+    // 1. Out-of-order: TrajectoryBound arrives BEFORE Ack, unrelated End ignored, rebase keeps going.
+    let mut tracker = TrajectoryTracker::new();
+    tracker.track_submission("k-1");
+
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 5,
+        frame: StreamFrame::TrajectoryBound {
+            triggers: vec![proto::TrajectoryTrigger::new(None, Some(101))],
+            base_version: 1,
+        },
+    });
+    assert_eq!(tracker.bound_turn_id(), None);
+    assert!(!tracker.is_settled());
+
+    // Unrelated concurrent turn #99 finishes first -> must NOT settle k-1.
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 99,
+        frame: StreamFrame::End { event_id: Some(88) },
+    });
+    assert!(!tracker.is_settled());
+
+    tracker.observe(&DataServerFrame::Ack {
+        idempotency_key: "k-1".to_owned(),
+        event_id: 101,
+    });
+    assert_eq!(tracker.ack_event_id(), Some(101));
+    assert_eq!(tracker.bound_turn_id(), Some(5));
+    assert!(tracker.is_tracked_turn(5));
+    assert!(!tracker.is_tracked_turn(99));
+
+    // Rebase keeps the same turn active.
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 5,
+        frame: StreamFrame::TrajectoryRebased {
+            base_version: 2,
+            retry: 1,
+        },
+    });
+    assert!(!tracker.is_settled());
+
+    // Chained coalesce: 5 -> 6 -> 7. Ending 5 and 6 MUST NOT settle; ending 7 settles.
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 5,
+        frame: StreamFrame::TrajectoryCoalesced { into_turn_id: 6 },
+    });
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 5,
+        frame: StreamFrame::End { event_id: None },
+    });
+    assert_eq!(tracker.bound_turn_id(), Some(6));
+    assert!(!tracker.is_settled());
+
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 6,
+        frame: StreamFrame::TrajectoryCoalesced { into_turn_id: 7 },
+    });
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 6,
+        frame: StreamFrame::End { event_id: None },
+    });
+    assert_eq!(tracker.bound_turn_id(), Some(7));
+    assert!(!tracker.is_settled());
+
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 7,
+        frame: StreamFrame::End {
+            event_id: Some(102),
+        },
+    });
+    assert!(tracker.is_settled());
+    assert_eq!(tracker.error(), None);
+
+    // 2. Pre-Ack submission rejection (turn_id = 0) settles immediately with error.
+    tracker.track_submission("k-reject");
+    tracker.observe(&DataServerFrame::Stream {
+        turn_id: 0,
+        frame: StreamFrame::Error {
+            code: "inbox_saturated".to_owned(),
+            message: "queue full".to_owned(),
+            retryable: true,
+        },
+    });
+    assert!(tracker.is_settled());
+    assert_eq!(tracker.error(), Some("inbox_saturated: queue full"));
 }

@@ -920,13 +920,19 @@ pub fn print_capability_groups_table(snapshot: &CapabilitySnapshot, verbose: boo
                 .map(|entry| {
                     vec![
                         entry.name.clone(),
-                        truncate_single_line(&entry.description, 88),
+                        entry.effect.kind_name().to_owned(),
+                        truncate_single_line(&entry.description, 80),
                     ]
                 })
                 .collect();
             println!(
                 "{}",
-                render_table(&["Tool", "Description"], &tool_rows, &[0], mode)
+                render_table(
+                    &["Tool", "Effect", "Description"],
+                    &tool_rows,
+                    &[0, 1],
+                    mode
+                )
             );
         }
     }
