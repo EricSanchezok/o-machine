@@ -20,6 +20,8 @@ deploy/backups/
 /paper/
 /experiments/results/
 /experiments/.venv/
+/evals/runs/
+/evals/.venv/
 **/__pycache__/
 *.py[cod]
 .pytest_cache/
