@@ -32,7 +32,9 @@ const McpExtensionView = lazy(() => import('@/features/extensions/views/mcp/McpE
 const MemoryExtensionView = lazy(
   () => import('@/features/extensions/views/memory/MemoryExtensionView'),
 );
-const ExtensionSlotView = lazy(() => import('@/features/extensions/views/ExtensionSlotView'));
+const SchedulerExtensionView = lazy(
+  () => import('@/features/extensions/views/scheduler/SchedulerExtensionView'),
+);
 
 /**
  * Pluggable L1 Interface-Contract View Router.
@@ -75,7 +77,7 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
     label: '定时任务',
     matchInterface: 'scheduler@1',
     icon: SchedulerIcon,
-    component: ExtensionSlotView,
+    component: SchedulerExtensionView,
   },
 ];
 

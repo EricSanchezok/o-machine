@@ -9,6 +9,7 @@ import {
   Dialog,
   FilterChips,
   IconButton,
+  InlineConfirm,
   Input,
   Select,
   Skeleton,
@@ -377,14 +378,22 @@ export function MemoryAclDialog({ open, onOpenChange, namespace }: MemoryAclDial
                         <span className="truncate font-mono text-primary">{rule.bank_pattern}</span>
                         <Badge tone="neutral">{BANK_PERMISSION_LABELS[rule.permission]}</Badge>
                       </div>
-                      <IconButton
-                        label={`撤销 ${rule.bank_pattern}`}
-                        disabled={saving}
-                        onClick={() => void handleRevoke(rule.bank_pattern)}
-                        className="h-7 w-7 text-err"
-                      >
-                        <TrashIcon className="h-3.5 w-3.5" />
-                      </IconButton>
+                      <InlineConfirm
+                        resetKey={`${botId}:${rule.bank_pattern}`}
+                        confirmLabel="确认撤销"
+                        busy={saving}
+                        onConfirm={() => handleRevoke(rule.bank_pattern)}
+                        trigger={(arm) => (
+                          <IconButton
+                            label={`撤销 ${rule.bank_pattern}`}
+                            disabled={saving}
+                            onClick={arm}
+                            className="h-7 w-7 text-err"
+                          >
+                            <TrashIcon className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                      />
                     </div>
                   ))}
                 </div>

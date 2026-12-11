@@ -4,7 +4,7 @@ import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
 import { formatDateTime } from '@/design/format';
 import { ArrowRightIcon, EntityTagIcon, HistoryClockIcon, TrashIcon } from '@/design/icons';
-import { Badge, Button, Dialog, Skeleton } from '@/design/primitives';
+import { Badge, Button, Dialog, InlineConfirm, Skeleton } from '@/design/primitives';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   EDGE_KIND_META,
@@ -38,20 +38,17 @@ export function MemoryInspectSheet({
 }: MemoryInspectSheetProps) {
   const [detail, setDetail] = useState<MemoryDetail | null>(null);
   const [loading, setLoading] = useState(false);
-  const [confirmForget, setConfirmForget] = useState(false);
   const [forgetting, setForgetting] = useState(false);
   const [historyStack, setHistoryStack] = useState<string[]>([]);
 
   useEffect(() => {
     if (!memoryId || !namespace) {
       setDetail(null);
-      setConfirmForget(false);
       setHistoryStack([]);
       return;
     }
     let cancelled = false;
     setLoading(true);
-    setConfirmForget(false);
     void callExtensionJson<MemoryInspectResponse>(namespace, 'inspect', { memory_id: memoryId })
       .then((res) => {
         if (!cancelled) setDetail(res.detail);
@@ -124,31 +121,18 @@ export function MemoryInspectSheet({
             ) : (
               <span />
             )}
-            {confirmForget ? (
-              <div className="flex items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={forgetting}
-                  onClick={() => setConfirmForget(false)}
-                >
-                  取消
+            <InlineConfirm
+              resetKey={memoryId}
+              confirmLabel="确认遗忘"
+              busy={forgetting}
+              onConfirm={handleForget}
+              trigger={(arm) => (
+                <Button size="sm" variant="ghost" onClick={arm}>
+                  <TrashIcon className="h-3.5 w-3.5 text-err" />
+                  <span className="text-err">遗忘</span>
                 </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  disabled={forgetting}
-                  onClick={() => void handleForget()}
-                >
-                  {forgetting ? '处理中…' : '确认遗忘'}
-                </Button>
-              </div>
-            ) : (
-              <Button size="sm" variant="ghost" onClick={() => setConfirmForget(true)}>
-                <TrashIcon className="h-3.5 w-3.5 text-err" />
-                <span className="text-err">遗忘</span>
-              </Button>
-            )}
+              )}
+            />
           </div>
         ) : historyStack.length > 0 ? (
           <Button size="sm" variant="ghost" onClick={handleBack}>

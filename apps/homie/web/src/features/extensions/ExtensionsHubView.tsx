@@ -23,6 +23,7 @@ import {
 } from '@/design/icons';
 import {
   Button,
+  ConfirmDialog,
   Dialog,
   EmptyState,
   IconButton,
@@ -493,33 +494,16 @@ export default function ExtensionsHubView() {
         />
 
         {/* Destructive Uninstall Confirmation Modal */}
-        <Dialog
+        <ConfirmDialog
           open={removeTarget !== null}
           onOpenChange={(open) => {
-            if (!open && !removingBusy) setRemoveTarget(null);
+            if (!open) setRemoveTarget(null);
           }}
           title="卸载扩展"
-          className="w-[min(380px,calc(100%-32px))]"
-          footer={
-            <>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={removingBusy}
-                onClick={() => setRemoveTarget(null)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={removingBusy}
-                onClick={() => void handleConfirmRemove()}
-              >
-                确认卸载
-              </Button>
-            </>
-          }
+          confirmLabel="确认卸载"
+          busyLabel="卸载中…"
+          busy={removingBusy}
+          onConfirm={handleConfirmRemove}
         >
           {removeTarget ? (
             <p className="text-xs leading-relaxed text-secondary">
@@ -528,7 +512,7 @@ export default function ExtensionsHubView() {
               ？将从云端 O-Machine 停止并移除该扩展。
             </p>
           ) : null}
-        </Dialog>
+        </ConfirmDialog>
       </div>
     </ScrollArea>
   );

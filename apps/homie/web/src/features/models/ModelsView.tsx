@@ -7,7 +7,7 @@ import { cn } from '@/design/cn';
 import { ModelsIcon, MoreIcon, PlusIcon, RefreshIcon, TrashIcon, UrgentIcon } from '@/design/icons';
 import {
   Button,
-  Dialog,
+  ConfirmDialog,
   EmptyState,
   IconButton,
   Popover,
@@ -30,7 +30,8 @@ import {
 import { ProviderEditorDialog } from '@/features/models/ProviderEditorDialog';
 import { RouteEditorDialog } from '@/features/models/RouteEditorDialog';
 
-interface DeleteTarget {
+interface OracleConfirmTarget {
+  action: 'delete' | 'reset';
   kind: 'provider' | 'route';
   id: string;
   impactedSlots: SlotRole[];
@@ -50,8 +51,8 @@ export default function ModelsView() {
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
   const [editingRoute, setEditingRoute] = useState<OracleRouteItem | null>(null);
 
-  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [confirmTarget, setConfirmTarget] = useState<OracleConfirmTarget | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   const loadSnapshot = useCallback(async () => {
@@ -164,43 +165,30 @@ export default function ModelsView() {
     }
   }
 
-  async function handleResetProvider(id: string) {
-    setOpenMenuKey(null);
+  async function handleConfirmTarget() {
+    if (!confirmTarget) return;
+    setConfirmBusy(true);
     try {
-      const updated = await homieBridge.resetOracleProvider(id);
+      let updated: OracleSnapshot;
+      if (confirmTarget.action === 'delete') {
+        updated =
+          confirmTarget.kind === 'provider'
+            ? await homieBridge.deleteOracleProvider(confirmTarget.id)
+            : await homieBridge.deleteOracleRoute(confirmTarget.id);
+        toast.success(`已删除 ${confirmTarget.id}`);
+      } else {
+        updated =
+          confirmTarget.kind === 'provider'
+            ? await homieBridge.resetOracleProvider(confirmTarget.id)
+            : await homieBridge.resetOracleRoute(confirmTarget.id);
+        toast.success(`已恢复 ${confirmTarget.id}`);
+      }
       setSnapshot(updated);
-      toast.success(`已恢复 ${id}`);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    }
-  }
-
-  async function handleResetRoute(alias: string) {
-    setOpenMenuKey(null);
-    try {
-      const updated = await homieBridge.resetOracleRoute(alias);
-      setSnapshot(updated);
-      toast.success(`已恢复 ${alias}`);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    }
-  }
-
-  async function handleConfirmDelete() {
-    if (!deleteTarget) return;
-    setDeleting(true);
-    try {
-      const updated =
-        deleteTarget.kind === 'provider'
-          ? await homieBridge.deleteOracleProvider(deleteTarget.id)
-          : await homieBridge.deleteOracleRoute(deleteTarget.id);
-      setSnapshot(updated);
-      toast.success(`已删除 ${deleteTarget.id}`);
-      setDeleteTarget(null);
+      setConfirmTarget(null);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
-      setDeleting(false);
+      setConfirmBusy(false);
     }
   }
 
@@ -412,7 +400,15 @@ export default function ModelsView() {
                         {item.overridden ? (
                           <button
                             type="button"
-                            onClick={() => void handleResetProvider(item.id)}
+                            onClick={() => {
+                              setOpenMenuKey(null);
+                              setConfirmTarget({
+                                action: 'reset',
+                                kind: 'provider',
+                                id: item.id,
+                                impactedSlots: state.usedBy,
+                              });
+                            }}
                             className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
                           >
                             <RefreshIcon className="h-3.5 w-3.5" />
@@ -423,7 +419,8 @@ export default function ModelsView() {
                           type="button"
                           onClick={() => {
                             setOpenMenuKey(null);
-                            setDeleteTarget({
+                            setConfirmTarget({
+                              action: 'delete',
                               kind: 'provider',
                               id: item.id,
                               impactedSlots: state.usedBy,
@@ -553,7 +550,15 @@ export default function ModelsView() {
                         {route.overridden ? (
                           <button
                             type="button"
-                            onClick={() => void handleResetRoute(route.alias)}
+                            onClick={() => {
+                              setOpenMenuKey(null);
+                              setConfirmTarget({
+                                action: 'reset',
+                                kind: 'route',
+                                id: route.alias,
+                                impactedSlots: state.usedBy,
+                              });
+                            }}
                             className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
                           >
                             <RefreshIcon className="h-3.5 w-3.5" />
@@ -564,7 +569,8 @@ export default function ModelsView() {
                           type="button"
                           onClick={() => {
                             setOpenMenuKey(null);
-                            setDeleteTarget({
+                            setConfirmTarget({
+                              action: 'delete',
                               kind: 'route',
                               id: route.alias,
                               impactedSlots: state.usedBy,
@@ -601,40 +607,40 @@ export default function ModelsView() {
         onSaved={setSnapshot}
       />
 
-      <Dialog
-        open={deleteTarget !== null}
+      <ConfirmDialog
+        open={confirmTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
+          if (!open) setConfirmTarget(null);
         }}
-        title={deleteTarget?.kind === 'provider' ? '删除供应商' : '删除容灾路由'}
-        footer={
-          <>
-            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={deleting}
-              onClick={() => void handleConfirmDelete()}
-            >
-              {deleting ? '删除中…' : '确认删除'}
-            </Button>
-          </>
+        title={
+          confirmTarget?.action === 'reset'
+            ? confirmTarget.kind === 'provider'
+              ? '恢复默认供应商'
+              : '恢复默认路由'
+            : confirmTarget?.kind === 'provider'
+              ? '删除供应商'
+              : '删除容灾路由'
         }
+        confirmLabel={confirmTarget?.action === 'reset' ? '确认恢复' : '确认删除'}
+        busyLabel={confirmTarget?.action === 'reset' ? '恢复中…' : '删除中…'}
+        busy={confirmBusy}
+        onConfirm={handleConfirmTarget}
       >
-        <div className="space-y-2 text-xs text-secondary">
-          <p>
-            确定删除 <span className="font-mono font-medium text-primary">{deleteTarget?.id}</span>
-            ？
-          </p>
-          {deleteTarget && deleteTarget.impactedSlots.length > 0 ? (
-            <p className="text-err">
-              当前正被 {formatSlotNames(deleteTarget.impactedSlots)} 使用，删除后需重新选择模型。
+        {confirmTarget ? (
+          <div className="space-y-2 text-xs text-secondary">
+            <p>
+              {confirmTarget.action === 'reset' ? '确定清除 ' : '确定删除 '}
+              <span className="font-mono font-medium text-primary">{confirmTarget.id}</span>
+              {confirmTarget.action === 'reset' ? ' 的自定义覆盖并恢复为默认配置？' : '？'}
             </p>
-          ) : null}
-        </div>
-      </Dialog>
+            {confirmTarget.action === 'delete' && confirmTarget.impactedSlots.length > 0 ? (
+              <p className="text-err">
+                当前正被 {formatSlotNames(confirmTarget.impactedSlots)} 使用，删除后需重新选择模型。
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </ScrollArea>
   );
 }

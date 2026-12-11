@@ -28,9 +28,9 @@ export interface ExtensionPageShellProps {
 }
 
 /**
- * Unified page chrome shared by all L1 extension views (`Workspace`, `Todo`, `Memory`, and
- * fallback `ExtensionSlotView`). Keeps scroll framing, toolbar rhythm, and the secondary
- * `ExtensionConfigForm` dialog 100% consistent across every capability panel.
+ * Unified page chrome shared by all L1 extension views (`Workspace`, `Todo`, `MCP`, `Memory`,
+ * and `Scheduler`). Keeps scroll framing, toolbar rhythm, and the secondary `ExtensionConfigForm`
+ * dialog 100% consistent across every capability panel.
  */
 export function ExtensionPageShell({
   extension,

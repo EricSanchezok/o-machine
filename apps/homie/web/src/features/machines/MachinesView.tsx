@@ -5,7 +5,15 @@ import type { MachineSummary } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { CopyIcon, EditIcon, PlusIcon, RefreshIcon, ServerIcon, TrashIcon } from '@/design/icons';
-import { Button, Dialog, IconButton, Input, ScrollArea, SectionGroup } from '@/design/primitives';
+import {
+  Button,
+  ConfirmDialog,
+  Dialog,
+  IconButton,
+  Input,
+  ScrollArea,
+  SectionGroup,
+} from '@/design/primitives';
 import {
   connectionDotClass,
   machineHost,
@@ -287,33 +295,16 @@ export function MachinesView() {
       </Dialog>
 
       {/* Destructive Remove Confirmation Modal */}
-      <Dialog
+      <ConfirmDialog
         open={removing !== null}
         onOpenChange={(next) => {
-          if (!next && !removingBusy) setRemoving(null);
+          if (!next) setRemoving(null);
         }}
         title="移除主机"
-        className="w-[min(380px,calc(100%-32px))]"
-        footer={
-          <>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={removingBusy}
-              onClick={() => setRemoving(null)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={removingBusy}
-              onClick={() => void handleConfirmRemove()}
-            >
-              确认移除
-            </Button>
-          </>
-        }
+        confirmLabel="确认移除"
+        busyLabel="移除中…"
+        busy={removingBusy}
+        onConfirm={handleConfirmRemove}
       >
         {removing ? (
           <p className="text-xs leading-relaxed text-secondary">
@@ -321,7 +312,7 @@ export function MachinesView() {
             ？将同时清除本机配对凭证，后续需重新配对。
           </p>
         ) : null}
-      </Dialog>
+      </ConfirmDialog>
     </ScrollArea>
   );
 }

@@ -11,6 +11,12 @@ export {
   CommandMenu,
   type CommandMenuProps,
 } from '@/design/primitives/CommandMenu';
+export {
+  ConfirmDialog,
+  type ConfirmDialogProps,
+  InlineConfirm,
+  type InlineConfirmProps,
+} from '@/design/primitives/ConfirmDialog';
 export { Dialog, type DialogProps } from '@/design/primitives/Dialog';
 export {
   type FilterChipOption,

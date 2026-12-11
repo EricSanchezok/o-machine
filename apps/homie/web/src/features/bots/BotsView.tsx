@@ -7,12 +7,28 @@ import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { ArchiveIcon, ArrowUpIcon, BotsIcon, SendBotIcon, StopIcon } from '@/design/icons';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
-import { EmptyState, IconButton, Input, ScrollArea, SurfaceRow } from '@/design/primitives';
+import {
+  ConfirmDialog,
+  EmptyState,
+  IconButton,
+  Input,
+  ScrollArea,
+  SurfaceRow,
+} from '@/design/primitives';
 
-function BotRow({ bot }: { bot: BotSummary }) {
+interface BotConfirmAction {
+  kind: 'stop' | 'close';
+  bot: BotSummary;
+}
+
+function BotRow({
+  bot,
+  onRequestConfirm,
+}: {
+  bot: BotSummary;
+  onRequestConfirm: (action: BotConfirmAction) => void;
+}) {
   const talkBot = useHomieStore((s) => s.talkBot);
-  const stopBot = useHomieStore((s) => s.stopBot);
-  const closeBot = useHomieStore((s) => s.closeBot);
 
   const [talkOpen, setTalkOpen] = useState(false);
   const [draft, setDraft] = useState('');
@@ -32,28 +48,6 @@ function BotRow({ bot }: { bot: BotSummary }) {
       setDraft('');
       setTalkOpen(false);
       toast.success(`已投递至 ${bot.name}`);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleStop() {
-    setBusy(true);
-    try {
-      await stopBot(bot.id);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleClose() {
-    setBusy(true);
-    try {
-      await closeBot(bot.id);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -104,7 +98,7 @@ function BotRow({ bot }: { bot: BotSummary }) {
                 label="停止"
                 tooltipSide="top"
                 disabled={busy}
-                onClick={() => void handleStop()}
+                onClick={() => onRequestConfirm({ kind: 'stop', bot })}
                 className="text-err hover:bg-err-wash hover:text-err"
               >
                 <StopIcon className="h-3.5 w-3.5" />
@@ -115,7 +109,7 @@ function BotRow({ bot }: { bot: BotSummary }) {
               label="归档"
               tooltipSide="top"
               disabled={busy}
-              onClick={() => void handleClose()}
+              onClick={() => onRequestConfirm({ kind: 'close', bot })}
             >
               <ArchiveIcon className="h-3.5 w-3.5" />
             </IconButton>
@@ -160,6 +154,29 @@ function BotRow({ bot }: { bot: BotSummary }) {
 
 export function BotsView() {
   const bots = useHomieStore((s) => s.bots.bots);
+  const stopBot = useHomieStore((s) => s.stopBot);
+  const closeBot = useHomieStore((s) => s.closeBot);
+  const [confirmAction, setConfirmAction] = useState<BotConfirmAction | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  async function handleConfirm() {
+    if (!confirmAction || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      if (confirmAction.kind === 'stop') {
+        await stopBot(confirmAction.bot.id);
+        toast.success(`已停止 ${confirmAction.bot.name}`);
+      } else {
+        await closeBot(confirmAction.bot.id);
+        toast.success(`已归档 ${confirmAction.bot.name}`);
+      }
+      setConfirmAction(null);
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    } finally {
+      setConfirmBusy(false);
+    }
+  }
 
   if (bots.length === 0) {
     return (
@@ -170,12 +187,41 @@ export function BotsView() {
   }
 
   return (
-    <ScrollArea feathered className="h-full" viewportClassName="px-5 py-4 space-y-2.5">
-      <AnimatePresence initial={false}>
-        {bots.map((bot) => (
-          <BotRow key={bot.id} bot={bot} />
-        ))}
-      </AnimatePresence>
-    </ScrollArea>
+    <>
+      <ScrollArea feathered className="h-full" viewportClassName="px-5 py-4 space-y-2.5">
+        <AnimatePresence initial={false}>
+          {bots.map((bot) => (
+            <BotRow key={bot.id} bot={bot} onRequestConfirm={setConfirmAction} />
+          ))}
+        </AnimatePresence>
+      </ScrollArea>
+
+      <ConfirmDialog
+        open={confirmAction !== null}
+        onOpenChange={(next) => {
+          if (!next) setConfirmAction(null);
+        }}
+        title={confirmAction?.kind === 'stop' ? '停止分身' : '归档分身'}
+        confirmLabel={confirmAction?.kind === 'stop' ? '确认停止' : '确认归档'}
+        busy={confirmBusy}
+        onConfirm={handleConfirm}
+      >
+        {confirmAction ? (
+          <p className="text-xs leading-relaxed text-secondary">
+            {confirmAction.kind === 'stop' ? (
+              <>
+                确定中断 <span className="font-medium text-primary">{confirmAction.bot.name}</span>{' '}
+                当前正在执行的任务？
+              </>
+            ) : (
+              <>
+                确定归档 <span className="font-medium text-primary">{confirmAction.bot.name}</span>
+                ？归档后该分身将关闭并从活跃列表移除。
+              </>
+            )}
+          </p>
+        ) : null}
+      </ConfirmDialog>
+    </>
   );
 }

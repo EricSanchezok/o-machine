@@ -7,6 +7,7 @@ import { CloseIcon, HistoryClockIcon, MemoryIcon, SearchIcon, TrashIcon } from '
 import {
   Badge,
   Button,
+  ConfirmDialog,
   EmptyState,
   FilterChips,
   IconButton,
@@ -81,7 +82,8 @@ export function MemoryBrowseTab({
   const [abstained, setAbstained] = useState(false);
   const [abstainReason, setAbstainReason] = useState<string | null>(null);
   const [searchLatencyMs, setSearchLatencyMs] = useState<number | null>(null);
-  const [forgettingId, setForgettingId] = useState<string | null>(null);
+  const [forgetTarget, setForgetTarget] = useState<MemoryRecord | null>(null);
+  const [forgetting, setForgetting] = useState(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -154,20 +156,21 @@ export function MemoryBrowseTab({
     void loadData(0, false);
   }, [loadData, refreshTick]);
 
-  async function handleQuickForget(mem: MemoryRecord) {
-    if (!namespace || forgettingId) return;
-    setForgettingId(mem.id);
+  async function handleConfirmForget() {
+    if (!namespace || !forgetTarget || forgetting) return;
+    setForgetting(true);
     try {
       await callExtensionJson<MemoryForgetResponse>(namespace, 'forget', {
-        memory_id: mem.id,
+        memory_id: forgetTarget.id,
         reason: 'operator_quick_forget_from_homie',
       });
       toast.success('已遗忘该记忆');
+      setForgetTarget(null);
       onMutated();
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
-      setForgettingId(null);
+      setForgetting(false);
     }
   }
 
@@ -405,8 +408,8 @@ export function MemoryBrowseTab({
                     <IconButton
                       label="遗忘这条记忆"
                       tooltipSide="left"
-                      disabled={forgettingId === mem.id}
-                      onClick={() => void handleQuickForget(mem)}
+                      disabled={forgetting}
+                      onClick={() => setForgetTarget(mem)}
                       className="h-7 w-7 text-muted hover:text-err"
                     >
                       <TrashIcon className="h-3.5 w-3.5" />
@@ -431,6 +434,26 @@ export function MemoryBrowseTab({
           ) : null}
         </div>
       )}
+
+      <ConfirmDialog
+        open={forgetTarget !== null}
+        onOpenChange={(next) => {
+          if (!next) setForgetTarget(null);
+        }}
+        title="遗忘记忆"
+        confirmLabel="确认遗忘"
+        busy={forgetting}
+        onConfirm={handleConfirmForget}
+      >
+        {forgetTarget ? (
+          <div className="space-y-2 text-xs text-secondary">
+            <p className="line-clamp-3 rounded-sm bg-wash px-3 py-2 leading-relaxed text-primary">
+              {forgetTarget.content}
+            </p>
+            <p>遗忘后将不再参与后续召回，仅可在「含历史」视图中回看。</p>
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </div>
   );
 }

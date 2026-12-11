@@ -24,6 +24,7 @@ import {
   Dialog,
   EmptyState,
   IconButton,
+  InlineConfirm,
   Input,
   SegmentedTabs,
   Select,
@@ -124,7 +125,6 @@ export function McpServerSheet({
 
   // Action states
   const [busyAction, setBusyAction] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const hydrateConfigDrafts = useCallback((d: McpServerDetail) => {
     const { spec } = d;
@@ -176,11 +176,9 @@ export function McpServerSheet({
       setTab('tools');
       setToolFilter('');
       setExpandedTool(null);
-      setConfirmDelete(false);
       return;
     }
     void refreshTick;
-    setConfirmDelete(false);
     void loadDetail(serverName);
   }, [loadDetail, refreshTick, serverName]);
 
@@ -408,36 +406,24 @@ export function McpServerSheet({
       footer={
         detail ? (
           <div className="flex w-full items-center justify-between gap-2">
-            {confirmDelete ? (
-              <div className="flex items-center gap-1.5">
+            <InlineConfirm
+              resetKey={serverName}
+              confirmLabel="确认移除"
+              busyLabel="移除中…"
+              busy={busyAction}
+              onConfirm={handleDelete}
+              trigger={(arm) => (
                 <Button
                   variant="ghost"
                   size="sm"
-                  disabled={busyAction}
-                  onClick={() => setConfirmDelete(false)}
+                  onClick={arm}
+                  className="text-err hover:bg-err-wash hover:text-err"
                 >
-                  取消
+                  <TrashIcon className="h-3.5 w-3.5" />
+                  <span>移除服务</span>
                 </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  disabled={busyAction}
-                  onClick={() => void handleDelete()}
-                >
-                  {busyAction ? '移除中…' : '确认移除'}
-                </Button>
-              </div>
-            ) : (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setConfirmDelete(true)}
-                className="text-err hover:bg-err-wash hover:text-err"
-              >
-                <TrashIcon className="h-3.5 w-3.5" />
-                <span>移除服务</span>
-              </Button>
-            )}
+              )}
+            />
 
             {tab === 'config' ? (
               <Button
@@ -970,15 +956,24 @@ export function McpServerSheet({
                       {summary.has_oauth_tokens ? '重新授权' : '发起授权'}
                     </Button>
                     {summary.has_oauth_tokens ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={busyAction}
-                        onClick={() => void handleRevokeAuth()}
-                        className="text-err hover:bg-err-wash hover:text-err"
-                      >
-                        撤销
-                      </Button>
+                      <InlineConfirm
+                        resetKey={summary.name}
+                        confirmLabel="确认撤销"
+                        busyLabel="撤销中…"
+                        busy={busyAction}
+                        onConfirm={handleRevokeAuth}
+                        trigger={(arm) => (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={busyAction}
+                            onClick={arm}
+                            className="text-err hover:bg-err-wash hover:text-err"
+                          >
+                            撤销
+                          </Button>
+                        )}
+                      />
                     ) : null}
                   </div>
                 </div>
