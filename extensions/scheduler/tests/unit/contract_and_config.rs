@@ -16,9 +16,9 @@ use om_ext_scheduler::env::{
 use om_ext_scheduler::{
     CONFIG_KEY_CIRCUIT_BREAKER_THRESHOLD, CONFIG_KEY_DEFAULT_TIMEZONE, CONFIG_KEY_HEARTBEAT_CRON,
     CONFIG_KEY_HEARTBEAT_ENABLED, CONFIG_KEY_QUIET_HOURS_END, CONFIG_KEY_QUIET_HOURS_START,
-    OWNER_SCOPE_USER, SchedulerRuntimeConfig, TargetSpec, actor_owner_scope, is_admin_actor,
-    payload_matches, validate_key, validate_metadata, validate_signal_trigger_pattern,
-    validate_tags, validate_tick_slug, validate_title,
+    JobUpdateRequest, OWNER_SCOPE_USER, SchedulerRuntimeConfig, TargetSpec, actor_owner_scope,
+    is_admin_actor, payload_matches, validate_key, validate_metadata,
+    validate_signal_trigger_pattern, validate_tags, validate_tick_slug, validate_title,
 };
 use proto::actor::Actor;
 use proto::permissions::{SyscallScope, UpcallKind};
@@ -214,6 +214,33 @@ fn pure_validators_and_payload_matcher_enforce_bounds() -> TestResult {
     assert!(payload_matches(&payload, Some(&ok_filter)));
     assert!(!payload_matches(&payload, Some(&bad_filter)));
     assert!(payload_matches(&payload, None));
+    Ok(())
+}
+
+#[test]
+fn job_update_request_distinguishes_omitted_null_and_present_double_options() -> TestResult {
+    let omitted: JobUpdateRequest = serde_json::from_value(json!({ "job_id": "job_1" }))?;
+    assert_eq!(omitted.max_runs, None);
+    assert_eq!(omitted.expires_at, None);
+
+    let cleared: JobUpdateRequest = serde_json::from_value(json!({
+        "job_id": "job_1",
+        "max_runs": null,
+        "expires_at": null
+    }))?;
+    assert_eq!(cleared.max_runs, Some(None));
+    assert_eq!(cleared.expires_at, Some(None));
+
+    let updated: JobUpdateRequest = serde_json::from_value(json!({
+        "job_id": "job_1",
+        "max_runs": 5,
+        "expires_at": "2027-01-01T00:00:00Z"
+    }))?;
+    assert_eq!(updated.max_runs, Some(Some(5)));
+    assert_eq!(
+        updated.expires_at,
+        Some(Some("2027-01-01T00:00:00Z".to_owned()))
+    );
     Ok(())
 }
 

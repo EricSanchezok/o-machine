@@ -13,7 +13,7 @@ use proto::permissions::{is_valid_signal_name, is_valid_signal_pattern};
 use proto::{BotId, Map, Value};
 #[cfg(feature = "host")]
 use sdk::ExtensionHandlerError;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 /// Canonical extension identifier declared in `extension.toml`.
@@ -1369,11 +1369,32 @@ pub struct JobUpdateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     /// Optional update (`Some(Some(n))`) or clear (`Some(None)`) for `max_runs`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub max_runs: Option<Option<u32>>,
     /// Optional update (`Some(Some(iso))`) or clear (`Some(None)`) for `expires_at`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub expires_at: Option<Option<String>>,
+}
+
+/// Deserializes a tri-state JSON field: omitted -> `None`, explicit `null` -> `Some(None)`,
+/// present value -> `Some(Some(v))`.
+#[allow(clippy::option_option)]
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 /// Response for `scheduler.job.update`.

@@ -2334,3 +2334,42 @@ async fn verify_offline_peer_redaction_and_gc(
     drop(stub);
     Ok(())
 }
+
+#[tokio::test]
+async fn extension_registration_validates_description_bounds_and_control_chars() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    let perms = ExtensionPermissions::minimal(ExtensionId::new("desc-guard")?);
+    gw.set_memory_token("tok-desc", TokenPolicy::extension(perms))?;
+
+    let source = proto::event::Source::new(SourceId::new("ext:desc-guard")?, "extension");
+
+    // 1. Description exceeding 512 bytes is rejected cleanly.
+    let too_long = ExtensionRegistration::new(source.clone()).with_description("a".repeat(513));
+    assert!(matches!(
+        gw.connect_extension("tok-desc", too_long).await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+
+    // 2. Description containing control characters (newline, NUL, etc.) is rejected cleanly.
+    let ctrl_char = ExtensionRegistration::new(source.clone()).with_description("line1\nline2");
+    assert!(matches!(
+        gw.connect_extension("tok-desc", ctrl_char).await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+
+    // 3. Whitespace-only description normalizes cleanly to `None` in `ext.get`.
+    let blank = ExtensionRegistration::new(source).with_description("   \t  ");
+    let (sess, mut rx, _) = gw.connect_extension("tok-desc", blank).await?;
+    let _ = rx.recv().await;
+    let detail: proto::ExtensionDetail = serde_json::from_value(
+        control_on(gw, "tok-op", "ext.get", json!({ "id": "desc-guard" }))
+            .await
+            .payload["extension"]
+            .clone(),
+    )?;
+    assert_eq!(detail.summary.description, None);
+    sess.disconnect();
+    Ok(())
+}
