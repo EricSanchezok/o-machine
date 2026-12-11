@@ -92,8 +92,8 @@ export interface JobRecord {
   quiet_policy?: QuietPolicy | null;
   overlap_policy: OverlapPolicy;
   misfire_policy: MisfirePolicy;
-  tags: string[];
-  metadata: Record<string, unknown>;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
   max_runs?: number | null;
   expires_at_ms?: number | null;
   next_fire_at_ms?: number | null;
@@ -170,7 +170,7 @@ export interface CalendarOccurrence {
   job_id: string;
   key?: string | null;
   title: string;
-  tags: string[];
+  tags?: string[];
   target_kind: string;
   priority: Priority;
   managed_by?: string | null;

@@ -387,9 +387,13 @@ export function McpServerSheet({
   const isHttp = detail?.spec.transport.kind === 'http';
   const existingSecretKeys = detail
     ? isHttp
-      ? detail.secret_header_keys
-      : detail.secret_env_keys
+      ? (detail.secret_header_keys ?? [])
+      : (detail.secret_env_keys ?? [])
     : [];
+  const detailTools = detail?.tools ?? [];
+  const detailSkills = detail?.skills ?? [];
+  const detailStderr = detail?.stderr_tail ?? [];
+  const detailLogs = detail?.recent_logs ?? [];
   const hasDrift =
     summary?.pin_status === 'drift_blocked' || summary?.pin_status === 'drift_warned';
 
@@ -526,7 +530,7 @@ export function McpServerSheet({
           {/* Tab 1: Tools & SEP-2640 Skills */}
           {tab === 'tools' ? (
             <div className="space-y-3">
-              {detail.tools.length > 5 ? (
+              {detailTools.length > 5 ? (
                 <div className="relative">
                   <SearchIcon className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   <Input
@@ -541,9 +545,7 @@ export function McpServerSheet({
               {filteredTools.length === 0 ? (
                 <EmptyState
                   icon={<ToolIcon className="h-6 w-6" />}
-                  label={
-                    detail.tools.length === 0 ? '尚未发现可用工具' : '没有匹配该筛选条件的工具'
-                  }
+                  label={detailTools.length === 0 ? '尚未发现可用工具' : '没有匹配该筛选条件的工具'}
                   className="py-10"
                 />
               ) : (
@@ -628,14 +630,14 @@ export function McpServerSheet({
                 </div>
               )}
 
-              {detail.skills.length > 0 ? (
+              {detailSkills.length > 0 ? (
                 <div className="space-y-2 pt-2">
                   <div className="flex items-center justify-between text-xs font-medium text-secondary">
                     <span>远端技能</span>
-                    <span className="font-mono text-2xs text-muted">{detail.skills.length}</span>
+                    <span className="font-mono text-2xs text-muted">{detailSkills.length}</span>
                   </div>
                   <div className="space-y-1.5">
-                    {detail.skills.map((skill) => (
+                    {detailSkills.map((skill) => (
                       <div
                         key={skill.raw_name}
                         className="homie-row-luminous flex items-start justify-between gap-2 rounded-md px-3 py-2"
@@ -1065,23 +1067,23 @@ export function McpServerSheet({
               </div>
 
               {/* Rolling stderr tail */}
-              {detail.stderr_tail.length > 0 ? (
+              {detailStderr.length > 0 ? (
                 <div className="space-y-1.5">
                   <span className="block text-xs font-medium text-secondary">
                     进程输出 (stderr)
                   </span>
                   <pre className="homie-scroll max-h-44 overflow-auto rounded-md bg-wash p-3 font-mono text-2xs leading-relaxed text-secondary">
-                    {detail.stderr_tail.join('\n')}
+                    {detailStderr.join('\n')}
                   </pre>
                 </div>
               ) : null}
 
               {/* Upstream MCP protocol logs */}
-              {detail.recent_logs.length > 0 ? (
+              {detailLogs.length > 0 ? (
                 <div className="space-y-1.5">
                   <span className="block text-xs font-medium text-secondary">服务日志</span>
                   <div className="homie-scroll max-h-48 space-y-1 overflow-auto rounded-md bg-wash p-3 font-mono text-2xs">
-                    {detail.recent_logs.map((entry) => (
+                    {detailLogs.map((entry) => (
                       <div
                         key={`${entry.timestamp_ms}-${entry.level}-${entry.message.slice(0, 32)}`}
                         className="flex gap-2"

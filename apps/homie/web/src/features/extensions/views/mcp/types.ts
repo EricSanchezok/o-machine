@@ -117,16 +117,16 @@ export interface McpServerSummary {
 export interface McpServerDetail {
   spec: McpServerSpec;
   summary: McpServerSummary;
-  secret_env_keys: string[];
-  secret_header_keys: string[];
+  secret_env_keys?: string[];
+  secret_header_keys?: string[];
   has_oauth_client_secret: boolean;
   current_manifest_sha256?: string | null;
   pinned_manifest_sha256?: string | null;
   server_info?: string | null;
-  tools: McpToolSummary[];
-  skills: McpSkillSummary[];
-  stderr_tail: string[];
-  recent_logs: McpLogEntry[];
+  tools?: McpToolSummary[];
+  skills?: McpSkillSummary[];
+  stderr_tail?: string[];
+  recent_logs?: McpLogEntry[];
 }
 
 export interface McpStatusCounts {
@@ -155,7 +155,7 @@ export interface McpStatusReport {
   total_tools: number;
   total_filtered_tools: number;
   total_skills: number;
-  attention: McpAttentionItem[];
+  attention?: McpAttentionItem[];
 }
 
 export interface McpListResponse {
@@ -191,7 +191,7 @@ export interface McpAuthBeginResult {
   authorize_url: string;
   redirect_uri: string;
   expires_in_secs: number;
-  scopes: string[];
+  scopes?: string[];
 }
 
 export interface McpAuthCompleteResult {

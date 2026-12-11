@@ -194,8 +194,6 @@ export function SchedulerJobSheet({
                   </Button>
                 )}
               />
-            ) : isHeartbeat ? (
-              <span className="text-2xs text-muted">频率与静默时段可在右上角配置中调整</span>
             ) : (
               <span />
             )}
@@ -326,20 +324,17 @@ export function SchedulerJobSheet({
               </pre>
             ) : isHeartbeat ? (
               <div className="space-y-2 rounded-md bg-wash px-3.5 py-2.5">
-                <p className="text-xs leading-relaxed text-secondary">
-                  按预设频率静默巡检待办、分身状态与近期事项；无高价值提醒时不打扰。
-                </p>
                 <button
                   type="button"
                   onClick={() => setShowSystemPrompt((v) => !v)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted outline-none transition-colors hover:text-primary"
+                  className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-secondary outline-none transition-colors hover:text-primary"
                 >
                   {showSystemPrompt ? (
-                    <CaretDownIcon className="h-3 w-3" />
+                    <CaretDownIcon className="h-3.5 w-3.5 text-muted" />
                   ) : (
-                    <CaretRightIcon className="h-3 w-3" />
+                    <CaretRightIcon className="h-3.5 w-3.5 text-muted" />
                   )}
-                  <span>查看默认指令</span>
+                  <span>默认指令</span>
                 </button>
                 {showSystemPrompt ? (
                   <pre className="homie-scroll max-h-48 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-secondary">

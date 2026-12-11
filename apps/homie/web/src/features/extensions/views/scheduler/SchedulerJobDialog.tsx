@@ -162,7 +162,7 @@ export function SchedulerJobDialog({
       setQuietPolicy(editingJob.quiet_policy ?? 'defer');
       setOverlapPolicy(editingJob.overlap_policy);
       setMisfirePolicy(editingJob.misfire_policy);
-      setTagsText(editingJob.tags.join(', '));
+      setTagsText((editingJob.tags ?? []).join(', '));
       setMaxRunsText(editingJob.max_runs ? String(editingJob.max_runs) : '');
 
       const t = editingJob.trigger;

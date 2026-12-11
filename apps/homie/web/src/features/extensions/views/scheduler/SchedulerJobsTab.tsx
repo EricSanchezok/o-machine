@@ -269,11 +269,11 @@ export function SchedulerJobsTab({
                   {hb.enabled ? formatCronSummary(hb.cron) : '已关闭'}
                 </span>
               </div>
-              <p className="mt-0.5 truncate text-xs text-muted">
-                {hb.enabled && hb.next_fire_at
-                  ? `下次 ${formatLocalDateTimeCompact(hb.next_fire_at)}`
-                  : '定期静默巡检待办、分身状态与近期事项'}
-              </p>
+              {hb.enabled && hb.next_fire_at ? (
+                <p className="mt-0.5 truncate text-xs text-muted">
+                  下次 {formatLocalDateTimeCompact(hb.next_fire_at)}
+                </p>
+              ) : null}
             </div>
           </button>
 
@@ -389,7 +389,7 @@ export function SchedulerJobsTab({
                           已取消
                         </Badge>
                       ) : null}
-                      {job.tags.slice(0, 2).map((tag) => (
+                      {(job.tags ?? []).slice(0, 2).map((tag) => (
                         <span
                           key={tag}
                           className="rounded-pill bg-wash px-1.5 py-0.5 font-mono text-2xs text-muted"
