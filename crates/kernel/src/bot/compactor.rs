@@ -67,6 +67,7 @@ pub(crate) async fn compact_bot_now(
         deps.events,
         Timeline::Bot(record.id.as_str()),
         record.compacted_through_id,
+        None,
     )
     .await?;
 

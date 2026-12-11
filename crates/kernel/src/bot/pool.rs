@@ -308,6 +308,7 @@ impl BotPool {
             self.events.as_ref(),
             Timeline::Bot(record.id.as_str()),
             record.compacted_through_id,
+            None,
         )
         .await?;
         let estimated_tokens =
@@ -443,6 +444,7 @@ impl BotPool {
             self.events.as_ref(),
             Timeline::Bot(record.id.as_str()),
             record.compacted_through_id,
+            None,
         )
         .await?;
         let before_tokens =

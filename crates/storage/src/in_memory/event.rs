@@ -11,8 +11,9 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use kernel::store::{
-    AppendOutcome, EventSearchFilter, EventStore, NewEvent, PersistedChannelSummary, Timeline,
-    matches_event_search_filter,
+    AppendOutcome, EventSearchFilter, EventStore, ForegroundCommit, ForegroundCommitFootprint,
+    ForegroundCommitOutcome, ForegroundHead, NewEvent, PersistedChannelSummary, Timeline,
+    matches_event_search_filter, summarize_passive_foreground_event,
 };
 use kernel::{Clock, KernelError, StoreErrorKind, SystemClock};
 use proto::SourceId;
@@ -23,6 +24,7 @@ use super::{read_lock, write_lock};
 struct EventTapeState {
     next_id: u64,
     foreground: Vec<Event>,
+    foreground_commits: Vec<ForegroundCommit>,
     bots: HashMap<String, Vec<Event>>,
     channels: HashMap<String, Vec<Event>>,
     idempotency: HashMap<(EventStream, String), Event>,
@@ -33,6 +35,7 @@ impl Default for EventTapeState {
         Self {
             next_id: 1,
             foreground: Vec::new(),
+            foreground_commits: Vec::new(),
             bots: HashMap::new(),
             channels: HashMap::new(),
             idempotency: HashMap::new(),
@@ -140,6 +143,28 @@ impl EventStore for InMemoryEventStore {
         };
         if let Some(key) = dedup_key {
             state.idempotency.insert(key, created.clone());
+        }
+        if matches!(created.stream, EventStream::Foreground) {
+            let next_version = state
+                .foreground_commits
+                .last()
+                .map_or(0, |c| c.version)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    KernelError::store(
+                        StoreErrorKind::Internal,
+                        "foreground commit version overflowed u64",
+                    )
+                })?;
+            let footprint = summarize_passive_foreground_event(&created);
+            state.foreground_commits.push(ForegroundCommit {
+                version: next_version,
+                turn_id: None,
+                first_event_id: created.id,
+                last_event_id: created.id,
+                footprint,
+                committed_at: created.created_at,
+            });
         }
         state.push_event(created.clone());
         Ok(AppendOutcome::Created(created))
@@ -271,5 +296,132 @@ impl EventStore for InMemoryEventStore {
         });
         rows.truncate(limit);
         Ok(rows)
+    }
+
+    async fn foreground_head(&self) -> kernel::Result<ForegroundHead> {
+        let state = read_lock(&self.state);
+        Ok(state
+            .foreground_commits
+            .last()
+            .map_or(ForegroundHead::default(), |c| ForegroundHead {
+                version: c.version,
+                last_event_id: c.last_event_id,
+            }))
+    }
+
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> kernel::Result<Vec<ForegroundCommit>> {
+        let state = read_lock(&self.state);
+        let start = state
+            .foreground_commits
+            .partition_point(|c| c.version <= since_version);
+        Ok(state.foreground_commits[start..].to_vec())
+    }
+
+    async fn commit_foreground(
+        &self,
+        expected_version: u64,
+        turn_id: Option<u64>,
+        events: Vec<NewEvent>,
+        footprint: ForegroundCommitFootprint,
+    ) -> kernel::Result<ForegroundCommitOutcome> {
+        if events.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "commit_foreground requires at least one Foreground event".to_owned(),
+            ));
+        }
+        if events
+            .iter()
+            .any(|ev| !matches!(ev.stream, EventStream::Foreground))
+        {
+            return Err(KernelError::InvalidArgument(
+                "commit_foreground only accepts EventStream::Foreground events".to_owned(),
+            ));
+        }
+
+        let mut state = write_lock(&self.state);
+        let current_version = state.foreground_commits.last().map_or(0, |c| c.version);
+        if current_version != expected_version {
+            return Ok(ForegroundCommitOutcome::VersionConflict { current_version });
+        }
+        let next_version = expected_version.checked_add(1).ok_or_else(|| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                "foreground commit version overflowed u64",
+            )
+        })?;
+
+        // Check idempotency conflicts across the whole batch before mutating state.
+        let mut batch_keys = std::collections::HashSet::new();
+        for ev in &events {
+            if let Some(idem) = &ev.idempotency_key
+                && (!batch_keys.insert(idem.as_str())
+                    || state
+                        .idempotency
+                        .contains_key(&(EventStream::Foreground, idem.clone())))
+            {
+                return Err(KernelError::store(
+                    StoreErrorKind::Conflict,
+                    format!("duplicate foreground idempotency key '{idem}'"),
+                ));
+            }
+        }
+
+        let committed_at = self.clock.now_ms();
+        let count = u64::try_from(events.len()).map_err(|_| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                "event batch length overflowed u64",
+            )
+        })?;
+        let next_after = state.next_id.checked_add(count).ok_or_else(|| {
+            KernelError::store(StoreErrorKind::Internal, "event id sequence overflowed u64")
+        })?;
+
+        let mut persisted = Vec::with_capacity(events.len());
+        for (id, ev) in (state.next_id..).zip(events) {
+            let exposed_key = expose_event_idempotency_key(
+                &ev.stream,
+                ev.source.as_ref(),
+                ev.idempotency_key.as_deref(),
+            );
+            let raw_key = ev.idempotency_key;
+            let created = Event {
+                id,
+                stream: ev.stream,
+                source: ev.source,
+                kind: ev.kind,
+                interrupted: ev.interrupted,
+                idempotency_key: exposed_key,
+                reply_to: ev.reply_to,
+                created_at: committed_at,
+            };
+            if let Some(key) = raw_key {
+                state
+                    .idempotency
+                    .insert((EventStream::Foreground, key), created.clone());
+            }
+            state.push_event(created.clone());
+            persisted.push(created);
+        }
+        state.next_id = next_after;
+
+        let first_event_id = persisted.first().map_or(0, |e| e.id);
+        let last_event_id = persisted.last().map_or(0, |e| e.id);
+        let commit = ForegroundCommit {
+            version: next_version,
+            turn_id,
+            first_event_id,
+            last_event_id,
+            footprint,
+            committed_at,
+        };
+        state.foreground_commits.push(commit.clone());
+        Ok(ForegroundCommitOutcome::Committed {
+            commit,
+            events: persisted,
+        })
     }
 }

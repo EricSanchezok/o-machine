@@ -399,6 +399,31 @@ impl EventStore for SaturateOnceEventStore {
     ) -> kernel::Result<Vec<kernel::store::PersistedChannelSummary>> {
         self.inner.list_channels(limit).await
     }
+
+    async fn foreground_head(&self) -> kernel::Result<kernel::store::ForegroundHead> {
+        self.inner.foreground_head().await
+    }
+
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> kernel::Result<Vec<kernel::store::ForegroundCommit>> {
+        self.inner
+            .list_foreground_commits_since(since_version)
+            .await
+    }
+
+    async fn commit_foreground(
+        &self,
+        expected_version: u64,
+        turn_id: Option<u64>,
+        events: Vec<NewEvent>,
+        footprint: kernel::store::ForegroundCommitFootprint,
+    ) -> kernel::Result<kernel::store::ForegroundCommitOutcome> {
+        self.inner
+            .commit_foreground(expected_version, turn_id, events, footprint)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -658,6 +683,32 @@ impl EventStore for FailForegroundAppendStore {
         limit: usize,
     ) -> kernel::Result<Vec<kernel::store::PersistedChannelSummary>> {
         self.inner.list_channels(limit).await
+    }
+
+    async fn foreground_head(&self) -> kernel::Result<kernel::store::ForegroundHead> {
+        self.inner.foreground_head().await
+    }
+
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> kernel::Result<Vec<kernel::store::ForegroundCommit>> {
+        self.inner
+            .list_foreground_commits_since(since_version)
+            .await
+    }
+
+    async fn commit_foreground(
+        &self,
+        _expected_version: u64,
+        _turn_id: Option<u64>,
+        _events: Vec<NewEvent>,
+        _footprint: kernel::store::ForegroundCommitFootprint,
+    ) -> kernel::Result<kernel::store::ForegroundCommitOutcome> {
+        Err(KernelError::store(
+            StoreErrorKind::Unavailable,
+            "foreground tape offline",
+        ))
     }
 }
 

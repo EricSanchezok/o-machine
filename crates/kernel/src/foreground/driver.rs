@@ -23,7 +23,7 @@ use crate::error::{KernelError, Result};
 use crate::foreground::compactor::ForegroundCompactor;
 use crate::foreground::context::{
     ForegroundContextBuild, ForegroundItemsProjection, build_foreground_context,
-    project_foreground_items,
+    capture_foreground_snapshot, project_foreground_items,
 };
 use crate::hook::HookRegistry;
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
@@ -34,7 +34,8 @@ use crate::runtime::{
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{
-    BlobStore, EventStore, NewEvent, StateStore, pending_channel_key, pin_event_blobs,
+    BlobStore, EventStore, NewEvent, StateStore, channel_input_idempotency_key,
+    pending_channel_key, pin_event_blobs,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use serde_json::json;
@@ -281,7 +282,7 @@ impl ForegroundDriver {
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
         host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
         host.turn_user_events = initial_events;
-        let compaction = self.compactor.load().await?;
+        let snapshot = capture_foreground_snapshot(self.events.as_ref(), &self.compactor).await?;
         let surface = TurnSurface::for_foreground(
             &self.capabilities,
             &self.skills,
@@ -295,7 +296,7 @@ impl ForegroundDriver {
         let (mut ctx, next_media_watermark) = build_foreground_context(ForegroundContextBuild {
             model: &model_spec,
             surface: &surface,
-            compaction: compaction.as_ref(),
+            snapshot: &snapshot,
             media_pruned_through_id: self.media_pruned_through_id.load(Ordering::Acquire),
             media_cache_ttl_ms,
             media_keep_recent_turns: cfg.media_keep_recent_turns,
@@ -370,7 +371,11 @@ impl ForegroundTurnHost<'_> {
             let ev = self
                 .driver
                 .events
-                .append(NewEvent::foreground(env.source, kind, false))
+                .append(
+                    NewEvent::foreground(env.source, kind, false).with_idempotency_key(
+                        env.channel_event_id.map(channel_input_idempotency_key),
+                    ),
+                )
                 .await?
                 .into_event();
             if let Some(ch_id) = env.channel_event_id {

@@ -10,6 +10,7 @@ mod driver;
 mod prompt;
 
 pub use compactor::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
+pub use context::ForegroundHistorySnapshot;
 
 pub(crate) use compactor::{ForegroundCompactor, ForegroundCompactorInit};
 pub(crate) use context::{

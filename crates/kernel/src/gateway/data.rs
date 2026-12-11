@@ -32,8 +32,8 @@ use crate::runtime::{
     validate_non_empty_parts,
 };
 use crate::store::{
-    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, pending_channel_key,
-    pin_event_blobs, validate_channel_reply_to,
+    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, channel_input_idempotency_key,
+    pending_channel_key, pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
@@ -787,6 +787,17 @@ impl Gateway {
         let pending_rows = self.state.scan_all(PENDING_CHANNEL_PREFIX).await?;
         for (key, raw) in pending_rows {
             if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
+                if self
+                    .events
+                    .contains_idempotency_key(
+                        Timeline::Foreground,
+                        &channel_input_idempotency_key(item.event_id),
+                    )
+                    .await?
+                {
+                    let _ = self.state.delete(&key).await;
+                    continue;
+                }
                 let header =
                     format_channel_source_header(&item.source, item.event_id, item.reply_to);
                 let delivered = self.foreground_inbox.deliver(Envelope {

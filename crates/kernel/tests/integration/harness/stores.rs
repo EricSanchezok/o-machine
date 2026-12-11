@@ -389,6 +389,7 @@ fn stream_dedup_scope(stream: &EventStream) -> String {
 #[derive(Default)]
 struct EventTapeState {
     events: Vec<Event>,
+    foreground_commits: Vec<kernel::store::ForegroundCommit>,
     idempotency: HashMap<(String, String), Event>,
 }
 
@@ -456,6 +457,19 @@ impl EventStore for TestEventStore {
                 created_at: self.clock.now_ms(),
             };
             state.idempotency.insert(dedup_key, created.clone());
+            if matches!(created.stream, EventStream::Foreground) {
+                let next_ver = state.foreground_commits.last().map_or(0, |c| c.version) + 1;
+                state
+                    .foreground_commits
+                    .push(kernel::store::ForegroundCommit {
+                        version: next_ver,
+                        turn_id: None,
+                        first_event_id: created.id,
+                        last_event_id: created.id,
+                        footprint: kernel::store::summarize_passive_foreground_event(&created),
+                        committed_at: created.created_at,
+                    });
+            }
             state.events.push(created.clone());
             return Ok(AppendOutcome::Created(created));
         }
@@ -471,6 +485,19 @@ impl EventStore for TestEventStore {
             reply_to: draft.reply_to,
             created_at: self.clock.now_ms(),
         };
+        if matches!(created.stream, EventStream::Foreground) {
+            let next_ver = state.foreground_commits.last().map_or(0, |c| c.version) + 1;
+            state
+                .foreground_commits
+                .push(kernel::store::ForegroundCommit {
+                    version: next_ver,
+                    turn_id: None,
+                    first_event_id: created.id,
+                    last_event_id: created.id,
+                    footprint: kernel::store::summarize_passive_foreground_event(&created),
+                    committed_at: created.created_at,
+                });
+        }
         state.events.push(created.clone());
         Ok(AppendOutcome::Created(created))
     }
@@ -614,6 +641,131 @@ impl EventStore for TestEventStore {
         });
         rows.truncate(limit);
         Ok(rows)
+    }
+
+    async fn foreground_head(&self) -> kernel::Result<kernel::store::ForegroundHead> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(state
+            .foreground_commits
+            .last()
+            .map_or(kernel::store::ForegroundHead::default(), |c| {
+                kernel::store::ForegroundHead {
+                    version: c.version,
+                    last_event_id: c.last_event_id,
+                }
+            }))
+    }
+
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> kernel::Result<Vec<kernel::store::ForegroundCommit>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = state
+            .foreground_commits
+            .partition_point(|c| c.version <= since_version);
+        Ok(state.foreground_commits[start..].to_vec())
+    }
+
+    async fn commit_foreground(
+        &self,
+        expected_version: u64,
+        turn_id: Option<u64>,
+        events: Vec<NewEvent>,
+        footprint: kernel::store::ForegroundCommitFootprint,
+    ) -> kernel::Result<kernel::store::ForegroundCommitOutcome> {
+        if events.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "commit_foreground requires at least one Foreground event".to_owned(),
+            ));
+        }
+        for ev in &events {
+            if !matches!(ev.stream, EventStream::Foreground) {
+                return Err(KernelError::InvalidArgument(
+                    "commit_foreground only accepts EventStream::Foreground events".to_owned(),
+                ));
+            }
+            for blob_id in referenced_blob_ids(&ev.kind) {
+                if !self.blobs.is_pinned(&blob_id) {
+                    return Err(KernelError::store(
+                        StoreErrorKind::Internal,
+                        format!("pin-before-append violated for '{blob_id}'"),
+                    ));
+                }
+            }
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_version = state.foreground_commits.last().map_or(0, |c| c.version);
+        if current_version != expected_version {
+            return Ok(kernel::store::ForegroundCommitOutcome::VersionConflict { current_version });
+        }
+        let fg_scope = stream_dedup_scope(&EventStream::Foreground);
+        let mut batch_keys = std::collections::HashSet::new();
+        for ev in &events {
+            if let Some(idem) = &ev.idempotency_key
+                && (!batch_keys.insert(idem.as_str())
+                    || state
+                        .idempotency
+                        .contains_key(&(fg_scope.clone(), idem.clone())))
+            {
+                return Err(KernelError::store(
+                    StoreErrorKind::Conflict,
+                    format!("duplicate foreground idempotency key '{idem}'"),
+                ));
+            }
+        }
+
+        let committed_at = self.clock.now_ms();
+        let mut persisted = Vec::with_capacity(events.len());
+        for ev in events {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let exposed = proto::event::expose_event_idempotency_key(
+                &ev.stream,
+                ev.source.as_ref(),
+                ev.idempotency_key.as_deref(),
+            );
+            let raw_key = ev.idempotency_key;
+            let created = Event {
+                id,
+                stream: ev.stream,
+                source: ev.source,
+                kind: ev.kind,
+                interrupted: ev.interrupted,
+                idempotency_key: exposed,
+                reply_to: ev.reply_to,
+                created_at: committed_at,
+            };
+            if let Some(key) = raw_key {
+                state
+                    .idempotency
+                    .insert((fg_scope.clone(), key), created.clone());
+            }
+            state.events.push(created.clone());
+            persisted.push(created);
+        }
+        let commit = kernel::store::ForegroundCommit {
+            version: expected_version + 1,
+            turn_id,
+            first_event_id: persisted.first().map_or(0, |e| e.id),
+            last_event_id: persisted.last().map_or(0, |e| e.id),
+            footprint,
+            committed_at,
+        };
+        state.foreground_commits.push(commit.clone());
+        Ok(kernel::store::ForegroundCommitOutcome::Committed {
+            commit,
+            events: persisted,
+        })
     }
 }
 

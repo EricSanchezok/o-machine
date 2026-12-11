@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use kernel::ManualClock;
-use kernel::store::{AppendOutcome, EventSearchFilter, EventStore, NewEvent, Timeline};
+use kernel::store::{
+    AppendOutcome, EventSearchFilter, EventStore, ForegroundCommitFootprint,
+    ForegroundCommitOutcome, ForegroundHead, NewEvent, Timeline,
+};
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::{BotId, SourceId};
@@ -17,11 +20,13 @@ use tokio::task::JoinSet;
 use crate::TestResult;
 
 pub(crate) async fn run(store: Arc<dyn EventStore>, clock: Arc<ManualClock>) -> TestResult {
+    assert_eq!(store.foreground_head().await?, ForegroundHead::default());
     verify_isolation_and_queries(&store, &clock).await?;
     verify_idempotency_and_concurrency(&store).await?;
     verify_reply_to_persistence(&store).await?;
     verify_exposed_idempotency_keys(&store).await?;
     verify_search_and_list_channels(&store, &clock).await?;
+    verify_foreground_commit_ledger(&store).await?;
     Ok(())
 }
 
@@ -562,5 +567,167 @@ async fn verify_reply_to_persistence(store: &Arc<dyn EventStore>) -> TestResult 
     assert_eq!(latest.len(), 2);
     assert_eq!(latest[0].reply_to, None);
     assert_eq!(latest[1].reply_to, Some(parent.id));
+    Ok(())
+}
+
+async fn verify_foreground_commit_ledger(store: &Arc<dyn EventStore>) -> TestResult {
+    let before = store.foreground_head().await?;
+    assert!(before.version >= 1);
+
+    // Passive `append` onto Foreground advances version (`turn_id = None`), while duplicate skips bump.
+    let passive_src = Source::new(SourceId::new("ext:voice")?, "voice");
+    let passive = store
+        .append(
+            NewEvent::foreground(Some(passive_src.clone()), user_text("voice recap"), false)
+                .with_idempotency_key(Some("9:ext:voice:v-1".to_owned())),
+        )
+        .await?;
+    assert!(!passive.is_duplicate());
+    let after_passive = store.foreground_head().await?;
+    assert_eq!(after_passive.version, before.version + 1);
+    assert_eq!(after_passive.last_event_id, passive.event().id);
+
+    let passive_dup = store
+        .append(
+            NewEvent::foreground(Some(passive_src), user_text("voice recap"), false)
+                .with_idempotency_key(Some("9:ext:voice:v-1".to_owned())),
+        )
+        .await?;
+    assert!(passive_dup.is_duplicate());
+    assert_eq!(store.foreground_head().await?, after_passive);
+
+    // Atomic batch `commit_foreground` succeeds on matching expected_version.
+    let footprint = ForegroundCommitFootprint {
+        reads: vec!["kernel:bot:*".to_owned()],
+        writes: vec!["kernel:channel:cli:mac".to_owned()],
+        summary: "replied to cli:mac".to_owned(),
+    };
+    let committed = store
+        .commit_foreground(
+            after_passive.version,
+            Some(77),
+            vec![
+                NewEvent::foreground(None, user_text("batch u1"), false)
+                    .with_idempotency_key(Some("kernel:channel_input:9001".to_owned())),
+                NewEvent::foreground(
+                    None,
+                    EventKind::Assistant(AssistantTurn {
+                        parts: vec![Part::text("batch a1")],
+                        reasoning: Vec::new(),
+                        calls: Vec::new(),
+                    }),
+                    false,
+                ),
+            ],
+            footprint.clone(),
+        )
+        .await?;
+    let ForegroundCommitOutcome::Committed { commit, events } = committed else {
+        return Err("expected Committed outcome".into());
+    };
+    assert_eq!(commit.version, after_passive.version + 1);
+    assert_eq!(commit.turn_id, Some(77));
+    assert_eq!(events.len(), 2);
+    assert_eq!(commit.first_event_id, events[0].id);
+    assert_eq!(commit.last_event_id, events[1].id);
+    assert_eq!(commit.footprint, footprint);
+
+    verify_foreground_commit_guards(store, after_passive, &commit).await?;
+
+    // Delta range query returns exactly (before.version, commit.version] in ascending order.
+    let deltas = store.list_foreground_commits_since(before.version).await?;
+    assert_eq!(deltas.len(), 2);
+    assert_eq!(deltas[0].version, after_passive.version);
+    assert_eq!(deltas[0].turn_id, None);
+    assert!(deltas[0].footprint.summary.contains("voice recap"));
+    assert_eq!(deltas[1], commit);
+
+    // Upper-bounded range pinned to `after_passive.last_event_id` excludes later committed turns.
+    let pinned_events = store
+        .range(Timeline::Foreground, 1, after_passive.last_event_id, 64)
+        .await?;
+    assert!(
+        pinned_events
+            .iter()
+            .all(|ev| ev.id <= after_passive.last_event_id),
+        "upper-bounded snapshot read must exclude events committed after snapshot head"
+    );
+    assert_eq!(
+        pinned_events.last().map(|ev| ev.id),
+        Some(after_passive.last_event_id)
+    );
+    Ok(())
+}
+
+async fn verify_foreground_commit_guards(
+    store: &Arc<dyn EventStore>,
+    stale_head: ForegroundHead,
+    commit: &kernel::store::ForegroundCommit,
+) -> TestResult {
+    // Stale expected_version returns VersionConflict without writing any events.
+    let conflict = store
+        .commit_foreground(
+            stale_head.version,
+            Some(78),
+            vec![NewEvent::foreground(None, user_text("stale"), false)],
+            ForegroundCommitFootprint::default(),
+        )
+        .await?;
+    assert_eq!(
+        conflict,
+        ForegroundCommitOutcome::VersionConflict {
+            current_version: commit.version
+        }
+    );
+    assert_eq!(
+        store.foreground_head().await?,
+        ForegroundHead {
+            version: commit.version,
+            last_event_id: commit.last_event_id,
+        }
+    );
+
+    // Invalid empty batch, non-Foreground stream, and duplicate idempotency key fail cleanly.
+    assert!(
+        store
+            .commit_foreground(
+                commit.version,
+                Some(79),
+                Vec::new(),
+                ForegroundCommitFootprint::default()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .commit_foreground(
+                commit.version,
+                Some(79),
+                vec![NewEvent::channel(
+                    SourceId::new("cli:wrong")?,
+                    None,
+                    user_text("wrong"),
+                    None
+                )],
+                ForegroundCommitFootprint::default()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .commit_foreground(
+                commit.version,
+                Some(79),
+                vec![
+                    NewEvent::foreground(None, user_text("dup"), false)
+                        .with_idempotency_key(Some("kernel:channel_input:9001".to_owned()))
+                ],
+                ForegroundCommitFootprint::default()
+            )
+            .await
+            .is_err()
+    );
     Ok(())
 }

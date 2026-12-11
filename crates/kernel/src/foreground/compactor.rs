@@ -198,9 +198,13 @@ impl ForegroundCompactor {
         let prev_cursor = current.as_ref().map_or(0, |c| c.compacted_through_id);
         let prev_summary = current.as_ref().map(|c| c.summary.as_str());
 
-        let events =
-            load_uncompacted_events(self.events.as_ref(), Timeline::Foreground, prev_cursor)
-                .await?;
+        let events = load_uncompacted_events(
+            self.events.as_ref(),
+            Timeline::Foreground,
+            prev_cursor,
+            None,
+        )
+        .await?;
 
         let Some((cut_event_id, cut_len)) = select_foreground_cut(&events, min_recent_groups)
         else {
