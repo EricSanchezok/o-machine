@@ -4,19 +4,19 @@ import { useShallow } from 'zustand/react/shallow';
 import { BoopFaceAvatar, isBoopFaceAntennaHit } from '@/avatar/boopface/BoopFaceAvatar';
 import type { AvatarVisualIntent } from '@/avatar/types';
 import { HOMIE_EVENTS, homieBridge, isTauriRuntime } from '@/bridge/client';
-import type { PetDockSide, PetDragFeedback } from '@/bridge/generated';
+import type { PetDockSide, PetDragFeedback, PetTrayMode } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
+import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
 import { PetActionBar } from '@/surfaces/pet/PetActionBar';
 import { PetBubble } from '@/surfaces/pet/PetBubble';
 import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
+import { usePetStageEnvelope } from '@/surfaces/pet/usePetStageEnvelope';
 
 const TAP_MAX_HOLD_MS = 220;
 const DOUBLE_CLICK_GUARD_MS = 320;
 const ACTION_BAR_IDLE_MS = 6_000;
-
-type PetTrayMode = 'closed' | 'actions' | 'composer';
 
 export function PetSurface() {
   // Fine-grained non-gaze selector: 20Hz `avatar.gaze` changes are consumed imperatively inside
@@ -55,7 +55,7 @@ export function PetSurface() {
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
   const togglePanel = useHomieStore((s) => s.togglePanel);
 
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  const avatarBodyRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
   const actionIdleTimerRef = useRef<number | null>(null);
   const tiltMV = useMotionValue(0);
@@ -162,13 +162,14 @@ export function PetSurface() {
     };
   }, []);
 
-  // Native 120Hz OS-cursor drag + instant 0ms Tap (arc orbs) vs Hold (press-squeeze) arbitration.
+  // Native 120Hz OS-cursor drag + instant 0ms Tap (arc orbs) vs Hold (press-squeeze) arbitration,
+  // scoped strictly to BoopFace's body container so transparent stage margins never trigger Pet.
   useEffect(() => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    return bindWindowDragSurface(stage, {
+    const body = avatarBodyRef.current;
+    if (!body) return;
+    return bindWindowDragSurface(body, {
       shouldIgnore: (clientX, clientY, detail) => {
-        if (isBoopFaceAntennaHit(stage, clientX, clientY)) return true;
+        if (isBoopFaceAntennaHit(body, clientX, clientY)) return true;
         const now = performance.now();
         const isSecondTap = now - lastDownAtRef.current < DOUBLE_CLICK_GUARD_MS;
         if (isSecondTap || detail >= 2) {
@@ -347,6 +348,12 @@ export function PetSurface() {
   const avatar: AvatarVisualIntent = previewOverride
     ? { ...storeAvatar, ...previewOverride }
     : storeAvatar;
+  const bubbleVisible = !avatar.dnd && (avatar.bubble !== null || streaming);
+  const { envelope, anchorMode, onBubbleExitComplete, onTrayExitComplete } = usePetStageEnvelope({
+    avatarSize,
+    bubbleVisible,
+    trayMode,
+  });
 
   function handleContextMenu(ev: MouseEvent<HTMLDivElement>) {
     ev.preventDefault();
@@ -396,25 +403,45 @@ export function PetSurface() {
     setTrayMode('closed');
   }
 
+  const stageStyle = isTauriRuntime()
+    ? undefined
+    : { width: envelope.widthPt, height: envelope.heightPt };
+
   return (
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <div
-          ref={stageRef}
           role="application"
           aria-label="Homie 桌宠舞台"
-          onContextMenu={handleContextMenu}
-          className="flex h-full w-full cursor-grab flex-col items-center justify-start overflow-hidden bg-transparent select-none active:cursor-grabbing"
+          data-envelope={`${envelope.widthPt}x${envelope.heightPt}`}
+          style={stageStyle}
+          className={cn(
+            'flex flex-col items-center justify-start overflow-hidden bg-transparent select-none',
+            isTauriRuntime() ? 'h-full w-full' : 'm-auto',
+          )}
         >
-          <PetBubble
-            bubble={avatar.bubble}
-            dnd={avatar.dnd}
-            composerOpen={trayMode === 'composer'}
-            onReply={handleBubbleReply}
-            onOpenPanel={handleOpenPanel}
-            onCancelTurn={() => void cancelTurn()}
-            onDismiss={() => void dismissAvatarBubble()}
-          />
+          {/* Dynamic top bubble slot (`0pt` when idle, `212pt` while bubble/thinking pill is active) */}
+          <div
+            style={anchorMode === 'top' ? { height: envelope.topPt } : undefined}
+            className={cn(
+              'w-full',
+              envelope.topPt > 0 ? 'overflow-visible' : 'overflow-hidden',
+              anchorMode === 'bottom' ? 'min-h-0 flex-1' : 'shrink-0',
+            )}
+          >
+            {envelope.topPt > 0 ? (
+              <PetBubble
+                bubble={avatar.bubble}
+                dnd={avatar.dnd}
+                composerOpen={trayMode === 'composer'}
+                onReply={handleBubbleReply}
+                onOpenPanel={handleOpenPanel}
+                onCancelTurn={() => void cancelTurn()}
+                onDismiss={() => void dismissAvatarBubble()}
+                onExitComplete={onBubbleExitComplete}
+              />
+            ) : null}
+          </div>
 
           <BoopFaceAvatar
             intent={avatar}
@@ -422,6 +449,8 @@ export function PetSurface() {
             avatarSkin={avatarSkin}
             avatarRoundness={avatarRoundness}
             avatarSize={avatarSize}
+            stageWidthPx={envelope.widthPt}
+            bodyRef={avatarBodyRef}
             fileDropHover={fileDropHover}
             pressActive={pressActive}
             lifting={lifting}
@@ -429,12 +458,20 @@ export function PetSurface() {
             tiltDeg={tiltMV}
             tapNonce={tapNonce}
             dizzyNonce={dizzyNonce}
+            onContextMenu={handleContextMenu}
             onInteract={(interaction) => void interactAvatar(interaction)}
           />
 
-          {/* Fixed 88px micro-interaction slot beneath Homie's chin (zero window resize or jump) */}
-          <div className="flex h-[88px] w-full shrink-0 items-start justify-center pt-2.5">
-            <AnimatePresence mode="wait">
+          {/* Dynamic bottom micro-interaction slot (`0pt` idle, `64pt` actions, `88pt` composer) */}
+          <div
+            style={anchorMode === 'bottom' ? { height: envelope.bottomPt } : undefined}
+            className={cn(
+              'flex w-full items-start justify-center',
+              envelope.bottomPt > 0 ? 'overflow-visible pt-2.5' : 'overflow-hidden',
+              anchorMode === 'top' ? 'min-h-0 flex-1' : 'shrink-0',
+            )}
+          >
+            <AnimatePresence mode="wait" onExitComplete={onTrayExitComplete}>
               {trayMode === 'actions' ? (
                 <PetActionBar
                   key="actions"

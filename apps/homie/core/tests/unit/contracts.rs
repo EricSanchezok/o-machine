@@ -11,8 +11,9 @@ use o_machine_homie_core::contract::{
     MachineSnapshot, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
     OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
     OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
-    PetDockSide, PetDockState, PetDragFeedback, RenameMachineInput, SendMessageInput,
-    SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode,
+    PetDockSide, PetDockState, PetDragFeedback, PetStageEnvelope, PetStageInput, PetTrayMode,
+    RenameMachineInput, SendMessageInput, SettingsPatchInput, SettingsSnapshot, TelemetryOverview,
+    ThemeMode,
 };
 use o_machine_homie_core::runtime::{
     ChatState, ForegroundActivity, extract_bubble_preview, summarize_tool_args,
@@ -26,7 +27,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 54);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 55);
     assert_eq!(ALL_IPC_EVENTS.len(), 12);
 
     let mut cmd_names = BTreeSet::new();
@@ -162,6 +163,18 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let decoded_panel: PanelWindowState =
         serde_json::from_str(&serde_json::to_string(&panel_state)?)?;
     assert_eq!(decoded_panel, panel_state);
+
+    let stage_in = PetStageInput {
+        has_bubble: true,
+        tray: PetTrayMode::Actions,
+    };
+    let decoded_stage_in: PetStageInput = serde_json::from_str(&serde_json::to_string(&stage_in)?)?;
+    assert_eq!(decoded_stage_in, stage_in);
+
+    let stage_env = PetStageEnvelope::compute(DEFAULT_AVATAR_SIZE, stage_in);
+    let decoded_stage_env: PetStageEnvelope =
+        serde_json::from_str(&serde_json::to_string(&stage_env)?)?;
+    assert_eq!(decoded_stage_env, stage_env);
 
     let telemetry: TelemetryOverview =
         serde_json::from_str(&serde_json::to_string(&TelemetryOverview::default())?)?;
@@ -516,4 +529,71 @@ fn chat_state_attaches_parallel_and_follow_up_tool_traces() -> TestResult {
     assert_eq!(msg20.tools[1].name, "memory_expire");
     assert_eq!(msg20.tools[1].status, ChatToolStatus::Ok);
     Ok(())
+}
+
+#[test]
+fn pet_stage_envelope_hugs_avatar_and_scales_across_all_modes() {
+    let idle_default = PetStageEnvelope::compute(DEFAULT_AVATAR_SIZE, PetStageInput::default());
+    assert_eq!(
+        idle_default,
+        PetStageEnvelope {
+            width_pt: 140,
+            height_pt: 136,
+            top_pt: 0,
+            avatar_slot_pt: 136,
+            bottom_pt: 0,
+        }
+    );
+
+    let idle_small = PetStageEnvelope::compute(MIN_AVATAR_SIZE, PetStageInput::default());
+    assert_eq!((idle_small.width_pt, idle_small.height_pt), (104, 100));
+
+    let idle_large = PetStageEnvelope::compute(MAX_AVATAR_SIZE, PetStageInput::default());
+    assert_eq!((idle_large.width_pt, idle_large.height_pt), (192, 188));
+
+    let actions = PetStageEnvelope::compute(
+        DEFAULT_AVATAR_SIZE,
+        PetStageInput {
+            has_bubble: false,
+            tray: PetTrayMode::Actions,
+        },
+    );
+    assert_eq!((actions.width_pt, actions.height_pt), (224, 200));
+
+    let composer = PetStageEnvelope::compute(
+        DEFAULT_AVATAR_SIZE,
+        PetStageInput {
+            has_bubble: false,
+            tray: PetTrayMode::Composer,
+        },
+    );
+    assert_eq!((composer.width_pt, composer.height_pt), (312, 224));
+
+    let bubble_only = PetStageEnvelope::compute(
+        DEFAULT_AVATAR_SIZE,
+        PetStageInput {
+            has_bubble: true,
+            tray: PetTrayMode::Closed,
+        },
+    );
+    assert_eq!((bubble_only.width_pt, bubble_only.height_pt), (312, 348));
+
+    for size in [0_u16, 72, 108, 160, 400] {
+        for has_bubble in [false, true] {
+            for tray in [
+                PetTrayMode::Closed,
+                PetTrayMode::Actions,
+                PetTrayMode::Composer,
+            ] {
+                let env = PetStageEnvelope::compute(size, PetStageInput { has_bubble, tray });
+                let clamped = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+                assert_eq!(
+                    env.height_pt,
+                    env.top_pt + env.avatar_slot_pt + env.bottom_pt
+                );
+                assert!(env.width_pt >= clamped + 32);
+                assert_eq!(env.avatar_slot_pt, clamped + 28);
+            }
+        }
+    }
 }

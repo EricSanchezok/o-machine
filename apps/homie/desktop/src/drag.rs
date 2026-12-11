@@ -19,7 +19,7 @@ use o_machine_homie_core::contract::{
 use tauri::{AppHandle, Emitter as _, LogicalPosition, Manager as _, WebviewWindow};
 
 use crate::app::{DesktopDragState, HomieAppState};
-use crate::windows::{self, PET_STAGE_WIDTH_PT, WINDOW_PET};
+use crate::windows::{self, WINDOW_PET};
 
 const DRAG_TICK: Duration = Duration::from_millis(8);
 const MAX_DRAG_DURATION: Duration = Duration::from_secs(60);
@@ -247,7 +247,8 @@ impl DragStepState {
             if is_pet {
                 #[allow(clippy::cast_possible_truncation)]
                 let tilt_deg = (self.smoothed_vx * 0.85).clamp(-MAX_TILT_DEG, MAX_TILT_DEG) as f32;
-                let near_edge = windows::detect_near_edge(window, next.x, PET_STAGE_WIDTH_PT);
+                let pet_w = f64::from(app.state::<HomieAppState>().pet_stage_envelope().width_pt);
+                let near_edge = windows::detect_near_edge(window, next.x, pet_w);
                 let edge_changed = near_edge != self.last_near_edge;
                 let tilt_changed = (tilt_deg - self.last_tilt_sent).abs() >= 0.4;
                 if just_activated
@@ -281,7 +282,7 @@ impl DragStepState {
 pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowDragOutcome {
     let drag_state = Arc::clone(app.state::<HomieAppState>().drag_state());
     let generation = drag_state.begin(window.label());
-    let _guard = DragActiveGuard {
+    let drag_guard = DragActiveGuard {
         drag_state: Arc::clone(&drag_state),
         generation,
     };
@@ -363,6 +364,7 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         end_btn_raw = raw_pressed_mouse_buttons(),
         "homie drag finished"
     );
+    drop(drag_guard);
     finalize_pet_release(&app, window.label(), state.moved);
 
     WindowDragOutcome {
@@ -374,12 +376,17 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
 }
 
 fn finalize_pet_release(app: &AppHandle, label: &str, moved: bool) {
-    if label != WINDOW_PET || !moved {
+    if label != WINDOW_PET {
         return;
     }
-    emit_pet_drag_feedback(app, PetDragFeedback::default());
-    let app_state = app.state::<HomieAppState>();
-    let runtime = app_state.runtime();
-    let side = windows::sync_pet_dock(app);
-    let _ = runtime.set_pet_dock(side, side != PetDockSide::None);
+    if moved {
+        emit_pet_drag_feedback(app, PetDragFeedback::default());
+        let app_state = app.state::<HomieAppState>();
+        let runtime = app_state.runtime();
+        let side = windows::sync_pet_dock(app);
+        let _ = runtime.set_pet_dock(side, side != PetDockSide::None);
+        windows::record_pet_anchor_from_window(app);
+    }
+    // Apply any envelope resize deferred while the drag guard was active.
+    windows::sync_pet_stage(app);
 }

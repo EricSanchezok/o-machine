@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use o_machine_homie_core::contract::HomieEvent;
+use o_machine_homie_core::contract::{HomieEvent, PetStageEnvelope, PetStageInput};
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
@@ -56,14 +56,32 @@ impl DesktopDragState {
         label.map(|l| (l, prev_gen))
     }
 
+    /// Returns `true` if `window_label` currently owns an in-flight native drag session.
+    pub fn is_active_for(&self, window_label: &str) -> bool {
+        self.active_label
+            .lock()
+            .is_ok_and(|guard| guard.as_deref() == Some(window_label))
+    }
+
     /// Cancels the active drag session ONLY if it belongs to `window_label`.
     pub fn cancel_for(&self, window_label: &str) -> Option<(String, u64)> {
-        let matches = self
-            .active_label
-            .lock()
-            .is_ok_and(|guard| guard.as_deref() == Some(window_label));
-        if matches { self.cancel() } else { None }
+        if self.is_active_for(window_label) {
+            self.cancel()
+        } else {
+            None
+        }
     }
+}
+
+/// Managed Box 1 (`pet`) dynamic tight window envelope and remembered desktop horizontal anchor.
+#[derive(Debug, Clone, Copy)]
+pub struct PetStageState {
+    /// Latest requested bubble/tray occupancy from `PetSurface`.
+    pub input: PetStageInput,
+    /// Currently applied OS window envelope dimensions.
+    pub envelope: PetStageEnvelope,
+    /// Remembered logical desktop center X of Homie's avatar while undocked.
+    pub anchor_x: Option<f64>,
 }
 
 /// Managed desktop application state injected into Tauri IPC commands and window event handlers.
@@ -72,6 +90,7 @@ pub struct HomieAppState {
     runtime: HomieRuntime,
     drag_state: Arc<DesktopDragState>,
     panel_open: Arc<AtomicBool>,
+    pet_stage: Arc<Mutex<PetStageState>>,
 }
 
 impl HomieAppState {
@@ -83,10 +102,18 @@ impl HomieAppState {
         current_exe_dir: Option<PathBuf>,
     ) -> Self {
         let layout = HomieLayout::new(homie_dir);
+        let runtime = HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir);
+        let initial_input = PetStageInput::default();
+        let initial_envelope = PetStageEnvelope::compute(runtime.avatar_size(), initial_input);
         Self {
-            runtime: HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir),
+            runtime,
             drag_state: Arc::new(DesktopDragState::default()),
             panel_open: Arc::new(AtomicBool::new(false)),
+            pet_stage: Arc::new(Mutex::new(PetStageState {
+                input: initial_input,
+                envelope: initial_envelope,
+                anchor_x: None,
+            })),
         }
     }
 
@@ -100,6 +127,52 @@ impl HomieAppState {
     #[inline]
     pub const fn drag_state(&self) -> &Arc<DesktopDragState> {
         &self.drag_state
+    }
+
+    /// Returns the full tracked Box 1 (`pet`) dynamic stage state.
+    pub fn pet_stage_state(&self) -> PetStageState {
+        self.pet_stage
+            .lock()
+            .map_or_else(|poisoned| *poisoned.into_inner(), |guard| *guard)
+    }
+
+    /// Returns the currently applied Box 1 (`pet`) tight window envelope.
+    pub fn pet_stage_envelope(&self) -> PetStageEnvelope {
+        self.pet_stage_state().envelope
+    }
+
+    /// Records the latest requested [`PetStageInput`] before dispatching an atomic frame resize.
+    pub fn update_pet_stage_input(&self, input: PetStageInput) {
+        let mut guard = self
+            .pet_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.input = input;
+    }
+
+    /// Commits the applied Box 1 (`pet`) envelope and updated undocked horizontal anchor.
+    pub fn commit_pet_stage(
+        &self,
+        input: PetStageInput,
+        envelope: PetStageEnvelope,
+        anchor_x: Option<f64>,
+    ) {
+        let mut guard = self
+            .pet_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.input = input;
+        guard.envelope = envelope;
+        guard.anchor_x = anchor_x;
+    }
+
+    /// Updates only the remembered undocked horizontal center anchor (e.g. after drag or dock toggle).
+    pub fn set_pet_anchor_x(&self, anchor_x: Option<f64>) {
+        let mut guard = self
+            .pet_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.anchor_x = anchor_x;
     }
 
     /// Updates the tracked Box 2 (`panel`) visibility flag, returning `true` only when the state

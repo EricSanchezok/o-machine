@@ -15,6 +15,7 @@ export interface PetBubbleProps {
   onOpenPanel: () => void;
   onCancelTurn: () => void;
   onDismiss: () => void;
+  onExitComplete?: () => void;
 }
 
 const SHORT_REPLY_MAX_CHARS = 90;
@@ -38,6 +39,7 @@ export function PetBubble({
   onOpenPanel,
   onCancelTurn,
   onDismiss,
+  onExitComplete,
 }: PetBubbleProps) {
   const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
   const activeCapability = useHomieStore((s) => s.chat.stream.activeCapability);
@@ -95,8 +97,8 @@ export function PetBubble({
   const showFooter = hasCommittedBubble && (hovered || truncated);
 
   return (
-    <div className="flex min-h-[160px] w-full flex-1 flex-col items-center justify-end px-3 pt-2 pb-1.5">
-      <AnimatePresence>
+    <div className="flex h-full w-full flex-col items-center justify-end px-3 pt-2 pb-1.5">
+      <AnimatePresence onExitComplete={onExitComplete}>
         {visible ? (
           <motion.div
             key="pet-bubble"

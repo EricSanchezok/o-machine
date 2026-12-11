@@ -5,7 +5,9 @@
 //! IPC commands for Domain 8 (`window`): OS-level Pet & Panel window visibility, edge-docking,
 //! dragging, and native menu.
 
-use o_machine_homie_core::contract::{PanelWindowState, WindowDragOutcome};
+use o_machine_homie_core::contract::{
+    PanelWindowState, PetStageEnvelope, PetStageInput, WindowDragOutcome,
+};
 use tauri::{AppHandle, WebviewWindow};
 
 use crate::{drag, menu, windows};
@@ -50,6 +52,12 @@ pub fn homie_window_toggle_pet(app: AppHandle) {
 #[allow(clippy::needless_pass_by_value)]
 pub fn homie_window_toggle_pet_dock(app: AppHandle) {
     windows::toggle_pet_dock(&app);
+}
+
+/// Synchronizes Box 1 (`pet`)'s dynamic tight OS window envelope around Homie's locked anchor.
+#[tauri::command]
+pub async fn homie_window_set_pet_stage(app: AppHandle, input: PetStageInput) -> PetStageEnvelope {
+    windows::set_pet_stage(app, input).await
 }
 
 /// Displays Homie's native OS right-click context menu anchored to Box 1 (`pet`).

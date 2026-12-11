@@ -74,6 +74,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         window::homie_window_toggle_panel,
         window::homie_window_toggle_pet,
         window::homie_window_toggle_pet_dock,
+        window::homie_window_set_pet_stage,
         window::homie_window_show_pet_menu,
         window::homie_window_track_drag,
         window::homie_window_stop_drag,

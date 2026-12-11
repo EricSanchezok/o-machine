@@ -116,6 +116,8 @@ pub const CMD_WINDOW_TOGGLE_PANEL: &str = "homie_window_toggle_panel";
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 /// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
 pub const CMD_WINDOW_TOGGLE_PET_DOCK: &str = "homie_window_toggle_pet_dock";
+/// Synchronize Box 1 (`pet`)'s dynamic tight OS window envelope around Homie's locked anchor.
+pub const CMD_WINDOW_SET_PET_STAGE: &str = "homie_window_set_pet_stage";
 /// Open the native OS right-click context menu anchored to Box 1 (`pet`).
 pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 /// Track a native OS-cursor window drag (and Pet click-vs-hold-vs-drag arbitration) until release.
@@ -225,6 +227,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_TOGGLE_PANEL", CMD_WINDOW_TOGGLE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
     ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
+    ("WINDOW_SET_PET_STAGE", CMD_WINDOW_SET_PET_STAGE),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),

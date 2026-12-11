@@ -6,18 +6,18 @@
 
 use std::time::{Duration, Instant};
 
-use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState};
+use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState, PetStageEnvelope};
 use tauri::{AppHandle, Manager as _};
 
 use crate::app::HomieAppState;
-use crate::windows::{self, WINDOW_PET, pet_avatar_center_y_pt};
+use crate::windows::{self, WINDOW_PET};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAZE_RADIUS_PT: f64 = 480.0;
 const NEAR_RADIUS_PT: f64 = 135.0;
 const CURSOR_IDLE_RELAX: Duration = Duration::from_secs(6);
 const PEEK_TUCK_DELAY: Duration = Duration::from_millis(1_100);
-const PEEK_TRIGGER_DEPTH_PT: f64 = 115.0;
+const PEEK_TRIGGER_MIN_DEPTH_PT: f64 = 52.0;
 
 /// Spawns the background 20Hz global cursor gaze & edge-dock peek sampler.
 ///
@@ -76,7 +76,10 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 last_move_at = now;
             }
 
-            let runtime = app.state::<HomieAppState>().runtime().clone();
+            let app_state = app.state::<HomieAppState>();
+            let runtime = app_state.runtime().clone();
+            let envelope = app_state.pet_stage_envelope();
+            let avatar_size = runtime.avatar_size();
             let pet_focused = pet.is_focused().unwrap_or(false);
             let snapshot = runtime.avatar_snapshot();
 
@@ -91,6 +94,8 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 local_y,
                 pet_w,
                 pet_h,
+                envelope,
+                avatar_size,
                 pet_focused,
                 now,
                 &mut leave_peek_at,
@@ -101,7 +106,8 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 AvatarGaze::default()
             } else {
                 let center_x = pet_x + pet_w * 0.5;
-                let center_y = pet_y + pet_avatar_center_y_pt(runtime.avatar_size());
+                let center_y =
+                    pet_y + f64::from(envelope.top_pt) + f64::from(envelope.avatar_slot_pt) * 0.5;
                 let offset_x = cx - center_x;
                 let offset_y = cy - center_y;
                 let dist = offset_x.hypot(offset_y);
@@ -126,6 +132,8 @@ fn evaluate_dock_peek(
     local_y: f64,
     pet_w: f64,
     pet_h: f64,
+    envelope: PetStageEnvelope,
+    avatar_size: u16,
     pet_focused: bool,
     now: Instant,
     leave_peek_at: &mut Option<Instant>,
@@ -140,11 +148,14 @@ fn evaluate_dock_peek(
         return current;
     }
 
-    let in_vertical_band = local_y >= 110.0 && local_y <= pet_h + 16.0;
+    let avatar_top = f64::from(envelope.top_pt) - 8.0;
+    let avatar_bottom = f64::from(envelope.top_pt + envelope.avatar_slot_pt) + 16.0;
+    let trigger_depth = (f64::from(avatar_size) * 0.58).max(PEEK_TRIGGER_MIN_DEPTH_PT);
+    let in_vertical_band = local_y >= avatar_top && local_y <= avatar_bottom;
     let in_trigger_zone = match current.side {
-        PetDockSide::Left => in_vertical_band && (-12.0..=PEEK_TRIGGER_DEPTH_PT).contains(&local_x),
+        PetDockSide::Left => in_vertical_band && (-12.0..=trigger_depth).contains(&local_x),
         PetDockSide::Right => {
-            in_vertical_band && (pet_w - PEEK_TRIGGER_DEPTH_PT..=pet_w + 12.0).contains(&local_x)
+            in_vertical_band && (pet_w - trigger_depth..=pet_w + 12.0).contains(&local_x)
         }
         PetDockSide::None => false,
     };

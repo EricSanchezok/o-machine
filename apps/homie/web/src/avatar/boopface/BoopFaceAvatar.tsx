@@ -9,8 +9,7 @@ import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 export { isBoopFaceAntennaHit };
 
 const LIFT_TILT_SPRING = { stiffness: 320, damping: 22, mass: 0.65 };
-const PET_STAGE_WIDTH_PX = 312;
-const AVATAR_SLOT_PADDING_PX = 16;
+const AVATAR_SLOT_PADDING_PX = 28;
 
 /**
  * Single-track 3D expressive companion powered by `boopface@0.9.2` (`view="3d"`).
@@ -30,6 +29,8 @@ export function BoopFaceAvatar({
   avatarSkin,
   avatarRoundness,
   avatarSize,
+  stageWidthPx,
+  bodyRef,
   fileDropHover,
   pressActive,
   lifting,
@@ -37,6 +38,7 @@ export function BoopFaceAvatar({
   tiltDeg,
   tapNonce,
   dizzyNonce,
+  onContextMenu,
   onInteract,
 }: AvatarViewProps) {
   const clampedSize = Math.max(72, Math.min(160, Math.round(avatarSize)));
@@ -73,10 +75,10 @@ export function BoopFaceAvatar({
 
   const springTilt = useSpring(tiltDeg, LIFT_TILT_SPRING);
 
-  // Edge-dock half-peek transform (proportional to `avatarSize` so ~44% peeks out flush with
-  // the monitor edge at every size from 72px to 160px, with zero air gap).
+  // Edge-dock half-peek transform (proportional to live envelope width & `avatarSize` so ~44%
+  // peeks out flush with the monitor edge at every size and envelope width, with zero air gap).
   const dockTucked = !lifting && intent.dock.side !== 'none' && !intent.dock.peeking;
-  const dockOffsetPx = Math.round(PET_STAGE_WIDTH_PX / 2 - clampedSize * 0.22);
+  const dockOffsetPx = Math.round(stageWidthPx / 2 - clampedSize * 0.22);
   const dockX = !dockTucked ? 0 : intent.dock.side === 'left' ? -dockOffsetPx : dockOffsetPx;
   const dockRotate = !dockTucked ? 0 : intent.dock.side === 'left' ? 14 : -14;
   const magnetLean = !lifting
@@ -185,14 +187,24 @@ export function BoopFaceAvatar({
             );
           })}
 
-          {/* Native 3D BoopFace Web Component mount */}
+          {/* Tight interactive BoopFace hit zone (owns tap, drag, and native context menu) */}
           <div
-            ref={bridge.hostRef}
-            className="relative z-10 flex items-center justify-center"
-            style={{
-              opacity: intent.connection === 'offline' ? 0.84 : 1,
-            }}
-          />
+            ref={bodyRef}
+            role="application"
+            aria-label="Homie 桌宠"
+            onContextMenu={onContextMenu}
+            style={{ width: clampedSize + 8, height: clampedSize + 8 }}
+            className="relative z-10 flex cursor-grab items-center justify-center active:cursor-grabbing"
+          >
+            {/* Native 3D BoopFace Web Component mount */}
+            <div
+              ref={bridge.hostRef}
+              className="relative flex items-center justify-center"
+              style={{
+                opacity: intent.connection === 'offline' ? 0.84 : 1,
+              }}
+            />
+          </div>
 
           {/* Discreet connection warning dot ONLY when reconnecting/offline (zero white-ringed unread badge) */}
           {showWarn ? (

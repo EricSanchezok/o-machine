@@ -31,6 +31,8 @@ import {
   type OracleSnapshot,
   type PairMachineInput,
   type PanelWindowState,
+  type PetStageEnvelope,
+  type PetStageInput,
   type RenameMachineInput,
   type SendMessageInput,
   type SettingsPatchInput,
@@ -433,6 +435,28 @@ export const homieBridge = {
   async togglePetDock(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET_DOCK);
+  },
+
+  async setPetStage(input: PetStageInput): Promise<PetStageEnvelope> {
+    if (!isTauriRuntime()) {
+      const clamped = Math.max(
+        72,
+        Math.min(160, Math.round(browserSettings.preferences.avatarSize)),
+      );
+      const avatarSlotPt = clamped + 28;
+      const topPt = input.hasBubble ? 212 : 0;
+      const bottomPt = input.tray === 'composer' ? 88 : input.tray === 'actions' ? 64 : 0;
+      const trayMinW = input.tray === 'composer' ? 312 : input.tray === 'actions' ? 224 : 0;
+      const widthPt = Math.max(clamped + 32, trayMinW, input.hasBubble ? 312 : 0);
+      return {
+        widthPt,
+        heightPt: topPt + avatarSlotPt + bottomPt,
+        topPt,
+        avatarSlotPt,
+        bottomPt,
+      };
+    }
+    return invoke<PetStageEnvelope>(HOMIE_COMMANDS.WINDOW_SET_PET_STAGE, { input });
   },
 
   async showPetContextMenu(): Promise<void> {

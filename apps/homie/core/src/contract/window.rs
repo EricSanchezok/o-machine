@@ -2,12 +2,31 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain 8 (`window`): native OS window drag outcome and live tactile lift/magnet feedback DTOs.
+//! Domain 8 (`window`): native OS window drag outcome, dynamic tight Pet stage envelope, and
+//! live tactile lift/magnet feedback DTOs.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::contract::avatar::PetDockSide;
+use crate::contract::settings::{MAX_AVATAR_SIZE, MIN_AVATAR_SIZE};
+
+/// Horizontal breathing room added around `avatar_size` for antenna tilt, lift scale, and orbiting bots.
+pub const PET_AVATAR_WIDTH_PAD_PT: u16 = 32;
+/// Vertical breathing room added around `avatar_size` for lift (`y: -7, scale: 1.06`) and shadow.
+pub const PET_AVATAR_HEIGHT_PAD_PT: u16 = 28;
+/// Top bubble slot height reserved strictly while a thinking pill or reply bubble is mounted.
+pub const PET_BUBBLE_TOP_PT: u16 = 212;
+/// Minimum stage width required while a reply bubble is mounted (`288pt` bubble + `24pt` margins).
+pub const PET_BUBBLE_MIN_WIDTH_PT: u16 = 312;
+/// Bottom slot height reserved while `PetActionBar` (4 floating droplet orbs) is mounted.
+pub const PET_ACTIONS_BOTTOM_PT: u16 = 64;
+/// Minimum stage width required while `PetActionBar` is mounted.
+pub const PET_ACTIONS_MIN_WIDTH_PT: u16 = 224;
+/// Bottom slot height reserved while `PetMiniComposer` (input capsule + attachment chips) is mounted.
+pub const PET_COMPOSER_BOTTOM_PT: u16 = 88;
+/// Minimum stage width required while `PetMiniComposer` is mounted (`276pt` capsule + shadow margins).
+pub const PET_COMPOSER_MIN_WIDTH_PT: u16 = 312;
 
 /// Outcome returned when a native OS-cursor window drag/press interaction completes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -41,4 +60,79 @@ pub struct PetDragFeedback {
 pub struct PanelWindowState {
     /// `true` while Box 2 (`panel`) is visible and unminimized on screen.
     pub open: bool,
+}
+
+/// Active bottom micro-interaction tray beneath Homie's chin inside Box 1 (`pet`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PetTrayMode {
+    /// Idle compact posture (no bottom tray mounted).
+    #[default]
+    Closed,
+    /// Four floating droplet action orbs (`PetActionBar`).
+    Actions,
+    /// Inline quick-chat capsule (`PetMiniComposer`).
+    Composer,
+}
+
+/// Desired Box 1 (`pet`) stage occupancy reported by `PetSurface` so the OS window hugs Homie tightly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PetStageInput {
+    /// `true` while a thinking pill or committed `PetBubble` is mounted (including exit fade).
+    pub has_bubble: bool,
+    /// Currently mounted bottom micro-tray (kept active until exit animation finishes).
+    pub tray: PetTrayMode,
+}
+
+/// Canonical logical geometry of Box 1 (`pet`) computed from `(avatar_size, PetStageInput)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PetStageEnvelope {
+    /// Total logical window width in desktop points.
+    pub width_pt: u16,
+    /// Total logical window height in desktop points (`top_pt + avatar_slot_pt + bottom_pt`).
+    pub height_pt: u16,
+    /// Height reserved above the avatar slot for `PetBubble` (`0` when no bubble is mounted).
+    pub top_pt: u16,
+    /// Height reserved for Homie's 3D `BoopFace` body, antenna, lift headroom, and orbiting bots.
+    pub avatar_slot_pt: u16,
+    /// Height reserved below the avatar slot for `PetActionBar` or `PetMiniComposer` (`0` when closed).
+    pub bottom_pt: u16,
+}
+
+impl PetStageEnvelope {
+    /// Computes the exact single-source Box 1 (`pet`) envelope for `avatar_size` (`72..=160`) and
+    /// active bubble/tray occupancy.
+    #[must_use]
+    pub fn compute(avatar_size: u16, input: PetStageInput) -> Self {
+        let clamped = avatar_size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let avatar_slot_pt = clamped + PET_AVATAR_HEIGHT_PAD_PT;
+        let top_pt = if input.has_bubble {
+            PET_BUBBLE_TOP_PT
+        } else {
+            0
+        };
+        let (bottom_pt, tray_min_w) = match input.tray {
+            PetTrayMode::Closed => (0, 0),
+            PetTrayMode::Actions => (PET_ACTIONS_BOTTOM_PT, PET_ACTIONS_MIN_WIDTH_PT),
+            PetTrayMode::Composer => (PET_COMPOSER_BOTTOM_PT, PET_COMPOSER_MIN_WIDTH_PT),
+        };
+        let bubble_min_w = if input.has_bubble {
+            PET_BUBBLE_MIN_WIDTH_PT
+        } else {
+            0
+        };
+        let width_pt = (clamped + PET_AVATAR_WIDTH_PAD_PT)
+            .max(tray_min_w)
+            .max(bubble_min_w);
+        let height_pt = top_pt + avatar_slot_pt + bottom_pt;
+        Self {
+            width_pt,
+            height_pt,
+            top_pt,
+            avatar_slot_pt,
+            bottom_pt,
+        }
+    }
 }

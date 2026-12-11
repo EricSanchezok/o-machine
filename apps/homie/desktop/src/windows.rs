@@ -2,16 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Strictly two-window (`pet` + `panel`) lifecycle management, fixed zero-jump Pet stage,
-//! native macOS Overlay traffic lights + vibrancy, Pet-First startup, and edge-dock snapping.
+//! Strictly two-window (`pet` + `panel`) lifecycle management, dynamic anchor-locked tight Pet
+//! envelope (zero-jump atomic macOS `NSWindow::setFrame_display`), native macOS Overlay traffic
+//! lights + vibrancy, Pet-First startup, and edge-dock snapping.
 
 use o_machine_homie_core::contract::{
     ConnectionState, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_SUMMON, PanelWindowState,
-    PetDockSide,
+    PetDockSide, PetStageEnvelope, PetStageInput, PetTrayMode,
 };
 use tauri::{
     AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _, WebviewWindow, WindowEvent,
 };
+use tokio::sync::oneshot;
 
 use crate::app::HomieAppState;
 use crate::{drag, menu};
@@ -21,26 +23,12 @@ pub const WINDOW_PET: &str = "pet";
 /// Canonical Tauri window label for Box 2 (focused companion panel).
 pub const WINDOW_PANEL: &str = "panel";
 
-/// Single fixed dimensions of Box 1 (`pet`): `flex-1` elastic scrollable bubble + dynamic avatar slot + `88pt` bottom orb/composer slot.
-pub(crate) const PET_STAGE_WIDTH_PT: f64 = 312.0;
-pub(crate) const PET_STAGE_HEIGHT_PT: f64 = 424.0;
-const PET_BOTTOM_SLOT_HEIGHT_PT: f64 = 88.0;
-const PET_AVATAR_SLOT_PAD_PT: f64 = 16.0;
 /// Comfortable default width/height for Box 2 (`panel`) upgraded to a two-column Control Center.
 const PANEL_DEFAULT_WIDTH_PT: f64 = 880.0;
 const PANEL_DEFAULT_HEIGHT_PT: f64 = 640.0;
 const PANEL_MIN_COMFORTABLE_WIDTH_PT: f64 = 520.0;
 /// Unified left/right horizontal edge threshold for both magnetic drag preview and release snap.
 pub(crate) const EDGE_SNAP_THRESHOLD_PT: f64 = 32.0;
-
-/// Computes Homie's vertical head/eye center in logical window points from `avatar_size` (`72..=160`)
-/// under `PetSurface`'s bottom-anchored tight vertical layout.
-#[inline]
-pub(crate) fn pet_avatar_center_y_pt(avatar_size: u16) -> f64 {
-    PET_STAGE_HEIGHT_PT
-        - PET_BOTTOM_SLOT_HEIGHT_PT
-        - f64::midpoint(f64::from(avatar_size), PET_AVATAR_SLOT_PAD_PT)
-}
 
 const PANEL_GAP_PT: f64 = 14.0;
 const SCREEN_MARGIN_PT: f64 = 16.0;
@@ -91,8 +79,8 @@ pub(crate) fn detect_near_edge(win: &WebviewWindow, win_x: f64, win_w: f64) -> P
 }
 
 /// Applies native macOS Overlay traffic lights & vibrancy to `panel`, enforces Pet-First startup
-/// visibility (hiding `panel` when paired, showing only when unpaired), normalizes `pet` to its
-/// fixed `312×424` stage cleanly inside the monitor work area, and attaches window/menu handlers.
+/// visibility (hiding `panel` when paired, showing only when unpaired), initializes `pet` to its
+/// dynamic idle tight envelope cleanly inside the monitor work area, and attaches window/menu handlers.
 pub fn configure_windows(app: &AppHandle) {
     let is_unpaired = app
         .state::<HomieAppState>()
@@ -171,13 +159,20 @@ pub fn configure_windows(app: &AppHandle) {
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         let _ = pet.set_decorations(false);
         // Restore only saved desktop coordinates for `pet` — never restore persisted `SIZE` from
-        // older window-state files onto Homie's fixed `312×424` companion stage.
+        // older window-state files onto Homie's dynamic tight companion envelope.
         #[cfg(desktop)]
         {
             use tauri_plugin_window_state::{StateFlags, WindowExt as _};
             let _ = pet.restore_state(StateFlags::POSITION);
         }
-        let _ = pet.set_size(LogicalSize::new(PET_STAGE_WIDTH_PT, PET_STAGE_HEIGHT_PT));
+        let app_state = app.state::<HomieAppState>();
+        let initial_input = PetStageInput::default();
+        let initial_envelope =
+            PetStageEnvelope::compute(app_state.runtime().avatar_size(), initial_input);
+        let _ = pet.set_size(LogicalSize::new(
+            f64::from(initial_envelope.width_pt),
+            f64::from(initial_envelope.height_pt),
+        ));
 
         let pet_app = app.clone();
         pet.on_window_event(move |event| {
@@ -185,19 +180,23 @@ pub fn configure_windows(app: &AppHandle) {
                 drag::cancel_active_drag_for(&pet_app, WINDOW_PET);
             }
         });
-        place_pet_cleanly_on_startup(app, &pet, is_unpaired);
+        place_pet_cleanly_on_startup(app, &pet, is_unpaired, initial_envelope);
         menu::attach_pet_menu_handler(app, &pet);
 
         let initial_side = sync_pet_dock(app);
-        let _ = app
-            .state::<HomieAppState>()
-            .runtime()
-            .set_pet_dock(initial_side, false);
+        let _ = app_state.runtime().set_pet_dock(initial_side, false);
+        app_state.commit_pet_stage(initial_input, initial_envelope, None);
+        record_pet_anchor_from_window(app);
         let _ = pet.show();
     }
 }
 
-fn place_pet_cleanly_on_startup(app: &AppHandle, pet: &WebviewWindow, panel_visible: bool) {
+fn place_pet_cleanly_on_startup(
+    app: &AppHandle,
+    pet: &WebviewWindow,
+    panel_visible: bool,
+    envelope: PetStageEnvelope,
+) {
     let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
     let Some(area) = monitor_work_area_logical(pet, scale) else {
         return;
@@ -207,6 +206,8 @@ fn place_pet_cleanly_on_startup(app: &AppHandle, pet: &WebviewWindow, panel_visi
     };
     let pet_x = f64::from(pet_pos.x) / scale;
     let pet_y = f64::from(pet_pos.y) / scale;
+    let stage_w = f64::from(envelope.width_pt);
+    let stage_h = f64::from(envelope.height_pt);
 
     let overlaps_visible_panel = panel_visible
         && app.get_webview_window(WINDOW_PANEL).is_some_and(|panel| {
@@ -220,23 +221,199 @@ fn place_pet_cleanly_on_startup(app: &AppHandle, pet: &WebviewWindow, panel_visi
             let py = f64::from(p_pos.y) / scale;
             let pw = f64::from(p_size.width) / scale;
             let ph = f64::from(p_size.height) / scale;
-            pet_x < px + pw
-                && pet_x + PET_STAGE_WIDTH_PT > px
-                && pet_y < py + ph
-                && pet_y + PET_STAGE_HEIGHT_PT > py
+            pet_x < px + pw && pet_x + stage_w > px && pet_y < py + ph && pet_y + stage_h > py
         });
 
-    let max_x = (area.right - PET_STAGE_WIDTH_PT).max(area.left);
-    let max_y = (area.bottom - PET_STAGE_HEIGHT_PT).max(area.top);
+    let max_x = (area.right - stage_w).max(area.left);
+    let max_y = (area.bottom - stage_h).max(area.top);
 
     if overlaps_visible_panel || (pet_x <= area.left + 2.0 && pet_y <= area.top + 2.0) {
-        let target_x = (area.right - PET_STAGE_WIDTH_PT - FIRST_RUN_PET_MARGIN_PT).max(area.left);
-        let target_y = (area.bottom - PET_STAGE_HEIGHT_PT - FIRST_RUN_PET_MARGIN_PT).max(area.top);
+        let target_x = (area.right - stage_w - FIRST_RUN_PET_MARGIN_PT).max(area.left);
+        let target_y = (area.bottom - stage_h - FIRST_RUN_PET_MARGIN_PT).max(area.top);
         let _ = pet.set_position(LogicalPosition::new(target_x, target_y));
     } else if pet_x < area.left || pet_x > max_x || pet_y < area.top || pet_y > max_y {
         let clamped_x = pet_x.clamp(area.left, max_x);
         let clamped_y = pet_y.clamp(area.top, max_y);
         let _ = pet.set_position(LogicalPosition::new(clamped_x, clamped_y));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_window_frame_atomic_on_main_thread(
+    win: &WebviewWindow,
+    target_x: f64,
+    target_y: f64,
+    dx: f64,
+    dy_down: f64,
+    width: f64,
+    height: f64,
+) {
+    use objc2_app_kit::NSApplication;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_foundation::MainThreadMarker;
+
+    if let (Some(mtm), Ok(raw_win)) = (MainThreadMarker::new(), win.ns_window()) {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        for ns_win in ns_app.windows() {
+            let candidate = std::ptr::from_ref(&*ns_win).cast::<std::ffi::c_void>();
+            if std::ptr::eq(candidate, raw_win.cast_const()) {
+                let cur = ns_win.frame();
+                let next_x = (cur.origin.x + dx).round();
+                // AppKit origin is bottom-left (Y-up); moving top-left downward by `dy_down`
+                // lowers `top = origin.y + size.height` by `dy_down`.
+                let next_y = (cur.origin.y + cur.size.height - dy_down - height).round();
+                let next_frame = CGRect::new(
+                    CGPoint::new(next_x, next_y),
+                    CGSize::new(width.round(), height.round()),
+                );
+                ns_win.setFrame_display(next_frame, true);
+                return;
+            }
+        }
+    }
+
+    let _ = win.set_position(LogicalPosition::new(target_x.round(), target_y.round()));
+    let _ = win.set_size(LogicalSize::new(width.round(), height.round()));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_window_frame_atomic_on_main_thread(
+    win: &WebviewWindow,
+    target_x: f64,
+    target_y: f64,
+    _dx: f64,
+    _dy_down: f64,
+    width: f64,
+    height: f64,
+) {
+    let _ = win.set_position(LogicalPosition::new(target_x.round(), target_y.round()));
+    let _ = win.set_size(LogicalSize::new(width.round(), height.round()));
+}
+
+fn apply_pet_stage_on_main_thread(app: &AppHandle) -> PetStageEnvelope {
+    let app_state = app.state::<HomieAppState>();
+    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
+        return app_state.pet_stage_envelope();
+    };
+    if app_state.drag_state().is_active_for(WINDOW_PET) {
+        return app_state.pet_stage_envelope();
+    }
+
+    let stage = app_state.pet_stage_state();
+    let runtime = app_state.runtime();
+    let next = PetStageEnvelope::compute(runtime.avatar_size(), stage.input);
+    let expanding = stage.input.has_bubble || stage.input.tray != PetTrayMode::Closed;
+
+    let mut dock = runtime.avatar_snapshot().dock;
+    if expanding && dock.side != PetDockSide::None && !dock.peeking {
+        let _ = runtime.set_pet_dock(dock.side, true);
+        dock.peeking = true;
+    }
+
+    let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
+    let (Some(area), Ok(pos), Ok(size)) = (
+        monitor_work_area_logical(&pet, scale),
+        pet.outer_position(),
+        pet.outer_size(),
+    ) else {
+        app_state.commit_pet_stage(stage.input, next, stage.anchor_x);
+        return next;
+    };
+
+    let cur_x = f64::from(pos.x) / scale;
+    let cur_y = f64::from(pos.y) / scale;
+    let cur_w = f64::from(size.width) / scale;
+    let cur_h = f64::from(size.height) / scale;
+    let prev = stage.envelope;
+    let next_w = f64::from(next.width_pt);
+    let next_h = f64::from(next.height_pt);
+
+    let avatar_center_y = cur_y + f64::from(prev.top_pt) + f64::from(prev.avatar_slot_pt) * 0.5;
+    let max_y = (area.bottom - next_h).max(area.top);
+    let target_y =
+        (avatar_center_y - f64::from(next.top_pt) - f64::from(next.avatar_slot_pt) * 0.5)
+            .clamp(area.top, max_y);
+
+    let max_x = (area.right - next_w).max(area.left);
+    let (target_x, next_anchor_x) = match dock.side {
+        PetDockSide::Left => (area.left, None),
+        PetDockSide::Right => (max_x, None),
+        PetDockSide::None => {
+            let anchor_x = stage.anchor_x.unwrap_or(cur_x + cur_w * 0.5);
+            (
+                (anchor_x - next_w * 0.5).clamp(area.left, max_x),
+                Some(anchor_x),
+            )
+        }
+    };
+
+    let dx = target_x - cur_x;
+    let dy_down = target_y - cur_y;
+    let changed = (cur_w - next_w).abs() >= 0.5
+        || (cur_h - next_h).abs() >= 0.5
+        || dx.abs() >= 0.5
+        || dy_down.abs() >= 0.5;
+    if changed {
+        apply_window_frame_atomic_on_main_thread(
+            &pet, target_x, target_y, dx, dy_down, next_w, next_h,
+        );
+    }
+
+    app_state.commit_pet_stage(stage.input, next, next_anchor_x);
+    next
+}
+
+/// Updates Box 1 (`pet`)'s dynamic tight envelope from `PetSurface` and awaits completion of the
+/// atomic main-thread frame transition so multi-step expansions stay strictly jump-free.
+pub async fn set_pet_stage(app: AppHandle, input: PetStageInput) -> PetStageEnvelope {
+    let app_state = app.state::<HomieAppState>();
+    app_state.update_pet_stage_input(input);
+    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
+        return PetStageEnvelope::compute(app_state.runtime().avatar_size(), input);
+    };
+
+    let (tx, rx) = oneshot::channel();
+    let app_for_main = app.clone();
+    if pet
+        .run_on_main_thread(move || {
+            let applied = apply_pet_stage_on_main_thread(&app_for_main);
+            let _ = tx.send(applied);
+        })
+        .is_err()
+    {
+        return app_state.pet_stage_envelope();
+    }
+
+    rx.await.unwrap_or_else(|_| app_state.pet_stage_envelope())
+}
+
+/// Schedules a non-blocking main-thread synchronization of Box 1 (`pet`)'s dynamic tight envelope
+/// (used after `avatarSize` slider edits or drag completion).
+pub fn sync_pet_stage(app: &AppHandle) {
+    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
+        return;
+    };
+    let app_for_main = app.clone();
+    let _ = pet.run_on_main_thread(move || {
+        let _ = apply_pet_stage_on_main_thread(&app_for_main);
+    });
+}
+
+/// Records Box 1 (`pet`)'s live horizontal center as the remembered undocked anchor after a drag
+/// or manual dock toggle.
+pub fn record_pet_anchor_from_window(app: &AppHandle) {
+    let Some(pet) = app.get_webview_window(WINDOW_PET) else {
+        return;
+    };
+    let app_state = app.state::<HomieAppState>();
+    if app_state.runtime().avatar_snapshot().dock.side != PetDockSide::None {
+        app_state.set_pet_anchor_x(None);
+        return;
+    }
+    let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
+    if let (Ok(pos), Ok(size)) = (pet.outer_position(), pet.outer_size()) {
+        let center_x = (f64::from(pos.x) + f64::from(size.width) * 0.5) / scale;
+        app_state.set_pet_anchor_x(Some(center_x));
     }
 }
 
@@ -469,6 +646,7 @@ pub fn toggle_pet_dock(app: &AppHandle) {
     };
 
     let _ = runtime.set_pet_dock(next_side, false);
+    record_pet_anchor_from_window(app);
 }
 
 /// Toggles Box 1 (`pet`) visibility.

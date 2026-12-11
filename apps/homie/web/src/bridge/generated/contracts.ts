@@ -845,6 +845,40 @@ export type PanelWindowState = {
  */
 open: boolean, };
 
+export type PetTrayMode = "closed" | "actions" | "composer";
+
+export type PetStageInput = { 
+/**
+ * `true` while a thinking pill or committed `PetBubble` is mounted (including exit fade).
+ */
+hasBubble: boolean, 
+/**
+ * Currently mounted bottom micro-tray (kept active until exit animation finishes).
+ */
+tray: PetTrayMode, };
+
+export type PetStageEnvelope = { 
+/**
+ * Total logical window width in desktop points.
+ */
+widthPt: number, 
+/**
+ * Total logical window height in desktop points (`top_pt + avatar_slot_pt + bottom_pt`).
+ */
+heightPt: number, 
+/**
+ * Height reserved above the avatar slot for `PetBubble` (`0` when no bubble is mounted).
+ */
+topPt: number, 
+/**
+ * Height reserved for Homie's 3D `BoopFace` body, antenna, lift headroom, and orbiting bots.
+ */
+avatarSlotPt: number, 
+/**
+ * Height reserved below the avatar slot for `PetActionBar` or `PetMiniComposer` (`0` when closed).
+ */
+bottomPt: number, };
+
 export type TelemetryWindow = "day" | "week" | "month";
 
 export type TelemetryOverviewInput = { 

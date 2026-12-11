@@ -1,4 +1,5 @@
 import type { MotionValue } from 'motion/react';
+import type { MouseEventHandler, RefObject } from 'react';
 import type { AvatarIntent, AvatarInteraction, PetDockSide } from '@/bridge/generated';
 
 /**
@@ -14,6 +15,8 @@ export interface AvatarViewProps {
   avatarSkin: string;
   avatarRoundness: number;
   avatarSize: number;
+  stageWidthPx: number;
+  bodyRef?: RefObject<HTMLDivElement | null>;
   fileDropHover: boolean;
   pressActive: boolean;
   lifting: boolean;
@@ -21,5 +24,6 @@ export interface AvatarViewProps {
   tiltDeg: MotionValue<number>;
   tapNonce: number;
   dizzyNonce: number;
+  onContextMenu?: MouseEventHandler<HTMLDivElement>;
   onInteract: (interaction: AvatarInteraction) => void;
 }
