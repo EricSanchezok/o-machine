@@ -47,6 +47,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             output: "rows=42".to_owned(),
         })],
@@ -1088,6 +1089,7 @@ fn static_bot_cap(name: &str, output: &str) -> Arc<dyn kernel::capability::Capab
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         },
         output: output.to_owned(),
     })
@@ -2498,6 +2500,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: proto::capability::InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             seen: Arc::clone(&cap_seen),
         })],

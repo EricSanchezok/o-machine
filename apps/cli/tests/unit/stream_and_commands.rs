@@ -203,6 +203,7 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
             name: "send".to_owned(),
             parts: vec![Part::text("sent")],
             is_error: false,
+            staged: false,
         },
     });
     assert!(
@@ -365,4 +366,54 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
         matches!(&synced[1], StreamOutput::Block(b) if b.contains("#2 ↩ #1") && b.contains("earlier answer"))
     );
     Ok(())
+}
+
+#[test]
+fn stream_renderer_surfaces_trajectory_lifecycle_and_staged_results() {
+    let mut renderer = StreamRenderer::new(ColorMode::Plain, true);
+
+    let bound = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 21,
+        frame: StreamFrame::TrajectoryBound {
+            triggers: vec![proto::TrajectoryTrigger::new(None, Some(99))],
+            base_version: 3,
+        },
+    });
+    assert!(bound.is_empty());
+
+    let staged = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 21,
+        frame: StreamFrame::CapabilityResult {
+            call_id: "c_stage".to_owned(),
+            name: "ext_memory_mem__remember".to_owned(),
+            parts: vec![Part::text("staged")],
+            is_error: false,
+            staged: true,
+        },
+    });
+    assert!(matches!(
+        staged.as_slice(),
+        [StreamOutput::Block(b)] if b.contains("ext_memory_mem__remember") && b.contains("staged")
+    ));
+
+    let rebased = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 21,
+        frame: StreamFrame::TrajectoryRebased {
+            base_version: 4,
+            retry: 1,
+        },
+    });
+    assert!(matches!(
+        rebased.as_slice(),
+        [StreamOutput::Block(b)] if b.contains("v4") && b.contains("retry 1")
+    ));
+
+    let coalesced = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 21,
+        frame: StreamFrame::TrajectoryCoalesced { into_turn_id: 22 },
+    });
+    assert!(matches!(
+        coalesced.as_slice(),
+        [StreamOutput::Block(b)] if b.contains("#22")
+    ));
 }

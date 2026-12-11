@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use proto::capability::{
     AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
     decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
-    link_capability_template, link_schema_descriptions, namespace_remote_group,
+    is_valid_resource_pattern, link_capability_template, link_schema_descriptions,
+    namespace_remote_group, resolve_lock_keys,
 };
 use proto::policy::BotPolicy;
 use proto::{Actor, BotId, CapabilityOutput, SourceId, Value};
@@ -20,7 +21,7 @@ use tracing::warn;
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::Heartbeat;
-use crate::capability::lease::{LeaseManager, ResourceLease, interpolate_locks};
+use crate::capability::lease::{LeaseManager, ResourceLease};
 use crate::capability::validate::{CapabilityRejection, CompiledSchema, build_not_found_rejection};
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
@@ -134,7 +135,7 @@ pub trait Capability: Send + Sync {
 
     /// Computes local lock keys for `args` (defaults to interpolating `{field}` templates in `spec().locks`).
     fn locks(&self, args: &Value) -> Vec<String> {
-        interpolate_locks(&self.spec().locks, args)
+        resolve_lock_keys(&self.spec().locks, args)
     }
 
     /// Executes the capability with JSON arguments and runtime context, returning multimodal
@@ -600,6 +601,7 @@ impl CapabilityRegistry {
                 )));
             }
             let effective_exposure = resolve_entry_exposure(&meta.name, meta.exposure, raw_spec)?;
+            validate_capability_effect(&meta.name, raw_spec)?;
             resolved_entries.push((effective_exposure, capability));
         }
 
@@ -870,6 +872,23 @@ fn resolve_entry_exposure(
     }
 }
 
+fn validate_capability_effect(group_name: &str, spec: &CapabilitySpec) -> Result<()> {
+    for (field, patterns) in [
+        ("reads", spec.effect.reads()),
+        ("writes", spec.effect.writes()),
+    ] {
+        for pattern in patterns {
+            if !is_valid_resource_pattern(pattern) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "capability '{}' in group '{}' has invalid effect.{field} resource pattern '{pattern}'",
+                    spec.name, group_name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_linked_entries(
     namespaced_group: &str,
@@ -996,6 +1015,7 @@ fn prepare_remote_groups(
                 )));
             }
             resolve_entry_exposure(&group.name, group.exposure, entry)?;
+            validate_capability_effect(&group.name, entry)?;
         }
         let namespaced = namespace_remote_group(source_id, &group.name);
         if !seen_groups.insert(namespaced.clone()) {

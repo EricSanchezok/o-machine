@@ -694,3 +694,66 @@ max_inline_total_bytes = 8388608
     ));
     Ok(())
 }
+
+#[test]
+fn kernel_arbiter_model_and_foreground_concurrency_toml_env_and_validation() -> TestResult {
+    let parsed = DaemonConfig::parse_toml(
+        r#"
+[kernel]
+arbiter_model = "fast-arbiter"
+
+[kernel.foreground_concurrency]
+max_concurrent_trajectories = 6
+max_rebase_retries = 4
+arrival_conflict_threshold = 0.75
+validation_conflict_threshold = 0.08
+"#,
+    )?;
+    parsed.validate()?;
+    let kcfg = parsed.to_kernel_config();
+    assert_eq!(kcfg.arbiter_model.as_deref(), Some("fast-arbiter"));
+    assert_eq!(kcfg.resolved_arbiter_model(), "fast-arbiter");
+    assert_eq!(kcfg.foreground_concurrency.max_concurrent_trajectories, 6);
+    assert_eq!(kcfg.foreground_concurrency.max_rebase_retries, 4);
+    assert!((kcfg.foreground_concurrency.arrival_conflict_threshold - 0.75).abs() < f64::EPSILON);
+    assert!(
+        (kcfg.foreground_concurrency.validation_conflict_threshold - 0.08).abs() < f64::EPSILON
+    );
+
+    // OMACHINE_ARBITER_MODEL overrides TOML and empty string clears it back to fallback chain.
+    let overridden = DaemonConfig::resolve_with_env(
+        parsed.clone(),
+        |k| (k == o_machine_server::env::OMACHINE_ARBITER_MODEL).then(|| "env-arbiter".to_owned()),
+        &CliConfigOverrides::default(),
+    )?;
+    assert_eq!(
+        overridden.kernel.arbiter_model.as_deref(),
+        Some("env-arbiter")
+    );
+
+    let cleared = DaemonConfig::resolve_with_env(
+        parsed,
+        |k| (k == o_machine_server::env::OMACHINE_ARBITER_MODEL).then(|| "   ".to_owned()),
+        &CliConfigOverrides::default(),
+    )?;
+    assert_eq!(cleared.kernel.arbiter_model, None);
+    assert_eq!(
+        cleared.to_kernel_config().resolved_arbiter_model(),
+        "default"
+    );
+
+    // Defaults remain cleanly omitted when rendering starter TOML.
+    let rendered_default = DaemonConfig::default().render_redacted_toml()?;
+    assert!(!rendered_default.contains("foreground_concurrency"));
+    assert!(!rendered_default.contains("arbiter_model"));
+
+    // Unknown fields and out-of-range thresholds fail fast.
+    assert!(
+        DaemonConfig::parse_toml("[kernel.foreground_concurrency]\nunknown_key = 1\n").is_err()
+    );
+    let bad = DaemonConfig::parse_toml(
+        "[kernel.foreground_concurrency]\nvalidation_conflict_threshold = 0.0\n",
+    )?;
+    assert!(matches!(bad.validate(), Err(ServerError::Validation(_))));
+    Ok(())
+}

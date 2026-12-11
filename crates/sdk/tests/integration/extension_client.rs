@@ -152,6 +152,7 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             }],
         }])
         .with_hooks(vec![
@@ -1508,6 +1509,7 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     };
     let group = CapabilityGroup {
         name: "diag".to_owned(),
@@ -1737,6 +1739,7 @@ async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hoo
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             }],
         }])
         .with_hooks(vec![

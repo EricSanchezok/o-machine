@@ -22,7 +22,10 @@ pub use media_prune::{
     advance_cold_media_watermark, prune_event_media, prune_historical_media_for_overflow,
 };
 pub use proto::identity::FieldPatch;
-pub use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView, StaticSlot};
+pub use proto::runtime::{
+    ForegroundConcurrencyConfig, ForegroundConcurrencyPatch, RuntimeConfigPatch, RuntimeConfigView,
+    StaticSlot,
+};
 
 pub(crate) use align::{
     archive_transcript_budget, archived_summary_event, compute_usage_pct, estimate_context_tokens,

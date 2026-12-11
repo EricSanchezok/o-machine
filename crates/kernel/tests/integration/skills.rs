@@ -43,6 +43,7 @@ fn make_group_cap(name: &str, out: &str) -> Arc<dyn Capability> {
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         },
         output: out.to_owned(),
     })

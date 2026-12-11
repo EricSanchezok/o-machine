@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use proto::capability::{CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
+use proto::capability::{
+    CapabilityEffect, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB,
+};
 use proto::event::{BlobData, Part};
 use proto::{BlobId, CapabilityOutput, Value};
 use serde_json::json;
@@ -47,6 +49,7 @@ impl ReadBlobCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             max_slice_bytes,
         }

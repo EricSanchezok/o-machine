@@ -5,13 +5,16 @@
 //! `CapabilityGroup`, `AgentExposure`, `<group>__<tool>` bijection, and `CapabilityCall` contracts.
 
 use proto::CapabilityOutput;
+use proto::SourceId;
 use proto::capability::{
-    AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, GroupInstructions,
-    InterruptPolicy, KERNEL_BUILTIN_CAPABILITIES, KERNEL_CAPABILITY_READ_BLOB,
-    KERNEL_CAPABILITY_SEND, KERNEL_GROUP_NAME, decode_capability_name, encode_capability_name,
-    format_capability_error, is_valid_capability_name, is_valid_encoded_capability_name,
-    is_valid_group_name, link_capability_template, link_schema_descriptions,
-    sanitize_group_segment,
+    AgentExposure, CapabilityCall, CapabilityEffect, CapabilityGroup, CapabilitySpec,
+    GroupInstructions, InterruptPolicy, KERNEL_BUILTIN_CAPABILITIES, KERNEL_CAPABILITY_READ_BLOB,
+    KERNEL_CAPABILITY_SEND, KERNEL_GROUP_NAME, MAX_RESOURCE_PATTERN_LEN, decode_capability_name,
+    encode_capability_name, format_capability_error, is_valid_capability_name,
+    is_valid_encoded_capability_name, is_valid_group_name, is_valid_resource_pattern,
+    link_capability_template, link_schema_descriptions, resolve_effect_resources,
+    resolve_lock_keys, resource_sets_overlap, resources_overlap, sanitize_group_segment,
+    scope_resource,
 };
 use proto::event::Part;
 use serde_json::json;
@@ -323,5 +326,195 @@ fn agent_exposure_intersect_and_spec_exposure_wire_round_trip() -> TestResult {
         serde_json::from_value::<CapabilitySpec>(narrowed_json)?,
         narrowed
     );
+    Ok(())
+}
+
+#[test]
+fn capability_effect_serde_fail_closed_and_algebraic_invariants() -> TestResult {
+    // Omitted `effect` defaults to fail-closed Immediate with empty resource sets and omits on wire.
+    let default_spec = CapabilitySpec::new("charge", "Charge card", json!({"type": "object"}));
+    assert!(default_spec.effect.is_default());
+    assert!(default_spec.effect.is_immediate());
+    assert!(!default_spec.effect.is_read_only());
+    assert!(!default_spec.effect.is_deferrable());
+    assert!(default_spec.effect.reads().is_empty());
+    assert!(default_spec.effect.writes().is_empty());
+    let default_json = serde_json::to_value(&default_spec)?;
+    assert!(default_json.get("effect").is_none());
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(default_json)?,
+        default_spec
+    );
+
+    // ReadOnly round-trips cleanly and rejects unknown `writes` fail-closed.
+    let read_spec = CapabilitySpec::new("query_bots", "Query bots", json!({"type": "object"}))
+        .with_effect(CapabilityEffect::read_only(vec!["bot:*".to_owned()]));
+    assert!(read_spec.effect.is_read_only());
+    assert_eq!(read_spec.effect.reads(), &["bot:*".to_owned()]);
+    assert!(read_spec.effect.writes().is_empty());
+    let read_json = serde_json::to_value(&read_spec)?;
+    assert_eq!(
+        read_json["effect"],
+        json!({ "type": "read_only", "reads": ["bot:*"] })
+    );
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(read_json)?,
+        read_spec
+    );
+    assert!(
+        serde_json::from_value::<CapabilityEffect>(json!({
+            "type": "read_only",
+            "writes": ["bot:coder"]
+        }))
+        .is_err(),
+        "ReadOnly must fail-closed if wire JSON attempts to declare writes"
+    );
+    assert_eq!(
+        serde_json::from_value::<CapabilityEffect>(json!({ "type": "read_only" }))?,
+        CapabilityEffect::read_only(Vec::new())
+    );
+
+    // Deferrable round-trips cleanly with optional reads omitted.
+    let defer_spec =
+        CapabilitySpec::new("send", "Send message", json!({"type": "object"})).with_effect(
+            CapabilityEffect::deferrable(Vec::new(), vec!["channel:{target}".to_owned()]),
+        );
+    assert!(defer_spec.effect.is_deferrable());
+    let defer_json = serde_json::to_value(&defer_spec)?;
+    assert_eq!(
+        defer_json["effect"],
+        json!({ "type": "deferrable", "writes": ["channel:{target}"] })
+    );
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(defer_json)?,
+        defer_spec
+    );
+    Ok(())
+}
+
+#[test]
+fn resource_pattern_validation_resolution_scoping_and_overlap() -> TestResult {
+    // Pattern validation matrix.
+    for valid in [
+        "*",
+        "bot:*",
+        "channel:{target}",
+        "memory:{scope}*",
+        "repo:{org}/{name}",
+    ] {
+        assert!(
+            is_valid_resource_pattern(valid),
+            "expected valid pattern: {valid}"
+        );
+    }
+    let oversized = "a".repeat(MAX_RESOURCE_PATTERN_LEN + 1);
+    for invalid in [
+        "",
+        " ",
+        "bot: *",
+        "bot:*:extra",
+        "bot:a*b",
+        "bot:{}",
+        "bot:{unclosed",
+        "bot:stray}",
+        "bot:{{nested}}",
+        "bot:{bad*}",
+        "bot:line\nbreak",
+        oversized.as_str(),
+    ] {
+        assert!(
+            !is_valid_resource_pattern(invalid),
+            "expected invalid pattern: {invalid:?}"
+        );
+    }
+
+    // resolve_lock_keys preserves unresolved `{field}` verbatim.
+    let patterns = vec![
+        "repo:{path}".to_owned(),
+        "port:{port}".to_owned(),
+        "flag:{flag}".to_owned(),
+        "missing:{absent}".to_owned(),
+    ];
+    let args = json!({ "path": "/srv/app", "port": 8080, "flag": true });
+    assert_eq!(
+        resolve_lock_keys(&patterns, &args),
+        vec![
+            "repo:/srv/app".to_owned(),
+            "port:8080".to_owned(),
+            "flag:true".to_owned(),
+            "missing:{absent}".to_owned(),
+        ]
+    );
+
+    // resolve_effect_resources widens unresolved/empty/non-scalar `{field}` fail-closed to `*`,
+    // deduplicating and sorting deterministically.
+    assert_eq!(
+        resolve_effect_resources(
+            &[
+                "channel:{target}".to_owned(),
+                "memory:{scope}".to_owned(),
+                "memory:{empty}".to_owned(),
+                "nested:{obj}:tail".to_owned(),
+                "channel:{target}".to_owned(),
+            ],
+            &json!({ "target": "feishu:work", "empty": "   ", "obj": {"k": 1} }),
+        ),
+        vec![
+            "channel:feishu:work".to_owned(),
+            "memory:*".to_owned(),
+            "nested:*".to_owned(),
+        ]
+    );
+    assert_eq!(
+        resolve_effect_resources(&["memory:{scope}*".to_owned()], &json!({})),
+        vec!["memory:*".to_owned()]
+    );
+
+    // Automatic scoping isolates extension wildcards from kernel and sibling extensions.
+    let ext_mem = SourceId::new("ext:memory")?;
+    let ext_todo = SourceId::new("ext:todo")?;
+    let k_bot = scope_resource(None, "bot:coder");
+    let mem_all = scope_resource(Some(&ext_mem), "*");
+    let mem_pref = scope_resource(Some(&ext_mem), "scope:prefs");
+    let todo_all = scope_resource(Some(&ext_todo), "*");
+    assert_eq!(k_bot, "kernel:bot:coder");
+    assert_eq!(mem_all, "ext:memory:*");
+    assert!(resources_overlap(&mem_all, &mem_pref));
+    assert!(resources_overlap(&mem_pref, &mem_all));
+    assert!(!resources_overlap(&mem_all, &k_bot));
+    assert!(!resources_overlap(&mem_all, &todo_all));
+
+    // All 4 exact/wildcard overlap combinations + symmetry.
+    for (left, right, expected) in [
+        ("kernel:bot:a", "kernel:bot:a", true),
+        ("kernel:bot:a", "kernel:bot:b", false),
+        ("kernel:bot:*", "kernel:bot:a", true),
+        ("kernel:bot:a", "kernel:bot:*", true),
+        ("kernel:bot:*", "kernel:channel:cli", false),
+        ("ext:memory:*", "ext:memory:work/*", true),
+        ("ext:memory:work/*", "ext:memory:*", true),
+        ("ext:memory:work/*", "ext:memory:home/*", false),
+        ("", "kernel:bot:a", false),
+    ] {
+        assert_eq!(
+            resources_overlap(left, right),
+            expected,
+            "overlap({left:?}, {right:?})"
+        );
+        assert_eq!(
+            resources_overlap(right, left),
+            expected,
+            "symmetry overlap({right:?}, {left:?})"
+        );
+    }
+
+    assert!(resource_sets_overlap(
+        &["kernel:bot:coder".to_owned()],
+        &["kernel:channel:cli".to_owned(), "kernel:bot:*".to_owned()],
+    ));
+    assert!(!resource_sets_overlap(
+        &["kernel:bot:coder".to_owned()],
+        &["kernel:channel:cli".to_owned()],
+    ));
     Ok(())
 }

@@ -37,7 +37,7 @@ pub use actor::Actor;
 pub use bytes::Bytes;
 #[cfg(feature = "cancel")]
 pub use cancel::{CancelGuard, CancelToken};
-pub use capability::AgentExposure;
+pub use capability::{AgentExposure, CapabilityEffect};
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,
@@ -53,7 +53,7 @@ pub use control::{
     SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest,
     TimelineContextSnapshot, TimelineSurfaceSnapshot, TokenWhoami,
 };
-pub use event::{CapabilityOutput, Priority, StreamFrame};
+pub use event::{CapabilityOutput, Priority, StreamFrame, TrajectoryTrigger};
 pub use extension::{
     BUNDLE_SIGNATURE_FILE, BUNDLE_SIGNATURE_SCHEMA_VERSION, BundleSignature, BundleSignatureClaim,
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use oracle::{MediaPolicy, ModelOverride, RetryPolicy, WireProtocol};
 use proto::ReasoningEffort;
-use proto::runtime::ExtensionInferenceGuardrails;
+use proto::runtime::{ExtensionInferenceGuardrails, ForegroundConcurrencyConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::WORKSPACE_DIR_NAME;
@@ -390,6 +390,10 @@ pub struct KernelSection {
     /// Optional lightweight utility model route/ID (`None` falls back to `default_model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utility_model: Option<String>,
+    /// Optional dedicated lightweight model route/ID for Tier-2 semantic commutativity arbitration
+    /// (`None` falls back to `utility_model`, then `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbiter_model: Option<String>,
     /// Optional default reasoning effort for Foreground turns (`None` uses provider default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_effort: Option<ReasoningEffort>,
@@ -437,6 +441,9 @@ pub struct KernelSection {
     /// Host-enforced guardrails for extension `inference.generate` Syscalls.
     #[serde(default, skip_serializing_if = "is_default_ext_inference")]
     pub extension_inference: ExtensionInferenceGuardrails,
+    /// Concurrent speculative Foreground trajectory limits and asymmetric Tier-2 conflict thresholds.
+    #[serde(default, skip_serializing_if = "is_default_foreground_concurrency")]
+    pub foreground_concurrency: ForegroundConcurrencyConfig,
 }
 
 impl Default for KernelSection {
@@ -445,6 +452,7 @@ impl Default for KernelSection {
             default_model: default_model_name(),
             bot_model: None,
             utility_model: None,
+            arbiter_model: None,
             default_reasoning_effort: None,
             bot_reasoning_effort: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
@@ -455,12 +463,17 @@ impl Default for KernelSection {
             signal_max_hops: default_signal_max_hops(),
             signal_max_emits_per_minute: default_signal_max_emits_per_minute(),
             extension_inference: ExtensionInferenceGuardrails::default(),
+            foreground_concurrency: ForegroundConcurrencyConfig::default(),
         }
     }
 }
 
 fn is_default_ext_inference(g: &ExtensionInferenceGuardrails) -> bool {
     g == &ExtensionInferenceGuardrails::default()
+}
+
+fn is_default_foreground_concurrency(c: &ForegroundConcurrencyConfig) -> bool {
+    c == &ForegroundConcurrencyConfig::default()
 }
 
 const fn default_control_max_hops() -> u8 {

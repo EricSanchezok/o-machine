@@ -52,6 +52,7 @@ impl EchoTool {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             invocations,
         }
@@ -1035,6 +1036,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 }],
             }])
             .with_control_services(

@@ -390,6 +390,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_ATTACH.to_owned(),
@@ -405,6 +406,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_DETACH.to_owned(),
@@ -419,6 +421,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_SET_DIRECTIVE.to_owned(),
@@ -439,6 +442,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_STOP.to_owned(),
@@ -455,6 +459,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_OBSERVE.to_owned(),
@@ -471,6 +476,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
             ],
         }

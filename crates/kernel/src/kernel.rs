@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use proto::ReasoningEffort;
 use proto::event::Event;
-use proto::runtime::ExtensionInferenceGuardrails;
+use proto::runtime::{ExtensionInferenceGuardrails, ForegroundConcurrencyConfig};
 use serde_json::json;
 
 use crate::bot::{BotConfig, BotPool, BotPoolInit};
@@ -54,6 +54,9 @@ pub struct KernelConfig {
     /// (Bot `status_note` distillation and extension chores such as title/tag generation; `None`
     /// falls back to `default_model`).
     pub utility_model: Option<String>,
+    /// Optional dedicated lightweight model route/ID for Tier-2 semantic commutativity arbitration
+    /// (`None` falls back to `utility_model`, then `default_model`).
+    pub arbiter_model: Option<String>,
     /// Host-configured static `Zone 0C` / `Zone B0D` system-prompt slots (ordered by `slot_id`;
     /// hot-updatable live via [`Kernel::upsert_static_slot`] or Control Plane `"slot.*"`).
     pub static_slots: Vec<StaticSlot>,
@@ -74,6 +77,8 @@ pub struct KernelConfig {
     pub foreground_compaction_watermark_pct: u8,
     /// Minimum complete `User` turn groups retained uncompressed on `Timeline::Foreground` (`6` default).
     pub foreground_min_recent_groups: usize,
+    /// Concurrent speculative Foreground trajectory limits and asymmetric Tier-2 conflict thresholds.
+    pub foreground_concurrency: ForegroundConcurrencyConfig,
     /// Bounded depth of Foreground's `PriorityInbox` (`1024` default; startup-fixed).
     pub foreground_inbox_capacity: usize,
     /// Bounded per-session transient `StreamFrame` buffer capacity in `Gateway` (`128` default; startup-fixed).
@@ -116,6 +121,7 @@ impl Default for KernelConfig {
             bot_model: None,
             bot_reasoning_effort: None,
             utility_model: None,
+            arbiter_model: None,
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
@@ -125,6 +131,7 @@ impl Default for KernelConfig {
             max_inline_result_bytes: 32 * 1024,
             foreground_compaction_watermark_pct: 75,
             foreground_min_recent_groups: 6,
+            foreground_concurrency: ForegroundConcurrencyConfig::default(),
             foreground_inbox_capacity: 1024,
             session_stream_capacity: 128,
             max_sync_batch: 256,
@@ -157,6 +164,15 @@ impl KernelConfig {
         self.utility_model.as_deref().unwrap_or(&self.default_model)
     }
 
+    /// Returns the resolved Tier-2 semantic arbiter model route/ID
+    /// (falling back to `utility_model`, then `default_model`).
+    #[inline]
+    pub fn resolved_arbiter_model(&self) -> &str {
+        self.arbiter_model
+            .as_deref()
+            .unwrap_or_else(|| self.resolved_utility_model())
+    }
+
     fn into_live_snapshot(self) -> LiveConfigSnapshot {
         LiveConfigSnapshot {
             default_model: self.default_model,
@@ -164,6 +180,7 @@ impl KernelConfig {
             bot_model: self.bot_model,
             bot_reasoning_effort: self.bot_reasoning_effort,
             utility_model: self.utility_model,
+            arbiter_model: self.arbiter_model,
             static_slots: Arc::from(self.static_slots),
             max_static_slot_bytes: self.max_static_slot_bytes,
             max_dynamic_hook_bytes: self.max_dynamic_hook_bytes,
@@ -173,6 +190,7 @@ impl KernelConfig {
             max_inline_result_bytes: self.max_inline_result_bytes,
             foreground_compaction_watermark_pct: self.foreground_compaction_watermark_pct,
             foreground_min_recent_groups: self.foreground_min_recent_groups,
+            foreground_concurrency: self.foreground_concurrency,
             ephemeral_blob_ttl: self.ephemeral_blob_ttl,
             media_cache_ttl: self.media_cache_ttl,
             media_keep_recent_turns: self.media_keep_recent_turns,
@@ -240,6 +258,7 @@ impl std::fmt::Debug for Kernel {
             .field("default_model", &cfg.default_model)
             .field("bot_model", &cfg.bot_model)
             .field("utility_model", &cfg.utility_model)
+            .field("arbiter_model", &cfg.arbiter_model)
             .field("active_bots", &self.bots.active_count())
             .finish_non_exhaustive()
     }
@@ -417,6 +436,16 @@ impl Kernel {
         self.live_config
             .snapshot()
             .resolved_utility_model()
+            .to_owned()
+    }
+
+    /// Returns the currently active Tier-2 semantic arbiter model route/ID
+    /// (falling back to `utility_model`, then `default_model`).
+    #[inline]
+    pub fn arbiter_model(&self) -> String {
+        self.live_config
+            .snapshot()
+            .resolved_arbiter_model()
             .to_owned()
     }
 

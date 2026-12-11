@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 use host::theme::{render_env_table, render_header, success_badge};
 use proto::ReasoningEffort;
 use proto::identity::FieldPatch;
-use proto::runtime::RuntimeConfigPatch;
+use proto::runtime::{ForegroundConcurrencyPatch, RuntimeConfigPatch};
 use serde_json::json;
 
 use crate::cli::ReasoningEffortArg;
@@ -48,6 +48,12 @@ pub struct ConfigPatchArgs {
     /// Clear `utility_model` override so utility tasks inherit `default_model`.
     #[arg(long, conflicts_with = "utility_model")]
     pub clear_utility_model: bool,
+    /// Set lightweight Tier-2 semantic arbiter model route/ID (`arbiter_model`).
+    #[arg(long, conflicts_with = "clear_arbiter_model")]
+    pub arbiter_model: Option<String>,
+    /// Clear `arbiter_model` override so arbitration falls back to `utility_model` / `default_model`.
+    #[arg(long, conflicts_with = "arbiter_model")]
+    pub clear_arbiter_model: bool,
     /// Set default reasoning effort for Foreground turns (`off`, `low`, `medium`, `high`, `max`).
     #[arg(long, value_enum, conflicts_with = "clear_default_reasoning_effort")]
     pub default_reasoning_effort: Option<ReasoningEffortArg>,
@@ -78,6 +84,18 @@ pub struct ConfigPatchArgs {
     /// Override per-extension custom signal emit rate limit per 60s window (`0` disables, default `600`).
     #[arg(long)]
     pub signal_max_emits_per_minute: Option<u32>,
+    /// Override maximum concurrent speculative Foreground trajectories (`1..=32`, default `4`).
+    #[arg(long)]
+    pub max_concurrent_trajectories: Option<usize>,
+    /// Override maximum validation rebase retries before lease acquisition (`1..=16`, default `3`).
+    #[arg(long)]
+    pub max_rebase_retries: Option<u32>,
+    /// Override Tier-2 arrival conflict threshold `(0.0, 1.0]` (default `0.80`).
+    #[arg(long)]
+    pub arrival_conflict_threshold: Option<f64>,
+    /// Override Tier-2 validation conflict threshold `(0.0, 1.0]` (default `0.05`).
+    #[arg(long)]
+    pub validation_conflict_threshold: Option<f64>,
 }
 
 /// Executes a `config` subcommand.
@@ -158,6 +176,20 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
     } else {
         FieldPatch::Unchanged
     };
+    let arbiter_model = if args.clear_arbiter_model {
+        FieldPatch::Clear
+    } else if let Some(model) = &args.arbiter_model {
+        FieldPatch::Set(model.clone())
+    } else {
+        FieldPatch::Unchanged
+    };
+    let concurrency_patch = ForegroundConcurrencyPatch {
+        max_concurrent_trajectories: args.max_concurrent_trajectories,
+        max_rebase_retries: args.max_rebase_retries,
+        arrival_conflict_threshold: args.arrival_conflict_threshold,
+        validation_conflict_threshold: args.validation_conflict_threshold,
+    };
+    let foreground_concurrency = (!concurrency_patch.is_empty()).then_some(concurrency_patch);
 
     let default_reasoning_effort = if args.clear_default_reasoning_effort {
         FieldPatch::Clear
@@ -177,6 +209,7 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
     let any_set = args.default_model.is_some()
         || !matches!(bot_model, FieldPatch::Unchanged)
         || !matches!(utility_model, FieldPatch::Unchanged)
+        || !matches!(arbiter_model, FieldPatch::Unchanged)
         || !matches!(default_reasoning_effort, FieldPatch::Unchanged)
         || !matches!(bot_reasoning_effort, FieldPatch::Unchanged)
         || args.capability_idle_timeout_ms.is_some()
@@ -184,10 +217,11 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         || args.bot_compaction_watermark_pct.is_some()
         || args.control_max_hops.is_some()
         || args.signal_max_hops.is_some()
-        || args.signal_max_emits_per_minute.is_some();
+        || args.signal_max_emits_per_minute.is_some()
+        || foreground_concurrency.is_some();
     if !any_set {
         return Err(CliError::InvalidArgument(
-            "config patch requires at least one flag (e.g. --default-model, --bot-model, --default-reasoning-effort, or --bot-reasoning-effort)"
+            "config patch requires at least one flag (e.g. --default-model, --bot-model, --arbiter-model, or --max-concurrent-trajectories)"
                 .to_owned(),
         ));
     }
@@ -196,10 +230,12 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         default_model: args.default_model.clone(),
         bot_model,
         utility_model,
+        arbiter_model,
         default_reasoning_effort,
         bot_reasoning_effort,
         capability_idle_timeout_ms: args.capability_idle_timeout_ms,
         foreground_compaction_watermark_pct: args.foreground_compaction_watermark_pct,
+        foreground_concurrency,
         bot_compaction_watermark_pct: args.bot_compaction_watermark_pct,
         control_max_hops: args.control_max_hops,
         signal_max_hops: args.signal_max_hops,

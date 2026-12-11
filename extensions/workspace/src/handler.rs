@@ -2560,6 +2560,7 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -2602,6 +2603,7 @@ fn proc_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -2635,6 +2637,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         },
         CapabilitySpec {
             name: TOOL_PUSH_BLOB.to_owned(),
@@ -2669,6 +2672,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         },
     ]
 }

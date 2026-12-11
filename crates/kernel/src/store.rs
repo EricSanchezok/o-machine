@@ -15,6 +15,7 @@ pub use proto::policy::{
 };
 pub use proto::store::{
     BlobMeta, BotAnchor, BotCursor, BotPage, BotPatch, BotQuery, BotRecord, BotStatus, BotSummary,
+    ForegroundCommit, ForegroundCommitFootprint,
 };
 use proto::{BlobId, BotId, Bytes, SourceId, Value};
 use serde::Serialize;

@@ -211,6 +211,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_LIST.to_owned(),
@@ -229,6 +230,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_UPDATE.to_owned(),
@@ -257,6 +259,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_CANCEL.to_owned(),
@@ -272,6 +275,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                 ],
             },
@@ -315,6 +319,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                     CapabilitySpec {
                         name: TOOL_WAKE_LIST.to_owned(),
@@ -327,6 +332,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                     CapabilitySpec {
                         name: TOOL_WAKE_CANCEL.to_owned(),
@@ -342,6 +348,7 @@ impl SchedulerManager {
                         exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
+                        effect: proto::capability::CapabilityEffect::default(),
                     },
                 ],
             },

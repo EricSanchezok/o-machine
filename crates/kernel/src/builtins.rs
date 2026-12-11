@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
+    AgentExposure, CapabilityEffect, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
     KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB,
     KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
     KERNEL_CAPABILITY_STOP, KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, is_valid_group_name,
@@ -164,6 +164,7 @@ impl SpawnCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             bots,
         }
@@ -312,6 +313,7 @@ impl PatchBotCapability {
                 exposure: None,
                 locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             bots,
         }
@@ -423,6 +425,7 @@ impl StopCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             bots,
         }
@@ -471,6 +474,7 @@ impl CloseCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             bots,
         }
@@ -526,6 +530,7 @@ impl SendCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             events,
             gateway,
@@ -631,6 +636,7 @@ impl TalkCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             bots,
             foreground_inbox,
@@ -729,6 +735,7 @@ impl QueryBotsCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             bots,
         }
@@ -898,6 +905,7 @@ impl ReadSkillCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::default(),
             },
             skills,
             max_inline_bytes,

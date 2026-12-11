@@ -1623,6 +1623,7 @@ fn build_tool_bundle(
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: proto::capability::InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         };
         manifest_entries.push(ToolManifestEntry {
             raw_name: raw_name.clone(),

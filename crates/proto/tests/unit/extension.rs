@@ -771,6 +771,134 @@ fn signal_channel_routing_and_inference_policy_contracts() -> TestResult {
 }
 
 #[test]
+fn foreground_concurrency_config_validates_bounds_and_rejects_unknown_fields() -> TestResult {
+    use proto::runtime::{
+        DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD,
+        DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES, DEFAULT_FOREGROUND_MAX_REBASE_RETRIES,
+        ForegroundConcurrencyConfig, ForegroundConcurrencyPatch,
+        MAX_FOREGROUND_CONCURRENT_TRAJECTORIES, MAX_FOREGROUND_REBASE_RETRIES,
+    };
+
+    let mut conc = ForegroundConcurrencyConfig::default();
+    conc.validate().map_err(std::io::Error::other)?;
+    assert_eq!(
+        conc.max_concurrent_trajectories,
+        DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES
+    );
+    assert_eq!(
+        conc.max_rebase_retries,
+        DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+    );
+    assert!(
+        (conc.arrival_conflict_threshold - DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD).abs()
+            < f64::EPSILON
+    );
+
+    let snapshot = conc;
+    let invalid_patches = [
+        ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(0),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(MAX_FOREGROUND_CONCURRENT_TRAJECTORIES + 1),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            max_rebase_retries: Some(0),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            max_rebase_retries: Some(MAX_FOREGROUND_REBASE_RETRIES + 1),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            arrival_conflict_threshold: Some(0.0),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            arrival_conflict_threshold: Some(1.01),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            validation_conflict_threshold: Some(f64::NAN),
+            ..Default::default()
+        },
+    ];
+    for bad in invalid_patches {
+        assert!(bad.apply_to(&mut conc).is_err());
+        assert_eq!(conc, snapshot);
+    }
+    assert!(
+        serde_json::from_value::<ForegroundConcurrencyConfig>(json!({ "unknown_field": 1 }))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_config_patch_merges_arbiter_and_foreground_concurrency() -> TestResult {
+    use proto::identity::FieldPatch;
+    use proto::runtime::{
+        DEFAULT_FOREGROUND_MAX_REBASE_RETRIES, ForegroundConcurrencyConfig,
+        ForegroundConcurrencyPatch,
+    };
+
+    let mut conc = ForegroundConcurrencyConfig::default();
+    let mut conc_patch = ForegroundConcurrencyPatch::default();
+    assert!(conc_patch.is_empty());
+    conc_patch.merge_from(&ForegroundConcurrencyPatch {
+        max_concurrent_trajectories: Some(8),
+        ..Default::default()
+    });
+    conc_patch.merge_from(&ForegroundConcurrencyPatch {
+        validation_conflict_threshold: Some(0.10),
+        ..Default::default()
+    });
+    assert!(!conc_patch.is_empty());
+    conc_patch
+        .apply_to(&mut conc)
+        .map_err(std::io::Error::other)?;
+    assert_eq!(conc.max_concurrent_trajectories, 8);
+    assert_eq!(
+        conc.max_rebase_retries,
+        DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+    );
+    assert!((conc.validation_conflict_threshold - 0.10).abs() < f64::EPSILON);
+
+    let mut rt_patch = RuntimeConfigPatch::default();
+    rt_patch.merge_from(&RuntimeConfigPatch {
+        arbiter_model: FieldPatch::Set("  fast-mini  ".to_owned()),
+        foreground_concurrency: Some(ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(2),
+            ..Default::default()
+        }),
+        ..RuntimeConfigPatch::default()
+    });
+    rt_patch.merge_from(&RuntimeConfigPatch {
+        foreground_concurrency: Some(ForegroundConcurrencyPatch {
+            max_rebase_retries: Some(5),
+            ..Default::default()
+        }),
+        ..RuntimeConfigPatch::default()
+    });
+    assert_eq!(
+        rt_patch.arbiter_model,
+        FieldPatch::Set("fast-mini".to_owned())
+    );
+    assert_eq!(
+        rt_patch.foreground_concurrency,
+        Some(ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(2),
+            max_rebase_retries: Some(5),
+            arrival_conflict_threshold: None,
+            validation_conflict_threshold: None,
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn multi_arch_runtime_targets_resolve_and_validate() -> TestResult {
     use std::collections::BTreeMap;
 

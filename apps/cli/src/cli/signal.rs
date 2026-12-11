@@ -439,13 +439,38 @@ fn format_bot_updated_line(bot: &proto::store::BotSummary) -> String {
 
 fn format_stream_frame_desc(frame: &StreamFrame) -> String {
     match frame {
+        StreamFrame::TrajectoryBound {
+            triggers,
+            base_version,
+        } => format!(
+            "trajectory bound (v{base_version}, {} trigger(s))",
+            triggers.len()
+        ),
+        StreamFrame::TrajectoryCoalesced { into_turn_id } => {
+            format!("trajectory coalesced -> turn #{into_turn_id}")
+        }
+        StreamFrame::TrajectoryRebased {
+            base_version,
+            retry,
+        } => format!("trajectory rebased -> v{base_version} (retry {retry})"),
         StreamFrame::Text { text } => truncate_single_line(text, 72),
         StreamFrame::Reasoning { text } => {
             format!("reasoning: {}", truncate_single_line(text, 64))
         }
         StreamFrame::CapabilityCall { name, .. } => format!("call {name}"),
-        StreamFrame::CapabilityResult { name, is_error, .. } => {
-            let tag = if *is_error { "error" } else { "ok" };
+        StreamFrame::CapabilityResult {
+            name,
+            is_error,
+            staged,
+            ..
+        } => {
+            let tag = if *is_error {
+                "error"
+            } else if *staged {
+                "staged"
+            } else {
+                "ok"
+            };
             format!("result {name} ({tag})")
         }
         StreamFrame::Error { code, message, .. } => format!("error {code}: {message}"),

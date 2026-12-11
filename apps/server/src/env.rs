@@ -79,6 +79,8 @@ pub const OMACHINE_DEFAULT_MODEL: &str = "OMACHINE_DEFAULT_MODEL";
 pub const OMACHINE_BOT_MODEL: &str = "OMACHINE_BOT_MODEL";
 /// Overrides `[kernel].utility_model` (empty string clears override).
 pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
+/// Overrides `[kernel].arbiter_model` (empty string clears override).
+pub const OMACHINE_ARBITER_MODEL: &str = "OMACHINE_ARBITER_MODEL";
 /// Overrides `[kernel].default_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
 pub const OMACHINE_DEFAULT_REASONING_EFFORT: &str = "OMACHINE_DEFAULT_REASONING_EFFORT";
 /// Overrides `[kernel].bot_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
@@ -229,6 +231,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<default_model>",
         sensitive: false,
         description: "Lightweight utility model route/ID (empty clears override)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_ARBITER_MODEL,
+        scope: "[kernel]",
+        default_hint: "<utility_model>",
+        sensitive: false,
+        description: "Lightweight Tier-2 Foreground commutativity arbiter model route/ID (empty clears override)",
     },
     EnvVarSpec {
         name: OMACHINE_DEFAULT_REASONING_EFFORT,
@@ -440,6 +449,10 @@ pub fn apply_env_overrides_from(
     if let Some(utility_model) = lookup(OMACHINE_UTILITY_MODEL) {
         let trimmed = utility_model.trim();
         cfg.kernel.utility_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Some(arbiter_model) = lookup(OMACHINE_ARBITER_MODEL) {
+        let trimmed = arbiter_model.trim();
+        cfg.kernel.arbiter_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
     if let Some(raw_effort) = lookup(OMACHINE_DEFAULT_REASONING_EFFORT) {
         cfg.kernel.default_reasoning_effort =

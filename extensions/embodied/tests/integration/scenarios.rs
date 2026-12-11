@@ -741,6 +741,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             exposure: None,
+            effect: proto::capability::CapabilityEffect::default(),
         }],
     );
     hs.skills.push(BodySkillSpec {
@@ -1928,6 +1929,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
     };
     let hs_a = make_handshake(
         "tool_resume_body",

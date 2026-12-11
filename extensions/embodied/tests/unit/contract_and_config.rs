@@ -145,6 +145,7 @@ fn handshake_and_cerebellum_compatibility_validation() -> TestResult {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
     });
     assert!(validate_body_handshake(&hs, 32).is_err());
 

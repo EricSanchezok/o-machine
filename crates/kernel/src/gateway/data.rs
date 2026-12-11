@@ -364,10 +364,7 @@ impl Gateway {
             turn_id,
             frame: frame.clone(),
         });
-        let is_transient = matches!(
-            frame,
-            StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
-        );
+        let is_transient = frame.is_transient();
         let senders: Vec<mpsc::Sender<DataServerFrame>> = {
             let state = self
                 .data_plane

@@ -46,6 +46,7 @@ fn assert_stream_frames_preserved(frames: &[DataServerFrame]) {
                 name,
                 parts,
                 is_error: false,
+                staged: false,
             },
             ..
         } if call_id == "qb1" && name == "query_bots" && !parts.is_empty()
@@ -1655,6 +1656,7 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::default(),
+            effect: proto::capability::CapabilityEffect::default(),
         }],
     }];
     Ok(reg)
@@ -2878,5 +2880,91 @@ async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult 
         "crash recovery lost reply_to header: {:?}",
         recovered[0].parts
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurrency() -> TestResult
+{
+    use kernel::runtime::{FieldPatch, ForegroundConcurrencyPatch, RuntimeConfigPatch};
+
+    let mut cfg = TestHarness::default_config();
+    cfg.default_model = "foreground".to_owned();
+    cfg.utility_model = Some("utility".to_owned());
+    cfg.arbiter_model = None;
+    let h = TestHarness::with_config(cfg);
+
+    // Fallback chain: arbiter_model (None) -> utility_model ("utility") -> default_model.
+    assert_eq!(h.kernel.arbiter_model(), "utility");
+
+    // Partial patch updates only `max_concurrent_trajectories` and sets `arbiter_model`.
+    let view = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            arbiter_model: FieldPatch::Set("arbiter-fast".to_owned()),
+            foreground_concurrency: Some(ForegroundConcurrencyPatch {
+                max_concurrent_trajectories: Some(8),
+                ..Default::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view.arbiter_model.as_deref(), Some("arbiter-fast"));
+    assert_eq!(h.kernel.arbiter_model(), "arbiter-fast");
+    assert_eq!(view.foreground_concurrency.max_concurrent_trajectories, 8);
+    assert_eq!(
+        view.foreground_concurrency.max_rebase_retries,
+        proto::runtime::DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+    );
+    assert!(
+        h.kernel
+            .gateway()
+            .list_model_ids()
+            .contains(&"arbiter-fast".to_owned()),
+        "arbiter_model override must appear in list_model_ids"
+    );
+
+    // Second partial patch updates `max_rebase_retries` without clobbering `max_concurrent_trajectories`
+    // or `arbiter_model`.
+    let view2 = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            foreground_concurrency: Some(ForegroundConcurrencyPatch {
+                max_rebase_retries: Some(6),
+                ..Default::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view2.arbiter_model.as_deref(), Some("arbiter-fast"));
+    assert_eq!(view2.foreground_concurrency.max_concurrent_trajectories, 8);
+    assert_eq!(view2.foreground_concurrency.max_rebase_retries, 6);
+
+    // Invalid threshold fails cleanly without mutating live config.
+    let bad_err = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            foreground_concurrency: Some(ForegroundConcurrencyPatch {
+                validation_conflict_threshold: Some(0.0),
+                ..Default::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await
+        .err()
+        .ok_or("expected 0.0 validation_conflict_threshold to be rejected")?;
+    assert_eq!(bad_err.code(), "invalid_argument");
+
+    // Clearing arbiter_model and utility_model falls all the way back to default_model.
+    let view3 = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            arbiter_model: FieldPatch::Clear,
+            utility_model: FieldPatch::Clear,
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view3.arbiter_model, None);
+    assert_eq!(h.kernel.arbiter_model(), "foreground");
     Ok(())
 }

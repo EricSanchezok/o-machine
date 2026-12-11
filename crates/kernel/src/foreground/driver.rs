@@ -435,6 +435,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
                 name: name.to_owned(),
                 parts: parts.to_vec(),
                 is_error,
+                staged: false,
             },
         );
     }

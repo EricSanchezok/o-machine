@@ -31,6 +31,24 @@ pub const MAX_SLOTS_PER_EXTENSION: usize = 16;
 /// Maximum aggregate UTF-8 byte length across all `ext:<id>:*` static prompt slots of one extension (`8 KiB`).
 pub const MAX_SLOT_BYTES_PER_EXTENSION: usize = 8_192;
 
+/// Default maximum number of concurrent speculative Foreground trajectories (`4`).
+pub const DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES: usize = 4;
+
+/// Hard upper ceiling for concurrent speculative Foreground trajectories (`32`).
+pub const MAX_FOREGROUND_CONCURRENT_TRAJECTORIES: usize = 32;
+
+/// Default maximum validation rebase retries (`r_max`) before acquiring the exclusive lease (`3`).
+pub const DEFAULT_FOREGROUND_MAX_REBASE_RETRIES: u32 = 3;
+
+/// Hard upper ceiling for validation rebase retries (`16`).
+pub const MAX_FOREGROUND_REBASE_RETRIES: u32 = 16;
+
+/// Default relaxed Tier-2 semantic conflict threshold (`theta_arr`) used during `OnArrive` (`0.80`).
+pub const DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD: f64 = 0.80;
+
+/// Default strict fail-closed Tier-2 semantic conflict threshold (`theta_val`) used during validation (`0.05`).
+pub const DEFAULT_FOREGROUND_VALIDATION_CONFLICT_THRESHOLD: f64 = 0.05;
+
 const fn default_control_max_hops() -> u8 {
     DEFAULT_CONTROL_MAX_HOPS
 }
@@ -49,6 +67,159 @@ const fn default_media_cache_ttl_ms() -> u64 {
 
 const fn default_media_keep_recent_turns() -> usize {
     DEFAULT_MEDIA_KEEP_RECENT_TURNS
+}
+
+const fn default_foreground_max_concurrent_trajectories() -> usize {
+    DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES
+}
+
+const fn default_foreground_max_rebase_retries() -> u32 {
+    DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+}
+
+const fn default_foreground_arrival_conflict_threshold() -> f64 {
+    DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD
+}
+
+const fn default_foreground_validation_conflict_threshold() -> f64 {
+    DEFAULT_FOREGROUND_VALIDATION_CONFLICT_THRESHOLD
+}
+
+/// Hot-reloadable numeric concurrency parameters for speculative Foreground execution (Algorithm 1).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForegroundConcurrencyConfig {
+    /// Maximum active speculative Foreground trajectories (`1..=32`, default `4`; `1` serializes cleanly).
+    #[serde(default = "default_foreground_max_concurrent_trajectories")]
+    pub max_concurrent_trajectories: usize,
+    /// Maximum validation rebase retries (`r_max`) before acquiring the exclusive serialization lease
+    /// (`1..=16`, default `3`).
+    #[serde(default = "default_foreground_max_rebase_retries")]
+    pub max_rebase_retries: u32,
+    /// Relaxed Tier-2 semantic conflict threshold (`theta_arr`) used during `OnArrive`
+    /// (`(0.0, 1.0]`, default `0.80`).
+    #[serde(default = "default_foreground_arrival_conflict_threshold")]
+    pub arrival_conflict_threshold: f64,
+    /// Strict fail-closed Tier-2 semantic conflict threshold (`theta_val`) used during `TryCommit`
+    /// and Early Semantic Barriers (`(0.0, 1.0]`, default `0.05`).
+    #[serde(default = "default_foreground_validation_conflict_threshold")]
+    pub validation_conflict_threshold: f64,
+}
+
+impl Default for ForegroundConcurrencyConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_concurrent_trajectories: DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES,
+            max_rebase_retries: DEFAULT_FOREGROUND_MAX_REBASE_RETRIES,
+            arrival_conflict_threshold: DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD,
+            validation_conflict_threshold: DEFAULT_FOREGROUND_VALIDATION_CONFLICT_THRESHOLD,
+        }
+    }
+}
+
+impl ForegroundConcurrencyConfig {
+    /// Validates every concurrency bound and threshold range (shared across `kernel` and `server`).
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_FOREGROUND_CONCURRENT_TRAJECTORIES).contains(&self.max_concurrent_trajectories)
+        {
+            return Err(format!(
+                "'foreground_concurrency.max_concurrent_trajectories' ({}) must be within 1..={MAX_FOREGROUND_CONCURRENT_TRAJECTORIES}",
+                self.max_concurrent_trajectories
+            ));
+        }
+        if !(1..=MAX_FOREGROUND_REBASE_RETRIES).contains(&self.max_rebase_retries) {
+            return Err(format!(
+                "'foreground_concurrency.max_rebase_retries' ({}) must be within 1..={MAX_FOREGROUND_REBASE_RETRIES}",
+                self.max_rebase_retries
+            ));
+        }
+        if !self.arrival_conflict_threshold.is_finite()
+            || self.arrival_conflict_threshold <= 0.0
+            || self.arrival_conflict_threshold > 1.0
+        {
+            return Err(format!(
+                "'foreground_concurrency.arrival_conflict_threshold' ({}) must be finite and within (0.0, 1.0]",
+                self.arrival_conflict_threshold
+            ));
+        }
+        if !self.validation_conflict_threshold.is_finite()
+            || self.validation_conflict_threshold <= 0.0
+            || self.validation_conflict_threshold > 1.0
+        {
+            return Err(format!(
+                "'foreground_concurrency.validation_conflict_threshold' ({}) must be finite and within (0.0, 1.0]",
+                self.validation_conflict_threshold
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Partial hot-reload patch for [`ForegroundConcurrencyConfig`] preserving omitted fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForegroundConcurrencyPatch {
+    /// Updates maximum active speculative Foreground trajectories (`1..=32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_trajectories: Option<usize>,
+    /// Updates maximum validation rebase retries (`1..=16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rebase_retries: Option<u32>,
+    /// Updates relaxed Tier-2 arrival conflict threshold (`(0.0, 1.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_conflict_threshold: Option<f64>,
+    /// Updates strict fail-closed Tier-2 validation conflict threshold (`(0.0, 1.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_conflict_threshold: Option<f64>,
+}
+
+impl ForegroundConcurrencyPatch {
+    /// Returns `true` when no fields are set in this patch.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.max_concurrent_trajectories.is_none()
+            && self.max_rebase_retries.is_none()
+            && self.arrival_conflict_threshold.is_none()
+            && self.validation_conflict_threshold.is_none()
+    }
+
+    /// Merges explicitly populated fields from `next` into `self` for durable override layering.
+    pub const fn merge_from(&mut self, next: &Self) {
+        if let Some(v) = next.max_concurrent_trajectories {
+            self.max_concurrent_trajectories = Some(v);
+        }
+        if let Some(v) = next.max_rebase_retries {
+            self.max_rebase_retries = Some(v);
+        }
+        if let Some(v) = next.arrival_conflict_threshold {
+            self.arrival_conflict_threshold = Some(v);
+        }
+        if let Some(v) = next.validation_conflict_threshold {
+            self.validation_conflict_threshold = Some(v);
+        }
+    }
+
+    /// Validates and applies this partial patch onto `target` atomically (unchanged on error).
+    pub fn apply_to(&self, target: &mut ForegroundConcurrencyConfig) -> Result<(), String> {
+        let mut next = *target;
+        if let Some(v) = self.max_concurrent_trajectories {
+            next.max_concurrent_trajectories = v;
+        }
+        if let Some(v) = self.max_rebase_retries {
+            next.max_rebase_retries = v;
+        }
+        if let Some(v) = self.arrival_conflict_threshold {
+            next.arrival_conflict_threshold = v;
+        }
+        if let Some(v) = self.validation_conflict_threshold {
+            next.validation_conflict_threshold = v;
+        }
+        next.validate()?;
+        *target = next;
+        Ok(())
+    }
 }
 
 /// Host- or extension-configured static system-prompt block rendered in `Zone 0C` / `Zone B0D`
@@ -180,6 +351,10 @@ pub struct RuntimeConfigView {
     pub bot_reasoning_effort: Option<ReasoningEffort>,
     /// Optional low-cost auxiliary model route/ID for Bot `status_note` distillation (`None` = `default_model`).
     pub utility_model: Option<String>,
+    /// Optional dedicated lightweight model route/ID for Tier-2 semantic commutativity arbitration
+    /// (`None` falls back to `utility_model`, then `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbiter_model: Option<String>,
     /// Deterministically sorted `Zone 0C` / `Zone B0D` static prompt slots.
     pub static_slots: Vec<StaticSlot>,
     /// Maximum total UTF-8 bytes rendered from `static_slots`.
@@ -198,6 +373,9 @@ pub struct RuntimeConfigView {
     pub foreground_compaction_watermark_pct: u8,
     /// Minimum complete `User` turn groups retained uncompressed on `Timeline::Foreground`.
     pub foreground_min_recent_groups: usize,
+    /// Speculative concurrent Foreground trajectory limits and asymmetric Tier-2 conflict thresholds.
+    #[serde(default)]
+    pub foreground_concurrency: ForegroundConcurrencyConfig,
     /// Retention horizon in milliseconds for unpinned ephemeral blobs.
     pub ephemeral_blob_ttl_ms: u64,
     /// Prompt-cache TTL horizon in milliseconds before cold-cache historical media pruning activates (`0` disables).
@@ -236,8 +414,8 @@ pub struct RuntimeConfigView {
 
 /// Partial hot-reload patch applied atomically via `Kernel::update_runtime_config` or Control Plane `"config.patch"`.
 ///
-/// Omitted fields remain unchanged. On optional model overrides (`bot_model`, `utility_model`),
-/// JSON `null` (`FieldPatch::Clear`) resets the override back to `default_model`.
+/// Omitted fields remain unchanged. On optional model overrides (`bot_model`, `utility_model`,
+/// `arbiter_model`), JSON `null` (`FieldPatch::Clear`) resets the override back to its fallback chain.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeConfigPatch {
     /// Replaces primary Foreground model route/ID.
@@ -254,6 +432,9 @@ pub struct RuntimeConfigPatch {
     /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the auxiliary utility model override.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub utility_model: FieldPatch<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the Tier-2 semantic arbiter model override.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub arbiter_model: FieldPatch<String>,
     /// Replaces the entire sorted `static_slots` list.
     pub static_slots: Option<Vec<StaticSlot>>,
     /// Updates static slot byte budget.
@@ -272,6 +453,9 @@ pub struct RuntimeConfigPatch {
     pub foreground_compaction_watermark_pct: Option<u8>,
     /// Updates minimum recent Foreground `User` groups kept uncompressed.
     pub foreground_min_recent_groups: Option<usize>,
+    /// Partially updates concurrent Foreground trajectory limits and Tier-2 conflict thresholds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_concurrency: Option<ForegroundConcurrencyPatch>,
     /// Updates ephemeral blob retention TTL in milliseconds.
     pub ephemeral_blob_ttl_ms: Option<u64>,
     /// Updates prompt-cache TTL horizon in milliseconds for cold-cache historical media pruning (`0` disables).
@@ -311,27 +495,23 @@ pub struct RuntimeConfigPatch {
 impl RuntimeConfigPatch {
     /// Merges every explicitly populated field from `next` into `self` for durable override layering.
     pub fn merge_from(&mut self, next: &Self) {
+        self.merge_model_and_slot_fields(next);
+        self.merge_guardrail_and_bot_fields(next);
+    }
+
+    fn merge_model_and_slot_fields(&mut self, next: &Self) {
         if let Some(v) = &next.default_model {
             self.default_model = Some(v.trim().to_owned());
         }
         if !next.default_reasoning_effort.is_unchanged() {
             self.default_reasoning_effort = next.default_reasoning_effort.clone();
         }
-        if !next.bot_model.is_unchanged() {
-            self.bot_model = match &next.bot_model {
-                FieldPatch::Set(v) => FieldPatch::Set(v.trim().to_owned()),
-                other => other.clone(),
-            };
-        }
+        merge_trimmed_model_patch(&mut self.bot_model, &next.bot_model);
         if !next.bot_reasoning_effort.is_unchanged() {
             self.bot_reasoning_effort = next.bot_reasoning_effort.clone();
         }
-        if !next.utility_model.is_unchanged() {
-            self.utility_model = match &next.utility_model {
-                FieldPatch::Set(v) => FieldPatch::Set(v.trim().to_owned()),
-                other => other.clone(),
-            };
-        }
+        merge_trimmed_model_patch(&mut self.utility_model, &next.utility_model);
+        merge_trimmed_model_patch(&mut self.arbiter_model, &next.arbiter_model);
         if let Some(slots) = &next.static_slots {
             self.static_slots = Some(slots.clone());
         }
@@ -341,6 +521,9 @@ impl RuntimeConfigPatch {
         if let Some(v) = next.max_dynamic_hook_bytes {
             self.max_dynamic_hook_bytes = Some(v);
         }
+    }
+
+    fn merge_guardrail_and_bot_fields(&mut self, next: &Self) {
         if let Some(v) = next.capability_idle_timeout_ms {
             self.capability_idle_timeout_ms = Some(v);
         }
@@ -358,6 +541,13 @@ impl RuntimeConfigPatch {
         }
         if let Some(v) = next.foreground_min_recent_groups {
             self.foreground_min_recent_groups = Some(v);
+        }
+        if let Some(incoming) = &next.foreground_concurrency
+            && !incoming.is_empty()
+        {
+            self.foreground_concurrency
+                .get_or_insert_with(ForegroundConcurrencyPatch::default)
+                .merge_from(incoming);
         }
         if let Some(v) = next.ephemeral_blob_ttl_ms {
             self.ephemeral_blob_ttl_ms = Some(v);
@@ -401,5 +591,14 @@ impl RuntimeConfigPatch {
         if let Some(v) = &next.extension_inference {
             self.extension_inference = Some(v.clone());
         }
+    }
+}
+
+fn merge_trimmed_model_patch(target: &mut FieldPatch<String>, next: &FieldPatch<String>) {
+    if !next.is_unchanged() {
+        *target = match next {
+            FieldPatch::Set(v) => FieldPatch::Set(v.trim().to_owned()),
+            other => other.clone(),
+        };
     }
 }

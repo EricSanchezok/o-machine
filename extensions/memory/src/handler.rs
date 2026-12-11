@@ -316,6 +316,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_DRILL_DOWN.to_owned(),
@@ -332,6 +333,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_REMEMBER.to_owned(),
@@ -352,6 +354,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_FORGET.to_owned(),
@@ -369,6 +372,7 @@ impl MemoryManager {
                     exposure: Some(AgentExposure::Foreground),
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
             ],
         }]

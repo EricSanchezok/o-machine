@@ -208,6 +208,7 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         }],
     }];
 
@@ -399,6 +400,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 }],
             }]),
     );

@@ -768,6 +768,7 @@ fn open_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -814,6 +815,7 @@ fn snapshot_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -883,6 +885,7 @@ fn act_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -914,6 +917,7 @@ fn download_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -978,6 +982,7 @@ fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -1017,6 +1022,7 @@ fn handoff_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 

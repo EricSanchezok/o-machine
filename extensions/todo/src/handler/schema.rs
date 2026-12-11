@@ -184,6 +184,7 @@ fn build_set_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Atomic,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -216,6 +217,7 @@ fn build_update_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Atomic,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 

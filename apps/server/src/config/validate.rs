@@ -191,6 +191,13 @@ impl DaemonConfig {
                 "kernel.utility_model must not be empty when set".to_owned(),
             ));
         }
+        if let Some(arbiter) = &self.kernel.arbiter_model
+            && arbiter.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "kernel.arbiter_model must not be empty when set".to_owned(),
+            ));
+        }
         if !(1..=32).contains(&self.kernel.control_max_hops) {
             return Err(ServerError::Validation(format!(
                 "kernel.control_max_hops ({}) must be within 1..=32",
@@ -211,6 +218,10 @@ impl DaemonConfig {
                     .to_owned(),
             ));
         }
+        self.kernel
+            .foreground_concurrency
+            .validate()
+            .map_err(|msg| ServerError::Validation(format!("kernel: {msg}")))?;
         Ok(())
     }
 
@@ -393,6 +404,7 @@ impl DaemonConfig {
             default_model: self.kernel.default_model.clone(),
             bot_model: self.kernel.bot_model.clone(),
             utility_model: self.kernel.utility_model.clone(),
+            arbiter_model: self.kernel.arbiter_model.clone(),
             default_reasoning_effort: self.kernel.default_reasoning_effort,
             bot_reasoning_effort: self.kernel.bot_reasoning_effort,
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
@@ -403,6 +415,7 @@ impl DaemonConfig {
             signal_max_hops: self.kernel.signal_max_hops,
             signal_max_emits_per_minute: self.kernel.signal_max_emits_per_minute,
             extension_inference: self.kernel.extension_inference.clone(),
+            foreground_concurrency: self.kernel.foreground_concurrency,
             ..KernelConfig::default()
         }
     }

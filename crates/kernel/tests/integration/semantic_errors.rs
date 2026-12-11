@@ -144,6 +144,7 @@ fn open_spec(name: &str) -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -510,6 +511,7 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
         exposure: None,
         locks: vec!["job:{cmd}".to_owned()],
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     };
 
     h.kernel.capabilities().register_group(
@@ -688,6 +690,7 @@ async fn uncompilable_third_party_schema_registers_gracefully_and_executes() -> 
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             invocations: Arc::clone(&invocations),
         })],
@@ -733,6 +736,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             output: "allowed".to_owned(),
         })],

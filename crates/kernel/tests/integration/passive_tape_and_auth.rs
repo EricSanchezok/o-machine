@@ -400,6 +400,7 @@ fn register_barrier_capability(
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             entered: Arc::clone(entered),
             release: Arc::clone(release),

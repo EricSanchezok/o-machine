@@ -298,10 +298,52 @@ pub fn expose_event_idempotency_key(
     Some(raw.to_owned())
 }
 
+/// Input trigger that initiated or was coalesced into a Foreground trajectory.
+///
+/// Covers every `EventKind::User` input delivered to Foreground's `PriorityInbox`:
+/// human channel messages (carrying both `source` and `channel_event_id`), specialist
+/// `Bot` reports (`source = Some(bot:...)`, `channel_event_id = None`), and extension or
+/// scheduler triggers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrajectoryTrigger {
+    /// Originating endpoint, channel, Bot, or extension actor (`None` when anonymous).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    /// Persisted `Event::id` on `EventStream::Channel(source.id)` when triggered by a
+    /// channel ledger message (`None` for non-channel inputs such as Bot `talk` reports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_event_id: Option<u64>,
+}
+
+impl TrajectoryTrigger {
+    /// Constructs a [`TrajectoryTrigger`] from optional origin metadata and channel ledger event ID.
+    #[inline]
+    #[must_use]
+    pub const fn new(source: Option<Source>, channel_event_id: Option<u64>) -> Self {
+        Self {
+            source,
+            channel_event_id,
+        }
+    }
+}
+
 /// Transient incremental mind-telemetry frame emitted during live Foreground or Bot turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamFrame {
+    /// Binds a live trajectory `turn_id` to one or more `EventKind::User` input triggers and
+    /// its pinned committed history version (`v_u`). Emitted on trajectory start and again
+    /// whenever a single-conflict arrival is absorbed mid-flight.
+    TrajectoryBound {
+        triggers: Vec<TrajectoryTrigger>,
+        base_version: u64,
+    },
+    /// Signals that this speculative trajectory was superseded and merged into `into_turn_id`
+    /// (immediately followed by `StreamFrame::End { event_id: None }`).
+    TrajectoryCoalesced { into_turn_id: u64 },
+    /// Signals that this speculative trajectory hit a validation conflict, discarded its
+    /// uncommitted speculative draft and staged actions, and restarted on `base_version`.
+    TrajectoryRebased { base_version: u64, retry: u32 },
     /// Incremental monologue text slice.
     Text { text: String },
     /// Incremental reasoning slice.
@@ -312,13 +354,17 @@ pub enum StreamFrame {
         name: String,
         args: Value,
     },
-    /// Live notification carrying the completed output of a capability call.
+    /// Live notification carrying the completed (or speculatively staged) output of a capability call.
     CapabilityResult {
         call_id: String,
         name: String,
         parts: Vec<Part>,
         #[serde(default)]
         is_error: bool,
+        /// `true` when this `Deferrable` capability was buffered in the trajectory's private
+        /// staging buffer (`B_u`) rather than released against external state yet.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        staged: bool,
     },
     /// Turn-scoped failure notification emitted prior to `StreamFrame::End { event_id: None }`.
     Error {
@@ -331,4 +377,15 @@ pub enum StreamFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_id: Option<u64>,
     },
+}
+
+impl StreamFrame {
+    /// Returns `true` for high-frequency incremental token deltas (`Text` / `Reasoning`) that may
+    /// shed under Data Plane session backpressure while reserving reliable slots for lifecycle,
+    /// capability, error, and end markers.
+    #[inline]
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::Text { .. } | Self::Reasoning { .. })
+    }
 }

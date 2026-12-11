@@ -1916,6 +1916,7 @@ impl TurnHost for BotTurnHost<'_> {
             name: name.to_owned(),
             parts: parts.to_vec(),
             is_error,
+            staged: false,
         });
     }
 

@@ -114,6 +114,24 @@ impl StreamRenderer {
         }
 
         match frame {
+            StreamFrame::TrajectoryBound { .. } => {}
+            StreamFrame::TrajectoryCoalesced { into_turn_id } => {
+                self.finish_open_line(&mut out);
+                out.push(StreamOutput::Block(muted(
+                    &format!("  ↷ coalesced into turn #{into_turn_id}"),
+                    self.mode,
+                )));
+            }
+            StreamFrame::TrajectoryRebased {
+                base_version,
+                retry,
+            } => {
+                self.finish_open_line(&mut out);
+                out.push(StreamOutput::Block(muted(
+                    &format!("  ↺ rebased onto v{base_version} (retry {retry})"),
+                    self.mode,
+                )));
+            }
             StreamFrame::Reasoning { text } | StreamFrame::Text { text } => {
                 if self.show_thinking {
                     self.emit_gutter_delta(&text, &mut out);
@@ -135,6 +153,7 @@ impl StreamRenderer {
                 name,
                 parts,
                 is_error,
+                staged,
                 ..
             } => {
                 self.finish_open_line(&mut out);
@@ -145,6 +164,11 @@ impl StreamRenderer {
                     let detail = truncate_single_line(&format_parts_text(&parts), 100);
                     out.push(StreamOutput::Block(error_badge(
                         &format!("{name}: {detail}"),
+                        self.mode,
+                    )));
+                } else if staged {
+                    out.push(StreamOutput::Block(muted(
+                        &format!("  ◷ {name} (staged)"),
                         self.mode,
                     )));
                 } else {

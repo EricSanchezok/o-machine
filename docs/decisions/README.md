@@ -97,3 +97,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0027 — Standalone `extensions/todo` architecture: zero-syscall single-Bot todo list, `set` + `update` surface, per-step notes/refs, and honest `Paused` turn-end semantics](0027-todo-extension-architecture.md)
 - [0028 — Extension Ecosystem Foundation: `om-ext/1` ABI window, versioned contracts, DAG supervision, two-layer identity, Ed25519 trust ring, and 4-in-1 atomic rollback](0028-extension-ecosystem-foundation.md)
 - [0029 — Multi-contributor release automation, channel isolation, zero-recompile containers, and SLSA supply-chain provenance](0029-multi-contributor-release-and-supply-chain-pipeline.md)
+- [0030 — Concurrent Foreground Trajectory Execution: Algebraic `CapabilityEffect`, Single-Track Commutativity Config, and Versioned Commit Ledger](0030-concurrent-foreground-trajectory-execution.md)

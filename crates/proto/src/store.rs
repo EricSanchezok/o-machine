@@ -428,3 +428,44 @@ pub struct BlobMeta {
     /// `true` once permanently anchored via `BlobStore::pin`; `false` while governed by ephemeral TTL.
     pub pinned: bool,
 }
+
+/// Compact resource and semantic footprint (`F_Δ`) persisted for one committed Foreground update.
+///
+/// Consumed by Tier-1 structural intersection (`writes` against an active trajectory's
+/// `reads ∪ writes`) and Tier-2 semantic arbitration (`summary`) without scanning full history.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundCommitFootprint {
+    /// Scoped, resolved resource patterns read during this committed update (`R_Δ^res`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+    /// Scoped, resolved resource patterns written or externally affected (`W_Δ^res`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
+    /// Bounded compact summary of triggering inputs, effects, and outcome for Tier-2 arbitration.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+/// Immutable ledger record for one atomic `EventStream::Foreground` history version increment (`v`).
+///
+/// Every writer to `EventStream::Foreground` — both Foreground trajectory commits
+/// (`turn_id = Some(id)`) and passive `event.append` writes (`turn_id = None`) — advances the
+/// monotonic version through this ledger so concurrent speculative trajectories never miss a
+/// committed update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundCommit {
+    /// Strictly monotonic Foreground committed history version (`>= 1`).
+    pub version: u64,
+    /// Originating Foreground trajectory `turn_id` (`None` for passive `event.append` writes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    /// First `Event::id` appended to `EventStream::Foreground` in this atomic commit.
+    pub first_event_id: u64,
+    /// Last `Event::id` appended to `EventStream::Foreground` in this atomic commit.
+    pub last_event_id: u64,
+    /// Compact resource and semantic footprint persisted for concurrent trajectory validation.
+    #[serde(default)]
+    pub footprint: ForegroundCommitFootprint,
+    /// Commit timestamp in Unix epoch milliseconds.
+    pub committed_at: i64,
+}

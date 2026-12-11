@@ -285,6 +285,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::default(),
+                    effect: proto::capability::CapabilityEffect::default(),
                 }],
             }])
             .with_control_services([proto::ControlServiceSpec::new("probe")]);

@@ -37,6 +37,7 @@ fn simple_spec(name: &str) -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -1399,6 +1400,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             output: "created".to_owned(),
         })],
@@ -1538,6 +1540,7 @@ fn sample_remote_ws_group() -> CapabilityGroup {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             simple_spec("proc"),
         ],
@@ -1949,5 +1952,73 @@ fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
         .err()
         .ok_or("disjoint group/entry exposure must fail registration")?;
     assert!(matches!(err, KernelError::InvalidArgument(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_capability_effect_patterns_fail_local_and_remote_registration() -> TestResult {
+    let h = TestHarness::new();
+
+    // Local registration rejects interior `*` and malformed `{field}` resource patterns.
+    let bad_local = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new(
+            "bad_read",
+            "Invalid read pattern",
+            json!({"type": "object"}),
+        )
+        .with_effect(proto::capability::CapabilityEffect::read_only(vec![
+            "bot:*:extra".to_owned(),
+        ])),
+        output: "never".to_owned(),
+    });
+    let local_err = h
+        .kernel
+        .capabilities()
+        .register_group(
+            CapabilityGroupMeta {
+                name: "effect_check".to_owned(),
+                exposure: AgentExposure::Both,
+                claim: None,
+                instructions: None,
+            },
+            vec![bad_local],
+        )
+        .err()
+        .ok_or("invalid local effect pattern must fail registration")?;
+    assert!(matches!(local_err, KernelError::InvalidArgument(_)));
+
+    // Remote extension registration rejects malformed write patterns fail-fast.
+    let ext_id = proto::ExtensionId::new("bad-effect-ext")?;
+    let src_id = ext_id.source_id();
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel.gateway().set_memory_token(
+        "bad-eff-tok",
+        kernel::gateway::TokenPolicy::extension(perms),
+    )?;
+    let remote_err =
+        h.kernel
+            .gateway()
+            .connect_extension(
+                "bad-eff-tok",
+                ExtensionRegistration::new(Source::new(src_id, "extension"))
+                    .with_capability_groups(vec![CapabilityGroup {
+                        name: "jobs".to_owned(),
+                        exposure: AgentExposure::Foreground,
+                        claim: None,
+                        instructions: None,
+                        entries: vec![
+                            CapabilitySpec::new("create", "Create job", json!({"type": "object"}))
+                                .with_effect(proto::capability::CapabilityEffect::deferrable(
+                                    Vec::new(),
+                                    vec!["job:{unclosed".to_owned()],
+                                )),
+                        ],
+                    }]),
+            )
+            .await
+            .err()
+            .ok_or("invalid remote effect pattern must fail registration")?;
+    assert!(matches!(remote_err, KernelError::InvalidArgument(_)));
     Ok(())
 }

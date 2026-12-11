@@ -980,6 +980,12 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
                 .unwrap_or_else(|| "<default_model>".to_owned()),
         ),
         (
+            "Arbiter Model",
+            cfg.arbiter_model
+                .clone()
+                .unwrap_or_else(|| "<utility_model>".to_owned()),
+        ),
+        (
             "Default Reasoning",
             cfg.default_reasoning_effort
                 .map_or_else(|| "<provider default>".to_owned(), |e| e.to_string()),
@@ -1006,6 +1012,16 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
             format!(
                 "foreground={}% · bot={}%",
                 cfg.foreground_compaction_watermark_pct, cfg.bot_compaction_watermark_pct
+            ),
+        ),
+        (
+            "Foreground Concurrency",
+            format!(
+                "max={} · retries={} · θ_arr={:.2} · θ_val={:.2}",
+                cfg.foreground_concurrency.max_concurrent_trajectories,
+                cfg.foreground_concurrency.max_rebase_retries,
+                cfg.foreground_concurrency.arrival_conflict_threshold,
+                cfg.foreground_concurrency.validation_conflict_threshold
             ),
         ),
         ("Bot Max Hops", cfg.bot_max_hops.to_string()),

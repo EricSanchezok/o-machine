@@ -257,6 +257,9 @@ impl Gateway {
         if let proto::identity::FieldPatch::Set(ref u) = patch.utility_model {
             crate::oracle::validate_model_and_effort(self.oracle.as_ref(), u, None)?;
         }
+        if let proto::identity::FieldPatch::Set(ref a) = patch.arbiter_model {
+            crate::oracle::validate_model_and_effort(self.oracle.as_ref(), a, None)?;
+        }
         let roster_changed = patch.bot_roster_size.is_some();
         let slots_changed = patch.static_slots.is_some();
 
@@ -747,6 +750,7 @@ impl Gateway {
             Some(cfg.default_model.as_str()),
             cfg.bot_model.as_deref(),
             cfg.utility_model.as_deref(),
+            cfg.arbiter_model.as_deref(),
         ]
         .into_iter()
         .flatten()
