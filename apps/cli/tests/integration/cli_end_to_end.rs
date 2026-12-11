@@ -1719,3 +1719,95 @@ async fn ask_ignores_unrelated_concurrent_turn_end_and_timeline_cancel_cli_works
     daemon.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_source_asks_isolate_each_turns_replies() -> TestResult {
+    let server_dir = TempDir::new("ask-same-src-srv")?;
+    let cli_dir = TempDir::new("ask-same-src-cli")?;
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let slow_release = Arc::new(tokio::sync::Notify::new());
+    let fast_done = Arc::new(tokio::sync::Notify::new());
+
+    let mut cfg = DaemonConfig::default();
+    cfg.server.bind = "127.0.0.1:0".to_owned();
+    cfg.storage = o_machine_server::StorageSection::InMemory {};
+    cfg.oracle.discover_from_env = false;
+
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir.0.clone(),
+        config: cfg,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(ConcurrentAskOracle {
+            slow_started: Arc::clone(&slow_started),
+            slow_release: Arc::clone(&slow_release),
+            fast_done: Arc::clone(&fast_done),
+        })),
+    })
+    .await?;
+
+    let pair_uri = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
+        .uri
+        .clone();
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+        allow_insecure_http: false,
+    };
+    let _ = execute_pair_join(&target_opts, &pair_uri, Some("same-src-test"), None, None).await?;
+
+    let slow_target = ConnectionTarget::resolve(&target_opts)?;
+    let slow_task = tokio::spawn(async move {
+        execute_ask(
+            &slow_target,
+            &AskRequest {
+                prompt: Some("ask-slow"),
+                attachments: &[],
+                priority: Priority::High,
+                reply_to: None,
+                timeout: Duration::from_secs(10),
+                show_thinking_stderr: false,
+                mode: ColorMode::Plain,
+            },
+        )
+        .await
+    });
+
+    slow_started.notified().await;
+
+    // Launch a second concurrent `om ask` on the EXACT SAME paired SourceId.
+    let fast_target = ConnectionTarget::resolve(&target_opts)?;
+    let fast_outcome = execute_ask(
+        &fast_target,
+        &AskRequest {
+            prompt: Some("ask-fast"),
+            attachments: &[],
+            priority: Priority::High,
+            reply_to: None,
+            timeout: Duration::from_secs(10),
+            show_thinking_stderr: false,
+            mode: ColorMode::Plain,
+        },
+    )
+    .await?;
+    assert_eq!(fast_outcome.text, "fast-answer");
+    assert_eq!(fast_outcome.replies.len(), 1);
+    assert!(
+        !slow_task.is_finished(),
+        "slow same-source ask must still be waiting while fast turn overtook it"
+    );
+
+    slow_release.notify_one();
+    let slow_outcome = slow_task.await??;
+    assert_eq!(
+        slow_outcome.text, "slow-answer",
+        "slow same-source ask must NOT include fast turn's broadcast reply"
+    );
+    assert_eq!(slow_outcome.replies.len(), 1);
+
+    daemon.shutdown().await?;
+    Ok(())
+}

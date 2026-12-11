@@ -5,6 +5,7 @@
 //! Scriptable one-shot query command (`om ask`) supporting piped `stdin`, zero-Base64
 //! multimodal `--attach`, `--urgent` barge-in, `--show-thinking` to `stderr`, and `--json`.
 
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -225,6 +226,7 @@ async fn collect_ask_turn(
     let mut tracker = TrajectoryTracker::new();
     tracker.track_submission(idempotency_key);
     let mut candidate_replies: Vec<Event> = Vec::new();
+    let mut sent_events_by_turn: HashMap<u64, HashSet<u64>> = HashMap::new();
 
     while let Some(frame_res) = conn.recv().await {
         let frame = frame_res?;
@@ -233,6 +235,27 @@ async fn collect_ask_turn(
             DataServerFrame::Stream { turn_id, .. } if tracker.is_tracked_turn(*turn_id)
         );
         tracker.observe(&frame);
+
+        if let DataServerFrame::Stream {
+            turn_id,
+            frame:
+                StreamFrame::CapabilityResult {
+                    name,
+                    parts,
+                    is_error: false,
+                    staged: false,
+                    ..
+                },
+        } = &frame
+            && *turn_id > 0
+            && name == "send"
+            && let Some(event_id) = extract_send_event_id(parts)
+        {
+            sent_events_by_turn
+                .entry(*turn_id)
+                .or_default()
+                .insert(event_id);
+        }
 
         match &frame {
             DataServerFrame::Event { event } if matches!(event.kind, EventKind::Assistant(_)) => {
@@ -268,11 +291,28 @@ async fn collect_ask_turn(
         )));
     }
     let ack_event_id = tracker.ack_event_id().unwrap_or(0);
+    let owned_event_ids = tracker
+        .bound_turn_id()
+        .and_then(|turn_id| sent_events_by_turn.remove(&turn_id));
     let replies = candidate_replies
         .into_iter()
-        .filter(|ev| ack_event_id > 0 && ev.id > ack_event_id)
+        .filter(|ev| {
+            owned_event_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&ev.id))
+        })
         .collect();
     Ok((ack_event_id, replies, stream_err))
+}
+
+fn extract_send_event_id(parts: &[Part]) -> Option<u64> {
+    parts.iter().find_map(|part| match part {
+        Part::Text { text } => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|val| val.get("event_id").and_then(serde_json::Value::as_u64))
+            .filter(|id| *id > 0),
+        _ => None,
+    })
 }
 
 fn join_reply_text(replies: &[Event]) -> String {
