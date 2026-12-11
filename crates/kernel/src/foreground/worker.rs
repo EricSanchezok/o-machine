@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
-use proto::Actor;
 use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part, StreamFrame};
 use proto::signal::Signal;
+use proto::{Actor, ModelSlot};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -130,9 +130,10 @@ pub(crate) async fn run_trajectory_worker(
             }
         };
 
+        let (default_model, default_effort) = cfg.resolve_slot(ModelSlot::Default);
         let deps = TurnDeps {
-            model: &cfg.default_model,
-            reasoning_effort: cfg.default_reasoning_effort,
+            model: default_model,
+            reasoning_effort: default_effort,
             capability_specs: &surface.capabilities,
             bot_policy: None,
             bot_labels: None,
@@ -431,11 +432,13 @@ async fn validate_before_commit(
         .list_foreground_commits_since(host.trajectory.snapshot().version)
         .await?;
     let footprint = TrajectoryFootprint::from_trajectory(&host.trajectory);
+    let (arbiter_model, arbiter_effort) = host.cfg.resolve_slot(ModelSlot::Arbiter);
     match host
         .core
         .arbiter
         .check_validation(
-            host.cfg.resolved_arbiter_model(),
+            arbiter_model,
+            arbiter_effort,
             &host.cfg.foreground_concurrency,
             &intervening,
             &footprint,
@@ -896,11 +899,13 @@ impl TurnHost for ForegroundTurnHost {
                 .list_foreground_commits_since(self.trajectory.snapshot().version)
                 .await?;
             let footprint = TrajectoryFootprint::from_trajectory(&self.trajectory);
+            let (arbiter_model, arbiter_effort) = self.cfg.resolve_slot(ModelSlot::Arbiter);
             let verdict = match self
                 .core
                 .arbiter
                 .check_validation(
-                    self.cfg.resolved_arbiter_model(),
+                    arbiter_model,
+                    arbiter_effort,
                     &self.cfg.foreground_concurrency,
                     &intervening,
                     &footprint,

@@ -401,6 +401,14 @@ pub struct KernelSection {
     /// never inherits `default_reasoning_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional independent reasoning effort for `ModelSlot::Utility` (`None` uses provider default;
+    /// never inherits `default_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utility_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional independent reasoning effort for `ModelSlot::Arbiter` (`None` uses provider default;
+    /// never inherits `utility_reasoning_effort` or `default_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbiter_reasoning_effort: Option<ReasoningEffort>,
     /// Sliding capability liveness timeout in seconds (`180` default; `0` disables).
     #[serde(default = "default_cap_idle_secs")]
     pub capability_idle_timeout_secs: u64,
@@ -455,6 +463,8 @@ impl Default for KernelSection {
             arbiter_model: None,
             default_reasoning_effort: None,
             bot_reasoning_effort: None,
+            utility_reasoning_effort: None,
+            arbiter_reasoning_effort: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
             media_cache_ttl_secs: default_media_cache_ttl_secs(),
             media_keep_recent_turns: default_media_keep_recent_turns(),

@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use proto::SourceId;
 use proto::event::{Event, Priority, Source, StreamFrame};
+use proto::{ModelSlot, SourceId};
 use serde_json::json;
 use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio::task::JoinSet;
@@ -838,7 +838,8 @@ impl TrajectoryCoordinator {
             return Vec::new();
         }
         let mut checks = JoinSet::new();
-        let arbiter_model = cfg.resolved_arbiter_model().to_owned();
+        let (arbiter_model, arbiter_effort) = cfg.resolve_slot(ModelSlot::Arbiter);
+        let arbiter_model = arbiter_model.to_owned();
         let concurrency_cfg = cfg.foreground_concurrency;
         for (turn_id, footprint) in candidates {
             let arbiter = self.core.arbiter.clone();
@@ -847,7 +848,14 @@ impl TrajectoryCoordinator {
             let cancel = self.core.shutdown.clone();
             checks.spawn(async move {
                 let verdict = arbiter
-                    .check_arrival(&model, &concurrency_cfg, &env_clone, &footprint, &cancel)
+                    .check_arrival(
+                        &model,
+                        arbiter_effort,
+                        &concurrency_cfg,
+                        &env_clone,
+                        &footprint,
+                        &cancel,
+                    )
                     .await;
                 (turn_id, verdict)
             });

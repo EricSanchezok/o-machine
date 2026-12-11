@@ -167,6 +167,7 @@ pub fn render_status(
             "Mode",
             format!("{} · rev {}", report.config.mode, report.config_revision),
         ),
+        ("Inference", report.config.inference_target.to_string()),
         (
             "Recall Policy",
             format!(

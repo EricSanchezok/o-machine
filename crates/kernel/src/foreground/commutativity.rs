@@ -354,7 +354,6 @@ pub fn parse_validation_response(
 /// Stateless two-tier commutativity arbiter backed by the kernel's metered [`InferCaller`].
 #[derive(Clone)]
 pub struct CommutativityArbiter {
-    oracle: Arc<dyn Oracle>,
     infer: InferCaller,
     telemetry: Arc<dyn Telemetry>,
     clock: Arc<dyn Clock>,
@@ -391,14 +390,13 @@ impl CommutativityArbiter {
     ) -> Self {
         let infer = InferCaller::new(
             Arc::clone(&clock),
-            Arc::clone(&oracle),
+            oracle,
             blobs,
             Arc::clone(&telemetry),
             metrics,
             signals,
         );
         Self {
-            oracle,
             infer,
             telemetry,
             clock,
@@ -422,6 +420,7 @@ impl CommutativityArbiter {
     pub async fn check_arrival(
         &self,
         model: &str,
+        reasoning_effort: Option<ReasoningEffort>,
         config: &ForegroundConcurrencyConfig,
         incoming: &Envelope,
         active: &TrajectoryFootprint,
@@ -454,6 +453,7 @@ impl CommutativityArbiter {
             .invoke_tier2(
                 "kernel:arbiter:arrival",
                 model,
+                reasoning_effort,
                 ARRIVAL_ARBITER_SYSTEM_PROMPT,
                 user_prompt,
                 cancel,
@@ -527,6 +527,7 @@ impl CommutativityArbiter {
     pub async fn check_validation(
         &self,
         model: &str,
+        reasoning_effort: Option<ReasoningEffort>,
         config: &ForegroundConcurrencyConfig,
         intervening: &[ForegroundCommit],
         candidate: &TrajectoryFootprint,
@@ -563,6 +564,7 @@ impl CommutativityArbiter {
             .invoke_tier2(
                 "kernel:arbiter:validation",
                 model,
+                reasoning_effort,
                 VALIDATION_ARBITER_SYSTEM_PROMPT,
                 user_prompt,
                 cancel,
@@ -632,6 +634,7 @@ impl CommutativityArbiter {
         &self,
         caller: &str,
         model: &str,
+        reasoning_effort: Option<ReasoningEffort>,
         system_prompt: &str,
         user_prompt: String,
         cancel: &CancelToken,
@@ -645,12 +648,8 @@ impl CommutativityArbiter {
         // on smaller models; non-reasoning models still stop naturally at `}`.
         let mut req = GenerateRequest::prompt(caller, model, system_prompt, user_prompt)
             .with_temperature(0.0);
-        if self
-            .oracle
-            .model(model)
-            .is_some_and(|spec| spec.supports_reasoning == Some(true))
-        {
-            req = req.with_reasoning_effort(ReasoningEffort::Off);
+        if let Some(effort) = reasoning_effort {
+            req = req.with_reasoning_effort(effort);
         }
 
         match tokio::time::timeout(self.timeout, self.infer.generate_text(req, &call_cancel)).await

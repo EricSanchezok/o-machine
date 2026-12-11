@@ -422,12 +422,11 @@ async fn verify_reuse_probe_and_route_inference(
     let gen_res = client
         .inference()
         .generate(&InferenceGenerateRequest {
-            model: Some("smart".to_owned()),
+            target: proto::InferenceTarget::model("smart", None),
             system: Vec::new(),
             parts: vec![Part::text("ping")],
             max_tokens: Some(16),
             temperature: None,
-            reasoning_effort: None,
             extra: None,
         })
         .await?;

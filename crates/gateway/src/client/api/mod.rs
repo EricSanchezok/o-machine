@@ -57,11 +57,11 @@ pub use proto::extension::{
 pub use proto::identity::{IdentitySignRequest, IdentitySignature};
 pub use proto::oracle::{
     CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, DraftProviderProbe,
-    InferenceGenerateRequest, InferenceGenerateResult, ModelOverride, ModelPricing,
-    ORACLE_CONTROL_NAMESPACE, OracleProbeRequest, ProbeReport, ProviderDeleteResult,
-    ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
-    ProviderSummary, ReasoningEffort, RouteDeleteResult, RoutePutRequest, RoutePutResult,
-    RouteResetResult, RouteSummary, RouteTarget, WireProtocol,
+    InferenceGenerateRequest, InferenceGenerateResult, InferenceTarget, ModelOverride,
+    ModelPricing, ModelSlot, ORACLE_CONTROL_NAMESPACE, OracleProbeRequest, ProbeReport,
+    ProviderDeleteResult, ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult,
+    ProviderResetResult, ProviderSummary, ReasoningEffort, RouteDeleteResult, RoutePutRequest,
+    RoutePutResult, RouteResetResult, RouteSummary, RouteTarget, WireProtocol,
 };
 pub use proto::pairing::CreatePairingRequest;
 pub use proto::permissions::{CreateTokenRequest, CreatedToken, RotateTokenRequest, RotatedToken};

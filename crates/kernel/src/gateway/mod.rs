@@ -237,26 +237,30 @@ impl Gateway {
         patch: RuntimeConfigPatch,
     ) -> Result<RuntimeConfigView> {
         let _guard = self.config_op_lock.lock().await;
+        let before = self.live_config.snapshot();
         let preview = self.live_config.validate_patch(&patch)?;
-        if patch.default_model.is_some() || !patch.default_reasoning_effort.is_unchanged() {
-            crate::oracle::validate_model_and_effort(
-                self.oracle.as_ref(),
-                &preview.default_model,
-                preview.default_reasoning_effort,
-            )?;
-        }
-        if !patch.bot_model.is_unchanged() || !patch.bot_reasoning_effort.is_unchanged() {
-            crate::oracle::validate_model_and_effort(
-                self.oracle.as_ref(),
-                preview.resolved_bot_model(),
-                preview.bot_reasoning_effort,
-            )?;
-        }
-        if let proto::identity::FieldPatch::Set(ref u) = patch.utility_model {
-            crate::oracle::validate_model_and_effort(self.oracle.as_ref(), u, None)?;
-        }
-        if let proto::identity::FieldPatch::Set(ref a) = patch.arbiter_model {
-            crate::oracle::validate_model_and_effort(self.oracle.as_ref(), a, None)?;
+        for &slot in proto::ModelSlot::ALL {
+            let prev = before.resolve_slot(slot);
+            let next = preview.resolve_slot(slot);
+            let explicitly_patched = match slot {
+                proto::ModelSlot::Default => {
+                    patch.default_model.is_some() || !patch.default_reasoning_effort.is_unchanged()
+                }
+                proto::ModelSlot::Bot => {
+                    !patch.bot_model.is_unchanged() || !patch.bot_reasoning_effort.is_unchanged()
+                }
+                proto::ModelSlot::Utility => {
+                    !patch.utility_model.is_unchanged()
+                        || !patch.utility_reasoning_effort.is_unchanged()
+                }
+                proto::ModelSlot::Arbiter => {
+                    !patch.arbiter_model.is_unchanged()
+                        || !patch.arbiter_reasoning_effort.is_unchanged()
+                }
+            };
+            if explicitly_patched || prev != next {
+                crate::oracle::validate_model_and_effort(self.oracle.as_ref(), next.0, next.1)?;
+            }
         }
         let roster_changed = patch.bot_roster_size.is_some();
         let slots_changed = patch.static_slots.is_some();

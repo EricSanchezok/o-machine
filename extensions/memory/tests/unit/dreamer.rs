@@ -247,10 +247,11 @@ async fn conflict_resolution_filters_hypotheticals_protects_explicit_and_superse
         .memory;
 
     let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
     let stats = run_conflict_resolution(
         &backend,
         &SemanticConflictGenerator,
-        None,
+        &target,
         t0 + 10_000,
         &cancel,
     )
@@ -338,12 +339,13 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
     ]);
 
     let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
     let stats = run_entity_and_observation_consolidation(
         &backend,
         &embedder,
         &generator,
         3,
-        None,
+        &target,
         t0 + 5_000,
         &cancel,
     )
@@ -359,7 +361,7 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
         &embedder,
         &gen_empty,
         3,
-        None,
+        &target,
         t0 + 6_000,
         &cancel,
     )
@@ -422,11 +424,12 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
     ]));
 
     let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
     let s1 = run_mental_model_compilation(
         backend.as_ref(),
         generator.as_ref(),
         slots.as_ref(),
-        None,
+        &target,
         false,
         t0 + 2_000,
         &cancel,
@@ -458,7 +461,7 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
         backend.as_ref(),
         generator.as_ref(),
         slots.as_ref(),
-        None,
+        &target,
         true,
         t0 + 3_000,
         &cancel,

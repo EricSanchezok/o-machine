@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use proto::event::Part;
-use proto::oracle::InferenceGenerateRequest;
+use proto::oracle::{InferenceGenerateRequest, InferenceTarget};
 use sdk::CancelToken;
 use serde::Deserialize;
 use tracing::debug;
@@ -65,7 +65,7 @@ pub struct ConsolidateStageStats {
 pub fn build_entity_merge_request(
     a: &EntitySummary,
     b: &EntitySummary,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
 ) -> InferenceGenerateRequest {
     let system = "You are consolidating canonical memory entities of the exact same kind.\n\
          Decide whether ENTITY_A and ENTITY_B refer to the exact same real-world entity.\n\
@@ -98,15 +98,11 @@ pub fn build_entity_merge_request(
     );
 
     InferenceGenerateRequest {
-        model: model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target: target.clone(),
         system: vec![Part::text(system)],
         parts: vec![Part::text(user)],
         temperature: Some(0.0),
         max_tokens: None,
-        reasoning_effort: None,
         extra: None,
     }
 }
@@ -135,7 +131,7 @@ pub fn parse_entity_merge_response(raw_text: &str) -> Result<EntityMergeVerdict>
 #[must_use]
 pub fn build_observation_request(
     cluster: &ObservationCluster,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
 ) -> InferenceGenerateRequest {
     let system = "You are synthesizing higher-order memory observations from related fragmented memories.\n\
          Combine the recurring pattern, consolidated facts, or enduring insight into ONE crisp, self-contained observation (2-4 sentences).\n\
@@ -159,15 +155,11 @@ pub fn build_observation_request(
     );
 
     InferenceGenerateRequest {
-        model: model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target: target.clone(),
         system: vec![Part::text(system)],
         parts: vec![Part::text(user)],
         temperature: Some(0.1),
         max_tokens: None,
-        reasoning_effort: None,
         extra: None,
     }
 }
@@ -215,15 +207,14 @@ pub async fn run_entity_and_observation_consolidation(
     embedder: &dyn Embedder,
     generator: &dyn TextGenerator,
     cluster_min_items: usize,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
     now_ms: i64,
     cancel: &CancelToken,
 ) -> Result<ConsolidateStageStats> {
     if cancel.is_cancelled() {
         return Err(MemoryError::Cancelled);
     }
-    let entities_consolidated =
-        consolidate_entities(backend, generator, model_override, cancel).await?;
+    let entities_consolidated = consolidate_entities(backend, generator, target, cancel).await?;
     let mut stats = ConsolidateStageStats {
         entities_consolidated,
         ..Default::default()
@@ -233,7 +224,7 @@ pub async fn run_entity_and_observation_consolidation(
         embedder,
         generator,
         cluster_min_items,
-        model_override,
+        target,
         now_ms,
         cancel,
         &mut stats,
@@ -245,7 +236,7 @@ pub async fn run_entity_and_observation_consolidation(
 async fn consolidate_entities(
     backend: &dyn MemoryBackend,
     generator: &dyn TextGenerator,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
     cancel: &CancelToken,
 ) -> Result<u64> {
     let pairs = backend
@@ -268,7 +259,7 @@ async fn consolidate_entities(
         if !a.kind.eq_ignore_ascii_case(&b.kind) {
             continue;
         }
-        let req = build_entity_merge_request(&a, &b, model_override);
+        let req = build_entity_merge_request(&a, &b, target);
         let raw = race_cancel(cancel, generator.generate(req)).await?;
         let verdict = match parse_entity_merge_response(&raw) {
             Ok(v) => v,
@@ -307,7 +298,7 @@ async fn synthesize_observations(
     embedder: &dyn Embedder,
     generator: &dyn TextGenerator,
     cluster_min_items: usize,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
     now_ms: i64,
     cancel: &CancelToken,
     stats: &mut ConsolidateStageStats,
@@ -320,7 +311,7 @@ async fn synthesize_observations(
         if cancel.is_cancelled() {
             return Err(MemoryError::Cancelled);
         }
-        let req = build_observation_request(&cluster, model_override);
+        let req = build_observation_request(&cluster, target);
         let raw = race_cancel(cancel, generator.generate(req)).await?;
         let synth = match parse_observation_response(&raw) {
             Ok(s) => s,

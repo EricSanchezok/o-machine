@@ -968,38 +968,57 @@ fn format_capability_group_row(group: &CapabilityGroupSummary) -> Vec<String> {
     ]
 }
 
+fn format_slot_model(cfg: &RuntimeConfigView, slot: proto::ModelSlot) -> String {
+    if let Some(explicit) = cfg.slot_model_override(slot) {
+        return explicit.to_owned();
+    }
+    match slot.fallback_slot() {
+        None => cfg.default_model.clone(),
+        Some(parent) => format!(
+            "<{}> ({})",
+            parent.model_config_key(),
+            cfg.resolve_slot(slot).0
+        ),
+    }
+}
+
+fn format_slot_effort(cfg: &RuntimeConfigView, slot: proto::ModelSlot) -> String {
+    cfg.slot_reasoning_effort(slot)
+        .map_or_else(|| "<provider default>".to_owned(), |e| e.to_string())
+}
+
 /// Prints the server's live hot-reloadable [`RuntimeConfigView`].
 pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
     let mode = detect_color_mode();
     let rows = vec![
-        ("Default Model", cfg.default_model.clone()),
         (
-            "Bot Model",
-            cfg.bot_model
-                .clone()
-                .unwrap_or_else(|| "<default_model>".to_owned()),
+            "Default Model",
+            format_slot_model(cfg, proto::ModelSlot::Default),
         ),
+        ("Bot Model", format_slot_model(cfg, proto::ModelSlot::Bot)),
         (
             "Utility Model",
-            cfg.utility_model
-                .clone()
-                .unwrap_or_else(|| "<default_model>".to_owned()),
+            format_slot_model(cfg, proto::ModelSlot::Utility),
         ),
         (
             "Arbiter Model",
-            cfg.arbiter_model
-                .clone()
-                .unwrap_or_else(|| "<utility_model>".to_owned()),
+            format_slot_model(cfg, proto::ModelSlot::Arbiter),
         ),
         (
             "Default Reasoning",
-            cfg.default_reasoning_effort
-                .map_or_else(|| "<provider default>".to_owned(), |e| e.to_string()),
+            format_slot_effort(cfg, proto::ModelSlot::Default),
         ),
         (
             "Bot Reasoning",
-            cfg.bot_reasoning_effort
-                .map_or_else(|| "<provider default>".to_owned(), |e| e.to_string()),
+            format_slot_effort(cfg, proto::ModelSlot::Bot),
+        ),
+        (
+            "Utility Reasoning",
+            format_slot_effort(cfg, proto::ModelSlot::Utility),
+        ),
+        (
+            "Arbiter Reasoning",
+            format_slot_effort(cfg, proto::ModelSlot::Arbiter),
         ),
         ("Static Slots", cfg.static_slots.len().to_string()),
         (
@@ -2039,7 +2058,7 @@ fn append_permission_rows(
     rows.push(("Syscalls", syscalls));
     if perms.allows_syscall(SyscallScope::Inference) {
         let models = if perms.inference_models.is_empty() {
-            "any (default: utility_model)".to_owned()
+            "any (explicit slot or model)".to_owned()
         } else {
             let list: Vec<&str> = perms.inference_models.iter().map(String::as_str).collect();
             list.join(", ")

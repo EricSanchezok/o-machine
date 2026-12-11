@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::AgentExposure;
 use crate::identity::FieldPatch;
-use crate::oracle::ReasoningEffort;
+use crate::oracle::{ModelSlot, ReasoningEffort};
 
 /// Default maximum cross-extension Control Plane RPC relay hops (`4`).
 pub const DEFAULT_CONTROL_MAX_HOPS: u8 = 4;
@@ -349,12 +349,21 @@ pub struct RuntimeConfigView {
     /// never applied to Bot compaction or `status_note` distillation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_reasoning_effort: Option<ReasoningEffort>,
-    /// Optional low-cost auxiliary model route/ID for Bot `status_note` distillation (`None` = `default_model`).
+    /// Optional low-cost auxiliary model route/ID for Bot `status_note` distillation and
+    /// `ModelSlot::Utility` extension calls (`None` = `default_model`).
     pub utility_model: Option<String>,
+    /// Optional independent reasoning effort for `ModelSlot::Utility` (`None` = provider default;
+    /// never inherited from `default_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utility_reasoning_effort: Option<ReasoningEffort>,
     /// Optional dedicated lightweight model route/ID for Tier-2 semantic commutativity arbitration
     /// (`None` falls back to `utility_model`, then `default_model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arbiter_model: Option<String>,
+    /// Optional independent reasoning effort for `ModelSlot::Arbiter` (`None` = provider default;
+    /// never inherited from `utility_reasoning_effort` or `default_reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbiter_reasoning_effort: Option<ReasoningEffort>,
     /// Deterministically sorted `Zone 0C` / `Zone B0D` static prompt slots.
     pub static_slots: Vec<StaticSlot>,
     /// Maximum total UTF-8 bytes rendered from `static_slots`.
@@ -412,6 +421,40 @@ pub struct RuntimeConfigView {
     pub extension_inference: ExtensionInferenceGuardrails,
 }
 
+impl RuntimeConfigView {
+    /// Returns the explicit model override configured for `slot` (`None` on `Default` or unset).
+    #[inline]
+    #[must_use]
+    pub fn slot_model_override(&self, slot: ModelSlot) -> Option<&str> {
+        match slot {
+            ModelSlot::Default => None,
+            ModelSlot::Bot => self.bot_model.as_deref(),
+            ModelSlot::Utility => self.utility_model.as_deref(),
+            ModelSlot::Arbiter => self.arbiter_model.as_deref(),
+        }
+    }
+
+    /// Returns the strictly independent reasoning effort configured for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn slot_reasoning_effort(&self, slot: ModelSlot) -> Option<ReasoningEffort> {
+        match slot {
+            ModelSlot::Default => self.default_reasoning_effort,
+            ModelSlot::Bot => self.bot_reasoning_effort,
+            ModelSlot::Utility => self.utility_reasoning_effort,
+            ModelSlot::Arbiter => self.arbiter_reasoning_effort,
+        }
+    }
+
+    /// Resolves `(effective_model, slot_reasoning_effort)` for `slot` using [`ModelSlot::fallback_slot`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_slot(&self, slot: ModelSlot) -> (&str, Option<ReasoningEffort>) {
+        let model = slot.resolve_model(&self.default_model, |s| self.slot_model_override(s));
+        (model, self.slot_reasoning_effort(slot))
+    }
+}
+
 /// Partial hot-reload patch applied atomically via `Kernel::update_runtime_config` or Control Plane `"config.patch"`.
 ///
 /// Omitted fields remain unchanged. On optional model overrides (`bot_model`, `utility_model`,
@@ -432,9 +475,15 @@ pub struct RuntimeConfigPatch {
     /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the auxiliary utility model override.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub utility_model: FieldPatch<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the auxiliary utility reasoning effort.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub utility_reasoning_effort: FieldPatch<ReasoningEffort>,
     /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the Tier-2 semantic arbiter model override.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub arbiter_model: FieldPatch<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the Tier-2 semantic arbiter reasoning effort.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub arbiter_reasoning_effort: FieldPatch<ReasoningEffort>,
     /// Replaces the entire sorted `static_slots` list.
     pub static_slots: Option<Vec<StaticSlot>>,
     /// Updates static slot byte budget.
@@ -511,7 +560,13 @@ impl RuntimeConfigPatch {
             self.bot_reasoning_effort = next.bot_reasoning_effort.clone();
         }
         merge_trimmed_model_patch(&mut self.utility_model, &next.utility_model);
+        if !next.utility_reasoning_effort.is_unchanged() {
+            self.utility_reasoning_effort = next.utility_reasoning_effort.clone();
+        }
         merge_trimmed_model_patch(&mut self.arbiter_model, &next.arbiter_model);
+        if !next.arbiter_reasoning_effort.is_unchanged() {
+            self.arbiter_reasoning_effort = next.arbiter_reasoning_effort.clone();
+        }
         if let Some(slots) = &next.static_slots {
             self.static_slots = Some(slots.clone());
         }

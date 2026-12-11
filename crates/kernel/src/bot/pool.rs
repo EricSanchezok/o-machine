@@ -19,7 +19,7 @@ use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::Signal;
 use proto::store::{normalize_bot_label_patch, normalize_bot_labels};
-use proto::{BotId, SourceId};
+use proto::{BotId, ModelSlot, SourceId};
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -291,11 +291,12 @@ impl BotPool {
             .await?
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
         let cfg = self.live_config.snapshot();
+        let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
         let model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
-        let reasoning_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+            .unwrap_or_else(|| slot_model.to_owned());
+        let reasoning_effort = record.reasoning_effort.or(slot_effort);
         let max_context_tokens = self
             .oracle
             .model(&model)
@@ -344,11 +345,12 @@ impl BotPool {
             .await?
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
         let cfg = self.live_config.snapshot();
+        let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
         let model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
-        let reasoning_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+            .unwrap_or_else(|| slot_model.to_owned());
+        let reasoning_effort = record.reasoning_effort.or(slot_effort);
         let surface = TurnSurface::for_bot(&record.policy, &self.capabilities, &self.skills, &cfg);
         let system = compose_bot_system(&record, &surface);
         let prompt_text = flatten_parts_text(&system);
@@ -429,10 +431,11 @@ impl BotPool {
         }
 
         let cfg = self.live_config.snapshot();
+        let (slot_model, _) = cfg.resolve_slot(ModelSlot::Bot);
         let model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
+            .unwrap_or_else(|| slot_model.to_owned());
         let model_spec = self
             .oracle
             .model(&model)
@@ -521,8 +524,9 @@ impl BotPool {
         let reasoning_effort = req.reasoning_effort;
         if model.is_some() || reasoning_effort.is_some() {
             let cfg = self.live_config.snapshot();
-            let effective_model = model.as_deref().unwrap_or_else(|| cfg.resolved_bot_model());
-            let effective_effort = reasoning_effort.or(cfg.bot_reasoning_effort);
+            let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
+            let effective_model = model.as_deref().unwrap_or(slot_model);
+            let effective_effort = reasoning_effort.or(slot_effort);
             validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
         }
 
@@ -614,8 +618,9 @@ impl BotPool {
                 FieldPatch::Set(e) => Some(e),
             };
             let cfg = self.live_config.snapshot();
-            let effective_model = next_model.unwrap_or_else(|| cfg.resolved_bot_model());
-            let effective_effort = next_effort.or(cfg.bot_reasoning_effort);
+            let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
+            let effective_model = next_model.unwrap_or(slot_model);
+            let effective_effort = next_effort.or(slot_effort);
             validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
         }
 
@@ -1223,11 +1228,12 @@ impl BotPool {
         }
 
         let cfg = self.live_config.snapshot();
+        let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
         let effective_model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
-        let effective_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+            .unwrap_or_else(|| slot_model.to_owned());
+        let effective_effort = record.reasoning_effort.or(slot_effort);
         let model_spec = self
             .oracle
             .model(&effective_model)
@@ -1387,20 +1393,23 @@ impl BotPool {
             return Some(crate::text::truncate_utf8(&text, max_bytes, "..."));
         }
 
-        let utility_model = cfg.resolved_utility_model();
+        let (utility_model, utility_effort) = cfg.resolve_slot(ModelSlot::Utility);
         let caller = format!("kernel:bot_status_note:{bot_id}");
         let excerpt = crate::text::excerpt_head_tail(
             &text,
             MAX_STATUS_NOTE_INPUT_BYTES,
             STATUS_NOTE_EXCERPT_MARKER,
         );
-        let req = GenerateRequest::prompt(
+        let mut req = GenerateRequest::prompt(
             &caller,
             utility_model,
             BOT_STATUS_NOTE_SYSTEM_PROMPT,
             excerpt,
         )
         .with_temperature(0.0);
+        if let Some(effort) = utility_effort {
+            req = req.with_reasoning_effort(effort);
+        }
 
         match self.infer.generate_text(req, close_cancel).await {
             Ok(summary) => {

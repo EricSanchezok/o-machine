@@ -78,7 +78,7 @@ pub use id::{
     BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MAX_PUBLISHER_ID_LEN, MachineId,
     OFFICIAL_PUBLISHER, PackageId, SourceId, is_valid_publisher_id,
 };
-pub use oracle::{ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
+pub use oracle::{InferenceTarget, ModelSlot, ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, HOST_CONTROL_NAMESPACE,
     MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS, PermissionDiff, PlaneAccess,

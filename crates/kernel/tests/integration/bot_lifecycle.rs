@@ -464,11 +464,22 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
 async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResult {
     let mut cfg = TestHarness::default_config();
     cfg.utility_model = None;
+    cfg.default_reasoning_effort = Some(proto::ReasoningEffort::Max);
+    cfg.utility_reasoning_effort = Some(proto::ReasoningEffort::Low);
     let h = TestHarness::with_config(cfg);
 
-    assert_eq!(h.kernel.default_model(), "foreground");
-    assert_eq!(h.kernel.bot_model(), "bot");
-    assert_eq!(h.kernel.utility_model(), "foreground");
+    assert_eq!(
+        h.kernel.resolve_slot(proto::ModelSlot::Default),
+        ("foreground".to_owned(), Some(proto::ReasoningEffort::Max))
+    );
+    assert_eq!(
+        h.kernel.resolve_slot(proto::ModelSlot::Bot),
+        ("bot".to_owned(), None)
+    );
+    assert_eq!(
+        h.kernel.resolve_slot(proto::ModelSlot::Utility),
+        ("foreground".to_owned(), Some(proto::ReasoningEffort::Low))
+    );
 
     let long_report = "Long status line fallback verification. ".repeat(10);
     h.oracle
@@ -505,6 +516,24 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
         .await?;
     assert_eq!(note_usage.len(), 1);
     assert_eq!(note_usage[0].usage.model, "foreground");
+    let reqs = h.oracle.recorded_requests();
+    let bot_req = reqs
+        .iter()
+        .find(|r| r.model == "bot")
+        .ok_or("missing bot request")?;
+    assert_eq!(
+        bot_req.reasoning_effort, None,
+        "default_reasoning_effort must never leak into bot"
+    );
+    let distill_req = reqs
+        .iter()
+        .find(|r| r.is_generate && r.model == "foreground")
+        .ok_or("missing utility distillation request")?;
+    assert_eq!(
+        distill_req.reasoning_effort,
+        Some(proto::ReasoningEffort::Low),
+        "distill_status_note must forward utility_reasoning_effort independently of default_reasoning_effort"
+    );
     Ok(())
 }
 

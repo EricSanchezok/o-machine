@@ -16,14 +16,30 @@ def test_default_toml_loads_cleanly_and_renders_valid_oms_config() -> None:
     assert cfg.foreground.arrival_conflict_threshold == 0.80
     assert cfg.foreground.validation_conflict_threshold == 0.05
 
-    overridden = cfg.with_overrides({"foreground": {"max_concurrent_trajectories": 2}})
+    overridden = cfg.with_overrides(
+        {
+            "foreground": {"max_concurrent_trajectories": 2},
+            "oracle": {
+                "utility_model": "deepseek/deepseek-flash",
+                "default_reasoning_effort": "max",
+                "bot_reasoning_effort": "max",
+                "utility_reasoning_effort": "low",
+                "arbiter_reasoning_effort": "low",
+            },
+        }
+    )
     assert overridden.foreground.max_concurrent_trajectories == 2
     assert cfg.foreground.max_concurrent_trajectories == 4
 
     toml_text = _render_oms_config_toml(overridden, "127.0.0.1:19999")
     assert 'backend = "sqlite_fs"' in toml_text
     assert "max_concurrent_trajectories = 2" in toml_text
+    assert 'utility_model = "deepseek/deepseek-flash"' in toml_text
     assert 'arbiter_model = "deepseek/deepseek-flash"' in toml_text
+    assert 'default_reasoning_effort = "max"' in toml_text
+    assert 'bot_reasoning_effort = "max"' in toml_text
+    assert 'utility_reasoning_effort = "low"' in toml_text
+    assert 'arbiter_reasoning_effort = "low"' in toml_text
     assert "DEEPSEEK_API_KEY" not in toml_text  # uses env discovery without leaking secrets
 
 

@@ -701,6 +701,8 @@ fn kernel_arbiter_model_and_foreground_concurrency_toml_env_and_validation() -> 
         r#"
 [kernel]
 arbiter_model = "fast-arbiter"
+utility_reasoning_effort = "low"
+arbiter_reasoning_effort = "off"
 
 [kernel.foreground_concurrency]
 max_concurrent_trajectories = 6
@@ -712,7 +714,14 @@ validation_conflict_threshold = 0.08
     parsed.validate()?;
     let kcfg = parsed.to_kernel_config();
     assert_eq!(kcfg.arbiter_model.as_deref(), Some("fast-arbiter"));
-    assert_eq!(kcfg.resolved_arbiter_model(), "fast-arbiter");
+    assert_eq!(
+        kcfg.resolve_slot(proto::ModelSlot::Utility),
+        ("default", Some(proto::ReasoningEffort::Low))
+    );
+    assert_eq!(
+        kcfg.resolve_slot(proto::ModelSlot::Arbiter),
+        ("fast-arbiter", Some(proto::ReasoningEffort::Off))
+    );
     assert_eq!(kcfg.foreground_concurrency.max_concurrent_trajectories, 6);
     assert_eq!(kcfg.foreground_concurrency.max_rebase_retries, 4);
     assert!((kcfg.foreground_concurrency.arrival_conflict_threshold - 0.75).abs() < f64::EPSILON);
@@ -720,32 +729,56 @@ validation_conflict_threshold = 0.08
         (kcfg.foreground_concurrency.validation_conflict_threshold - 0.08).abs() < f64::EPSILON
     );
 
-    // OMACHINE_ARBITER_MODEL overrides TOML and empty string clears it back to fallback chain.
+    // OMACHINE_ARBITER_MODEL & OMACHINE_{UTILITY,ARBITER}_REASONING_EFFORT override TOML and empty clears them.
     let overridden = DaemonConfig::resolve_with_env(
         parsed.clone(),
-        |k| (k == o_machine_server::env::OMACHINE_ARBITER_MODEL).then(|| "env-arbiter".to_owned()),
+        |k| match k {
+            o_machine_server::env::OMACHINE_ARBITER_MODEL => Some("env-arbiter".to_owned()),
+            o_machine_server::env::OMACHINE_UTILITY_REASONING_EFFORT => Some("medium".to_owned()),
+            o_machine_server::env::OMACHINE_ARBITER_REASONING_EFFORT => Some("low".to_owned()),
+            _ => None,
+        },
         &CliConfigOverrides::default(),
     )?;
     assert_eq!(
         overridden.kernel.arbiter_model.as_deref(),
         Some("env-arbiter")
     );
+    assert_eq!(
+        overridden.kernel.utility_reasoning_effort,
+        Some(proto::ReasoningEffort::Medium)
+    );
+    assert_eq!(
+        overridden.kernel.arbiter_reasoning_effort,
+        Some(proto::ReasoningEffort::Low)
+    );
 
     let cleared = DaemonConfig::resolve_with_env(
         parsed,
-        |k| (k == o_machine_server::env::OMACHINE_ARBITER_MODEL).then(|| "   ".to_owned()),
+        |k| match k {
+            o_machine_server::env::OMACHINE_ARBITER_MODEL
+            | o_machine_server::env::OMACHINE_UTILITY_REASONING_EFFORT
+            | o_machine_server::env::OMACHINE_ARBITER_REASONING_EFFORT => Some("   ".to_owned()),
+            _ => None,
+        },
         &CliConfigOverrides::default(),
     )?;
     assert_eq!(cleared.kernel.arbiter_model, None);
+    assert_eq!(cleared.kernel.utility_reasoning_effort, None);
+    assert_eq!(cleared.kernel.arbiter_reasoning_effort, None);
     assert_eq!(
-        cleared.to_kernel_config().resolved_arbiter_model(),
-        "default"
+        cleared
+            .to_kernel_config()
+            .resolve_slot(proto::ModelSlot::Arbiter),
+        ("default", None)
     );
 
     // Defaults remain cleanly omitted when rendering starter TOML.
     let rendered_default = DaemonConfig::default().render_redacted_toml()?;
     assert!(!rendered_default.contains("foreground_concurrency"));
     assert!(!rendered_default.contains("arbiter_model"));
+    assert!(!rendered_default.contains("utility_reasoning_effort"));
+    assert!(!rendered_default.contains("arbiter_reasoning_effort"));
 
     // Unknown fields and out-of-range thresholds fail fast.
     assert!(

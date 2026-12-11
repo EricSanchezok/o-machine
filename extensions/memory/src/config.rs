@@ -10,14 +10,15 @@
 //! 2. Standalone/sidecar fallback (`MemoryRuntimeConfig` parsed by [`crate::env`]) when running
 //!    unmanaged without an `ExtensionHost` config snapshot (`snapshot.extension_id.is_empty()`).
 
-use proto::ExtensionConfigSnapshot;
+use proto::{ExtensionConfigSnapshot, InferenceTarget, ModelSlot, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
     CONFIG_KEY_CLUSTER_MIN_ITEMS, CONFIG_KEY_DREAM_IDLE_MINS, CONFIG_KEY_EMBEDDER,
     CONFIG_KEY_HF_ENDPOINT, CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL,
-    CONFIG_KEY_RECENCY_ALPHA, CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS, EmbedderMode,
-    MemoryError, MemoryMode, RerankerMode, Result,
+    CONFIG_KEY_MODEL_SLOT, CONFIG_KEY_REASONING_EFFORT, CONFIG_KEY_RECENCY_ALPHA,
+    CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS, EmbedderMode, MemoryError, MemoryMode,
+    RerankerMode, Result,
 };
 
 /// Default `Zone 3A` UTF-8 injection byte budget (`4_096` bytes).
@@ -61,9 +62,8 @@ pub const MAX_HF_ENDPOINT_BYTES: usize = 512;
 pub struct MemoryRuntimeConfig {
     /// Background extraction cadence (`auto`, `sleep_only`, `explicit_only`).
     pub mode: MemoryMode,
-    /// Optional Oracle model identifier override (`None` = kernel `utility_model`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    /// Explicit inference target (`ModelSlot::Utility` by default, or explicit concrete Oracle model + effort).
+    pub inference_target: InferenceTarget,
     /// Embedding provider mode (`local_onnx` or `disabled`).
     pub embedder: EmbedderMode,
     /// Cross-encoder reranker mode (`local_onnx` or `disabled`).
@@ -87,7 +87,7 @@ impl Default for MemoryRuntimeConfig {
     fn default() -> Self {
         Self {
             mode: MemoryMode::Auto,
-            model: None,
+            inference_target: InferenceTarget::Slot(ModelSlot::Utility),
             embedder: EmbedderMode::LocalOnnx,
             reranker: RerankerMode::LocalOnnx,
             hf_endpoint: None,
@@ -103,13 +103,18 @@ impl Default for MemoryRuntimeConfig {
 impl MemoryRuntimeConfig {
     /// Validates every field against the declarative bounds declared in `extension.toml`.
     pub fn validate(&self) -> Result<()> {
-        if let Some(ref model) = self.model
-            && model.len() > MAX_MODEL_NAME_BYTES
-        {
-            return Err(MemoryError::InvalidArgument(format!(
-                "{CONFIG_KEY_MODEL} length {} exceeds max {MAX_MODEL_NAME_BYTES} bytes",
-                model.len()
-            )));
+        if let InferenceTarget::Model { ref model, .. } = self.inference_target {
+            if model.trim().is_empty() {
+                return Err(MemoryError::InvalidArgument(format!(
+                    "{CONFIG_KEY_MODEL} must not be empty when {CONFIG_KEY_MODEL_SLOT} = 'custom'"
+                )));
+            }
+            if model.len() > MAX_MODEL_NAME_BYTES {
+                return Err(MemoryError::InvalidArgument(format!(
+                    "{CONFIG_KEY_MODEL} length {} exceeds max {MAX_MODEL_NAME_BYTES} bytes",
+                    model.len()
+                )));
+            }
         }
         if let Some(ref endpoint) = self.hf_endpoint
             && endpoint.len() > MAX_HF_ENDPOINT_BYTES
@@ -172,11 +177,7 @@ impl MemoryRuntimeConfig {
             .str(CONFIG_KEY_MODE)
             .and_then(|v| MemoryMode::parse(v).ok())
             .unwrap_or(defaults.mode);
-        let model = snapshot
-            .str(CONFIG_KEY_MODEL)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned);
+        let inference_target = resolve_inference_target(snapshot);
         let embedder = snapshot
             .str(CONFIG_KEY_EMBEDDER)
             .and_then(|v| EmbedderMode::parse(v).ok())
@@ -231,7 +232,7 @@ impl MemoryRuntimeConfig {
 
         Self {
             mode,
-            model,
+            inference_target,
             embedder,
             reranker,
             hf_endpoint,
@@ -242,4 +243,31 @@ impl MemoryRuntimeConfig {
             cluster_min_items,
         }
     }
+}
+
+fn resolve_inference_target(snapshot: &ExtensionConfigSnapshot) -> InferenceTarget {
+    let raw_slot = snapshot
+        .str(CONFIG_KEY_MODEL_SLOT)
+        .map_or("utility", str::trim);
+    if raw_slot.eq_ignore_ascii_case("custom") {
+        let model = snapshot
+            .str(CONFIG_KEY_MODEL)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let reasoning_effort = snapshot
+            .str(CONFIG_KEY_REASONING_EFFORT)
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("provider_default"))
+            .and_then(|v| v.parse::<ReasoningEffort>().ok());
+        if let Some(model) = model {
+            return InferenceTarget::Model {
+                model,
+                reasoning_effort,
+            };
+        }
+        return InferenceTarget::Slot(ModelSlot::Utility);
+    }
+    let slot = raw_slot.parse::<ModelSlot>().unwrap_or(ModelSlot::Utility);
+    InferenceTarget::Slot(slot)
 }

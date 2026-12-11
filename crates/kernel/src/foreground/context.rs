@@ -5,9 +5,9 @@
 //! Foreground 4-zone physical `Context` projection (`Zone 0` static protocol & `claim`s,
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
-use proto::Actor;
 use proto::control::{TimelineCompactReceipt, TimelineContextSnapshot, TimelineSurfaceSnapshot};
 use proto::event::{Event, EventKind, Part, Source};
+use proto::{Actor, ModelSlot};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -273,7 +273,8 @@ pub(crate) async fn inspect_foreground_context(
     include_summary: bool,
 ) -> Result<TimelineContextSnapshot> {
     let cfg = deps.live_config.snapshot();
-    let model = cfg.default_model.clone();
+    let (default_model, default_effort) = cfg.resolve_slot(ModelSlot::Default);
+    let model = default_model.to_owned();
     let max_context_tokens = deps
         .oracle
         .model(&model)
@@ -300,7 +301,7 @@ pub(crate) async fn inspect_foreground_context(
     Ok(TimelineContextSnapshot {
         timeline: "foreground".to_owned(),
         model,
-        reasoning_effort: cfg.default_reasoning_effort,
+        reasoning_effort: default_effort,
         estimated_tokens,
         max_context_tokens,
         usage_pct,
@@ -334,11 +335,12 @@ pub(crate) fn inspect_foreground_surface(
         .map(|(alias, _)| alias.clone())
         .collect();
     let hooks = deps.hooks.list_for_actor(None);
+    let (default_model, default_effort) = cfg.resolve_slot(ModelSlot::Default);
     TimelineSurfaceSnapshot {
         timeline: "foreground".to_owned(),
         actor: Actor::Foreground,
-        model: cfg.default_model.clone(),
-        reasoning_effort: cfg.default_reasoning_effort,
+        model: default_model.to_owned(),
+        reasoning_effort: default_effort,
         capabilities,
         group_instructions_count: surface.group_instructions.len(),
         bot_claims: surface.bot_claims.to_vec(),
@@ -367,7 +369,9 @@ pub(crate) async fn compact_foreground_locked(
         guard = tape_lock.lock() => guard,
     };
     let cfg = deps.live_config.snapshot();
-    let model = cfg.default_model.clone();
+    // History compaction intentionally discards reasoning effort per ADR 0021.
+    let (default_model, _) = cfg.resolve_slot(ModelSlot::Default);
+    let model = default_model.to_owned();
     let model_spec = deps
         .oracle
         .model(&model)

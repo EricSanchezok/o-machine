@@ -869,6 +869,8 @@ fn runtime_config_patch_merges_arbiter_and_foreground_concurrency() -> TestResul
     let mut rt_patch = RuntimeConfigPatch::default();
     rt_patch.merge_from(&RuntimeConfigPatch {
         arbiter_model: FieldPatch::Set("  fast-mini  ".to_owned()),
+        utility_reasoning_effort: FieldPatch::Set(proto::ReasoningEffort::Low),
+        arbiter_reasoning_effort: FieldPatch::Set(proto::ReasoningEffort::Off),
         foreground_concurrency: Some(ForegroundConcurrencyPatch {
             max_concurrent_trajectories: Some(2),
             ..Default::default()
@@ -876,6 +878,7 @@ fn runtime_config_patch_merges_arbiter_and_foreground_concurrency() -> TestResul
         ..RuntimeConfigPatch::default()
     });
     rt_patch.merge_from(&RuntimeConfigPatch {
+        arbiter_reasoning_effort: FieldPatch::Clear,
         foreground_concurrency: Some(ForegroundConcurrencyPatch {
             max_rebase_retries: Some(5),
             ..Default::default()
@@ -887,6 +890,11 @@ fn runtime_config_patch_merges_arbiter_and_foreground_concurrency() -> TestResul
         FieldPatch::Set("fast-mini".to_owned())
     );
     assert_eq!(
+        rt_patch.utility_reasoning_effort,
+        FieldPatch::Set(proto::ReasoningEffort::Low)
+    );
+    assert_eq!(rt_patch.arbiter_reasoning_effort, FieldPatch::Clear);
+    assert_eq!(
         rt_patch.foreground_concurrency,
         Some(ForegroundConcurrencyPatch {
             max_concurrent_trajectories: Some(2),
@@ -895,6 +903,83 @@ fn runtime_config_patch_merges_arbiter_and_foreground_concurrency() -> TestResul
             validation_conflict_threshold: None,
         })
     );
+    Ok(())
+}
+
+#[test]
+fn model_slot_fallback_dag_and_inference_target_fail_closed() -> TestResult {
+    use proto::event::Part;
+    use proto::oracle::{InferenceGenerateRequest, InferenceTarget, ModelSlot, ReasoningEffort};
+
+    fn resolved<'a>(
+        slot: ModelSlot,
+        bot: Option<&'a str>,
+        util: Option<&'a str>,
+        arb: Option<&'a str>,
+    ) -> &'a str {
+        slot.resolve_model("fg", |s| match s {
+            ModelSlot::Default => None,
+            ModelSlot::Bot => bot,
+            ModelSlot::Utility => util,
+            ModelSlot::Arbiter => arb,
+        })
+    }
+
+    assert_eq!(ModelSlot::Default.fallback_slot(), None);
+    assert_eq!(ModelSlot::Bot.fallback_slot(), Some(ModelSlot::Default));
+    assert_eq!(ModelSlot::Utility.fallback_slot(), Some(ModelSlot::Default));
+    assert_eq!(ModelSlot::Arbiter.fallback_slot(), Some(ModelSlot::Utility));
+    assert_eq!(
+        "arbiter".parse::<ModelSlot>().ok(),
+        Some(ModelSlot::Arbiter)
+    );
+    assert!("unknown".parse::<ModelSlot>().is_err());
+
+    assert_eq!(resolved(ModelSlot::Arbiter, None, None, None), "fg");
+    assert_eq!(
+        resolved(ModelSlot::Arbiter, None, Some("util"), None),
+        "util"
+    );
+    assert_eq!(
+        resolved(ModelSlot::Arbiter, None, Some("util"), Some("arb")),
+        "arb"
+    );
+    assert_eq!(resolved(ModelSlot::Bot, None, Some("util"), None), "fg");
+
+    // Flat JSON serialization for Slot target omits model & reasoning_effort.
+    let slot_req = InferenceGenerateRequest::for_slot(ModelSlot::Utility, vec![Part::text("hi")]);
+    let slot_json = serde_json::to_value(&slot_req)?;
+    assert_eq!(slot_json["slot"], "utility");
+    assert!(slot_json.get("model").is_none());
+    assert!(slot_json.get("reasoning_effort").is_none());
+    let slot_decoded: InferenceGenerateRequest = serde_json::from_value(slot_json)?;
+    assert_eq!(slot_decoded, slot_req);
+
+    // Flat JSON serialization for explicit Model target preserves optional reasoning_effort.
+    let model_req = InferenceGenerateRequest::new(
+        InferenceTarget::model("deepseek/deepseek-flash", Some(ReasoningEffort::Low)),
+        vec![Part::text("hi")],
+    );
+    let model_json = serde_json::to_value(&model_req)?;
+    assert!(model_json.get("slot").is_none());
+    assert_eq!(model_json["model"], "deepseek/deepseek-flash");
+    assert_eq!(model_json["reasoning_effort"], "low");
+    let model_decoded: InferenceGenerateRequest = serde_json::from_value(model_json)?;
+    assert_eq!(model_decoded, model_req);
+
+    // Fail-closed rejections: neither, empty model, both, and slot + reasoning_effort.
+    for invalid in [
+        json!({ "parts": [{ "type": "text", "text": "x" }] }),
+        json!({ "model": "   ", "parts": [{ "type": "text", "text": "x" }] }),
+        json!({ "slot": "utility", "model": "m", "parts": [{ "type": "text", "text": "x" }] }),
+        json!({ "slot": "utility", "reasoning_effort": "low", "parts": [{ "type": "text", "text": "x" }] }),
+    ] {
+        assert!(
+            serde_json::from_value::<InferenceGenerateRequest>(invalid.clone()).is_err(),
+            "expected invalid payload to fail closed: {invalid}"
+        );
+    }
+
     Ok(())
 }
 

@@ -85,6 +85,10 @@ pub const OMACHINE_ARBITER_MODEL: &str = "OMACHINE_ARBITER_MODEL";
 pub const OMACHINE_DEFAULT_REASONING_EFFORT: &str = "OMACHINE_DEFAULT_REASONING_EFFORT";
 /// Overrides `[kernel].bot_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
 pub const OMACHINE_BOT_REASONING_EFFORT: &str = "OMACHINE_BOT_REASONING_EFFORT";
+/// Overrides `[kernel].utility_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
+pub const OMACHINE_UTILITY_REASONING_EFFORT: &str = "OMACHINE_UTILITY_REASONING_EFFORT";
+/// Overrides `[kernel].arbiter_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
+pub const OMACHINE_ARBITER_REASONING_EFFORT: &str = "OMACHINE_ARBITER_REASONING_EFFORT";
 /// Overrides `[kernel].telemetry_retention_days` (`90` default; `0` disables pruning).
 pub const OMACHINE_TELEMETRY_RETENTION_DAYS: &str = "OMACHINE_TELEMETRY_RETENTION_DAYS";
 /// Overrides `[oracle].discover_from_env` (`true`/`false`/`1`/`0`).
@@ -252,6 +256,20 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<provider default>",
         sensitive: false,
         description: "Default reasoning effort for specialist Bot turns (off | low | medium | high | max; empty clears)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_UTILITY_REASONING_EFFORT,
+        scope: "[kernel]",
+        default_hint: "<provider default>",
+        sensitive: false,
+        description: "Independent reasoning effort for utility_model chores and slot=utility calls (off | low | medium | high | max; empty clears)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_ARBITER_REASONING_EFFORT,
+        scope: "[kernel]",
+        default_hint: "<provider default>",
+        sensitive: false,
+        description: "Independent reasoning effort for Tier-2 Foreground commutativity arbitration (off | low | medium | high | max; empty clears)",
     },
     EnvVarSpec {
         name: OMACHINE_TELEMETRY_RETENTION_DAYS,
@@ -461,6 +479,14 @@ pub fn apply_env_overrides_from(
     if let Some(raw_effort) = lookup(OMACHINE_BOT_REASONING_EFFORT) {
         cfg.kernel.bot_reasoning_effort =
             parse_env_reasoning_effort(OMACHINE_BOT_REASONING_EFFORT, &raw_effort)?;
+    }
+    if let Some(raw_effort) = lookup(OMACHINE_UTILITY_REASONING_EFFORT) {
+        cfg.kernel.utility_reasoning_effort =
+            parse_env_reasoning_effort(OMACHINE_UTILITY_REASONING_EFFORT, &raw_effort)?;
+    }
+    if let Some(raw_effort) = lookup(OMACHINE_ARBITER_REASONING_EFFORT) {
+        cfg.kernel.arbiter_reasoning_effort =
+            parse_env_reasoning_effort(OMACHINE_ARBITER_REASONING_EFFORT, &raw_effort)?;
     }
     if let Some(raw_days) = lookup(OMACHINE_TELEMETRY_RETENTION_DAYS) {
         cfg.kernel.telemetry_retention_days =

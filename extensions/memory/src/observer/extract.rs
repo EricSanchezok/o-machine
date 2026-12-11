@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 use proto::BotId;
 use proto::event::Part;
-use proto::oracle::InferenceGenerateRequest;
+use proto::oracle::{InferenceGenerateRequest, InferenceTarget};
 use sdk::OMachineClient;
 use serde::Deserialize;
 
@@ -124,7 +124,7 @@ pub fn build_extraction_request(
     mode: &TapeRenderMode,
     allowed_write_banks: &[String],
     known_entities: &[EntitySummary],
-    model_override: Option<&str>,
+    target: &InferenceTarget,
 ) -> InferenceGenerateRequest {
     let scope_note = match mode {
         TapeRenderMode::Foreground => {
@@ -184,15 +184,11 @@ pub fn build_extraction_request(
     user_sections.push(chunk.rendered_text.clone());
 
     InferenceGenerateRequest {
-        model: model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target: target.clone(),
         system: vec![Part::text(system)],
         parts: vec![Part::text(user_sections.join("\n\n"))],
         temperature: Some(0.1),
         max_tokens: None,
-        reasoning_effort: None,
         extra: None,
     }
 }

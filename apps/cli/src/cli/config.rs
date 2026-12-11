@@ -66,6 +66,18 @@ pub struct ConfigPatchArgs {
     /// Clear `bot_reasoning_effort` override so specialist Bots use provider default.
     #[arg(long, conflicts_with = "bot_reasoning_effort")]
     pub clear_bot_reasoning_effort: bool,
+    /// Set independent reasoning effort for `utility_model` (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum, conflicts_with = "clear_utility_reasoning_effort")]
+    pub utility_reasoning_effort: Option<ReasoningEffortArg>,
+    /// Clear `utility_reasoning_effort` override so utility tasks use provider default.
+    #[arg(long, conflicts_with = "utility_reasoning_effort")]
+    pub clear_utility_reasoning_effort: bool,
+    /// Set independent reasoning effort for Tier-2 semantic arbitration (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum, conflicts_with = "clear_arbiter_reasoning_effort")]
+    pub arbiter_reasoning_effort: Option<ReasoningEffortArg>,
+    /// Clear `arbiter_reasoning_effort` override so arbitration uses provider default.
+    #[arg(long, conflicts_with = "arbiter_reasoning_effort")]
+    pub clear_arbiter_reasoning_effort: bool,
     /// Override sliding capability idle watchdog timeout in milliseconds.
     #[arg(long)]
     pub capability_idle_timeout_ms: Option<u64>,
@@ -205,6 +217,20 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
     } else {
         FieldPatch::Unchanged
     };
+    let utility_reasoning_effort = if args.clear_utility_reasoning_effort {
+        FieldPatch::Clear
+    } else if let Some(effort) = args.utility_reasoning_effort {
+        FieldPatch::Set(ReasoningEffort::from(effort))
+    } else {
+        FieldPatch::Unchanged
+    };
+    let arbiter_reasoning_effort = if args.clear_arbiter_reasoning_effort {
+        FieldPatch::Clear
+    } else if let Some(effort) = args.arbiter_reasoning_effort {
+        FieldPatch::Set(ReasoningEffort::from(effort))
+    } else {
+        FieldPatch::Unchanged
+    };
 
     let any_set = args.default_model.is_some()
         || !matches!(bot_model, FieldPatch::Unchanged)
@@ -212,6 +238,8 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         || !matches!(arbiter_model, FieldPatch::Unchanged)
         || !matches!(default_reasoning_effort, FieldPatch::Unchanged)
         || !matches!(bot_reasoning_effort, FieldPatch::Unchanged)
+        || !matches!(utility_reasoning_effort, FieldPatch::Unchanged)
+        || !matches!(arbiter_reasoning_effort, FieldPatch::Unchanged)
         || args.capability_idle_timeout_ms.is_some()
         || args.foreground_compaction_watermark_pct.is_some()
         || args.bot_compaction_watermark_pct.is_some()
@@ -221,7 +249,7 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         || foreground_concurrency.is_some();
     if !any_set {
         return Err(CliError::InvalidArgument(
-            "config patch requires at least one flag (e.g. --default-model, --bot-model, --arbiter-model, or --max-concurrent-trajectories)"
+            "config patch requires at least one flag (e.g. --default-model, --bot-model, --arbiter-model, --utility-reasoning-effort, or --max-concurrent-trajectories)"
                 .to_owned(),
         ));
     }
@@ -233,6 +261,8 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         arbiter_model,
         default_reasoning_effort,
         bot_reasoning_effort,
+        utility_reasoning_effort,
+        arbiter_reasoning_effort,
         capability_idle_timeout_ms: args.capability_idle_timeout_ms,
         foreground_compaction_watermark_pct: args.foreground_compaction_watermark_pct,
         foreground_concurrency,

@@ -25,6 +25,9 @@ class ServerConfig(BaseModel):
     log_level: str = "info"
 
 
+ReasoningEffort = Literal["off", "low", "medium", "high", "max"]
+
+
 class OracleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -35,7 +38,12 @@ class OracleConfig(BaseModel):
     api_key_env: str = "DEEPSEEK_API_KEY"
     default_model: str = "deepseek/deepseek-flash"
     bot_model: str = "deepseek/deepseek-flash"
+    utility_model: str | None = None
     arbiter_model: str = "deepseek/deepseek-flash"
+    default_reasoning_effort: ReasoningEffort | None = None
+    bot_reasoning_effort: ReasoningEffort | None = None
+    utility_reasoning_effort: ReasoningEffort | None = None
+    arbiter_reasoning_effort: ReasoningEffort | None = None
 
 
 class ForegroundConfig(BaseModel):
@@ -71,6 +79,8 @@ class EvalConfig(BaseModel):
             val = getattr(self.oracle, field_name).strip()
             if not val:
                 raise ValueError(f"oracle.{field_name} must not be empty")
+        if self.oracle.utility_model is not None and not self.oracle.utility_model.strip():
+            raise ValueError("oracle.utility_model must not be empty when set")
         return self
 
     def with_overrides(self, overrides: dict[str, Any] | None) -> EvalConfig:

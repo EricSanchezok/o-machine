@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use proto::ReasoningEffort;
 use proto::identity::FieldPatch;
 use proto::runtime::{
     ExtensionInferenceGuardrails, ForegroundConcurrencyConfig, RuntimeConfigPatch,
     RuntimeConfigView,
 };
+use proto::{ModelSlot, ReasoningEffort};
 
 use crate::capability::RunBudget;
 use crate::error::{KernelError, Result};
@@ -30,7 +30,9 @@ pub(crate) struct LiveConfigSnapshot {
     pub(crate) bot_model: Option<String>,
     pub(crate) bot_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) utility_model: Option<String>,
+    pub(crate) utility_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) arbiter_model: Option<String>,
+    pub(crate) arbiter_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) static_slots: Arc<[StaticSlot]>,
     pub(crate) max_static_slot_bytes: usize,
     pub(crate) max_dynamic_hook_bytes: usize,
@@ -58,25 +60,24 @@ pub(crate) struct LiveConfigSnapshot {
 }
 
 impl LiveConfigSnapshot {
-    /// Returns the resolved specialist `Bot` model route/ID (falling back to `default_model`).
+    /// Resolves `(effective_model, slot_reasoning_effort)` for `slot` via [`ModelSlot::fallback_slot`]
+    /// with strictly independent per-slot reasoning effort.
     #[inline]
-    pub(crate) fn resolved_bot_model(&self) -> &str {
-        self.bot_model.as_deref().unwrap_or(&self.default_model)
-    }
-
-    /// Returns the resolved auxiliary utility model route/ID (falling back to `default_model`).
-    #[inline]
-    pub(crate) fn resolved_utility_model(&self) -> &str {
-        self.utility_model.as_deref().unwrap_or(&self.default_model)
-    }
-
-    /// Returns the resolved Tier-2 semantic arbiter model route/ID
-    /// (falling back to `utility_model`, then `default_model`).
-    #[inline]
-    pub(crate) fn resolved_arbiter_model(&self) -> &str {
-        self.arbiter_model
-            .as_deref()
-            .unwrap_or_else(|| self.resolved_utility_model())
+    #[must_use]
+    pub(crate) fn resolve_slot(&self, slot: ModelSlot) -> (&str, Option<ReasoningEffort>) {
+        let model = slot.resolve_model(&self.default_model, |s| match s {
+            ModelSlot::Default => None,
+            ModelSlot::Bot => self.bot_model.as_deref(),
+            ModelSlot::Utility => self.utility_model.as_deref(),
+            ModelSlot::Arbiter => self.arbiter_model.as_deref(),
+        });
+        let effort = match slot {
+            ModelSlot::Default => self.default_reasoning_effort,
+            ModelSlot::Bot => self.bot_reasoning_effort,
+            ModelSlot::Utility => self.utility_reasoning_effort,
+            ModelSlot::Arbiter => self.arbiter_reasoning_effort,
+        };
+        (model, effort)
     }
 
     /// Projects this snapshot into a serializable [`RuntimeConfigView`].
@@ -87,7 +88,9 @@ impl LiveConfigSnapshot {
             bot_model: self.bot_model.clone(),
             bot_reasoning_effort: self.bot_reasoning_effort,
             utility_model: self.utility_model.clone(),
+            utility_reasoning_effort: self.utility_reasoning_effort,
             arbiter_model: self.arbiter_model.clone(),
+            arbiter_reasoning_effort: self.arbiter_reasoning_effort,
             static_slots: self.static_slots.to_vec(),
             max_static_slot_bytes: self.max_static_slot_bytes,
             max_dynamic_hook_bytes: self.max_dynamic_hook_bytes,
@@ -250,6 +253,11 @@ fn apply_model_and_slot_patch(
             next.utility_model = Some(trimmed.to_owned());
         }
     }
+    match patch.utility_reasoning_effort {
+        FieldPatch::Unchanged => {}
+        FieldPatch::Clear => next.utility_reasoning_effort = None,
+        FieldPatch::Set(effort) => next.utility_reasoning_effort = Some(effort),
+    }
     match &patch.arbiter_model {
         FieldPatch::Unchanged => {}
         FieldPatch::Clear => next.arbiter_model = None,
@@ -262,6 +270,11 @@ fn apply_model_and_slot_patch(
             }
             next.arbiter_model = Some(trimmed.to_owned());
         }
+    }
+    match patch.arbiter_reasoning_effort {
+        FieldPatch::Unchanged => {}
+        FieldPatch::Clear => next.arbiter_reasoning_effort = None,
+        FieldPatch::Set(effort) => next.arbiter_reasoning_effort = Some(effort),
     }
     if let Some(slots) = &patch.static_slots {
         next.static_slots = validate_and_sort_slots(slots.clone())?;

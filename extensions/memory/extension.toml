@@ -38,13 +38,31 @@ options = ["auto", "sleep_only", "explicit_only"]
 default = "auto"
 
 [[config.fields]]
+key = "model_slot"
+type = "enum"
+title = "Inference Target Slot"
+description = "Kernel model slot for background extraction & consolidation (inherits that slot's model and reasoning effort), or 'custom' to specify an explicit Oracle model"
+options = ["utility", "default", "bot", "arbiter", "custom"]
+default = "utility"
+
+[[config.fields]]
 key = "model"
 type = "string"
-title = "Extraction & Consolidation Model"
-description = "Optional Oracle model override for background memory tasks; leave empty to use the kernel utility_model"
+title = "Custom Oracle Model"
+description = "Explicit Oracle model or route alias used when model_slot = 'custom'"
 suggestion_source = "oracle_models"
-default = ""
+required = true
 max_len = 256
+visible_when = { field = "model_slot", equals = "custom" }
+
+[[config.fields]]
+key = "reasoning_effort"
+type = "enum"
+title = "Custom Reasoning Effort"
+description = "Optional reasoning effort for the custom model ('provider_default' omits reasoning_effort)"
+options = ["provider_default", "off", "low", "medium", "high", "max"]
+default = "provider_default"
+visible_when = { field = "model_slot", equals = "custom" }
 
 [[config.fields]]
 key = "embedder"

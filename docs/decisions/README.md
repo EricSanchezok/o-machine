@@ -98,3 +98,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0028 — Extension Ecosystem Foundation: `om-ext/1` ABI window, versioned contracts, DAG supervision, two-layer identity, Ed25519 trust ring, and 4-in-1 atomic rollback](0028-extension-ecosystem-foundation.md)
 - [0029 — Multi-contributor release automation, channel isolation, zero-recompile containers, and SLSA supply-chain provenance](0029-multi-contributor-release-and-supply-chain-pipeline.md)
 - [0030 — Concurrent Foreground Trajectory Execution: Algebraic `CapabilityEffect`, Single-Track Commutativity Config, and Versioned Commit Ledger](0030-concurrent-foreground-trajectory-execution.md)
+- [0031 — Single-Source 4-Slot Model Routing (`ModelSlot`), Independent Per-Slot `ReasoningEffort`, and Compile-Time-Safe `InferenceTarget`](0031-four-slot-model-routing-and-explicit-inference-target.md)

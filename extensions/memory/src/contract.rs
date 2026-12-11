@@ -88,8 +88,12 @@ pub const MAX_SELF_PREFS_SLOT_BYTES: usize = 2_048;
 
 /// Declarative config field key for ingestion mode.
 pub const CONFIG_KEY_MODE: &str = "mode";
-/// Declarative config field key for optional extraction/consolidation model override.
+/// Declarative config field key for logical kernel model slot (`utility|default|bot|arbiter|custom`).
+pub const CONFIG_KEY_MODEL_SLOT: &str = "model_slot";
+/// Declarative config field key for explicit Oracle model override when `model_slot = "custom"`.
 pub const CONFIG_KEY_MODEL: &str = "model";
+/// Declarative config field key for optional reasoning effort when `model_slot = "custom"`.
+pub const CONFIG_KEY_REASONING_EFFORT: &str = "reasoning_effort";
 /// Declarative config field key for embedding provider selection.
 pub const CONFIG_KEY_EMBEDDER: &str = "embedder";
 /// Declarative config field key for cross-encoder reranker selection.

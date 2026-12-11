@@ -148,6 +148,111 @@ impl FromStr for ReasoningEffort {
     }
 }
 
+/// Canonical kernel LLM compute-tier slot defining the single authoritative model fallback DAG
+/// (`arbiter -> utility -> default`, `bot -> default`, `utility -> default`) paired with strictly
+/// independent per-slot [`ReasoningEffort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSlot {
+    /// Primary interactive Foreground timeline (`default_model`, `default_reasoning_effort`).
+    Default,
+    /// Specialist background `Bot` execution (`bot_model -> default_model`, `bot_reasoning_effort`).
+    Bot,
+    /// Lightweight auxiliary & extension tasks (`utility_model -> default_model`, `utility_reasoning_effort`).
+    Utility,
+    /// Tier-2 Foreground commutativity arbitration (`arbiter_model -> utility_model -> default_model`, `arbiter_reasoning_effort`).
+    Arbiter,
+}
+
+impl ModelSlot {
+    /// All four canonical kernel model slots in architectural precedence order.
+    pub const ALL: &'static [Self] = &[Self::Default, Self::Bot, Self::Utility, Self::Arbiter];
+
+    /// Canonical `snake_case` wire identifier (`"default" | "bot" | "utility" | "arbiter"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Bot => "bot",
+            Self::Utility => "utility",
+            Self::Arbiter => "arbiter",
+        }
+    }
+
+    /// Canonical runtime config key for this slot's model route/ID (`"default_model"`, etc.).
+    #[inline]
+    #[must_use]
+    pub const fn model_config_key(self) -> &'static str {
+        match self {
+            Self::Default => "default_model",
+            Self::Bot => "bot_model",
+            Self::Utility => "utility_model",
+            Self::Arbiter => "arbiter_model",
+        }
+    }
+
+    /// Immediate fallback slot when this slot's explicit model override is unset (`None`).
+    ///
+    /// Single source of truth for the entire model fallback DAG:
+    /// - `Arbiter -> Utility -> Default`
+    /// - `Bot -> Default`
+    /// - `Utility -> Default`
+    /// - `Default -> None` (root)
+    #[inline]
+    #[must_use]
+    pub const fn fallback_slot(self) -> Option<Self> {
+        match self {
+            Self::Default => None,
+            Self::Bot | Self::Utility => Some(Self::Default),
+            Self::Arbiter => Some(Self::Utility),
+        }
+    }
+
+    /// Resolves the effective concrete model/route string for `self` by walking
+    /// [`ModelSlot::fallback_slot`] until an explicit override or `default_model` is reached.
+    #[inline]
+    #[must_use]
+    pub fn resolve_model<'a>(
+        self,
+        default_model: &'a str,
+        override_of: impl Fn(Self) -> Option<&'a str>,
+    ) -> &'a str {
+        let mut current = self;
+        loop {
+            if let Some(model) = override_of(current) {
+                return model;
+            }
+            match current.fallback_slot() {
+                Some(parent) => current = parent,
+                None => return default_model,
+            }
+        }
+    }
+}
+
+impl fmt::Display for ModelSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ModelSlot {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "bot" => Ok(Self::Bot),
+            "utility" => Ok(Self::Utility),
+            "arbiter" => Ok(Self::Arbiter),
+            other => Err(format!(
+                "invalid model slot '{other}' (expected one of: default, bot, utility, arbiter)"
+            )),
+        }
+    }
+}
+
 /// Token pricing expressed in USD per 1,000,000 tokens matching `models.dev` cost conventions.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
@@ -1062,29 +1167,242 @@ pub enum FinishReason {
     Cancelled,
 }
 
-/// Request payload for Syscall `"inference.generate"`.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InferenceGenerateRequest {
-    /// Optional model override (defaults to kernel `utility_model` / `default_model`).
+/// Mutually exclusive target selection for Syscall `"inference.generate"`.
+///
+/// Makes illegal target combinations unrepresentable in Rust and fail-closed on the wire:
+/// - [`InferenceTarget::Slot`] inherits the host slot's configured `(resolved_model, slot_reasoning_effort)`
+///   atomically and **forbids** passing a separate `reasoning_effort` override.
+/// - [`InferenceTarget::Model`] targets an explicit non-empty Oracle model or route alias with
+///   optional `reasoning_effort` (`None` = provider default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InferenceTarget {
+    /// Route through one of the four kernel compute slots (`default | bot | utility | arbiter`).
+    Slot(ModelSlot),
+    /// Route directly to a concrete Oracle model or route alias with optional `reasoning_effort`.
+    Model {
+        /// Concrete non-empty Oracle model ID or route alias.
+        model: String,
+        /// Optional reasoning effort (`None` = provider default).
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+}
+
+impl InferenceTarget {
+    /// Constructs a logical kernel [`ModelSlot`] target.
+    #[inline]
+    #[must_use]
+    pub const fn slot(slot: ModelSlot) -> Self {
+        Self::Slot(slot)
+    }
+
+    /// Constructs an explicit concrete Oracle model/route target with optional `reasoning_effort`.
+    #[inline]
+    #[must_use]
+    pub fn model(model: impl Into<String>, reasoning_effort: Option<ReasoningEffort>) -> Self {
+        Self::Model {
+            model: model.into(),
+            reasoning_effort,
+        }
+    }
+
+    /// Validates and constructs an [`InferenceTarget`] from flat wire fields (`slot`, `model`,
+    /// `reasoning_effort`).
+    ///
+    /// Single source of truth shared by [`InferenceTarget`] / [`InferenceGenerateRequest`]
+    /// deserialization and kernel `"inference.generate"` dispatch.
+    pub fn from_wire_fields(
+        slot: Option<ModelSlot>,
+        model: Option<String>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<Self, String> {
+        let model = match model {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("inference.generate 'model' must not be empty".to_owned());
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        match (slot, model) {
+            (Some(_), Some(_)) => {
+                Err("inference.generate cannot specify both 'slot' and 'model'".to_owned())
+            }
+            (None, None) => Err(
+                "inference.generate requires either 'slot' (default|bot|utility|arbiter) or explicit 'model'"
+                    .to_owned(),
+            ),
+            (Some(slot), None) => {
+                if reasoning_effort.is_some() {
+                    return Err(
+                        "inference.generate cannot specify 'reasoning_effort' when using 'slot' (the slot's configured reasoning effort applies automatically)"
+                            .to_owned(),
+                    );
+                }
+                Ok(Self::Slot(slot))
+            }
+            (None, Some(model)) => Ok(Self::Model {
+                model,
+                reasoning_effort,
+            }),
+        }
+    }
+
+    fn as_wire_fields(&self) -> (Option<ModelSlot>, Option<&str>, Option<ReasoningEffort>) {
+        match self {
+            Self::Slot(slot) => (Some(*slot), None, None),
+            Self::Model {
+                model,
+                reasoning_effort,
+            } => (None, Some(model.as_str()), *reasoning_effort),
+        }
+    }
+}
+
+impl fmt::Display for InferenceTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Slot(slot) => write!(f, "slot:{slot}"),
+            Self::Model {
+                model,
+                reasoning_effort: Some(effort),
+            } => write!(f, "{model} (reasoning: {effort})"),
+            Self::Model {
+                model,
+                reasoning_effort: None,
+            } => f.write_str(model),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireInferenceTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    slot: Option<ModelSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl Serialize for InferenceTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (slot, model, reasoning_effort) = self.as_wire_fields();
+        WireInferenceTarget {
+            slot,
+            model: model.map(str::to_owned),
+            reasoning_effort,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InferenceTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = WireInferenceTarget::deserialize(deserializer)?;
+        Self::from_wire_fields(raw.slot, raw.model, raw.reasoning_effort)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Request payload for Syscall `"inference.generate"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferenceGenerateRequest {
+    /// Required explicit target: either a kernel [`ModelSlot`] or an explicit concrete model
+    /// (+ optional `reasoning_effort`). Never defaults implicitly.
+    pub target: InferenceTarget,
     /// Optional system instructions parts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system: Vec<Part>,
     /// Non-empty user prompt parts.
     pub parts: Vec<Part>,
     /// Optional sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     /// Optional completion token cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Optional normalized reasoning effort level (`off`, `low`, `medium`, `high`, `max`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional provider-specific extra parameters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Map<String, Value>>,
+}
+
+impl InferenceGenerateRequest {
+    /// Constructs a minimal [`InferenceGenerateRequest`] with an explicit [`InferenceTarget`].
+    #[must_use]
+    pub const fn new(target: InferenceTarget, parts: Vec<Part>) -> Self {
+        Self {
+            target,
+            system: Vec::new(),
+            parts,
+            temperature: None,
+            max_tokens: None,
+            extra: None,
+        }
+    }
+
+    /// Constructs a minimal [`InferenceGenerateRequest`] targeting a logical kernel [`ModelSlot`].
+    #[must_use]
+    pub const fn for_slot(slot: ModelSlot, parts: Vec<Part>) -> Self {
+        Self::new(InferenceTarget::Slot(slot), parts)
+    }
+
+    /// Constructs a minimal [`InferenceGenerateRequest`] targeting a concrete Oracle model/route
+    /// with provider-default reasoning effort (`None`).
+    #[must_use]
+    pub fn for_model(model: impl Into<String>, parts: Vec<Part>) -> Self {
+        Self::new(InferenceTarget::model(model, None), parts)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireInferenceGenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot: Option<ModelSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    system: Vec<Part>,
+    parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<Map<String, Value>>,
+}
+
+impl Serialize for InferenceGenerateRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (slot, model, reasoning_effort) = self.target.as_wire_fields();
+        WireInferenceGenerateRequest {
+            slot,
+            model: model.map(str::to_owned),
+            reasoning_effort,
+            system: self.system.clone(),
+            parts: self.parts.clone(),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            extra: self.extra.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InferenceGenerateRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = WireInferenceGenerateRequest::deserialize(deserializer)?;
+        let target = InferenceTarget::from_wire_fields(raw.slot, raw.model, raw.reasoning_effort)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            target,
+            system: raw.system,
+            parts: raw.parts,
+            temperature: raw.temperature,
+            max_tokens: raw.max_tokens,
+            extra: raw.extra,
+        })
+    }
 }
 
 /// Outcome returned by Syscall `"inference.generate"`.

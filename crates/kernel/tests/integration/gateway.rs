@@ -2944,6 +2944,7 @@ async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult 
 async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurrency() -> TestResult
 {
     use kernel::runtime::{FieldPatch, ForegroundConcurrencyPatch, RuntimeConfigPatch};
+    use proto::{ModelSlot, ReasoningEffort};
 
     let mut cfg = TestHarness::default_config();
     cfg.default_model = "foreground".to_owned();
@@ -2952,13 +2953,18 @@ async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurr
     let h = TestHarness::with_config(cfg);
 
     // Fallback chain: arbiter_model (None) -> utility_model ("utility") -> default_model.
-    assert_eq!(h.kernel.arbiter_model(), "utility");
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("utility".to_owned(), None)
+    );
 
-    // Partial patch updates only `max_concurrent_trajectories` and sets `arbiter_model`.
+    // Partial patch updates `max_concurrent_trajectories`, `arbiter_model`, and both new efforts.
     let view = h
         .kernel
         .update_runtime_config(&RuntimeConfigPatch {
             arbiter_model: FieldPatch::Set("arbiter-fast".to_owned()),
+            utility_reasoning_effort: FieldPatch::Set(ReasoningEffort::Low),
+            arbiter_reasoning_effort: FieldPatch::Set(ReasoningEffort::Off),
             foreground_concurrency: Some(ForegroundConcurrencyPatch {
                 max_concurrent_trajectories: Some(8),
                 ..Default::default()
@@ -2967,7 +2973,18 @@ async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurr
         })
         .await?;
     assert_eq!(view.arbiter_model.as_deref(), Some("arbiter-fast"));
-    assert_eq!(h.kernel.arbiter_model(), "arbiter-fast");
+    assert_eq!(view.utility_reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(view.arbiter_reasoning_effort, Some(ReasoningEffort::Off));
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Utility),
+        ("utility".to_owned(), Some(ReasoningEffort::Low))
+    );
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("arbiter-fast".to_owned(), Some(ReasoningEffort::Off))
+    );
+    assert_eq!(h.kernel.resolve_slot(ModelSlot::Default).1, None);
+    assert_eq!(h.kernel.resolve_slot(ModelSlot::Bot).1, None);
     assert_eq!(view.foreground_concurrency.max_concurrent_trajectories, 8);
     assert_eq!(
         view.foreground_concurrency.max_rebase_retries,
@@ -2982,7 +2999,7 @@ async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurr
     );
 
     // Second partial patch updates `max_rebase_retries` without clobbering `max_concurrent_trajectories`
-    // or `arbiter_model`.
+    // or `arbiter_model` / efforts.
     let view2 = h
         .kernel
         .update_runtime_config(&RuntimeConfigPatch {
@@ -2994,6 +3011,8 @@ async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurr
         })
         .await?;
     assert_eq!(view2.arbiter_model.as_deref(), Some("arbiter-fast"));
+    assert_eq!(view2.utility_reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(view2.arbiter_reasoning_effort, Some(ReasoningEffort::Off));
     assert_eq!(view2.foreground_concurrency.max_concurrent_trajectories, 8);
     assert_eq!(view2.foreground_concurrency.max_rebase_retries, 6);
 
@@ -3022,7 +3041,58 @@ async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurr
         })
         .await?;
     assert_eq!(view3.arbiter_model, None);
-    assert_eq!(h.kernel.arbiter_model(), "foreground");
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("foreground".to_owned(), Some(ReasoningEffort::Off))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_config_patch_revalidates_cascading_slot_fallback_reasoning_support() -> TestResult
+{
+    use kernel::oracle::ModelSpec;
+    use kernel::runtime::{FieldPatch, RuntimeConfigPatch};
+    use proto::{ModelSlot, ReasoningEffort};
+
+    let mut cfg = TestHarness::default_config();
+    cfg.default_model = "foreground".to_owned();
+    cfg.utility_model = None;
+    cfg.arbiter_model = None;
+    cfg.utility_reasoning_effort = Some(ReasoningEffort::Low);
+    cfg.arbiter_reasoning_effort = Some(ReasoningEffort::Low);
+    let h = TestHarness::with_config(cfg);
+
+    let mut plain_spec = ModelSpec::fallback("plain-only");
+    plain_spec.supports_reasoning = Some(false);
+    h.oracle.set_model_override("plain-only", Some(plain_spec));
+
+    let cascade_err = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            default_model: Some("plain-only".to_owned()),
+            ..RuntimeConfigPatch::default()
+        })
+        .await
+        .err()
+        .ok_or("expected cascading fallback validation to reject non-reasoning default_model")?;
+    assert_eq!(cascade_err.code(), "invalid_argument");
+
+    let view = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            default_model: Some("plain-only".to_owned()),
+            utility_reasoning_effort: FieldPatch::Clear,
+            arbiter_reasoning_effort: FieldPatch::Clear,
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view.utility_reasoning_effort, None);
+    assert_eq!(view.arbiter_reasoning_effort, None);
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("plain-only".to_owned(), None)
+    );
     Ok(())
 }
 

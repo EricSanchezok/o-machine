@@ -432,10 +432,10 @@ async fn http_control_inference_propagates_client_disconnect_and_server_shutdown
     let call1 = tokio::spawn(async move {
         client1
             .inference()
-            .generate(&InferenceGenerateRequest {
-                parts: vec![Part::text("disconnect me")],
-                ..InferenceGenerateRequest::default()
-            })
+            .generate(&InferenceGenerateRequest::for_slot(
+                gateway::ModelSlot::Utility,
+                vec![Part::text("disconnect me")],
+            ))
             .await
     });
     timeout_op("oracle entered (disconnect)", started1_fut).await?;
@@ -455,10 +455,10 @@ async fn http_control_inference_propagates_client_disconnect_and_server_shutdown
     let call2 = tokio::spawn(async move {
         client2
             .inference()
-            .generate(&InferenceGenerateRequest {
-                parts: vec![Part::text("shutdown me")],
-                ..InferenceGenerateRequest::default()
-            })
+            .generate(&InferenceGenerateRequest::for_slot(
+                gateway::ModelSlot::Utility,
+                vec![Part::text("shutdown me")],
+            ))
             .await
     });
     timeout_op("oracle entered (shutdown)", started2_fut).await?;

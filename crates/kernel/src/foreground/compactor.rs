@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use proto::ModelSlot;
 use proto::event::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -115,7 +116,9 @@ impl ForegroundCompactor {
         let compactor = Arc::clone(self);
         let guard = InFlightGuard(Arc::clone(&self.in_flight));
         let min_recent_groups = cfg.foreground_min_recent_groups;
-        let model = cfg.default_model.clone();
+        // History compaction intentionally discards reasoning effort per ADR 0021.
+        let (default_model, _) = cfg.resolve_slot(ModelSlot::Default);
+        let model = default_model.to_owned();
         let mut set = self
             .tasks
             .lock()

@@ -8,9 +8,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::ReasoningEffort;
 use proto::event::Event;
 use proto::runtime::{ExtensionInferenceGuardrails, ForegroundConcurrencyConfig};
+use proto::{ModelSlot, ReasoningEffort};
 use serde_json::json;
 
 use crate::bot::{BotConfig, BotPool, BotPoolInit};
@@ -50,13 +50,19 @@ pub struct KernelConfig {
     /// Optional default reasoning effort for specialist Bot inference (`None` = provider default;
     /// never applied to Bot compaction or `status_note` distillation).
     pub bot_reasoning_effort: Option<ReasoningEffort>,
-    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight non-reasoning chores
-    /// (Bot `status_note` distillation and extension chores such as title/tag generation; `None`
+    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight chores
+    /// (Bot `status_note` distillation and `ModelSlot::Utility` extension calls; `None`
     /// falls back to `default_model`).
     pub utility_model: Option<String>,
+    /// Optional independent reasoning effort for `ModelSlot::Utility` (`None` = provider default;
+    /// never inherited from `default_reasoning_effort`).
+    pub utility_reasoning_effort: Option<ReasoningEffort>,
     /// Optional dedicated lightweight model route/ID for Tier-2 semantic commutativity arbitration
     /// (`None` falls back to `utility_model`, then `default_model`).
     pub arbiter_model: Option<String>,
+    /// Optional independent reasoning effort for `ModelSlot::Arbiter` (`None` = provider default;
+    /// never inherited from `utility_reasoning_effort` or `default_reasoning_effort`).
+    pub arbiter_reasoning_effort: Option<ReasoningEffort>,
     /// Host-configured static `Zone 0C` / `Zone B0D` system-prompt slots (ordered by `slot_id`;
     /// hot-updatable live via [`Kernel::upsert_static_slot`] or Control Plane `"slot.*"`).
     pub static_slots: Vec<StaticSlot>,
@@ -121,7 +127,9 @@ impl Default for KernelConfig {
             bot_model: None,
             bot_reasoning_effort: None,
             utility_model: None,
+            utility_reasoning_effort: None,
             arbiter_model: None,
+            arbiter_reasoning_effort: None,
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
@@ -152,25 +160,25 @@ impl Default for KernelConfig {
 }
 
 impl KernelConfig {
-    /// Returns the resolved specialist `Bot` model route/ID (falling back to `default_model`).
+    /// Resolves `(effective_model, slot_reasoning_effort)` for `slot` via the single
+    /// [`ModelSlot::fallback_slot`] DAG (`arbiter -> utility -> default`, `bot -> default`,
+    /// `utility -> default`) with strictly independent per-slot reasoning effort.
     #[inline]
-    pub fn resolved_bot_model(&self) -> &str {
-        self.bot_model.as_deref().unwrap_or(&self.default_model)
-    }
-
-    /// Returns the resolved auxiliary utility model route/ID (falling back to `default_model`).
-    #[inline]
-    pub fn resolved_utility_model(&self) -> &str {
-        self.utility_model.as_deref().unwrap_or(&self.default_model)
-    }
-
-    /// Returns the resolved Tier-2 semantic arbiter model route/ID
-    /// (falling back to `utility_model`, then `default_model`).
-    #[inline]
-    pub fn resolved_arbiter_model(&self) -> &str {
-        self.arbiter_model
-            .as_deref()
-            .unwrap_or_else(|| self.resolved_utility_model())
+    #[must_use]
+    pub fn resolve_slot(&self, slot: ModelSlot) -> (&str, Option<ReasoningEffort>) {
+        let model = slot.resolve_model(&self.default_model, |s| match s {
+            ModelSlot::Default => None,
+            ModelSlot::Bot => self.bot_model.as_deref(),
+            ModelSlot::Utility => self.utility_model.as_deref(),
+            ModelSlot::Arbiter => self.arbiter_model.as_deref(),
+        });
+        let effort = match slot {
+            ModelSlot::Default => self.default_reasoning_effort,
+            ModelSlot::Bot => self.bot_reasoning_effort,
+            ModelSlot::Utility => self.utility_reasoning_effort,
+            ModelSlot::Arbiter => self.arbiter_reasoning_effort,
+        };
+        (model, effort)
     }
 
     fn into_live_snapshot(self) -> LiveConfigSnapshot {
@@ -180,7 +188,9 @@ impl KernelConfig {
             bot_model: self.bot_model,
             bot_reasoning_effort: self.bot_reasoning_effort,
             utility_model: self.utility_model,
+            utility_reasoning_effort: self.utility_reasoning_effort,
             arbiter_model: self.arbiter_model,
+            arbiter_reasoning_effort: self.arbiter_reasoning_effort,
             static_slots: Arc::from(self.static_slots),
             max_static_slot_bytes: self.max_static_slot_bytes,
             max_dynamic_hook_bytes: self.max_dynamic_hook_bytes,
@@ -406,47 +416,14 @@ impl Kernel {
         &self.metrics
     }
 
-    /// Returns the currently active primary Foreground model route/ID.
+    /// Resolves `(effective_model, slot_reasoning_effort)` for `slot` from the active hot-reloadable
+    /// runtime configuration via [`ModelSlot::fallback_slot`].
     #[inline]
-    pub fn default_model(&self) -> String {
-        self.live_config.snapshot().default_model.clone()
-    }
-
-    /// Returns the currently active primary Foreground reasoning effort default.
-    #[inline]
-    pub fn default_reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.live_config.snapshot().default_reasoning_effort
-    }
-
-    /// Returns the currently active specialist `Bot` model route/ID (falling back to `default_model`).
-    #[inline]
-    pub fn bot_model(&self) -> String {
-        self.live_config.snapshot().resolved_bot_model().to_owned()
-    }
-
-    /// Returns the currently active specialist `Bot` reasoning effort default.
-    #[inline]
-    pub fn bot_reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.live_config.snapshot().bot_reasoning_effort
-    }
-
-    /// Returns the currently active auxiliary utility model route/ID (falling back to `default_model`).
-    #[inline]
-    pub fn utility_model(&self) -> String {
-        self.live_config
-            .snapshot()
-            .resolved_utility_model()
-            .to_owned()
-    }
-
-    /// Returns the currently active Tier-2 semantic arbiter model route/ID
-    /// (falling back to `utility_model`, then `default_model`).
-    #[inline]
-    pub fn arbiter_model(&self) -> String {
-        self.live_config
-            .snapshot()
-            .resolved_arbiter_model()
-            .to_owned()
+    #[must_use]
+    pub fn resolve_slot(&self, slot: ModelSlot) -> (String, Option<ReasoningEffort>) {
+        let cfg = self.live_config.snapshot();
+        let (model, effort) = cfg.resolve_slot(slot);
+        (model.to_owned(), effort)
     }
 
     /// Returns an `O(1)` snapshot of the sorted static `Zone 0C` / `Zone B0D` prompt slots.

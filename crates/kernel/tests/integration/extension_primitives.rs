@@ -484,7 +484,7 @@ async fn signal_bus_emits_events_turns_usage_and_stream_without_blocking() -> Te
             "tok-obs2",
             ControlRequest {
                 op: "inference.generate".to_owned(),
-                payload: json!({ "prompt": "summarize" }),
+                payload: json!({ "slot": "utility", "prompt": "summarize" }),
                 parent_call_id: None,
                 parent_signal_id: None,
             },
@@ -660,14 +660,14 @@ async fn syscalls_enforce_inference_attribution_and_timeline_scope_separation() 
     let gw = h.kernel.gateway();
     gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
 
-    // Inference Syscall: defaults to `utility_model` and attributes Telemetry to `ext:demo`.
+    // Inference Syscall: explicit `slot: utility` resolves `utility_model` and attributes Telemetry to `ext:demo`.
     h.oracle
         .push_step("utility", ScriptedStep::turn(text_turn("distilled")));
     let infer_res = control_on(
         gw,
         "tok-ext",
         "inference.generate",
-        json!({ "prompt": "extract" }),
+        json!({ "slot": "utility", "prompt": "extract" }),
     )
     .await;
     assert!(infer_res.ok);

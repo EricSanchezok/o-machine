@@ -4,7 +4,7 @@
 
 //! Integration tests for Layer 3 [`CommutativityArbiter`]: Tier-1 zero-LLM short-circuits,
 //! Tier-2 arrival & validation arbitration via `ScriptedOracle`, asymmetric dual thresholds,
-//! telemetry/usage metering, capability-gated `ReasoningEffort::Off`, and Fail-Closed vs
+//! telemetry/usage metering, explicit `arbiter_reasoning_effort` pass-through, and Fail-Closed vs
 //! cooperative `CancelToken` separation.
 
 use std::collections::BTreeSet;
@@ -115,7 +115,7 @@ async fn tier1_validation_short_circuits_without_invoking_oracle_and_records_tra
 
     // Empty intervening commits -> Commute with 0 Oracle calls and 0 noise traces.
     let empty_verdict = arbiter
-        .check_validation("arbiter", &cfg, &[], &candidate, &CancelToken::new())
+        .check_validation("arbiter", None, &cfg, &[], &candidate, &CancelToken::new())
         .await?;
     assert_eq!(empty_verdict, ValidationVerdict::Commute);
     assert!(h.oracle.recorded_requests().is_empty());
@@ -125,6 +125,7 @@ async fn tier1_validation_short_circuits_without_invoking_oracle_and_records_tra
     let conflict_verdict = arbiter
         .check_validation(
             "arbiter",
+            None,
             &cfg,
             &[conflict_commit],
             &candidate,
@@ -164,6 +165,7 @@ async fn tier2_arrival_classifies_independent_vs_coalesce_and_filters_phantom_re
     let commute = arbiter
         .check_arrival(
             "arbiter",
+            None,
             &cfg,
             &make_envelope("明天北京天气怎么样")?,
             &active,
@@ -182,6 +184,7 @@ async fn tier2_arrival_classifies_independent_vs_coalesce_and_filters_phantom_re
     let coalesce = arbiter
         .check_arrival(
             "arbiter",
+            None,
             &cfg,
             &make_envelope("算了别发给老板了，只通知 bot_1")?,
             &active,
@@ -237,6 +240,7 @@ async fn asymmetric_thresholds_dispatch_parallel_on_arrival_yet_block_risky_comm
     let arr = arbiter
         .check_arrival(
             "arbiter",
+            None,
             &cfg,
             &make_envelope("顺便提醒我下周开会")?,
             &active,
@@ -246,6 +250,7 @@ async fn asymmetric_thresholds_dispatch_parallel_on_arrival_yet_block_risky_comm
     let val = arbiter
         .check_validation(
             "arbiter",
+            None,
             &cfg,
             &[pref_commit],
             &active,
@@ -292,6 +297,7 @@ async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagate
         arbiter
             .check_validation(
                 "arbiter",
+                None,
                 &cfg,
                 std::slice::from_ref(&pref_commit),
                 &active,
@@ -310,6 +316,7 @@ async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagate
         arbiter
             .check_arrival(
                 "arbiter",
+                None,
                 &cfg,
                 &make_envelope("follow up")?,
                 &active,
@@ -335,6 +342,7 @@ async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagate
         arbiter
             .check_validation(
                 "arbiter",
+                None,
                 &cfg,
                 std::slice::from_ref(&pref_commit),
                 &active,
@@ -348,7 +356,14 @@ async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagate
     let pre_cancelled = CancelToken::new();
     pre_cancelled.cancel();
     let err = arbiter
-        .check_validation("arbiter", &cfg, &[pref_commit], &active, &pre_cancelled)
+        .check_validation(
+            "arbiter",
+            None,
+            &cfg,
+            &[pref_commit],
+            &active,
+            &pre_cancelled,
+        )
         .await
         .err()
         .ok_or("expected Cancelled on pre-cancelled token")?;
@@ -369,7 +384,7 @@ async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagate
 }
 
 #[tokio::test]
-async fn arbiter_gates_reasoning_effort_off_strictly_on_supports_reasoning() -> TestResult {
+async fn arbiter_forwards_explicit_reasoning_effort_without_hardcoded_off() -> TestResult {
     let h = TestHarness::new();
     let arbiter = make_arbiter(&h);
     let cfg = ForegroundConcurrencyConfig::default();
@@ -381,23 +396,18 @@ async fn arbiter_gates_reasoning_effort_off_strictly_on_supports_reasoning() -> 
     h.oracle
         .set_model_override("flash-think", Some(thinking_spec));
 
-    let mut plain_spec = ModelSpec::fallback("flash-plain");
-    plain_spec.supports_reasoning = Some(false);
-    h.oracle.set_model_override("flash-plain", Some(plain_spec));
-
-    h.oracle.push_step(
-        "generate:flash-think",
-        ScriptedStep::turn(text_turn(r#"{"conflict_probability": 0.01}"#)),
-    );
-    h.oracle.push_step(
-        "generate:flash-plain",
-        ScriptedStep::turn(text_turn(r#"{"conflict_probability": 0.01}"#)),
-    );
+    for _ in 0..3 {
+        h.oracle.push_step(
+            "generate:flash-think",
+            ScriptedStep::turn(text_turn(r#"{"conflict_probability": 0.01}"#)),
+        );
+    }
 
     assert_eq!(
         arbiter
             .check_validation(
                 "flash-think",
+                None,
                 &cfg,
                 std::slice::from_ref(&commit),
                 &active,
@@ -408,15 +418,36 @@ async fn arbiter_gates_reasoning_effort_off_strictly_on_supports_reasoning() -> 
     );
     assert_eq!(
         arbiter
-            .check_validation("flash-plain", &cfg, &[commit], &active, &CancelToken::new())
+            .check_validation(
+                "flash-think",
+                Some(ReasoningEffort::Off),
+                &cfg,
+                std::slice::from_ref(&commit),
+                &active,
+                &CancelToken::new()
+            )
+            .await?,
+        ValidationVerdict::Commute
+    );
+    assert_eq!(
+        arbiter
+            .check_validation(
+                "flash-think",
+                Some(ReasoningEffort::Low),
+                &cfg,
+                &[commit],
+                &active,
+                &CancelToken::new()
+            )
             .await?,
         ValidationVerdict::Commute
     );
 
     let reqs = h.oracle.recorded_requests();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].reasoning_effort, Some(ReasoningEffort::Off));
-    assert_eq!(reqs[1].reasoning_effort, None);
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].reasoning_effort, None);
+    assert_eq!(reqs[1].reasoning_effort, Some(ReasoningEffort::Off));
+    assert_eq!(reqs[2].reasoning_effort, Some(ReasoningEffort::Low));
     assert_eq!(
         reqs[0].max_tokens, None,
         "arbiter must leave max_tokens unset so providers apply native output limits without mid-JSON truncation"

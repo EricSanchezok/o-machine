@@ -215,16 +215,13 @@ pub fn preflight_from_active_router(
                 .to_owned(),
         );
     }
-    if let Some((provider_id, _)) = config.kernel.default_model.trim().split_once('/')
-        && !active_routes.contains(config.kernel.default_model.trim())
-        && !active_providers.contains(provider_id)
-    {
-        warnings.push(format!(
-            "kernel.default_model '{}' references provider '{}' which is not currently configured \
-             (export its API key, save it in secrets.env, or add it via `om model provider add`)",
-            config.kernel.default_model, provider_id
-        ));
-    }
+    append_unconfigured_slot_model_warnings(
+        config,
+        |route| active_routes.contains(route),
+        |provider| active_providers.contains(provider),
+        "export its API key, save it in secrets.env, or add it via `om model provider add`",
+        &mut warnings,
+    );
     PreflightReport {
         storage_backend: config.storage.backend_name(),
         storage_volatile: config.storage.is_volatile(),
@@ -248,19 +245,13 @@ fn build_preflight_report(config: &DaemonConfig, oracle_cfg: &OracleConfig) -> P
                 .to_owned(),
         );
     }
-    if let Some((provider_id, _)) = config.kernel.default_model.trim().split_once('/')
-        && !config
-            .oracle
-            .routes
-            .contains_key(config.kernel.default_model.trim())
-        && !oracle_cfg.providers.contains_key(provider_id)
-    {
-        warnings.push(format!(
-            "kernel.default_model '{}' references provider '{}' which is not currently configured \
-             (export its API key or save it in secrets.env)",
-            config.kernel.default_model, provider_id
-        ));
-    }
+    append_unconfigured_slot_model_warnings(
+        config,
+        |route| config.oracle.routes.contains_key(route),
+        |provider| oracle_cfg.providers.contains_key(provider),
+        "export its API key or save it in secrets.env",
+        &mut warnings,
+    );
     for (alias, targets) in &config.oracle.routes {
         for target in targets {
             if !oracle_cfg.providers.contains_key(&target.provider) {
@@ -285,6 +276,39 @@ fn volatile_storage_warning(backend: &str) -> String {
         "storage backend '{backend}' is volatile: events, bots, tokens, pairings, and blobs \
          reset on restart (identity keystore and config.toml persist on disk)"
     )
+}
+
+fn append_unconfigured_slot_model_warnings(
+    config: &DaemonConfig,
+    has_route: impl Fn(&str) -> bool,
+    has_provider: impl Fn(&str) -> bool,
+    hint: &str,
+    warnings: &mut Vec<String>,
+) {
+    let mut warned = std::collections::BTreeSet::new();
+    for &slot in proto::ModelSlot::ALL {
+        let model = match slot {
+            proto::ModelSlot::Default => Some(config.kernel.default_model.as_str()),
+            proto::ModelSlot::Bot => config.kernel.bot_model.as_deref(),
+            proto::ModelSlot::Utility => config.kernel.utility_model.as_deref(),
+            proto::ModelSlot::Arbiter => config.kernel.arbiter_model.as_deref(),
+        };
+        let Some(trimmed) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some((provider_id, _)) = trimmed.split_once('/')
+            && !has_route(trimmed)
+            && !has_provider(provider_id)
+            && warned.insert((slot.model_config_key(), trimmed))
+        {
+            warnings.push(format!(
+                "kernel.{} '{}' references provider '{}' which is not currently configured ({hint})",
+                slot.model_config_key(),
+                trimmed,
+                provider_id
+            ));
+        }
+    }
 }
 
 fn append_network_security_warnings(config: &DaemonConfig, warnings: &mut Vec<String>) {

@@ -47,7 +47,28 @@ def _render_oms_config_toml(cfg: EvalConfig, bind_addr: str) -> str:
         "[kernel]",
         f'default_model = "{oc.default_model}"',
         f'bot_model = "{oc.bot_model}"',
+        *([f'utility_model = "{oc.utility_model}"'] if oc.utility_model is not None else []),
         f'arbiter_model = "{oc.arbiter_model}"',
+        *(
+            [f'default_reasoning_effort = "{oc.default_reasoning_effort}"']
+            if oc.default_reasoning_effort is not None
+            else []
+        ),
+        *(
+            [f'bot_reasoning_effort = "{oc.bot_reasoning_effort}"']
+            if oc.bot_reasoning_effort is not None
+            else []
+        ),
+        *(
+            [f'utility_reasoning_effort = "{oc.utility_reasoning_effort}"']
+            if oc.utility_reasoning_effort is not None
+            else []
+        ),
+        *(
+            [f'arbiter_reasoning_effort = "{oc.arbiter_reasoning_effort}"']
+            if oc.arbiter_reasoning_effort is not None
+            else []
+        ),
         "",
         "[kernel.foreground_concurrency]",
         f"max_concurrent_trajectories = {fc.max_concurrent_trajectories}",

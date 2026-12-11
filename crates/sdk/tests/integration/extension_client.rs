@@ -338,10 +338,10 @@ async fn verify_all_five_syscalls(rig: &SdkTestRig, ext_omachine: &OMachineClien
         .push(ScriptedStep::turn(text_turn("utility-summary")));
     let infer = ext_omachine
         .inference()
-        .generate(&InferenceGenerateRequest {
-            parts: vec![Part::text("summarize")],
-            ..InferenceGenerateRequest::default()
-        })
+        .generate(&InferenceGenerateRequest::for_slot(
+            sdk::ModelSlot::Utility,
+            vec![Part::text("summarize")],
+        ))
         .await?;
     assert_eq!(infer.text, "utility-summary");
 

@@ -378,14 +378,15 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
         aliases: vec!["@alice".to_owned()],
         mention_count: 4,
     }];
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
     let req = build_extraction_request(
         &chunks[0],
         &bot_mode,
         &["bot/b_social".to_owned(), "peer/alice".to_owned()],
         &known_entities,
-        None,
+        &target,
     );
-    assert_eq!(req.model, None);
+    assert_eq!(req.target, target);
     assert_eq!(req.max_tokens, None);
     assert_eq!(req.temperature, Some(0.1));
     let prompt_text = req.parts[0].as_text().unwrap_or_default();

@@ -407,6 +407,8 @@ impl DaemonConfig {
             arbiter_model: self.kernel.arbiter_model.clone(),
             default_reasoning_effort: self.kernel.default_reasoning_effort,
             bot_reasoning_effort: self.kernel.bot_reasoning_effort,
+            utility_reasoning_effort: self.kernel.utility_reasoning_effort,
+            arbiter_reasoning_effort: self.kernel.arbiter_reasoning_effort,
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
             media_cache_ttl: Duration::from_secs(self.kernel.media_cache_ttl_secs),
             media_keep_recent_turns: self.kernel.media_keep_recent_turns,

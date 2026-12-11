@@ -7,7 +7,7 @@
 //! extension session disconnect), model allowlist enforcement, and host-owned rate/budget guardrails.
 
 use proto::event::{EventKind, Part};
-use proto::{Map, ReasoningEffort, Value};
+use proto::{InferenceTarget, Map, ModelSlot, ReasoningEffort, Value};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -15,6 +15,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::oracle::{GenerateRequest, validate_model_and_effort};
+use crate::runtime::LiveConfigSnapshot;
 
 struct ParsedInferenceArgs {
     model: String,
@@ -38,8 +39,7 @@ pub(super) async fn dispatch(
     }
 
     let cfg = gw.live_config.snapshot();
-    let utility_model = cfg.resolved_utility_model();
-    let mut parsed = parse_inference_args(payload, utility_model)?;
+    let mut parsed = parse_inference_args(payload, &cfg)?;
     validate_model_and_effort(gw.oracle.as_ref(), &parsed.model, parsed.reasoning_effort)?;
 
     let actor = policy.to_actor();
@@ -192,14 +192,43 @@ async fn enforce_extension_inference_guardrails(
         .await
 }
 
-fn parse_inference_args(payload: &Value, default_model: &str) -> Result<ParsedInferenceArgs> {
-    let model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_model)
-        .to_owned();
+fn parse_inference_args(payload: &Value, cfg: &LiveConfigSnapshot) -> Result<ParsedInferenceArgs> {
+    let slot = match payload.get("slot") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<ModelSlot>(val.clone())
+                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'slot': {e}")))?,
+        ),
+    };
+    let raw_model = match payload.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(KernelError::InvalidArgument(
+                "invalid 'model': expected a string".to_owned(),
+            ));
+        }
+    };
+    let requested_effort = match payload.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+            })?,
+        ),
+    };
+    let target = InferenceTarget::from_wire_fields(slot, raw_model, requested_effort)
+        .map_err(KernelError::InvalidArgument)?;
+    let (model, reasoning_effort) = match target {
+        InferenceTarget::Slot(slot) => {
+            let (resolved_model, slot_effort) = cfg.resolve_slot(slot);
+            (resolved_model.to_owned(), slot_effort)
+        }
+        InferenceTarget::Model {
+            model,
+            reasoning_effort,
+        } => (model, reasoning_effort),
+    };
 
     let system = parse_optional_parts(payload, "system")?;
     let user_parts = if let Some(raw_parts) = payload.get("parts") {
@@ -228,14 +257,6 @@ fn parse_inference_args(payload: &Value, default_model: &str) -> Result<ParsedIn
         .get("max_tokens")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    let reasoning_effort = match payload.get("reasoning_effort") {
-        None | Some(Value::Null) => None,
-        Some(val) => Some(
-            serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
-                KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
-            })?,
-        ),
-    };
     let extra = match payload.get("extra") {
         Some(v) => Some(
             serde_json::from_value::<Map<String, Value>>(v.clone())
