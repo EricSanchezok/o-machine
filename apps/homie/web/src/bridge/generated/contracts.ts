@@ -647,21 +647,17 @@ status: AvatarBotStatus, };
 
 export type PetBubble = { 
 /**
- * Monotonic bubble identifier used for animated transitions.
+ * Monotonic bubble identifier used for animated stack transitions and per-card dismissal.
  */
 id: string, 
 /**
- * Multi-line human-readable text snippet (up to ~260 characters).
+ * Multi-line human-readable Markdown preview snippet (up to ~900 characters).
  */
 text: string, 
 /**
- * `true` when the underlying reply was longer than the bubble preview or contains code blocks.
+ * `true` when the underlying reply exceeded the preview budget or contains fenced code blocks.
  */
-truncated: boolean, 
-/**
- * Whether the bubble supports quick follow-up or expansion into Box 2 (`panel`).
- */
-actionable: boolean, };
+truncated: boolean, };
 
 export type AvatarIntent = { 
 /**
@@ -709,9 +705,9 @@ unreadCount: number,
  */
 dnd: boolean, 
 /**
- * Optional non-activating speech bubble above Homie.
+ * Newest-first stack of unread speech cards above Homie (capped at [`MAX_PET_BUBBLES`]).
  */
-bubble: PetBubble | null, };
+bubbles: Array<PetBubble>, };
 
 export type AvatarInteraction = { "kind": "poke" } | { "kind": "typing", 
 /**
@@ -877,7 +873,12 @@ avatarSlotPt: number,
 /**
  * Height reserved below the avatar slot for `PetActionBar` or `PetMiniComposer` (`0` when closed).
  */
-bottomPt: number, };
+bottomPt: number, 
+/**
+ * Horizontal center of Homie's avatar inside the window in logical points (locks Homie at 0px
+ * shift when docked to Left/Right edges or clamped near a monitor boundary).
+ */
+avatarCenterXPt: number, };
 
 export type TelemetryWindow = "day" | "week" | "month";
 

@@ -3,11 +3,15 @@ import type { ComponentType } from 'react';
 import { cn } from '@/design/cn';
 import { ChatIcon, DndIcon, DockEdgeIcon, PanelExpandIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
+import type { PetHorizontalAlign } from '@/surfaces/pet/usePetStageEnvelope';
 
 export interface PetActionBarProps {
   dnd: boolean;
   docked: boolean;
   panelOpen: boolean;
+  align: PetHorizontalAlign;
+  stageWidthPx: number;
+  avatarCenterXPt: number;
   onOpenComposer: () => void;
   onToggleDnd: () => void;
   onToggleDock: () => void;
@@ -81,12 +85,30 @@ export function PetActionBar({
   dnd,
   docked,
   panelOpen,
+  align,
+  stageWidthPx,
+  avatarCenterXPt,
   onOpenComposer,
   onToggleDnd,
   onToggleDock,
   onTogglePanel,
   onPointerActivity,
 }: PetActionBarProps) {
+  // Compute each 36px orb's bloom origin directly from Homie's stationary body X so orbs fan
+  // naturally inward when docked Left or Right (bar total width = 4*36 + 3*10 = 174px).
+  const BAR_WIDTH_PX = 174;
+  const EDGE_INSET_PX = 12;
+  const barLeftX =
+    align === 'left'
+      ? EDGE_INSET_PX
+      : align === 'right'
+        ? Math.max(EDGE_INSET_PX, stageWidthPx - BAR_WIDTH_PX - EDGE_INSET_PX)
+        : (stageWidthPx - BAR_WIDTH_PX) * 0.5;
+  const bloomFromX = (orbIndex: number) => {
+    const orbCenterX = barLeftX + orbIndex * 46 + 18;
+    return Math.round(avatarCenterXPt - orbCenterX);
+  };
+
   const orbs: OrbSpec[] = [
     {
       id: 'chat',
@@ -95,7 +117,7 @@ export function PetActionBar({
       tone: 'primary',
       active: false,
       arcY: -5,
-      fromCenterX: 69,
+      fromCenterX: bloomFromX(0),
       onClick: onOpenComposer,
     },
     {
@@ -105,7 +127,7 @@ export function PetActionBar({
       tone: 'default',
       active: dnd,
       arcY: 1,
-      fromCenterX: 23,
+      fromCenterX: bloomFromX(1),
       onClick: onToggleDnd,
     },
     {
@@ -115,7 +137,7 @@ export function PetActionBar({
       tone: 'default',
       active: docked,
       arcY: 1,
-      fromCenterX: -23,
+      fromCenterX: bloomFromX(2),
       onClick: onToggleDock,
     },
     {
@@ -125,7 +147,7 @@ export function PetActionBar({
       tone: 'default',
       active: panelOpen,
       arcY: -5,
-      fromCenterX: -69,
+      fromCenterX: bloomFromX(3),
       onClick: onTogglePanel,
     },
   ];

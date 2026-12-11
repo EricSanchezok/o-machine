@@ -7,8 +7,9 @@
 //! lights + vibrancy, Pet-First startup, and edge-dock snapping.
 
 use o_machine_homie_core::contract::{
-    ConnectionState, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_SUMMON, PanelWindowState,
-    PetDockSide, PetStageEnvelope, PetStageInput, PetTrayMode,
+    ConnectionState, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_SUMMON, MAX_AVATAR_SIZE,
+    MIN_AVATAR_SIZE, PET_AVATAR_WIDTH_PAD_PT, PanelWindowState, PetDockSide, PetStageEnvelope,
+    PetStageInput, PetTrayMode,
 };
 use tauri::{
     AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _, WebviewWindow, WindowEvent,
@@ -167,8 +168,11 @@ pub fn configure_windows(app: &AppHandle) {
         }
         let app_state = app.state::<HomieAppState>();
         let initial_input = PetStageInput::default();
-        let initial_envelope =
-            PetStageEnvelope::compute(app_state.runtime().avatar_size(), initial_input);
+        let initial_envelope = PetStageEnvelope::compute(
+            app_state.runtime().avatar_size(),
+            initial_input,
+            PetDockSide::None,
+        );
         let _ = pet.set_size(LogicalSize::new(
             f64::from(initial_envelope.width_pt),
             f64::from(initial_envelope.height_pt),
@@ -185,7 +189,12 @@ pub fn configure_windows(app: &AppHandle) {
 
         let initial_side = sync_pet_dock(app);
         let _ = app_state.runtime().set_pet_dock(initial_side, false);
-        app_state.commit_pet_stage(initial_input, initial_envelope, None);
+        let synced_envelope = PetStageEnvelope::compute(
+            app_state.runtime().avatar_size(),
+            initial_input,
+            initial_side,
+        );
+        app_state.commit_pet_stage(initial_input, synced_envelope, None);
         record_pet_anchor_from_window(app);
         let _ = pet.show();
     }
@@ -301,7 +310,7 @@ fn apply_pet_stage_on_main_thread(app: &AppHandle) -> PetStageEnvelope {
 
     let stage = app_state.pet_stage_state();
     let runtime = app_state.runtime();
-    let next = PetStageEnvelope::compute(runtime.avatar_size(), stage.input);
+    let avatar_size = runtime.avatar_size();
     let expanding = stage.input.has_bubble || stage.input.tray != PetTrayMode::Closed;
 
     let mut dock = runtime.avatar_snapshot().dock;
@@ -309,6 +318,8 @@ fn apply_pet_stage_on_main_thread(app: &AppHandle) -> PetStageEnvelope {
         let _ = runtime.set_pet_dock(dock.side, true);
         dock.peeking = true;
     }
+
+    let mut next = PetStageEnvelope::compute(avatar_size, stage.input, dock.side);
 
     let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
     let (Some(area), Ok(pos), Ok(size)) = (
@@ -334,16 +345,25 @@ fn apply_pet_stage_on_main_thread(app: &AppHandle) -> PetStageEnvelope {
         (avatar_center_y - f64::from(next.top_pt) - f64::from(next.avatar_slot_pt) * 0.5)
             .clamp(area.top, max_y);
 
+    let tight_w =
+        f64::from(avatar_size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE) + PET_AVATAR_WIDTH_PAD_PT);
+    let half_tight = tight_w * 0.5;
     let max_x = (area.right - next_w).max(area.left);
     let (target_x, next_anchor_x) = match dock.side {
         PetDockSide::Left => (area.left, None),
         PetDockSide::Right => (max_x, None),
         PetDockSide::None => {
-            let anchor_x = stage.anchor_x.unwrap_or(cur_x + cur_w * 0.5);
-            (
-                (anchor_x - next_w * 0.5).clamp(area.left, max_x),
-                Some(anchor_x),
-            )
+            let anchor_x = stage
+                .anchor_x
+                .unwrap_or(cur_x + f64::from(prev.avatar_center_x_pt));
+            let clamped_x = (anchor_x - next_w * 0.5).clamp(area.left, max_x);
+            let local_cx =
+                (anchor_x - clamped_x).clamp(half_tight, (next_w - half_tight).max(half_tight));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                next.avatar_center_x_pt = local_cx.round() as u16;
+            }
+            (clamped_x, Some(anchor_x))
         }
     };
 
@@ -369,7 +389,11 @@ pub async fn set_pet_stage(app: AppHandle, input: PetStageInput) -> PetStageEnve
     let app_state = app.state::<HomieAppState>();
     app_state.update_pet_stage_input(input);
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
-        return PetStageEnvelope::compute(app_state.runtime().avatar_size(), input);
+        return PetStageEnvelope::compute(
+            app_state.runtime().avatar_size(),
+            input,
+            app_state.runtime().avatar_snapshot().dock.side,
+        );
     };
 
     let (tx, rx) = oneshot::channel();
@@ -411,8 +435,9 @@ pub fn record_pet_anchor_from_window(app: &AppHandle) {
         return;
     }
     let scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
-    if let (Ok(pos), Ok(size)) = (pet.outer_position(), pet.outer_size()) {
-        let center_x = (f64::from(pos.x) + f64::from(size.width) * 0.5) / scale;
+    let envelope = app_state.pet_stage_envelope();
+    if let Ok(pos) = pet.outer_position() {
+        let center_x = f64::from(pos.x) / scale + f64::from(envelope.avatar_center_x_pt);
         app_state.set_pet_anchor_x(Some(center_x));
     }
 }
@@ -647,6 +672,7 @@ pub fn toggle_pet_dock(app: &AppHandle) {
 
     let _ = runtime.set_pet_dock(next_side, false);
     record_pet_anchor_from_window(app);
+    sync_pet_stage(app);
 }
 
 /// Toggles Box 1 (`pet`) visibility.

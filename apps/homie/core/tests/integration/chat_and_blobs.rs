@@ -106,20 +106,17 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
         .ok_or("expected presigned URL to be hydrated")?;
     assert!(url.contains("?ticket="), "unexpected presigned url: {url}");
 
-    // Verify incoming assistant message raised a PetBubble and incremented unread_count.
+    // Verify incoming assistant message raised a PetBubble stack entry and incremented unread_count.
     let avatar = runtime.avatar_snapshot();
     assert_eq!(avatar.unread_count, 1);
-    assert!(
-        avatar
-            .bubble
-            .as_ref()
-            .is_some_and(|b| b.text.contains("needle-77"))
-    );
+    assert_eq!(avatar.bubbles.len(), 1);
+    assert!(avatar.bubbles[0].text.contains("needle-77"));
 
-    // Dismissing the bubble clears unread_count and transitions back to Idle.
-    let dismissed = runtime.dismiss_bubble();
+    // Dismissing the bubble by ID removes that entry, clears unread_count, and transitions back to Idle.
+    let top_id = avatar.bubbles[0].id.clone();
+    let dismissed = runtime.dismiss_bubble(Some(&top_id));
     assert_eq!(dismissed.unread_count, 0);
-    assert!(dismissed.bubble.is_none());
+    assert!(dismissed.bubbles.is_empty());
     assert_eq!(dismissed.phase, AvatarPhase::Idle);
 
     // Verify channel search & history pagination RPCs work end-to-end.
@@ -207,8 +204,8 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
     assert!(
         runtime
             .avatar_snapshot()
-            .bubble
-            .as_ref()
+            .bubbles
+            .first()
             .is_some_and(|b| b.text == "First reply bubble")
     );
 
@@ -235,9 +232,9 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
         })
         .await?;
 
-    // Stale bubble from Turn 1 clears immediately and optimistic thinking activates at t = 0ms.
+    // Stale bubble stack from Turn 1 clears immediately and optimistic thinking activates at t = 0ms.
     assert!(sent_snap.stream.active);
-    assert!(runtime.avatar_snapshot().bubble.is_none());
+    assert!(runtime.avatar_snapshot().bubbles.is_empty());
 
     let (thinking_avatar_events, thinking_chat_deltas, saw_silent_post_send) =
         drain_turn_two_events(&mut rx).await?;
@@ -265,8 +262,8 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
     assert!(
         runtime
             .avatar_snapshot()
-            .bubble
-            .as_ref()
+            .bubbles
+            .first()
             .is_some_and(|b| b.text == "Second reply bubble")
     );
 

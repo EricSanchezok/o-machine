@@ -130,8 +130,12 @@ export function PanelSidebar({ onCollapse }: PanelSidebarProps) {
               const Icon = ext.icon;
               const tabId: PanelTabId = `ext:${ext.slotId}`;
               const isActive = activeTab === tabId;
-              const dotClass =
-                ext.health === 'running' ? 'bg-ok' : ext.health === 'failed' ? 'bg-err' : 'bg-warn';
+              const alertDot =
+                ext.health === 'failed'
+                  ? { className: 'bg-err', title: '运行异常' }
+                  : ext.health !== 'running'
+                    ? { className: 'bg-warn', title: '状态异常' }
+                    : null;
               return (
                 <button
                   key={ext.slotId}
@@ -158,9 +162,15 @@ export function PanelSidebar({ onCollapse }: PanelSidebarProps) {
                     />
                     <span className="truncate">{ext.label}</span>
                   </span>
-                  <span
-                    className={cn('relative z-10 h-1.5 w-1.5 shrink-0 rounded-pill', dotClass)}
-                  />
+                  {alertDot ? (
+                    <span
+                      title={alertDot.title}
+                      className={cn(
+                        'relative z-10 h-1.5 w-1.5 shrink-0 rounded-pill',
+                        alertDot.className,
+                      )}
+                    />
+                  ) : null}
                 </button>
               );
             })}

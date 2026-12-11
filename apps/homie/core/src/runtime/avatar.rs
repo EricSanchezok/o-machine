@@ -127,13 +127,20 @@ impl HomieRuntime {
         avatar
     }
 
-    /// Dismisses any active floating `PetBubble` and clears unread notification badges.
-    pub fn dismiss_bubble(&self) -> AvatarIntent {
+    /// Dismisses either a single floating card (`Some(bubble_id)`) or the entire unread bubble stack
+    /// (`None`), keeping `unread_count` and `AvatarPhase` synchronized.
+    pub fn dismiss_bubble(&self, bubble_id: Option<&str>) -> AvatarIntent {
         let avatar = {
             let mut guard = self.shared.write_state();
-            guard.bubble = None;
-            guard.unread_count = 0;
-            guard.awaiting_approval = false;
+            if let Some(target_id) = bubble_id {
+                guard.bubbles.retain(|b| b.id != target_id);
+                guard.unread_count = u32::try_from(guard.bubbles.len()).unwrap_or(u32::MAX);
+                if guard.bubbles.is_empty() {
+                    guard.awaiting_approval = false;
+                }
+            } else {
+                guard.clear_bubbles();
+            }
             guard.avatar_intent()
         };
         self.shared.emit(HomieEvent::AvatarChanged(avatar.clone()));

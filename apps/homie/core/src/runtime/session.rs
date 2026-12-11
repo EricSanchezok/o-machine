@@ -324,23 +324,23 @@ fn handle_data_frame(
                 let uncached = guard.chat.ingest_live_event(&event);
                 let dnd = guard.preferences.dnd;
                 let avatar = if is_assistant {
-                    guard.unread_count = guard.unread_count.saturating_add(1);
                     if !dnd && let Some((text, truncated)) = bubble_preview {
                         let seq = shared.next_bubble_id();
-                        guard.bubble = Some(PetBubble {
+                        guard.push_bubble(PetBubble {
                             id: seq,
                             text,
                             truncated,
-                            actionable: true,
                         });
+                    } else {
+                        guard.unread_count = guard.unread_count.saturating_add(1);
                     }
                     Some(guard.avatar_intent())
                 } else if is_user {
-                    guard.bubble.take().is_some().then(|| guard.avatar_intent())
+                    guard.clear_bubbles().then(|| guard.avatar_intent())
                 } else {
                     None
                 };
-                let bubble_shown = guard.bubble.is_some();
+                let bubble_shown = !guard.bubbles.is_empty();
                 (guard.chat.snapshot(), avatar, uncached, dnd, bubble_shown)
             };
             tracing::info!(
@@ -397,11 +397,10 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
             shared.record_cue(&mut guard, AvatarCueKind::Error);
             if !guard.preferences.dnd {
                 let seq = shared.next_bubble_id();
-                guard.bubble = Some(PetBubble {
+                guard.push_bubble(PetBubble {
                     id: seq,
                     text: format!("出错了：{err_msg}"),
                     truncated: false,
-                    actionable: false,
                 });
             }
             avatar_changed = true;

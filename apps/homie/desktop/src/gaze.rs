@@ -105,7 +105,7 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
             let gaze = if snapshot.dnd || now.duration_since(last_move_at) > CURSOR_IDLE_RELAX {
                 AvatarGaze::default()
             } else {
-                let center_x = pet_x + pet_w * 0.5;
+                let center_x = pet_x + f64::from(envelope.avatar_center_x_pt);
                 let center_y =
                     pet_y + f64::from(envelope.top_pt) + f64::from(envelope.avatar_slot_pt) * 0.5;
                 let offset_x = cx - center_x;

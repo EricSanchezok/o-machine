@@ -760,7 +760,7 @@ impl HomieRuntime {
         let (optimistic_snap, cleared_avatar) = {
             let mut guard = self.shared.write_state();
             guard.chat.record_pending(idempotency_key.clone(), ui_parts);
-            let cleared = guard.bubble.take().is_some().then(|| guard.avatar_intent());
+            let cleared = guard.clear_bubbles().then(|| guard.avatar_intent());
             (guard.chat.snapshot(), cleared)
         };
         self.shared.emit(HomieEvent::ChatChanged(optimistic_snap));

@@ -76,7 +76,7 @@ interface HomieStoreState {
 
   patchSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
-  dismissAvatarBubble: () => Promise<void>;
+  dismissAvatarBubble: (bubbleId?: string) => Promise<void>;
   togglePanel: () => Promise<boolean>;
 }
 
@@ -113,16 +113,18 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
       ? prev.cue
       : next.cue;
 
-  const bubble =
-    prev.bubble === next.bubble ||
-    (prev.bubble !== null &&
-      next.bubble !== null &&
-      prev.bubble.id === next.bubble.id &&
-      prev.bubble.text === next.bubble.text &&
-      prev.bubble.truncated === next.bubble.truncated &&
-      prev.bubble.actionable === next.bubble.actionable)
-      ? prev.bubble
-      : next.bubble;
+  const bubblesSame =
+    prev.bubbles.length === next.bubbles.length &&
+    prev.bubbles.every((item, idx) => {
+      const other = next.bubbles[idx];
+      return (
+        other !== undefined &&
+        item.id === other.id &&
+        item.text === other.text &&
+        item.truncated === other.truncated
+      );
+    });
+  const bubbles = bubblesSame ? prev.bubbles : next.bubbles;
 
   const activeBotsSame =
     prev.activeBots.length === next.activeBots.length &&
@@ -148,7 +150,7 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
     gaze === prev.gaze &&
     dock === prev.dock &&
     cue === prev.cue &&
-    bubble === prev.bubble &&
+    bubbles === prev.bubbles &&
     activeBots === prev.activeBots
   ) {
     return prev;
@@ -159,7 +161,7 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
     gaze,
     dock,
     cue,
-    bubble,
+    bubbles,
     activeBots,
   };
 }
@@ -188,7 +190,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     audioLevel: 0,
     unreadCount: 0,
     dnd: false,
-    bubble: null,
+    bubbles: [],
   },
   chat: {
     messages: [],
@@ -285,10 +287,10 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         set({ machine });
       }),
       homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
-        const prevBubbleId = get().avatar.bubble?.id;
-        const nextBubble = avatar.bubble;
-        if (nextBubble && nextBubble.id !== prevBubbleId && !avatar.dnd) {
-          void homieBridge.notifyIfHidden('Homie', nextBubble.text);
+        const prevTopId = get().avatar.bubbles[0]?.id;
+        const nextTop = avatar.bubbles[0];
+        if (nextTop && nextTop.id !== prevTopId && !avatar.dnd) {
+          void homieBridge.notifyIfHidden('Homie', nextTop.text);
         }
         set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
       }),
@@ -492,8 +494,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 
-  dismissAvatarBubble: async () => {
-    const avatar = await homieBridge.dismissAvatarBubble();
+  dismissAvatarBubble: async (bubbleId) => {
+    const avatar = await homieBridge.dismissAvatarBubble(bubbleId);
     set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 

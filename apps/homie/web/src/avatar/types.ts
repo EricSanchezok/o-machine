@@ -16,6 +16,8 @@ export interface AvatarViewProps {
   avatarRoundness: number;
   avatarSize: number;
   stageWidthPx: number;
+  avatarCenterXPt: number;
+  unreadBadgeCount: number;
   bodyRef?: RefObject<HTMLDivElement | null>;
   fileDropHover: boolean;
   pressActive: boolean;
@@ -24,6 +26,7 @@ export interface AvatarViewProps {
   tiltDeg: MotionValue<number>;
   tapNonce: number;
   dizzyNonce: number;
+  onOpenUnreadBadge?: () => void;
   onContextMenu?: MouseEventHandler<HTMLDivElement>;
   onInteract: (interaction: AvatarInteraction) => void;
 }

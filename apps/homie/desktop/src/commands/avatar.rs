@@ -26,9 +26,13 @@ pub fn homie_avatar_interact(
     state.runtime().interact_avatar(&interaction)
 }
 
-/// Dismisses any active floating `PetBubble` and marks unread notifications seen.
+/// Dismisses either a single floating speech card (`Some(bubble_id)`) or the entire unread stack
+/// (`None`), returning the updated [`AvatarIntent`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_avatar_dismiss_bubble(state: State<'_, HomieAppState>) -> AvatarIntent {
-    state.runtime().dismiss_bubble()
+pub fn homie_avatar_dismiss_bubble(
+    state: State<'_, HomieAppState>,
+    bubble_id: Option<String>,
+) -> AvatarIntent {
+    state.runtime().dismiss_bubble(bubble_id.as_deref())
 }

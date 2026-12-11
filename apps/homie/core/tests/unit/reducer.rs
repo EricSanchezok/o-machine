@@ -14,17 +14,16 @@ fn dnd_forces_sleepy_phase_and_suppresses_proactive_bubbles() {
         connection: ConnectionState::Connected,
         dnd: true,
         activity: ForegroundActivity::Speaking,
-        bubble: Some(PetBubble {
+        bubbles: vec![PetBubble {
             id: "b1".to_owned(),
             text: "Reminder".to_owned(),
             truncated: false,
-            actionable: true,
-        }),
+        }],
         ..RuntimeSignals::default()
     });
     assert_eq!(intent.phase, AvatarPhase::Sleepy);
     assert!(intent.dnd);
-    assert!(intent.bubble.is_none());
+    assert!(intent.bubbles.is_empty());
 }
 
 #[test]

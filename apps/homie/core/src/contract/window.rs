@@ -15,10 +15,10 @@ use crate::contract::settings::{MAX_AVATAR_SIZE, MIN_AVATAR_SIZE};
 pub const PET_AVATAR_WIDTH_PAD_PT: u16 = 32;
 /// Vertical breathing room added around `avatar_size` for lift (`y: -7, scale: 1.06`) and shadow.
 pub const PET_AVATAR_HEIGHT_PAD_PT: u16 = 28;
-/// Top bubble slot height reserved strictly while a thinking pill or reply bubble is mounted.
-pub const PET_BUBBLE_TOP_PT: u16 = 212;
-/// Minimum stage width required while a reply bubble is mounted (`288pt` bubble + `24pt` margins).
-pub const PET_BUBBLE_MIN_WIDTH_PT: u16 = 312;
+/// Top bubble slot height reserved strictly while a thinking pill or reply card stack is mounted.
+pub const PET_BUBBLE_TOP_PT: u16 = 304;
+/// Minimum stage width required while a reply card stack is mounted (`324pt` card + `24pt` margins).
+pub const PET_BUBBLE_MIN_WIDTH_PT: u16 = 348;
 /// Bottom slot height reserved while `PetActionBar` (4 floating droplet orbs) is mounted.
 pub const PET_ACTIONS_BOTTOM_PT: u16 = 64;
 /// Minimum stage width required while `PetActionBar` is mounted.
@@ -99,14 +99,18 @@ pub struct PetStageEnvelope {
     pub avatar_slot_pt: u16,
     /// Height reserved below the avatar slot for `PetActionBar` or `PetMiniComposer` (`0` when closed).
     pub bottom_pt: u16,
+    /// Horizontal center of Homie's avatar inside the window in logical points (locks Homie at 0px
+    /// shift when docked to Left/Right edges or clamped near a monitor boundary).
+    pub avatar_center_x_pt: u16,
 }
 
 impl PetStageEnvelope {
-    /// Computes the exact single-source Box 1 (`pet`) envelope for `avatar_size` (`72..=160`) and
-    /// active bubble/tray occupancy.
+    /// Computes the exact single-source Box 1 (`pet`) envelope for `avatar_size` (`72..=160`),
+    /// active bubble/tray occupancy, and horizontal screen-edge `dock_side`.
     #[must_use]
-    pub fn compute(avatar_size: u16, input: PetStageInput) -> Self {
+    pub fn compute(avatar_size: u16, input: PetStageInput, dock_side: PetDockSide) -> Self {
         let clamped = avatar_size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let tight_w = clamped + PET_AVATAR_WIDTH_PAD_PT;
         let avatar_slot_pt = clamped + PET_AVATAR_HEIGHT_PAD_PT;
         let top_pt = if input.has_bubble {
             PET_BUBBLE_TOP_PT
@@ -123,16 +127,21 @@ impl PetStageEnvelope {
         } else {
             0
         };
-        let width_pt = (clamped + PET_AVATAR_WIDTH_PAD_PT)
-            .max(tray_min_w)
-            .max(bubble_min_w);
+        let width_pt = tight_w.max(tray_min_w).max(bubble_min_w);
         let height_pt = top_pt + avatar_slot_pt + bottom_pt;
+        let half_tight = tight_w / 2;
+        let avatar_center_x_pt = match dock_side {
+            PetDockSide::Left => half_tight,
+            PetDockSide::Right => width_pt.saturating_sub(half_tight),
+            PetDockSide::None => width_pt / 2,
+        };
         Self {
             width_pt,
             height_pt,
             top_pt,
             avatar_slot_pt,
             bottom_pt,
+            avatar_center_x_pt,
         }
     }
 }

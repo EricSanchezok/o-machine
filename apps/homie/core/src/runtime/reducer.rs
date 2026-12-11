@@ -55,8 +55,8 @@ pub struct RuntimeSignals {
     pub audio_level: f32,
     /// Count of unread incoming messages.
     pub unread_count: u32,
-    /// Optional floating speech bubble to display.
-    pub bubble: Option<PetBubble>,
+    /// Newest-first stack of unread floating speech cards.
+    pub bubbles: Vec<PetBubble>,
 }
 
 /// Pure deterministic state reducer mapping O-Machine + local signals to [`AvatarIntent`].
@@ -96,7 +96,7 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
             ForegroundActivity::Reasoning => AvatarPhase::Thinking,
             ForegroundActivity::Listening => AvatarPhase::Listening,
             ForegroundActivity::Idle if signals.user_typing => AvatarPhase::Typing,
-            ForegroundActivity::Idle if signals.bubble.is_some() => AvatarPhase::Proactive,
+            ForegroundActivity::Idle if !signals.bubbles.is_empty() => AvatarPhase::Proactive,
             ForegroundActivity::Idle => AvatarPhase::Idle,
         }
     };
@@ -117,10 +117,10 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
         AvatarMood::Neutral
     };
 
-    let bubble = if signals.dnd {
-        None
+    let bubbles = if signals.dnd {
+        Vec::new()
     } else {
-        signals.bubble.clone()
+        signals.bubbles.clone()
     };
 
     // Suppress distracting one-shot cues while DND is enabled (except explicit Wake).
@@ -144,6 +144,6 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
         audio_level: signals.audio_level.clamp(0.0, 1.0),
         unread_count: signals.unread_count,
         dnd: signals.dnd,
-        bubble,
+        bubbles,
     }
 }

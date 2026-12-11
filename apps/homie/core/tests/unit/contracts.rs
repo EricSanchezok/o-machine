@@ -171,7 +171,7 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let decoded_stage_in: PetStageInput = serde_json::from_str(&serde_json::to_string(&stage_in)?)?;
     assert_eq!(decoded_stage_in, stage_in);
 
-    let stage_env = PetStageEnvelope::compute(DEFAULT_AVATAR_SIZE, stage_in);
+    let stage_env = PetStageEnvelope::compute(DEFAULT_AVATAR_SIZE, stage_in, PetDockSide::None);
     let decoded_stage_env: PetStageEnvelope =
         serde_json::from_str(&serde_json::to_string(&stage_env)?)?;
     assert_eq!(decoded_stage_env, stage_env);
@@ -532,8 +532,12 @@ fn chat_state_attaches_parallel_and_follow_up_tool_traces() -> TestResult {
 }
 
 #[test]
-fn pet_stage_envelope_hugs_avatar_and_scales_across_all_modes() {
-    let idle_default = PetStageEnvelope::compute(DEFAULT_AVATAR_SIZE, PetStageInput::default());
+fn pet_stage_envelope_hugs_avatar_and_locks_docked_horizontal_anchor() {
+    let idle_default = PetStageEnvelope::compute(
+        DEFAULT_AVATAR_SIZE,
+        PetStageInput::default(),
+        PetDockSide::None,
+    );
     assert_eq!(
         idle_default,
         PetStageEnvelope {
@@ -542,41 +546,68 @@ fn pet_stage_envelope_hugs_avatar_and_scales_across_all_modes() {
             top_pt: 0,
             avatar_slot_pt: 136,
             bottom_pt: 0,
+            avatar_center_x_pt: 70,
         }
     );
 
-    let idle_small = PetStageEnvelope::compute(MIN_AVATAR_SIZE, PetStageInput::default());
+    let idle_small =
+        PetStageEnvelope::compute(MIN_AVATAR_SIZE, PetStageInput::default(), PetDockSide::None);
     assert_eq!((idle_small.width_pt, idle_small.height_pt), (104, 100));
 
-    let idle_large = PetStageEnvelope::compute(MAX_AVATAR_SIZE, PetStageInput::default());
+    let idle_large =
+        PetStageEnvelope::compute(MAX_AVATAR_SIZE, PetStageInput::default(), PetDockSide::None);
     assert_eq!((idle_large.width_pt, idle_large.height_pt), (192, 188));
 
-    let actions = PetStageEnvelope::compute(
+    let actions_right = PetStageEnvelope::compute(
         DEFAULT_AVATAR_SIZE,
         PetStageInput {
             has_bubble: false,
             tray: PetTrayMode::Actions,
         },
+        PetDockSide::Right,
     );
-    assert_eq!((actions.width_pt, actions.height_pt), (224, 200));
+    assert_eq!(
+        (
+            actions_right.width_pt,
+            actions_right.height_pt,
+            actions_right.avatar_center_x_pt
+        ),
+        (224, 200, 154)
+    );
 
-    let composer = PetStageEnvelope::compute(
+    let composer_left = PetStageEnvelope::compute(
         DEFAULT_AVATAR_SIZE,
         PetStageInput {
             has_bubble: false,
             tray: PetTrayMode::Composer,
         },
+        PetDockSide::Left,
     );
-    assert_eq!((composer.width_pt, composer.height_pt), (312, 224));
+    assert_eq!(
+        (
+            composer_left.width_pt,
+            composer_left.height_pt,
+            composer_left.avatar_center_x_pt
+        ),
+        (312, 224, 70)
+    );
 
-    let bubble_only = PetStageEnvelope::compute(
+    let bubble_right = PetStageEnvelope::compute(
         DEFAULT_AVATAR_SIZE,
         PetStageInput {
             has_bubble: true,
             tray: PetTrayMode::Closed,
         },
+        PetDockSide::Right,
     );
-    assert_eq!((bubble_only.width_pt, bubble_only.height_pt), (312, 348));
+    assert_eq!(
+        (
+            bubble_right.width_pt,
+            bubble_right.height_pt,
+            bubble_right.avatar_center_x_pt
+        ),
+        (348, 440, 278)
+    );
 
     for size in [0_u16, 72, 108, 160, 400] {
         for has_bubble in [false, true] {
@@ -585,14 +616,25 @@ fn pet_stage_envelope_hugs_avatar_and_scales_across_all_modes() {
                 PetTrayMode::Actions,
                 PetTrayMode::Composer,
             ] {
-                let env = PetStageEnvelope::compute(size, PetStageInput { has_bubble, tray });
-                let clamped = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
-                assert_eq!(
-                    env.height_pt,
-                    env.top_pt + env.avatar_slot_pt + env.bottom_pt
-                );
-                assert!(env.width_pt >= clamped + 32);
-                assert_eq!(env.avatar_slot_pt, clamped + 28);
+                for side in [PetDockSide::None, PetDockSide::Left, PetDockSide::Right] {
+                    let env =
+                        PetStageEnvelope::compute(size, PetStageInput { has_bubble, tray }, side);
+                    let clamped = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+                    let tight_w = clamped + 32;
+                    assert_eq!(
+                        env.height_pt,
+                        env.top_pt + env.avatar_slot_pt + env.bottom_pt
+                    );
+                    assert!(env.width_pt >= tight_w);
+                    assert_eq!(env.avatar_slot_pt, clamped + 28);
+                    match side {
+                        PetDockSide::Left => assert_eq!(env.avatar_center_x_pt, tight_w / 2),
+                        PetDockSide::Right => {
+                            assert_eq!(env.avatar_center_x_pt, env.width_pt - tight_w / 2);
+                        }
+                        PetDockSide::None => assert_eq!(env.avatar_center_x_pt, env.width_pt / 2),
+                    }
+                }
             }
         }
     }

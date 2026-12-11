@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use o_machine_homie_core::contract::{HomieEvent, PetStageEnvelope, PetStageInput};
+use o_machine_homie_core::contract::{HomieEvent, PetDockSide, PetStageEnvelope, PetStageInput};
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
@@ -104,7 +104,8 @@ impl HomieAppState {
         let layout = HomieLayout::new(homie_dir);
         let runtime = HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir);
         let initial_input = PetStageInput::default();
-        let initial_envelope = PetStageEnvelope::compute(runtime.avatar_size(), initial_input);
+        let initial_envelope =
+            PetStageEnvelope::compute(runtime.avatar_size(), initial_input, PetDockSide::None);
         Self {
             runtime,
             drag_state: Arc::new(DesktopDragState::default()),

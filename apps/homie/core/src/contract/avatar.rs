@@ -85,19 +85,20 @@ pub struct AvatarBotIndicator {
     pub status: AvatarBotStatus,
 }
 
-/// Optional read-only floating speech bubble attached to the `pet` stage.
+/// Maximum number of unread reply cards retained in Box 1 (`pet`)'s layered bubble stack.
+pub const MAX_PET_BUBBLES: usize = 5;
+
+/// Read-only floating speech card inside Box 1 (`pet`)'s layered bubble stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PetBubble {
-    /// Monotonic bubble identifier used for animated transitions.
+    /// Monotonic bubble identifier used for animated stack transitions and per-card dismissal.
     pub id: String,
-    /// Multi-line human-readable text snippet (up to ~260 characters).
+    /// Multi-line human-readable Markdown preview snippet (up to ~900 characters).
     pub text: String,
-    /// `true` when the underlying reply was longer than the bubble preview or contains code blocks.
+    /// `true` when the underlying reply exceeded the preview budget or contains fenced code blocks.
     #[serde(default)]
     pub truncated: bool,
-    /// Whether the bubble supports quick follow-up or expansion into Box 2 (`panel`).
-    pub actionable: bool,
 }
 
 /// Horizontal screen edge against which the `pet` companion is currently docked.
@@ -180,8 +181,8 @@ pub struct AvatarIntent {
     pub unread_count: u32,
     /// Whether Do-Not-Disturb mode is enabled.
     pub dnd: bool,
-    /// Optional non-activating speech bubble above Homie.
-    pub bubble: Option<PetBubble>,
+    /// Newest-first stack of unread speech cards above Homie (capped at [`MAX_PET_BUBBLES`]).
+    pub bubbles: Vec<PetBubble>,
 }
 
 /// Local physical interactions emitted from `PetSurface` or `ChatComposer` back to `core`.

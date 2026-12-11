@@ -27,7 +27,8 @@ use ts_rs::{Config, TS};
 
 pub use avatar::{
     AvatarBotIndicator, AvatarBotStatus, AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent,
-    AvatarInteraction, AvatarMood, AvatarPhase, PetBubble, PetDockSide, PetDockState,
+    AvatarInteraction, AvatarMood, AvatarPhase, MAX_PET_BUBBLES, PetBubble, PetDockSide,
+    PetDockState,
 };
 pub use bot::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
 pub use chat::{

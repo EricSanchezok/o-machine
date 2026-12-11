@@ -27,8 +27,8 @@ use tokio::sync::broadcast;
 
 use crate::contract::{
     AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, ConnectionState, HomieEvent,
-    HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MachineSnapshot, MachineSummary,
-    PetBubble, PetDockState, SettingsSnapshot,
+    HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES, MachineSnapshot,
+    MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
 };
 use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
@@ -70,7 +70,7 @@ pub(crate) struct RuntimeState {
     pub(crate) happy_until: Option<Instant>,
     pub(crate) audio_level: f32,
     pub(crate) unread_count: u32,
-    pub(crate) bubble: Option<PetBubble>,
+    pub(crate) bubbles: Vec<PetBubble>,
 }
 
 impl RuntimeState {
@@ -99,9 +99,23 @@ impl RuntimeState {
             happy_boost,
             audio_level: self.audio_level,
             unread_count: self.unread_count,
-            bubble: self.bubble.clone(),
+            bubbles: self.bubbles.clone(),
         };
         reduce_avatar_intent(&signals)
+    }
+
+    pub(crate) fn push_bubble(&mut self, bubble: PetBubble) {
+        self.bubbles.insert(0, bubble);
+        self.bubbles.truncate(MAX_PET_BUBBLES);
+        self.unread_count = u32::try_from(self.bubbles.len()).unwrap_or(u32::MAX);
+    }
+
+    pub(crate) fn clear_bubbles(&mut self) -> bool {
+        let had = !self.bubbles.is_empty() || self.unread_count > 0 || self.awaiting_approval;
+        self.bubbles.clear();
+        self.unread_count = 0;
+        self.awaiting_approval = false;
+        had
     }
 
     pub(crate) fn settings_snapshot(&self, data_dir: String) -> SettingsSnapshot {
@@ -116,9 +130,7 @@ impl RuntimeState {
         self.bots.reset();
         self.extensions.reset();
         self.user_typing = false;
-        self.awaiting_approval = false;
-        self.unread_count = 0;
-        self.bubble = None;
+        self.clear_bubbles();
         self.last_machine_error = None;
     }
 }
@@ -247,7 +259,7 @@ impl HomieRuntime {
                 happy_until: None,
                 audio_level: 0.0,
                 unread_count: 0,
-                bubble: None,
+                bubbles: Vec::new(),
             }),
             session: RwLock::new(None),
             workspace: tokio::sync::Mutex::new(WorkspaceSupervisor::default()),

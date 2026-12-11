@@ -77,7 +77,7 @@ const DEFAULT_AVATAR: AvatarIntent = {
   audioLevel: 0,
   unreadCount: 0,
   dnd: false,
-  bubble: null,
+  bubbles: [],
 };
 
 const DEFAULT_CHAT: ChatSnapshot = {
@@ -364,9 +364,11 @@ export const homieBridge = {
     return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { interaction });
   },
 
-  async dismissAvatarBubble(): Promise<AvatarIntent> {
+  async dismissAvatarBubble(bubbleId?: string): Promise<AvatarIntent> {
     if (!isTauriRuntime()) return DEFAULT_AVATAR;
-    return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_DISMISS_BUBBLE);
+    return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_DISMISS_BUBBLE, {
+      bubbleId: bubbleId ?? null,
+    });
   },
 
   // Domain 7: settings
@@ -443,17 +445,19 @@ export const homieBridge = {
         72,
         Math.min(160, Math.round(browserSettings.preferences.avatarSize)),
       );
+      const tightW = clamped + 32;
       const avatarSlotPt = clamped + 28;
-      const topPt = input.hasBubble ? 212 : 0;
+      const topPt = input.hasBubble ? 304 : 0;
       const bottomPt = input.tray === 'composer' ? 88 : input.tray === 'actions' ? 64 : 0;
       const trayMinW = input.tray === 'composer' ? 312 : input.tray === 'actions' ? 224 : 0;
-      const widthPt = Math.max(clamped + 32, trayMinW, input.hasBubble ? 312 : 0);
+      const widthPt = Math.max(tightW, trayMinW, input.hasBubble ? 348 : 0);
       return {
         widthPt,
         heightPt: topPt + avatarSlotPt + bottomPt,
         topPt,
         avatarSlotPt,
         bottomPt,
+        avatarCenterXPt: Math.floor(widthPt / 2),
       };
     }
     return invoke<PetStageEnvelope>(HOMIE_COMMANDS.WINDOW_SET_PET_STAGE, { input });
