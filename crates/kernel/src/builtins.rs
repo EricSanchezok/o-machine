@@ -533,10 +533,11 @@ impl SendCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::deferrable(
-                    Vec::new(),
-                    vec!["channel:{target}".to_owned()],
-                ),
+                // Channels are append-only output streams; leaving Tier-1 writes empty avoids
+                // false-positive write-write rebases between independent concurrent replies on
+                // the same channel while still staging `send` in `B_u` and routing intervening
+                // commits through strict Tier-2 semantic validation (`D_val`).
+                effect: CapabilityEffect::deferrable(Vec::new(), Vec::new()),
             },
             events,
             gateway,

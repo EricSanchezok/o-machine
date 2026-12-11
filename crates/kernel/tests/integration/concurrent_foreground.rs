@@ -1484,3 +1484,116 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_channel_independent_sends_commute_via_tier2_without_rebase() -> TestResult {
+    let slow_started = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let tier2_val_calls = Arc::new(AtomicUsize::new(0));
+
+    let ss = Arc::clone(&slow_started);
+    let sr = Arc::clone(&slow_release);
+    let tv = Arc::clone(&tier2_val_calls);
+
+    let oracle = Arc::new(CallbackOracle::new(move |model, _is_gen, ctx, _cancel| {
+        let ss = Arc::clone(&ss);
+        let sr = Arc::clone(&sr);
+        let tv = Arc::clone(&tv);
+        async move {
+            if model == "arbiter" {
+                if join_user_items(&ctx).contains("recently_completed_updates") {
+                    tv.fetch_add(1, Ordering::AcqRel);
+                }
+                return Ok(arbiter_commute(&model));
+            }
+            if latest_user_contains(&ctx, "fast-bots") {
+                if !has_tool_result(&ctx, "c_fast") {
+                    return Ok(outcome_ok(
+                        &model,
+                        call_turn(
+                            "c_fast",
+                            "send",
+                            json!({
+                                "target": "cli:same",
+                                "parts": [{"type": "text", "text": "no running bots"}],
+                            }),
+                        ),
+                    ));
+                }
+                return Ok(outcome_text(&model, "replied fast-bots"));
+            }
+            if !has_tool_result(&ctx, "c_slow") {
+                ss.notify_one();
+                sr.notified().await;
+                return Ok(outcome_ok(
+                    &model,
+                    call_turn(
+                        "c_slow",
+                        "send",
+                        json!({
+                            "target": "cli:same",
+                            "parts": [{"type": "text", "text": "quicksort explanation"}],
+                        }),
+                    ),
+                ));
+            }
+            Ok(outcome_text(&model, "replied slow-quicksort"))
+        }
+    }));
+
+    let h = ConcurrentHarness::new(KernelConfig::default(), oracle);
+    let (session, mut rx) = h.connect("cli:same", "tok-same")?;
+    let runner = Arc::clone(&h.kernel);
+    let run_task = tokio::spawn(async move { runner.run().await });
+
+    h.send(&session, "s1", "slow-quicksort", Priority::High)
+        .await?;
+    slow_started.notified().await;
+
+    // Fast independent request on the EXACT SAME channel commits v=1 first.
+    h.send(&session, "f1", "fast-bots", Priority::High).await?;
+    h.wait_for_version(1).await?;
+
+    // Release slow request -> must pass Tier-2 `D_val` and commit v=2 with ZERO rebases!
+    slow_release.notify_one();
+    h.wait_for_version(2).await?;
+
+    h.kernel.shutdown();
+    run_task.await??;
+
+    assert_eq!(
+        tier2_val_calls.load(Ordering::Acquire),
+        1,
+        "same-channel concurrent send must route through Tier-2 validation rather than Tier-1 false conflict"
+    );
+
+    let frames = drain_channel(&mut rx);
+    let mut rebased_count = 0usize;
+    let mut assistant_replies = Vec::new();
+    for frame in frames {
+        match frame {
+            DataServerFrame::Stream {
+                frame: StreamFrame::TrajectoryRebased { .. },
+                ..
+            } => rebased_count += 1,
+            DataServerFrame::Event { event } => {
+                if let EventKind::Assistant(turn) = event.kind {
+                    assistant_replies.push(concat_parts_text(&turn.parts));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        rebased_count, 0,
+        "unrelated same-channel send must not rebase"
+    );
+    assert_eq!(
+        assistant_replies,
+        vec![
+            "no running bots".to_owned(),
+            "quicksort explanation".to_owned(),
+        ]
+    );
+    Ok(())
+}

@@ -2054,7 +2054,7 @@ async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> Te
         ),
         (
             KERNEL_CAPABILITY_SEND,
-            CapabilityEffect::deferrable(Vec::new(), vec!["channel:{target}".to_owned()]),
+            CapabilityEffect::deferrable(Vec::new(), Vec::new()),
         ),
         (
             KERNEL_CAPABILITY_TALK,
@@ -2102,7 +2102,7 @@ async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> Te
             KERNEL_CAPABILITY_SEND,
             json!({"target": "cli:mac"}),
             vec![],
-            vec!["kernel:channel:cli:mac"],
+            vec![],
         ),
         (
             KERNEL_CAPABILITY_PATCH_BOT,
