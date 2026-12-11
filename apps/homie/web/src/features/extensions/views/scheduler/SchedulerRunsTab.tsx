@@ -20,7 +20,7 @@ export interface SchedulerRunsTabProps {
   onInspectJob: (jobId: string) => void;
 }
 
-type RunOutcomeFilter = 'all' | 'dispatched' | 'failed' | 'deferred_quiet' | 'skipped_overlap';
+type RunOutcomeFilter = 'all' | 'dispatched' | 'failed' | 'deferred_quiet';
 
 export function SchedulerRunsTab({
   namespace,
@@ -35,6 +35,7 @@ export function SchedulerRunsTab({
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+  const [receiptOpenId, setReceiptOpenId] = useState<string | null>(null);
 
   const loadRuns = useCallback(
     async (cursor?: string | null, append = false) => {
@@ -72,10 +73,9 @@ export function SchedulerRunsTab({
         onValueChange={setOutcomeFilter}
         options={[
           { value: 'all', label: '全部' },
-          { value: 'dispatched', label: '已触发' },
+          { value: 'dispatched', label: '已执行' },
           { value: 'failed', label: '失败' },
           { value: 'deferred_quiet', label: '静默顺延' },
-          { value: 'skipped_overlap', label: '重叠跳过' },
         ]}
       />
 
@@ -131,10 +131,9 @@ export function SchedulerRunsTab({
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2.5 font-mono text-2xs text-muted tabular-nums">
-                    <span>{run.duration_ms} ms</span>
-                    <span>{formatRelativeTime(run.fired_at_ms)}</span>
-                  </div>
+                  <span className="shrink-0 font-mono text-2xs text-muted tabular-nums">
+                    {formatRelativeTime(run.fired_at_ms)}
+                  </span>
                 </button>
 
                 {expanded ? (
@@ -142,7 +141,7 @@ export function SchedulerRunsTab({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
                       <span>
                         计划 {formatDateTime(run.scheduled_for_ms)} · 实际{' '}
-                        {formatDateTime(run.fired_at_ms)}
+                        {formatDateTime(run.fired_at_ms)} · 耗时 {run.duration_ms} ms
                       </span>
                       <button
                         type="button"
@@ -159,21 +158,34 @@ export function SchedulerRunsTab({
                       </p>
                     ) : null}
 
-                    {run.receipt !== undefined && run.receipt !== null ? (
-                      <div className="space-y-1">
-                        <span className="block text-muted">派发回执</span>
-                        <pre className="homie-scroll max-h-40 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs text-secondary">
-                          {JSON.stringify(run.receipt, null, 2)}
-                        </pre>
-                      </div>
-                    ) : null}
-
-                    {run.signal_summary !== undefined && run.signal_summary !== null ? (
-                      <div className="space-y-1">
-                        <span className="block text-muted">命中信号</span>
-                        <pre className="homie-scroll max-h-32 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs text-secondary">
-                          {JSON.stringify(run.signal_summary, null, 2)}
-                        </pre>
+                    {(run.receipt !== undefined && run.receipt !== null) ||
+                    (run.signal_summary !== undefined && run.signal_summary !== null) ? (
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setReceiptOpenId((prev) => (prev === run.run_id ? null : run.run_id))
+                          }
+                          className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted outline-none transition-colors hover:text-primary"
+                        >
+                          {receiptOpenId === run.run_id ? (
+                            <CaretDownIcon className="h-3 w-3" />
+                          ) : (
+                            <CaretRightIcon className="h-3 w-3" />
+                          )}
+                          <span>技术回执</span>
+                        </button>
+                        {receiptOpenId === run.run_id ? (
+                          <pre className="homie-scroll max-h-40 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs text-secondary">
+                            {JSON.stringify(
+                              run.signal_summary !== undefined && run.signal_summary !== null
+                                ? { receipt: run.receipt, signal: run.signal_summary }
+                                : run.receipt,
+                              null,
+                              2,
+                            )}
+                          </pre>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>

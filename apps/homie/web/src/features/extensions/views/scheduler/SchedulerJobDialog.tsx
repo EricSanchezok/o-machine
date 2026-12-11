@@ -7,7 +7,7 @@ import { CaretDownIcon, CaretRightIcon, DreamIcon, SchedulerIcon } from '@/desig
 import { Badge, Button, Dialog, Input, SegmentedTabs, Select, Switch } from '@/design/primitives';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
-  formatLocalDateTimeCompact,
+  formatLocalScheduleSlot,
   type JobCreateResponse,
   type JobPreviewResponse,
   type JobRecord,
@@ -732,7 +732,7 @@ export function SchedulerJobDialog({
                   key={fire.effective_at_ms}
                   className="inline-flex items-center gap-1 rounded-pill bg-surface px-2 py-0.5 font-mono text-primary tabular-nums"
                 >
-                  <span>{formatLocalDateTimeCompact(fire.effective_at)}</span>
+                  <span>{formatLocalScheduleSlot(fire.effective_at_ms)}</span>
                   {fire.quiet_deferred ? (
                     <DreamIcon className="h-3 w-3 text-warn" aria-label="免打扰顺延" />
                   ) : null}

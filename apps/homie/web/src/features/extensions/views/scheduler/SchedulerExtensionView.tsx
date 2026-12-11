@@ -174,10 +174,6 @@ export default function SchedulerExtensionView({ extension, services }: Extensio
           status={status}
           refreshTick={refreshTick}
           onInspectJob={setInspectJobId}
-          onCreateJob={() => {
-            setEditingJob(null);
-            setJobDialogOpen(true);
-          }}
           onMutated={triggerFullRefresh}
           onJobsLoaded={handleJobsLoaded}
         />

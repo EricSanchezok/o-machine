@@ -3,7 +3,15 @@ import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { formatDateTime, formatRelativeTime } from '@/design/format';
-import { DreamIcon, EditIcon, PauseIcon, PlayIcon, TrashIcon } from '@/design/icons';
+import {
+  CaretDownIcon,
+  CaretRightIcon,
+  DreamIcon,
+  EditIcon,
+  PauseIcon,
+  PlayIcon,
+  TrashIcon,
+} from '@/design/icons';
 import {
   Badge,
   Button,
@@ -17,7 +25,8 @@ import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   FIRED_REASON_LABELS,
   formatCountdown,
-  formatLocalDateTimeCompact,
+  formatJobDisplayTitle,
+  formatLocalScheduleSlot,
   formatTargetLabel,
   formatTriggerSummary,
   HEARTBEAT_MANAGED_BY,
@@ -62,7 +71,7 @@ export function SchedulerJobSheet({
   const [data, setData] = useState<JobGetResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [dryRunPayload, setDryRunPayload] = useState<string | null>(null);
+  const [showSystemPrompt, setShowSystemPrompt] = useState(false);
 
   const loadJob = useCallback(
     async (id: string) => {
@@ -84,34 +93,32 @@ export function SchedulerJobSheet({
   useEffect(() => {
     if (!jobId) {
       setData(null);
-      setDryRunPayload(null);
+      setShowSystemPrompt(false);
       return;
     }
     void refreshTick;
-    setDryRunPayload(null);
+    setShowSystemPrompt(false);
     void loadJob(jobId);
   }, [jobId, loadJob, refreshTick]);
 
   const job = data?.job ?? null;
   const isManaged = Boolean(job?.managed_by);
+  const isHeartbeat = job?.managed_by === HEARTBEAT_MANAGED_BY;
   const isLive = job ? job.status === 'active' || job.status === 'paused' : false;
+  const displayTitle = job ? formatJobDisplayTitle(job.title, job.managed_by, job.key) : '任务详情';
 
-  async function handleTrigger(dryRun: boolean) {
+  async function handleRunNow() {
     if (!namespace || !job || busy) return;
     setBusy(true);
     try {
-      const res = await callExtensionJson<JobTriggerResponse>(namespace, 'job.trigger', {
+      await callExtensionJson<JobTriggerResponse>(namespace, 'job.trigger', {
         job_id: job.id,
         bypass_quiet: true,
-        dry_run: dryRun,
+        dry_run: false,
       });
-      if (dryRun) {
-        setDryRunPayload(res.rendered_payload);
-      } else {
-        toast.success(`已立即执行 ${job.title}`);
-        onMutated();
-        await loadJob(job.id);
-      }
+      toast.success(`已立即执行 ${displayTitle}`);
+      onMutated();
+      await loadJob(job.id);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -162,8 +169,8 @@ export function SchedulerJobSheet({
         if (!open) onClose();
       }}
       variant="sheet"
-      title={job?.title ?? '任务详情'}
-      description={job ? `${formatTriggerSummary(job.trigger)} · ${job.id}` : undefined}
+      title={displayTitle}
+      description={job ? formatTriggerSummary(job.trigger) : undefined}
       className="w-[min(500px,calc(100%-24px))]"
       footer={
         job ? (
@@ -187,8 +194,8 @@ export function SchedulerJobSheet({
                   </Button>
                 )}
               />
-            ) : job.managed_by === HEARTBEAT_MANAGED_BY ? (
-              <span className="text-2xs text-muted">由扩展配置托管，可在扩展配置中修改</span>
+            ) : isHeartbeat ? (
+              <span className="text-2xs text-muted">频率与静默时段可在右上角配置中调整</span>
             ) : (
               <span />
             )}
@@ -230,25 +237,15 @@ export function SchedulerJobSheet({
 
             <div className="flex flex-wrap items-center gap-1.5">
               {isLive ? (
-                <>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    disabled={busy}
-                    onClick={() => void handleTrigger(false)}
-                  >
-                    <PlayIcon className="h-3 w-3" />
-                    <span>立即执行</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="soft"
-                    disabled={busy}
-                    onClick={() => void handleTrigger(true)}
-                  >
-                    <span>试渲染</span>
-                  </Button>
-                </>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() => void handleRunNow()}
+                >
+                  <PlayIcon className="h-3 w-3" />
+                  <span>立即执行</span>
+                </Button>
               ) : null}
               {isLive && !isManaged ? (
                 <>
@@ -286,26 +283,7 @@ export function SchedulerJobSheet({
             </div>
           </div>
 
-          {/* Optional Dry-Run Rendered Preview */}
-          {dryRunPayload !== null ? (
-            <div className="space-y-1.5 rounded-md bg-wash p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-2xs font-medium text-secondary">试渲染派发内容</span>
-                <button
-                  type="button"
-                  onClick={() => setDryRunPayload(null)}
-                  className="cursor-pointer text-2xs text-muted outline-none hover:text-primary"
-                >
-                  收起
-                </button>
-              </div>
-              <pre className="homie-scroll max-h-44 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-primary">
-                {dryRunPayload}
-              </pre>
-            </div>
-          ) : null}
-
-          {/* Upcoming Fires */}
+          {/* Upcoming Fires (rendered in user's local clock) */}
           {data.upcoming_fires.length > 0 ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs font-medium text-secondary">
@@ -323,17 +301,14 @@ export function SchedulerJobSheet({
                     className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs"
                   >
                     <span className="font-mono text-primary tabular-nums">
-                      {formatLocalDateTimeCompact(fire.effective_at)}
+                      {formatLocalScheduleSlot(fire.effective_at_ms)}
                     </span>
-                    <div className="flex items-center gap-1.5">
-                      {fire.quiet_deferred ? (
-                        <Badge tone="warn" className="text-2xs">
-                          <DreamIcon className="h-3 w-3" />
-                          <span>静默顺延</span>
-                        </Badge>
-                      ) : null}
-                      <span className="font-mono text-2xs text-muted">{data.timezone}</span>
-                    </div>
+                    {fire.quiet_deferred ? (
+                      <Badge tone="warn" className="text-2xs">
+                        <DreamIcon className="h-3 w-3" />
+                        <span>静默顺延</span>
+                      </Badge>
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -343,12 +318,35 @@ export function SchedulerJobSheet({
           {/* Target Instruction / Signal Payload */}
           <div className="space-y-1.5">
             <span className="block text-xs font-medium text-secondary">
-              {job.target.kind === 'signal' ? '信号载荷' : '执行指令'}
+              {job.target.kind === 'signal' ? '信号载荷' : '执行内容'}
             </span>
             {job.target.kind === 'signal' ? (
               <pre className="homie-scroll max-h-40 overflow-auto rounded-md bg-wash p-3 font-mono text-2xs text-primary">
                 {`scheduler.tick.${job.target.slug}\n${JSON.stringify(job.target.data ?? {}, null, 2)}`}
               </pre>
+            ) : isHeartbeat ? (
+              <div className="space-y-2 rounded-md bg-wash px-3.5 py-2.5">
+                <p className="text-xs leading-relaxed text-secondary">
+                  按预设频率静默巡检待办、分身状态与近期事项；无高价值提醒时不打扰。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowSystemPrompt((v) => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted outline-none transition-colors hover:text-primary"
+                >
+                  {showSystemPrompt ? (
+                    <CaretDownIcon className="h-3 w-3" />
+                  ) : (
+                    <CaretRightIcon className="h-3 w-3" />
+                  )}
+                  <span>查看默认指令</span>
+                </button>
+                {showSystemPrompt ? (
+                  <pre className="homie-scroll max-h-48 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-secondary">
+                    {job.target.prompt}
+                  </pre>
+                ) : null}
+              </div>
             ) : (
               <p className="rounded-md bg-wash px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-primary">
                 {job.target.prompt}
@@ -405,7 +403,7 @@ export function SchedulerJobSheet({
                           </span>
                         </div>
                         <span className="font-mono text-2xs text-muted tabular-nums">
-                          {run.duration_ms} ms · {formatRelativeTime(run.fired_at_ms)}
+                          {formatRelativeTime(run.fired_at_ms)}
                         </span>
                       </div>
                       {run.error_message ? (

@@ -7,8 +7,9 @@ import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   type CalendarOccurrence,
   type CalendarResponse,
-  extractWallClockDateKey,
-  extractWallClockHHMM,
+  formatJobDisplayTitle,
+  formatLocalDateKey,
+  formatLocalHHMM,
   HEARTBEAT_MANAGED_BY,
   TARGET_KIND_LABELS,
 } from '@/features/extensions/views/scheduler/types';
@@ -70,7 +71,7 @@ export function SchedulerCalendarTab({
     const items = data?.occurrences ?? [];
     const byDay = new Map<string, CalendarOccurrence[]>();
     for (const occ of items) {
-      const key = extractWallClockDateKey(occ.effective_at);
+      const key = formatLocalDateKey(occ.effective_at_ms);
       const list = byDay.get(key) ?? [];
       list.push(occ);
       byDay.set(key, list);
@@ -145,13 +146,15 @@ export function SchedulerCalendarTab({
                     >
                       <div className="flex min-w-0 items-center gap-3">
                         <span className="w-12 shrink-0 font-mono text-xs font-medium text-primary tabular-nums">
-                          {extractWallClockHHMM(occ.effective_at)}
+                          {formatLocalHHMM(occ.effective_at_ms)}
                         </span>
                         <span className="flex min-w-0 items-center gap-2">
                           {isHeartbeat ? (
                             <HeartbeatIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
                           ) : null}
-                          <span className="truncate text-sm text-primary">{occ.title}</span>
+                          <span className="truncate text-sm text-primary">
+                            {formatJobDisplayTitle(occ.title, occ.managed_by, occ.key)}
+                          </span>
                           <Badge tone="neutral" className="shrink-0 text-2xs">
                             {TARGET_KIND_LABELS[occ.target_kind] ?? occ.target_kind}
                           </Badge>
@@ -161,7 +164,7 @@ export function SchedulerCalendarTab({
                       {occ.quiet_deferred ? (
                         <Badge tone="warn" className="shrink-0 text-2xs">
                           <DreamIcon className="h-3 w-3" />
-                          <span>顺延自 {extractWallClockHHMM(occ.scheduled_at)}</span>
+                          <span>顺延自 {formatLocalHHMM(occ.scheduled_at_ms)}</span>
                         </Badge>
                       ) : null}
                     </button>

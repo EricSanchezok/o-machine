@@ -6,8 +6,6 @@ import { cn } from '@/design/cn';
 import {
   CloseIcon,
   HeartbeatIcon,
-  PlayIcon,
-  PlusIcon,
   RefreshIcon,
   SchedulerIcon,
   SearchIcon,
@@ -31,15 +29,15 @@ import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   formatCountdown,
   formatCronSummary,
+  formatJobDisplayTitle,
   formatLocalDateTimeCompact,
   formatTargetLabel,
+  formatTimezoneLabel,
   formatTriggerSummary,
-  HEARTBEAT_JOB_KEY,
   HEARTBEAT_MANAGED_BY,
   type JobListResponse,
   type JobRecord,
   type JobStatusFilter,
-  type JobTriggerResponse,
   type JobUpdateResponse,
   resolveJobDotState,
   type SchedulerStatusReport,
@@ -51,7 +49,6 @@ export interface SchedulerJobsTabProps {
   status: SchedulerStatusReport | null;
   refreshTick: number;
   onInspectJob: (jobId: string) => void;
-  onCreateJob: () => void;
   onMutated: () => void;
   onJobsLoaded?: (jobs: JobRecord[]) => void;
 }
@@ -66,7 +63,6 @@ export function SchedulerJobsTab({
   status,
   refreshTick,
   onInspectJob,
-  onCreateJob,
   onMutated,
   onJobsLoaded,
 }: SchedulerJobsTabProps) {
@@ -84,7 +80,6 @@ export function SchedulerJobsTab({
 
   const [togglingJobId, setTogglingJobId] = useState<string | null>(null);
   const [heartbeatBusy, setHeartbeatBusy] = useState(false);
-  const [heartbeatTriggering, setHeartbeatTriggering] = useState(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 200);
@@ -173,29 +168,17 @@ export function SchedulerJobsTab({
     }
   }
 
-  async function handleTriggerHeartbeat() {
-    if (heartbeatTriggering) return;
-    setHeartbeatTriggering(true);
-    try {
-      await callExtensionJson<JobTriggerResponse>(namespace, 'job.trigger', {
-        key: HEARTBEAT_JOB_KEY,
-        bypass_quiet: true,
-        dry_run: false,
-      });
-      toast.success('已触发一次主动心跳');
-      onMutated();
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setHeartbeatTriggering(false);
-    }
-  }
+  const hb = status?.heartbeat ?? null;
+  const heartbeatActiveOffset = hb?.enabled && hb.job_id ? 1 : 0;
+  const userActiveCount = status ? Math.max(0, status.counts.active - heartbeatActiveOffset) : 0;
+  const userPausedCount = status?.counts.paused ?? 0;
+  const userEndedCount = status ? status.counts.completed + status.counts.cancelled : 0;
 
   const metricItems: MetricStripItem[] = status
     ? [
         { value: status.counts.active, label: '运行中' },
-        { value: status.counts.paused, label: '已暂停', muted: status.counts.paused === 0 },
-        { value: status.timezone, label: '时区' },
+        ...(status.counts.paused > 0 ? [{ value: status.counts.paused, label: '已暂停' }] : []),
+        { value: formatTimezoneLabel(status.timezone), label: '时区' },
         ...(status.quiet_hours_enabled
           ? [
               {
@@ -207,8 +190,6 @@ export function SchedulerJobsTab({
           : []),
       ]
     : [];
-
-  const hb = status?.heartbeat ?? null;
 
   return (
     <div className="space-y-4">
@@ -223,7 +204,12 @@ export function SchedulerJobsTab({
                 onClick={() => onInspectJob(status.next_job?.job_id ?? '')}
                 className="inline-flex cursor-pointer items-center gap-1.5 text-2xs text-secondary outline-none transition-colors hover:text-primary"
               >
-                <span className="max-w-[160px] truncate">{status.next_job.title}</span>
+                <span className="max-w-[160px] truncate">
+                  {formatJobDisplayTitle(
+                    status.next_job.title,
+                    status.next_job.job_id === hb?.job_id ? HEARTBEAT_MANAGED_BY : null,
+                  )}
+                </span>
                 <span className="font-mono text-muted tabular-nums">
                   · {formatCountdown(status.next_job.next_fire_in_secs)}
                 </span>
@@ -262,7 +248,7 @@ export function SchedulerJobsTab({
         </section>
       ) : null}
 
-      {/* Managed Proactive Heartbeat Card (separate from user jobs to honor backend managed_by guard) */}
+      {/* Managed Proactive Heartbeat Card (clean status + switch; detail & manual run live in sheet) */}
       {hb ? (
         <div className="homie-row-luminous flex items-center justify-between gap-3 rounded-md px-4 py-3">
           <button
@@ -279,44 +265,26 @@ export function SchedulerJobsTab({
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-medium text-primary">主动心跳</span>
-                <Badge tone="neutral" className="text-2xs">
-                  系统托管
-                </Badge>
-                {hb.enabled ? (
-                  <span className="text-2xs text-muted">{formatCronSummary(hb.cron)}</span>
-                ) : (
-                  <span className="text-2xs text-muted">已关闭</span>
-                )}
+                <span className="text-2xs text-muted">
+                  {hb.enabled ? formatCronSummary(hb.cron) : '已关闭'}
+                </span>
               </div>
               <p className="mt-0.5 truncate text-xs text-muted">
                 {hb.enabled && hb.next_fire_at
                   ? `下次 ${formatLocalDateTimeCompact(hb.next_fire_at)}`
-                  : '周期性低优先级巡检待办、分身与未完事项'}
+                  : '定期静默巡检待办、分身状态与近期事项'}
               </p>
             </div>
           </button>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {hb.enabled && hb.job_id ? (
-              <Button
-                size="sm"
-                variant="soft"
-                disabled={heartbeatTriggering}
-                onClick={() => void handleTriggerHeartbeat()}
-              >
-                <PlayIcon className="h-3 w-3" />
-                <span>{heartbeatTriggering ? '执行中…' : '试跑'}</span>
-              </Button>
-            ) : null}
-            {extensionId ? (
-              <Switch
-                checked={hb.enabled}
-                disabled={heartbeatBusy}
-                onCheckedChange={(checked) => void handleToggleHeartbeat(checked)}
-                label="开关主动心跳"
-              />
-            ) : null}
-          </div>
+          {extensionId ? (
+            <Switch
+              checked={hb.enabled}
+              disabled={heartbeatBusy}
+              onCheckedChange={(checked) => void handleToggleHeartbeat(checked)}
+              label="开关主动心跳"
+            />
+          ) : null}
         </div>
       ) : null}
 
@@ -330,15 +298,11 @@ export function SchedulerJobsTab({
             {
               value: 'active_or_paused',
               label: '进行中',
-              count: status ? status.counts.active + status.counts.paused : undefined,
+              count: status ? userActiveCount + userPausedCount : undefined,
             },
-            { value: 'active', label: '运行中', count: status?.counts.active },
-            { value: 'paused', label: '已暂停', count: status?.counts.paused },
-            {
-              value: 'ended',
-              label: '已结束',
-              count: status ? status.counts.completed + status.counts.cancelled : undefined,
-            },
+            { value: 'active', label: '运行中', count: status ? userActiveCount : undefined },
+            { value: 'paused', label: '已暂停', count: status ? userPausedCount : undefined },
+            { value: 'ended', label: '已结束', count: status ? userEndedCount : undefined },
           ]}
         />
 
@@ -347,7 +311,7 @@ export function SchedulerJobsTab({
           <Input
             value={search}
             onChange={(ev) => setSearch(ev.target.value)}
-            placeholder="搜索任务标题或键…"
+            placeholder="搜索任务…"
             className="h-8 rounded-pill pr-7 pl-8 text-xs"
           />
           {search ? (
@@ -375,14 +339,6 @@ export function SchedulerJobsTab({
           <EmptyState
             icon={<SchedulerIcon className="h-7 w-7" />}
             label={debouncedSearch ? '没有匹配的定时任务' : '暂无定时任务'}
-            action={
-              !debouncedSearch && filter === 'active_or_paused' ? (
-                <Button size="sm" variant="primary" onClick={onCreateJob}>
-                  <PlusIcon className="h-3.5 w-3.5" />
-                  <span>新建任务</span>
-                </Button>
-              ) : undefined
-            }
             className="py-14"
           />
         </div>

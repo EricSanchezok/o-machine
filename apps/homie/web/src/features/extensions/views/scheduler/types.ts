@@ -274,7 +274,7 @@ export const RUN_OUTCOME_META: Record<
   RunOutcome,
   { label: string; dotTone: StatusDotTone; badgeTone: 'ok' | 'warn' | 'err' | 'neutral' }
 > = {
-  dispatched: { label: '已触发', dotTone: 'ok', badgeTone: 'ok' },
+  dispatched: { label: '已执行', dotTone: 'ok', badgeTone: 'ok' },
   deferred_quiet: { label: '静默顺延', dotTone: 'warn', badgeTone: 'warn' },
   skipped_overlap: { label: '重叠跳过', dotTone: 'idle', badgeTone: 'neutral' },
   skipped_misfire: { label: '漏跑跳过', dotTone: 'idle', badgeTone: 'neutral' },
@@ -421,30 +421,52 @@ export function formatTargetLabel(target: TargetSpec, botNames?: Map<string, str
   }
 }
 
-/** Formats an RFC 3339 timestamp string cleanly to `HH:MM` wall-clock portion without local TZ distortion. */
-export function extractWallClockHHMM(rfc3339: string): string {
-  const match = /T(\d{2}:\d{2})/.exec(rfc3339);
-  if (match?.[1]) return match[1];
-  const parsed = Date.parse(rfc3339);
-  if (Number.isNaN(parsed)) return rfc3339;
-  return new Date(parsed).toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+export function formatJobDisplayTitle(
+  title: string,
+  managedBy?: string | null,
+  key?: string | null,
+): string {
+  if (
+    managedBy === HEARTBEAT_MANAGED_BY ||
+    key === HEARTBEAT_JOB_KEY ||
+    title === 'Proactive Heartbeat'
+  ) {
+    return '主动心跳';
+  }
+  return title;
 }
 
-/** Extracts `YYYY-MM-DD` date key from an RFC 3339 timestamp string. */
-export function extractWallClockDateKey(rfc3339: string): string {
-  const match = /^(\d{4}-\d{2}-\d{2})/.exec(rfc3339);
-  if (match?.[1]) return match[1];
-  const parsed = Date.parse(rfc3339);
-  if (Number.isNaN(parsed)) return rfc3339;
-  const d = new Date(parsed);
+export function formatTimezoneLabel(tz: string): string {
+  return tz.replace(/^Etc\//, '');
+}
+
+/** Formats a UTC epoch ms timestamp in the user's local timezone as `今天 HH:MM`, `明天 HH:MM`, or `MM-DD HH:MM`. */
+export function formatLocalScheduleSlot(tsMs: number): string {
+  if (!Number.isFinite(tsMs)) return '—';
+  const d = new Date(tsMs);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const dayKey = (x: Date) => `${x.getFullYear()}-${x.getMonth()}-${x.getDate()}`;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  if (dayKey(d) === dayKey(now)) return `今天 ${hhmm}`;
+  if (dayKey(d) === dayKey(tomorrow)) return `明天 ${hhmm}`;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+}
+
+export function formatLocalHHMM(tsMs: number): string {
+  const d = new Date(tsMs);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function formatLocalDateKey(tsMs: number): string {
+  const d = new Date(tsMs);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 export function formatLocalDateTimeCompact(rfc3339: string): string {
+  const parsed = Date.parse(rfc3339);
+  if (!Number.isNaN(parsed)) return formatLocalScheduleSlot(parsed);
   const match = /^\d{4}-(\d{2}-\d{2})T(\d{2}:\d{2})/.exec(rfc3339);
   if (match?.[1] && match[2]) return `${match[1]} ${match[2]}`;
   return rfc3339;
