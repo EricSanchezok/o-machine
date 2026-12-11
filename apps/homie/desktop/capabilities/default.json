@@ -1,9 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "default",
-  "description": "Minimal capability grants scoped strictly to Homie's two windows (pet and panel).",
+  "description": "Minimal capability grants scoped strictly to Homie's four windows (pet, pet-tray, pet-bubble, and panel).",
   "windows": [
     "pet",
+    "pet-tray",
+    "pet-bubble",
     "panel"
   ],
   "permissions": [

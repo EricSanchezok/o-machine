@@ -36,7 +36,10 @@ pub fn homie_settings_patch(
         windows::apply_pet_always_on_top(&app, always_on_top);
     }
     if patch.avatar_size.is_some() {
-        windows::sync_pet_stage(&app);
+        windows::sync_pet_size(&app);
+    }
+    if patch.dnd.is_some() {
+        windows::sync_pet_bubble_from_runtime(&app);
     }
     if patch.wake_shortcut.is_some() {
         shortcuts::register_wake_shortcut(&app, &updated.preferences.wake_shortcut);

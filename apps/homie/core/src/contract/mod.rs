@@ -53,13 +53,15 @@ pub use ipc::{
     CMD_ORACLE_DELETE_PROVIDER, CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS,
     CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER, CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER,
     CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT, CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT,
-    CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_PANEL_STATE,
-    CMD_WINDOW_SET_PET_STAGE, CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG,
+    CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL,
+    CMD_WINDOW_HIDE_PET_SATELLITE, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_OPEN_PET_COMPOSER,
+    CMD_WINDOW_PANEL_STATE, CMD_WINDOW_PET_OVERLAY_STATE, CMD_WINDOW_SET_PET_BUBBLE_FOLDED,
+    CMD_WINDOW_SET_PET_TRAY, CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG,
     CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET, CMD_WINDOW_TOGGLE_PET_DOCK,
     CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED,
     EVENT_BOT_CHANGED, EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL,
     EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED, EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE,
-    EVENT_WINDOW_PET_DRAG, EVENT_WINDOW_PET_SUMMON, EVENT_WORKSPACE_CHANGED,
+    EVENT_WINDOW_PET_DRAG, EVENT_WINDOW_PET_OVERLAY, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
@@ -82,10 +84,10 @@ pub use telemetry::{
     TelemetryUsageItem, TelemetryUsageTotals, TelemetryWindow,
 };
 pub use window::{
-    PET_ACTIONS_BOTTOM_PT, PET_ACTIONS_MIN_WIDTH_PT, PET_AVATAR_HEIGHT_PAD_PT,
-    PET_AVATAR_WIDTH_PAD_PT, PET_BUBBLE_MIN_WIDTH_PT, PET_BUBBLE_TOP_PT, PET_COMPOSER_BOTTOM_PT,
-    PET_COMPOSER_MIN_WIDTH_PT, PanelWindowState, PetDragFeedback, PetStageEnvelope, PetStageInput,
-    PetTrayMode, WindowDragOutcome,
+    DesktopWorkArea, PET_AVATAR_HEIGHT_PAD_PT, PET_AVATAR_WIDTH_PAD_PT, PET_BUBBLE_HEIGHT_PT,
+    PET_BUBBLE_WIDTH_PT, PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT, PanelWindowState, PetBodyRect,
+    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetSatellitePlacement,
+    PetTrayMode, PetTrayPlacement, WindowDragOutcome, pet_tight_size_pt,
 };
 pub use workspace::{LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput};
 
@@ -254,8 +256,10 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<PetDragFeedback>(&mut out, cfg);
     push_decl::<PanelWindowState>(&mut out, cfg);
     push_decl::<PetTrayMode>(&mut out, cfg);
-    push_decl::<PetStageInput>(&mut out, cfg);
-    push_decl::<PetStageEnvelope>(&mut out, cfg);
+    push_decl::<PetOverlayAlign>(&mut out, cfg);
+    push_decl::<PetTrayPlacement>(&mut out, cfg);
+    push_decl::<PetSatelliteKind>(&mut out, cfg);
+    push_decl::<PetOverlayState>(&mut out, cfg);
 
     // Domain 9: telemetry
     push_decl::<TelemetryWindow>(&mut out, cfg);

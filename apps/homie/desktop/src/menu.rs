@@ -4,7 +4,7 @@
 
 //! Native OS right-click context menu anchored to Box 1 (`pet`).
 
-use o_machine_homie_core::contract::{PetDockSide, SettingsPatchInput};
+use o_machine_homie_core::contract::{PetDockSide, PetTrayMode, SettingsPatchInput};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Manager as _, WebviewWindow};
 
@@ -43,6 +43,7 @@ pub fn show_pet_context_menu(app: &AppHandle) {
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };
+    let _ = windows::set_pet_tray(app, PetTrayMode::Closed);
     let app_state = app.state::<HomieAppState>();
     let runtime = app_state.runtime();
     let dnd = runtime.settings_snapshot().preferences.dnd;

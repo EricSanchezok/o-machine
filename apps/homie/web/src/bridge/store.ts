@@ -15,6 +15,8 @@ import type {
   MachineSnapshot,
   PairMachineInput,
   PanelWindowState,
+  PetOverlayState,
+  PetTrayMode,
   RenameMachineInput,
   SendMessageInput,
   SettingsPatchInput,
@@ -37,6 +39,7 @@ export type PanelTabId =
 interface HomieStoreState {
   hydrated: boolean;
   panelOpen: boolean;
+  petOverlay: PetOverlayState;
   activeTab: PanelTabId;
   commandOpen: boolean;
   hasUnreadSignal: boolean;
@@ -51,7 +54,7 @@ interface HomieStoreState {
   setActiveTab: (tab: PanelTabId) => void;
   setCommandOpen: (open: boolean) => void;
   hydrate: () => Promise<void>;
-  subscribe: () => Promise<() => void>;
+  subscribe: (options?: { notifications?: boolean }) => Promise<() => void>;
 
   pairMachine: (input: PairMachineInput) => Promise<MachineSnapshot>;
   connectDirect: (input: DirectConnectInput) => Promise<MachineSnapshot>;
@@ -78,6 +81,10 @@ interface HomieStoreState {
   interactAvatar: (interaction: AvatarInteraction) => Promise<void>;
   dismissAvatarBubble: (bubbleId?: string) => Promise<void>;
   togglePanel: () => Promise<boolean>;
+  setPetTray: (tray: PetTrayMode) => Promise<PetOverlayState>;
+  openPetComposer: (attachments?: string[]) => Promise<PetOverlayState>;
+  clearPetAttachments: (path?: string) => Promise<PetOverlayState>;
+  setPetBubbleFolded: (folded: boolean) => Promise<PetOverlayState>;
 }
 
 function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
@@ -169,6 +176,16 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   hydrated: false,
   panelOpen: false,
+  petOverlay: {
+    tray: 'closed',
+    trayPlacement: 'below',
+    bubbleFolded: false,
+    stagedAttachments: [],
+    trayAnchorXPt: 156,
+    bubbleAnchorXPt: 174,
+    trayAlign: 'center',
+    bubbleAlign: 'center',
+  },
   activeTab: 'chat',
   commandOpen: false,
   hasUnreadSignal: false,
@@ -245,7 +262,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
   hydrate: async () => {
-    const [machine, avatar, chat, bots, extensions, workspace, settings, panelState] =
+    const [machine, avatar, chat, bots, extensions, workspace, settings, panelState, petOverlay] =
       await Promise.all([
         homieBridge.getMachineSnapshot(),
         homieBridge.getAvatarIntent(),
@@ -255,11 +272,13 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         homieBridge.getWorkspaceSnapshot(),
         homieBridge.getSettingsSnapshot(),
         homieBridge.getPanelWindowState(),
+        homieBridge.getPetOverlayState(),
       ]);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
     set({
       hydrated: true,
       panelOpen: panelState.open,
+      petOverlay,
       machine,
       avatar,
       chat,
@@ -270,7 +289,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     });
   },
 
-  subscribe: async () => {
+  subscribe: async (options) => {
+    const allowNotifications = options?.notifications ?? true;
     let pendingStreamChat: ChatSnapshot | null = null;
     let streamChatRaf: number | null = null;
 
@@ -289,7 +309,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
         const prevTopId = get().avatar.bubbles[0]?.id;
         const nextTop = avatar.bubbles[0];
-        if (nextTop && nextTop.id !== prevTopId && !avatar.dnd) {
+        if (allowNotifications && nextTop && nextTop.id !== prevTopId && !avatar.dnd) {
           void homieBridge.notifyIfHidden('Homie', nextTop.text);
         }
         set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
@@ -329,7 +349,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         const newlyFailed = bots.bots.find(
           (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
         );
-        if (newlyFailed && !get().settings.preferences.dnd) {
+        if (allowNotifications && newlyFailed && !get().settings.preferences.dnd) {
           void homieBridge.notifyIfHidden(
             newlyFailed.name,
             newlyFailed.statusNote ?? '任务执行异常',
@@ -355,6 +375,9 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       }),
       homieBridge.onEvent<PanelWindowState>(HOMIE_EVENTS.WINDOW_PANEL_STATE, (state) => {
         set({ panelOpen: state.open });
+      }),
+      homieBridge.onEvent<PetOverlayState>(HOMIE_EVENTS.WINDOW_PET_OVERLAY, (petOverlay) => {
+        set({ petOverlay });
       }),
     ]);
     return () => {
@@ -503,5 +526,29 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     const next = await homieBridge.togglePanel();
     set({ panelOpen: next.open });
     return next.open;
+  },
+
+  setPetTray: async (tray) => {
+    const petOverlay = await homieBridge.setPetTray(tray);
+    set({ petOverlay });
+    return petOverlay;
+  },
+
+  openPetComposer: async (attachments = []) => {
+    const petOverlay = await homieBridge.openPetComposer(attachments);
+    set({ petOverlay });
+    return petOverlay;
+  },
+
+  clearPetAttachments: async (path) => {
+    const petOverlay = await homieBridge.clearPetAttachments(path);
+    set({ petOverlay });
+    return petOverlay;
+  },
+
+  setPetBubbleFolded: async (folded) => {
+    const petOverlay = await homieBridge.setPetBubbleFolded(folded);
+    set({ petOverlay });
+    return petOverlay;
   },
 }));

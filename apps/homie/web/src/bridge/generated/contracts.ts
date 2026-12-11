@@ -847,42 +847,45 @@ open: boolean, };
 
 export type PetTrayMode = "closed" | "actions" | "composer";
 
-export type PetStageInput = { 
-/**
- * `true` while a thinking pill or committed `PetBubble` is mounted (including exit fade).
- */
-hasBubble: boolean, 
-/**
- * Currently mounted bottom micro-tray (kept active until exit animation finishes).
- */
-tray: PetTrayMode, };
+export type PetOverlayAlign = "left" | "center" | "right";
 
-export type PetStageEnvelope = { 
+export type PetTrayPlacement = "below" | "above";
+
+export type PetSatelliteKind = "tray" | "bubble";
+
+export type PetOverlayState = { 
 /**
- * Total logical window width in desktop points.
+ * Active bottom tray mode (`closed` | `actions` | `composer`).
  */
-widthPt: number, 
+tray: PetTrayMode, 
 /**
- * Total logical window height in desktop points (`top_pt + avatar_slot_pt + bottom_pt`).
+ * Vertical placement of `pet-tray` (`below` normally, `above` when pinned to bottom edge).
  */
-heightPt: number, 
+trayPlacement: PetTrayPlacement, 
 /**
- * Height reserved above the avatar slot for `PetBubble` (`0` when no bubble is mounted).
+ * `true` when incoming bubbles have folded into Homie's shoulder unread badge (`15s` SMS rule).
  */
-topPt: number, 
+bubbleFolded: boolean, 
 /**
- * Height reserved for Homie's 3D `BoopFace` body, antenna, lift headroom, and orbiting bots.
+ * File paths staged via Finder drag-and-drop onto `pet`, consumed by `PetMiniComposer`.
  */
-avatarSlotPt: number, 
+stagedAttachments: Array<string>, 
 /**
- * Height reserved below the avatar slot for `PetActionBar` or `PetMiniComposer` (`0` when closed).
+ * Horizontal center of Homie's body inside `pet-tray` (`0..=PET_TRAY_WIDTH_PT`).
  */
-bottomPt: number, 
+trayAnchorXPt: number, 
 /**
- * Horizontal center of Homie's avatar inside the window in logical points (locks Homie at 0px
- * shift when docked to Left/Right edges or clamped near a monitor boundary).
+ * Horizontal center of Homie's body inside `pet-bubble` (`0..=PET_BUBBLE_WIDTH_PT`).
  */
-avatarCenterXPt: number, };
+bubbleAnchorXPt: number, 
+/**
+ * Horizontal alignment of `PetActionBar` / `PetMiniComposer` inside `pet-tray`.
+ */
+trayAlign: PetOverlayAlign, 
+/**
+ * Horizontal alignment of `PetBubble` card stack inside `pet-bubble`.
+ */
+bubbleAlign: PetOverlayAlign, };
 
 export type TelemetryWindow = "day" | "week" | "month";
 

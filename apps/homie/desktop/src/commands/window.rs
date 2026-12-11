@@ -6,7 +6,7 @@
 //! dragging, and native menu.
 
 use o_machine_homie_core::contract::{
-    PanelWindowState, PetStageEnvelope, PetStageInput, WindowDragOutcome,
+    PanelWindowState, PetOverlayState, PetSatelliteKind, PetTrayMode, WindowDragOutcome,
 };
 use tauri::{AppHandle, WebviewWindow};
 
@@ -54,10 +54,46 @@ pub fn homie_window_toggle_pet_dock(app: AppHandle) {
     windows::toggle_pet_dock(&app);
 }
 
-/// Synchronizes Box 1 (`pet`)'s dynamic tight OS window envelope around Homie's locked anchor.
+/// Returns the current single-source [`PetOverlayState`] for `pet`, `pet-tray`, and `pet-bubble`.
 #[tauri::command]
-pub async fn homie_window_set_pet_stage(app: AppHandle, input: PetStageInput) -> PetStageEnvelope {
-    windows::set_pet_stage(app, input).await
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_pet_overlay_state(app: AppHandle) -> PetOverlayState {
+    windows::pet_overlay_state(&app)
+}
+
+/// Transitions `pet-tray` (`closed` | `actions` | `composer`) without resizing or moving `pet`.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_set_pet_tray(app: AppHandle, tray: PetTrayMode) -> PetOverlayState {
+    windows::set_pet_tray(&app, tray)
+}
+
+/// Opens `pet-tray` directly into `composer` mode, appending any staged file attachment paths.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_open_pet_composer(app: AppHandle, attachments: Vec<String>) -> PetOverlayState {
+    windows::open_pet_composer(&app, attachments)
+}
+
+/// Removes one staged attachment path (`Some`) or clears all staged attachments (`None`).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_clear_pet_attachments(app: AppHandle, path: Option<String>) -> PetOverlayState {
+    windows::clear_pet_attachments(&app, path)
+}
+
+/// Folds (`true`) or unfolds (`false`) active bubbles between `pet-bubble` and Homie's unread badge.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_set_pet_bubble_folded(app: AppHandle, folded: bool) -> PetOverlayState {
+    windows::set_pet_bubble_folded(&app, folded)
+}
+
+/// Hides a companion satellite window (`tray` | `bubble`) once its exit animation finishes.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_hide_pet_satellite(app: AppHandle, kind: PetSatelliteKind) {
+    windows::hide_pet_satellite(&app, kind);
 }
 
 /// Displays Homie's native OS right-click context menu anchored to Box 1 (`pet`).

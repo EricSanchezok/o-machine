@@ -3,15 +3,21 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauriRuntime } from '@/bridge/client';
 
-type HomieWindowKind = 'pet' | 'panel';
+type HomieWindowKind = 'pet' | 'pet-tray' | 'pet-bubble' | 'panel';
+
+function parseWindowKind(raw: string | null): HomieWindowKind {
+  if (raw === 'pet' || raw === 'pet-tray' || raw === 'pet-bubble') {
+    return raw;
+  }
+  return 'panel';
+}
 
 async function resolveWindowKind(): Promise<HomieWindowKind> {
   if (isTauriRuntime()) {
     const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
-    return getCurrentWebviewWindow().label === 'pet' ? 'pet' : 'panel';
+    return parseWindowKind(getCurrentWebviewWindow().label);
   }
-  const param = new URLSearchParams(window.location.search).get('window');
-  return param === 'pet' ? 'pet' : 'panel';
+  return parseWindowKind(new URLSearchParams(window.location.search).get('window'));
 }
 
 async function bootstrap() {
@@ -28,6 +34,26 @@ async function bootstrap() {
     root.render(
       <StrictMode>
         <PetSurface />
+      </StrictMode>,
+    );
+    return;
+  }
+
+  if (kind === 'pet-tray') {
+    const { PetTraySurface } = await import('@/surfaces/pet/PetTraySurface');
+    root.render(
+      <StrictMode>
+        <PetTraySurface />
+      </StrictMode>,
+    );
+    return;
+  }
+
+  if (kind === 'pet-bubble') {
+    const { PetBubbleSurface } = await import('@/surfaces/pet/PetBubbleSurface');
+    root.render(
+      <StrictMode>
+        <PetBubbleSurface />
       </StrictMode>,
     );
     return;

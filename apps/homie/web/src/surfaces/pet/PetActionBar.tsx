@@ -1,15 +1,16 @@
 import { motion, type Variants } from 'motion/react';
 import type { ComponentType } from 'react';
+import type { PetOverlayAlign, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ChatIcon, DndIcon, DockEdgeIcon, PanelExpandIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import type { PetHorizontalAlign } from '@/surfaces/pet/usePetStageEnvelope';
 
 export interface PetActionBarProps {
   dnd: boolean;
   docked: boolean;
   panelOpen: boolean;
-  align: PetHorizontalAlign;
+  align: PetOverlayAlign;
+  placement?: PetTrayPlacement;
   stageWidthPx: number;
   avatarCenterXPt: number;
   onOpenComposer: () => void;
@@ -46,27 +47,27 @@ const TRAY_VARIANTS: Variants = {
 };
 
 const ORB_SLOT_VARIANTS: Variants = {
-  hidden: (custom: { arcY: number; fromCenterX: number }) => ({
+  hidden: (custom: { arcY: number; fromCenterX: number; sign: number }) => ({
     opacity: 0,
     scale: 0.25,
     x: custom.fromCenterX,
-    y: -26,
+    y: -26 * custom.sign,
   }),
-  visible: (custom: { index: number; arcY: number }) => ({
+  visible: (custom: { index: number; arcY: number; sign: number }) => ({
     opacity: 1,
     scale: 1,
     x: 0,
-    y: custom.arcY,
+    y: custom.arcY * custom.sign,
     transition: {
       ...ORB_BLOOM_SPRING,
       delay: custom.index * 0.04,
     },
   }),
-  exit: (custom: { index: number; fromCenterX: number }) => ({
+  exit: (custom: { index: number; fromCenterX: number; sign: number }) => ({
     opacity: 0,
     scale: 0.28,
     x: custom.fromCenterX * 0.72,
-    y: -20,
+    y: -20 * custom.sign,
     transition: {
       duration: 0.16,
       delay: (3 - custom.index) * 0.022,
@@ -76,7 +77,7 @@ const ORB_SLOT_VARIANTS: Variants = {
 };
 
 /**
- * Four standalone arc-floating circular droplet orbs blooming beneath Homie (`PetActionBar`).
+ * Four standalone arc-floating circular droplet orbs blooming near Homie (`PetActionBar`).
  *
  * Strictly tokenized against `tokens.css` (Warm Ivory & Clear Glass, Light & Dark) with zero
  * outer container box and zero heavy Panel dependencies.
@@ -86,6 +87,7 @@ export function PetActionBar({
   docked,
   panelOpen,
   align,
+  placement = 'below',
   stageWidthPx,
   avatarCenterXPt,
   onOpenComposer,
@@ -94,6 +96,7 @@ export function PetActionBar({
   onTogglePanel,
   onPointerActivity,
 }: PetActionBarProps) {
+  const sign = placement === 'above' ? -1 : 1;
   // Compute each 36px orb's bloom origin directly from Homie's stationary body X so orbs fan
   // naturally inward when docked Left or Right (bar total width = 4*36 + 3*10 = 174px).
   const BAR_WIDTH_PX = 174;
@@ -171,7 +174,7 @@ export function PetActionBar({
         return (
           <motion.div
             key={orb.id}
-            custom={{ index, arcY: orb.arcY, fromCenterX: orb.fromCenterX }}
+            custom={{ index, arcY: orb.arcY, fromCenterX: orb.fromCenterX, sign }}
             variants={ORB_SLOT_VARIANTS}
           >
             <motion.button

@@ -30,8 +30,6 @@ export function BoopFaceAvatar({
   avatarSkin,
   avatarRoundness,
   avatarSize,
-  stageWidthPx,
-  avatarCenterXPt,
   unreadBadgeCount,
   bodyRef,
   fileDropHover,
@@ -104,22 +102,10 @@ export function BoopFaceAvatar({
   const haloSize = clampedSize + 4;
   const shadowWidth = Math.round(clampedSize * 0.62);
 
-  // Horizontal anchor lock: docked Left/Right align flush via flex justify (`0px` jump on every
-  // OS resize frame even before React repaints); undocked near-edge clamping shifts synchronously.
-  const undockedOffsetX =
-    intent.dock.side === 'none' ? Math.round(avatarCenterXPt - stageWidthPx / 2) : 0;
-
   return (
     <div
-      style={{ height: slotHeight }}
-      className={cn(
-        'relative flex w-full shrink-0 items-center overflow-visible select-none',
-        intent.dock.side === 'left'
-          ? 'justify-start'
-          : intent.dock.side === 'right'
-            ? 'justify-end'
-            : 'justify-center',
-      )}
+      style={{ width: tightWidthPx, height: slotHeight }}
+      className="relative flex shrink-0 items-center justify-center overflow-visible select-none"
     >
       {/* Pre-release magnetic screen-edge preview ribbon (`<= 32pt` from left or right edge) */}
       <AnimatePresence>
@@ -139,15 +125,8 @@ export function BoopFaceAvatar({
         ) : null}
       </AnimatePresence>
 
-      {/* Fixed-width tight avatar anchor column (`tightWidthPx`) keeping Homie 0px locked */}
-      <div
-        style={{
-          width: tightWidthPx,
-          height: slotHeight,
-          transform: undockedOffsetX !== 0 ? `translateX(${undockedOffsetX}px)` : undefined,
-        }}
-        className="relative flex shrink-0 items-center justify-center overflow-visible"
-      >
+      {/* Immutable tight avatar stage centered cleanly inside Box 1 (`pet`) */}
+      <div className="relative flex h-full w-full items-center justify-center overflow-visible">
         {/* Soft translucent floating shadow directly beneath Homie when picked up */}
         <motion.div
           aria-hidden="true"

@@ -2934,8 +2934,6 @@ version = "0.1.0"
 dependencies = [
  "o-machine-homie-core",
  "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",

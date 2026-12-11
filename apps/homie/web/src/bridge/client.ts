@@ -31,8 +31,9 @@ import {
   type OracleSnapshot,
   type PairMachineInput,
   type PanelWindowState,
-  type PetStageEnvelope,
-  type PetStageInput,
+  type PetOverlayState,
+  type PetSatelliteKind,
+  type PetTrayMode,
   type RenameMachineInput,
   type SendMessageInput,
   type SettingsPatchInput,
@@ -170,6 +171,16 @@ let browserSettings: SettingsSnapshot = {
 };
 
 let browserPanelOpen = false;
+let browserPetOverlay: PetOverlayState = {
+  tray: 'closed',
+  trayPlacement: 'below',
+  bubbleFolded: false,
+  stagedAttachments: [],
+  trayAnchorXPt: 156,
+  bubbleAnchorXPt: 174,
+  trayAlign: 'center',
+  bubbleAlign: 'center',
+};
 
 export const homieBridge = {
   // Domain 1: machine
@@ -439,28 +450,63 @@ export const homieBridge = {
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET_DOCK);
   },
 
-  async setPetStage(input: PetStageInput): Promise<PetStageEnvelope> {
+  async getPetOverlayState(): Promise<PetOverlayState> {
+    if (!isTauriRuntime()) return { ...browserPetOverlay };
+    return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_PET_OVERLAY_STATE);
+  },
+
+  async setPetTray(tray: PetTrayMode): Promise<PetOverlayState> {
     if (!isTauriRuntime()) {
-      const clamped = Math.max(
-        72,
-        Math.min(160, Math.round(browserSettings.preferences.avatarSize)),
-      );
-      const tightW = clamped + 32;
-      const avatarSlotPt = clamped + 28;
-      const topPt = input.hasBubble ? 304 : 0;
-      const bottomPt = input.tray === 'composer' ? 88 : input.tray === 'actions' ? 64 : 0;
-      const trayMinW = input.tray === 'composer' ? 312 : input.tray === 'actions' ? 224 : 0;
-      const widthPt = Math.max(tightW, trayMinW, input.hasBubble ? 348 : 0);
-      return {
-        widthPt,
-        heightPt: topPt + avatarSlotPt + bottomPt,
-        topPt,
-        avatarSlotPt,
-        bottomPt,
-        avatarCenterXPt: Math.floor(widthPt / 2),
-      };
+      browserPetOverlay = { ...browserPetOverlay, tray };
+      return { ...browserPetOverlay };
     }
-    return invoke<PetStageEnvelope>(HOMIE_COMMANDS.WINDOW_SET_PET_STAGE, { input });
+    return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_SET_PET_TRAY, { tray });
+  },
+
+  async openPetComposer(attachments: string[] = []): Promise<PetOverlayState> {
+    if (!isTauriRuntime()) {
+      const merged = Array.from(
+        new Set([
+          ...browserPetOverlay.stagedAttachments,
+          ...attachments.map((p) => p.trim()).filter(Boolean),
+        ]),
+      );
+      browserPetOverlay = {
+        ...browserPetOverlay,
+        tray: 'composer',
+        stagedAttachments: merged,
+      };
+      return { ...browserPetOverlay };
+    }
+    return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_OPEN_PET_COMPOSER, { attachments });
+  },
+
+  async clearPetAttachments(path?: string): Promise<PetOverlayState> {
+    if (!isTauriRuntime()) {
+      browserPetOverlay = {
+        ...browserPetOverlay,
+        stagedAttachments: path
+          ? browserPetOverlay.stagedAttachments.filter((item) => item !== path)
+          : [],
+      };
+      return { ...browserPetOverlay };
+    }
+    return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_CLEAR_PET_ATTACHMENTS, {
+      path: path ?? null,
+    });
+  },
+
+  async setPetBubbleFolded(folded: boolean): Promise<PetOverlayState> {
+    if (!isTauriRuntime()) {
+      browserPetOverlay = { ...browserPetOverlay, bubbleFolded: folded };
+      return { ...browserPetOverlay };
+    }
+    return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_SET_PET_BUBBLE_FOLDED, { folded });
+  },
+
+  async hidePetSatellite(kind: PetSatelliteKind): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_HIDE_PET_SATELLITE, { kind });
   },
 
   async showPetContextMenu(): Promise<void> {

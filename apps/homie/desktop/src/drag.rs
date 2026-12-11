@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::{
-    EVENT_WINDOW_PET_DRAG, PetDockSide, PetDragFeedback, WindowDragOutcome,
+    EVENT_WINDOW_PET_DRAG, PetDockSide, PetDragFeedback, WindowDragOutcome, pet_tight_size_pt,
 };
 use tauri::{AppHandle, Emitter as _, LogicalPosition, Manager as _, WebviewWindow};
 
@@ -221,6 +221,7 @@ impl DragStepState {
             if is_pet {
                 let app_state = app.state::<HomieAppState>();
                 let _ = app_state.runtime().set_pet_dock(PetDockSide::None, false);
+                windows::hide_pet_satellites_for_drag(app);
             }
         }
 
@@ -247,7 +248,9 @@ impl DragStepState {
             if is_pet {
                 #[allow(clippy::cast_possible_truncation)]
                 let tilt_deg = (self.smoothed_vx * 0.85).clamp(-MAX_TILT_DEG, MAX_TILT_DEG) as f32;
-                let pet_w = f64::from(app.state::<HomieAppState>().pet_stage_envelope().width_pt);
+                let pet_w = f64::from(
+                    pet_tight_size_pt(app.state::<HomieAppState>().runtime().avatar_size()).0,
+                );
                 let near_edge = windows::detect_near_edge(window, next.x, pet_w);
                 let edge_changed = near_edge != self.last_near_edge;
                 let tilt_changed = (tilt_deg - self.last_tilt_sent).abs() >= 0.4;
@@ -385,8 +388,6 @@ fn finalize_pet_release(app: &AppHandle, label: &str, moved: bool) {
         let runtime = app_state.runtime();
         let side = windows::sync_pet_dock(app);
         let _ = runtime.set_pet_dock(side, side != PetDockSide::None);
-        windows::record_pet_anchor_from_window(app);
+        windows::restore_pet_bubble_after_move(app);
     }
-    // Apply any envelope resize deferred while the drag guard was active.
-    windows::sync_pet_stage(app);
 }

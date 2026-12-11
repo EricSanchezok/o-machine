@@ -28,6 +28,38 @@
         "visible": true
       },
       {
+        "label": "pet-tray",
+        "title": "Homie Tray",
+        "url": "index.html",
+        "width": 312,
+        "height": 112,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "acceptFirstMouse": true,
+        "focus": false,
+        "visible": false
+      },
+      {
+        "label": "pet-bubble",
+        "title": "Homie Bubble",
+        "url": "index.html",
+        "width": 348,
+        "height": 308,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "acceptFirstMouse": true,
+        "focus": false,
+        "visible": false
+      },
+      {
         "label": "panel",
         "title": "Homie",
         "url": "index.html",

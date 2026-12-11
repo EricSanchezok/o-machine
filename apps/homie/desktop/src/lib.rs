@@ -71,6 +71,7 @@ pub fn run() -> ExitCode {
                     tauri_plugin_window_state::StateFlags::POSITION
                         | tauri_plugin_window_state::StateFlags::SIZE,
                 )
+                .with_denylist(&[windows::WINDOW_PET_TRAY, windows::WINDOW_PET_BUBBLE])
                 .skip_initial_state(windows::WINDOW_PET)
                 .build(),
         );

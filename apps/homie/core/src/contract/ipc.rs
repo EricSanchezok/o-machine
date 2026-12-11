@@ -116,8 +116,18 @@ pub const CMD_WINDOW_TOGGLE_PANEL: &str = "homie_window_toggle_panel";
 pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 /// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
 pub const CMD_WINDOW_TOGGLE_PET_DOCK: &str = "homie_window_toggle_pet_dock";
-/// Synchronize Box 1 (`pet`)'s dynamic tight OS window envelope around Homie's locked anchor.
-pub const CMD_WINDOW_SET_PET_STAGE: &str = "homie_window_set_pet_stage";
+/// Query the current single-source [`super::PetOverlayState`] for `pet`, `pet-tray`, and `pet-bubble`.
+pub const CMD_WINDOW_PET_OVERLAY_STATE: &str = "homie_window_pet_overlay_state";
+/// Transition `pet-tray` (`closed` | `actions` | `composer`) anchored to Box 1 (`pet`).
+pub const CMD_WINDOW_SET_PET_TRAY: &str = "homie_window_set_pet_tray";
+/// Open `pet-tray` directly into `composer` mode, optionally appending staged file attachments.
+pub const CMD_WINDOW_OPEN_PET_COMPOSER: &str = "homie_window_open_pet_composer";
+/// Remove one staged attachment path (`Some`) or clear all staged attachments (`None`).
+pub const CMD_WINDOW_CLEAR_PET_ATTACHMENTS: &str = "homie_window_clear_pet_attachments";
+/// Fold (`true`) or unfold (`false`) active bubbles between `pet-bubble` and Homie's unread badge.
+pub const CMD_WINDOW_SET_PET_BUBBLE_FOLDED: &str = "homie_window_set_pet_bubble_folded";
+/// Hide a companion satellite window (`tray` | `bubble`) once its exit animation finishes cleanly.
+pub const CMD_WINDOW_HIDE_PET_SATELLITE: &str = "homie_window_hide_pet_satellite";
 /// Open the native OS right-click context menu anchored to Box 1 (`pet`).
 pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 /// Track a native OS-cursor window drag (and Pet click-vs-hold-vs-drag arbitration) until release.
@@ -178,8 +188,8 @@ pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar/changed";
 pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
 /// Pushed live while Box 1 (`pet`) is being dragged for 60fps lift tilt & magnetic edge preview.
 pub const EVENT_WINDOW_PET_DRAG: &str = "homie://window/pet_drag";
-/// Pushed when the global wake shortcut summons Box 1 (`pet`)'s inline mini composer.
-pub const EVENT_WINDOW_PET_SUMMON: &str = "homie://window/pet_summon";
+/// Pushed to `pet`, `pet-tray`, and `pet-bubble` whenever [`super::PetOverlayState`] changes.
+pub const EVENT_WINDOW_PET_OVERLAY: &str = "homie://window/pet_overlay";
 /// Pushed whenever Box 2 (`panel`)'s visibility (`open: true | false`) changes via Pet UI, OS chrome, or shortcuts.
 pub const EVENT_WINDOW_PANEL_STATE: &str = "homie://window/panel_state";
 /// Pushed whenever remote default models, providers, or failover routes change (`Signal::RuntimeChanged`).
@@ -227,7 +237,18 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_TOGGLE_PANEL", CMD_WINDOW_TOGGLE_PANEL),
     ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
     ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
-    ("WINDOW_SET_PET_STAGE", CMD_WINDOW_SET_PET_STAGE),
+    ("WINDOW_PET_OVERLAY_STATE", CMD_WINDOW_PET_OVERLAY_STATE),
+    ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
+    ("WINDOW_OPEN_PET_COMPOSER", CMD_WINDOW_OPEN_PET_COMPOSER),
+    (
+        "WINDOW_CLEAR_PET_ATTACHMENTS",
+        CMD_WINDOW_CLEAR_PET_ATTACHMENTS,
+    ),
+    (
+        "WINDOW_SET_PET_BUBBLE_FOLDED",
+        CMD_WINDOW_SET_PET_BUBBLE_FOLDED,
+    ),
+    ("WINDOW_HIDE_PET_SATELLITE", CMD_WINDOW_HIDE_PET_SATELLITE),
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
@@ -255,7 +276,7 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("AVATAR_CHANGED", EVENT_AVATAR_CHANGED),
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
     ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
-    ("WINDOW_PET_SUMMON", EVENT_WINDOW_PET_SUMMON),
+    ("WINDOW_PET_OVERLAY", EVENT_WINDOW_PET_OVERLAY),
     ("WINDOW_PANEL_STATE", EVENT_WINDOW_PANEL_STATE),
     ("ORACLE_CHANGED", EVENT_ORACLE_CHANGED),
 ];

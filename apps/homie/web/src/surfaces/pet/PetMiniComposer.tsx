@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { formatBridgeError } from '@/bridge/client';
-import type { ConnectionState } from '@/bridge/generated';
+import type { ConnectionState, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ArrowUpIcon, CloseIcon, FileIcon, PlusIcon, StopIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
@@ -15,6 +15,7 @@ export interface PetMiniComposerProps {
   connection: ConnectionState;
   dnd: boolean;
   streaming: boolean;
+  placement?: PetTrayPlacement;
   draft: string;
   attachments: string[];
   onDraftChange: (value: string) => void;
@@ -37,6 +38,7 @@ export function PetMiniComposer({
   connection,
   dnd,
   streaming,
+  placement = 'below',
   draft,
   attachments,
   onDraftChange,
@@ -126,13 +128,16 @@ export function PetMiniComposer({
     }
   }
 
+  const enterY = placement === 'above' ? 14 : -14;
+  const exitY = placement === 'above' ? 10 : -10;
+
   if (connection === 'unpaired') {
     return (
       <motion.div
         data-no-drag="true"
-        initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: -14 }}
+        initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: enterY }}
         animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
-        exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: -10 }}
+        exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: exitY }}
         transition={SPRING_FLUID}
         className="homie-tactile flex w-[268px] items-center justify-between gap-2 rounded-pill py-1.5 pr-1.5 pl-3.5"
       >
@@ -156,9 +161,9 @@ export function PetMiniComposer({
   return (
     <motion.div
       data-no-drag="true"
-      initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: -14 }}
+      initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: enterY }}
       animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
-      exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: -10 }}
+      exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: exitY }}
       transition={SPRING_FLUID}
       className="w-[276px] space-y-1.5"
     >

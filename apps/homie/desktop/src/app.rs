@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use o_machine_homie_core::contract::{HomieEvent, PetDockSide, PetStageEnvelope, PetStageInput};
+use o_machine_homie_core::contract::{HomieEvent, PetOverlayState};
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
@@ -73,15 +73,21 @@ impl DesktopDragState {
     }
 }
 
-/// Managed Box 1 (`pet`) dynamic tight window envelope and remembered desktop horizontal anchor.
-#[derive(Debug, Clone, Copy)]
-pub struct PetStageState {
-    /// Latest requested bubble/tray occupancy from `PetSurface`.
-    pub input: PetStageInput,
-    /// Currently applied OS window envelope dimensions.
-    pub envelope: PetStageEnvelope,
-    /// Remembered logical desktop center X of Homie's avatar while undocked.
-    pub anchor_x: Option<f64>,
+/// Single-source transient overlay state and satellite hide-generation guards for `pet-tray` & `pet-bubble`.
+#[derive(Debug, Default)]
+pub struct PetOverlayController {
+    /// Authoritative overlay state broadcast identically to `pet`, `pet-tray`, and `pet-bubble`.
+    pub state: PetOverlayState,
+    /// Last seen top bubble ID so incoming replies automatically unfold `pet-bubble`.
+    pub last_top_bubble_id: Option<String>,
+    /// Monotonic generation bumped on every `pet-tray` open/close transition.
+    pub tray_gen: u64,
+    /// Monotonic generation bumped on every `pet-bubble` show/hide transition.
+    pub bubble_gen: u64,
+    /// `true` while `pet-bubble` is logically active and should remain visible.
+    pub bubble_visible: bool,
+    /// `true` while Box 1 (`pet`) is being dragged so satellites stay cleanly hidden.
+    pub dragging_hidden: bool,
 }
 
 /// Managed desktop application state injected into Tauri IPC commands and window event handlers.
@@ -90,7 +96,7 @@ pub struct HomieAppState {
     runtime: HomieRuntime,
     drag_state: Arc<DesktopDragState>,
     panel_open: Arc<AtomicBool>,
-    pet_stage: Arc<Mutex<PetStageState>>,
+    pet_overlay: Arc<Mutex<PetOverlayController>>,
 }
 
 impl HomieAppState {
@@ -103,18 +109,11 @@ impl HomieAppState {
     ) -> Self {
         let layout = HomieLayout::new(homie_dir);
         let runtime = HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir);
-        let initial_input = PetStageInput::default();
-        let initial_envelope =
-            PetStageEnvelope::compute(runtime.avatar_size(), initial_input, PetDockSide::None);
         Self {
             runtime,
             drag_state: Arc::new(DesktopDragState::default()),
             panel_open: Arc::new(AtomicBool::new(false)),
-            pet_stage: Arc::new(Mutex::new(PetStageState {
-                input: initial_input,
-                envelope: initial_envelope,
-                anchor_x: None,
-            })),
+            pet_overlay: Arc::new(Mutex::new(PetOverlayController::default())),
         }
     }
 
@@ -130,50 +129,22 @@ impl HomieAppState {
         &self.drag_state
     }
 
-    /// Returns the full tracked Box 1 (`pet`) dynamic stage state.
-    pub fn pet_stage_state(&self) -> PetStageState {
-        self.pet_stage
+    /// Returns a cloned snapshot of the current single-source [`PetOverlayState`].
+    pub fn pet_overlay_snapshot(&self) -> PetOverlayState {
+        self.pet_overlay
             .lock()
-            .map_or_else(|poisoned| *poisoned.into_inner(), |guard| *guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state
+            .clone()
     }
 
-    /// Returns the currently applied Box 1 (`pet`) tight window envelope.
-    pub fn pet_stage_envelope(&self) -> PetStageEnvelope {
-        self.pet_stage_state().envelope
-    }
-
-    /// Records the latest requested [`PetStageInput`] before dispatching an atomic frame resize.
-    pub fn update_pet_stage_input(&self, input: PetStageInput) {
+    /// Mutates or inspects the managed [`PetOverlayController`] under a single lock.
+    pub fn with_pet_overlay<R>(&self, f: impl FnOnce(&mut PetOverlayController) -> R) -> R {
         let mut guard = self
-            .pet_stage
+            .pet_overlay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.input = input;
-    }
-
-    /// Commits the applied Box 1 (`pet`) envelope and updated undocked horizontal anchor.
-    pub fn commit_pet_stage(
-        &self,
-        input: PetStageInput,
-        envelope: PetStageEnvelope,
-        anchor_x: Option<f64>,
-    ) {
-        let mut guard = self
-            .pet_stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.input = input;
-        guard.envelope = envelope;
-        guard.anchor_x = anchor_x;
-    }
-
-    /// Updates only the remembered undocked horizontal center anchor (e.g. after drag or dock toggle).
-    pub fn set_pet_anchor_x(&self, anchor_x: Option<f64>) {
-        let mut guard = self
-            .pet_stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.anchor_x = anchor_x;
+        f(&mut guard)
     }
 
     /// Updates the tracked Box 2 (`panel`) visibility flag, returning `true` only when the state
@@ -184,14 +155,24 @@ impl HomieAppState {
     }
 
     /// Subscribes to [`HomieRuntime::subscribe`] and spawns the single event-bridge task that
-    /// forwards every [`HomieEvent`] 1:1 to both webview windows, then starts the runtime.
+    /// forwards every [`HomieEvent`] 1:1 to all webview windows (and keeps `pet-bubble` synced
+    /// with live replies/streaming), then starts the runtime.
     pub fn start_background_bridge(&self, app: AppHandle) {
         let mut rx = self.runtime.subscribe();
         let emit_app = app;
         tauri::async_runtime::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(event) => emit_homie_event(&emit_app, &event),
+                    Ok(event) => {
+                        let sync_bubble = matches!(
+                            event,
+                            HomieEvent::AvatarChanged(_) | HomieEvent::ChatChanged(_)
+                        );
+                        emit_homie_event(&emit_app, &event);
+                        if sync_bubble {
+                            crate::windows::sync_pet_bubble_from_runtime(&emit_app);
+                        }
+                    }
                     Err(RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "desktop event forwarder lagged behind runtime");
                     }

@@ -1,19 +1,18 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useRef, useState } from 'react';
-import type { PetBubble as PetBubbleData } from '@/bridge/generated';
+import type { PetBubble as PetBubbleData, PetOverlayAlign } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { CloseIcon, ExpandDetailIcon, ReplyIcon, StopIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { extractBubbleHeadline, PetMarkdown } from '@/surfaces/pet/petMarkdown';
-import type { PetHorizontalAlign } from '@/surfaces/pet/usePetStageEnvelope';
 
 export interface PetBubbleProps {
   bubbles: PetBubbleData[];
   dnd: boolean;
   stageWidthPx: number;
   avatarCenterXPt: number;
-  align: PetHorizontalAlign;
+  align: PetOverlayAlign;
   composerOpen: boolean;
   foldedToBadge: boolean;
   onFoldToBadge: () => void;

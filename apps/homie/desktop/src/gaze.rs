@@ -6,11 +6,11 @@
 
 use std::time::{Duration, Instant};
 
-use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState, PetStageEnvelope};
+use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState, PetTrayMode};
 use tauri::{AppHandle, Manager as _};
 
 use crate::app::HomieAppState;
-use crate::windows::{self, WINDOW_PET};
+use crate::windows::{self, WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAZE_RADIUS_PT: f64 = 480.0;
@@ -78,12 +78,14 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
 
             let app_state = app.state::<HomieAppState>();
             let runtime = app_state.runtime().clone();
-            let envelope = app_state.pet_stage_envelope();
             let avatar_size = runtime.avatar_size();
+            let tray_open = app_state.pet_overlay_snapshot().tray != PetTrayMode::Closed;
             let pet_focused = pet.is_focused().unwrap_or(false);
+            let over_satellite = cursor_in_visible_window(&app, WINDOW_PET_TRAY, cx, cy, 12.0)
+                || cursor_in_visible_window(&app, WINDOW_PET_BUBBLE, cx, cy, 12.0);
             let snapshot = runtime.avatar_snapshot();
 
-            // Local cursor coordinates relative to the `pet` window top-left corner.
+            // Local cursor coordinates relative to the immutable tight `pet` window top-left corner.
             let local_x = cx - pet_x;
             let local_y = cy - pet_y;
 
@@ -94,9 +96,8 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
                 local_y,
                 pet_w,
                 pet_h,
-                envelope,
                 avatar_size,
-                pet_focused,
+                pet_focused || tray_open || over_satellite,
                 now,
                 &mut leave_peek_at,
             );
@@ -105,9 +106,8 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
             let gaze = if snapshot.dnd || now.duration_since(last_move_at) > CURSOR_IDLE_RELAX {
                 AvatarGaze::default()
             } else {
-                let center_x = pet_x + f64::from(envelope.avatar_center_x_pt);
-                let center_y =
-                    pet_y + f64::from(envelope.top_pt) + f64::from(envelope.avatar_slot_pt) * 0.5;
+                let center_x = pet_x + pet_w * 0.5;
+                let center_y = pet_y + pet_h * 0.5;
                 let offset_x = cx - center_x;
                 let offset_y = cy - center_y;
                 let dist = offset_x.hypot(offset_y);
@@ -125,6 +125,24 @@ pub fn spawn_gaze_sampler(app: AppHandle) {
     });
 }
 
+fn cursor_in_visible_window(app: &AppHandle, label: &str, cx: f64, cy: f64, pad: f64) -> bool {
+    let Some(win) = app.get_webview_window(label) else {
+        return false;
+    };
+    if !win.is_visible().unwrap_or(false) {
+        return false;
+    }
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return false;
+    };
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let x = f64::from(pos.x) / scale;
+    let y = f64::from(pos.y) / scale;
+    let w = f64::from(size.width) / scale;
+    let h = f64::from(size.height) / scale;
+    cx >= x - pad && cx <= x + w + pad && cy >= y - pad && cy <= y + h + pad
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_dock_peek(
     current: PetDockState,
@@ -132,9 +150,8 @@ fn evaluate_dock_peek(
     local_y: f64,
     pet_w: f64,
     pet_h: f64,
-    envelope: PetStageEnvelope,
     avatar_size: u16,
-    pet_focused: bool,
+    keep_peeking: bool,
     now: Instant,
     leave_peek_at: &mut Option<Instant>,
 ) -> PetDockState {
@@ -143,15 +160,13 @@ fn evaluate_dock_peek(
         return current;
     }
 
-    if pet_focused && current.peeking {
+    if keep_peeking && current.peeking {
         *leave_peek_at = None;
         return current;
     }
 
-    let avatar_top = f64::from(envelope.top_pt) - 8.0;
-    let avatar_bottom = f64::from(envelope.top_pt + envelope.avatar_slot_pt) + 16.0;
     let trigger_depth = (f64::from(avatar_size) * 0.58).max(PEEK_TRIGGER_MIN_DEPTH_PT);
-    let in_vertical_band = local_y >= avatar_top && local_y <= avatar_bottom;
+    let in_vertical_band = local_y >= -8.0 && local_y <= pet_h + 16.0;
     let in_trigger_zone = match current.side {
         PetDockSide::Left => in_vertical_band && (-12.0..=trigger_depth).contains(&local_x),
         PetDockSide::Right => {

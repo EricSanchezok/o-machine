@@ -26,7 +26,7 @@ pub fn register_wake_shortcut(app: &AppHandle, accelerator: &str) {
     }
     if let Err(err) = manager.on_shortcut(trimmed, |app_handle, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
-            windows::summon_pet_composer(app_handle);
+            windows::toggle_pet_composer(app_handle);
         }
     }) {
         tracing::warn!(
