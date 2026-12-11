@@ -240,23 +240,23 @@ export interface MemoryEntityListResponse {
 
 export const MEMORY_KIND_META: Record<
   MemoryKind,
-  { label: string; dotClass: string; fillClass: string }
+  { label: string; dotClass: string; colorVar: string }
 > = {
-  world: { label: '事实', dotClass: 'bg-chart-4', fillClass: 'fill-chart-4' },
-  experience: { label: '经历', dotClass: 'bg-chart-1', fillClass: 'fill-chart-1' },
-  observation: { label: '洞察', dotClass: 'bg-chart-2', fillClass: 'fill-chart-2' },
+  world: { label: '事实', dotClass: 'bg-chart-4', colorVar: '--chart-4' },
+  experience: { label: '经历', dotClass: 'bg-chart-1', colorVar: '--chart-1' },
+  observation: { label: '洞察', dotClass: 'bg-chart-2', colorVar: '--chart-2' },
 };
 
 export const EDGE_KIND_META: Record<
   EdgeKind,
-  { label: string; strokeClass: string; dashed?: boolean }
+  { label: string; dotClass: string; colorVar: string; dashed?: boolean }
 > = {
-  entity: { label: '同实体', strokeClass: 'stroke-chart-4' },
-  causal: { label: '因果', strokeClass: 'stroke-chart-1' },
-  derived: { label: '衍生', strokeClass: 'stroke-chart-2' },
-  supersedes: { label: '替代', strokeClass: 'stroke-chart-3', dashed: true },
-  semantic: { label: '语义', strokeClass: 'stroke-muted/50' },
-  temporal: { label: '时序', strokeClass: 'stroke-muted/40' },
+  entity: { label: '同实体', dotClass: 'bg-chart-4', colorVar: '--chart-4' },
+  causal: { label: '因果', dotClass: 'bg-chart-1', colorVar: '--chart-1' },
+  derived: { label: '衍生', dotClass: 'bg-chart-2', colorVar: '--chart-2' },
+  supersedes: { label: '替代', dotClass: 'bg-chart-3', colorVar: '--chart-3', dashed: true },
+  semantic: { label: '语义', dotClass: 'bg-muted', colorVar: '--ink-muted' },
+  temporal: { label: '时序', dotClass: 'bg-muted/65', colorVar: '--ink-muted' },
 };
 
 export const ALL_EDGE_KINDS: readonly EdgeKind[] = [
