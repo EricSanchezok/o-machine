@@ -5,7 +5,7 @@
 //! Pure-Rust, zero-GUI domain core for O-Machine's first-party desktop companion (`apps/homie`).
 //!
 //! Owns canonical environment configuration ([`env`]), partitioned local paths ([`layout`]),
-//! typed 8-domain Rust ↔ TypeScript contracts ([`contract`]), durable `0600` credential &
+//! typed 10-domain Rust ↔ TypeScript contracts ([`contract`]), durable `0600` credential &
 //! preference storage ([`store`]), and the full async [`HomieRuntime`] bridging O-Machine's Data,
 //! Control, Signal, Blob, Extension, and optional `oms-ext-workspace` sidecar planes ([`runtime`]).
 

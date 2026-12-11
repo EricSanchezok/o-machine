@@ -2,15 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
+import { formatBytes, formatRelativeTime } from '@/design/format';
 import { CaretDownIcon, CaretRightIcon, DreamIcon, ProfileDocIcon } from '@/design/icons';
 import { Badge, Button, EmptyState, Skeleton } from '@/design/primitives';
 import { ChatMarkdown } from '@/features/chat/ChatMarkdown';
 import { MetricStrip } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
-  formatBytes,
   formatMentalModelTitle,
-  formatRelativeTime,
   type MemoryModelsResponse,
   type MentalModelRecord,
 } from '@/features/extensions/views/memory/types';

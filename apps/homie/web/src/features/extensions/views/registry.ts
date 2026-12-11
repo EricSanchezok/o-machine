@@ -28,6 +28,7 @@ const WorkspaceExtensionView = lazy(
   () => import('@/features/extensions/views/WorkspaceExtensionView'),
 );
 const TodoExtensionView = lazy(() => import('@/features/extensions/views/TodoExtensionView'));
+const McpExtensionView = lazy(() => import('@/features/extensions/views/mcp/McpExtensionView'));
 const MemoryExtensionView = lazy(
   () => import('@/features/extensions/views/memory/MemoryExtensionView'),
 );
@@ -60,7 +61,7 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
     label: 'MCP 工具',
     matchInterface: 'mcp@1',
     icon: McpIcon,
-    component: ExtensionSlotView,
+    component: McpExtensionView,
   },
   {
     slotId: 'memory',

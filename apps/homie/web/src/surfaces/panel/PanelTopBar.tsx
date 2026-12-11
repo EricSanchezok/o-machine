@@ -5,7 +5,7 @@ import { cn } from '@/design/cn';
 import { CommandKeyIcon, SidebarToggleIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives';
 import { resolveExtensionSlotMeta } from '@/features/extensions/views/registry';
-import { MachineSwitcher } from '@/features/machine/MachineSwitcher';
+import { MachineSwitcher } from '@/features/machines/MachineSwitcher';
 import { resolveCoreNavItem } from '@/surfaces/panel/navigation';
 import { isMacDesktopRuntime } from '@/surfaces/panel/PanelSidebar';
 

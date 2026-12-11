@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
+import { formatDateTime } from '@/design/format';
 import { ArrowRightIcon, EntityTagIcon, HistoryClockIcon, TrashIcon } from '@/design/icons';
 import { Badge, Button, Dialog, Skeleton } from '@/design/primitives';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   EDGE_KIND_META,
-  formatDateTime,
   MEMORY_KIND_META,
   type MemoryDetail,
   type MemoryForgetResponse,

@@ -8,6 +8,7 @@
 use o_machine_homie_core::contract::{
     PanelWindowState, PetOverlayState, PetSatelliteKind, PetTrayMode, WindowDragOutcome,
 };
+use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, WebviewWindow};
 
 use crate::{drag, menu, windows};
@@ -114,4 +115,14 @@ pub async fn homie_window_track_drag(app: AppHandle, window: WebviewWindow) -> W
 #[allow(clippy::needless_pass_by_value)]
 pub fn homie_window_stop_drag(app: AppHandle) {
     drag::cancel_active_drag(&app, "js_stop");
+}
+
+/// Opens a validated `http://` or `https://` URL in the user's default OS browser.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_window_open_external_url(
+    app: AppHandle,
+    url: String,
+) -> Result<(), HomieErrorPayload> {
+    windows::open_external_url(&app, &url)
 }

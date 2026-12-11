@@ -557,6 +557,22 @@ name: string,
  */
 payloadJson: string, };
 
+export type OAuthLoopbackStart = { 
+/**
+ * Ephemeral single-use loopback flow identifier.
+ */
+flowId: string, 
+/**
+ * Bound local callback URI (`http://127.0.0.1:<port>/callback`) passed to `*.auth.begin`.
+ */
+redirectUri: string, };
+
+export type OAuthLoopbackCallback = { 
+/**
+ * Full redirected callback URL including query parameters (`code`, `state`, optional `iss`).
+ */
+callbackUrl: string, };
+
 export type LocalWorkspaceStatus = "disabled" | "starting" | "running" | "error";
 
 export type LocalWorkspaceState = { 

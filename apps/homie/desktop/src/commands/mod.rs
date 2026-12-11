@@ -57,6 +57,9 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         extension::homie_extension_config_test,
         extension::homie_extension_control_call,
         extension::homie_extension_signal_emit,
+        extension::homie_extension_oauth_start_loopback,
+        extension::homie_extension_oauth_wait_loopback,
+        extension::homie_extension_oauth_cancel_loopback,
         // Domain 5: workspace
         workspace::homie_workspace_snapshot,
         workspace::homie_workspace_configure,
@@ -83,6 +86,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         window::homie_window_show_pet_menu,
         window::homie_window_track_drag,
         window::homie_window_stop_drag,
+        window::homie_window_open_external_url,
         // Domain 9: telemetry
         telemetry::homie_telemetry_overview,
         // Domain 10: oracle

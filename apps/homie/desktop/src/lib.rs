@@ -10,6 +10,7 @@ pub mod drag;
 pub mod env;
 pub mod gaze;
 pub mod menu;
+pub mod oauth;
 pub mod shortcuts;
 pub mod tray;
 pub mod windows;
@@ -35,7 +36,7 @@ fn init_tracing(log_level: Option<&str>) {
 }
 
 /// Boots the Tauri v2 desktop application with Homie's official plugin suite, native vibrancy,
-/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 8-domain IPC commands.
+/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 10-domain IPC commands.
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
     init_tracing(resolved_env.log_level.as_deref());

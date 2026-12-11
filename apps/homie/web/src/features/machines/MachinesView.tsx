@@ -11,8 +11,8 @@ import {
   machineHost,
   machineSubtitle,
   machineTitle,
-} from '@/features/machine/formatMachine';
-import { MachineConnectForm } from '@/features/machine/MachineConnectForm';
+} from '@/features/machines/formatMachine';
+import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
 
 function shortMachineId(id: string): string {
   if (id.length <= 16) return id;

@@ -15,6 +15,7 @@ import {
   SectionGroup,
   Select,
   Skeleton,
+  StatusDot,
 } from '@/design/primitives';
 import { ModelPicker } from '@/features/models/ModelPicker';
 import {
@@ -28,7 +29,6 @@ import {
 } from '@/features/models/modelState';
 import { ProviderEditorDialog } from '@/features/models/ProviderEditorDialog';
 import { RouteEditorDialog } from '@/features/models/RouteEditorDialog';
-import { StatusDot } from '@/features/models/StatusDot';
 
 interface DeleteTarget {
   kind: 'provider' | 'route';

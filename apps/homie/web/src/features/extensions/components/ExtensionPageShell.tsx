@@ -3,7 +3,7 @@ import type { ExtensionItem } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ConfigIcon, MoreIcon, RefreshIcon } from '@/design/icons';
 import { Dialog, IconButton, Popover, ScrollArea } from '@/design/primitives';
-import { ExtensionConfigForm } from '@/features/extensions/ExtensionConfigForm';
+import { ExtensionConfigForm } from '@/features/extensions/components/ExtensionConfigForm';
 import { resolveExtensionName } from '@/features/extensions/views/registry';
 
 export interface ExtensionPageShellProps {

@@ -11,7 +11,7 @@ import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
 import { ChatView } from '@/features/chat/ChatView';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
-import { MachinesView } from '@/features/machine/MachinesView';
+import { MachinesView } from '@/features/machines/MachinesView';
 import { SettingsView } from '@/features/settings/SettingsView';
 import { AmbientAura } from '@/surfaces/panel/AmbientAura';
 import { PANEL_NAV_ITEMS } from '@/surfaces/panel/navigation';

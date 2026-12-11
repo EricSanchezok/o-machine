@@ -2,15 +2,14 @@ import { useMemo, useState } from 'react';
 import type { OracleAvailableModel, OracleProviderItem, OracleRouteItem } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CheckIcon, PlusIcon, SearchIcon } from '@/design/icons';
-import { Input, Popover } from '@/design/primitives';
-import { type DotTone, formatCompactContext } from '@/features/models/modelState';
-import { StatusDot } from '@/features/models/StatusDot';
+import { Input, Popover, StatusDot, type StatusDotTone } from '@/design/primitives';
+import { formatCompactContext } from '@/features/models/modelState';
 
 export interface ModelPickerProps {
   /** Explicit bound value, or `null` when inheriting `default_model` (`同主脑`). */
   value: string | null;
   /** Semantic indicator dot tone and tooltip for the current slot. */
-  tone: DotTone;
+  tone: StatusDotTone;
   tooltip: string;
   /** Whether this slot supports clearing back to `同主脑` (`bot_model` / `utility_model`). */
   allowInherit?: boolean;

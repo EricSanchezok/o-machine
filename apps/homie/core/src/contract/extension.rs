@@ -192,3 +192,21 @@ pub struct ExtensionSignalEmitInput {
     /// Serialized JSON payload (`"{}"` when empty).
     pub payload_json: String,
 }
+
+/// Result returned when starting a one-shot local `127.0.0.1` loopback OAuth 2.1 callback listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthLoopbackStart {
+    /// Ephemeral single-use loopback flow identifier.
+    pub flow_id: String,
+    /// Bound local callback URI (`http://127.0.0.1:<port>/callback`) passed to `*.auth.begin`.
+    pub redirect_uri: String,
+}
+
+/// Captured browser redirect callback returned by a local `127.0.0.1` loopback OAuth listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthLoopbackCallback {
+    /// Full redirected callback URL including query parameters (`code`, `state`, optional `iss`).
+    pub callback_url: String,
+}

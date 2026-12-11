@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
+import { formatRelativeTime } from '@/design/format';
 import { CloseIcon, HistoryClockIcon, MemoryIcon, SearchIcon, TrashIcon } from '@/design/icons';
 import {
   Badge,
@@ -17,7 +18,6 @@ import { MetricStrip } from '@/features/extensions/components/ExtensionPageShell
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   type BankSummary,
-  formatRelativeTime,
   MEMORY_KIND_META,
   type MemoryForgetResponse,
   type MemoryHit,

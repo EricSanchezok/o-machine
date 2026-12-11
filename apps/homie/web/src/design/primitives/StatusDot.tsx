@@ -1,14 +1,15 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { cn } from '@/design/cn';
-import type { DotTone } from '@/features/models/modelState';
+
+export type StatusDotTone = 'ok' | 'idle' | 'warn' | 'err';
 
 export interface StatusDotProps {
-  tone: DotTone;
+  tone: StatusDotTone;
   tooltip: string;
   className?: string;
 }
 
-const TONE_CLASS: Record<DotTone, string> = {
+const TONE_CLASS: Record<StatusDotTone, string> = {
   ok: 'bg-ok',
   idle: 'border border-muted/60 bg-transparent',
   warn: 'bg-warn',
@@ -16,7 +17,7 @@ const TONE_CLASS: Record<DotTone, string> = {
 };
 
 /**
- * Minimal 6px semantic indicator dot with a hover tooltip (never adds inline text clutter).
+ * Minimal 6px semantic status indicator dot with a hover tooltip (zero inline text clutter).
  */
 export function StatusDot({ tone, tooltip, className }: StatusDotProps) {
   return (

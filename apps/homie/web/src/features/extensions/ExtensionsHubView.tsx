@@ -32,8 +32,8 @@ import {
   SegmentedTabs,
   Switch,
 } from '@/design/primitives';
-import { ExtensionConfigForm } from '@/features/extensions/ExtensionConfigForm';
-import { ExtensionDevConsoleDialog } from '@/features/extensions/ExtensionDevConsoleDialog';
+import { ExtensionConfigForm } from '@/features/extensions/components/ExtensionConfigForm';
+import { ExtensionDevConsoleDialog } from '@/features/extensions/components/ExtensionDevConsoleDialog';
 import {
   isLocalHomieWorkspaceExtension,
   resolveExtensionDescription,

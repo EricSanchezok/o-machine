@@ -14,6 +14,8 @@ use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::oauth::OAuthLoopbackRegistry;
+
 /// Managed generation and window ownership tracker for native 120Hz OS-cursor dragging.
 #[derive(Debug, Default)]
 pub struct DesktopDragState {
@@ -97,6 +99,7 @@ pub struct HomieAppState {
     drag_state: Arc<DesktopDragState>,
     panel_open: Arc<AtomicBool>,
     pet_overlay: Arc<Mutex<PetOverlayController>>,
+    oauth_loopback: Arc<OAuthLoopbackRegistry>,
 }
 
 impl HomieAppState {
@@ -114,6 +117,7 @@ impl HomieAppState {
             drag_state: Arc::new(DesktopDragState::default()),
             panel_open: Arc::new(AtomicBool::new(false)),
             pet_overlay: Arc::new(Mutex::new(PetOverlayController::default())),
+            oauth_loopback: Arc::new(OAuthLoopbackRegistry::default()),
         }
     }
 
@@ -127,6 +131,12 @@ impl HomieAppState {
     #[inline]
     pub const fn drag_state(&self) -> &Arc<DesktopDragState> {
         &self.drag_state
+    }
+
+    /// Borrows the managed ephemeral `127.0.0.1` OAuth loopback callback registry.
+    #[inline]
+    pub const fn oauth_loopback(&self) -> &Arc<OAuthLoopbackRegistry> {
+        &self.oauth_loopback
     }
 
     /// Returns a cloned snapshot of the current single-source [`PetOverlayState`].

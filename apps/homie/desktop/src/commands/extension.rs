@@ -7,7 +7,8 @@
 
 use o_machine_homie_core::contract::{
     ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
-    ExtensionSignalEmitInput, ExtensionToggleInput, ExtensionsSnapshot,
+    ExtensionSignalEmitInput, ExtensionToggleInput, ExtensionsSnapshot, OAuthLoopbackCallback,
+    OAuthLoopbackStart,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -149,4 +150,28 @@ pub async fn homie_extension_signal_emit(
         .extension_signal_emit(&input)
         .await
         .map_err(|err| map_err(&err))
+}
+
+/// Starts an ephemeral local `127.0.0.1` OAuth loopback callback listener.
+#[tauri::command]
+pub async fn homie_extension_oauth_start_loopback(
+    state: State<'_, HomieAppState>,
+) -> Result<OAuthLoopbackStart, HomieErrorPayload> {
+    state.oauth_loopback().start().await
+}
+
+/// Awaits the single browser callback captured by `flow_id`.
+#[tauri::command]
+pub async fn homie_extension_oauth_wait_loopback(
+    state: State<'_, HomieAppState>,
+    flow_id: String,
+) -> Result<OAuthLoopbackCallback, HomieErrorPayload> {
+    state.oauth_loopback().wait(&flow_id).await
+}
+
+/// Cancels an active OAuth loopback listener and releases its ephemeral local port.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn homie_extension_oauth_cancel_loopback(state: State<'_, HomieAppState>, flow_id: String) {
+    state.oauth_loopback().cancel(&flow_id);
 }

@@ -9,10 +9,10 @@
  */
 
 import {
+  ArrowSquareOut as PhosphorArrowSquareOut,
   Check as PhosphorCheck,
   ClockCounterClockwise as PhosphorClockCounterClockwise,
   Command as PhosphorCommand,
-  CrosshairSimple as PhosphorCrosshairSimple,
   DownloadSimple as PhosphorDownloadSimple,
   type Icon as PhosphorIcon,
   type IconProps as PhosphorIconProps,
@@ -46,7 +46,7 @@ export const PairIcon = withStrokeWeight(PhosphorLinkSimple, 'bold');
 export const PulseIcon = withStrokeWeight(PhosphorPulse, 'bold');
 export const ExportIcon = withStrokeWeight(PhosphorDownloadSimple, 'bold');
 export const HistoryClockIcon = withStrokeWeight(PhosphorClockCounterClockwise, 'bold');
-export const FocusResetIcon = withStrokeWeight(PhosphorCrosshairSimple, 'bold');
+export const ExternalLinkIcon = withStrokeWeight(PhosphorArrowSquareOut, 'bold');
 
 /** Soft-solid rounded speech pill (Chat). */
 export function ChatIcon({ className, ...props }: GlyphProps) {
@@ -145,7 +145,6 @@ export {
   File as FileIcon,
   Folder as FolderIcon,
   FolderOpen as FolderOpenIcon,
-  GitBranch as RouteIcon,
   Graph as GraphNetworkIcon,
   HardDrives as ServerIcon,
   IconContext,
@@ -153,6 +152,8 @@ export {
   Keyboard as ShortcutIcon,
   Lightning as UrgentIcon,
   ListChecks as TodoIcon,
+  LockSimple as LockIcon,
+  LockSimpleOpen as LockOpenIcon,
   MagnifyingGlass as SearchIcon,
   Monitor as SystemThemeIcon,
   Moon as DarkThemeIcon,
@@ -174,4 +175,6 @@ export {
   Tag as EntityTagIcon,
   TerminalWindow as RpcIcon,
   Trash as TrashIcon,
+  WarningCircle as WarningIcon,
+  Wrench as ToolIcon,
 } from '@phosphor-icons/react';

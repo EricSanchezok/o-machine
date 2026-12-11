@@ -9,7 +9,7 @@ import { SPRING_FLUID } from '@/design/motion';
 import { IconButton, Input } from '@/design/primitives';
 import { ChatComposer } from '@/features/chat/ChatComposer';
 import { MessageStream } from '@/features/chat/MessageStream';
-import { MachineConnectForm } from '@/features/machine/MachineConnectForm';
+import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
 
 function messagePreviewText(msg: ChatMessage): string {
   return msg.parts

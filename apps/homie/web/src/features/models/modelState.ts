@@ -5,11 +5,9 @@ import type {
   OracleRouteItem,
   OracleSnapshot,
 } from '@/bridge/generated';
-import type { SelectOption } from '@/design/primitives';
+import type { SelectOption, StatusDotTone } from '@/design/primitives';
 
 export type SlotRole = 'default' | 'bot' | 'utility';
-
-export type DotTone = 'ok' | 'idle' | 'warn' | 'err';
 
 export type EffortSelectValue = 'auto' | OracleReasoningEffort;
 
@@ -29,7 +27,7 @@ export const REASONING_EFFORT_OPTIONS: readonly SelectOption<EffortSelectValue>[
 ];
 
 export interface ResolvedSlotState {
-  tone: DotTone;
+  tone: StatusDotTone;
   tooltip: string;
   inherited: boolean;
   effectiveValue: string;
@@ -39,14 +37,14 @@ export interface ResolvedSlotState {
 }
 
 export interface ProviderUsageState {
-  tone: DotTone;
+  tone: StatusDotTone;
   tooltip: string;
   usedBy: SlotRole[];
   usedByRoutes: string[];
 }
 
 export interface RouteUsageState {
-  tone: DotTone;
+  tone: StatusDotTone;
   tooltip: string;
   usedBy: SlotRole[];
   brokenProviders: Set<string>;
@@ -187,7 +185,7 @@ export function resolveSlotReference(
     const anyWarn = statuses.some((s) => s.tone === 'warn');
     const anyErr = statuses.some((s) => s.tone === 'err');
 
-    let tone: DotTone = 'ok';
+    let tone: StatusDotTone = 'ok';
     let tooltip = primaryTarget ? `${primaryTarget.provider}/${primaryTarget.model}` : route.alias;
     if (readyCount === 0 && !anyWarn) {
       tone = 'err';
@@ -220,7 +218,7 @@ export function resolveSlotReference(
     const [providerId, modelId] = qualified;
     const health = providerHealth(providersById.get(providerId), providerId);
     const spec = findModelSpec(models, providerId, modelId);
-    const tone: DotTone = health.tone === 'ok' ? (inherited ? 'idle' : 'ok') : health.tone;
+    const tone: StatusDotTone = health.tone === 'ok' ? (inherited ? 'idle' : 'ok') : health.tone;
     const tooltip =
       health.tone === 'ok'
         ? inherited
@@ -246,7 +244,7 @@ export function resolveSlotReference(
   });
   if (matched) {
     const health = providerHealth(providersById.get(matched.provider), matched.provider);
-    const tone: DotTone = health.tone === 'ok' ? (inherited ? 'idle' : 'ok') : health.tone;
+    const tone: StatusDotTone = health.tone === 'ok' ? (inherited ? 'idle' : 'ok') : health.tone;
     return {
       tone,
       tooltip:
@@ -351,7 +349,7 @@ export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
       }
     }
 
-    let tone: DotTone;
+    let tone: StatusDotTone;
     let tooltip: string;
     if (!route.enabled) {
       tone = 'err';
@@ -379,7 +377,7 @@ export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
     const usedByRoutes = providerUsedByRoutes.get(provider.id) ?? [];
     const health = providerHealth(provider, provider.id);
 
-    let tone: DotTone;
+    let tone: StatusDotTone;
     let tooltip: string;
     if (health.tone === 'err') {
       tone = 'err';

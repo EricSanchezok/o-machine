@@ -11,7 +11,7 @@ import {
   connectionDotClass,
   machineSubtitle,
   machineTitle,
-} from '@/features/machine/formatMachine';
+} from '@/features/machines/formatMachine';
 
 export interface MachineSwitcherProps {
   /** Compact inline pill variant used in the top bar whenever the sidebar is collapsed. */

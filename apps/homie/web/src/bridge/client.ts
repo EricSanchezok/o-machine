@@ -21,6 +21,8 @@ import {
   type HomieEventName,
   type LocalWorkspaceState,
   type MachineSnapshot,
+  type OAuthLoopbackCallback,
+  type OAuthLoopbackStart,
   type OracleCatalogQueryInput,
   type OracleCatalogSnapshot,
   type OracleDefaultsPatchInput,
@@ -334,6 +336,25 @@ export const homieBridge = {
     return invoke<string>(HOMIE_COMMANDS.EXTENSION_SIGNAL_EMIT, { input });
   },
 
+  async startExtensionOAuthLoopback(): Promise<OAuthLoopbackStart> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端运行以启用本地 OAuth 自动回调');
+    }
+    return invoke<OAuthLoopbackStart>(HOMIE_COMMANDS.EXTENSION_OAUTH_START_LOOPBACK);
+  },
+
+  async waitExtensionOAuthLoopback(flowId: string): Promise<OAuthLoopbackCallback> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端运行以等待 OAuth 回调');
+    }
+    return invoke<OAuthLoopbackCallback>(HOMIE_COMMANDS.EXTENSION_OAUTH_WAIT_LOOPBACK, { flowId });
+  },
+
+  async cancelExtensionOAuthLoopback(flowId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.EXTENSION_OAUTH_CANCEL_LOOPBACK, { flowId });
+  },
+
   // Domain 5: workspace
   async getWorkspaceSnapshot(): Promise<LocalWorkspaceState> {
     if (!isTauriRuntime()) return DEFAULT_WORKSPACE;
@@ -348,7 +369,7 @@ export const homieBridge = {
   },
 
   // Domain 6: avatar
-  async getAvatarIntent(): Promise<AvatarIntent> {
+  async getAvatarSnapshot(): Promise<AvatarIntent> {
     if (!isTauriRuntime()) {
       return {
         ...DEFAULT_AVATAR,
@@ -524,6 +545,16 @@ export const homieBridge = {
   async stopWindowDrag(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_STOP_DRAG);
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      if (typeof window !== 'undefined') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_OPEN_EXTERNAL_URL, { url });
   },
 
   // Domain 9: telemetry

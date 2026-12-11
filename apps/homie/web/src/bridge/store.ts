@@ -265,7 +265,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     const [machine, avatar, chat, bots, extensions, workspace, settings, panelState, petOverlay] =
       await Promise.all([
         homieBridge.getMachineSnapshot(),
-        homieBridge.getAvatarIntent(),
+        homieBridge.getAvatarSnapshot(),
         homieBridge.getChatSnapshot(),
         homieBridge.getBotsSnapshot(),
         homieBridge.getExtensionsSnapshot(),
@@ -508,7 +508,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     };
     const settings = await homieBridge.patchSettings(patch);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
-    const avatar = await homieBridge.getAvatarIntent();
+    const avatar = await homieBridge.getAvatarSnapshot();
     set((prev) => ({ settings, avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
   },
 

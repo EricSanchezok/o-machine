@@ -8,14 +8,14 @@ use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarCueKind, AvatarGaze, AvatarIntent, AvatarInteraction,
     AvatarMood, AvatarPhase, BotsSnapshot, ChatSnapshot, ChatToolStatus, DEFAULT_AVATAR_SIZE,
     DesktopWorkArea, DirectConnectInput, ExtensionsSnapshot, LocalWorkspaceState, MAX_AVATAR_SIZE,
-    MIN_AVATAR_SIZE, MachineSnapshot, OracleAvailableModel, OracleDefaultsPatchInput,
-    OracleEffortOverridePatch, OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput,
-    OracleProviderPutInput, OracleReasoningEffort, OracleSnapshot, OracleWireProtocol,
-    PET_BUBBLE_HEIGHT_PT, PET_BUBBLE_WIDTH_PT, PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT,
-    PairMachineInput, PanelWindowState, PetBodyRect, PetDockSide, PetDockState, PetDragFeedback,
-    PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetSatellitePlacement, PetTrayMode,
-    PetTrayPlacement, RenameMachineInput, SendMessageInput, SettingsPatchInput, SettingsSnapshot,
-    TelemetryOverview, ThemeMode, pet_tight_size_pt,
+    MIN_AVATAR_SIZE, MachineSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart,
+    OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
+    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
+    OracleSnapshot, OracleWireProtocol, PET_BUBBLE_HEIGHT_PT, PET_BUBBLE_WIDTH_PT,
+    PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT, PairMachineInput, PanelWindowState, PetBodyRect,
+    PetDockSide, PetDockState, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind,
+    PetSatellitePlacement, PetTrayMode, PetTrayPlacement, RenameMachineInput, SendMessageInput,
+    SettingsPatchInput, SettingsSnapshot, TelemetryOverview, ThemeMode, pet_tight_size_pt,
 };
 use o_machine_homie_core::runtime::{
     ChatState, ForegroundActivity, extract_bubble_preview, summarize_tool_args,
@@ -29,7 +29,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 60);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 64);
     assert_eq!(ALL_IPC_EVENTS.len(), 12);
 
     let mut cmd_names = BTreeSet::new();
@@ -222,6 +222,25 @@ fn default_snapshots_round_trip_json() -> TestResult {
     };
     let decoded_full: OracleSnapshot = serde_json::from_str(&serde_json::to_string(&full_oracle)?)?;
     assert_eq!(decoded_full, full_oracle);
+    Ok(())
+}
+
+#[test]
+fn oauth_loopback_contracts_round_trip_json() -> TestResult {
+    let oauth_start = OAuthLoopbackStart {
+        flow_id: "oauth_1".to_owned(),
+        redirect_uri: "http://127.0.0.1:43123/callback".to_owned(),
+    };
+    let decoded_start: OAuthLoopbackStart =
+        serde_json::from_str(&serde_json::to_string(&oauth_start)?)?;
+    assert_eq!(decoded_start, oauth_start);
+
+    let oauth_cb = OAuthLoopbackCallback {
+        callback_url: "http://127.0.0.1:43123/callback?code=abc&state=xyz".to_owned(),
+    };
+    let decoded_cb: OAuthLoopbackCallback =
+        serde_json::from_str(&serde_json::to_string(&oauth_cb)?)?;
+    assert_eq!(decoded_cb, oauth_cb);
     Ok(())
 }
 

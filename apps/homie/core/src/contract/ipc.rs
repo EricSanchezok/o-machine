@@ -74,6 +74,12 @@ pub const CMD_EXTENSION_CONFIG_TEST: &str = "homie_extension_config_test";
 pub const CMD_EXTENSION_CONTROL_CALL: &str = "homie_extension_control_call";
 /// Emit a custom signal onto the unified Signal Bus (`signal.emit`).
 pub const CMD_EXTENSION_SIGNAL_EMIT: &str = "homie_extension_signal_emit";
+/// Bind an ephemeral local `127.0.0.1` loopback listener for headless extension OAuth 2.1 PKCE.
+pub const CMD_EXTENSION_OAUTH_START_LOOPBACK: &str = "homie_extension_oauth_start_loopback";
+/// Await the single redirected callback URL captured by an active local loopback OAuth listener.
+pub const CMD_EXTENSION_OAUTH_WAIT_LOOPBACK: &str = "homie_extension_oauth_wait_loopback";
+/// Cancel and release an active local loopback OAuth listener immediately.
+pub const CMD_EXTENSION_OAUTH_CANCEL_LOOPBACK: &str = "homie_extension_oauth_cancel_loopback";
 
 // ---------------------------------------------------------------------------
 // Domain 5: workspace (single-track opt-in bundled oms-ext-workspace sidecar)
@@ -134,6 +140,8 @@ pub const CMD_WINDOW_SHOW_PET_MENU: &str = "homie_window_show_pet_menu";
 pub const CMD_WINDOW_TRACK_DRAG: &str = "homie_window_track_drag";
 /// Explicitly stop any active native OS-cursor window drag.
 pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
+/// Open a validated external `http://` or `https://` URL in the user's default OS browser.
+pub const CMD_WINDOW_OPEN_EXTERNAL_URL: &str = "homie_window_open_external_url";
 
 // ---------------------------------------------------------------------------
 // Domain 9: telemetry (live OMS status gauges, usage curves & call ledger)
@@ -224,6 +232,18 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
     ("EXTENSION_CONTROL_CALL", CMD_EXTENSION_CONTROL_CALL),
     ("EXTENSION_SIGNAL_EMIT", CMD_EXTENSION_SIGNAL_EMIT),
+    (
+        "EXTENSION_OAUTH_START_LOOPBACK",
+        CMD_EXTENSION_OAUTH_START_LOOPBACK,
+    ),
+    (
+        "EXTENSION_OAUTH_WAIT_LOOPBACK",
+        CMD_EXTENSION_OAUTH_WAIT_LOOPBACK,
+    ),
+    (
+        "EXTENSION_OAUTH_CANCEL_LOOPBACK",
+        CMD_EXTENSION_OAUTH_CANCEL_LOOPBACK,
+    ),
     ("WORKSPACE_SNAPSHOT", CMD_WORKSPACE_SNAPSHOT),
     ("WORKSPACE_CONFIGURE", CMD_WORKSPACE_CONFIGURE),
     ("AVATAR_SNAPSHOT", CMD_AVATAR_SNAPSHOT),
@@ -252,6 +272,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_SHOW_PET_MENU", CMD_WINDOW_SHOW_PET_MENU),
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
+    ("WINDOW_OPEN_EXTERNAL_URL", CMD_WINDOW_OPEN_EXTERNAL_URL),
     ("TELEMETRY_OVERVIEW", CMD_TELEMETRY_OVERVIEW),
     ("ORACLE_SNAPSHOT", CMD_ORACLE_SNAPSHOT),
     ("ORACLE_PATCH_DEFAULTS", CMD_ORACLE_PATCH_DEFAULTS),

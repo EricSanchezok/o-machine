@@ -8,7 +8,7 @@ import { SidebarToggleIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
-import { MachineSwitcher } from '@/features/machine/MachineSwitcher';
+import { MachineSwitcher } from '@/features/machines/MachineSwitcher';
 import { PANEL_NAV_ITEMS, type PanelNavItem } from '@/surfaces/panel/navigation';
 
 const MAC_TRAFFIC_LIGHT_CLEARANCE_PX = 80;

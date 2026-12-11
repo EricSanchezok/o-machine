@@ -30,6 +30,11 @@ export {
 export { Select, type SelectOption, type SelectProps } from '@/design/primitives/Select';
 export { Skeleton, type SkeletonProps } from '@/design/primitives/Skeleton';
 export { Slider, type SliderProps } from '@/design/primitives/Slider';
+export {
+  StatusDot,
+  type StatusDotProps,
+  type StatusDotTone,
+} from '@/design/primitives/StatusDot';
 export { Switch, type SwitchProps } from '@/design/primitives/Switch';
 export { SegmentedTabs, type SegmentedTabsProps, type TabOption } from '@/design/primitives/Tabs';
 export { HomieToaster } from '@/design/primitives/Toaster';
