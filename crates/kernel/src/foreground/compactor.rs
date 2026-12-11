@@ -123,6 +123,8 @@ impl ForegroundCompactor {
                     min_recent_groups,
                     max_context_tokens,
                     None,
+                    None,
+                    false,
                     &compactor.shutdown,
                 )
                 .await
@@ -139,17 +141,28 @@ impl ForegroundCompactor {
         });
     }
 
-    /// Runs a synchronous emergency compaction (retaining at least 1 recent `User` group) for
-    /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction,
-    /// returning the updated compaction checkpoint alongside the surviving uncompacted events.
+    /// Runs a synchronous emergency compaction folding all committed history up to the active
+    /// trajectory's pinned `through_event_id` for Stage-1 `ContextOverflow` self-healing (safe
+    /// because the live turn resides in memory inside `SpeculativeTrajectory`), returning the
+    /// updated compaction checkpoint alongside any surviving uncompacted events.
     pub(crate) async fn compact_now(
         &self,
         model: &str,
         max_context_tokens: usize,
+        through_event_id: u64,
         cancel: &CancelToken,
     ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
-        self.compact_manual(model, max_context_tokens, 1, None, cancel)
-            .await
+        self.drain().await;
+        self.run_once(
+            model,
+            0,
+            max_context_tokens,
+            None,
+            Some(through_event_id),
+            true,
+            cancel,
+        )
+        .await
     }
 
     /// Runs a synchronous compaction (retaining at least `min_recent_groups` recent `User` groups
@@ -169,6 +182,8 @@ impl ForegroundCompactor {
             min_recent_groups.max(1),
             max_context_tokens,
             instructions,
+            None,
+            false,
             cancel,
         )
         .await
@@ -186,12 +201,15 @@ impl ForegroundCompactor {
         while set.join_next().await.is_some() {}
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_once(
         &self,
         model: &str,
         min_recent_groups: usize,
         max_context_tokens: usize,
         instructions: Option<&str>,
+        through_event_id: Option<u64>,
+        archive_all: bool,
         cancel: &CancelToken,
     ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
         let current = self.load().await?;
@@ -202,12 +220,15 @@ impl ForegroundCompactor {
             self.events.as_ref(),
             Timeline::Foreground,
             prev_cursor,
-            None,
+            through_event_id,
         )
         .await?;
 
-        let Some((cut_event_id, cut_len)) = select_foreground_cut(&events, min_recent_groups)
-        else {
+        let Some((cut_event_id, cut_len)) = (if archive_all {
+            events.last().map(|last| (last.id, events.len()))
+        } else {
+            select_foreground_cut(&events, min_recent_groups)
+        }) else {
             return Ok(None);
         };
 

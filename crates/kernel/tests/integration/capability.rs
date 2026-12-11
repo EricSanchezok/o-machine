@@ -2022,3 +2022,109 @@ async fn invalid_capability_effect_patterns_fail_local_and_remote_registration()
     assert!(matches!(remote_err, KernelError::InvalidArgument(_)));
     Ok(())
 }
+
+#[tokio::test]
+async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> TestResult {
+    use kernel::capability::{ResourceAccess, resolve_scoped_access};
+    use proto::capability::{
+        CapabilityEffect, KERNEL_CAPABILITY_CLOSE, KERNEL_CAPABILITY_PATCH_BOT,
+        KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_READ_SKILL,
+        KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_STOP,
+        KERNEL_CAPABILITY_TALK,
+    };
+
+    let h = TestHarness::new();
+    let mut specs = std::collections::BTreeMap::new();
+    for spec in h.kernel.capabilities().online_capabilities().iter() {
+        specs.insert(spec.name.clone(), spec.clone());
+    }
+
+    let expected = [
+        (
+            KERNEL_CAPABILITY_QUERY_BOTS,
+            CapabilityEffect::read_only(vec!["bot:{bot_id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_READ_BLOB,
+            CapabilityEffect::read_only(vec!["blob:{id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_READ_SKILL,
+            CapabilityEffect::read_only(vec!["skill:{name}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_SEND,
+            CapabilityEffect::deferrable(Vec::new(), vec!["channel:{target}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_TALK,
+            CapabilityEffect::deferrable(Vec::new(), vec!["bot:{to}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_PATCH_BOT,
+            CapabilityEffect::deferrable(
+                vec!["bot:{bot_id}".to_owned()],
+                vec!["bot:{bot_id}".to_owned()],
+            ),
+        ),
+        (
+            KERNEL_CAPABILITY_STOP,
+            CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_CLOSE,
+            CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_SPAWN,
+            CapabilityEffect::immediate(Vec::new(), vec!["bot:*".to_owned()]),
+        ),
+    ];
+
+    for (name, effect) in expected {
+        let spec = specs
+            .get(name)
+            .ok_or_else(|| format!("missing built-in capability '{name}'"))?;
+        assert_eq!(
+            spec.effect, effect,
+            "unexpected CapabilityEffect on built-in '{name}'"
+        );
+    }
+
+    let cases = [
+        (
+            KERNEL_CAPABILITY_QUERY_BOTS,
+            json!({}),
+            vec!["kernel:bot:*"],
+            vec![],
+        ),
+        (
+            KERNEL_CAPABILITY_SEND,
+            json!({"target": "cli:mac"}),
+            vec![],
+            vec!["kernel:channel:cli:mac"],
+        ),
+        (
+            KERNEL_CAPABILITY_PATCH_BOT,
+            json!({"bot_id": "bot_1"}),
+            vec!["kernel:bot:bot_1"],
+            vec!["kernel:bot:bot_1"],
+        ),
+        (
+            KERNEL_CAPABILITY_SPAWN,
+            json!({"name": "w", "role": "r"}),
+            vec![],
+            vec!["kernel:bot:*"],
+        ),
+    ];
+    for (name, args, reads, writes) in cases {
+        assert_eq!(
+            resolve_scoped_access(None, &specs[name].effect, &args),
+            ResourceAccess {
+                reads: reads.into_iter().map(str::to_owned).collect(),
+                writes: writes.into_iter().map(str::to_owned).collect(),
+            }
+        );
+    }
+    Ok(())
+}

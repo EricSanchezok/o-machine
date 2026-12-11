@@ -1528,9 +1528,14 @@ impl BotPool {
 
         match outcome {
             Ok(TurnOutcome::Completed { final_event }) => {
-                let note = self
-                    .build_status_note(bot_id, &final_event, close_cancel, closing)
-                    .await;
+                let final_id = final_event.as_ref().map(|ev| ev.id);
+                let note = match final_event.as_ref() {
+                    Some(ev) => {
+                        self.build_status_note(bot_id, ev, close_cancel, closing)
+                            .await
+                    }
+                    None => None,
+                };
                 let res = self
                     .bots
                     .update_status(
@@ -1552,11 +1557,15 @@ impl BotPool {
                     }
                 }
                 self.publish_bot_stream(&record, turn_id, || StreamFrame::End {
-                    event_id: Some(final_event.id),
+                    event_id: final_id,
                 });
-                self.publish_bot_turn_finished(&record, turn_id, false, Some(final_event.id));
+                self.publish_bot_turn_finished(&record, turn_id, false, final_id);
             }
-            Ok(TurnOutcome::Aborted { partial_event }) => {
+            Ok(aborted @ (TurnOutcome::Aborted { .. } | TurnOutcome::NeedsRebase)) => {
+                let partial_event = match aborted {
+                    TurnOutcome::Aborted { partial_event } => partial_event,
+                    TurnOutcome::NeedsRebase | TurnOutcome::Completed { .. } => None,
+                };
                 let final_id = partial_event.as_ref().map(|ev| ev.id);
                 let note = match partial_event {
                     Some(ev) => {
@@ -1912,17 +1921,28 @@ impl TurnHost for BotTurnHost<'_> {
         }
     }
 
-    fn on_capability_result(&self, call_id: &str, name: &str, parts: &[Part], is_error: bool) {
+    fn on_capability_result(
+        &self,
+        call_id: &str,
+        name: &str,
+        parts: &[Part],
+        is_error: bool,
+        staged: bool,
+    ) {
         self.publish_stream(|| StreamFrame::CapabilityResult {
             call_id: call_id.to_owned(),
             name: name.to_owned(),
             parts: parts.to_vec(),
             is_error,
-            staged: false,
+            staged,
         });
     }
 
-    async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
+    async fn record_step_event(
+        &mut self,
+        kind: EventKind,
+        interrupted: bool,
+    ) -> Result<Option<Event>> {
         let ev = self
             .pool
             .events
@@ -1940,10 +1960,10 @@ impl TurnHost for BotTurnHost<'_> {
                 event: ev.clone(),
                 standalone: false,
             });
-        Ok(ev)
+        Ok(Some(ev))
     }
 
-    async fn commit_envelopes(
+    async fn record_envelopes(
         &mut self,
         ctx: &mut Context,
         envelopes: Vec<Envelope>,

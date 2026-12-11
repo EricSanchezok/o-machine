@@ -19,3 +19,4 @@ mod lease;
 mod media_prune;
 mod oracle;
 mod telemetry;
+mod trajectory;

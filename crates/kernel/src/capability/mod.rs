@@ -10,6 +10,7 @@ mod guard;
 mod lease;
 mod offload;
 mod registry;
+mod staging;
 mod validate;
 
 pub use guard::{Heartbeat, ObservedCall, RunBudget, StuckDetector, StuckVerdict};
@@ -19,8 +20,12 @@ pub use registry::{
     Caller, Capability, CapabilityGroupMeta, CapabilityRegistry, GroupClaim, GroupInstructions,
     InvokeContext,
 };
+pub use staging::{
+    ExecutionMode, ResourceAccess, StagedAction, StagedActionBuffer, format_staged_receipt,
+    resolve_scoped_access,
+};
 
-pub(crate) use executor::{BatchDeps, execute_batch};
+pub(crate) use executor::{BatchDeps, BatchOutcome, execute_batch, execute_staged_action};
 pub(crate) use guard::BudgetTracker;
 pub(crate) use offload::ReadBlobCapability;
 pub(crate) use registry::RemoteCapabilityGroup;

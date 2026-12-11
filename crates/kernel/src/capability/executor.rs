@@ -23,6 +23,9 @@ use crate::capability::offload::offload_oversized_parts;
 use crate::capability::registry::{
     Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
 };
+use crate::capability::staging::{
+    ExecutionMode, ResourceAccess, StagedAction, format_staged_receipt, resolve_scoped_access,
+};
 use crate::capability::validate::{
     format_cancelled, format_detached, format_hook_denied, format_hook_failed, format_kernel_error,
     format_panic, format_parse_error, format_resolve_rejection, format_schema_errors,
@@ -42,9 +45,12 @@ struct CallOutcome {
     parts: Vec<Part>,
     is_error: bool,
     was_cancelled: bool,
+    staged: bool,
+    access: ResourceAccess,
+    staged_action: Option<StagedAction>,
 }
 
-/// Shared execution dependencies passed to [`execute_batch`].
+/// Shared execution dependencies passed to [`execute_batch`] and [`execute_staged_action`].
 #[derive(Clone, Copy)]
 pub(crate) struct BatchDeps<'a> {
     pub(crate) registry: &'a Arc<CapabilityRegistry>,
@@ -59,15 +65,37 @@ pub(crate) struct BatchDeps<'a> {
     pub(crate) max_inline_bytes: usize,
 }
 
-/// Converged result of executing a batch of [`CapabilityCall`]s in deterministic `0..calls.len()` order.
+/// Converged outcome for a single capability call inside a step batch.
 #[derive(Debug)]
-pub(crate) struct BatchOutcome {
-    /// `(EventKind::CapabilityResult, interrupted)` pairs aligned 1:1 with input `calls`.
-    pub(crate) results: Vec<(EventKind, bool)>,
+pub(crate) struct BatchCallOutcome {
+    /// Paired `EventKind::CapabilityResult` payload (`call_id` matches the originating call).
+    pub(crate) result: EventKind,
+    /// `true` when the call was interrupted by step cancellation.
+    pub(crate) interrupted: bool,
+    /// `true` when the call was deferred into `StagedActionBuffer` under `ExecutionMode::Speculative`.
+    pub(crate) staged: bool,
+    /// Scoped resource access (`R^res`, `W^res`) resolved for this call.
+    pub(crate) access: ResourceAccess,
+    /// Deferred action payload populated iff `staged == true`.
+    pub(crate) staged_action: Option<StagedAction>,
 }
 
-/// Executes all `calls` concurrently while guaranteeing every `call_id` receives a paired
-/// `EventKind::CapabilityResult` in `0..calls.len()` order (zero orphan `tool_use` blocks).
+/// Converged result of executing a batch of [`CapabilityCall`]s in deterministic `0..calls.len()` order.
+#[derive(Debug)]
+pub(crate) enum BatchOutcome {
+    /// Every call in the batch completed or was speculatively staged.
+    Completed(Vec<BatchCallOutcome>),
+    /// Under [`ExecutionMode::Speculative`], at least one valid call declared
+    /// `CapabilityEffect::Immediate`. Zero calls were executed or staged so the host can acquire
+    /// the execution lease and re-run the batch directly.
+    ImmediateBarrier {
+        /// Encoded tool names of the `Immediate` calls that triggered the barrier.
+        immediate_names: Vec<String>,
+    },
+}
+
+/// Executes all `calls` concurrently under `mode` while guaranteeing every `call_id` receives a
+/// paired `EventKind::CapabilityResult` in `0..calls.len()` order (zero orphan `tool_use` blocks).
 // Source: Anthropic Messages Tool-Use Pairing Invariant — https://docs.anthropic.com/en/docs/build-with-claude/tool-use
 // Derived: every persisted `tool_use` (`CapabilityCall`) must be followed by a matching `tool_result`
 // (`CapabilityResult`), even when cancelled or errored mid-batch, to prevent permanent HTTP 400 rejection.
@@ -75,13 +103,36 @@ pub(crate) async fn execute_batch(
     deps: BatchDeps<'_>,
     calls: &[CapabilityCall],
     caller: &Caller,
+    mode: ExecutionMode,
     cancel: &CancelToken,
 ) -> BatchOutcome {
     if cancel.is_cancelled() {
-        return cancelled_batch(calls);
+        return BatchOutcome::Completed(cancelled_batch(calls));
+    }
+
+    let prevalidated: Vec<std::result::Result<ResolvedCapability, String>> = calls
+        .iter()
+        .map(|call| prevalidate_call(deps.registry, call, caller, deps.bot_policy))
+        .collect();
+
+    if matches!(mode, ExecutionMode::Speculative { .. }) {
+        let immediate_names: Vec<String> = calls
+            .iter()
+            .zip(prevalidated.iter())
+            .filter_map(|(call, res)| match res {
+                Ok(resolved) if resolved.capability.spec().effect.is_immediate() => {
+                    Some(call.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !immediate_names.is_empty() {
+            return BatchOutcome::ImmediateBarrier { immediate_names };
+        }
     }
 
     let mut outcomes: Vec<Option<CallOutcome>> = vec![None; calls.len()];
+    let mut fallback_access: Vec<ResourceAccess> = vec![ResourceAccess::default(); calls.len()];
     let mut task_indices: HashMap<tokio::task::Id, usize> = HashMap::with_capacity(calls.len());
     let mut set = JoinSet::new();
     let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
@@ -89,8 +140,8 @@ pub(crate) async fn execute_batch(
         .bot_labels
         .map_or_else(|| Arc::clone(empty_bot_labels()), Arc::clone);
 
-    for (idx, call) in calls.iter().enumerate() {
-        let resolved = match prevalidate_call(deps.registry, call, caller, deps.bot_policy) {
+    for (idx, (call, pre)) in calls.iter().zip(prevalidated).enumerate() {
+        let resolved = match pre {
             Ok(resolved) => resolved,
             Err(diagnostic) => {
                 outcomes[idx] = Some(failed_outcome(deps.metrics, diagnostic));
@@ -98,79 +149,234 @@ pub(crate) async fn execute_batch(
             }
         };
 
-        let registry = Arc::clone(deps.registry);
-        let hooks = Arc::clone(deps.hooks);
-        let telemetry = Arc::clone(deps.telemetry);
-        let clock = Arc::clone(deps.clock);
-        let metrics = Arc::clone(deps.metrics);
-        let idle_timeout = deps.idle_timeout;
-        let max_inline_bytes = deps.max_inline_bytes;
-        let call_id = call.call_id.clone();
-        let call_name = call.name.clone();
-        let args = call.args.clone();
-        let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
-            .with_bot_policy(shared_policy.clone())
-            .with_bot_labels(Arc::clone(&shared_labels));
+        let pre_access = resolve_scoped_access(
+            resolved.scope.as_ref(),
+            &resolved.capability.spec().effect,
+            &call.args,
+        );
+        if let ExecutionMode::Speculative { turn_id } = mode
+            && resolved.capability.spec().effect.is_deferrable()
+        {
+            let staged_action = StagedAction::new(
+                turn_id,
+                call.call_id.clone(),
+                call.name.clone(),
+                call.args.clone(),
+                pre_access.clone(),
+            );
+            outcomes[idx] = Some(CallOutcome {
+                parts: vec![Part::text(format_staged_receipt(&call.name))],
+                is_error: false,
+                was_cancelled: false,
+                staged: true,
+                access: pre_access,
+                staged_action: Some(staged_action),
+            });
+            continue;
+        }
 
-        let abort_handle = set.spawn(async move {
-            let outcome = execute_call(
-                CallDeps {
-                    registry: &registry,
-                    hooks: &hooks,
-                    telemetry: &telemetry,
-                    clock: &clock,
-                    metrics: &metrics,
-                    idle_timeout,
-                    max_inline_bytes,
-                },
-                &call_id,
-                &call_name,
-                resolved,
-                args,
-                invoke_ctx,
-            )
-            .await;
-            (idx, outcome)
-        });
+        fallback_access[idx] = pre_access;
+        let abort_handle = spawn_batch_call(
+            &mut set,
+            deps,
+            idx,
+            call,
+            resolved,
+            caller,
+            shared_policy.as_ref(),
+            &shared_labels,
+            cancel,
+        );
         task_indices.insert(abort_handle.id(), idx);
     }
 
+    collect_batch_tasks(
+        deps,
+        calls,
+        &mut set,
+        &task_indices,
+        &mut outcomes,
+        &fallback_access,
+    )
+    .await;
+    BatchOutcome::Completed(assemble_batch_outcomes(
+        calls,
+        outcomes,
+        cancel.is_cancelled(),
+    ))
+}
+
+/// Executes one previously staged `Deferrable` [`StagedAction`] directly through the full
+/// `prevalidate_call` → `BeforeCapability` → lease → `invoke` → `AfterCapability` pipeline.
+pub(crate) async fn execute_staged_action(
+    deps: BatchDeps<'_>,
+    action: &StagedAction,
+    caller: &Caller,
+    cancel: &CancelToken,
+) -> BatchCallOutcome {
+    if cancel.is_cancelled() {
+        return BatchCallOutcome {
+            result: EventKind::CapabilityResult {
+                call_id: action.call_id.clone(),
+                parts: vec![Part::text(format_cancelled(&action.name))],
+                is_error: true,
+            },
+            interrupted: true,
+            staged: false,
+            access: action.access.clone(),
+            staged_action: None,
+        };
+    }
+
+    let call = CapabilityCall::new(
+        action.call_id.clone(),
+        action.name.clone(),
+        action.args.clone(),
+    );
+    let outcome = match prevalidate_call(deps.registry, &call, caller, deps.bot_policy) {
+        Ok(resolved) => {
+            let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
+            let shared_labels = deps
+                .bot_labels
+                .map_or_else(|| Arc::clone(empty_bot_labels()), Arc::clone);
+            let invoke_ctx =
+                InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+                    .with_bot_policy(shared_policy)
+                    .with_bot_labels(shared_labels);
+            execute_call(
+                CallDeps {
+                    registry: deps.registry,
+                    hooks: deps.hooks,
+                    telemetry: deps.telemetry,
+                    clock: deps.clock,
+                    metrics: deps.metrics,
+                    idle_timeout: deps.idle_timeout,
+                    max_inline_bytes: deps.max_inline_bytes,
+                },
+                &action.call_id,
+                &action.name,
+                resolved,
+                action.args.clone(),
+                invoke_ctx,
+            )
+            .await
+        }
+        Err(diagnostic) => failed_outcome(deps.metrics, diagnostic),
+    };
+
+    let interrupted = outcome.was_cancelled && cancel.is_cancelled();
+    BatchCallOutcome {
+        result: EventKind::CapabilityResult {
+            call_id: action.call_id.clone(),
+            parts: outcome.parts,
+            is_error: outcome.is_error,
+        },
+        interrupted,
+        staged: false,
+        access: outcome.access,
+        staged_action: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_batch_call(
+    set: &mut JoinSet<(usize, CallOutcome)>,
+    deps: BatchDeps<'_>,
+    idx: usize,
+    call: &CapabilityCall,
+    resolved: ResolvedCapability,
+    caller: &Caller,
+    shared_policy: Option<&Arc<BotPolicy>>,
+    shared_labels: &Arc<BTreeMap<String, String>>,
+    cancel: &CancelToken,
+) -> tokio::task::AbortHandle {
+    let registry = Arc::clone(deps.registry);
+    let hooks = Arc::clone(deps.hooks);
+    let telemetry = Arc::clone(deps.telemetry);
+    let clock = Arc::clone(deps.clock);
+    let metrics = Arc::clone(deps.metrics);
+    let idle_timeout = deps.idle_timeout;
+    let max_inline_bytes = deps.max_inline_bytes;
+    let call_id = call.call_id.clone();
+    let call_name = call.name.clone();
+    let args = call.args.clone();
+    let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+        .with_bot_policy(shared_policy.cloned())
+        .with_bot_labels(Arc::clone(shared_labels));
+
+    set.spawn(async move {
+        let outcome = execute_call(
+            CallDeps {
+                registry: &registry,
+                hooks: &hooks,
+                telemetry: &telemetry,
+                clock: &clock,
+                metrics: &metrics,
+                idle_timeout,
+                max_inline_bytes,
+            },
+            &call_id,
+            &call_name,
+            resolved,
+            args,
+            invoke_ctx,
+        )
+        .await;
+        (idx, outcome)
+    })
+}
+
+async fn collect_batch_tasks(
+    deps: BatchDeps<'_>,
+    calls: &[CapabilityCall],
+    set: &mut JoinSet<(usize, CallOutcome)>,
+    task_indices: &HashMap<tokio::task::Id, usize>,
+    outcomes: &mut [Option<CallOutcome>],
+    fallback_access: &[ResourceAccess],
+) {
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((idx, outcome)) => outcomes[idx] = Some(outcome),
             Err(join_err) => {
                 if let Some(&idx) = task_indices.get(&join_err.id()) {
                     let call_name = &calls[idx].name;
-                    let fallback = if join_err.is_panic() {
+                    let mut fallback = if join_err.is_panic() {
                         failed_outcome(deps.metrics, format_panic(call_name))
                     } else {
                         cancelled_outcome(call_name)
                     };
+                    fallback.access = fallback_access[idx].clone();
                     outcomes[idx] = Some(fallback);
                 }
             }
         }
     }
+}
 
-    let step_cancelled = cancel.is_cancelled();
+fn assemble_batch_outcomes(
+    calls: &[CapabilityCall],
+    mut outcomes: Vec<Option<CallOutcome>>,
+    step_cancelled: bool,
+) -> Vec<BatchCallOutcome> {
     let mut results = Vec::with_capacity(calls.len());
-
     for (idx, call) in calls.iter().enumerate() {
         let single = outcomes[idx]
             .take()
             .unwrap_or_else(|| cancelled_outcome(&call.name));
         let interrupted = single.was_cancelled && step_cancelled;
-        results.push((
-            EventKind::CapabilityResult {
+        results.push(BatchCallOutcome {
+            result: EventKind::CapabilityResult {
                 call_id: call.call_id.clone(),
                 parts: single.parts,
                 is_error: single.is_error,
             },
             interrupted,
-        ));
+            staged: single.staged,
+            access: single.access,
+            staged_action: single.staged_action,
+        });
     }
-
-    BatchOutcome { results }
+    results
 }
 
 /// Runs the single pre-execution choke point: caller resolution (exposure + `BotPolicy`),
@@ -262,6 +468,11 @@ async fn execute_call(
         BeforeCapabilityOutcome::Cancelled => return cancelled_outcome(encoded_name),
     };
 
+    let effective_access = resolve_scoped_access(
+        resolved.scope.as_ref(),
+        &resolved.capability.spec().effect,
+        &effective_args,
+    );
     let lock_keys = resolved.capability.locks(&effective_args);
     let lease_guard = match deps
         .registry
@@ -283,7 +494,7 @@ async fn execute_call(
     let policy = resolved.capability.spec().interrupt_policy;
     let blobs = Arc::clone(&ctx.blobs);
     let caller_cancel = ctx.cancel.clone();
-    await_capability_execution(
+    let mut outcome = await_capability_execution(
         &deps,
         actor,
         call_id,
@@ -296,7 +507,9 @@ async fn execute_call(
         caller_cancel,
         ctx,
     )
-    .await
+    .await;
+    outcome.access = effective_access;
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,6 +670,9 @@ async fn finalize_call_outcome(
         parts: bounded,
         is_error,
         was_cancelled: false,
+        staged: false,
+        access: ResourceAccess::default(),
+        staged_action: None,
     }
 }
 
@@ -473,21 +689,21 @@ fn record_timeout_outcome(deps: &CallDeps<'_>, encoded_name: &str) -> CallOutcom
     failed_outcome(deps.metrics, format_timeout_error(encoded_name, timeout_ms))
 }
 
-fn cancelled_batch(calls: &[CapabilityCall]) -> BatchOutcome {
-    let results = calls
+fn cancelled_batch(calls: &[CapabilityCall]) -> Vec<BatchCallOutcome> {
+    calls
         .iter()
-        .map(|call| {
-            (
-                EventKind::CapabilityResult {
-                    call_id: call.call_id.clone(),
-                    parts: vec![Part::text(format_cancelled(&call.name))],
-                    is_error: true,
-                },
-                true,
-            )
+        .map(|call| BatchCallOutcome {
+            result: EventKind::CapabilityResult {
+                call_id: call.call_id.clone(),
+                parts: vec![Part::text(format_cancelled(&call.name))],
+                is_error: true,
+            },
+            interrupted: true,
+            staged: false,
+            access: ResourceAccess::default(),
+            staged_action: None,
         })
-        .collect();
-    BatchOutcome { results }
+        .collect()
 }
 
 fn detached_outcome(encoded_name: &str) -> CallOutcome {
@@ -495,6 +711,9 @@ fn detached_outcome(encoded_name: &str) -> CallOutcome {
         parts: vec![Part::text(format_detached(encoded_name))],
         is_error: true,
         was_cancelled: true,
+        staged: false,
+        access: ResourceAccess::default(),
+        staged_action: None,
     }
 }
 
@@ -503,6 +722,9 @@ fn cancelled_outcome(encoded_name: &str) -> CallOutcome {
         parts: vec![Part::text(format_cancelled(encoded_name))],
         is_error: true,
         was_cancelled: true,
+        staged: false,
+        access: ResourceAccess::default(),
+        staged_action: None,
     }
 }
 
@@ -512,5 +734,8 @@ fn failed_outcome(metrics: &RuntimeMetrics, message: String) -> CallOutcome {
         parts: vec![Part::text(message)],
         is_error: true,
         was_cancelled: false,
+        staged: false,
+        access: ResourceAccess::default(),
+        staged_action: None,
     }
 }

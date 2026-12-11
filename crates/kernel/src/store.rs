@@ -238,7 +238,7 @@ pub fn summarize_passive_foreground_event(event: &Event) -> ForegroundCommitFoot
     }
 }
 
-fn flatten_parts_preview(parts: &[Part]) -> String {
+pub(crate) fn flatten_parts_preview(parts: &[Part]) -> String {
     let mut out = String::new();
     for part in parts {
         match part {

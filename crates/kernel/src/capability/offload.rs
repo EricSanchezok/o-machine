@@ -49,7 +49,7 @@ impl ReadBlobCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::read_only(vec!["blob:{id}".to_owned()]),
             },
             max_slice_bytes,
         }

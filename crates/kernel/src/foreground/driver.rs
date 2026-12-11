@@ -17,25 +17,29 @@ use proto::signal::Signal;
 
 use crate::bot::BotPool;
 use crate::cancel::CancelToken;
-use crate::capability::{Caller, CapabilityRegistry, RunBudget};
+use crate::capability::{
+    BatchDeps, Caller, CapabilityRegistry, ExecutionMode, ResourceAccess, RunBudget, StagedAction,
+    execute_staged_action,
+};
 use crate::clock::Clock;
-use crate::error::{KernelError, Result};
+use crate::error::{KernelError, Result, StoreErrorKind};
 use crate::foreground::compactor::ForegroundCompactor;
 use crate::foreground::context::{
     ForegroundContextBuild, ForegroundItemsProjection, build_foreground_context,
     capture_foreground_snapshot, project_foreground_items,
 };
+use crate::foreground::trajectory::SpeculativeTrajectory;
 use crate::hook::HookRegistry;
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
-    Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    TurnSurface, run_turn,
+    BarrierDecision, Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost,
+    TurnOutcome, TurnSurface, run_turn,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{
-    BlobStore, EventStore, NewEvent, StateStore, channel_input_idempotency_key,
-    pending_channel_key, pin_event_blobs,
+    BlobStore, EventStore, ForegroundCommitOutcome, StateStore, pending_channel_key,
+    pin_event_blobs,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use serde_json::json;
@@ -196,21 +200,22 @@ impl ForegroundDriver {
         };
         match turn_result {
             Ok((TurnOutcome::Completed { final_event }, last_used_tokens, max_context_tokens)) => {
+                let final_event_id = final_event.as_ref().map(|e| e.id);
                 self.data_plane.broadcast_stream(
                     turn_id,
                     &StreamFrame::End {
-                        event_id: Some(final_event.id),
+                        event_id: final_event_id,
                     },
                 );
                 self.signals.publish(Signal::TurnFinished {
                     actor: Actor::Foreground,
                     turn_id,
                     aborted: false,
-                    final_event_id: Some(final_event.id),
+                    final_event_id,
                 });
                 self.compactor
                     .maybe_spawn(last_used_tokens, max_context_tokens);
-                Ok(Some(final_event))
+                Ok(final_event)
             }
             Ok((TurnOutcome::Aborted { partial_event }, _, _)) => {
                 let final_event_id = partial_event.as_ref().map(|e| e.id);
@@ -228,7 +233,7 @@ impl ForegroundDriver {
                 });
                 Ok(partial_event)
             }
-            Err(KernelError::Cancelled) => {
+            Ok((TurnOutcome::NeedsRebase, _, _)) | Err(KernelError::Cancelled) => {
                 self.data_plane
                     .broadcast_stream(turn_id, &StreamFrame::End { event_id: None });
                 self.signals.publish(Signal::TurnFinished {
@@ -266,23 +271,9 @@ impl ForegroundDriver {
             .oracle
             .model(&cfg.default_model)
             .unwrap_or_else(|| ModelSpec::fallback(&cfg.default_model));
-
-        let mut host = ForegroundTurnHost {
-            driver: self,
-            cfg: Arc::clone(cfg),
-            actor_id: "foreground".to_owned(),
-            turn_id,
-            max_context_tokens: model_spec.max_context_tokens,
-            last_used_tokens: 0,
-            media_pruned_through_id: 0,
-            turn_start_id: u64::MAX,
-            turn_user_events: Vec::new(),
-        };
-
-        let initial_events = host.persist_envelopes(initial_envelopes).await?;
-        host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
-        host.turn_user_events = initial_events;
         let snapshot = capture_foreground_snapshot(self.events.as_ref(), &self.compactor).await?;
+        let trajectory = SpeculativeTrajectory::new(turn_id, snapshot, true, initial_envelopes);
+
         let surface = TurnSurface::for_foreground(
             &self.capabilities,
             &self.skills,
@@ -292,16 +283,17 @@ impl ForegroundDriver {
         let active_sources = self.data_plane.active_sources();
         let bots_roster = self.bots.roster_snapshot();
         let media_cache_ttl_ms = i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX);
+        let pending_items = trajectory.context_items();
 
         let (mut ctx, next_media_watermark) = build_foreground_context(ForegroundContextBuild {
             model: &model_spec,
             surface: &surface,
-            snapshot: &snapshot,
+            snapshot: trajectory.snapshot(),
             media_pruned_through_id: self.media_pruned_through_id.load(Ordering::Acquire),
             media_cache_ttl_ms,
             media_keep_recent_turns: cfg.media_keep_recent_turns,
-            turn_start_id: host.turn_start_id,
-            initial_events: &host.turn_user_events,
+            trigger_parts: trajectory.trigger_parts(),
+            pending_items: &pending_items,
             hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             active_sources: &active_sources,
@@ -315,7 +307,17 @@ impl ForegroundDriver {
         .await?;
         self.media_pruned_through_id
             .fetch_max(next_media_watermark, Ordering::AcqRel);
-        host.media_pruned_through_id = next_media_watermark;
+
+        let mut host = ForegroundTurnHost {
+            driver: self,
+            cfg: Arc::clone(cfg),
+            actor_id: "foreground".to_owned(),
+            turn_id,
+            max_context_tokens: model_spec.max_context_tokens,
+            last_used_tokens: 0,
+            media_pruned_through_id: next_media_watermark,
+            trajectory,
+        };
 
         let deps = TurnDeps {
             model: &cfg.default_model,
@@ -337,12 +339,156 @@ impl ForegroundDriver {
             metrics: &self.metrics,
         };
 
-        let outcome = run_turn(&deps, &mut host, &self.inbox, &mut ctx, turn_abort).await?;
-        Ok((
-            outcome,
-            host.last_used_tokens,
+        let turn_outcome = run_turn(&deps, &mut host, &self.inbox, &mut ctx, turn_abort).await;
+        self.finalize_turn_outcome(
+            turn_id,
+            turn_outcome,
+            &mut host,
+            cfg,
             model_spec.max_context_tokens,
-        ))
+            turn_abort,
+        )
+        .await
+    }
+
+    async fn finalize_turn_outcome(
+        &self,
+        turn_id: u64,
+        turn_outcome: Result<TurnOutcome>,
+        host: &mut ForegroundTurnHost<'_>,
+        cfg: &LiveConfigSnapshot,
+        max_context_tokens: usize,
+        turn_abort: &CancelToken,
+    ) -> Result<(TurnOutcome, u64, usize)> {
+        match turn_outcome {
+            Ok(TurnOutcome::Completed { .. }) => {
+                self.flush_staged_actions(host, cfg, turn_abort).await;
+                let committed = self.commit_trajectory(turn_id, &host.trajectory).await?;
+                Ok((
+                    TurnOutcome::Completed {
+                        final_event: committed.last().cloned(),
+                    },
+                    host.last_used_tokens,
+                    max_context_tokens,
+                ))
+            }
+            Ok(TurnOutcome::Aborted { .. }) => {
+                host.trajectory.discard_staged_actions();
+                let committed = self.commit_trajectory(turn_id, &host.trajectory).await?;
+                let partial_event = committed
+                    .into_iter()
+                    .rev()
+                    .find(|ev| !matches!(ev.kind, EventKind::User { .. }));
+                Ok((
+                    TurnOutcome::Aborted { partial_event },
+                    host.last_used_tokens,
+                    max_context_tokens,
+                ))
+            }
+            Ok(TurnOutcome::NeedsRebase) => Ok((
+                TurnOutcome::NeedsRebase,
+                host.last_used_tokens,
+                max_context_tokens,
+            )),
+            Err(err) => {
+                host.trajectory.discard_staged_actions();
+                if !matches!(err, KernelError::Store { .. }) {
+                    self.clear_pending_channels(&host.trajectory.channel_event_ids())
+                        .await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn flush_staged_actions(
+        &self,
+        host: &mut ForegroundTurnHost<'_>,
+        cfg: &LiveConfigSnapshot,
+        cancel: &CancelToken,
+    ) {
+        let actions = host.trajectory.take_staged_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let batch_deps = BatchDeps {
+            registry: &self.capabilities,
+            hooks: &self.hooks,
+            blobs: &self.blobs,
+            telemetry: &self.telemetry,
+            clock: &self.clock,
+            metrics: &self.metrics,
+            bot_policy: None,
+            bot_labels: None,
+            idle_timeout: cfg.capability_idle_timeout,
+            max_inline_bytes: cfg.max_inline_result_bytes,
+        };
+        for action in actions {
+            let outcome =
+                execute_staged_action(batch_deps, &action, &Caller::Foreground, cancel).await;
+            host.trajectory.record_access(&outcome.access);
+            if let EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } = outcome.result
+            {
+                host.on_capability_result(&call_id, &action.name, &parts, is_error, false);
+                host.trajectory
+                    .record_flushed_result(&call_id, parts, is_error);
+            }
+        }
+    }
+
+    async fn commit_trajectory(
+        &self,
+        turn_id: u64,
+        trajectory: &SpeculativeTrajectory,
+    ) -> Result<Vec<Event>> {
+        let batch = trajectory.normalize_for_commit();
+        if batch.events.is_empty() {
+            self.clear_pending_channels(&batch.channel_event_ids).await;
+            return Ok(Vec::new());
+        }
+        for ev in &batch.events {
+            pin_event_blobs(self.blobs.as_ref(), &ev.kind).await?;
+        }
+        let expected_version = trajectory.snapshot().version;
+        match self
+            .events
+            .commit_foreground(
+                expected_version,
+                Some(turn_id),
+                batch.events,
+                batch.footprint,
+            )
+            .await?
+        {
+            ForegroundCommitOutcome::Committed { events, .. } => {
+                self.clear_pending_channels(&batch.channel_event_ids).await;
+                for ev in &events {
+                    self.signals.publish_fact_with(|| Signal::EventAppended {
+                        event: ev.clone(),
+                        standalone: false,
+                    });
+                }
+                Ok(events)
+            }
+            ForegroundCommitOutcome::VersionConflict { current_version } => {
+                Err(KernelError::store(
+                    StoreErrorKind::Conflict,
+                    format!(
+                        "foreground commit version conflict: expected {expected_version}, current {current_version}"
+                    ),
+                ))
+            }
+        }
+    }
+
+    async fn clear_pending_channels(&self, channel_event_ids: &[u64]) {
+        for &ch_id in channel_event_ids {
+            let _ = self.state.delete(&pending_channel_key(ch_id)).await;
+        }
     }
 
     pub(crate) async fn drain_compactor(&self) {
@@ -358,39 +504,7 @@ struct ForegroundTurnHost<'a> {
     max_context_tokens: usize,
     last_used_tokens: u64,
     media_pruned_through_id: u64,
-    turn_start_id: u64,
-    turn_user_events: Vec<Event>,
-}
-
-impl ForegroundTurnHost<'_> {
-    async fn persist_envelopes(&self, envelopes: Vec<Envelope>) -> Result<Vec<Event>> {
-        let mut committed = Vec::with_capacity(envelopes.len());
-        for env in envelopes {
-            let kind = EventKind::User { parts: env.parts };
-            pin_event_blobs(self.driver.blobs.as_ref(), &kind).await?;
-            let ev = self
-                .driver
-                .events
-                .append(
-                    NewEvent::foreground(env.source, kind, false).with_idempotency_key(
-                        env.channel_event_id.map(channel_input_idempotency_key),
-                    ),
-                )
-                .await?
-                .into_event();
-            if let Some(ch_id) = env.channel_event_id {
-                let _ = self.driver.state.delete(&pending_channel_key(ch_id)).await;
-            }
-            self.driver
-                .signals
-                .publish_fact_with(|| Signal::EventAppended {
-                    event: ev.clone(),
-                    standalone: false,
-                });
-            committed.push(ev);
-        }
-        Ok(committed)
-    }
+    trajectory: SpeculativeTrajectory,
 }
 
 #[async_trait]
@@ -401,6 +515,10 @@ impl TurnHost for ForegroundTurnHost<'_> {
 
     fn caller(&self) -> Caller {
         Caller::Foreground
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        self.trajectory.execution_mode()
     }
 
     fn on_delta(&self, delta: InferDelta<'_>) {
@@ -432,7 +550,14 @@ impl TurnHost for ForegroundTurnHost<'_> {
         }
     }
 
-    fn on_capability_result(&self, call_id: &str, name: &str, parts: &[Part], is_error: bool) {
+    fn on_capability_result(
+        &self,
+        call_id: &str,
+        name: &str,
+        parts: &[Part],
+        is_error: bool,
+        staged: bool,
+    ) {
         self.driver.data_plane.broadcast_stream(
             self.turn_id,
             &StreamFrame::CapabilityResult {
@@ -440,38 +565,47 @@ impl TurnHost for ForegroundTurnHost<'_> {
                 name: name.to_owned(),
                 parts: parts.to_vec(),
                 is_error,
-                staged: false,
+                staged,
             },
         );
     }
 
-    async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
-        pin_event_blobs(self.driver.blobs.as_ref(), &kind).await?;
-        let ev = self
-            .driver
-            .events
-            .append(NewEvent::foreground(None, kind, interrupted))
-            .await?
-            .into_event();
-        self.driver
-            .signals
-            .publish_fact_with(|| Signal::EventAppended {
-                event: ev.clone(),
-                standalone: false,
-            });
-        Ok(ev)
+    fn record_call_effect(&mut self, access: &ResourceAccess, staged_action: Option<StagedAction>) {
+        if let Some(action) = staged_action {
+            self.trajectory.stage_action(action);
+        } else {
+            self.trajectory.record_access(access);
+        }
     }
 
-    async fn commit_envelopes(
+    async fn on_immediate_barrier(
+        &mut self,
+        _immediate_names: &[String],
+        _cancel: &CancelToken,
+    ) -> Result<BarrierDecision> {
+        if self.trajectory.is_leased() {
+            Ok(BarrierDecision::ExecuteDirect)
+        } else {
+            Ok(BarrierDecision::Rebase)
+        }
+    }
+
+    async fn record_step_event(
+        &mut self,
+        kind: EventKind,
+        interrupted: bool,
+    ) -> Result<Option<Event>> {
+        self.trajectory.record_event(None, kind, interrupted);
+        Ok(None)
+    }
+
+    async fn record_envelopes(
         &mut self,
         ctx: &mut Context,
         envelopes: Vec<Envelope>,
     ) -> Result<()> {
-        let events = self.persist_envelopes(envelopes).await?;
-        for ev in events {
-            ctx.items.push(ev.kind.clone());
-            self.turn_user_events.push(ev);
-        }
+        let items = self.trajectory.record_envelopes(envelopes);
+        ctx.items.extend(items);
         Ok(())
     }
 
@@ -485,21 +619,29 @@ impl TurnHost for ForegroundTurnHost<'_> {
     }
 
     async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
+        let head_event_id = self.trajectory.snapshot().head_event_id;
         match self
             .driver
             .compactor
-            .compact_now(&self.cfg.default_model, self.max_context_tokens, cancel)
+            .compact_now(
+                &self.cfg.default_model,
+                self.max_context_tokens,
+                head_event_id,
+                cancel,
+            )
             .await
         {
             Ok(Some((compaction, remaining))) => {
+                self.trajectory.update_compaction(compaction.clone());
                 let active_sources = self.driver.data_plane.active_sources();
                 let bots_roster = self.driver.bots.roster_snapshot();
+                let pending_items = self.trajectory.context_items();
                 ctx.items = project_foreground_items(ForegroundItemsProjection {
                     compaction: Some(&compaction),
                     model_id: &self.cfg.default_model,
-                    turn_start_id: self.turn_start_id,
-                    trigger_events: &self.turn_user_events,
-                    uncompacted_events: &remaining,
+                    committed_events: &remaining,
+                    trigger_parts: self.trajectory.trigger_parts(),
+                    pending_items: &pending_items,
                     media_pruned_through_id: self.media_pruned_through_id,
                     max_dynamic_bytes: self.cfg.max_dynamic_hook_bytes,
                     active_sources: &active_sources,

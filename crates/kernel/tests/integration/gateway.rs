@@ -686,7 +686,10 @@ impl EventStore for FailForegroundAppendStore {
     }
 
     async fn foreground_head(&self) -> kernel::Result<kernel::store::ForegroundHead> {
-        self.inner.foreground_head().await
+        Err(KernelError::store(
+            StoreErrorKind::Unavailable,
+            "foreground tape offline",
+        ))
     }
 
     async fn list_foreground_commits_since(
@@ -3017,5 +3020,110 @@ async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurr
         .await?;
     assert_eq!(view3.arbiter_model, None);
     assert_eq!(h.kernel.arbiter_model(), "foreground");
+    Ok(())
+}
+
+#[tokio::test]
+async fn recover_pending_channel_inputs_skips_already_committed_and_ledger_tracks_passive_vs_turn_commits()
+-> TestResult {
+    use kernel::CancelToken;
+    use kernel::store::StateStore as _;
+    use proto::control::{EventAppendRequest, EventAppendRole};
+
+    let h = TestHarness::new();
+    let (session, _rx) = h.connect_channel("cli:ledger", "cli", "tok-ledger")?;
+    let src = Source::new(SourceId::new("cli:ledger")?, "cli");
+
+    // 1. Live Foreground turn commits atomically to `foreground_commits` with `turn_id = Some(...)`.
+    send_text_frame(&h, &session, "turn-1", "hello ledger").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ledger reply")));
+    let final_ev = h
+        .kernel
+        .step()
+        .await?
+        .ok_or("expected committed foreground reply")?;
+
+    let head1 = h.events.foreground_head().await?;
+    assert_eq!(head1.version, 1);
+    assert_eq!(head1.last_event_id, final_ev.id);
+
+    let commits1 = h.events.list_foreground_commits_since(0).await?;
+    assert_eq!(commits1.len(), 1);
+    assert!(commits1[0].turn_id.is_some());
+    assert!(commits1[0].footprint.summary.contains("ledger reply"));
+
+    // 2. Passive `event.append("foreground")` increments `foreground_commits` with `turn_id = None`.
+    let passive_src = Source::new(SourceId::new("ext:voice")?, "extension");
+    let appended = h
+        .kernel
+        .gateway()
+        .append_event(
+            EventStream::Foreground,
+            EventAppendRequest {
+                timeline: "foreground".to_owned(),
+                role: EventAppendRole::User,
+                parts: vec![Part::text("ambient passive note")],
+                source_kind: None,
+                source_id: None,
+                interrupted: false,
+                idempotency_key: Some("p-1".to_owned()),
+                reply_to: None,
+                meta: proto::Map::default(),
+            },
+            passive_src,
+            &CancelToken::new(),
+        )
+        .await?;
+    assert!(!appended.is_duplicate());
+
+    let commits2 = h
+        .events
+        .list_foreground_commits_since(head1.version)
+        .await?;
+    assert_eq!(commits2.len(), 1);
+    assert_eq!(commits2[0].version, 2);
+    assert_eq!(commits2[0].turn_id, None);
+    assert!(
+        commits2[0]
+            .footprint
+            .summary
+            .contains("ambient passive note")
+    );
+
+    // 3. Simulate a crash after `commit_foreground` succeeded but before `pending_channel_key` was
+    //    deleted: `recover()` must detect the committed `kernel:channel_input:<id>` key, delete the
+    //    stale state row, and NOT re-enqueue a duplicate turn into Foreground.
+    let ch_events = h
+        .events
+        .list_since(Timeline::Channel("cli:ledger"), 0, 10)
+        .await?;
+    let ch_id = ch_events
+        .first()
+        .ok_or("missing persisted channel event")?
+        .id;
+    let stale_key = format!("kernel:channel:pending:{ch_id:020}");
+    h.state
+        .set(
+            &stale_key,
+            json!({
+                "event_id": ch_id,
+                "source": src,
+                "parts": [Part::text("hello ledger")],
+                "priority": Priority::High,
+                "enqueued": true
+            }),
+        )
+        .await?;
+
+    h.kernel.recover().await?;
+    assert!(
+        h.state.get(&stale_key).await?.is_none(),
+        "recover() must purge already-committed pending channel key"
+    );
+    assert!(
+        h.kernel.foreground_inbox().is_empty(),
+        "recover() must not re-enqueue already-committed channel input"
+    );
     Ok(())
 }

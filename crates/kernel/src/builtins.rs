@@ -164,7 +164,7 @@ impl SpawnCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::immediate(Vec::new(), vec!["bot:*".to_owned()]),
             },
             bots,
         }
@@ -313,7 +313,10 @@ impl PatchBotCapability {
                 exposure: None,
                 locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::deferrable(
+                    vec!["bot:{bot_id}".to_owned()],
+                    vec!["bot:{bot_id}".to_owned()],
+                ),
             },
             bots,
         }
@@ -425,7 +428,7 @@ impl StopCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
             },
             bots,
         }
@@ -474,7 +477,7 @@ impl CloseCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
             },
             bots,
         }
@@ -530,7 +533,10 @@ impl SendCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::deferrable(
+                    Vec::new(),
+                    vec!["channel:{target}".to_owned()],
+                ),
             },
             events,
             gateway,
@@ -636,7 +642,7 @@ impl TalkCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{to}".to_owned()]),
             },
             bots,
             foreground_inbox,
@@ -735,7 +741,7 @@ impl QueryBotsCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::read_only(vec!["bot:{bot_id}".to_owned()]),
             },
             bots,
         }
@@ -905,7 +911,7 @@ impl ReadSkillCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::default(),
+                effect: CapabilityEffect::read_only(vec!["skill:{name}".to_owned()]),
             },
             skills,
             max_inline_bytes,

@@ -8,9 +8,11 @@ mod compactor;
 mod context;
 mod driver;
 mod prompt;
+mod trajectory;
 
 pub use compactor::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 pub use context::ForegroundHistorySnapshot;
+pub use trajectory::{CommitBatch, SpeculativeTrajectory, TrajectoryEntry};
 
 pub(crate) use compactor::{ForegroundCompactor, ForegroundCompactorInit};
 pub(crate) use context::{
