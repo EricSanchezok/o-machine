@@ -90,6 +90,7 @@ async fn spawn_mock_memory_extension(
 
     let registration = ExtensionRegistration::new(Source::new(mem_id.source_id(), "extension"))
         .with_name("Memory Extension")
+        .with_description("Bi-temporal episodic memory engine")
         .with_version("1.0.0")
         .with_control_services([ControlServiceSpec::new("memory")
             .with_interface(InterfaceContract::new(
@@ -160,6 +161,16 @@ async fn universal_memory_extension_discovery_control_rpc_and_custom_signal() ->
     .await?;
 
     let ext_snap = runtime.extension_snapshot();
+    let mem_ext = ext_snap
+        .extensions
+        .iter()
+        .find(|e| e.id == "memory")
+        .ok_or("memory extension item missing")?;
+    assert_eq!(mem_ext.name, "Memory Extension");
+    assert_eq!(
+        mem_ext.description.as_deref(),
+        Some("Bi-temporal episodic memory engine")
+    );
     let mem_svc = ext_snap
         .control_services
         .iter()

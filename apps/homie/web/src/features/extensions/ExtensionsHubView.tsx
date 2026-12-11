@@ -35,13 +35,9 @@ import {
 import { ExtensionConfigForm } from '@/features/extensions/ExtensionConfigForm';
 import { ExtensionDevConsoleDialog } from '@/features/extensions/ExtensionDevConsoleDialog';
 import {
-  DISCOVER_CATEGORIES,
-  type DiscoverCategory,
-  EXTENSION_L1_REGISTRY,
-  extensionMatchesSlot,
-  formatFriendlyExtensionDescription,
-  formatFriendlyExtensionName,
   isLocalHomieWorkspaceExtension,
+  resolveExtensionDescription,
+  resolveExtensionName,
   resolveSlotForExtension,
 } from '@/features/extensions/views/registry';
 
@@ -98,7 +94,6 @@ export default function ExtensionsHubView() {
 
   const [hubTab, setHubTab] = useState<'installed' | 'discover'>('installed');
   const [query, setQuery] = useState('');
-  const [discoverCategory, setDiscoverCategory] = useState<DiscoverCategory>('全部');
   const [refreshing, setRefreshing] = useState(false);
 
   const [configTarget, setConfigTarget] = useState<ExtensionItem | null>(null);
@@ -124,35 +119,19 @@ export default function ExtensionsHubView() {
     const q = query.trim().toLowerCase();
     return visibleInstalled.filter((ext) => {
       if (!q) return true;
-      const slot = resolveSlotForExtension(ext, extensions.controlServices);
       const ownedServices = extensions.controlServices.filter((svc) =>
         ext.controlNamespaces.includes(svc.namespace),
       );
-      const friendly = formatFriendlyExtensionName(ext).toLowerCase();
-      const desc = formatFriendlyExtensionDescription(ext, ownedServices, slot).toLowerCase();
+      const displayName = resolveExtensionName(ext).toLowerCase();
+      const desc = (resolveExtensionDescription(ext, ownedServices) ?? '').toLowerCase();
       return (
-        friendly.includes(q) ||
+        displayName.includes(q) ||
         desc.includes(q) ||
         ext.id.toLowerCase().includes(q) ||
         ext.packageId.toLowerCase().includes(q)
       );
     });
   }, [extensions.controlServices, query, visibleInstalled]);
-
-  const filteredDiscoverSlots = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return EXTENSION_L1_REGISTRY.filter((slot) => {
-      if (discoverCategory !== '全部' && slot.category !== discoverCategory) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        slot.label.toLowerCase().includes(q) ||
-        slot.description.toLowerCase().includes(q) ||
-        slot.category.toLowerCase().includes(q)
-      );
-    });
-  }, [discoverCategory, query]);
 
   async function handleRefresh() {
     setRefreshing(true);
@@ -168,11 +147,8 @@ export default function ExtensionsHubView() {
   async function handleToggle(ext: ExtensionItem, enabled: boolean) {
     try {
       await toggleExtension({ id: ext.id, enabled });
-      toast.success(
-        enabled
-          ? `已启用 ${formatFriendlyExtensionName(ext)}`
-          : `已停用 ${formatFriendlyExtensionName(ext)}`,
-      );
+      const displayName = resolveExtensionName(ext);
+      toast.success(enabled ? `已启用 ${displayName}` : `已停用 ${displayName}`);
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
@@ -182,7 +158,7 @@ export default function ExtensionsHubView() {
     setOpenMenuId(null);
     try {
       await reloadExtension(ext.id);
-      toast.success(`已重新加载 ${formatFriendlyExtensionName(ext)}`);
+      toast.success(`已重新加载 ${resolveExtensionName(ext)}`);
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
@@ -195,7 +171,7 @@ export default function ExtensionsHubView() {
     try {
       await removeExtension(target.id);
       setRemoveTarget(null);
-      toast.success(`已卸载 ${formatFriendlyExtensionName(target)}`);
+      toast.success(`已卸载 ${resolveExtensionName(target)}`);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -234,15 +210,17 @@ export default function ExtensionsHubView() {
           />
 
           <div className="flex items-center gap-2">
-            <div className="relative w-52">
-              <SearchIcon className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-              <Input
-                value={query}
-                onChange={(ev) => setQuery(ev.target.value)}
-                placeholder={hubTab === 'installed' ? '搜索已安装扩展…' : '搜索能力分类…'}
-                className="h-8 rounded-pill pl-8 text-xs"
-              />
-            </div>
+            {hubTab === 'installed' ? (
+              <div className="relative w-52">
+                <SearchIcon className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <Input
+                  value={query}
+                  onChange={(ev) => setQuery(ev.target.value)}
+                  placeholder="搜索已安装扩展…"
+                  className="h-8 rounded-pill pl-8 text-xs"
+                />
+              </div>
+            ) : null}
             <IconButton
               label="刷新扩展列表"
               tooltipSide="bottom"
@@ -340,11 +318,11 @@ export default function ExtensionsHubView() {
                 {filteredExtensions.map((ext) => {
                   const slot = resolveSlotForExtension(ext, extensions.controlServices);
                   const Icon = slot?.icon ?? CapabilitiesIcon;
-                  const friendlyName = formatFriendlyExtensionName(ext);
+                  const displayName = resolveExtensionName(ext);
                   const ownedServices = extensions.controlServices.filter((svc) =>
                     ext.controlNamespaces.includes(svc.namespace),
                   );
-                  const description = formatFriendlyExtensionDescription(ext, ownedServices, slot);
+                  const description = resolveExtensionDescription(ext, ownedServices);
                   const isSupervised = ext.management === 'supervised';
                   const dotClass = extensionDotClass(ext.health);
                   const hint = extensionActionHint(ext.health);
@@ -362,8 +340,11 @@ export default function ExtensionsHubView() {
                             </span>
                             <div className="min-w-0">
                               <div className="flex items-center gap-2">
-                                <h3 className="truncate text-sm font-medium text-primary">
-                                  {friendlyName}
+                                <h3
+                                  title={displayName}
+                                  className="truncate text-sm font-medium text-primary"
+                                >
+                                  {displayName}
                                 </h3>
                                 <span className={cn('h-2 w-2 shrink-0 rounded-pill', dotClass)} />
                                 {hint ? (
@@ -379,16 +360,21 @@ export default function ExtensionsHubView() {
 
                           {isSupervised ? (
                             <Switch
-                              label={`启用 ${friendlyName}`}
+                              label={`启用 ${displayName}`}
                               checked={ext.enabled}
                               onCheckedChange={(checked) => void handleToggle(ext, checked)}
                             />
                           ) : null}
                         </div>
 
-                        <p className="line-clamp-2 text-xs leading-relaxed text-secondary">
-                          {description}
-                        </p>
+                        {description ? (
+                          <p
+                            title={description}
+                            className="line-clamp-2 text-xs leading-relaxed text-secondary"
+                          >
+                            {description}
+                          </p>
+                        ) : null}
                       </div>
 
                       <div className="flex items-center justify-between gap-2 border-t border-hairline pt-2.5">
@@ -466,79 +452,13 @@ export default function ExtensionsHubView() {
             )}
           </div>
         ) : (
-          /* Clean Productized Discovery View (filterable capability catalog, zero raw @1 contracts) */
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {DISCOVER_CATEGORIES.map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setDiscoverCategory(cat)}
-                    className={cn(
-                      'cursor-pointer rounded-pill px-3 py-1 text-xs font-medium transition-colors',
-                      discoverCategory === cat
-                        ? 'homie-tactile-accent text-accent-fg'
-                        : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
-                    )}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
-              <span className="text-2xs text-muted">扩展市场即将开放</span>
-            </div>
-
-            {filteredDiscoverSlots.length === 0 ? (
-              <EmptyState
-                icon={<DiscoverIcon className="h-7 w-7" />}
-                label="当前分类下暂无匹配能力"
-                className="py-12"
-              />
-            ) : (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {filteredDiscoverSlots.map((slot) => {
-                  const Icon = slot.icon;
-                  const installed = extensions.extensions.some((ext) =>
-                    extensionMatchesSlot(ext, extensions.controlServices, slot),
-                  );
-                  return (
-                    <div
-                      key={slot.slotId}
-                      className="homie-row-luminous flex items-start justify-between gap-3 rounded-lg p-4"
-                    >
-                      <div className="flex min-w-0 items-start gap-3">
-                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-wash text-secondary">
-                          <Icon className="h-4.5 w-4.5" />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <h3 className="text-sm font-medium text-primary">{slot.label}</h3>
-                            {installed ? (
-                              <span className="h-2 w-2 shrink-0 rounded-pill bg-ok" />
-                            ) : null}
-                          </div>
-                          <p className="mt-1 text-xs leading-relaxed text-secondary">
-                            {slot.description}
-                          </p>
-                        </div>
-                      </div>
-                      {installed ? (
-                        <Button
-                          size="sm"
-                          variant="soft"
-                          className="shrink-0"
-                          onClick={() => setActiveTab(`ext:${slot.slotId}`)}
-                        >
-                          <span>打开</span>
-                          <ArrowRightIcon className="h-3 w-3" />
-                        </Button>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+          /* Honest empty state until remote oms exposes a live ExtensionRegistryIndex catalog */
+          <div className="homie-row-luminous rounded-lg">
+            <EmptyState
+              icon={<DiscoverIcon className="h-7 w-7" />}
+              label="暂未配置扩展源索引"
+              className="py-16"
+            />
           </div>
         )}
 
@@ -548,9 +468,7 @@ export default function ExtensionsHubView() {
           onOpenChange={(open) => {
             if (!open) setConfigTarget(null);
           }}
-          title={
-            configTarget ? `扩展配置 · ${formatFriendlyExtensionName(configTarget)}` : '扩展配置'
-          }
+          title={configTarget ? `扩展配置 · ${resolveExtensionName(configTarget)}` : '扩展配置'}
           description={configTarget ? '保存后立即热更新至云端主机' : undefined}
         >
           {configTarget ? (
@@ -606,9 +524,7 @@ export default function ExtensionsHubView() {
           {removeTarget ? (
             <p className="text-xs leading-relaxed text-secondary">
               确定卸载{' '}
-              <span className="font-medium text-primary">
-                {formatFriendlyExtensionName(removeTarget)}
-              </span>
+              <span className="font-medium text-primary">{resolveExtensionName(removeTarget)}</span>
               ？将从云端 O-Machine 停止并移除该扩展。
             </p>
           ) : null}

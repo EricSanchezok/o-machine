@@ -376,6 +376,10 @@ packageId: string,
  */
 name: string, 
 /**
+ * Concise self-declared summary from `extension.toml` or registration handshake, if provided.
+ */
+description: string | null, 
+/**
  * Current health state.
  */
 health: ExtensionHealth, 

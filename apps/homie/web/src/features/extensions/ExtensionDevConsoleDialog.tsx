@@ -6,7 +6,7 @@ import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { CopyIcon, PlayIcon, RpcIcon, SignalIcon } from '@/design/icons';
 import { Button, Dialog, EmptyState, SegmentedTabs, Select } from '@/design/primitives';
-import { formatFriendlyExtensionName } from '@/features/extensions/views/registry';
+import { resolveExtensionName } from '@/features/extensions/views/registry';
 
 export interface ExtensionDevConsoleDialogProps {
   open: boolean;
@@ -102,7 +102,7 @@ export function ExtensionDevConsoleDialog({
     }
   }
 
-  const title = extension ? formatFriendlyExtensionName(extension) : '扩展详情';
+  const title = extension ? resolveExtensionName(extension) : '扩展详情';
 
   return (
     <Dialog

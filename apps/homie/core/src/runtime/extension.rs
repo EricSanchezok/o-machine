@@ -173,6 +173,12 @@ fn map_extension_summary(summary: &ExtensionSummary) -> ExtensionItem {
             .name
             .clone()
             .unwrap_or_else(|| summary.id.as_str().to_owned()),
+        description: summary
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         health,
         version: summary
             .version

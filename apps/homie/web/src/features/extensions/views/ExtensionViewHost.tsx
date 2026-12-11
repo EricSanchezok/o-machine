@@ -51,7 +51,6 @@ export default function ExtensionViewHost({ slotId }: ExtensionViewHostProps) {
       <Component
         slotId={spec.slotId}
         label={spec.label}
-        description={spec.description}
         extension={matchedExtension}
         services={matchedServices}
       />

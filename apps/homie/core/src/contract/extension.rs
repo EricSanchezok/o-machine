@@ -48,6 +48,8 @@ pub struct ExtensionItem {
     pub package_id: String,
     /// Human-readable extension name.
     pub name: String,
+    /// Concise self-declared summary from `extension.toml` or registration handshake, if provided.
+    pub description: Option<String>,
     /// Current health state.
     pub health: ExtensionHealth,
     /// Semantic version string.

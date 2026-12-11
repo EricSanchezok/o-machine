@@ -8,20 +8,9 @@ import type {
 } from '@/bridge/generated';
 import { FolderIcon, McpIcon, MemoryIcon, SchedulerIcon, TodoIcon } from '@/design/icons';
 
-export type DiscoverCategory = '全部' | '工作区' | '工具协议' | '记忆' | '定时任务';
-
-export const DISCOVER_CATEGORIES: readonly DiscoverCategory[] = [
-  '全部',
-  '工具协议',
-  '记忆',
-  '定时任务',
-  '工作区',
-] as const;
-
 export interface ExtensionViewProps {
   slotId: string;
   label: string;
-  description: string;
   extension: ExtensionItem | null;
   services: ControlServiceItem[];
 }
@@ -29,8 +18,6 @@ export interface ExtensionViewProps {
 export interface ExtensionSlotSpec {
   slotId: string;
   label: string;
-  description: string;
-  category: Exclude<DiscoverCategory, '全部'>;
   /** Versioned InterfaceContract prefix matched against `ControlServiceItem.interface` or `ExtensionItem.provides`. */
   matchInterface: string;
   icon: ComponentType<{ className?: string }>;
@@ -44,18 +31,16 @@ const TodoExtensionView = lazy(() => import('@/features/extensions/views/TodoExt
 const ExtensionSlotView = lazy(() => import('@/features/extensions/views/ExtensionSlotView'));
 
 /**
- * Pluggable L1 Interface-Contract View Registry.
+ * Pluggable L1 Interface-Contract View Router.
  *
  * Dispatches strictly by versioned O-Machine `InterfaceContract` family (`workspace@1`, `todo@1`,
  * `mcp@1`, `memory@1`, `scheduler@1`) so both first-party and third-party implementations receive
- * dedicated views automatically without hardcoding extension mount IDs.
+ * dedicated views automatically without overriding extension-declared names or descriptions.
  */
 export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'workspace',
     label: '工作区',
-    description: '管理本机与云端挂载的工作目录及后台进程',
-    category: '工作区',
     matchInterface: 'workspace@1',
     icon: FolderIcon,
     component: WorkspaceExtensionView,
@@ -63,8 +48,6 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'todo',
     label: '待办清单',
-    description: '追踪后台分身正在推进的任务进度与历史归档',
-    category: '工作区',
     matchInterface: 'todo@1',
     icon: TodoIcon,
     component: TodoExtensionView,
@@ -72,8 +55,6 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'mcp',
     label: 'MCP 工具',
-    description: '接入外部 MCP 服务与第三方工具能力',
-    category: '工具协议',
     matchInterface: 'mcp@1',
     icon: McpIcon,
     component: ExtensionSlotView,
@@ -81,8 +62,6 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'memory',
     label: '记忆库',
-    description: '浏览、检索与管理长期记忆条目',
-    category: '记忆',
     matchInterface: 'memory@1',
     icon: MemoryIcon,
     component: ExtensionSlotView,
@@ -90,8 +69,6 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'scheduler',
     label: '定时任务',
-    description: '配置周期提醒、倒计时与后台自动执行计划',
-    category: '定时任务',
     matchInterface: 'scheduler@1',
     icon: SchedulerIcon,
     component: ExtensionSlotView,
@@ -141,39 +118,27 @@ export function isLocalHomieWorkspaceExtension(
 }
 
 /**
- * Normalizes ugly auto-generated KERI AID suffixes (e.g. `Homie Workspace (om1_6gaern...)`) into
- * clean human-readable display names while preserving raw IDs strictly for the detail drawer.
+ * Returns the extension's own self-declared display name (`extension.toml` `[extension].name`
+ * or handshake `name`), falling back only to its mount `id`.
  */
-export function formatFriendlyExtensionName(ext: ExtensionItem): string {
-  const cleaned = ext.name.replace(/\s*\(om1_[a-zA-Z0-9]+\)\s*$/u, '').trim();
-  if (cleaned === 'Homie Workspace') return '本机工作区';
-  if (cleaned === 'Workspace Executor' || cleaned === 'Workspace Sandbox') return '云端工作区';
-  if (cleaned === 'Bot Todo List') return '分身待办清单';
-  return cleaned || ext.id;
+export function resolveExtensionName(ext: ExtensionItem): string {
+  const name = ext.name.trim();
+  return name.length > 0 ? name : ext.id;
 }
 
 /**
- * Returns a concise human-readable description for an installed extension card, avoiding raw
- * package paths and low-level protocol contract strings on the primary surface.
+ * Returns the extension's own self-declared summary (`extension.toml` `[extension].description`
+ * or handshake `description`, falling back to its own `ControlServiceSpec.description`).
+ * Returns `null` when the extension declared neither — never fabricates UI wrapper copy.
  */
-export function formatFriendlyExtensionDescription(
+export function resolveExtensionDescription(
   ext: ExtensionItem,
   services: ControlServiceItem[],
-  slot: ExtensionSlotSpec | null,
-): string {
-  if (slot) {
-    if (slot.slotId === 'workspace') {
-      return ext.management === 'external'
-        ? '为云端主脑提供外部工作目录读写与命令沙箱'
-        : '为云端主脑提供沙箱文件与命令执行环境';
-    }
-    return slot.description;
-  }
+): string | null {
+  const direct = ext.description?.trim();
+  if (direct) return direct;
   const svcDesc = services.find((svc) => svc.description.trim().length > 0)?.description.trim();
-  if (svcDesc) return svcDesc;
-  return ext.management === 'external'
-    ? '由外部节点接入的扩展能力'
-    : '运行在云端 O-Machine 的扩展能力';
+  return svcDesc || null;
 }
 
 export interface LiveExtensionNavItem {
