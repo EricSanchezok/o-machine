@@ -1036,6 +1036,9 @@ pub struct ExtensionSummary {
     /// Optional human-readable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional concise summary from `extension.toml` or the latest registration handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Optional `SemVer` version string from the manifest or latest handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,

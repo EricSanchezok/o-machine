@@ -122,6 +122,9 @@ pub struct ExtensionRegistration {
     /// Optional human-readable display name reported by the connecting extension/node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional concise human-readable summary reported by the connecting extension/node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Optional `SemVer` or build version string reported by the connecting extension/node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -160,6 +163,7 @@ impl ExtensionRegistration {
             features: ExtensionFeature::supported_wire_names(),
             source,
             name: None,
+            description: None,
             version: None,
             platform: None,
             capability_groups: Vec::new(),
@@ -189,6 +193,13 @@ impl ExtensionRegistration {
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Declares an optional concise summary for this extension/node.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 

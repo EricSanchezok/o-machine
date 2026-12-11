@@ -93,6 +93,7 @@ impl TodoManager {
     pub fn registration(source: Source) -> ExtensionRegistration {
         ExtensionRegistration::new(source)
             .with_name("Bot Todo List")
+            .with_description(env!("CARGO_PKG_DESCRIPTION"))
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_platform(proto::current_platform_target())
             .with_capability_groups(Self::capability_groups())

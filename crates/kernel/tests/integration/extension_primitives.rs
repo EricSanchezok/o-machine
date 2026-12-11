@@ -2121,6 +2121,7 @@ impl StubSupervisor {
             id: self.supervised_id.clone(),
             package: None,
             name: Some("Local Supervised".to_owned()),
+            description: Some("Supervised extension summary".to_owned()),
             version: Some("0.1.0".to_owned()),
             platform: None,
             api_level: Some(proto::wire::EXTENSION_API_LEVEL),
@@ -2207,6 +2208,7 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
         "extension",
     ))
     .with_name("MacBook Workspace")
+    .with_description("Remote macOS workspace execution sandbox")
     .with_version("0.2.0")
     .with_platform("macos-aarch64")
     .with_control_services([proto::ControlServiceSpec::new("mac-ws-exec")
@@ -2234,6 +2236,10 @@ async fn unified_ext_directory_external_peers_interfaces_and_gc() -> TestResult 
         serde_json::from_value(filtered.payload["extensions"].clone())?;
     assert_eq!(ws_list.len(), 1);
     assert_eq!(ws_list[0].name.as_deref(), Some("MacBook Workspace"));
+    assert_eq!(
+        ws_list[0].description.as_deref(),
+        Some("Remote macOS workspace execution sandbox")
+    );
     assert_eq!(ws_list[0].version.as_deref(), Some("0.2.0"));
     assert_eq!(ws_list[0].platform.as_deref(), Some("macos-aarch64"));
     assert_eq!(ws_list[0].control_namespaces, vec!["mac-ws-exec"]);

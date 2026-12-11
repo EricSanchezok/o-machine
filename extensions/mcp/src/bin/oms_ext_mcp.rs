@@ -34,6 +34,7 @@ async fn run() -> om_ext_mcp::Result<()> {
 
     let registration = ExtensionRegistration::new(env.runtime.source())
         .with_name("MCP Bridge")
+        .with_description(env!("CARGO_PKG_DESCRIPTION"))
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_platform(proto::current_platform_target())
         .with_signal_specs(McpManager::signal_specs())

@@ -1196,8 +1196,13 @@ fn authorize_registration(
 }
 
 const MAX_EXTENSION_PEER_METADATA_BYTES: usize = 64;
+const MAX_EXTENSION_PEER_DESCRIPTION_BYTES: usize = 512;
 
-fn normalize_peer_metadata_field(field: &str, raw: Option<&str>) -> Result<Option<String>> {
+fn normalize_peer_metadata_field(
+    field: &str,
+    raw: Option<&str>,
+    max_bytes: usize,
+) -> Result<Option<String>> {
     let Some(value) = raw else {
         return Ok(None);
     };
@@ -1205,9 +1210,9 @@ fn normalize_peer_metadata_field(field: &str, raw: Option<&str>) -> Result<Optio
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > MAX_EXTENSION_PEER_METADATA_BYTES {
+    if trimmed.len() > max_bytes {
         return Err(KernelError::InvalidArgument(format!(
-            "extension registration '{field}' exceeds maximum of {MAX_EXTENSION_PEER_METADATA_BYTES} bytes"
+            "extension registration '{field}' exceeds maximum of {max_bytes} bytes"
         )));
     }
     if trimmed.chars().any(char::is_control) {
@@ -1229,9 +1234,26 @@ fn build_stored_peer_from_registration(
     let Some(id) = id else {
         return Ok(None);
     };
-    let name = normalize_peer_metadata_field("name", reg.name.as_deref())?;
-    let version = normalize_peer_metadata_field("version", reg.version.as_deref())?;
-    let platform = normalize_peer_metadata_field("platform", reg.platform.as_deref())?;
+    let name = normalize_peer_metadata_field(
+        "name",
+        reg.name.as_deref(),
+        MAX_EXTENSION_PEER_METADATA_BYTES,
+    )?;
+    let description = normalize_peer_metadata_field(
+        "description",
+        reg.description.as_deref(),
+        MAX_EXTENSION_PEER_DESCRIPTION_BYTES,
+    )?;
+    let version = normalize_peer_metadata_field(
+        "version",
+        reg.version.as_deref(),
+        MAX_EXTENSION_PEER_METADATA_BYTES,
+    )?;
+    let platform = normalize_peer_metadata_field(
+        "platform",
+        reg.platform.as_deref(),
+        MAX_EXTENSION_PEER_METADATA_BYTES,
+    )?;
 
     let mut namespaces = BTreeSet::new();
     let mut interfaces = BTreeSet::new();
@@ -1250,6 +1272,7 @@ fn build_stored_peer_from_registration(
     Ok(Some(StoredExtensionPeer {
         id,
         name,
+        description,
         version,
         platform,
         api_level: Some(reg.api_level.min(EXTENSION_API_LEVEL)),

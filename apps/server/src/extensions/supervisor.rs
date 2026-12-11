@@ -111,6 +111,7 @@ impl ExtensionSnapshot {
             id: self.installed.id.clone(),
             package: Some(self.installed.manifest.extension.package.clone()),
             name: self.installed.manifest.extension.name.clone(),
+            description: self.installed.manifest.extension.description.clone(),
             version: Some(self.installed.manifest.extension.version.clone()),
             platform: None,
             api_level: Some(self.installed.manifest.extension.api_level),
