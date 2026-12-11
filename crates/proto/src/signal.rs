@@ -696,7 +696,7 @@ pub enum Signal {
     TurnFinished {
         /// Agent that finished the turn.
         actor: Actor,
-        /// Monotonic per-pool turn identifier (`ForegroundDriver` or `BotPool` sequence).
+        /// Monotonic per-pool turn identifier (`TrajectoryCoordinator` or `BotPool` sequence).
         turn_id: u64,
         /// `true` when terminated via cancellation/stop/shutdown rather than natural completion.
         aborted: bool,
@@ -776,7 +776,7 @@ pub enum Signal {
     Stream {
         /// Agent emitting this live stream slice (`Actor::Foreground` or `Actor::Bot`).
         actor: Actor,
-        /// Monotonic per-pool turn identifier (`ForegroundDriver` or `BotPool` sequence).
+        /// Monotonic per-pool turn identifier (`TrajectoryCoordinator` or `BotPool` sequence).
         turn_id: u64,
         /// Live incremental telemetry frame.
         frame: StreamFrame,

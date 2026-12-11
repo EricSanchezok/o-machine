@@ -37,12 +37,18 @@ use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 
 /// Host decision when an [`ExecutionMode::Speculative`] batch encounters an `Immediate` capability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BarrierDecision {
     /// Execution lease acquired (and any staged actions flushed); re-run this batch directly.
     ExecuteDirect,
     /// Committed history advanced or conflicted while waiting for the lease; rebase cleanly.
     Rebase,
+    /// Batch was preempted or a prerequisite staged flush failed before direct execution;
+    /// record paired error results and optionally append a factual recovery note before continuing.
+    CancelBatch {
+        reason: String,
+        follow_up_note: Option<String>,
+    },
 }
 
 /// Thin adapter trait isolating peripheral policy hooks between Foreground and `Bot`
@@ -85,6 +91,12 @@ pub(crate) trait TurnHost: Send + Sync {
         _access: &ResourceAccess,
         _staged_action: Option<StagedAction>,
     ) {
+    }
+
+    /// Optional pre-step gate executed after registering `step_cancel` and before invoking
+    /// `Oracle::infer` (used by unleased Foreground trajectories to wait until lease `L` is free).
+    async fn before_step(&mut self, _cancel: &CancelToken) -> Result<()> {
+        Ok(())
     }
 
     /// Invoked when an [`ExecutionMode::Speculative`] batch hits at least one `Immediate` capability.
@@ -208,7 +220,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let (step_cancel, step_guard) = inbox.begin_step(turn_abort);
-        if step_cancel.is_cancelled() {
+        if !await_step_gate(host, &step_cancel).await? {
             drop(step_guard);
             if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
                 return Ok(aborted);
@@ -234,13 +246,11 @@ pub(crate) async fn run_turn<H: TurnHost>(
 
         if outcome.is_cancelled() || step_cancel.is_cancelled() {
             drop(step_guard);
-            let partial = record_interrupted_turn(host, ctx, outcome.turn).await?;
-            if turn_abort.is_cancelled() {
-                return Ok(TurnOutcome::Aborted {
-                    partial_event: partial,
-                });
+            if let Some(aborted) =
+                finish_interrupted_step(host, ctx, inbox, outcome.turn, turn_abort).await?
+            {
+                return Ok(aborted);
             }
-            drain_and_record_envelopes(host, ctx, inbox).await?;
             continue;
         }
 
@@ -267,12 +277,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
 
         if let Some(reason) = usage_breach {
             drop(step_guard);
-            record_skipped_results(host, ctx, &calls, "skipped: run budget exceeded", false)
-                .await?;
-            return Err(KernelError::GuardrailExceeded {
-                actor: host.actor_id().to_owned(),
-                reason,
-            });
+            return reject_calls_on_budget_breach(host, ctx, &calls, reason).await;
         }
 
         let batch_outcome =
@@ -282,6 +287,12 @@ pub(crate) async fn run_turn<H: TurnHost>(
 
         let (result_kinds, last_event) = match batch_outcome {
             CallBatchResult::NeedsRebase => return Ok(TurnOutcome::NeedsRebase),
+            CallBatchResult::CancelledBatch => {
+                if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
+                    return Ok(aborted);
+                }
+                continue;
+            }
             CallBatchResult::Completed { kinds, last_event } => (kinds, last_event.map(|ev| *ev)),
         };
 
@@ -299,6 +310,47 @@ pub(crate) async fn run_turn<H: TurnHost>(
         host.maybe_compact_after_step(&outcome.usage, Some(ctx))
             .await?;
     }
+}
+
+async fn await_step_gate<H: TurnHost>(host: &mut H, step_cancel: &CancelToken) -> Result<bool> {
+    if step_cancel.is_cancelled() {
+        return Ok(false);
+    }
+    match host.before_step(step_cancel).await {
+        Ok(()) => Ok(true),
+        Err(KernelError::Cancelled) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+async fn reject_calls_on_budget_breach<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    calls: &[CapabilityCall],
+    reason: String,
+) -> Result<TurnOutcome> {
+    record_skipped_results(host, ctx, calls, "skipped: run budget exceeded", false).await?;
+    Err(KernelError::GuardrailExceeded {
+        actor: host.actor_id().to_owned(),
+        reason,
+    })
+}
+
+async fn finish_interrupted_step<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    inbox: &PriorityInbox,
+    turn: AssistantTurn,
+    turn_abort: &CancelToken,
+) -> Result<Option<TurnOutcome>> {
+    let partial = record_interrupted_turn(host, ctx, turn).await?;
+    if turn_abort.is_cancelled() {
+        return Ok(Some(TurnOutcome::Aborted {
+            partial_event: partial,
+        }));
+    }
+    drain_and_record_envelopes(host, ctx, inbox).await?;
+    Ok(None)
 }
 
 async fn abort_or_drain<H: TurnHost>(
@@ -358,6 +410,7 @@ enum CallBatchResult {
         kinds: Vec<EventKind>,
         last_event: Option<Box<Event>>,
     },
+    CancelledBatch,
     NeedsRebase,
 }
 
@@ -396,45 +449,16 @@ async fn run_and_record_calls<H: TurnHost>(
         max_inline_bytes: deps.max_inline_bytes,
     };
 
-    let completed = match execute_batch(
-        batch_deps,
-        calls,
-        &caller,
-        host.execution_mode(),
-        &call_cancel,
-    )
-    .await
-    {
-        BatchOutcome::Completed(items) => items,
-        BatchOutcome::ImmediateBarrier { immediate_names } => {
-            match host
-                .on_immediate_barrier(&immediate_names, &call_cancel)
-                .await?
-            {
-                BarrierDecision::Rebase => {
-                    drop(budget_timer);
-                    return Ok(CallBatchResult::NeedsRebase);
-                }
-                BarrierDecision::ExecuteDirect => {
-                    match execute_batch(
-                        batch_deps,
-                        calls,
-                        &caller,
-                        ExecutionMode::Direct,
-                        &call_cancel,
-                    )
-                    .await
-                    {
-                        BatchOutcome::Completed(items) => items,
-                        BatchOutcome::ImmediateBarrier { .. } => {
-                            drop(budget_timer);
-                            return Ok(CallBatchResult::NeedsRebase);
-                        }
-                    }
-                }
+    let completed =
+        match execute_batch_with_barrier(batch_deps, host, ctx, calls, &caller, &call_cancel)
+            .await?
+        {
+            BarrierExecution::Completed(items) => items,
+            BarrierExecution::ShortCircuit(result) => {
+                drop(budget_timer);
+                return Ok(result);
             }
-        }
-    };
+        };
     drop(budget_timer);
 
     let mut kinds = Vec::with_capacity(calls.len());
@@ -466,6 +490,78 @@ async fn run_and_record_calls<H: TurnHost>(
     }
 
     Ok(CallBatchResult::Completed { kinds, last_event })
+}
+
+enum BarrierExecution {
+    Completed(Vec<crate::capability::BatchCallOutcome>),
+    ShortCircuit(CallBatchResult),
+}
+
+async fn execute_batch_with_barrier<H: TurnHost>(
+    batch_deps: BatchDeps<'_>,
+    host: &mut H,
+    ctx: &mut Context,
+    calls: &[CapabilityCall],
+    caller: &Caller,
+    call_cancel: &CancelToken,
+) -> Result<BarrierExecution> {
+    match execute_batch(
+        batch_deps,
+        calls,
+        caller,
+        host.execution_mode(),
+        call_cancel,
+    )
+    .await
+    {
+        BatchOutcome::Completed(items) => Ok(BarrierExecution::Completed(items)),
+        BatchOutcome::ImmediateBarrier { immediate_names } => {
+            match host
+                .on_immediate_barrier(&immediate_names, call_cancel)
+                .await?
+            {
+                BarrierDecision::Rebase => {
+                    Ok(BarrierExecution::ShortCircuit(CallBatchResult::NeedsRebase))
+                }
+                BarrierDecision::CancelBatch {
+                    reason,
+                    follow_up_note,
+                } => {
+                    record_skipped_results(host, ctx, calls, &reason, true).await?;
+                    if let Some(note) = follow_up_note {
+                        let _ = record_and_append_item(
+                            host,
+                            ctx,
+                            EventKind::User {
+                                parts: vec![Part::text(note)],
+                            },
+                            false,
+                        )
+                        .await?;
+                    }
+                    Ok(BarrierExecution::ShortCircuit(
+                        CallBatchResult::CancelledBatch,
+                    ))
+                }
+                BarrierDecision::ExecuteDirect => {
+                    match execute_batch(
+                        batch_deps,
+                        calls,
+                        caller,
+                        ExecutionMode::Direct,
+                        call_cancel,
+                    )
+                    .await
+                    {
+                        BatchOutcome::Completed(items) => Ok(BarrierExecution::Completed(items)),
+                        BatchOutcome::ImmediateBarrier { .. } => {
+                            Ok(BarrierExecution::ShortCircuit(CallBatchResult::NeedsRebase))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn pair_observations<'a>(

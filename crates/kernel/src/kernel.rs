@@ -18,10 +18,10 @@ use crate::builtins::build_kernel_builtins;
 use crate::cancel::CancelToken;
 use crate::capability::CapabilityRegistry;
 use crate::clock::{Clock, SystemClock};
-use crate::error::{KernelError, Result};
+use crate::error::Result;
 use crate::foreground::{
-    ForegroundCompactor, ForegroundCompactorInit, ForegroundDataPlane, ForegroundDriver,
-    ForegroundDriverInit,
+    CommutativityArbiter, ForegroundCompactor, ForegroundCompactorInit, ForegroundDataPlane,
+    TrajectoryCoordinator, TrajectoryCoordinatorInit,
 };
 use crate::gateway::{Gateway, GatewayInit};
 use crate::hook::HookRegistry;
@@ -228,7 +228,7 @@ pub struct KernelDeps {
 }
 
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `PriorityInbox`, `BotPool`,
-/// `ForegroundDriver`, `CapabilityRegistry`, `HookRegistry`, `SignalBus`, and `SkillRegistry`.
+/// `TrajectoryCoordinator`, `CapabilityRegistry`, `HookRegistry`, `SignalBus`, and `SkillRegistry`.
 pub struct Kernel {
     clock: Arc<dyn Clock>,
     blobs: Arc<dyn BlobStore>,
@@ -241,7 +241,7 @@ pub struct Kernel {
     foreground_inbox: Arc<PriorityInbox>,
     bots: Arc<BotPool>,
     gateway: Arc<Gateway>,
-    foreground: ForegroundDriver,
+    foreground: TrajectoryCoordinator,
     infer: InferCaller,
     live_config: Arc<LiveConfig>,
     metrics_sample_interval: Duration,
@@ -320,7 +320,7 @@ impl Kernel {
                 live_config.max_inline_atomic(),
             ));
 
-        let foreground = assemble_foreground_driver(ForegroundAssembly {
+        let foreground = assemble_trajectory_coordinator(ForegroundAssembly {
             live_config: &live_config,
             core: &core,
             compactor: foreground_compactor,
@@ -551,36 +551,17 @@ impl Kernel {
         Ok(recovered)
     }
 
-    /// Waits for the next batch in Foreground's `PriorityInbox` and runs one Foreground turn.
+    /// Waits for the next Foreground arrival(s) and runs the concurrent coordinator until settled.
     pub async fn step(&self) -> Result<Option<Event>> {
         self.foreground.step().await
     }
 
-    /// Runs the Foreground loop, periodic metrics sampler, and optional blob sweeper until [`Kernel::shutdown`].
+    /// Runs the concurrent Foreground coordinator, periodic metrics sampler, and optional blob
+    /// sweeper until [`Kernel::shutdown`].
     pub async fn run(&self) -> Result<()> {
         let _shutdown_guard = self.shutdown.drop_guard();
-        let foreground_loop = async {
-            loop {
-                match self.step().await {
-                    Ok(_) => {}
-                    Err(KernelError::ShuttingDown) => return Ok(()),
-                    Err(err) => {
-                        self.telemetry.record(TelemetryEntry::Trace {
-                            kind: "foreground.step_error".to_owned(),
-                            payload: json!({
-                                "code": err.code(),
-                                "retryable": err.is_retryable(),
-                                "message": err.to_string(),
-                            }),
-                            created_at: self.clock.now_ms(),
-                        });
-                    }
-                }
-            }
-        };
-
         let (res, (), (), (), ()) = tokio::join!(
-            foreground_loop,
+            self.foreground.run(),
             self.run_metrics_sampler(),
             self.run_blob_sweeper(),
             self.run_telemetry_pruner(),
@@ -856,8 +837,16 @@ struct ForegroundAssembly<'a> {
     shutdown: &'a CancelToken,
 }
 
-fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDriver {
-    ForegroundDriver::new(ForegroundDriverInit {
+fn assemble_trajectory_coordinator(params: ForegroundAssembly<'_>) -> TrajectoryCoordinator {
+    let arbiter = CommutativityArbiter::new(
+        Arc::clone(&params.oracle),
+        Arc::clone(&params.blobs),
+        Arc::clone(params.telemetry),
+        Arc::clone(params.clock),
+        Arc::clone(&params.core.metrics),
+        Arc::clone(&params.core.signals),
+    );
+    TrajectoryCoordinator::new(TrajectoryCoordinatorInit {
         live_config: Arc::clone(params.live_config),
         hooks: Arc::clone(&params.core.hooks),
         signals: Arc::clone(&params.core.signals),
@@ -873,6 +862,7 @@ fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDrive
         blobs: params.blobs,
         oracle: params.oracle,
         infer: params.core.infer.clone(),
+        arbiter,
         telemetry: Arc::clone(params.telemetry),
         metrics: Arc::clone(&params.core.metrics),
         clock: Arc::clone(params.clock),

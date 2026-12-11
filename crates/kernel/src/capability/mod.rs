@@ -25,7 +25,9 @@ pub use staging::{
     resolve_scoped_access,
 };
 
-pub(crate) use executor::{BatchDeps, BatchOutcome, execute_batch, execute_staged_action};
+pub(crate) use executor::{
+    BatchCallOutcome, BatchDeps, BatchOutcome, execute_batch, execute_staged_action,
+};
 pub(crate) use guard::BudgetTracker;
 pub(crate) use offload::ReadBlobCapability;
 pub(crate) use registry::RemoteCapabilityGroup;

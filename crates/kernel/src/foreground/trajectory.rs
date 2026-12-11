@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use proto::event::{EventKind, Part, Source};
+use proto::event::{EventKind, Part, Source, TrajectoryTrigger};
 
 use crate::capability::{ExecutionMode, ResourceAccess, StagedAction, StagedActionBuffer};
 use crate::foreground::{ForegroundCompaction, ForegroundHistorySnapshot};
@@ -20,7 +20,20 @@ use crate::store::{
     ForegroundCommitFootprint, NewEvent, channel_input_idempotency_key, flatten_parts_preview,
 };
 
-const MAX_COMMIT_SUMMARY_BYTES: usize = 512;
+const MAX_COMMIT_SUMMARY_BYTES: usize = 768;
+const MAX_COMMIT_SUMMARY_ACTIONS: usize = 6;
+const MAX_COMMIT_ACTION_ARGS_BYTES: usize = 120;
+const EXCERPT_MARKER: &str = " ... ";
+
+/// Result of append-only mid-flight revision coalescing on a [`SpeculativeTrajectory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoalescedDelta {
+    /// Staged actions removed from `B_u` before execution.
+    pub pruned: Vec<StagedAction>,
+    /// Newly appended tail context items (`<revocation_note>` when `pruned` is non-empty, followed
+    /// by the newly coalesced `EventKind::User` items) ready to extend `ctx.items` append-only.
+    pub appended_items: Vec<EventKind>,
+}
 
 /// One entry buffered inside a [`SpeculativeTrajectory`] delta (`δ_u`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,7 +275,8 @@ impl SpeculativeTrajectory {
         &mut self,
         revoked_call_ids: &BTreeSet<String>,
         new_envelopes: Vec<Envelope>,
-    ) -> Vec<StagedAction> {
+    ) -> CoalescedDelta {
+        let start = self.entries.len();
         let pruned = self.staged.prune_calls(revoked_call_ids);
         if !pruned.is_empty() {
             let mut note = String::from(
@@ -277,7 +291,57 @@ impl SpeculativeTrajectory {
                 .push(TrajectoryEntry::RevocationNote { text: note });
         }
         self.push_envelopes(new_envelopes);
-        pruned
+        let appended_items = self.entries[start..]
+            .iter()
+            .map(project_trajectory_entry)
+            .collect();
+        CoalescedDelta {
+            pruned,
+            appended_items,
+        }
+    }
+
+    /// Projects the newest up to `max_count` executed (non-staged, non-pruned) capability calls
+    /// recorded in this trajectory for compact commit and arbiter footprints.
+    #[must_use]
+    pub(crate) fn executed_action_summaries(
+        &self,
+        max_count: usize,
+        max_args_bytes: usize,
+    ) -> Vec<String> {
+        if max_count == 0 {
+            return Vec::new();
+        }
+        let staged_ids: BTreeSet<&str> = self
+            .staged
+            .actions()
+            .iter()
+            .map(|action| action.call_id.as_str())
+            .collect();
+        let mut actions = Vec::new();
+        for entry in &self.entries {
+            let TrajectoryEntry::Event {
+                kind: EventKind::Assistant(turn),
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            for call in &turn.calls {
+                if staged_ids.contains(call.call_id.as_str())
+                    || self.pruned_call_ids.contains(&call.call_id)
+                {
+                    continue;
+                }
+                actions.push(format_action_summary(
+                    &call.name,
+                    &call.args,
+                    max_args_bytes,
+                ));
+            }
+        }
+        let start = actions.len().saturating_sub(max_count);
+        actions.split_off(start)
     }
 
     /// Replaces the temporary `"status": "staged"` result recorded for `call_id` with its true
@@ -311,30 +375,7 @@ impl SpeculativeTrajectory {
     /// Projects all in-memory trajectory entries into `Zone 3B` [`EventKind`] items for `Context`.
     #[must_use]
     pub fn context_items(&self) -> Vec<EventKind> {
-        let mut out = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            match entry {
-                TrajectoryEntry::Event {
-                    kind, interrupted, ..
-                } => {
-                    let projected = match kind {
-                        EventKind::Assistant(turn) if *interrupted => {
-                            let mut patched = turn.clone();
-                            patched.parts.push(Part::text("[interrupted]"));
-                            EventKind::Assistant(patched)
-                        }
-                        other => other.clone(),
-                    };
-                    out.push(projected);
-                }
-                TrajectoryEntry::RevocationNote { text } => {
-                    out.push(EventKind::User {
-                        parts: vec![Part::text(text.clone())],
-                    });
-                }
-            }
-        }
-        out
+        self.entries.iter().map(project_trajectory_entry).collect()
     }
 
     /// Extracts all `EventKind::User` [`Part`]s buffered in this trajectory for `BeforeInfer` hooks.
@@ -424,7 +465,13 @@ impl SpeculativeTrajectory {
             );
         }
 
-        let summary = build_commit_summary(&user_snippets, assistant_snippet.as_deref());
+        let executed_actions = self
+            .executed_action_summaries(MAX_COMMIT_SUMMARY_ACTIONS, MAX_COMMIT_ACTION_ARGS_BYTES);
+        let summary = build_commit_summary(
+            &user_snippets,
+            &executed_actions,
+            assistant_snippet.as_deref(),
+        );
         let footprint = ForegroundCommitFootprint {
             reads: self.executed_reads.iter().cloned().collect(),
             writes: self.executed_writes.iter().cloned().collect(),
@@ -469,14 +516,66 @@ impl SpeculativeTrajectory {
     }
 }
 
-fn build_commit_summary(user_snippets: &[String], assistant_snippet: Option<&str>) -> String {
+/// Maps a slice of incoming Foreground [`Envelope`]s onto [`TrajectoryTrigger`] wire descriptors.
+#[must_use]
+pub(crate) fn envelopes_to_triggers(envelopes: &[Envelope]) -> Vec<TrajectoryTrigger> {
+    envelopes
+        .iter()
+        .map(|env| TrajectoryTrigger::new(env.source.clone(), env.channel_event_id))
+        .collect()
+}
+
+pub(crate) fn format_action_summary(
+    name: &str,
+    args: &proto::Value,
+    max_args_bytes: usize,
+) -> String {
+    let compact = crate::text::collapse_whitespace(&args.to_string());
+    let preview = crate::text::excerpt_head_tail(&compact, max_args_bytes, EXCERPT_MARKER);
+    format!("{name}({preview})")
+}
+
+fn project_trajectory_entry(entry: &TrajectoryEntry) -> EventKind {
+    match entry {
+        TrajectoryEntry::Event {
+            kind, interrupted, ..
+        } => match kind {
+            EventKind::Assistant(turn) if *interrupted => {
+                let mut patched = turn.clone();
+                patched.parts.push(Part::text("[interrupted]"));
+                EventKind::Assistant(patched)
+            }
+            other => other.clone(),
+        },
+        TrajectoryEntry::RevocationNote { text } => EventKind::User {
+            parts: vec![Part::text(text.clone())],
+        },
+    }
+}
+
+fn build_commit_summary(
+    user_snippets: &[String],
+    executed_actions: &[String],
+    assistant_snippet: Option<&str>,
+) -> String {
     let mut raw = String::new();
     if !user_snippets.is_empty() {
         let joined_users = user_snippets.join(" | ");
         let _ = write!(
             raw,
             "input: {}",
-            crate::text::truncate_utf8(&joined_users, 220, "...")
+            crate::text::excerpt_head_tail(&joined_users, 260, EXCERPT_MARKER)
+        );
+    }
+    if !executed_actions.is_empty() {
+        if !raw.is_empty() {
+            raw.push_str(" | ");
+        }
+        let joined_actions = executed_actions.join(", ");
+        let _ = write!(
+            raw,
+            "actions: {}",
+            crate::text::excerpt_head_tail(&joined_actions, 220, EXCERPT_MARKER)
         );
     }
     if let Some(reply) = assistant_snippet {
@@ -486,8 +585,8 @@ fn build_commit_summary(user_snippets: &[String], assistant_snippet: Option<&str
         let _ = write!(
             raw,
             "reply: {}",
-            crate::text::truncate_utf8(reply, 240, "...")
+            crate::text::excerpt_head_tail(reply, 260, EXCERPT_MARKER)
         );
     }
-    crate::text::truncate_utf8(&raw, MAX_COMMIT_SUMMARY_BYTES, "...")
+    crate::text::excerpt_head_tail(&raw, MAX_COMMIT_SUMMARY_BYTES, EXCERPT_MARKER)
 }

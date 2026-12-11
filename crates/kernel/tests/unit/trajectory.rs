@@ -219,12 +219,13 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
 
     // Coalesce a new user revision revoking only `c1`: KV prefix stays byte-identical AND
     // pruned `c1`'s write immediately drops out of `write_resources()` (zero stale false conflicts).
-    let pruned = traj.append_coalesced_arrival(
+    let coalesced = traj.append_coalesced_arrival(
         &BTreeSet::from(["c1".to_owned()]),
         vec![channel_envelope(43, "actually skip cli message")?],
     );
-    assert_eq!(pruned.len(), 1);
-    assert_eq!(pruned[0].call_id, "c1");
+    assert_eq!(coalesced.pruned.len(), 1);
+    assert_eq!(coalesced.pruned[0].call_id, "c1");
+    assert_eq!(coalesced.appended_items.len(), 2);
     assert_eq!(traj.staged_actions().len(), 1);
     assert_eq!(traj.staged_actions()[0].call_id, "c2");
     assert!(
@@ -238,6 +239,11 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
         &items_after[..prefix_before.len()],
         prefix_before.as_slice(),
         "append_coalesced_arrival must preserve exact prior KV-cache prefix"
+    );
+    assert_eq!(
+        &items_after[prefix_before.len()..],
+        coalesced.appended_items.as_slice(),
+        "appended_items must match exact tail projection of context_items"
     );
     assert!(matches!(
         &traj.entries()[prefix_before.len()],
@@ -289,7 +295,9 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
     ));
     assert_eq!(batch.footprint.reads, vec!["kernel:bot:bot_1".to_owned()]);
     assert_eq!(batch.footprint.writes, vec!["kernel:bot:bot_1".to_owned()]);
-    assert!(batch.footprint.summary.len() <= 512);
+    assert!(batch.footprint.summary.len() <= 768);
+    assert!(batch.footprint.summary.contains("actions: talk("));
+    assert!(!batch.footprint.summary.contains("send("));
     assert!(batch.footprint.summary.contains("Skipped cli send"));
     Ok(())
 }

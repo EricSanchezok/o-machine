@@ -28,7 +28,7 @@ use crate::runtime::Envelope;
 use crate::signal::SignalBus;
 use crate::store::{BlobStore, flatten_parts_preview};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
-use crate::text::{collapse_whitespace, truncate_utf8};
+use crate::text::{collapse_whitespace, excerpt_head_tail, truncate_utf8};
 
 /// Default wall-clock budget for a single Tier-2 semantic arbiter call before fail-closed fallback.
 pub const DEFAULT_ARBITER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,12 +38,15 @@ pub const DEFAULT_ARBITER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_VALIDATION_COMMITS: usize = 16;
 
 const MAX_FOOTPRINT_INPUTS: usize = 6;
-const MAX_INPUT_PREVIEW_BYTES: usize = 256;
+const MAX_INPUT_PREVIEW_BYTES: usize = 512;
 const MAX_FOOTPRINT_STAGED: usize = 16;
-const MAX_STAGED_ARGS_BYTES: usize = 200;
-const MAX_REPLY_PREVIEW_BYTES: usize = 320;
+const MAX_STAGED_ARGS_BYTES: usize = 320;
+const MAX_FOOTPRINT_EXECUTED_ACTIONS: usize = 8;
+const MAX_EXECUTED_ACTION_ARGS_BYTES: usize = 200;
+const MAX_REPLY_PREVIEW_BYTES: usize = 512;
 const MAX_PROMPT_RESOURCES: usize = 32;
 const MAX_TRACE_REASON_BYTES: usize = 200;
+const EXCERPT_MARKER: &str = " ... ";
 const ARRIVAL_MAX_TOKENS: u32 = 200;
 const VALIDATION_MAX_TOKENS: u32 = 160;
 
@@ -59,7 +62,7 @@ pub struct StagedActionDigest {
     pub call_id: String,
     /// Encoded capability name (`send`, `talk`, `<group>__<tool>`, etc.).
     pub tool: String,
-    /// Whitespace-collapsed, UTF-8-bounded JSON argument preview (`<= 200` bytes).
+    /// Whitespace-collapsed, head/tail UTF-8-bounded JSON argument preview (`<= 320` bytes).
     pub args_preview: String,
 }
 
@@ -69,19 +72,39 @@ pub struct StagedActionDigest {
 /// while keeping scoped `reads` and `writes` lossless for exact Tier-1 intersection checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrajectoryFootprint {
-    /// Recent user input previews (newest up to 6 entries, each `<= 256` UTF-8 bytes).
+    /// Recent user input previews (newest up to 6 entries, each `<= 512` UTF-8 bytes).
     pub inputs: Vec<String>,
     /// Lossless deduplicated sorted scoped read resource keys (`R^res`).
     pub reads: Vec<String>,
     /// Lossless deduplicated sorted scoped write resource keys (`W^res`).
     pub writes: Vec<String>,
+    /// Recent executed non-`B_u` capability action summaries (newest up to 8 entries).
+    pub executed_actions: Vec<String>,
     /// Pending `Deferrable` staged actions currently buffered in `B_u` (up to 16 entries).
     pub staged_actions: Vec<StagedActionDigest>,
-    /// Latest non-empty assistant reply preview (`<= 320` UTF-8 bytes, omitting reasoning).
+    /// Latest non-empty assistant reply preview (`<= 512` UTF-8 bytes, omitting reasoning).
     pub latest_reply: Option<String>,
 }
 
 impl TrajectoryFootprint {
+    /// Seeds an initial footprint directly from arrival [`Envelope`]s before a newly spawned
+    /// trajectory captures its first history snapshot, preventing spawn-window arrival races.
+    #[must_use]
+    pub fn from_envelopes(envelopes: &[Envelope]) -> Self {
+        let mut inputs: Vec<String> = envelopes
+            .iter()
+            .filter_map(|env| {
+                let preview = summarize_text_parts(&env.parts, MAX_INPUT_PREVIEW_BYTES);
+                (!preview.is_empty()).then_some(preview)
+            })
+            .collect();
+        let start = inputs.len().saturating_sub(MAX_FOOTPRINT_INPUTS);
+        Self {
+            inputs: inputs.split_off(start),
+            ..Self::default()
+        }
+    }
+
     /// Projects a bounded semantic footprint and lossless resource sets directly from `trajectory`
     /// in memory with zero LLM cost.
     #[must_use]
@@ -114,6 +137,10 @@ impl TrajectoryFootprint {
         let inputs = all_inputs.split_off(start);
         let reads: Vec<String> = trajectory.read_resources().into_iter().collect();
         let writes: Vec<String> = trajectory.write_resources().into_iter().collect();
+        let executed_actions = trajectory.executed_action_summaries(
+            MAX_FOOTPRINT_EXECUTED_ACTIONS,
+            MAX_EXECUTED_ACTION_ARGS_BYTES,
+        );
         let staged_actions: Vec<StagedActionDigest> = trajectory
             .staged_actions()
             .iter()
@@ -123,7 +150,11 @@ impl TrajectoryFootprint {
                 StagedActionDigest {
                     call_id: action.call_id.clone(),
                     tool: action.name.clone(),
-                    args_preview: truncate_utf8(&compact_args, MAX_STAGED_ARGS_BYTES, "..."),
+                    args_preview: excerpt_head_tail(
+                        &compact_args,
+                        MAX_STAGED_ARGS_BYTES,
+                        EXCERPT_MARKER,
+                    ),
                 }
             })
             .collect();
@@ -132,8 +163,30 @@ impl TrajectoryFootprint {
             inputs,
             reads,
             writes,
+            executed_actions,
             staged_actions,
             latest_reply,
+        }
+    }
+
+    /// Eagerly folds a newly coalesced arrival and pruned `call_id`s into a live cached footprint
+    /// so back-to-back arrivals observe the coalesced state before the worker wakes up.
+    pub(crate) fn apply_coalesced_preview(
+        &mut self,
+        incoming: &Envelope,
+        revoked_call_ids: &BTreeSet<String>,
+    ) {
+        if !revoked_call_ids.is_empty() {
+            self.staged_actions
+                .retain(|action| !revoked_call_ids.contains(&action.call_id));
+        }
+        let preview = summarize_text_parts(&incoming.parts, MAX_INPUT_PREVIEW_BYTES);
+        if !preview.is_empty() {
+            self.inputs.push(preview);
+            if self.inputs.len() > MAX_FOOTPRINT_INPUTS {
+                let excess = self.inputs.len() - MAX_FOOTPRINT_INPUTS;
+                self.inputs.drain(..excess);
+            }
         }
     }
 
@@ -148,6 +201,9 @@ impl TrajectoryFootprint {
             "writes".to_owned(),
             json!(format_bounded_resources(&self.writes)),
         );
+        if !self.executed_actions.is_empty() {
+            obj.insert("executed_actions".to_owned(), json!(self.executed_actions));
+        }
         obj.insert("staged_actions".to_owned(), json!(self.staged_actions));
         if let Some(reply) = &self.latest_reply {
             obj.insert("latest_reply".to_owned(), json!(reply));
@@ -678,7 +734,7 @@ fn build_validation_prompt(
 
 fn summarize_text_parts(parts: &[proto::event::Part], max_bytes: usize) -> String {
     let compact = collapse_whitespace(&flatten_parts_preview(parts));
-    truncate_utf8(&compact, max_bytes, "...")
+    excerpt_head_tail(&compact, max_bytes, EXCERPT_MARKER)
 }
 
 fn format_bounded_resources(resources: &[String]) -> Vec<String> {

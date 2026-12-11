@@ -32,10 +32,24 @@ impl TimelineApi<'_> {
         decode_value("timeline.submit", payload)
     }
 
-    /// Purges queued inputs for `source_id` (or bound token source) and cancels active turn if owned (`"timeline.cancel"`).
-    pub async fn cancel(&self, source_id: Option<&SourceId>) -> Result<SourceId> {
-        let body = source_id.map_or_else(|| json!({}), |src| json!({ "source_id": src }));
-        let payload = self.0.control_ok("timeline.cancel", body).await?;
+    /// Purges queued inputs for `source_id` (or bound token source) and cancels active turn(s),
+    /// optionally targeting one specific `turn_id` (`"timeline.cancel"`).
+    pub async fn cancel(
+        &self,
+        source_id: Option<&SourceId>,
+        turn_id: Option<u64>,
+    ) -> Result<SourceId> {
+        let mut req = Map::new();
+        if let Some(src) = source_id {
+            req.insert("source_id".to_owned(), json!(src));
+        }
+        if let Some(tid) = turn_id {
+            req.insert("turn_id".to_owned(), json!(tid));
+        }
+        let payload = self
+            .0
+            .control_ok("timeline.cancel", Value::Object(req))
+            .await?;
         decode_field("timeline.cancel", payload, "source_id")
     }
 

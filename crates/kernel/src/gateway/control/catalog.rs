@@ -356,12 +356,18 @@ fn timeline_service() -> ControlServiceSummary {
                     "required": ["parts"],
                     "additionalProperties": false
                 })),
-            ControlActionSpec::new("cancel", "Purge queued source inputs and abort active turn")
-                .with_input_schema(json!({
-                    "type": "object",
-                    "properties": { "source_id": { "type": "string" } },
-                    "additionalProperties": false
-                })),
+            ControlActionSpec::new(
+                "cancel",
+                "Purge queued source inputs and abort active turn(s), optionally targeting one turn_id",
+            )
+            .with_input_schema(json!({
+                "type": "object",
+                "properties": {
+                    "source_id": { "type": "string" },
+                    "turn_id": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            })),
             ControlActionSpec::new(
                 "context",
                 "Inspect read-only context token occupancy and compaction state",

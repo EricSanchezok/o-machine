@@ -13,6 +13,7 @@ mod capability;
 mod client_surface;
 mod commutativity;
 mod compaction;
+mod concurrent_foreground;
 mod extension_ecosystem;
 mod extension_primitives;
 mod gateway;

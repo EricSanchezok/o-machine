@@ -138,10 +138,22 @@ async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
 
 async fn handle_cancel(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let source_id = resolve_authoritative_source_id(policy, payload)?;
+    let turn_id = optional_u64(payload, "turn_id")?;
+    if turn_id == Some(0) {
+        return Err(KernelError::InvalidArgument(
+            "'turn_id' must be >= 1".to_owned(),
+        ));
+    }
     let abort_foreground_only_if_owned = policy.extension.is_some();
-    gw.cancel_source_and_abort_foreground(&source_id, abort_foreground_only_if_owned)
+    gw.cancel_source_and_abort_foreground(&source_id, turn_id, abort_foreground_only_if_owned)
         .await;
-    Ok(json!({ "source_id": source_id, "cancelled": true }))
+    let mut receipt = json!({ "source_id": source_id, "cancelled": true });
+    if let Some(tid) = turn_id
+        && let Some(obj) = receipt.as_object_mut()
+    {
+        obj.insert("turn_id".to_owned(), json!(tid));
+    }
+    Ok(receipt)
 }
 
 fn foreground_inspect_deps(gw: &Gateway) -> ForegroundInspectDeps<'_> {

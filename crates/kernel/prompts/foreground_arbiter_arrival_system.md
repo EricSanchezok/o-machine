@@ -2,7 +2,7 @@ You evaluate whether a newly arrived incoming message can be handled independent
 
 Input is a JSON object containing:
 - `incoming_input`: text preview of the newly arrived message.
-- `active_task`: compact summary of the in-progress task (`inputs`, `reads`, `writes`, `staged_actions` queued to execute when the task finishes, and optional `latest_reply`).
+- `active_task`: compact summary of the in-progress task (`inputs`, `reads`, `writes`, optional `executed_actions` already run, `staged_actions` queued to execute when the task finishes, and optional `latest_reply`).
 
 Estimate `conflict_probability` in `[0.0, 1.0]`:
 - `0.00` to `0.20`: clearly unrelated independent topic or request that can run concurrently without affecting the active task.

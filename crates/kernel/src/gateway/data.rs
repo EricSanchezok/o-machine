@@ -149,12 +149,17 @@ impl Drop for DataSession {
 }
 
 pub(super) struct ActiveForegroundTurn {
-    seq: u64,
     trigger_sources: Vec<Option<SourceId>>,
     abort: CancelToken,
 }
 
 impl ActiveForegroundTurn {
+    fn includes_source(&self, source_id: &SourceId) -> bool {
+        self.trigger_sources
+            .iter()
+            .any(|src| src.as_ref() == Some(source_id))
+    }
+
     fn is_exclusively_owned_by(&self, source_id: &SourceId) -> bool {
         !self.trigger_sources.is_empty()
             && self
@@ -164,18 +169,16 @@ impl ActiveForegroundTurn {
     }
 }
 
-/// RAII guard unregistering Foreground's active `turn_abort` token from [`Gateway`] on drop.
+/// RAII guard unregistering one active Foreground trajectory's `turn_abort` token from [`Gateway`].
 pub(crate) struct ActiveForegroundGuard {
-    slot: Arc<Mutex<Option<ActiveForegroundTurn>>>,
-    seq: u64,
+    turns: Arc<Mutex<BTreeMap<u64, ActiveForegroundTurn>>>,
+    turn_id: u64,
 }
 
 impl Drop for ActiveForegroundGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock()
-            && guard.as_ref().is_some_and(|t| t.seq == self.seq)
-        {
-            *guard = None;
+        if let Ok(mut map) = self.turns.lock() {
+            map.remove(&self.turn_id);
         }
     }
 }
@@ -183,11 +186,16 @@ impl Drop for ActiveForegroundGuard {
 impl ForegroundDataPlane for Gateway {
     fn register_foreground_turn(
         &self,
+        turn_id: u64,
         turn_abort: CancelToken,
         trigger_sources: Vec<Option<SourceId>>,
     ) -> ForegroundTurnGuard {
-        let guard = Self::register_foreground_turn(self, turn_abort, trigger_sources);
+        let guard = Self::register_foreground_turn(self, turn_id, turn_abort, trigger_sources);
         ForegroundTurnGuard::new(move || drop(guard))
+    }
+
+    fn add_foreground_turn_sources(&self, turn_id: u64, sources: &[Option<SourceId>]) {
+        Self::add_foreground_turn_sources(self, turn_id, sources);
     }
 
     fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
@@ -211,29 +219,43 @@ impl Gateway {
         )
     }
 
-    /// Registers an active Foreground `turn_abort` token alongside its triggering source IDs so
-    /// operator `DataClientFrame::Cancel` can preempt unconditionally while extension
-    /// `timeline.cancel` only aborts turns exclusively triggered by that extension.
+    /// Registers an active Foreground trajectory's `turn_abort` token keyed by `turn_id` alongside
+    /// its triggering source IDs so operator `Cancel` targets matching turns (with full-abort
+    /// fallback when none match) while extension `timeline.cancel` only aborts turns exclusively
+    /// owned by that extension.
     pub(crate) fn register_foreground_turn(
         &self,
+        turn_id: u64,
         turn_abort: CancelToken,
         trigger_sources: Vec<Option<SourceId>>,
     ) -> ActiveForegroundGuard {
-        let seq = self.next_foreground_seq.fetch_add(1, Ordering::Relaxed);
         {
-            let mut slot = self
-                .active_foreground_abort
+            let mut map = self
+                .active_foreground_turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some(ActiveForegroundTurn {
-                seq,
-                trigger_sources,
-                abort: turn_abort,
-            });
+            map.insert(
+                turn_id,
+                ActiveForegroundTurn {
+                    trigger_sources,
+                    abort: turn_abort,
+                },
+            );
         }
         ActiveForegroundGuard {
-            slot: Arc::clone(&self.active_foreground_abort),
-            seq,
+            turns: Arc::clone(&self.active_foreground_turns),
+            turn_id,
+        }
+    }
+
+    /// Appends newly coalesced triggering sources onto an active Foreground turn.
+    pub(crate) fn add_foreground_turn_sources(&self, turn_id: u64, sources: &[Option<SourceId>]) {
+        let mut map = self
+            .active_foreground_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&turn_id) {
+            entry.trigger_sources.extend(sources.iter().cloned());
         }
     }
 
@@ -443,7 +465,7 @@ impl Gateway {
     }
 
     /// Passively appends one immutable event onto `Timeline::Channel` or `Timeline::Foreground`
-    /// without running `BeforeInput` hooks or waking `ForegroundDriver`.
+    /// without running `BeforeInput` hooks or waking `TrajectoryCoordinator`.
     ///
     /// - `Channel(source_id)`: accepts `User` (`interrupted == false`) and `Assistant` (with
     ///   optional `interrupted: true`), pins blobs, commits atomically, and pushes live
@@ -776,7 +798,7 @@ impl Gateway {
                 Ok(())
             }
             DataClientFrame::Cancel => {
-                self.cancel_source_and_abort_foreground(session.source_id(), false)
+                self.cancel_source_and_abort_foreground(session.source_id(), None, false)
                     .await;
                 Ok(())
             }
@@ -822,34 +844,55 @@ impl Gateway {
     pub(super) async fn cancel_source_and_abort_foreground(
         &self,
         source_id: &SourceId,
+        turn_id: Option<u64>,
         only_if_owned_by_source: bool,
     ) {
-        self.foreground_inbox.purge_source(source_id);
+        if turn_id.is_none() {
+            self.foreground_inbox.purge_source(source_id);
 
-        if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {
-            for (key, raw) in rows {
-                if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
-                    && &item.source.id == source_id
-                {
-                    let _ = self.state.delete(&key).await;
+            if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {
+                for (key, raw) in rows {
+                    if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
+                        && &item.source.id == source_id
+                    {
+                        let _ = self.state.delete(&key).await;
+                    }
                 }
             }
         }
 
-        let token = {
-            let slot = self
-                .active_foreground_abort
+        let tokens: Vec<CancelToken> = {
+            let map = self
+                .active_foreground_turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.as_ref().and_then(|active| {
-                if !only_if_owned_by_source || active.is_exclusively_owned_by(source_id) {
-                    Some(active.abort.clone())
+            if let Some(target_id) = turn_id {
+                map.get(&target_id)
+                    .filter(|active| {
+                        !only_if_owned_by_source || active.is_exclusively_owned_by(source_id)
+                    })
+                    .map(|active| active.abort.clone())
+                    .into_iter()
+                    .collect()
+            } else if only_if_owned_by_source {
+                map.values()
+                    .filter(|active| active.is_exclusively_owned_by(source_id))
+                    .map(|active| active.abort.clone())
+                    .collect()
+            } else {
+                let matching: Vec<CancelToken> = map
+                    .values()
+                    .filter(|active| active.includes_source(source_id))
+                    .map(|active| active.abort.clone())
+                    .collect();
+                if matching.is_empty() {
+                    map.values().map(|active| active.abort.clone()).collect()
                 } else {
-                    None
+                    matching
                 }
-            })
+            }
         };
-        if let Some(cancel) = token {
+        for cancel in tokens {
             self.metrics.inc_preempted_steps();
             cancel.cancel();
         }

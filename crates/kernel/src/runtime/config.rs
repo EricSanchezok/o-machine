@@ -118,7 +118,7 @@ impl LiveConfigSnapshot {
     }
 }
 
-/// Thread-safe hot-reloadable configuration cell shared across `Kernel`, `ForegroundDriver`,
+/// Thread-safe hot-reloadable configuration cell shared across `Kernel`, `TrajectoryCoordinator`,
 /// `ForegroundCompactor`, `BotPool`, `Gateway`, and `ReadBlobCapability`.
 #[derive(Debug)]
 pub(crate) struct LiveConfig {

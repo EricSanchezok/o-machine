@@ -2636,7 +2636,10 @@ async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult 
         }
     }
 
-    let h = TestHarness::new();
+    // Exercises inline direct-execution `send(reply_to)` error & receipt echo within one turn.
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = TestHarness::with_config(cfg);
     let seen_hook_replies = Arc::new(std::sync::Mutex::new(Vec::new()));
     h.kernel.hooks().register(
         "test_capture_reply",

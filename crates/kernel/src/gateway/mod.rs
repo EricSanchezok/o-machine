@@ -13,7 +13,7 @@ mod identity;
 mod pairing;
 mod signal;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -136,12 +136,11 @@ pub struct Gateway {
     inference_limiter: ExtensionInferenceLimiter,
     signal_causal: SignalCausalTracker,
     signal_emit_limiter: SignalEmitLimiter,
-    active_foreground_abort: Arc<Mutex<Option<ActiveForegroundTurn>>>,
+    active_foreground_turns: Arc<Mutex<BTreeMap<u64, ActiveForegroundTurn>>>,
     session_stream_capacity: usize,
     max_sync_batch: usize,
     live_config: Arc<LiveConfig>,
     next_session_id: AtomicU64,
-    next_foreground_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -199,12 +198,11 @@ impl Gateway {
             inference_limiter: ExtensionInferenceLimiter::default(),
             signal_causal: SignalCausalTracker::default(),
             signal_emit_limiter: SignalEmitLimiter::default(),
-            active_foreground_abort: Arc::new(Mutex::new(None)),
+            active_foreground_turns: Arc::new(Mutex::new(BTreeMap::new())),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
             live_config: init.live_config,
             next_session_id: AtomicU64::new(1),
-            next_foreground_seq: AtomicU64::new(1),
         }
     }
 

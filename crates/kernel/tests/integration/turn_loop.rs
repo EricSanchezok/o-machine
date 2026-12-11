@@ -77,7 +77,10 @@ impl Capability for FailingCapability {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_tool() -> TestResult {
-    let h = Arc::new(TestHarness::new());
+    // Exercises single-lane `PriorityInbox` step-boundary folding (`max_concurrent_trajectories = 1`).
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = Arc::new(TestHarness::with_config(cfg));
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     h.kernel.capabilities().register_group(

@@ -779,8 +779,10 @@ fn script_multimodal_pdf_and_chart_flow(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report() -> TestResult {
+    // Exercises inline direct-execution `send` blank-parts validation receipt inside a single turn.
     let mut cfg = TestHarness::default_config();
     cfg.ephemeral_blob_ttl = std::time::Duration::from_secs(60);
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
     let h = TestHarness::with_config(cfg);
 
     let pdf_id = h
@@ -1909,7 +1911,10 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
 #[allow(clippy::too_many_lines)]
 async fn patch_bot_and_stop_emit_compact_receipts_and_bot_receives_utc_runtime_snapshot()
 -> TestResult {
-    let h = TestHarness::new();
+    // Exercises inline direct-execution `patch_bot` / `stop` receipts and immediate next-step `query_bots`.
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = TestHarness::with_config(cfg);
     let bot = h
         .kernel
         .bots()
