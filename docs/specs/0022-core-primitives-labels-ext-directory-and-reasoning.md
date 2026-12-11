@@ -56,7 +56,7 @@ Execute in four atomic verified commits on `main` followed by full-chain reconci
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo test --workspace --all-features`
 - `cargo test --doc --workspace --all-features`
-- Dedicated unit and integration suites covering K1–K4 across `proto`, `storage` (including SQLite `v1 -> v2` migration), `oracle` (all 4 protocols), `kernel`, `gateway`, `sdk`, `apps/server`, and `apps/cli`.
+- Dedicated unit and integration suites covering K1–K4 across `proto`, `storage` (canonical pre-1.0 SQLite schema), `oracle` (all 4 protocols), `kernel`, `gateway`, `sdk`, `apps/server`, and `apps/cli`.
 
 ## Evidence
 

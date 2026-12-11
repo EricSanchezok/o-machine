@@ -286,13 +286,16 @@ pub fn expose_event_idempotency_key(
     stored_key: Option<&str>,
 ) -> Option<String> {
     let raw = stored_key?;
-    if matches!(stream, EventStream::Foreground)
-        && let Some(src) = source
-    {
-        let src_id = src.id.as_str();
-        let prefix = format!("{}:{src_id}:", src_id.len());
-        if let Some(stripped) = raw.strip_prefix(&prefix) {
-            return Some(stripped.to_owned());
+    if matches!(stream, EventStream::Foreground) {
+        if raw.starts_with("kernel:") {
+            return None;
+        }
+        if let Some(src) = source {
+            let src_id = src.id.as_str();
+            let prefix = format!("{}:{src_id}:", src_id.len());
+            if let Some(stripped) = raw.strip_prefix(&prefix) {
+                return Some(stripped.to_owned());
+            }
         }
     }
     Some(raw.to_owned())

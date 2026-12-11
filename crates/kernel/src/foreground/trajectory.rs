@@ -67,8 +67,8 @@ pub struct SpeculativeTrajectory {
     entries: Vec<TrajectoryEntry>,
     staged: StagedActionBuffer,
     pruned_call_ids: BTreeSet<String>,
-    reads: BTreeSet<String>,
-    writes: BTreeSet<String>,
+    executed_reads: BTreeSet<String>,
+    executed_writes: BTreeSet<String>,
 }
 
 impl SpeculativeTrajectory {
@@ -88,8 +88,8 @@ impl SpeculativeTrajectory {
             entries: Vec::with_capacity(initial_envelopes.len()),
             staged: StagedActionBuffer::default(),
             pruned_call_ids: BTreeSet::new(),
-            reads: BTreeSet::new(),
-            writes: BTreeSet::new(),
+            executed_reads: BTreeSet::new(),
+            executed_writes: BTreeSet::new(),
         };
         traj.push_envelopes(initial_envelopes);
         traj
@@ -140,9 +140,7 @@ impl SpeculativeTrajectory {
         if self.leased {
             ExecutionMode::Direct
         } else {
-            ExecutionMode::Speculative {
-                turn_id: self.turn_id,
-            }
+            ExecutionMode::Speculative
         }
     }
 
@@ -176,18 +174,27 @@ impl SpeculativeTrajectory {
         discarded
     }
 
-    /// Borrows the deduplicated sorted set of scoped read resources (`R^res`).
-    #[inline]
+    /// Computes the live deduplicated sorted set of scoped read resources (`R^res`),
+    /// merging already-executed calls with still-pending actions in `B_u`.
     #[must_use]
-    pub const fn read_resources(&self) -> &BTreeSet<String> {
-        &self.reads
+    pub fn read_resources(&self) -> BTreeSet<String> {
+        let mut reads = self.executed_reads.clone();
+        for action in self.staged.actions() {
+            reads.extend(action.access.reads.iter().cloned());
+        }
+        reads
     }
 
-    /// Borrows the deduplicated sorted set of scoped write resources (`W^res`).
-    #[inline]
+    /// Computes the live deduplicated sorted set of scoped write resources (`W^res`),
+    /// merging already-executed calls with still-pending actions in `B_u` (so pruned actions
+    /// immediately drop out of the write set).
     #[must_use]
-    pub const fn write_resources(&self) -> &BTreeSet<String> {
-        &self.writes
+    pub fn write_resources(&self) -> BTreeSet<String> {
+        let mut writes = self.executed_writes.clone();
+        for action in self.staged.actions() {
+            writes.extend(action.access.writes.iter().cloned());
+        }
+        writes
     }
 
     /// Returns all channel input `Event::id`s currently attached to this trajectory.
@@ -230,19 +237,20 @@ impl SpeculativeTrajectory {
             .collect()
     }
 
-    /// Merges one call's resolved scoped resource footprint into `R^res` and `W^res`.
+    /// Merges one executed call's resolved scoped resource footprint into `R^res` and `W^res`.
     pub fn record_access(&mut self, access: &ResourceAccess) {
         for res in &access.reads {
-            self.reads.insert(res.clone());
+            self.executed_reads.insert(res.clone());
         }
         for res in &access.writes {
-            self.writes.insert(res.clone());
+            self.executed_writes.insert(res.clone());
         }
     }
 
-    /// Buffers a `Deferrable` action into private `B_u` and records its resource footprint.
+    /// Buffers a `Deferrable` action into private `B_u` (its footprint contributes to
+    /// [`Self::read_resources`] / [`Self::write_resources`] while staged, drops automatically if
+    /// pruned, and enters the executed footprint via [`Self::record_access`] on flush).
     pub fn stage_action(&mut self, action: StagedAction) {
-        self.record_access(&action.access);
         self.staged.push(action);
     }
 
@@ -347,15 +355,22 @@ impl SpeculativeTrajectory {
 
     /// Distills durable commit events and a bounded [`ForegroundCommitFootprint`]:
     /// - strips ephemeral [`TrajectoryEntry::RevocationNote`] entries,
-    /// - rewrites pruned or un-flushed staged `CapabilityResult` entries to
+    /// - rewrites pruned or still-buffered un-flushed `CapabilityResult` entries to
     ///   `[cancelled before commit]` (preserving strict 1:1 `tool_use` ↔ `tool_result` pairing),
-    /// - summarizes user trigger + assistant outcome within 512 UTF-8 bytes.
+    /// - records only actually-executed reads/writes and summarizes user trigger + assistant
+    ///   outcome within 512 UTF-8 bytes.
     #[must_use]
     pub fn normalize_for_commit(&self) -> CommitBatch {
         let mut events = Vec::with_capacity(self.entries.len());
         let mut channel_event_ids = Vec::new();
         let mut user_snippets = Vec::new();
         let mut assistant_snippet: Option<String> = None;
+        let unflushed_call_ids: BTreeSet<&str> = self
+            .staged
+            .actions()
+            .iter()
+            .map(|a| a.call_id.as_str())
+            .collect();
 
         for entry in &self.entries {
             let TrajectoryEntry::Event {
@@ -371,7 +386,8 @@ impl SpeculativeTrajectory {
 
             let normalized_kind = match kind {
                 EventKind::CapabilityResult { call_id, .. }
-                    if self.pruned_call_ids.contains(call_id) =>
+                    if self.pruned_call_ids.contains(call_id)
+                        || unflushed_call_ids.contains(call_id.as_str()) =>
                 {
                     EventKind::CapabilityResult {
                         call_id: call_id.clone(),
@@ -410,8 +426,8 @@ impl SpeculativeTrajectory {
 
         let summary = build_commit_summary(&user_snippets, assistant_snippet.as_deref());
         let footprint = ForegroundCommitFootprint {
-            reads: self.reads.iter().cloned().collect(),
-            writes: self.writes.iter().cloned().collect(),
+            reads: self.executed_reads.iter().cloned().collect(),
+            writes: self.executed_writes.iter().cloned().collect(),
             summary,
         };
         CommitBatch {
@@ -434,8 +450,8 @@ impl SpeculativeTrajectory {
         self.entries.clear();
         self.staged.clear();
         self.pruned_call_ids.clear();
-        self.reads.clear();
-        self.writes.clear();
+        self.executed_reads.clear();
+        self.executed_writes.clear();
         self.push_envelopes(all_envelopes);
     }
 

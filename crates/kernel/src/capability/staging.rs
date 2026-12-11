@@ -19,10 +19,7 @@ pub enum ExecutionMode {
     Direct,
     /// Execute `ReadOnly` calls directly, buffer `Deferrable` calls into `StagedActionBuffer`,
     /// and pause atomically on `ImmediateBarrier` for `Immediate` calls.
-    Speculative {
-        /// Trajectory turn identifier used to derive deterministic flush idempotency keys.
-        turn_id: u64,
-    },
+    Speculative,
 }
 
 /// Scoped resource access footprint (`R^res`, `W^res`) resolved for a single capability call.
@@ -72,31 +69,8 @@ pub struct StagedAction {
     pub name: String,
     /// Validated JSON object arguments captured when the call was staged.
     pub args: Value,
-    /// Deterministic per-call idempotency key (`traj:{turn_id}:call:{call_id}`) for safe retries.
-    pub idempotency_key: String,
     /// Scoped resource footprint resolved from `effect` and `args`.
     pub access: ResourceAccess,
-}
-
-impl StagedAction {
-    /// Constructs a [`StagedAction`] with a deterministic `traj:{turn_id}:call:{call_id}` key.
-    #[must_use]
-    pub fn new(
-        turn_id: u64,
-        call_id: String,
-        name: String,
-        args: Value,
-        access: ResourceAccess,
-    ) -> Self {
-        let idempotency_key = format!("traj:{turn_id}:call:{call_id}");
-        Self {
-            call_id,
-            name,
-            args,
-            idempotency_key,
-            access,
-        }
-    }
 }
 
 /// Strict-FIFO private buffer holding `Deferrable` side effects staged by one speculative trajectory.

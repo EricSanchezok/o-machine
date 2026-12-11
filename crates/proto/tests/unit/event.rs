@@ -276,5 +276,25 @@ fn foreground_commit_ledger_dtos_round_trip() -> TestResult {
         serde_json::from_value::<ForegroundCommit>(passive_json)?,
         passive_commit
     );
+
+    // `expose_event_idempotency_key` strips passive source prefixes and hides `kernel:` internal keys.
+    let voice_src = Source::new(SourceId::new("ext:voice")?, "extension");
+    assert_eq!(
+        proto::event::expose_event_idempotency_key(
+            &EventStream::Foreground,
+            Some(&voice_src),
+            Some("9:ext:voice:v-1"),
+        )
+        .as_deref(),
+        Some("v-1")
+    );
+    assert_eq!(
+        proto::event::expose_event_idempotency_key(
+            &EventStream::Foreground,
+            Some(&voice_src),
+            Some("kernel:channel_input:42"),
+        ),
+        None
+    );
     Ok(())
 }

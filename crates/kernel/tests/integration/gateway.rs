@@ -3053,6 +3053,13 @@ async fn recover_pending_channel_inputs_skips_already_committed_and_ledger_track
     assert!(commits1[0].turn_id.is_some());
     assert!(commits1[0].footprint.summary.contains("ledger reply"));
 
+    // Public `Event.idempotency_key` masks internal `kernel:channel_input:*` recovery keys.
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 10).await?;
+    assert!(
+        fg_events.iter().all(|ev| ev.idempotency_key.is_none()),
+        "internal kernel recovery idempotency keys must not leak on public Foreground events: {fg_events:?}"
+    );
+
     // 2. Passive `event.append("foreground")` increments `foreground_commits` with `turn_id = None`.
     let passive_src = Source::new(SourceId::new("ext:voice")?, "extension");
     let appended = h

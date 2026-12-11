@@ -33,6 +33,20 @@ fn channel_envelope(id: u64, text: &str) -> Result<Envelope, Box<dyn std::error:
     })
 }
 
+fn staged(
+    call_id: &str,
+    name: &str,
+    args: serde_json::Value,
+    access: ResourceAccess,
+) -> StagedAction {
+    StagedAction {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        args,
+        access,
+    }
+}
+
 #[test]
 fn staging_buffer_preserves_fifo_order_prunes_selectively_and_formats_agent_native_receipt()
 -> TestResult {
@@ -66,44 +80,36 @@ fn staging_buffer_preserves_fifo_order_prunes_selectively_and_formats_agent_nati
         }
     );
 
-    // FIFO staging buffer + deterministic idempotency keys + selective pruning.
+    // FIFO staging buffer + selective pruning.
     let mut buf = StagedActionBuffer::default();
     assert!(buf.is_empty());
-    let a1 = StagedAction::new(
-        11,
-        "c1".to_owned(),
-        "send".to_owned(),
+    buf.push(staged(
+        "c1",
+        "send",
         json!({"target": "cli:mac"}),
         ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:channel:cli:mac".to_owned()],
         },
-    );
-    let a2 = StagedAction::new(
-        11,
-        "c2".to_owned(),
-        "talk".to_owned(),
+    ));
+    buf.push(staged(
+        "c2",
+        "talk",
         json!({"to": "bot_1"}),
         ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:bot:bot_1".to_owned()],
         },
-    );
-    let a3 = StagedAction::new(
-        11,
-        "c3".to_owned(),
-        "send".to_owned(),
+    ));
+    buf.push(staged(
+        "c3",
+        "send",
         json!({"target": "tg:main"}),
         ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:channel:tg:main".to_owned()],
         },
-    );
-    assert_eq!(a1.idempotency_key, "traj:11:call:c1");
-    assert_eq!(a2.idempotency_key, "traj:11:call:c2");
-    buf.push(a1);
-    buf.push(a2);
-    buf.push(a3);
+    ));
     assert_eq!(buf.len(), 3);
 
     let pruned = buf.prune_calls(&BTreeSet::from(["c2".to_owned(), "missing".to_owned()]));
@@ -151,20 +157,18 @@ fn seed_two_staged_calls(traj: &mut SpeculativeTrajectory) {
         }),
         false,
     );
-    traj.stage_action(StagedAction::new(
-        7,
-        "c1".to_owned(),
-        "send".to_owned(),
+    traj.stage_action(staged(
+        "c1",
+        "send",
         json!({"target": "cli:mac"}),
         ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:channel:cli:mac".to_owned()],
         },
     ));
-    traj.stage_action(StagedAction::new(
-        7,
-        "c2".to_owned(),
-        "talk".to_owned(),
+    traj.stage_action(staged(
+        "c2",
+        "talk",
         json!({"to": "bot_1"}),
         ResourceAccess {
             reads: vec!["kernel:bot:bot_1".to_owned()],
@@ -204,15 +208,17 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
         false,
         vec![channel_envelope(42, "send update to cli and ping bot_1")?],
     );
-    assert_eq!(
-        traj.execution_mode(),
-        ExecutionMode::Speculative { turn_id: 7 }
-    );
+    assert_eq!(traj.execution_mode(), ExecutionMode::Speculative);
     seed_two_staged_calls(&mut traj);
+
+    // Before pruning, both staged writes are visible in live `write_resources()`.
+    assert!(traj.write_resources().contains("kernel:channel:cli:mac"));
+    assert!(traj.write_resources().contains("kernel:bot:bot_1"));
 
     let prefix_before = traj.context_items();
 
-    // Coalesce a new user revision revoking only `c1`: KV prefix stays byte-identical!
+    // Coalesce a new user revision revoking only `c1`: KV prefix stays byte-identical AND
+    // pruned `c1`'s write immediately drops out of `write_resources()` (zero stale false conflicts).
     let pruned = traj.append_coalesced_arrival(
         &BTreeSet::from(["c1".to_owned()]),
         vec![channel_envelope(43, "actually skip cli message")?],
@@ -221,6 +227,11 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
     assert_eq!(pruned[0].call_id, "c1");
     assert_eq!(traj.staged_actions().len(), 1);
     assert_eq!(traj.staged_actions()[0].call_id, "c2");
+    assert!(
+        !traj.write_resources().contains("kernel:channel:cli:mac"),
+        "pruned staged write must drop out of active write_resources immediately"
+    );
+    assert!(traj.write_resources().contains("kernel:bot:bot_1"));
 
     let items_after = traj.context_items();
     assert_eq!(
@@ -234,7 +245,7 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
             if text.contains("<revocation_note>") && text.contains("c1") && !text.contains("c2")
     ));
 
-    // Final assistant reply + flush real output for surviving `c2`.
+    // Final assistant reply + simulate lease-guarded FIFO flush for surviving `c2`.
     traj.record_event(
         None,
         EventKind::Assistant(AssistantTurn {
@@ -244,20 +255,20 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
         }),
         false,
     );
-    assert!(traj.record_flushed_result(
-        "c2",
-        vec![Part::text(r#"{"status":"delivered","to":"bot_1"}"#)],
-        false,
-    ));
+    for action in traj.take_staged_actions() {
+        traj.record_access(&action.access);
+        assert!(traj.record_flushed_result(
+            &action.call_id,
+            vec![Part::text(r#"{"status":"delivered","to":"bot_1"}"#)],
+            false,
+        ));
+    }
 
-    // Normalize for durable commit: strips `<revocation_note>`, rewrites pruned `c1`, keeps flushed `c2`.
+    // Normalize for durable commit: strips `<revocation_note>`, rewrites pruned `c1`, keeps flushed `c2`,
+    // and records strictly executed reads/writes (never pruned `cli:mac`).
     let batch = traj.normalize_for_commit();
     assert_eq!(batch.channel_event_ids, vec![42, 43]);
-    assert_eq!(
-        batch.events.len(),
-        6,
-        "RevocationNote must be stripped while all 6 tape events stay intact"
-    );
+    assert_eq!(batch.events.len(), 6);
     assert_eq!(
         batch.events[0].idempotency_key.as_deref(),
         Some("kernel:channel_input:42")
@@ -277,30 +288,24 @@ fn speculative_trajectory_coalescing_preserves_kv_prefix_and_normalizes_for_comm
             if call_id == "c2" && matches!(parts.as_slice(), [Part::Text { text }] if text.contains("delivered"))
     ));
     assert_eq!(batch.footprint.reads, vec!["kernel:bot:bot_1".to_owned()]);
-    assert_eq!(
-        batch.footprint.writes,
-        vec![
-            "kernel:bot:bot_1".to_owned(),
-            "kernel:channel:cli:mac".to_owned(),
-        ]
-    );
+    assert_eq!(batch.footprint.writes, vec!["kernel:bot:bot_1".to_owned()]);
     assert!(batch.footprint.summary.len() <= 512);
     assert!(batch.footprint.summary.contains("Skipped cli send"));
     Ok(())
 }
 
 #[test]
-fn speculative_trajectory_rebase_resets_delta_and_increments_retry_count() -> TestResult {
+fn speculative_trajectory_rebase_resets_delta_and_guards_unflushed_commit_normalization()
+-> TestResult {
     let snap1 = ForegroundHistorySnapshot {
         version: 1,
         head_event_id: 5,
         compaction: None,
     };
     let mut traj = SpeculativeTrajectory::new(9, snap1, false, vec![channel_envelope(10, "hi")?]);
-    traj.stage_action(StagedAction::new(
-        9,
-        "c_stale".to_owned(),
-        "send".to_owned(),
+    traj.stage_action(staged(
+        "c_stale",
+        "send",
         json!({"target": "cli:mac"}),
         ResourceAccess {
             reads: Vec::new(),
@@ -317,12 +322,12 @@ fn speculative_trajectory_rebase_resets_delta_and_increments_retry_count() -> Te
         false,
     );
 
-    // Discarding un-flushed staged actions rewrites their placeholders on commit normalization.
-    let discarded = traj.discard_staged_actions();
-    assert_eq!(discarded.len(), 1);
-    let aborted_batch = traj.normalize_for_commit();
+    // Even if `discard_staged_actions` was not called yet, `normalize_for_commit` guarantees
+    // un-flushed staged receipts never leak into durable history and never pollute commit writes.
+    let safe_batch = traj.normalize_for_commit();
+    assert!(safe_batch.footprint.writes.is_empty());
     assert!(matches!(
-        &aborted_batch.events[1].kind,
+        &safe_batch.events[1].kind,
         EventKind::CapabilityResult { call_id, parts, is_error: true }
             if call_id == "c_stale"
                 && matches!(parts.as_slice(), [Part::Text { text }] if text == "[cancelled before commit]")

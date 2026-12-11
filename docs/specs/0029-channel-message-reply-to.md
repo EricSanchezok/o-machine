@@ -26,7 +26,7 @@ Non-goals:
    - `validate_channel_reply_to` validates `ref_id >= 1` and performs an `O(log N)` point lookup via `EventStore::range(Timeline::Channel(channel_id), ref_id, ref_id, 1)` — rejecting `0`, missing IDs, and foreign-channel/internal-stream IDs with `KernelError::InvalidArgument` without leaking the existence or names of other streams.
    - `event.append` rejects any non-`None` `reply_to` on `EventStream::Foreground`.
    - `PendingChannelInput` persists `reply_to` so crash recovery reconstructs identical Foreground attribution headers.
-   - SQLite forward migration `0003_event_reply_to.sql` (`ALTER TABLE events ADD COLUMN reply_to INTEGER;`) upgrades `PRAGMA user_version` `2 -> 3` in `O(1)` time while preserving legacy rows as `reply_to = None`.
+   - SQLite schema (`events.reply_to INTEGER`, originally `0003_event_reply_to.sql`, squashed pre-1.0 into canonical `0001_initial.sql`) persists optional `reply_to` while preserving rows without a reply target as `reply_to = None`.
 3. **Model-Facing Surface & Control Reflection (`crates/kernel`)**:
    - `SendCapability` exposes optional `reply_to` (`integer`, `minimum: 1`), echoes `"reply_to"` in the flat JSON receipt when set, and returns actionable `[invalid_argument]` guidance on mismatch with zero persistence or push.
    - `foreground/prompt.rs` documents `#<event_id>`, `reply_to=#<id>`, and `send(..., reply_to?)` gated on `TurnSurface::has_capability(KERNEL_CAPABILITY_SEND)`.
@@ -39,7 +39,7 @@ Non-goals:
 
 1. Add optional `reply_to: Option<u64>` across `crates/proto` event, wire, control, and hook types.
 2. Add `NewEvent.reply_to`, shared `validate_channel_reply_to`, `format_channel_source_header`, `PendingChannelInput.reply_to`, `SendCapability` / prompt / `control.list` schema updates in `crates/kernel`.
-3. Add SQLite migration `0003_event_reply_to.sql` (`v2 -> v3`) and `reply_to` read/write support in `crates/storage`.
+3. Add `events.reply_to` SQLite schema support (squashed pre-1.0 into `0001_initial.sql`) and `reply_to` read/write support in `crates/storage`.
 4. Wire `send_reply` in `crates/gateway`, add CLI `--reply-to` / `/reply` / rendering / pre-Ack error handling in `apps/cli`, sync all downstream callers, and add unit/integration regression tests.
 
 ## Verification

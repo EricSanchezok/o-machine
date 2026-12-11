@@ -38,7 +38,7 @@ pub(crate) fn format_pruned_media_placeholder(
 }
 
 /// Computes the next monotonic `media_pruned_through_id` watermark for a timeline's uncompacted
-/// historical events (strictly before the incoming turn's `turn_start_id`).
+/// historical events (strictly before the active turn).
 ///
 /// - When `cache_ttl_ms <= 0` (disabled), returns `0` immediately so runtime hot-reload deactivation
 ///   clears any prior watermark.

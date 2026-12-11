@@ -39,6 +39,12 @@ pub struct ForegroundCompaction {
     pub summary: String,
 }
 
+#[derive(Clone, Copy)]
+enum CompactionCut {
+    KeepRecentGroups(usize),
+    ThroughEvent(u64),
+}
+
 struct InFlightGuard(Arc<AtomicBool>);
 
 impl Drop for InFlightGuard {
@@ -120,11 +126,9 @@ impl ForegroundCompactor {
             if let Err(err) = compactor
                 .run_once(
                     &model,
-                    min_recent_groups,
+                    CompactionCut::KeepRecentGroups(min_recent_groups),
                     max_context_tokens,
                     None,
-                    None,
-                    false,
                     &compactor.shutdown,
                 )
                 .await
@@ -155,11 +159,9 @@ impl ForegroundCompactor {
         self.drain().await;
         self.run_once(
             model,
-            0,
+            CompactionCut::ThroughEvent(through_event_id),
             max_context_tokens,
             None,
-            Some(through_event_id),
-            true,
             cancel,
         )
         .await
@@ -179,11 +181,9 @@ impl ForegroundCompactor {
         self.drain().await;
         self.run_once(
             model,
-            min_recent_groups.max(1),
+            CompactionCut::KeepRecentGroups(min_recent_groups.max(1)),
             max_context_tokens,
             instructions,
-            None,
-            false,
             cancel,
         )
         .await
@@ -201,21 +201,22 @@ impl ForegroundCompactor {
         while set.join_next().await.is_some() {}
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_once(
         &self,
         model: &str,
-        min_recent_groups: usize,
+        cut: CompactionCut,
         max_context_tokens: usize,
         instructions: Option<&str>,
-        through_event_id: Option<u64>,
-        archive_all: bool,
         cancel: &CancelToken,
     ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
         let current = self.load().await?;
         let prev_cursor = current.as_ref().map_or(0, |c| c.compacted_through_id);
         let prev_summary = current.as_ref().map(|c| c.summary.as_str());
 
+        let through_event_id = match cut {
+            CompactionCut::KeepRecentGroups(_) => None,
+            CompactionCut::ThroughEvent(id) => Some(id),
+        };
         let events = load_uncompacted_events(
             self.events.as_ref(),
             Timeline::Foreground,
@@ -224,10 +225,9 @@ impl ForegroundCompactor {
         )
         .await?;
 
-        let Some((cut_event_id, cut_len)) = (if archive_all {
-            events.last().map(|last| (last.id, events.len()))
-        } else {
-            select_foreground_cut(&events, min_recent_groups)
+        let Some((cut_event_id, cut_len)) = (match cut {
+            CompactionCut::KeepRecentGroups(keep) => select_foreground_cut(&events, keep),
+            CompactionCut::ThroughEvent(_) => events.last().map(|last| (last.id, events.len())),
         }) else {
             return Ok(None);
         };

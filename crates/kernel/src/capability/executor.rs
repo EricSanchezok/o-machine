@@ -115,7 +115,7 @@ pub(crate) async fn execute_batch(
         .map(|call| prevalidate_call(deps.registry, call, caller, deps.bot_policy))
         .collect();
 
-    if matches!(mode, ExecutionMode::Speculative { .. }) {
+    if mode == ExecutionMode::Speculative {
         let immediate_names: Vec<String> = calls
             .iter()
             .zip(prevalidated.iter())
@@ -154,16 +154,13 @@ pub(crate) async fn execute_batch(
             &resolved.capability.spec().effect,
             &call.args,
         );
-        if let ExecutionMode::Speculative { turn_id } = mode
-            && resolved.capability.spec().effect.is_deferrable()
-        {
-            let staged_action = StagedAction::new(
-                turn_id,
-                call.call_id.clone(),
-                call.name.clone(),
-                call.args.clone(),
-                pre_access.clone(),
-            );
+        if mode == ExecutionMode::Speculative && resolved.capability.spec().effect.is_deferrable() {
+            let staged_action = StagedAction {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                args: call.args.clone(),
+                access: pre_access.clone(),
+            };
             outcomes[idx] = Some(CallOutcome {
                 parts: vec![Part::text(format_staged_receipt(&call.name))],
                 is_error: false,
@@ -176,17 +173,10 @@ pub(crate) async fn execute_batch(
         }
 
         fallback_access[idx] = pre_access;
-        let abort_handle = spawn_batch_call(
-            &mut set,
-            deps,
-            idx,
-            call,
-            resolved,
-            caller,
-            shared_policy.as_ref(),
-            &shared_labels,
-            cancel,
-        );
+        let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+            .with_bot_policy(shared_policy.clone())
+            .with_bot_labels(Arc::clone(&shared_labels));
+        let abort_handle = spawn_batch_call(&mut set, deps, idx, call, resolved, invoke_ctx);
         task_indices.insert(abort_handle.id(), idx);
     }
 
@@ -278,17 +268,13 @@ pub(crate) async fn execute_staged_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_batch_call(
     set: &mut JoinSet<(usize, CallOutcome)>,
     deps: BatchDeps<'_>,
     idx: usize,
     call: &CapabilityCall,
     resolved: ResolvedCapability,
-    caller: &Caller,
-    shared_policy: Option<&Arc<BotPolicy>>,
-    shared_labels: &Arc<BTreeMap<String, String>>,
-    cancel: &CancelToken,
+    invoke_ctx: InvokeContext,
 ) -> tokio::task::AbortHandle {
     let registry = Arc::clone(deps.registry);
     let hooks = Arc::clone(deps.hooks);
@@ -300,9 +286,6 @@ fn spawn_batch_call(
     let call_id = call.call_id.clone();
     let call_name = call.name.clone();
     let args = call.args.clone();
-    let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
-        .with_bot_policy(shared_policy.cloned())
-        .with_bot_labels(Arc::clone(shared_labels));
 
     set.spawn(async move {
         let outcome = execute_call(
