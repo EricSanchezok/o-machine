@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/browser"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 name = "Browser Automation"
 description = "Hot-pluggable headless Chromium automation extension with multi-tab scheduling, KV-cache-safe tab awareness, domain-locked encrypted credentials, human handoff, and BlobStore media offload"
 protocol = "om-ext/1"
