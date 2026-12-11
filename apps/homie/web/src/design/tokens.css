@@ -21,9 +21,6 @@
   --radius-lg: 20px;
   --radius-pill: 9999px;
 
-  /* Always-bright tactile knob surface for switches across light and dark skins */
-  --surface-thumb: #ffffff;
-
   /* Built-in skin preview swatches (kept strictly in tokens.css) */
   --swatch-ivory: #c96c3a;
   --swatch-glass: #5258e8;
@@ -73,7 +70,6 @@
   --shadow-float: 0 10px 28px rgba(34, 24, 14, 0.07), 0 2px 6px rgba(34, 24, 14, 0.03);
   --shadow-popover: 0 20px 50px rgba(30, 20, 10, 0.14), 0 3px 10px rgba(30, 20, 10, 0.05);
   --shadow-glow: 0 12px 32px rgba(201, 108, 58, 0.22);
-  --shadow-panel: 0 16px 40px rgba(30, 20, 10, 0.13);
 
   /* Sculpted porcelain materiality (Ivory Light) */
   --tactile-fill: linear-gradient(
@@ -145,7 +141,6 @@
   --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.18);
   --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.28);
   --shadow-glow: 0 12px 34px rgba(229, 147, 98, 0.24);
-  --shadow-panel: 0 18px 46px rgba(0, 0, 0, 0.46);
 
   /* Sculpted warm smoked-ceramic materiality (Ivory Dark) */
   --tactile-fill: linear-gradient(180deg, rgba(64, 56, 49, 0.98) 0%, rgba(42, 37, 33, 0.98) 100%);
@@ -174,78 +169,6 @@
   --panel-top-rim: rgba(255, 244, 228, 0.14);
   --knob-fill: linear-gradient(180deg, #ffffff 0%, #eae3da 100%);
   --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 6px rgba(0, 0, 0, 0.36);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root[data-theme="system"],
-  :root[data-skin="ivory"][data-theme="system"] {
-    color-scheme: dark;
-
-    --surface-canvas: rgba(24, 22, 20, 0.86);
-    --surface-sidebar: rgba(20, 18, 16, 0.72);
-    --surface-content: rgba(30, 27, 24, 0.56);
-    --surface-floating: rgba(44, 40, 36, 0.95);
-    --surface-elevated: rgba(36, 33, 29, 0.84);
-    --surface-wash: rgba(255, 244, 228, 0.06);
-    --surface-wash-hover: rgba(255, 244, 228, 0.11);
-    --surface-scrim: rgba(0, 0, 0, 0.42);
-    --border-hairline: rgba(255, 240, 220, 0.09);
-
-    --chart-1: #e59362;
-    --chart-2: #46c48c;
-    --chart-3: #f0b14b;
-    --chart-4: #8ea1d4;
-    --chart-5: #d28bb5;
-
-    --ink-primary: #f4eee5;
-    --ink-secondary: #b4a99b;
-    --ink-muted: #82786c;
-
-    --accent: #e59362;
-    --accent-hover: #eda478;
-    --accent-wash: rgba(229, 147, 98, 0.16);
-    --accent-glow: rgba(229, 147, 98, 0.24);
-    --accent-fg: #1b130d;
-
-    --status-ok: #46c48c;
-    --status-ok-wash: rgba(70, 196, 140, 0.15);
-    --status-warn: #f0b14b;
-    --status-warn-wash: rgba(240, 177, 75, 0.15);
-    --status-err: #f06e6e;
-    --status-err-wash: rgba(240, 110, 110, 0.15);
-
-    --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.18);
-    --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.28);
-    --shadow-glow: 0 12px 34px rgba(229, 147, 98, 0.24);
-    --shadow-panel: 0 18px 46px rgba(0, 0, 0, 0.46);
-
-    --tactile-fill: linear-gradient(180deg, rgba(64, 56, 49, 0.98) 0%, rgba(42, 37, 33, 0.98) 100%);
-    --tactile-shadow:
-      inset 0 1px 0 rgba(255, 244, 228, 0.18),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.42),
-      0 0 0 0.5px rgba(255, 238, 216, 0.12),
-      0 16px 36px rgba(0, 0, 0, 0.54),
-      0 4px 10px rgba(0, 0, 0, 0.3);
-    --tactile-glow-shadow:
-      inset 0 1px 0 rgba(255, 244, 228, 0.2),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.42),
-      0 0 0 0.5px rgba(255, 238, 216, 0.12),
-      0 16px 36px rgba(229, 147, 98, 0.16),
-      0 4px 10px rgba(0, 0, 0, 0.34);
-    --accent-tactile-fill: linear-gradient(180deg, #f2a879 0%, #d97f4c 100%);
-    --accent-tactile-shadow:
-      inset 0 1px 0 rgba(255, 248, 238, 0.48), inset 0 -1px 0 rgba(92, 36, 10, 0.32),
-      0 8px 22px rgba(229, 147, 98, 0.32), 0 2px 5px rgba(0, 0, 0, 0.26);
-    --row-fill: linear-gradient(
-      180deg,
-      rgba(255, 244, 228, 0.075) 0%,
-      rgba(255, 244, 228, 0.042) 100%
-    );
-    --row-shadow: inset 0 1px 0 rgba(255, 244, 228, 0.1), 0 1px 3px rgba(0, 0, 0, 0.22);
-    --panel-top-rim: rgba(255, 244, 228, 0.14);
-    --knob-fill: linear-gradient(180deg, #ffffff 0%, #eae3da 100%);
-    --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 6px rgba(0, 0, 0, 0.36);
-  }
 }
 
 /* ----------------------------------------------------------------------------
@@ -362,7 +285,6 @@
   --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.2);
   --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.3);
   --shadow-glow: 0 12px 34px rgba(138, 148, 255, 0.24);
-  --shadow-panel: 0 18px 46px rgba(0, 0, 0, 0.48);
 
   /* Sculpted luminous frosted-ice materiality (Clear Glass Dark) */
   --tactile-fill: linear-gradient(180deg, rgba(50, 62, 84, 0.97) 0%, rgba(30, 38, 54, 0.98) 100%);
@@ -393,77 +315,6 @@
   --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 6px rgba(0, 0, 0, 0.38);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root[data-skin="glass"][data-theme="system"] {
-    color-scheme: dark;
-
-    --surface-canvas: rgba(19, 23, 32, 0.84);
-    --surface-sidebar: rgba(15, 19, 28, 0.76);
-    --surface-content: rgba(24, 30, 42, 0.56);
-    --surface-floating: rgba(35, 42, 57, 0.95);
-    --surface-elevated: rgba(29, 35, 48, 0.84);
-    --surface-wash: rgba(255, 255, 255, 0.06);
-    --surface-wash-hover: rgba(255, 255, 255, 0.11);
-    --surface-scrim: rgba(0, 0, 0, 0.44);
-    --border-hairline: rgba(210, 226, 255, 0.1);
-
-    --chart-1: #8a94ff;
-    --chart-2: #34d399;
-    --chart-3: #38bdf8;
-    --chart-4: #fbbf24;
-    --chart-5: #c084fc;
-
-    --ink-primary: #f1f5fb;
-    --ink-secondary: #9ba8be;
-    --ink-muted: #6e7b91;
-
-    --accent: #8a94ff;
-    --accent-hover: #9ca5ff;
-    --accent-wash: rgba(138, 148, 255, 0.16);
-    --accent-glow: rgba(138, 148, 255, 0.24);
-    --accent-fg: #0b0e18;
-
-    --status-ok: #34d399;
-    --status-ok-wash: rgba(52, 211, 153, 0.14);
-    --status-warn: #fbbf24;
-    --status-warn-wash: rgba(251, 191, 36, 0.14);
-    --status-err: #f87171;
-    --status-err-wash: rgba(248, 113, 113, 0.14);
-
-    --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.2);
-    --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.3);
-    --shadow-glow: 0 12px 34px rgba(138, 148, 255, 0.24);
-    --shadow-panel: 0 18px 46px rgba(0, 0, 0, 0.48);
-
-    --tactile-fill: linear-gradient(180deg, rgba(50, 62, 84, 0.97) 0%, rgba(30, 38, 54, 0.98) 100%);
-    --tactile-shadow:
-      inset 0 1px 0 rgba(214, 230, 255, 0.22),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.44),
-      0 0 0 0.5px rgba(196, 218, 255, 0.14),
-      0 16px 36px rgba(0, 0, 0, 0.56),
-      0 4px 10px rgba(0, 0, 0, 0.32);
-    --tactile-glow-shadow:
-      inset 0 1px 0 rgba(214, 230, 255, 0.24),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.44),
-      0 0 0 0.5px rgba(196, 218, 255, 0.14),
-      0 16px 36px rgba(138, 148, 255, 0.18),
-      0 4px 10px rgba(0, 0, 0, 0.36);
-    --accent-tactile-fill: linear-gradient(180deg, #9fa8ff 0%, #6f7bf0 100%);
-    --accent-tactile-shadow:
-      inset 0 1px 0 rgba(242, 246, 255, 0.52), inset 0 -1px 0 rgba(24, 30, 110, 0.34),
-      0 8px 22px rgba(138, 148, 255, 0.34), 0 2px 5px rgba(0, 0, 0, 0.28);
-    --row-fill: linear-gradient(
-      180deg,
-      rgba(216, 230, 255, 0.085) 0%,
-      rgba(216, 230, 255, 0.042) 100%
-    );
-    --row-shadow: inset 0 1px 0 rgba(216, 230, 255, 0.12), 0 1px 3px rgba(0, 0, 0, 0.24);
-    --panel-top-rim: rgba(216, 230, 255, 0.16);
-    --knob-fill: linear-gradient(180deg, #ffffff 0%, #e4ecf8 100%);
-    --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 6px rgba(0, 0, 0, 0.38);
-  }
-}
-
 @theme inline {
   --color-canvas: var(--surface-canvas);
   --color-sidebar: var(--surface-sidebar);
@@ -473,7 +324,6 @@
   --color-wash: var(--surface-wash);
   --color-wash-hover: var(--surface-wash-hover);
   --color-scrim: var(--surface-scrim);
-  --color-thumb: var(--surface-thumb);
   --color-hairline: var(--border-hairline);
 
   --color-chart-1: var(--chart-1);
@@ -520,7 +370,6 @@
   --shadow-float: var(--shadow-float);
   --shadow-popover: var(--shadow-popover);
   --shadow-glow: var(--shadow-glow);
-  --shadow-panel: var(--shadow-panel);
 }
 
 html,
@@ -695,38 +544,39 @@ svg:focus,
 }
 
 /* ============================================================================
- * Two-Tier Tactile Material Utilities (matching 3D BoopFace lustre)
+ * Two-Tier Tactile Material Utilities (Tailwind v4 @utility so variant prefixes
+ * like `data-[active]:homie-tactile` compile cleanly)
  * ============================================================================ */
 
 /* Tier 1: Sculpted porcelain / frosted-glass surface for Pet objects & floating composers */
-.homie-tactile {
+@utility homie-tactile {
   background: var(--tactile-fill);
   box-shadow: var(--tactile-shadow);
 }
 
 /* Ambient soft glow reserved for active streaming or file drag-hover (never click focus) */
-.homie-tactile-glow {
+@utility homie-tactile-glow {
   box-shadow: var(--tactile-glow-shadow);
 }
 
 /* Tier 1 Accent: Luminous sculpted orb / primary CTA jewel */
-.homie-tactile-accent {
+@utility homie-tactile-accent {
   background: var(--accent-tactile-fill);
   box-shadow: var(--accent-tactile-shadow);
 }
 
 /* Tier 2: Softly chamfered luminous Panel rows & active chrome (messages remain flat) */
-.homie-row-luminous {
+@utility homie-row-luminous {
   background: var(--row-fill);
   box-shadow: var(--row-shadow);
 }
 
-.homie-panel-shell {
+@utility homie-panel-shell {
   box-shadow: inset 0 1px 0 var(--panel-top-rim);
 }
 
 /* Tactile ceramic white knob for Switches & Sliders */
-.homie-knob {
+@utility homie-knob {
   background: var(--knob-fill);
   box-shadow: var(--knob-shadow);
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, HOMIE_EVENTS, homieBridge } from '@/bridge/client';
 import type { OracleProviderItem, OracleRouteItem, OracleSnapshot } from '@/bridge/generated';
@@ -10,6 +10,7 @@ import {
   ConfirmDialog,
   EmptyState,
   IconButton,
+  MenuItem,
   Popover,
   ScrollArea,
   SectionGroup,
@@ -54,25 +55,36 @@ export default function ModelsView() {
   const [confirmTarget, setConfirmTarget] = useState<OracleConfirmTarget | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
 
   const loadSnapshot = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (connection !== 'connected' || !activeMachine) {
       setSnapshot(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const data = await homieBridge.getOracleSnapshot();
+      if (reqId !== reqIdRef.current) return;
       setSnapshot(data);
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === reqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [activeMachine, connection]);
 
   useEffect(() => {
     void loadSnapshot();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadSnapshot]);
 
   useEffect(() => {
@@ -201,7 +213,7 @@ export default function ModelsView() {
     return (
       <EmptyState
         icon={<ModelsIcon className="h-8 w-8" />}
-        label="连接服务器后管理模型"
+        label="连接主机后管理模型"
         className="h-full"
       />
     );
@@ -259,7 +271,7 @@ export default function ModelsView() {
                         disabled={patchingSlot !== null}
                         onValueChange={(next) => void handleSelectEffort(role, next)}
                         options={REASONING_EFFORT_OPTIONS}
-                        ariaLabel={`${SLOT_LABELS[role]}推理强度`}
+                        label={`${SLOT_LABELS[role]}推理强度`}
                         className="min-w-[74px] px-2.5"
                       />
                     ) : null}
@@ -398,8 +410,8 @@ export default function ModelsView() {
                     >
                       <div className="space-y-0.5">
                         {item.overridden ? (
-                          <button
-                            type="button"
+                          <MenuItem
+                            icon={<RefreshIcon className="h-3.5 w-3.5" />}
                             onClick={() => {
                               setOpenMenuKey(null);
                               setConfirmTarget({
@@ -409,14 +421,13 @@ export default function ModelsView() {
                                 impactedSlots: state.usedBy,
                               });
                             }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
                           >
-                            <RefreshIcon className="h-3.5 w-3.5" />
-                            <span>恢复默认</span>
-                          </button>
+                            恢复默认
+                          </MenuItem>
                         ) : null}
-                        <button
-                          type="button"
+                        <MenuItem
+                          tone="danger"
+                          icon={<TrashIcon className="h-3.5 w-3.5" />}
                           onClick={() => {
                             setOpenMenuKey(null);
                             setConfirmTarget({
@@ -426,11 +437,9 @@ export default function ModelsView() {
                               impactedSlots: state.usedBy,
                             });
                           }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-err transition-colors outline-none hover:bg-wash-hover"
                         >
-                          <TrashIcon className="h-3.5 w-3.5" />
-                          <span>删除</span>
-                        </button>
+                          删除
+                        </MenuItem>
                       </div>
                     </Popover>
                   </div>
@@ -453,7 +462,7 @@ export default function ModelsView() {
               }}
             >
               <PlusIcon className="h-3.5 w-3.5" />
-              <span>新增</span>
+              <span>添加</span>
             </Button>
           }
         >
@@ -548,8 +557,8 @@ export default function ModelsView() {
                     >
                       <div className="space-y-0.5">
                         {route.overridden ? (
-                          <button
-                            type="button"
+                          <MenuItem
+                            icon={<RefreshIcon className="h-3.5 w-3.5" />}
                             onClick={() => {
                               setOpenMenuKey(null);
                               setConfirmTarget({
@@ -559,14 +568,13 @@ export default function ModelsView() {
                                 impactedSlots: state.usedBy,
                               });
                             }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
                           >
-                            <RefreshIcon className="h-3.5 w-3.5" />
-                            <span>恢复默认</span>
-                          </button>
+                            恢复默认
+                          </MenuItem>
                         ) : null}
-                        <button
-                          type="button"
+                        <MenuItem
+                          tone="danger"
+                          icon={<TrashIcon className="h-3.5 w-3.5" />}
                           onClick={() => {
                             setOpenMenuKey(null);
                             setConfirmTarget({
@@ -576,11 +584,9 @@ export default function ModelsView() {
                               impactedSlots: state.usedBy,
                             });
                           }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-err transition-colors outline-none hover:bg-wash-hover"
                         >
-                          <TrashIcon className="h-3.5 w-3.5" />
-                          <span>删除</span>
-                        </button>
+                          删除
+                        </MenuItem>
                       </div>
                     </Popover>
                   </div>

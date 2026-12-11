@@ -1,6 +1,5 @@
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef } from 'react';
-import { isTauriRuntime } from '@/bridge/client';
 import { type PanelTabId, useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { cn } from '@/design/cn';
@@ -9,17 +8,8 @@ import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
 import { MachineSwitcher } from '@/features/machines/MachineSwitcher';
+import { isMacDesktopRuntime, MAC_TRAFFIC_LIGHT_CLEARANCE_PX } from '@/surfaces/panel/chrome';
 import { PANEL_NAV_ITEMS, type PanelNavItem } from '@/surfaces/panel/navigation';
-
-const MAC_TRAFFIC_LIGHT_CLEARANCE_PX = 80;
-
-export function isMacDesktopRuntime(): boolean {
-  return (
-    isTauriRuntime() &&
-    typeof navigator !== 'undefined' &&
-    /Mac/i.test(navigator.userAgent || navigator.platform)
-  );
-}
 
 export interface PanelSidebarProps {
   onCollapse: () => void;

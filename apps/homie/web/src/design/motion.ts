@@ -22,11 +22,15 @@ export const EASE_AURA: Transition = {
   ease: [0.22, 1, 0.36, 1],
 };
 
-/** View enter/exit choreography (GPU transform + opacity only). */
+/** View enter/exit choreography (GPU transform + opacity only, crisp exit without overlap). */
 export const VIEW_VARIANTS = {
-  initial: { opacity: 0, y: 10 },
-  animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, y: -4, transition: { duration: 0.12, ease: 'easeOut' as const } },
+  initial: { opacity: 0, y: 4 },
+  animate: {
+    opacity: 1,
+    y: 0,
+    transition: { duration: 0.14, ease: [0.22, 1, 0.36, 1] as const },
+  },
+  exit: { opacity: 0, transition: { duration: 0.075, ease: 'easeOut' as const } },
 } as const;
 
 /** Newly inserted message or signal item entrance (suppressed on initial mount via initial={false}). */

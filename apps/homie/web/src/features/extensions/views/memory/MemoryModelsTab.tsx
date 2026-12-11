@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
 import { formatBytes, formatRelativeTime } from '@/design/format';
 import { CaretDownIcon, CaretRightIcon, DreamIcon, ProfileDocIcon } from '@/design/icons';
+import { Markdown } from '@/design/Markdown';
 import { Badge, Button, EmptyState, Skeleton } from '@/design/primitives';
-import { ChatMarkdown } from '@/features/chat/ChatMarkdown';
 import { MetricStrip } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
@@ -13,6 +13,8 @@ import {
   type MemoryModelsResponse,
   type MentalModelRecord,
 } from '@/features/extensions/views/memory/types';
+
+const UTF8_ENCODER = new TextEncoder();
 
 export interface MemoryModelsTabProps {
   namespace: string | null;
@@ -30,7 +32,7 @@ function ModelCard({
   onInspectMemory: (id: string) => void;
 }) {
   const [sourcesOpen, setSourcesOpen] = useState(false);
-  const byteLen = new TextEncoder().encode(model.compiled_md).length;
+  const byteLen = UTF8_ENCODER.encode(model.compiled_md).length;
 
   return (
     <article className="homie-row-luminous overflow-hidden rounded-lg">
@@ -54,10 +56,10 @@ function ModelCard({
 
       <div className="px-4 py-3.5">
         {model.compiled_md.trim().length > 0 ? (
-          <ChatMarkdown>{model.compiled_md}</ChatMarkdown>
+          <Markdown>{model.compiled_md}</Markdown>
         ) : (
           <p className="py-4 text-center text-xs text-muted">
-            尚无已编译内容，积累对话或点击「整理」后自动生成
+            暂无内容，对话积累或点击「整理」后生成
           </p>
         )}
       </div>
@@ -111,26 +113,37 @@ export function MemoryModelsTab({
 }: MemoryModelsTabProps) {
   const [data, setData] = useState<MemoryModelsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const reqIdRef = useRef(0);
 
   const loadModels = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (!namespace) {
       setData(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const res = await callExtensionJson<MemoryModelsResponse>(namespace, 'models');
+      if (reqId !== reqIdRef.current) return;
       setData(res);
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === reqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [namespace]);
 
   useEffect(() => {
     void refreshTick;
     void loadModels();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadModels, refreshTick]);
 
   const models = data?.models ?? [];
@@ -148,7 +161,7 @@ export function MemoryModelsTab({
             { value: models.length, label: '份画像' },
             {
               value: `${formatBytes(data.total_slot_bytes)} / ${formatBytes(data.max_slot_bytes)}`,
-              label: '常驻槽位',
+              label: '常驻上下文',
             },
           ]}
           right={

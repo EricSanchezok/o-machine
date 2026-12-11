@@ -174,13 +174,13 @@ impl HomieRuntime {
         Ok(self.bot_snapshot())
     }
 
-    /// Stops an actively running specialist Bot via `bot.stop`.
-    pub async fn stop_bot(&self, bot_id: &str) -> Result<bool> {
+    /// Stops an actively running specialist Bot via `bot.stop` and returns the refreshed roster.
+    pub async fn stop_bot(&self, bot_id: &str) -> Result<BotsSnapshot> {
         let session = self.active_session()?;
         let parsed = parse_bot_id(bot_id)?;
-        let stopped = session.client.bots().stop(&parsed).await?;
+        let _ = session.client.bots().stop(&parsed).await?;
         let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
-        Ok(stopped)
+        Ok(self.bot_snapshot())
     }
 
     /// Permanently closes/archives a specialist Bot via `bot.close`.

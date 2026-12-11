@@ -17,7 +17,7 @@ use crate::commands::map_err;
 
 /// Fetches default model slots, configured LLM providers, failover routes, and exposed models.
 #[tauri::command]
-pub async fn homie_oracle_snapshot(
+pub(crate) async fn homie_oracle_snapshot(
     state: State<'_, HomieAppState>,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
     state
@@ -29,7 +29,7 @@ pub async fn homie_oracle_snapshot(
 
 /// Hot-patches kernel default model slots and reasoning effort (`config.patch`).
 #[tauri::command]
-pub async fn homie_oracle_patch_defaults(
+pub(crate) async fn homie_oracle_patch_defaults(
     state: State<'_, HomieAppState>,
     input: OracleDefaultsPatchInput,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -42,7 +42,7 @@ pub async fn homie_oracle_patch_defaults(
 
 /// Creates or hot-updates an LLM provider and encrypted vault credentials.
 #[tauri::command]
-pub async fn homie_oracle_put_provider(
+pub(crate) async fn homie_oracle_put_provider(
     state: State<'_, HomieAppState>,
     input: OracleProviderPutInput,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -55,7 +55,7 @@ pub async fn homie_oracle_put_provider(
 
 /// Deletes a managed provider or tombstones a bootstrap provider.
 #[tauri::command]
-pub async fn homie_oracle_delete_provider(
+pub(crate) async fn homie_oracle_delete_provider(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -68,7 +68,7 @@ pub async fn homie_oracle_delete_provider(
 
 /// Resets runtime overlays/tombstones for a provider back to its bootstrap baseline.
 #[tauri::command]
-pub async fn homie_oracle_reset_provider(
+pub(crate) async fn homie_oracle_reset_provider(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -81,7 +81,7 @@ pub async fn homie_oracle_reset_provider(
 
 /// Creates or hot-updates a logical failover route alias.
 #[tauri::command]
-pub async fn homie_oracle_put_route(
+pub(crate) async fn homie_oracle_put_route(
     state: State<'_, HomieAppState>,
     input: OracleRoutePutInput,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -94,7 +94,7 @@ pub async fn homie_oracle_put_route(
 
 /// Deletes or tombstones a logical failover route alias.
 #[tauri::command]
-pub async fn homie_oracle_delete_route(
+pub(crate) async fn homie_oracle_delete_route(
     state: State<'_, HomieAppState>,
     alias: String,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -107,7 +107,7 @@ pub async fn homie_oracle_delete_route(
 
 /// Resets runtime overlays/tombstones for a failover route back to its bootstrap baseline.
 #[tauri::command]
-pub async fn homie_oracle_reset_route(
+pub(crate) async fn homie_oracle_reset_route(
     state: State<'_, HomieAppState>,
     alias: String,
 ) -> Result<OracleSnapshot, HomieErrorPayload> {
@@ -120,7 +120,7 @@ pub async fn homie_oracle_reset_route(
 
 /// Queries vendors and optional vendor models from the live `models.dev` catalog.
 #[tauri::command]
-pub async fn homie_oracle_catalog(
+pub(crate) async fn homie_oracle_catalog(
     state: State<'_, HomieAppState>,
     input: OracleCatalogQueryInput,
 ) -> Result<OracleCatalogSnapshot, HomieErrorPayload> {
@@ -133,7 +133,7 @@ pub async fn homie_oracle_catalog(
 
 /// Runs a live connectivity probe against a saved route/model or unsaved draft provider.
 #[tauri::command]
-pub async fn homie_oracle_probe(
+pub(crate) async fn homie_oracle_probe(
     state: State<'_, HomieAppState>,
     input: OracleProbeInput,
 ) -> Result<OracleProbeReport, HomieErrorPayload> {

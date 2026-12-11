@@ -1,8 +1,8 @@
 import { MotionConfig } from 'motion/react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { PetBubble as PetBubbleData, PetOverlayAlign } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
 import { PetBubble } from '@/surfaces/pet/PetBubble';
@@ -49,14 +49,13 @@ function readBrowserBubblePreview(): {
  * hosting the live thinking pill and 5-card paper speech stack above Homie.
  */
 export function PetBubbleSurface() {
+  useHomieSurfaceSync({ notifications: false });
   const preview = useMemo(() => readBrowserBubblePreview(), []);
 
   const storeBubbles = useHomieStore((s) => s.avatar.bubbles);
   const dnd = useHomieStore((s) => s.avatar.dnd);
   const petOverlay = useHomieStore((s) => s.petOverlay);
 
-  const hydrate = useHomieStore((s) => s.hydrate);
-  const subscribe = useHomieStore((s) => s.subscribe);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
   const setPetTray = useHomieStore((s) => s.setPetTray);
@@ -68,23 +67,6 @@ export function PetBubbleSurface() {
     if (preview.demo === 'stack') return QA_DEMO_BUBBLES;
     return [];
   });
-
-  useEffect(() => {
-    void hydrate();
-    let disposed = false;
-    let cleanup: (() => void) | undefined;
-    void subscribe({ notifications: false }).then((unlisten) => {
-      if (disposed) {
-        unlisten();
-        return;
-      }
-      cleanup = unlisten;
-    });
-    return () => {
-      disposed = true;
-      cleanup?.();
-    };
-  }, [hydrate, subscribe]);
 
   const usingPreview = !isTauriRuntime() && storeBubbles.length === 0 && demoBubbles.length > 0;
   const bubbles = usingPreview ? demoBubbles : storeBubbles;
@@ -133,6 +115,7 @@ export function PetBubbleSurface() {
           <PetBubble
             bubbles={bubbles}
             dnd={dnd}
+            hostVisible={!isTauriRuntime() || petOverlay.bubbleVisible}
             stageWidthPx={PET_BUBBLE_WIDTH_PT}
             avatarCenterXPt={anchorXPt}
             align={align}

@@ -41,56 +41,60 @@ impl HomieRuntime {
             None => None,
         };
         let data_dir = self.shared.store.layout().root_dir().display().to_string();
-        let (doc, settings_snap, avatar_snap) = {
-            let mut guard = self.shared.write_state();
+        // Validate and persist to `settings.toml` BEFORE mutating in-memory state.
+        let (doc, waking) = {
+            let guard = self.shared.read_state();
+            let mut next = guard.preferences.clone();
             if let Some(theme) = patch.theme {
-                guard.preferences.theme = theme;
+                next.theme = theme;
             }
             if let Some(ref panel_skin) = validated_panel_skin {
-                panel_skin.clone_into(&mut guard.preferences.panel_skin);
+                panel_skin.clone_into(&mut next.panel_skin);
             }
             if let Some(ref avatar_skin) = validated_avatar_skin {
-                avatar_skin.clone_into(&mut guard.preferences.avatar_skin);
+                avatar_skin.clone_into(&mut next.avatar_skin);
             }
             if let Some(roundness) = patch.avatar_roundness {
-                guard.preferences.avatar_roundness = roundness.min(100);
+                next.avatar_roundness = roundness.min(100);
             }
             if let Some(size) = patch.avatar_size {
-                guard.preferences.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+                next.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
             }
             if let Some(ref shortcut) = patch.wake_shortcut
                 && !shortcut.trim().is_empty()
             {
-                shortcut
-                    .trim()
-                    .clone_into(&mut guard.preferences.wake_shortcut);
+                shortcut.trim().clone_into(&mut next.wake_shortcut);
             }
             if let Some(always_on_top) = patch.pet_always_on_top {
-                guard.preferences.pet_always_on_top = always_on_top;
+                next.pet_always_on_top = always_on_top;
             }
-            if let Some(dnd) = patch.dnd {
-                let waking = guard.preferences.dnd && !dnd;
-                guard.preferences.dnd = dnd;
-                if waking {
-                    self.shared.record_cue(&mut guard, AvatarCueKind::Wake);
-                }
-            }
+            let waking = patch.dnd.is_some_and(|dnd| {
+                let wake = next.dnd && !dnd;
+                next.dnd = dnd;
+                wake
+            });
             if let Some(launch_at_login) = patch.launch_at_login {
-                guard.preferences.launch_at_login = launch_at_login;
+                next.launch_at_login = launch_at_login;
             }
             let doc = PersistedSettings {
                 schema_version: SETTINGS_SCHEMA_VERSION,
-                preferences: guard.preferences.clone(),
+                preferences: next,
                 local_workspace: guard.workspace_prefs.clone(),
             };
-            (
-                doc,
-                guard.settings_snapshot(data_dir),
-                guard.avatar_intent(),
-            )
+            (doc, waking)
         };
 
         self.shared.store.save_settings(&doc)?;
+
+        let (settings_snap, avatar_snap) = {
+            let mut guard = self.shared.write_state();
+            guard.preferences = doc.preferences;
+            if waking {
+                self.shared.record_cue(&mut guard, AvatarCueKind::Wake);
+            }
+            (guard.settings_snapshot(data_dir), guard.avatar_intent())
+        };
+
         self.shared
             .emit(HomieEvent::SettingsChanged(settings_snap.clone()));
         self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));

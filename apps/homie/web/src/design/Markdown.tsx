@@ -1,6 +1,7 @@
-import { isValidElement, memo, type ReactNode, useState } from 'react';
-import { toast } from 'sonner';
+import { isValidElement, type MouseEvent, memo, type ReactNode } from 'react';
 import { type Components, Streamdown } from 'streamdown';
+import { homieBridge, isTauriRuntime } from '@/bridge/client';
+import { useCopyFeedback } from '@/design/clipboard';
 import { CheckIcon, CopyIcon } from '@/design/icons';
 
 function extractTextContent(node: ReactNode): string {
@@ -26,19 +27,9 @@ function extractCodeLanguage(children: ReactNode): string {
 }
 
 function CodeBlockPre({ children }: { children?: ReactNode }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   const lang = extractCodeLanguage(children);
   const rawText = extractTextContent(children).replace(/\n$/, '');
-
-  async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(rawText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    } catch {
-      toast.error('复制失败');
-    }
-  }
 
   return (
     <div className="my-3 overflow-hidden rounded-md bg-wash">
@@ -47,7 +38,7 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
         <button
           type="button"
           aria-label="复制代码"
-          onClick={() => void handleCopy()}
+          onClick={() => void copy(rawText)}
           className="inline-flex cursor-pointer items-center gap-1 rounded-sm px-1.5 py-0.5 text-2xs text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
         >
           {copied ? <CheckIcon className="h-3 w-3 text-ok" /> : <CopyIcon className="h-3 w-3" />}
@@ -58,6 +49,28 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
         {children}
       </pre>
     </div>
+  );
+}
+
+function ExternalLink({ href, children }: { href?: string; children?: ReactNode }) {
+  function handleClick(ev: MouseEvent<HTMLAnchorElement>) {
+    if (!href || !isTauriRuntime()) return;
+    if (href.startsWith('http://') || href.startsWith('https://')) {
+      ev.preventDefault();
+      void homieBridge.openExternalUrl(href);
+    }
+  }
+
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      onClick={handleClick}
+      className="text-accent underline underline-offset-2"
+    >
+      {children}
+    </a>
   );
 }
 
@@ -98,32 +111,19 @@ const MARKDOWN_COMPONENTS: Components = {
     <th className="px-3 py-2 font-medium whitespace-nowrap text-secondary">{children}</th>
   ),
   td: ({ children }) => <td className="px-3 py-2 align-top text-primary">{children}</td>,
-  a: ({ href, children }) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
-      className="text-accent underline underline-offset-2"
-    >
-      {children}
-    </a>
-  ),
+  a: ({ href, children }) => <ExternalLink href={href}>{children}</ExternalLink>,
 };
 
-export interface ChatMarkdownProps {
+export interface MarkdownProps {
   children: string;
   isAnimating?: boolean;
 }
 
 /**
  * Memoized, fully tokenized Streamdown renderer harmonized across all Homie skins.
- * Owns table, list, rule, blockquote, and fenced code-block chrome directly so zero undefined
- * shadcn border classes or floating wireframe toolbars ever leak into chat messages.
+ * Kept outside `design/primitives/index.ts` so `PetSurface` never bundles `streamdown`.
  */
-export const ChatMarkdown = memo(function ChatMarkdown({
-  children,
-  isAnimating = false,
-}: ChatMarkdownProps) {
+export const Markdown = memo(function Markdown({ children, isAnimating = false }: MarkdownProps) {
   return (
     <div className="homie-prose text-base text-primary">
       <Streamdown controls={false} components={MARKDOWN_COMPONENTS} isAnimating={isAnimating}>

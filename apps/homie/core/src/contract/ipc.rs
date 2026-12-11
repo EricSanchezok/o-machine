@@ -72,8 +72,6 @@ pub const CMD_EXTENSION_CONFIG_PATCH: &str = "homie_extension_config_patch";
 pub const CMD_EXTENSION_CONFIG_TEST: &str = "homie_extension_config_test";
 /// Invoke any live Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`, `todo.list`).
 pub const CMD_EXTENSION_CONTROL_CALL: &str = "homie_extension_control_call";
-/// Emit a custom signal onto the unified Signal Bus (`signal.emit`).
-pub const CMD_EXTENSION_SIGNAL_EMIT: &str = "homie_extension_signal_emit";
 /// Bind an ephemeral local `127.0.0.1` loopback listener for headless extension OAuth 2.1 PKCE.
 pub const CMD_EXTENSION_OAUTH_START_LOOPBACK: &str = "homie_extension_oauth_start_loopback";
 /// Await the single redirected callback URL captured by an active local loopback OAuth listener.
@@ -118,8 +116,6 @@ pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
 /// Toggle Box 2 (`panel`) open or closed cleanly, returning its updated [`super::PanelWindowState`].
 pub const CMD_WINDOW_TOGGLE_PANEL: &str = "homie_window_toggle_panel";
-/// Toggle Box 1 (`pet`) visibility.
-pub const CMD_WINDOW_TOGGLE_PET: &str = "homie_window_toggle_pet";
 /// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
 pub const CMD_WINDOW_TOGGLE_PET_DOCK: &str = "homie_window_toggle_pet_dock";
 /// Query the current single-source [`super::PetOverlayState`] for `pet`, `pet-tray`, and `pet-bubble`.
@@ -128,6 +124,8 @@ pub const CMD_WINDOW_PET_OVERLAY_STATE: &str = "homie_window_pet_overlay_state";
 pub const CMD_WINDOW_SET_PET_TRAY: &str = "homie_window_set_pet_tray";
 /// Open `pet-tray` directly into `composer` mode, optionally appending staged file attachments.
 pub const CMD_WINDOW_OPEN_PET_COMPOSER: &str = "homie_window_open_pet_composer";
+/// Open a native file picker for `PetMiniComposer` while suspending tray blur auto-close.
+pub const CMD_WINDOW_PICK_PET_FILES: &str = "homie_window_pick_pet_files";
 /// Remove one staged attachment path (`Some`) or clear all staged attachments (`None`).
 pub const CMD_WINDOW_CLEAR_PET_ATTACHMENTS: &str = "homie_window_clear_pet_attachments";
 /// Fold (`true`) or unfold (`false`) active bubbles between `pet-bubble` and Homie's unread badge.
@@ -231,7 +229,6 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("EXTENSION_CONFIG_PATCH", CMD_EXTENSION_CONFIG_PATCH),
     ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
     ("EXTENSION_CONTROL_CALL", CMD_EXTENSION_CONTROL_CALL),
-    ("EXTENSION_SIGNAL_EMIT", CMD_EXTENSION_SIGNAL_EMIT),
     (
         "EXTENSION_OAUTH_START_LOOPBACK",
         CMD_EXTENSION_OAUTH_START_LOOPBACK,
@@ -255,11 +252,11 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
     ("WINDOW_TOGGLE_PANEL", CMD_WINDOW_TOGGLE_PANEL),
-    ("WINDOW_TOGGLE_PET", CMD_WINDOW_TOGGLE_PET),
     ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
     ("WINDOW_PET_OVERLAY_STATE", CMD_WINDOW_PET_OVERLAY_STATE),
     ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
     ("WINDOW_OPEN_PET_COMPOSER", CMD_WINDOW_OPEN_PET_COMPOSER),
+    ("WINDOW_PICK_PET_FILES", CMD_WINDOW_PICK_PET_FILES),
     (
         "WINDOW_CLEAR_PET_ATTACHMENTS",
         CMD_WINDOW_CLEAR_PET_ATTACHMENTS,

@@ -26,6 +26,7 @@ use crate::contract::{
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
+use crate::runtime::session::ActiveSession;
 
 const fn to_proto_protocol(protocol: OracleWireProtocol) -> WireProtocol {
     match protocol {
@@ -264,9 +265,15 @@ impl HomieRuntime {
             ..RuntimeConfigPatch::default()
         };
         let _ = session.client.config().patch(&patch).await?;
+        self.refresh_and_emit_oracle(&session).await
+    }
+
+    async fn refresh_and_emit_oracle(&self, session: &ActiveSession) -> Result<OracleSnapshot> {
         let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        if self.shared.is_current_session(session.generation) {
+            self.shared
+                .emit(HomieEvent::OracleChanged(snapshot.clone()));
+        }
         Ok(snapshot)
     }
 
@@ -313,10 +320,7 @@ impl HomieRuntime {
             enabled: input.enabled,
         };
         let _ = session.client.oracle().put_provider(&req).await?;
-        let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
-        Ok(snapshot)
+        self.refresh_and_emit_oracle(&session).await
     }
 
     /// Deletes a managed provider or tombstones a bootstrap provider (`oracle.provider.delete`).
@@ -329,10 +333,7 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().delete_provider(trimmed).await?;
-        let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
-        Ok(snapshot)
+        self.refresh_and_emit_oracle(&session).await
     }
 
     /// Clears runtime overlays/tombstones for a provider (`oracle.provider.reset`).
@@ -345,10 +346,7 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().reset_provider(trimmed).await?;
-        let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
-        Ok(snapshot)
+        self.refresh_and_emit_oracle(&session).await
     }
 
     /// Creates or updates a logical failover route alias (`oracle.route.put`).
@@ -383,10 +381,7 @@ impl HomieRuntime {
             targets,
         };
         let _ = session.client.oracle().put_route(&req).await?;
-        let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
-        Ok(snapshot)
+        self.refresh_and_emit_oracle(&session).await
     }
 
     /// Deletes or tombstones a logical failover route alias (`oracle.route.delete`).
@@ -399,10 +394,7 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().delete_route(trimmed).await?;
-        let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
-        Ok(snapshot)
+        self.refresh_and_emit_oracle(&session).await
     }
 
     /// Clears runtime overlays/tombstones for a failover route (`oracle.route.reset`).
@@ -415,10 +407,7 @@ impl HomieRuntime {
             ));
         }
         let _ = session.client.oracle().reset_route(trimmed).await?;
-        let snapshot = fetch_oracle_snapshot(&session.client).await?;
-        self.shared
-            .emit(HomieEvent::OracleChanged(snapshot.clone()));
-        Ok(snapshot)
+        self.refresh_and_emit_oracle(&session).await
     }
 
     /// Searches known vendors and optional vendor models in the live `models.dev` catalog.

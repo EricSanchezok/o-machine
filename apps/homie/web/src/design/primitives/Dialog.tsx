@@ -33,10 +33,10 @@ export function Dialog({
   return (
     <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
       <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-scrim backdrop-blur-xs transition-opacity data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-scrim transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
         <BaseDialog.Popup
           className={cn(
-            'homie-tactile fixed z-50 flex flex-col overflow-hidden outline-none transition-all',
+            'homie-tactile fixed z-50 flex flex-col overflow-hidden outline-none transition-[transform,opacity] duration-150 ease-out',
             variant === 'sheet'
               ? 'top-3 right-3 bottom-3 w-[min(440px,calc(100%-24px))] rounded-lg data-[ending-style]:translate-x-4 data-[ending-style]:opacity-0 data-[starting-style]:translate-x-4 data-[starting-style]:opacity-0'
               : 'top-1/2 left-1/2 max-h-[calc(100%-40px)] w-[min(480px,calc(100%-32px))] -translate-x-1/2 -translate-y-1/2 rounded-lg data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0',

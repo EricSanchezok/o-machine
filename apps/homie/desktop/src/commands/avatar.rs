@@ -12,25 +12,25 @@ use crate::app::HomieAppState;
 /// Returns the current [`AvatarIntent`] snapshot.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_avatar_snapshot(state: State<'_, HomieAppState>) -> AvatarIntent {
+pub(crate) fn homie_avatar_snapshot(state: State<'_, HomieAppState>) -> AvatarIntent {
     state.runtime().avatar_snapshot()
 }
 
 /// Handles a local physical interaction (`poke` or `typing`) emitted by `PetSurface` / `ChatComposer`.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_avatar_interact(
+pub(crate) fn homie_avatar_interact(
     state: State<'_, HomieAppState>,
-    interaction: AvatarInteraction,
+    input: AvatarInteraction,
 ) -> AvatarIntent {
-    state.runtime().interact_avatar(&interaction)
+    state.runtime().interact_avatar(&input)
 }
 
 /// Dismisses either a single floating speech card (`Some(bubble_id)`) or the entire unread stack
 /// (`None`), returning the updated [`AvatarIntent`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_avatar_dismiss_bubble(
+pub(crate) fn homie_avatar_dismiss_bubble(
     state: State<'_, HomieAppState>,
     bubble_id: Option<String>,
 ) -> AvatarIntent {

@@ -25,6 +25,7 @@ export {
 } from '@/design/primitives/FilterChips';
 export { IconButton, type IconButtonProps } from '@/design/primitives/IconButton';
 export { Input, type InputProps } from '@/design/primitives/Input';
+export { MenuItem, type MenuItemProps } from '@/design/primitives/MenuItem';
 export { Popover, type PopoverProps } from '@/design/primitives/Popover';
 export { ScrollArea, type ScrollAreaProps } from '@/design/primitives/ScrollArea';
 export {
@@ -43,4 +44,5 @@ export {
 } from '@/design/primitives/StatusDot';
 export { Switch, type SwitchProps } from '@/design/primitives/Switch';
 export { SegmentedTabs, type SegmentedTabsProps, type TabOption } from '@/design/primitives/Tabs';
+export { Textarea, type TextareaProps } from '@/design/primitives/Textarea';
 export { HomieToaster } from '@/design/primitives/Toaster';

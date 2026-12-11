@@ -14,6 +14,7 @@ fn dnd_forces_sleepy_phase_and_suppresses_proactive_bubbles() {
         connection: ConnectionState::Connected,
         dnd: true,
         activity: ForegroundActivity::Speaking,
+        unread_count: 4,
         bubbles: vec![PetBubble {
             id: "b1".to_owned(),
             text: "Reminder".to_owned(),
@@ -24,6 +25,8 @@ fn dnd_forces_sleepy_phase_and_suppresses_proactive_bubbles() {
     assert_eq!(intent.phase, AvatarPhase::Sleepy);
     assert!(intent.dnd);
     assert!(intent.bubbles.is_empty());
+    // Unread badge count survives DND so accumulated replies are never lost.
+    assert_eq!(intent.unread_count, 4);
 }
 
 #[test]

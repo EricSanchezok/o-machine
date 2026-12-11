@@ -9,7 +9,7 @@ export interface SliderProps {
   step?: number;
   label: string;
   disabled?: boolean;
-  onChange: (value: number) => void;
+  onValueChange: (value: number) => void;
   onCommit?: (value: number) => void;
   className?: string;
 }
@@ -35,7 +35,7 @@ export function Slider({
   step = 1,
   label,
   disabled = false,
-  onChange,
+  onValueChange,
   onCommit,
   className,
 }: SliderProps) {
@@ -49,10 +49,10 @@ export function Slider({
     max,
     step,
     disabled,
-    onChange,
+    onValueChange,
     onCommit,
   });
-  latestRef.current = { value, min, max, step, disabled, onChange, onCommit };
+  latestRef.current = { value, min, max, step, disabled, onValueChange, onCommit };
 
   const computeFromClientX = useCallback((clientX: number): number => {
     const track = trackRef.current ?? hitRef.current;
@@ -88,13 +88,13 @@ export function Slider({
         if (ev.cancelable) ev.preventDefault();
         setDragging(true);
         lastDraggedValue = computeFromClientX(ev.clientX);
-        latestRef.current.onChange(lastDraggedValue);
+        latestRef.current.onValueChange(lastDraggedValue);
       },
       onMove: (ev) => {
         const next = computeFromClientX(ev.clientX);
         if (next !== lastDraggedValue) {
           lastDraggedValue = next;
-          latestRef.current.onChange(next);
+          latestRef.current.onValueChange(next);
         }
       },
       onEnd: () => {
@@ -124,7 +124,7 @@ export function Slider({
     }
     if (next === null) return;
     ev.preventDefault();
-    onChange(next);
+    onValueChange(next);
     onCommit?.(next);
   }
 

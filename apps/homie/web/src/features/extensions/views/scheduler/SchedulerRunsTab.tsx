@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { formatDateTime, formatRelativeTime } from '@/design/format';
@@ -37,33 +37,50 @@ export function SchedulerRunsTab({
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
   const [receiptOpenId, setReceiptOpenId] = useState<string | null>(null);
 
+  const reqIdRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const prevQueryKeyRef = useRef('');
+
   const loadRuns = useCallback(
-    async (cursor?: string | null, append = false) => {
+    async (cursor?: string | null, append = false, silent = false) => {
+      const reqId = ++reqIdRef.current;
       if (append) setLoadingMore(true);
-      else setLoading(true);
+      else if (!silent || !hasLoadedRef.current) setLoading(true);
       try {
         const payload: Record<string, unknown> = { limit: 30 };
         if (outcomeFilter !== 'all') payload.outcome = outcomeFilter as RunOutcome;
         if (cursor) payload.cursor = cursor;
 
         const res = await callExtensionJson<RunListResponse>(namespace, 'run.list', payload);
+        if (reqId !== reqIdRef.current) return;
+        hasLoadedRef.current = true;
         setRuns((prev) => (append ? [...prev, ...res.runs] : res.runs));
         setHasMore(res.has_more);
         setNextCursor(res.next_cursor ?? null);
       } catch (err) {
-        toast.error(formatBridgeError(err));
+        if (reqId === reqIdRef.current) {
+          toast.error(formatBridgeError(err));
+        }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [namespace, outcomeFilter],
   );
 
   useEffect(() => {
+    const queryKey = `${namespace}:${outcomeFilter}`;
+    const isQueryChange = prevQueryKeyRef.current !== queryKey;
+    prevQueryKeyRef.current = queryKey;
     void refreshTick;
-    void loadRuns(null, false);
-  }, [loadRuns, refreshTick]);
+    void loadRuns(null, false, !isQueryChange);
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [loadRuns, namespace, outcomeFilter, refreshTick]);
 
   return (
     <div className="space-y-4">
@@ -75,7 +92,7 @@ export function SchedulerRunsTab({
           { value: 'all', label: '全部' },
           { value: 'dispatched', label: '已执行' },
           { value: 'failed', label: '失败' },
-          { value: 'deferred_quiet', label: '静默顺延' },
+          { value: 'deferred_quiet', label: '勿扰顺延' },
         ]}
       />
 
@@ -176,7 +193,7 @@ export function SchedulerRunsTab({
                           <span>技术回执</span>
                         </button>
                         {receiptOpenId === run.run_id ? (
-                          <pre className="homie-scroll max-h-40 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs text-secondary">
+                          <pre className="homie-scroll max-h-40 overflow-auto rounded-sm bg-elevated p-2.5 font-mono text-2xs text-secondary">
                             {JSON.stringify(
                               run.signal_summary !== undefined && run.signal_summary !== null
                                 ? { receipt: run.receipt, signal: run.signal_summary }

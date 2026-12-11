@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import type { MachineSummary } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
+import { copyToClipboard } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import { CopyIcon, EditIcon, PlusIcon, RefreshIcon, ServerIcon, TrashIcon } from '@/design/icons';
 import {
@@ -13,9 +14,10 @@ import {
   Input,
   ScrollArea,
   SectionGroup,
+  StatusDot,
 } from '@/design/primitives';
 import {
-  connectionDotClass,
+  connectionDotTone,
   machineHost,
   machineSubtitle,
   machineTitle,
@@ -114,16 +116,7 @@ export function MachinesView() {
     }
   }
 
-  async function handleCopyId(id: string) {
-    try {
-      await navigator.clipboard.writeText(id);
-      toast.success('已复制 Machine ID');
-    } catch {
-      toast.error('复制失败');
-    }
-  }
-
-  const activeDotClass = connectionDotClass(machine.connection);
+  const activeDotTone = connectionDotTone(machine.connection);
   const activePulsing = machine.connection === 'connected' || machine.connection === 'reconnecting';
 
   return (
@@ -154,26 +147,16 @@ export function MachinesView() {
             {machine.machines.map((item) => {
               const title = machineTitle(item);
               const subtitle = machineSubtitle(item);
-              const dotClass = item.active ? activeDotClass : 'bg-wash-hover';
               return (
                 <div
                   key={item.name}
                   className="flex items-center justify-between gap-4 px-4 py-3.5"
                 >
                   <div className="flex min-w-0 items-center gap-3">
-                    <span className="relative flex h-2.5 w-2.5 shrink-0">
-                      {item.active && activePulsing ? (
-                        <span
-                          className={cn(
-                            'homie-pulse-ring absolute inline-flex h-full w-full rounded-pill',
-                            dotClass,
-                          )}
-                        />
-                      ) : null}
-                      <span
-                        className={cn('relative inline-flex h-2.5 w-2.5 rounded-pill', dotClass)}
-                      />
-                    </span>
+                    <StatusDot
+                      tone={item.active ? activeDotTone : 'idle'}
+                      pulse={item.active && activePulsing}
+                    />
 
                     <div className="min-w-0">
                       <p className="truncate text-sm font-medium text-primary">{title}</p>
@@ -184,7 +167,9 @@ export function MachinesView() {
                         {item.machineId ? (
                           <button
                             type="button"
-                            onClick={() => void handleCopyId(item.machineId)}
+                            onClick={() =>
+                              void copyToClipboard(item.machineId, '已复制 Machine ID')
+                            }
                             title="复制 Machine ID"
                             className="inline-flex cursor-pointer items-center gap-1 font-mono text-2xs text-muted transition-colors hover:text-secondary"
                           >

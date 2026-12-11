@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import type { OracleAvailableModel, OracleProviderItem, OracleRouteItem } from '@/bridge/generated';
 import { cn } from '@/design/cn';
+import { formatCompactNumber } from '@/design/format';
 import { CaretDownIcon, CheckIcon, PlusIcon, SearchIcon } from '@/design/icons';
 import { Input, Popover, StatusDot, type StatusDotTone } from '@/design/primitives';
-import { formatCompactContext } from '@/features/models/modelState';
 
 export interface ModelPickerProps {
   /** Explicit bound value, or `null` when inheriting `default_model` (`同主脑`). */
@@ -203,7 +203,8 @@ export function ModelPicker({
               {group.items.map((item) => {
                 const qualified = `${item.provider}/${item.model}`;
                 const selected = value === qualified;
-                const ctx = formatCompactContext(item.maxContextTokens);
+                const ctx =
+                  item.maxContextTokens > 0 ? formatCompactNumber(item.maxContextTokens) : '';
                 return (
                   <button
                     key={qualified}

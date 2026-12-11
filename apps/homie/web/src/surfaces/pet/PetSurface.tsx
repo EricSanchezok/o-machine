@@ -5,7 +5,7 @@ import { BoopFaceAvatar, isBoopFaceAntennaHit } from '@/avatar/boopface/BoopFace
 import type { AvatarVisualIntent } from '@/avatar/types';
 import { HOMIE_EVENTS, homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { PetDockSide, PetDragFeedback } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
@@ -23,6 +23,9 @@ const AVATAR_HEIGHT_PAD_PT = 28;
  * `pet-bubble`), guaranteeing physically 0px displacement and 0-frame flicker on macOS.
  */
 export function PetSurface() {
+  useHomieSurfaceSync();
+
+  const hydrated = useHomieStore((s) => s.hydrated);
   // Fine-grained non-gaze selector: 20Hz `avatar.gaze` changes are consumed imperatively inside
   // `useBoopFaceGaze` so `PetSurface` and `BoopFaceAvatar` perform 0 re-renders on cursor motion.
   const storeAvatar = useHomieStore(
@@ -48,8 +51,6 @@ export function PetSurface() {
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);
   const avatarRoundness = useHomieStore((s) => s.settings.preferences.avatarRoundness);
   const avatarSize = useHomieStore((s) => s.settings.preferences.avatarSize);
-  const hydrate = useHomieStore((s) => s.hydrate);
-  const subscribe = useHomieStore((s) => s.subscribe);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
   const setPetTray = useHomieStore((s) => s.setPetTray);
   const openPetComposer = useHomieStore((s) => s.openPetComposer);
@@ -57,6 +58,7 @@ export function PetSurface() {
 
   const avatarBodyRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
+  const pressGenRef = useRef<number>(0);
   const tiltMV = useMotionValue(0);
 
   const [fileDropHover, setFileDropHover] = useState(false);
@@ -77,26 +79,24 @@ export function PetSurface() {
     [tiltMV],
   );
 
-  // Hydrate store & subscribe to domain + live drag feedback events.
+  // Subscribe to live drag feedback events (`pet` window only).
   useEffect(() => {
-    void hydrate();
     let disposed = false;
-    let cleanups: Array<() => void> = [];
-    void Promise.all([
-      subscribe(),
-      homieBridge.onEvent<PetDragFeedback>(HOMIE_EVENTS.WINDOW_PET_DRAG, applyDragFeedback),
-    ]).then((unlisteners) => {
-      if (disposed) {
-        for (const fn of unlisteners) fn();
-        return;
-      }
-      cleanups = unlisteners;
-    });
+    let cleanup: (() => void) | undefined;
+    void homieBridge
+      .onEvent<PetDragFeedback>(HOMIE_EVENTS.WINDOW_PET_DRAG, applyDragFeedback)
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        cleanup = unlisten;
+      });
     return () => {
       disposed = true;
-      for (const fn of cleanups) fn();
+      cleanup?.();
     };
-  }, [applyDragFeedback, hydrate, subscribe]);
+  }, [applyDragFeedback]);
 
   // Pressing Escape while `pet` is focused cleanly closes `pet-tray`.
   useEffect(() => {
@@ -112,14 +112,17 @@ export function PetSurface() {
   // Native 120Hz OS-cursor drag + instant 0ms Tap (`pet-tray` toggle) vs Hold (`press-squeeze`)
   // arbitration, scoped strictly to BoopFace's body container.
   useEffect(() => {
+    if (!hydrated) return;
     const body = avatarBodyRef.current;
     if (!body) return;
+    let activePressGen = 0;
     return bindWindowDragSurface(body, {
       shouldIgnore: (clientX, clientY, detail) => {
         if (isBoopFaceAntennaHit(body, clientX, clientY)) return true;
         const now = performance.now();
         const isSecondTap = now - lastDownAtRef.current < DOUBLE_CLICK_GUARD_MS;
         if (isSecondTap || detail >= 2) {
+          pressGenRef.current += 1;
           lastDownAtRef.current = 0;
           if (useHomieStore.getState().petOverlay.tray !== 'closed') {
             void setPetTray('closed');
@@ -129,10 +132,17 @@ export function PetSurface() {
         lastDownAtRef.current = now;
         return false;
       },
-      onStart: () => setPressActive(true),
+      onStart: () => {
+        pressGenRef.current += 1;
+        activePressGen = pressGenRef.current;
+        setPressActive(true);
+      },
       onBrowserDragFeedback: applyDragFeedback,
       onEnd: (outcome) => {
         setPressActive(false);
+        if (activePressGen !== pressGenRef.current) {
+          return;
+        }
         if (outcome.shook) {
           setDizzyNonce((n) => n + 1);
         } else if (!outcome.moved && outcome.holdMs < TAP_MAX_HOLD_MS) {
@@ -142,7 +152,7 @@ export function PetSurface() {
         }
       },
     });
-  }, [applyDragFeedback, setPetTray]);
+  }, [applyDragFeedback, hydrated, setPetTray]);
 
   // Native Finder drag-and-drop onto Homie stages attachments and opens `pet-tray` in composer mode.
   useEffect(() => {
@@ -269,28 +279,30 @@ export function PetSurface() {
             isTauriRuntime() ? 'h-full w-full' : 'm-auto',
           )}
         >
-          <BoopFaceAvatar
-            intent={avatar}
-            panelSkin={panelSkin}
-            avatarSkin={avatarSkin}
-            avatarRoundness={avatarRoundness}
-            avatarSize={clampedSize}
-            unreadBadgeCount={unreadBadgeCount}
-            bodyRef={avatarBodyRef}
-            fileDropHover={fileDropHover}
-            pressActive={pressActive}
-            lifting={lifting}
-            nearEdge={nearEdge}
-            tiltDeg={tiltMV}
-            tapNonce={tapNonce}
-            dizzyNonce={dizzyNonce}
-            onOpenUnreadBadge={() => {
-              setPreviewBadgeCount(null);
-              void setPetBubbleFolded(false);
-            }}
-            onContextMenu={handleContextMenu}
-            onInteract={(interaction) => void interactAvatar(interaction)}
-          />
+          {hydrated ? (
+            <BoopFaceAvatar
+              intent={avatar}
+              panelSkin={panelSkin}
+              avatarSkin={avatarSkin}
+              avatarRoundness={avatarRoundness}
+              avatarSize={clampedSize}
+              unreadBadgeCount={unreadBadgeCount}
+              bodyRef={avatarBodyRef}
+              fileDropHover={fileDropHover}
+              pressActive={pressActive}
+              lifting={lifting}
+              nearEdge={nearEdge}
+              tiltDeg={tiltMV}
+              tapNonce={tapNonce}
+              dizzyNonce={dizzyNonce}
+              onOpenUnreadBadge={() => {
+                setPreviewBadgeCount(null);
+                void setPetBubbleFolded(false);
+              }}
+              onContextMenu={handleContextMenu}
+              onInteract={(interaction) => void interactAvatar(interaction)}
+            />
+          ) : null}
         </div>
       </IconContext.Provider>
     </MotionConfig>

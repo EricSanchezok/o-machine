@@ -41,8 +41,8 @@ export interface GraphRenderState {
   searchMatches: ReadonlySet<string> | null;
 }
 
-export const MIN_GRAPH_ZOOM = 0.25;
-export const MAX_GRAPH_ZOOM = 3.8;
+const MIN_GRAPH_ZOOM = 0.25;
+const MAX_GRAPH_ZOOM = 3.8;
 
 const PALETTE_KEYS = [
   '--chart-1',
@@ -91,7 +91,7 @@ export function screenToWorld(sx: number, sy: number, cam: GraphCamera): { x: nu
   };
 }
 
-export function worldToScreen(wx: number, wy: number, cam: GraphCamera): { x: number; y: number } {
+function worldToScreen(wx: number, wy: number, cam: GraphCamera): { x: number; y: number } {
   return {
     x: wx * cam.scale + cam.x,
     y: wy * cam.scale + cam.y,

@@ -1,15 +1,17 @@
+import { motion } from 'motion/react';
 import { useEffect, useRef } from 'react';
 import { useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
-import { cn } from '@/design/cn';
 import { CommandKeyIcon, SidebarToggleIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives';
 import { resolveExtensionSlotMeta } from '@/features/extensions/views/registry';
 import { MachineSwitcher } from '@/features/machines/MachineSwitcher';
+import {
+  isMacDesktopRuntime,
+  MAC_TRAFFIC_LIGHT_CLEARANCE_PX,
+  PANEL_SIDEBAR_TRANSITION,
+} from '@/surfaces/panel/chrome';
 import { resolveCoreNavItem } from '@/surfaces/panel/navigation';
-import { isMacDesktopRuntime } from '@/surfaces/panel/PanelSidebar';
-
-const MAC_TRAFFIC_LIGHT_CLEARANCE_PX = 80;
 
 export interface PanelTopBarProps {
   sidebarCollapsed: boolean;
@@ -18,7 +20,8 @@ export interface PanelTopBarProps {
 
 /**
  * Clean draggable title bar spanning the right workspace pane.
- * Absorbs macOS traffic-light clearance automatically whenever the sidebar is collapsed.
+ * Transitions left clearance in lockstep with sidebar collapse/expand so the title never crosses
+ * underneath macOS native Overlay traffic lights.
  */
 export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarProps) {
   const headerRef = useRef<HTMLElement | null>(null);
@@ -44,13 +47,15 @@ export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarPr
     return resolveCoreNavItem(activeTab)?.label ?? 'Homie';
   })();
 
+  const targetPaddingLeft = sidebarCollapsed ? (isMacDesktop ? 82 : 12) : 20;
+
   return (
-    <header
+    <motion.header
       ref={headerRef}
-      className={cn(
-        'relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between border-b border-hairline pr-4 select-none active:cursor-grabbing',
-        sidebarCollapsed ? (isMacDesktop ? 'pl-[82px]' : 'pl-3') : 'pl-5',
-      )}
+      initial={false}
+      animate={{ paddingLeft: targetPaddingLeft }}
+      transition={PANEL_SIDEBAR_TRANSITION}
+      className="relative z-20 flex h-13 shrink-0 cursor-grab items-center justify-between border-b border-hairline pr-4 select-none active:cursor-grabbing"
     >
       <div className="flex min-w-0 items-center gap-2">
         {sidebarCollapsed ? (
@@ -83,6 +88,6 @@ export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarPr
         <CommandKeyIcon className="h-3 w-3" />
         <span>K</span>
       </button>
-    </header>
+    </motion.header>
   );
 }

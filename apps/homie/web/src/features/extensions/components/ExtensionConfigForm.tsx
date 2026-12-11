@@ -264,7 +264,7 @@ export function ExtensionConfigForm({ extensionId, onSaved }: ExtensionConfigFor
                     value={strVal}
                     onValueChange={(next) => form.setValue(field.key, next, { shouldDirty: true })}
                     options={field.options.map((opt) => ({ value: opt, label: opt }))}
-                    ariaLabel={label}
+                    label={label}
                     className="w-full"
                   />
                 )}

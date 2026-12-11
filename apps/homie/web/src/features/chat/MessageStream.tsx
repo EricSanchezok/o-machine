@@ -1,8 +1,17 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { toast } from 'sonner';
+import {
+  Fragment,
+  type MouseEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { ChatMessage, ChatPart, StreamPreview } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
+import { useCopyFeedback } from '@/design/clipboard';
 import {
   ArrowDownIcon,
   CaretDownIcon,
@@ -11,9 +20,9 @@ import {
   CopyIcon,
   FileIcon,
 } from '@/design/icons';
+import { Markdown } from '@/design/Markdown';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
-import { ChatMarkdown } from '@/features/chat/ChatMarkdown';
 import { ToolTrace } from '@/features/chat/ToolTrace';
 
 const TIME_DIVIDER_GAP_MS = 15 * 60 * 1000;
@@ -62,19 +71,28 @@ function extractMessageText(message: ChatMessage): string {
     .trim();
 }
 
+function handleExternalLinkClick(url: string, ev: MouseEvent<HTMLAnchorElement>) {
+  if (isTauriRuntime() && /^https?:\/\//i.test(url)) {
+    ev.preventDefault();
+    void homieBridge.openExternalUrl(url);
+  }
+}
+
 function renderAttachmentPart(msgId: string, part: Extract<ChatPart, { type: 'attachment' }>) {
   const isImage = part.mime.startsWith('image/') && Boolean(part.presignedUrl);
   if (isImage && part.presignedUrl) {
+    const url = part.presignedUrl;
     return (
       <a
         key={`${msgId}-img-${part.blobId}`}
-        href={part.presignedUrl}
+        href={url}
         target="_blank"
         rel="noreferrer"
+        onClick={(ev) => handleExternalLinkClick(url, ev)}
         className="block overflow-hidden rounded-md shadow-float transition-opacity hover:opacity-90"
       >
         <img
-          src={part.presignedUrl}
+          src={url}
           alt={part.name ?? 'attachment'}
           loading="lazy"
           className="max-h-56 max-w-full rounded-md object-cover"
@@ -92,12 +110,14 @@ function renderAttachmentPart(msgId: string, part: Extract<ChatPart, { type: 'at
   );
 
   if (part.presignedUrl) {
+    const url = part.presignedUrl;
     return (
       <a
         key={`${msgId}-file-${part.blobId}`}
-        href={part.presignedUrl}
+        href={url}
         target="_blank"
         rel="noreferrer"
+        onClick={(ev) => handleExternalLinkClick(url, ev)}
         className="inline-block transition-opacity hover:opacity-80"
       >
         {content}
@@ -109,25 +129,15 @@ function renderAttachmentPart(msgId: string, part: Extract<ChatPart, { type: 'at
 }
 
 function CopyTextButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
 
   if (!text) return null;
-
-  async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    } catch {
-      toast.error('复制失败');
-    }
-  }
 
   return (
     <button
       type="button"
       aria-label="复制消息"
-      onClick={() => void handleCopy()}
+      onClick={() => void copy(text)}
       className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-sm text-muted opacity-0 transition-all outline-none group-hover:opacity-100 hover:bg-wash hover:text-primary"
     >
       {copied ? (
@@ -160,12 +170,10 @@ function MessageItem({
       >
         <CopyTextButton text={copyableText} />
         <div className="max-w-[80%] space-y-2 rounded-lg rounded-br-sm bg-wash px-4 py-2.5 text-base leading-relaxed text-primary">
-          {message.parts.map((part) =>
+          {message.parts.map((part, idx) =>
             part.type === 'text' ? (
-              <p
-                key={`${message.id}-t-${part.text.length}-${part.text.slice(0, 16)}`}
-                className="whitespace-pre-wrap break-words"
-              >
+              // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
+              <p key={`${message.id}-p-${idx}`} className="whitespace-pre-wrap break-words">
                 {part.text}
               </p>
             ) : (
@@ -208,11 +216,10 @@ function MessageItem({
         {message.tools.length > 0 ? <ToolTrace steps={message.tools} /> : null}
 
         <div className="space-y-2">
-          {message.parts.map((part) =>
+          {message.parts.map((part, idx) =>
             part.type === 'text' ? (
-              <ChatMarkdown key={`${message.id}-md-${part.text.length}-${part.text.slice(0, 16)}`}>
-                {part.text}
-              </ChatMarkdown>
+              // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
+              <Markdown key={`${message.id}-p-${idx}`}>{part.text}</Markdown>
             ) : (
               renderAttachmentPart(message.id, part)
             ),
@@ -279,6 +286,7 @@ function LiveStreamBlock({ stream }: { stream: StreamPreview }) {
           <AnimatePresence initial={false}>
             {thinkingOpen && hasThinking ? (
               <motion.div
+                key="live-thinking"
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: 'auto' }}
                 exit={{ opacity: 0, height: 0 }}
@@ -304,6 +312,7 @@ function LiveStreamBlock({ stream }: { stream: StreamPreview }) {
 export function MessageStream() {
   const hydrated = useHomieStore((s) => s.hydrated);
   const panelOpen = useHomieStore((s) => s.panelOpen);
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const messages = useHomieStore((s) => s.chat.messages);
   const stream = useHomieStore((s) => s.chat.stream);
   const hasMoreHistory = useHomieStore((s) => s.chat.hasMoreHistory);
@@ -313,12 +322,23 @@ export function MessageStream() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const nearBottomRef = useRef(true);
   const loadingOlderRef = useRef(false);
+  const pendingPrependHeightRef = useRef<number | null>(null);
+  const prevMachineRef = useRef(activeMachine);
   const settledIdsRef = useRef<Set<string>>(new Set());
   const wasLiveVisibleRef = useRef(false);
   const [showJumpDown, setShowJumpDown] = useState(false);
 
   const liveVisible = hydrated && panelOpen;
-  if (!liveVisible || !wasLiveVisibleRef.current) {
+  if (prevMachineRef.current !== activeMachine) {
+    prevMachineRef.current = activeMachine;
+    settledIdsRef.current = new Set(messages.map((m) => m.id));
+    nearBottomRef.current = true;
+    pendingPrependHeightRef.current = null;
+  } else if (
+    !liveVisible ||
+    !wasLiveVisibleRef.current ||
+    pendingPrependHeightRef.current !== null
+  ) {
     for (const msg of messages) {
       settledIdsRef.current.add(msg.id);
     }
@@ -344,19 +364,26 @@ export function MessageStream() {
   }, []);
 
   const showLiveBlock = stream.active && (!stream.silent || stream.lastError !== null);
+  const firstMsgId = messages[0]?.id;
   const latestMsgId = messages.at(-1)?.id;
   const streamTick = stream.steps.length + stream.thinkingText.length;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally trigger pre-paint scroll on panel reveal & growth
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-paint scroll anchoring on prepend, machine switch, and live tail growth
   useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (pendingPrependHeightRef.current !== null && el) {
+      el.scrollTop = Math.max(0, el.scrollHeight - pendingPrependHeightRef.current);
+      pendingPrependHeightRef.current = null;
+      return;
+    }
     if (nearBottomRef.current) {
       scrollToBottom(false);
     }
-  }, [latestMsgId, panelOpen, showLiveBlock, streamTick, scrollToBottom]);
+  }, [activeMachine, firstMsgId, latestMsgId, showLiveBlock, streamTick, scrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = viewportRef.current;
-    if (!el || !panelOpen) return;
+    if (!el || el.clientHeight === 0) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const isNear = distFromBottom < 72;
     nearBottomRef.current = isNear;
@@ -369,21 +396,22 @@ export function MessageStream() {
       !loadingOlderRef.current
     ) {
       loadingOlderRef.current = true;
-      const prevHeight = el.scrollHeight;
+      const prevFirstId = messages[0]?.id;
+      pendingPrependHeightRef.current = el.scrollHeight;
       void loadHistory({ beforeId: oldestEventId, limit: 50 })
         .then(() => {
-          requestAnimationFrame(() => {
-            const node = viewportRef.current;
-            if (node) {
-              node.scrollTop = node.scrollHeight - prevHeight;
-            }
-          });
+          if (useHomieStore.getState().chat.messages[0]?.id === prevFirstId) {
+            pendingPrependHeightRef.current = null;
+          }
+        })
+        .catch(() => {
+          pendingPrependHeightRef.current = null;
         })
         .finally(() => {
           loadingOlderRef.current = false;
         });
     }
-  }, [hasMoreHistory, loadHistory, messages.length, oldestEventId, panelOpen]);
+  }, [hasMoreHistory, loadHistory, messages, oldestEventId]);
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -411,13 +439,14 @@ export function MessageStream() {
         ))}
 
         <AnimatePresence>
-          {showLiveBlock ? <LiveStreamBlock stream={stream} /> : null}
+          {showLiveBlock ? <LiveStreamBlock key="live-stream" stream={stream} /> : null}
         </AnimatePresence>
       </ScrollArea>
 
       <AnimatePresence>
         {showJumpDown ? (
           <motion.button
+            key="jump-down"
             type="button"
             initial={{ opacity: 0, y: 8, scale: 0.9 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}

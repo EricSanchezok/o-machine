@@ -37,11 +37,17 @@ async fn loopback_ignores_favicon_and_captures_callback() -> TestResult {
         .map_err(|err| format!("start failed: {}", err.message))?;
     let port = parse_loopback_port(&started.redirect_uri)?;
 
-    // Browser noise such as `/favicon.ico` must not terminate the flow.
+    // Browser noise such as `/favicon.ico` and look-alike paths like `/callback_evil` must not
+    // terminate or hijack the flow.
     let favicon_resp = send_raw_http(port, "GET /favicon.ico HTTP/1.1").await?;
     assert!(
         favicon_resp.starts_with("HTTP/1.1 204 No Content"),
         "unexpected favicon response: {favicon_resp}"
+    );
+    let spoof_resp = send_raw_http(port, "GET /callback_evil?code=bad HTTP/1.1").await?;
+    assert!(
+        spoof_resp.starts_with("HTTP/1.1 204 No Content"),
+        "unexpected spoof path response: {spoof_resp}"
     );
 
     // Real OAuth redirect captures the full callback URL and returns a friendly HTML page.
@@ -90,5 +96,30 @@ async fn loopback_cancel_stops_pending_flow() -> TestResult {
         Err(err) => err,
     };
     assert_eq!(err.code, "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_cancel_all_stops_all_pending_flows() -> TestResult {
+    let registry = OAuthLoopbackRegistry::default();
+    let f1 = registry
+        .start()
+        .await
+        .map_err(|err| format!("start 1 failed: {}", err.message))?;
+    let f2 = registry
+        .start()
+        .await
+        .map_err(|err| format!("start 2 failed: {}", err.message))?;
+
+    let w1 = registry.wait(&f1.flow_id);
+    let w2 = registry.wait(&f2.flow_id);
+    let cancel_fut = async {
+        tokio::task::yield_now().await;
+        registry.cancel_all();
+    };
+    let (r1, r2, ()) = tokio::join!(w1, w2, cancel_fut);
+
+    assert_eq!(r1.err().map(|e| e.code), Some("cancelled".to_owned()));
+    assert_eq!(r2.err().map(|e| e.code), Some("cancelled".to_owned()));
     Ok(())
 }

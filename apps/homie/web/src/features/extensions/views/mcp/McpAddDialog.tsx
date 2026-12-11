@@ -1,40 +1,25 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { cn } from '@/design/cn';
-import {
-  CaretDownIcon,
-  CaretRightIcon,
-  LockIcon,
-  LockOpenIcon,
-  PlusIcon,
-  TrashIcon,
-} from '@/design/icons';
-import {
-  Badge,
-  Button,
-  Dialog,
-  IconButton,
-  Input,
-  SegmentedTabs,
-  Select,
-  Switch,
-} from '@/design/primitives';
+import { CaretDownIcon, CaretRightIcon, LockIcon, PlusIcon } from '@/design/icons';
+import { Badge, Button, Dialog, Input, SegmentedTabs, Switch, Textarea } from '@/design/primitives';
 import { callExtensionJson } from '@/features/extensions/rpc';
+import {
+  type KvEntryDraft,
+  McpKvRowList,
+  makeKvDraftRow,
+} from '@/features/extensions/views/mcp/McpKvEditor';
+import { McpPolicyFields } from '@/features/extensions/views/mcp/McpPolicyFields';
 import {
   deriveNameFromCommand,
   deriveNameFromUrl,
-  isSensitiveKey,
   isValidMcpServerName,
   parseQuickAddInput,
   splitShellArgs,
-  usesEnvPlaceholder,
 } from '@/features/extensions/views/mcp/parseQuickAdd';
 import {
   type AgentExposure,
   hasSecretUpdate,
-  MCP_EXPOSURE_LABELS,
-  MCP_PIN_POLICY_LABELS,
   type McpPinPolicy,
   type McpPutResult,
   type McpSecretUpdate,
@@ -50,24 +35,6 @@ export interface McpAddDialogProps {
 }
 
 type AddMode = 'paste' | 'manual';
-
-interface KeyValueDraft {
-  id: string;
-  key: string;
-  value: string;
-  secret: boolean;
-  secretTouched: boolean;
-}
-
-function makeEmptyRow(): KeyValueDraft {
-  return {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    key: '',
-    value: '',
-    secret: false,
-    secretTouched: false,
-  };
-}
 
 function formatTransportPreview(spec: McpServerSpec): string {
   if (spec.transport.kind === 'http') return spec.transport.url;
@@ -99,7 +66,7 @@ export function McpAddDialog({
   const [manualName, setManualName] = useState('');
   const [manualNameTouched, setManualNameTouched] = useState(false);
   const [manualTarget, setManualTarget] = useState('');
-  const [kvRows, setKvRows] = useState<KeyValueDraft[]>([]);
+  const [kvRows, setKvRows] = useState<KvEntryDraft[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [exposure, setExposure] = useState<AgentExposure>('bot');
   const [pinPolicy, setPinPolicy] = useState<McpPinPolicy>('warn');
@@ -165,19 +132,6 @@ export function McpAddDialog({
         }
       }
     }
-  }
-
-  function updateKvRow(id: string, patch: Partial<KeyValueDraft>) {
-    setKvRows((prev) =>
-      prev.map((row) => {
-        if (row.id !== id) return row;
-        const next = { ...row, ...patch };
-        if (!next.secretTouched && (patch.key !== undefined || patch.value !== undefined)) {
-          next.secret = isSensitiveKey(next.key) && !usesEnvPlaceholder(next.value);
-        }
-        return next;
-      }),
-    );
   }
 
   const manualTrimmedName = manualName.trim();
@@ -342,7 +296,7 @@ export function McpAddDialog({
 
         {mode === 'paste' ? (
           <div className="space-y-3">
-            <textarea
+            <Textarea
               rows={6}
               value={rawPaste}
               onChange={(ev) => {
@@ -353,7 +307,7 @@ export function McpAddDialog({
                 '粘贴 mcpServers JSON、HTTP 地址或单行命令\n\n例如：\nhttps://mcp.linear.app/mcp\nnpx -y @modelcontextprotocol/server-github\n{ "mcpServers": { ... } }'
               }
               spellCheck={false}
-              className="w-full resize-y rounded-md bg-wash px-3.5 py-2.5 font-mono text-xs leading-relaxed text-primary placeholder:text-muted outline-none transition-colors hover:bg-wash-hover"
+              className="resize-y font-mono"
             />
 
             {!parsed.ok && parsed.error ? (
@@ -393,9 +347,7 @@ export function McpAddDialog({
                         ) : null}
                       </div>
 
-                      <p className="truncate font-mono text-2xs text-secondary">
-                        {formatTransportPreview(item.spec)}
-                      </p>
+                      <p className="truncate font-mono text-2xs text-secondary">{previewTarget}</p>
 
                       {item.secretKeys.length > 0 || item.plainKeys.length > 0 ? (
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -472,57 +424,19 @@ export function McpAddDialog({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  onClick={() => setKvRows((prev) => [...prev, makeEmptyRow()])}
+                  onClick={() => setKvRows((prev) => [...prev, makeKvDraftRow()])}
                 >
                   <PlusIcon className="h-3 w-3" />
                   <span>添加</span>
                 </Button>
               </div>
 
-              {kvRows.length > 0 ? (
-                <div className="space-y-1.5">
-                  {kvRows.map((row) => (
-                    <div key={row.id} className="flex items-center gap-1.5">
-                      <Input
-                        value={row.key}
-                        onChange={(ev) => updateKvRow(row.id, { key: ev.target.value })}
-                        placeholder={manualKind === 'http' ? 'Authorization' : 'GITHUB_TOKEN'}
-                        className="w-40 shrink-0 font-mono text-xs"
-                      />
-                      <Input
-                        type={row.secret ? 'password' : 'text'}
-                        value={row.value}
-                        onChange={(ev) => updateKvRow(row.id, { value: ev.target.value })}
-                        placeholder={row.secret ? '加密存入保险库' : '值'}
-                        className="min-w-0 flex-1 font-mono text-xs"
-                      />
-                      <IconButton
-                        label={
-                          row.secret ? '加密存入保险库（点击切为明文）' : '明文配置（点击切为加密）'
-                        }
-                        onClick={() =>
-                          updateKvRow(row.id, { secret: !row.secret, secretTouched: true })
-                        }
-                        className={cn(row.secret && 'text-ok')}
-                      >
-                        {row.secret ? (
-                          <LockIcon className="h-3.5 w-3.5" />
-                        ) : (
-                          <LockOpenIcon className="h-3.5 w-3.5" />
-                        )}
-                      </IconButton>
-                      <IconButton
-                        label="移除"
-                        onClick={() =>
-                          setKvRows((prev) => prev.filter((item) => item.id !== row.id))
-                        }
-                      >
-                        <TrashIcon className="h-3.5 w-3.5" />
-                      </IconButton>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
+              <McpKvRowList
+                rows={kvRows}
+                onChange={setKvRows}
+                keyWidthClass="w-40"
+                keyPlaceholder={manualKind === 'http' ? 'Authorization' : 'GITHUB_TOKEN'}
+              />
             </div>
 
             <div className="border-t border-hairline pt-2">
@@ -541,42 +455,14 @@ export function McpAddDialog({
 
               {showAdvanced ? (
                 <div className="mt-3 space-y-3 rounded-md bg-wash p-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <span className="block text-2xs font-medium text-secondary">暴露范围</span>
-                      <Select
-                        value={exposure}
-                        onValueChange={setExposure}
-                        ariaLabel="暴露范围"
-                        options={[
-                          { value: 'bot', label: MCP_EXPOSURE_LABELS.bot },
-                          { value: 'both', label: MCP_EXPOSURE_LABELS.both },
-                        ]}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <span className="block text-2xs font-medium text-secondary">变更防护</span>
-                      <Select
-                        value={pinPolicy}
-                        onValueChange={setPinPolicy}
-                        ariaLabel="变更防护"
-                        options={[
-                          { value: 'warn', label: MCP_PIN_POLICY_LABELS.warn },
-                          { value: 'strict', label: MCP_PIN_POLICY_LABELS.strict },
-                          { value: 'off', label: MCP_PIN_POLICY_LABELS.off },
-                        ]}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-secondary">挂载远端技能</span>
-                    <Switch
-                      checked={mountSkills}
-                      onCheckedChange={setMountSkills}
-                      label="挂载远端技能"
-                    />
-                  </div>
+                  <McpPolicyFields
+                    exposure={exposure}
+                    onExposureChange={setExposure}
+                    pinPolicy={pinPolicy}
+                    onPinPolicyChange={setPinPolicy}
+                    mountSkills={mountSkills}
+                    onMountSkillsChange={setMountSkills}
+                  />
 
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">

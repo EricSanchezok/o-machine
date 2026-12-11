@@ -93,7 +93,7 @@ impl HomieRuntime {
     }
 
     /// Triggers a brief [`crate::contract::AvatarMood::Happy`] boost that relaxes automatically.
-    pub fn trigger_happy_boost(&self, duration: Duration) -> AvatarIntent {
+    pub(crate) fn trigger_happy_boost(&self, duration: Duration) -> AvatarIntent {
         let deadline = Instant::now() + duration;
         let avatar = {
             let mut guard = self.shared.write_state();
@@ -133,8 +133,11 @@ impl HomieRuntime {
         let avatar = {
             let mut guard = self.shared.write_state();
             if let Some(target_id) = bubble_id {
+                let before = guard.bubbles.len();
                 guard.bubbles.retain(|b| b.id != target_id);
-                guard.unread_count = u32::try_from(guard.bubbles.len()).unwrap_or(u32::MAX);
+                if guard.bubbles.len() < before {
+                    guard.unread_count = guard.unread_count.saturating_sub(1);
+                }
                 if guard.bubbles.is_empty() {
                     guard.awaiting_approval = false;
                 }

@@ -6,9 +6,9 @@ import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { CheckIcon, ServerIcon, SortIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { Popover } from '@/design/primitives';
+import { Popover, StatusDot } from '@/design/primitives';
 import {
-  connectionDotClass,
+  connectionDotTone,
   machineSubtitle,
   machineTitle,
 } from '@/features/machines/formatMachine';
@@ -30,7 +30,7 @@ export function MachineSwitcher({ compact = false }: MachineSwitcherProps) {
 
   const activeEntry = machine.machines.find((m) => m.active) ?? null;
   const title = machineTitle(activeEntry);
-  const dotClass = connectionDotClass(machine.connection);
+  const dotTone = connectionDotTone(machine.connection);
   const shouldPulse = machine.connection === 'connected' || machine.connection === 'reconnecting';
 
   async function handleSelect(name: string, displayLabel: string) {
@@ -64,17 +64,7 @@ export function MachineSwitcher({ compact = false }: MachineSwitcherProps) {
       )}
     >
       <span className="flex min-w-0 items-center gap-2.5">
-        <span className="relative flex h-2 w-2 shrink-0">
-          {shouldPulse ? (
-            <span
-              className={cn(
-                'homie-pulse-ring absolute inline-flex h-full w-full rounded-pill',
-                dotClass,
-              )}
-            />
-          ) : null}
-          <span className={cn('relative inline-flex h-2 w-2 rounded-pill', dotClass)} />
-        </span>
+        <StatusDot tone={dotTone} pulse={shouldPulse} />
         <span className="truncate text-xs font-medium text-primary">{title}</span>
       </span>
       {!compact ? <SortIcon className="h-3.5 w-3.5 shrink-0 text-muted" /> : null}

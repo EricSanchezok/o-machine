@@ -17,8 +17,8 @@ pub const PET_AVATAR_WIDTH_PAD_PT: u16 = 32;
 pub const PET_AVATAR_HEIGHT_PAD_PT: u16 = 28;
 /// Fixed logical width of the `pet-tray` companion window (`PetActionBar` & `PetMiniComposer`).
 pub const PET_TRAY_WIDTH_PT: u16 = 312;
-/// Fixed logical height of the `pet-tray` companion window (accommodates composer + attachments + shadow).
-pub const PET_TRAY_HEIGHT_PT: u16 = 112;
+/// Fixed logical height of the `pet-tray` companion window (accommodates composer + attachments + error + shadow).
+pub const PET_TRAY_HEIGHT_PT: u16 = 124;
 /// Fixed logical width of the `pet-bubble` companion window (`324pt` card + `24pt` shadow margins).
 pub const PET_BUBBLE_WIDTH_PT: u16 = 348;
 /// Fixed logical height of the `pet-bubble` companion window (thinking pill + 5-card stack + pointer beads).
@@ -127,6 +127,8 @@ pub struct PetOverlayState {
     pub tray_placement: PetTrayPlacement,
     /// `true` when incoming bubbles have folded into Homie's shoulder unread badge (`15s` SMS rule).
     pub bubble_folded: bool,
+    /// `true` while `pet-bubble` is actively visible (clears immediately on drag start to prevent stale frames).
+    pub bubble_visible: bool,
     /// File paths staged via Finder drag-and-drop onto `pet`, consumed by `PetMiniComposer`.
     pub staged_attachments: Vec<String>,
     /// Horizontal center of Homie's body inside `pet-tray` (`0..=PET_TRAY_WIDTH_PT`).
@@ -145,6 +147,7 @@ impl Default for PetOverlayState {
             tray: PetTrayMode::Closed,
             tray_placement: PetTrayPlacement::Below,
             bubble_folded: false,
+            bubble_visible: false,
             staged_attachments: Vec::new(),
             tray_anchor_x_pt: PET_TRAY_WIDTH_PT / 2,
             bubble_anchor_x_pt: PET_BUBBLE_WIDTH_PT / 2,

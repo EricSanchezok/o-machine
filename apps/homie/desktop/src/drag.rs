@@ -43,7 +43,7 @@ impl Drop for DragActiveGuard {
 }
 
 /// Immediately stops any in-flight native OS-cursor window drag.
-pub fn cancel_active_drag(app: &AppHandle, source: &'static str) {
+pub(crate) fn cancel_active_drag(app: &AppHandle, source: &'static str) {
     if let Some((label, prev_gen)) = app.state::<HomieAppState>().drag_state().cancel() {
         tracing::debug!(
             source,
@@ -57,7 +57,7 @@ pub fn cancel_active_drag(app: &AppHandle, source: &'static str) {
 
 /// Stops an in-flight drag ONLY if it belongs to `window_label` (preventing a blurring sibling
 /// window like `panel` from killing a newly started drag on `pet`, or vice versa).
-pub fn cancel_active_drag_for(app: &AppHandle, window_label: &str) {
+pub(crate) fn cancel_active_drag_for(app: &AppHandle, window_label: &str) {
     if let Some((label, prev_gen)) = app
         .state::<HomieAppState>()
         .drag_state()
@@ -177,6 +177,7 @@ struct DragStepState {
     origin_cursor: Point,
     origin_win: Point,
     prev_cursor: Point,
+    pet_width_pt: f64,
     last_sent: Option<Point>,
     moved: bool,
     moved_dist: f64,
@@ -221,7 +222,7 @@ impl DragStepState {
             if is_pet {
                 let app_state = app.state::<HomieAppState>();
                 let _ = app_state.runtime().set_pet_dock(PetDockSide::None, false);
-                windows::hide_pet_satellites_for_drag(app);
+                windows::hide_pet_satellites_immediately(app, true);
             }
         }
 
@@ -248,10 +249,7 @@ impl DragStepState {
             if is_pet {
                 #[allow(clippy::cast_possible_truncation)]
                 let tilt_deg = (self.smoothed_vx * 0.85).clamp(-MAX_TILT_DEG, MAX_TILT_DEG) as f32;
-                let pet_w = f64::from(
-                    pet_tight_size_pt(app.state::<HomieAppState>().runtime().avatar_size()).0,
-                );
-                let near_edge = windows::detect_near_edge(window, next.x, pet_w);
+                let near_edge = windows::detect_near_edge(window, next.x, self.pet_width_pt);
                 let edge_changed = near_edge != self.last_near_edge;
                 let tilt_changed = (tilt_deg - self.last_tilt_sent).abs() >= 0.4;
                 if just_activated
@@ -282,7 +280,7 @@ impl DragStepState {
 /// edge preview (`EVENT_WINDOW_PET_DRAG`), and snaps flush to left/right screen edges on release.
 /// Stationary clicks and holds are returned cleanly via [`WindowDragOutcome`] so `PetSurface`
 /// arbitrates Tap (Pet Action Bar) vs Hold (`BoopFace` `press-squeeze`) without ever forcing `panel`.
-pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowDragOutcome {
+pub(crate) async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowDragOutcome {
     let drag_state = Arc::clone(app.state::<HomieAppState>().drag_state());
     let generation = drag_state.begin(window.label());
     let drag_guard = DragActiveGuard {
@@ -323,10 +321,13 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         "homie drag started"
     );
 
+    let pet_width_pt =
+        f64::from(pet_tight_size_pt(app.state::<HomieAppState>().runtime().avatar_size()).0);
     let mut state = DragStepState {
         origin_cursor,
         origin_win,
         prev_cursor: origin_cursor,
+        pet_width_pt,
         last_sent: None,
         moved: false,
         moved_dist: 0.0,
@@ -368,7 +369,11 @@ pub async fn track_window_drag(app: AppHandle, window: WebviewWindow) -> WindowD
         "homie drag finished"
     );
     drop(drag_guard);
-    finalize_pet_release(&app, window.label(), state.moved);
+    let superseded_by_pet_drag =
+        stop_reason == "cancelled_gen" && drag_state.is_active_for(WINDOW_PET);
+    if !superseded_by_pet_drag {
+        finalize_pet_release(&app, window.label(), state.moved);
+    }
 
     WindowDragOutcome {
         moved: state.moved,

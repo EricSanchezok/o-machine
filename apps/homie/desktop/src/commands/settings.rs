@@ -15,37 +15,37 @@ use crate::{shortcuts, windows};
 /// Returns the current [`SettingsSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_settings_snapshot(state: State<'_, HomieAppState>) -> SettingsSnapshot {
+pub(crate) fn homie_settings_snapshot(state: State<'_, HomieAppState>) -> SettingsSnapshot {
     state.runtime().settings_snapshot()
 }
 
 /// Applies and persists desktop preference updates, syncing OS-level window/shortcut/autostart state.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_settings_patch(
+pub(crate) fn homie_settings_patch(
     app: AppHandle,
     state: State<'_, HomieAppState>,
-    patch: SettingsPatchInput,
+    input: SettingsPatchInput,
 ) -> Result<SettingsSnapshot, HomieErrorPayload> {
     let updated = state
         .runtime()
-        .patch_settings(&patch)
+        .patch_settings(&input)
         .map_err(|err| map_err(&err))?;
 
-    if let Some(always_on_top) = patch.pet_always_on_top {
+    if let Some(always_on_top) = input.pet_always_on_top {
         windows::apply_pet_always_on_top(&app, always_on_top);
     }
-    if patch.avatar_size.is_some() {
+    if input.avatar_size.is_some() {
         windows::sync_pet_size(&app);
     }
-    if patch.dnd.is_some() {
+    if input.dnd.is_some() {
         windows::sync_pet_bubble_from_runtime(&app);
     }
-    if patch.wake_shortcut.is_some() {
+    if input.wake_shortcut.is_some() {
         shortcuts::register_wake_shortcut(&app, &updated.preferences.wake_shortcut);
     }
     #[cfg(desktop)]
-    if let Some(launch_at_login) = patch.launch_at_login {
+    if let Some(launch_at_login) = input.launch_at_login {
         use tauri_plugin_autostart::ManagerExt as _;
         let autolaunch = app.autolaunch();
         let res = if launch_at_login {

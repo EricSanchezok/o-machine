@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 7 core domains (`machine`,
-//! `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`) and reactive [`HomieEvent`]
-//! broadcast streams.
+//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 9 core domains (`machine`,
+//! `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`, `oracle`) and
+//! reactive [`HomieEvent`] broadcast streams.
 
 mod avatar;
 pub mod bot;
@@ -13,7 +13,7 @@ pub mod extension;
 mod machine;
 mod oracle;
 pub mod reducer;
-pub mod session;
+mod session;
 mod settings;
 mod telemetry;
 pub mod workspace;
@@ -34,19 +34,20 @@ use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
-pub use bot::BotState;
 pub use chat::{
-    ChatState, DEFAULT_PRESIGN_TTL_SECS, detect_attachment_mime, extract_bubble_preview,
-    generate_idempotency_key, resolve_presigned_url, summarize_tool_args,
+    ChatState, detect_attachment_mime, extract_bubble_preview, generate_idempotency_key,
+    resolve_presigned_url, summarize_tool_args,
 };
-pub use extension::{ExtensionState, MAX_RECENT_EXTENSION_SIGNALS};
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
-    WORKSPACE_SIDECAR_BINARY, WorkspaceSupervisor, build_workspace_permissions,
-    derive_workspace_extension_id, resolve_workspace_binary,
+    WORKSPACE_SIDECAR_BINARY, build_workspace_permissions, derive_workspace_extension_id,
+    resolve_workspace_binary,
 };
 
-use session::{ActiveSession, spawn_session};
+use bot::BotState;
+use extension::ExtensionState;
+use session::{ActiveSession, prepare_session, start_session_tasks};
+use workspace::WorkspaceSupervisor;
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -107,7 +108,7 @@ impl RuntimeState {
     pub(crate) fn push_bubble(&mut self, bubble: PetBubble) {
         self.bubbles.insert(0, bubble);
         self.bubbles.truncate(MAX_PET_BUBBLES);
-        self.unread_count = u32::try_from(self.bubbles.len()).unwrap_or(u32::MAX);
+        self.unread_count = self.unread_count.saturating_add(1);
     }
 
     pub(crate) fn clear_bubbles(&mut self) -> bool {
@@ -130,6 +131,8 @@ impl RuntimeState {
         self.bots.reset();
         self.extensions.reset();
         self.user_typing = false;
+        self.cue = None;
+        self.happy_until = None;
         self.clear_bubbles();
         self.last_machine_error = None;
     }
@@ -202,12 +205,6 @@ pub struct HomieRuntime {
 }
 
 impl HomieRuntime {
-    /// Constructs a pure [`HomieRuntime`] anchored at `layout` with no implicit process environment
-    /// inspection (executable hosts pass resolved paths via [`Self::with_options`]).
-    pub fn new(layout: HomieLayout) -> Self {
-        Self::with_options(layout, None, None)
-    }
-
     /// Constructs a [`HomieRuntime`] with explicit sidecar binary discovery paths injected by the
     /// executable host or test harness.
     pub fn with_options(
@@ -311,18 +308,19 @@ impl HomieRuntime {
         if let Some(session) = old {
             session.cancel.cancel();
         }
-        let ws_state = {
+        let (ws_state, machine_snap, avatar_snap) = {
             let mut ws = self.shared.workspace.lock().await;
-            ws.stop().await
-        };
-        let (machine_snap, avatar_snap) = {
-            let mut guard = self.shared.write_state();
-            guard.workspace_state = ws_state.clone();
-            if guard.active_machine.is_some() {
-                guard.connection = ConnectionState::Offline;
-            }
-            guard.chat.clear_stream();
-            (guard.machine_snapshot(), guard.avatar_intent())
+            let ws_state = ws.stop().await;
+            let (machine_snap, avatar_snap) = {
+                let mut guard = self.shared.write_state();
+                guard.workspace_state = ws_state.clone();
+                if guard.active_machine.is_some() {
+                    guard.connection = ConnectionState::Offline;
+                }
+                guard.chat.clear_stream();
+                (guard.machine_snapshot(), guard.avatar_intent())
+            };
+            (ws_state, machine_snap, avatar_snap)
         };
         self.shared.emit(HomieEvent::WorkspaceChanged(ws_state));
         self.shared.emit(HomieEvent::MachineChanged(machine_snap));
@@ -348,19 +346,19 @@ impl HomieRuntime {
         initial_since_id: u64,
     ) -> Result<()> {
         let generation = self.shared.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let new_session = spawn_session(&self.shared, loaded, generation, initial_since_id)?;
+        let (new_session, data_rx) = prepare_session(&self.shared, loaded, generation)?;
+        let (active, machines) = self.shared.store.list_machine_summaries()?;
 
         let previous = self
             .shared
             .session
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(new_session);
+            .replace(new_session.clone());
         if let Some(old) = previous {
             old.cancel.cancel();
         }
 
-        let (active, machines) = self.shared.store.list_machine_summaries()?;
         let (machine_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
             guard.active_machine = active;
@@ -371,6 +369,10 @@ impl HomieRuntime {
         };
         self.shared.emit(HomieEvent::MachineChanged(machine_snap));
         self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+
+        // Spawn background WS loops strictly AFTER publishing `Reconnecting` and installing
+        // `ActiveSession` so fast localhost connects can never be overwritten back to Reconnecting.
+        start_session_tasks(&self.shared, &new_session, initial_since_id, data_rx);
         Ok(())
     }
 
@@ -387,9 +389,10 @@ impl HomieRuntime {
         }
         let ws_state = {
             let mut ws = self.shared.workspace.lock().await;
-            ws.stop().await
+            let ws_state = ws.stop().await;
+            self.shared.write_state().workspace_state = ws_state.clone();
+            ws_state
         };
-        self.shared.write_state().workspace_state = ws_state.clone();
         self.shared.emit(HomieEvent::WorkspaceChanged(ws_state));
     }
 
@@ -412,7 +415,26 @@ impl HomieRuntime {
         self.shared.emit(HomieEvent::BotChanged(bots_snap));
         self.shared.emit(HomieEvent::ExtensionChanged(ext_snap));
 
-        self.launch_session(loaded, 0)?;
+        if let Err(err) = self.launch_session(loaded, 0) {
+            let summaries = self.shared.store.list_machine_summaries().ok();
+            let (machine_snap, avatar_snap) = {
+                let mut guard = self.shared.write_state();
+                if let Some((active, machines)) = summaries {
+                    guard.active_machine = active;
+                    guard.machines = machines;
+                }
+                guard.connection = if guard.active_machine.is_some() {
+                    ConnectionState::Offline
+                } else {
+                    ConnectionState::Unpaired
+                };
+                guard.last_machine_error = Some(err.to_string());
+                (guard.machine_snapshot(), guard.avatar_intent())
+            };
+            self.shared.emit(HomieEvent::MachineChanged(machine_snap));
+            self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+            return Err(err);
+        }
 
         let ws_prefs = self.shared.read_state().workspace_prefs.clone();
         if ws_prefs.enabled

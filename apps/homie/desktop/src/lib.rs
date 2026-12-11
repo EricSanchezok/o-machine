@@ -4,25 +4,26 @@
 
 //! Thin Tauri v2 desktop host shell for O-Machine's first-party desktop companion (`apps/homie`).
 
-pub mod app;
-pub mod commands;
-pub mod drag;
+mod app;
+mod commands;
+mod drag;
 pub mod env;
-pub mod gaze;
-pub mod menu;
+mod gaze;
+mod menu;
 pub mod oauth;
-pub mod shortcuts;
-pub mod tray;
-pub mod windows;
+mod shortcuts;
+mod tray;
+mod windows;
 
-use std::path::Path;
+pub use app::{DesktopDragState, PanelWindowController, PetOverlayController};
+
 use std::process::ExitCode;
 
 use tauri::{Manager as _, RunEvent};
 use tracing_subscriber::EnvFilter;
 
 use crate::app::HomieAppState;
-use crate::env::resolve_process_env;
+use crate::env::{current_exe_dir, resolve_process_env};
 
 fn init_tracing(log_level: Option<&str>) {
     let filter = log_level.map_or_else(
@@ -40,21 +41,17 @@ fn init_tracing(log_level: Option<&str>) {
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
     init_tracing(resolved_env.log_level.as_deref());
-    let current_exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
     let state = HomieAppState::new(
         resolved_env.homie_dir,
         resolved_env.workspace_bin,
-        current_exe_dir,
+        current_exe_dir(),
     );
 
     let builder = tauri::Builder::default()
         .manage(state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init());
+        .plugin(tauri_plugin_opener::init());
 
     #[cfg(desktop)]
     let builder = builder

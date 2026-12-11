@@ -1,4 +1,5 @@
-import { Suspense } from 'react';
+import { Suspense, useMemo } from 'react';
+import type { ControlServiceItem, ExtensionItem } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { CapabilitiesIcon } from '@/design/icons';
 import { EmptyState, Skeleton } from '@/design/primitives';
@@ -8,17 +9,42 @@ import {
   resolveExtensionSlotMeta,
 } from '@/features/extensions/views/registry';
 
+export interface ExtensionViewProps {
+  slotId: string;
+  label: string;
+  extension: ExtensionItem | null;
+  services: ControlServiceItem[];
+}
+
 export interface ExtensionViewHostProps {
   slotId: string;
 }
 
 /**
- * Resolves a registered L1 `InterfaceContract` view from `EXTENSION_L1_REGISTRY` and injects the
- * live matched `ExtensionItem` + `ControlServiceItem[]` from `HomieStore`.
+ * Resolves a registered L1 `InterfaceContract` view and injects the live matched `ExtensionItem`
+ * + stably memoized `ControlServiceItem[]` from `HomieStore`.
  */
-export default function ExtensionViewHost({ slotId }: ExtensionViewHostProps) {
-  const extensions = useHomieStore((s) => s.extensions);
+export function ExtensionViewHost({ slotId }: ExtensionViewHostProps) {
+  const extensionItems = useHomieStore((s) => s.extensions.extensions);
+  const controlServices = useHomieStore((s) => s.extensions.controlServices);
   const spec = resolveExtensionSlotMeta(slotId);
+
+  const matchedExtension = useMemo(() => {
+    if (!spec) return null;
+    return extensionItems.find((ext) => extensionMatchesSlot(ext, controlServices, spec)) ?? null;
+  }, [controlServices, extensionItems, spec]);
+
+  const rawMatchedServices = useMemo(() => {
+    if (!spec) return [];
+    return controlServices.filter((svc) =>
+      matchesInterfacePrefix(svc.interface, spec.matchInterface),
+    );
+  }, [controlServices, spec]);
+
+  // Keep `services` reference identity stable across unrelated store ticks unless namespaces change.
+  const serviceSignature = rawMatchedServices.map((svc) => svc.namespace).join('\0');
+  // biome-ignore lint/correctness/useExhaustiveDependencies: stabilize `services` identity strictly by matched namespace list
+  const matchedServices = useMemo(() => rawMatchedServices, [serviceSignature]);
 
   if (!spec) {
     return (
@@ -30,13 +56,6 @@ export default function ExtensionViewHost({ slotId }: ExtensionViewHostProps) {
     );
   }
 
-  const matchedExtension =
-    extensions.extensions.find((ext) =>
-      extensionMatchesSlot(ext, extensions.controlServices, spec),
-    ) ?? null;
-  const matchedServices = extensions.controlServices.filter((svc) =>
-    matchesInterfacePrefix(svc.interface, spec.matchInterface),
-  );
   const Component = spec.component;
 
   return (

@@ -150,7 +150,7 @@ export function BoopFaceAvatar({
           className="relative flex items-center justify-center"
         >
           <motion.div
-            style={{ rotate: lifting ? springTilt : 0 }}
+            style={{ rotate: springTilt }}
             className="relative flex items-center justify-center"
           >
             {/* Subtle warm catch halo while hovering files for Drop-to-Ask */}

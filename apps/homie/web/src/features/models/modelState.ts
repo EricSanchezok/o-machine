@@ -56,7 +56,7 @@ export interface OracleUsageGraph {
   routes: Map<string, RouteUsageState>;
 }
 
-export function isLocalBaseUrl(baseUrl: string): boolean {
+function isLocalBaseUrl(baseUrl: string): boolean {
   try {
     const host = new URL(baseUrl).hostname.toLowerCase();
     return (
@@ -77,18 +77,6 @@ export function formatProviderHost(baseUrl: string): string {
   } catch {
     return trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
   }
-}
-
-export function formatCompactContext(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return '';
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  if (tokens >= 1_000) {
-    return `${Math.round(tokens / 1_000)}K`;
-  }
-  return `${tokens}`;
 }
 
 export function formatSlotNames(roles: readonly SlotRole[]): string {
@@ -135,7 +123,7 @@ function providerHealth(
  * Resolves a single slot value mirroring `crates/oracle/src/router.rs`:
  * 1) explicit route alias -> 2) `<provider>/<model>` -> 3) bare catalog/configured model ID.
  */
-export function resolveSlotReference(
+function resolveSlotReference(
   explicitValue: string | null,
   fallbackValue: string,
   providersById: Map<string, OracleProviderItem>,

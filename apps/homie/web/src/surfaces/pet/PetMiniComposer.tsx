@@ -3,13 +3,10 @@ import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 
 import { formatBridgeError } from '@/bridge/client';
 import type { ConnectionState, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
+import { fileBasename } from '@/design/format';
 import { ArrowUpIcon, CloseIcon, FileIcon, PlusIcon, StopIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
-
-function fileBasename(rawPath: string): string {
-  const parts = rawPath.split(/[/\\]/);
-  return parts.at(-1) || rawPath;
-}
+import { useTypingSignal } from '@/design/useTypingSignal';
 
 export interface PetMiniComposerProps {
   connection: ConnectionState;
@@ -51,10 +48,7 @@ export function PetMiniComposer({
   onClose,
 }: PetMiniComposerProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const typingActiveRef = useRef(false);
-  const typingTimerRef = useRef<number | null>(null);
-  const onTypingRef = useRef(onTypingChange);
-  onTypingRef.current = onTypingChange;
+  const setTypingSignal = useTypingSignal(onTypingChange);
 
   const [sending, setSending] = useState(false);
   const [errorNote, setErrorNote] = useState<string | null>(null);
@@ -63,37 +57,8 @@ export function PetMiniComposer({
     const raf = requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-    return () => {
-      cancelAnimationFrame(raf);
-      if (typingTimerRef.current !== null) {
-        window.clearTimeout(typingTimerRef.current);
-      }
-      if (typingActiveRef.current) {
-        typingActiveRef.current = false;
-        onTypingRef.current(false);
-      }
-    };
+    return () => cancelAnimationFrame(raf);
   }, []);
-
-  function setTypingSignal(active: boolean) {
-    if (typingTimerRef.current !== null) {
-      window.clearTimeout(typingTimerRef.current);
-      typingTimerRef.current = null;
-    }
-    if (typingActiveRef.current !== active) {
-      typingActiveRef.current = active;
-      onTypingRef.current(active);
-    }
-    if (active) {
-      typingTimerRef.current = window.setTimeout(() => {
-        typingTimerRef.current = null;
-        if (typingActiveRef.current) {
-          typingActiveRef.current = false;
-          onTypingRef.current(false);
-        }
-      }, 1_600);
-    }
-  }
 
   async function handleFormSubmit(ev: FormEvent) {
     ev.preventDefault();
@@ -137,7 +102,13 @@ export function PetMiniComposer({
         data-no-drag="true"
         initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: enterY }}
         animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
-        exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: exitY }}
+        exit={{
+          opacity: 0,
+          scaleX: 0.72,
+          scaleY: 0.85,
+          y: exitY,
+          transition: { duration: 0.14, ease: 'easeIn' },
+        }}
         transition={SPRING_FLUID}
         className="homie-tactile flex w-[268px] items-center justify-between gap-2 rounded-pill py-1.5 pr-1.5 pl-3.5"
       >
@@ -163,13 +134,20 @@ export function PetMiniComposer({
       data-no-drag="true"
       initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: enterY }}
       animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
-      exit={{ opacity: 0, scaleX: 0.65, scaleY: 0.82, y: exitY }}
+      exit={{
+        opacity: 0,
+        scaleX: 0.72,
+        scaleY: 0.85,
+        y: exitY,
+        transition: { duration: 0.14, ease: 'easeIn' },
+      }}
       transition={SPRING_FLUID}
       className="w-[276px] space-y-1.5"
     >
       <AnimatePresence initial={false}>
         {attachments.length > 0 ? (
           <motion.div
+            key="pet-attachments"
             initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 4 }}

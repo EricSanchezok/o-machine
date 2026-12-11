@@ -14,13 +14,13 @@ use crate::commands::map_err;
 /// Returns the current [`LocalWorkspaceState`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_workspace_snapshot(state: State<'_, HomieAppState>) -> LocalWorkspaceState {
+pub(crate) fn homie_workspace_snapshot(state: State<'_, HomieAppState>) -> LocalWorkspaceState {
     state.runtime().workspace_snapshot()
 }
 
 /// Enables, disables, or retargets Homie's optional local workspace sidecar.
 #[tauri::command]
-pub async fn homie_workspace_configure(
+pub(crate) async fn homie_workspace_configure(
     state: State<'_, HomieAppState>,
     input: WorkspaceConfigureInput,
 ) -> Result<LocalWorkspaceState, HomieErrorPayload> {

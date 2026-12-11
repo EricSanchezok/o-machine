@@ -24,17 +24,18 @@ import {
 import {
   Button,
   ConfirmDialog,
-  Dialog,
   EmptyState,
   IconButton,
   Input,
+  MenuItem,
   Popover,
   ScrollArea,
   SegmentedTabs,
+  StatusDot,
   Switch,
 } from '@/design/primitives';
-import { ExtensionConfigForm } from '@/features/extensions/components/ExtensionConfigForm';
-import { ExtensionDevConsoleDialog } from '@/features/extensions/components/ExtensionDevConsoleDialog';
+import { ExtensionConfigDialog } from '@/features/extensions/components/ExtensionConfigDialog';
+import { ExtensionDevConsoleSheet } from '@/features/extensions/components/ExtensionDevConsoleSheet';
 import {
   isLocalHomieWorkspaceExtension,
   resolveExtensionDescription,
@@ -42,17 +43,17 @@ import {
   resolveSlotForExtension,
 } from '@/features/extensions/views/registry';
 
-function extensionDotClass(health: ExtensionHealth): string {
+function extensionDotTone(health: ExtensionHealth): 'ok' | 'warn' | 'err' | 'idle' {
   switch (health) {
     case 'running':
-      return 'bg-ok';
+      return 'ok';
     case 'needs_config':
     case 'needs_dependencies':
-      return 'bg-warn';
+      return 'warn';
     case 'failed':
-      return 'bg-err';
+      return 'err';
     case 'stopped':
-      return 'bg-wash-hover';
+      return 'idle';
   }
 }
 
@@ -70,16 +71,16 @@ function extensionActionHint(health: ExtensionHealth): { label: string; classNam
   }
 }
 
-function localWorkspaceDotClass(status: LocalWorkspaceStatus): string {
+function localWorkspaceDotTone(status: LocalWorkspaceStatus): 'ok' | 'warn' | 'err' | 'idle' {
   switch (status) {
     case 'running':
-      return 'bg-ok';
+      return 'ok';
     case 'starting':
-      return 'bg-warn';
+      return 'warn';
     case 'error':
-      return 'bg-err';
+      return 'err';
     case 'disabled':
-      return 'bg-wash-hover';
+      return 'idle';
   }
 }
 
@@ -180,7 +181,7 @@ export default function ExtensionsHubView() {
     }
   }
 
-  const wsDotClass = localWorkspaceDotClass(workspace.status);
+  const wsDotTone = localWorkspaceDotTone(workspace.status);
   const wsPulsing = workspace.status === 'running' || workspace.status === 'starting';
 
   return (
@@ -245,19 +246,7 @@ export default function ExtensionsHubView() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <p className="text-sm font-medium text-primary">本机工作区</p>
-                      <span className="relative flex h-2 w-2 shrink-0">
-                        {wsPulsing ? (
-                          <span
-                            className={cn(
-                              'homie-pulse-ring absolute inline-flex h-full w-full rounded-pill',
-                              wsDotClass,
-                            )}
-                          />
-                        ) : null}
-                        <span
-                          className={cn('relative inline-flex h-2 w-2 rounded-pill', wsDotClass)}
-                        />
-                      </span>
+                      <StatusDot tone={wsDotTone} pulse={wsPulsing} />
                       {workspace.status === 'error' ? (
                         <span className="text-2xs font-medium text-err">连接异常</span>
                       ) : null}
@@ -325,7 +314,7 @@ export default function ExtensionsHubView() {
                   );
                   const description = resolveExtensionDescription(ext, ownedServices);
                   const isSupervised = ext.management === 'supervised';
-                  const dotClass = extensionDotClass(ext.health);
+                  const dotTone = extensionDotTone(ext.health);
                   const hint = extensionActionHint(ext.health);
 
                   return (
@@ -347,7 +336,7 @@ export default function ExtensionsHubView() {
                                 >
                                   {displayName}
                                 </h3>
-                                <span className={cn('h-2 w-2 shrink-0 rounded-pill', dotClass)} />
+                                <StatusDot tone={dotTone} />
                                 {hint ? (
                                   <span
                                     className={cn('shrink-0 text-2xs font-medium', hint.className)}
@@ -411,38 +400,33 @@ export default function ExtensionsHubView() {
                           }
                         >
                           {isSupervised ? (
-                            <button
-                              type="button"
+                            <MenuItem
+                              icon={<RefreshIcon className="h-3.5 w-3.5" />}
                               onClick={() => void handleReload(ext)}
-                              className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary hover:bg-wash-hover hover:text-primary"
                             >
-                              <RefreshIcon className="h-3.5 w-3.5" />
-                              <span>重新加载</span>
-                            </button>
+                              重新加载
+                            </MenuItem>
                           ) : null}
-                          <button
-                            type="button"
+                          <MenuItem
+                            icon={<RpcIcon className="h-3.5 w-3.5" />}
                             onClick={() => {
                               setOpenMenuId(null);
                               setDevTarget({ ext, services: ownedServices });
                             }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary hover:bg-wash-hover hover:text-primary"
                           >
-                            <RpcIcon className="h-3.5 w-3.5" />
-                            <span>详情与调试</span>
-                          </button>
+                            详情与调试
+                          </MenuItem>
                           {isSupervised ? (
-                            <button
-                              type="button"
+                            <MenuItem
+                              tone="danger"
+                              icon={<TrashIcon className="h-3.5 w-3.5" />}
                               onClick={() => {
                                 setOpenMenuId(null);
                                 setRemoveTarget(ext);
                               }}
-                              className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-err hover:bg-err-wash"
                             >
-                              <TrashIcon className="h-3.5 w-3.5" />
-                              <span>卸载扩展</span>
-                            </button>
+                              卸载扩展
+                            </MenuItem>
                           ) : null}
                         </Popover>
                       </div>
@@ -464,27 +448,19 @@ export default function ExtensionsHubView() {
         )}
 
         {/* Universal Schema-Driven Extension Configuration Modal */}
-        <Dialog
+        <ExtensionConfigDialog
           open={configTarget !== null}
           onOpenChange={(open) => {
             if (!open) setConfigTarget(null);
           }}
-          title={configTarget ? `扩展配置 · ${resolveExtensionName(configTarget)}` : '扩展配置'}
-          description={configTarget ? '保存后立即热更新至云端主机' : undefined}
-        >
-          {configTarget ? (
-            <ExtensionConfigForm
-              extensionId={configTarget.id}
-              onSaved={() => {
-                void refreshExtensions();
-                setConfigTarget(null);
-              }}
-            />
-          ) : null}
-        </Dialog>
+          extension={configTarget}
+          onSaved={() => {
+            void refreshExtensions();
+          }}
+        />
 
         {/* Opt-in Extension Detail & Developer Diagnostics Sheet */}
-        <ExtensionDevConsoleDialog
+        <ExtensionDevConsoleSheet
           open={devTarget !== null}
           onOpenChange={(open) => {
             if (!open) setDevTarget(null);

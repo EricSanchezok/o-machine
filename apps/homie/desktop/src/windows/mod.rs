@@ -9,9 +9,9 @@
 //! - [`overlay`] owns single-source `PetOverlayState` orchestration for the `pet-tray` and
 //!   non-focusable `pet-bubble` satellite windows.
 
-pub mod overlay;
+pub(crate) mod overlay;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::{
     ConnectionState, DesktopWorkArea, EVENT_WINDOW_PANEL_STATE, PET_BUBBLE_HEIGHT_PT,
@@ -24,23 +24,23 @@ use tauri::{
 };
 use tauri_plugin_opener::OpenerExt as _;
 
-use crate::app::HomieAppState;
+use crate::app::{HomieAppState, PanelWindowController};
 use crate::{drag, menu};
 
-pub use overlay::{
-    clear_pet_attachments, hide_pet_satellite, hide_pet_satellites_for_drag, open_pet_composer,
-    pet_overlay_state, restore_pet_bubble_after_move, set_pet_bubble_folded, set_pet_tray,
-    sync_pet_bubble_from_runtime, sync_pet_size, toggle_pet_composer,
+pub(crate) use overlay::{
+    clear_pet_attachments, hide_pet_satellite, hide_pet_satellites_immediately, open_pet_composer,
+    pet_overlay_state, pick_pet_files, restore_pet_bubble_after_move, set_pet_bubble_folded,
+    set_pet_tray, sync_pet_bubble_from_runtime, sync_pet_size, toggle_pet_composer,
 };
 
 /// Canonical Tauri window label for Box 1 (immutable tight desktop companion body).
-pub const WINDOW_PET: &str = "pet";
+pub(crate) const WINDOW_PET: &str = "pet";
 /// Canonical Tauri window label for the floating Pet Action Bar & Mini Composer satellite.
-pub const WINDOW_PET_TRAY: &str = "pet-tray";
+pub(crate) const WINDOW_PET_TRAY: &str = "pet-tray";
 /// Canonical Tauri window label for the non-focusable Pet Bubble card-stack satellite.
-pub const WINDOW_PET_BUBBLE: &str = "pet-bubble";
+pub(crate) const WINDOW_PET_BUBBLE: &str = "pet-bubble";
 /// Canonical Tauri window label for Box 2 (two-column Control Center panel).
-pub const WINDOW_PANEL: &str = "panel";
+pub(crate) const WINDOW_PANEL: &str = "panel";
 
 const PANEL_DEFAULT_WIDTH_PT: f64 = 880.0;
 const PANEL_DEFAULT_HEIGHT_PT: f64 = 640.0;
@@ -110,7 +110,7 @@ pub(crate) fn detect_near_edge(win: &WebviewWindow, win_x: f64, win_w: f64) -> P
 
 /// Configures `panel`, immutable tight `pet`, and pre-warmed hidden `pet-tray` / `pet-bubble`
 /// satellites with native vibrancy, Pet-First startup visibility, and unified focus-blur rules.
-pub fn configure_windows(app: &AppHandle) {
+pub(crate) fn configure_windows(app: &AppHandle) {
     let is_unpaired = app
         .state::<HomieAppState>()
         .runtime()
@@ -148,18 +148,24 @@ fn configure_panel_window(app: &AppHandle, is_unpaired: bool) {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             let _ = panel_handle.hide();
-            panel_app
+            let transitioned = panel_app
                 .state::<HomieAppState>()
-                .set_panel_frontmost(false);
-            publish_panel_open(&panel_app, false);
+                .with_panel_ctrl(PanelWindowController::mark_hidden);
+            if transitioned {
+                emit_panel_open(&panel_app, false);
+            }
         }
         WindowEvent::Focused(false) => {
             drag::cancel_active_drag_for(&panel_app, WINDOW_PANEL);
             schedule_panel_blur_check(&panel_app);
         }
         WindowEvent::Focused(true) => {
-            panel_app.state::<HomieAppState>().set_panel_frontmost(true);
-            sync_panel_state(&panel_app);
+            let transitioned = panel_app
+                .state::<HomieAppState>()
+                .with_panel_ctrl(PanelWindowController::mark_focused);
+            if transitioned {
+                emit_panel_open(&panel_app, true);
+            }
         }
         _ => {}
     });
@@ -186,7 +192,12 @@ fn configure_panel_window(app: &AppHandle, is_unpaired: bool) {
         focus_panel(app);
     } else {
         let _ = panel.hide();
-        publish_panel_open(app, false);
+        let transitioned = app
+            .state::<HomieAppState>()
+            .with_panel_ctrl(PanelWindowController::mark_hidden);
+        if transitioned {
+            emit_panel_open(app, false);
+        }
     }
 }
 
@@ -304,7 +315,7 @@ fn place_pet_cleanly_on_startup(
 }
 
 /// Updates the `always_on_top` OS window flag across `pet` and both companion satellites.
-pub fn apply_pet_always_on_top(app: &AppHandle, always_on_top: bool) {
+pub(crate) fn apply_pet_always_on_top(app: &AppHandle, always_on_top: bool) {
     for label in [WINDOW_PET, WINDOW_PET_TRAY, WINDOW_PET_BUBBLE] {
         if let Some(win) = app.get_webview_window(label)
             && let Err(err) = win.set_always_on_top(always_on_top)
@@ -320,7 +331,7 @@ pub fn apply_pet_always_on_top(app: &AppHandle, always_on_top: bool) {
 }
 
 /// Positions Box 2 (`panel`) neatly beside Box 1 (`pet`) inside the active monitor work area.
-pub fn position_panel_near_pet(app: &AppHandle) {
+pub(crate) fn position_panel_near_pet(app: &AppHandle) {
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };
@@ -370,16 +381,40 @@ fn any_homie_window_focused(app: &AppHandle) -> bool {
         })
 }
 
+fn emit_panel_open(app: &AppHandle, open: bool) {
+    let _ = app.emit(EVENT_WINDOW_PANEL_STATE, PanelWindowState { open });
+}
+
+fn read_panel_os_flags(app: &AppHandle) -> (bool, bool) {
+    let Some(panel) = app.get_webview_window(WINDOW_PANEL) else {
+        return (false, false);
+    };
+    let visible_unminimized =
+        panel.is_visible().unwrap_or(false) && !panel.is_minimized().unwrap_or(false);
+    let focused = visible_unminimized && panel.is_focused().unwrap_or(false);
+    (visible_unminimized, focused)
+}
+
 pub(crate) fn schedule_panel_blur_check(app: &AppHandle) {
+    let expected_gen = app
+        .state::<HomieAppState>()
+        .with_panel_ctrl(PanelWindowController::begin_blur_check);
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(PANEL_BLUR_CHECK_DELAY_MS)).await;
-        if !any_homie_window_focused(&app_handle) {
-            app_handle
-                .state::<HomieAppState>()
-                .set_panel_frontmost(false);
+        let any_focused = any_homie_window_focused(&app_handle);
+        let (visible_unminimized, _) = read_panel_os_flags(&app_handle);
+        let transitioned = app_handle.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
+            ctrl.finish_blur_check(
+                expected_gen,
+                any_focused,
+                visible_unminimized,
+                Instant::now(),
+            )
+        });
+        if let Some(open) = transitioned {
+            emit_panel_open(&app_handle, open);
         }
-        sync_panel_state(&app_handle);
     });
 }
 
@@ -387,66 +422,68 @@ pub(crate) fn schedule_panel_blur_check(app: &AppHandle) {
 /// is visible, not minimized, AND still frontmost relative to external apps (tapping `pet` or
 /// `pet-tray` keeps it `true` so clicking the Panel orb toggles it cleanly closed; switching to
 /// another app or minimizing sets it `false` so 1 click brings `panel` straight to the front).
-pub fn panel_window_state(app: &AppHandle) -> PanelWindowState {
-    let app_state = app.state::<HomieAppState>();
-    let Some(panel) = app.get_webview_window(WINDOW_PANEL) else {
-        app_state.set_panel_frontmost(false);
-        return PanelWindowState { open: false };
-    };
-    let visible_unminimized =
-        panel.is_visible().unwrap_or(false) && !panel.is_minimized().unwrap_or(false);
-    if !visible_unminimized {
-        app_state.set_panel_frontmost(false);
-        return PanelWindowState { open: false };
-    }
-    if panel.is_focused().unwrap_or(false) {
-        app_state.set_panel_frontmost(true);
-    }
-    PanelWindowState {
-        open: app_state.is_panel_frontmost(),
-    }
-}
-
-fn publish_panel_open(app: &AppHandle, open: bool) {
-    if app.state::<HomieAppState>().record_panel_open(open) {
-        let _ = app.emit(EVENT_WINDOW_PANEL_STATE, PanelWindowState { open });
-    }
+pub(crate) fn panel_window_state(app: &AppHandle) -> PanelWindowState {
+    let (visible_unminimized, focused) = read_panel_os_flags(app);
+    let open = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
+        let _ = ctrl.sync_os_visibility(visible_unminimized, focused, Instant::now());
+        ctrl.is_open()
+    });
+    PanelWindowState { open }
 }
 
 /// Synchronizes Box 2 (`panel`)'s effective OS visibility across all windows.
 pub(crate) fn sync_panel_state(app: &AppHandle) {
-    let open = panel_window_state(app).open;
-    publish_panel_open(app, open);
+    let (visible_unminimized, focused) = read_panel_os_flags(app);
+    let transitioned = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
+        ctrl.sync_os_visibility(visible_unminimized, focused, Instant::now())
+    });
+    if let Some(open) = transitioned {
+        emit_panel_open(app, open);
+    }
 }
 
 /// Restores (unminimizing FIRST on macOS), shows, and focuses Box 2 (`panel`), broadcasting
 /// [`EVENT_WINDOW_PANEL_STATE`] (`open: true`).
-pub fn focus_panel(app: &AppHandle) {
+pub(crate) fn focus_panel(app: &AppHandle) {
     let Some(panel) = app.get_webview_window(WINDOW_PANEL) else {
         return;
     };
     let was_minimized = panel.is_minimized().unwrap_or(false);
+    let (expected_gen, transitioned) = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
+        ctrl.begin_focus(
+            was_minimized,
+            Duration::from_millis(PANEL_UNMINIMIZE_FOCUS_SETTLE_MS + 60),
+            Instant::now(),
+        )
+    });
     if was_minimized {
         let _ = panel.unminimize();
     }
     let _ = panel.show();
     let _ = panel.set_focus();
-    app.state::<HomieAppState>().set_panel_frontmost(true);
-    publish_panel_open(app, true);
+    if transitioned {
+        emit_panel_open(app, true);
+    }
 
     if was_minimized {
-        // Re-assert focus once macOS completes its Dock deminiaturize animation.
+        // Re-assert focus once macOS completes its Dock deminiaturize animation, strictly guarded
+        // by `expected_gen` so hiding/closing within 180ms never resurrects the dismissed window.
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(PANEL_UNMINIMIZE_FOCUS_SETTLE_MS)).await;
+            let settle = app_handle
+                .state::<HomieAppState>()
+                .with_panel_ctrl(|ctrl| ctrl.complete_unminimize(expected_gen));
+            let Some(transitioned) = settle else {
+                return;
+            };
             if let Some(win) = app_handle.get_webview_window(WINDOW_PANEL) {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
-            app_handle
-                .state::<HomieAppState>()
-                .set_panel_frontmost(true);
-            publish_panel_open(&app_handle, true);
+            if transitioned {
+                emit_panel_open(&app_handle, true);
+            }
         });
     }
 }
@@ -454,7 +491,7 @@ pub fn focus_panel(app: &AppHandle) {
 /// Brings Box 2 (`panel`) to the foreground: anchors beside Box 1 (`pet`) only when opening from
 /// a hidden state, while preserving the user's window position when unminimizing from the Dock or
 /// raising a panel occluded by another application.
-pub fn open_panel_near_pet(app: &AppHandle) {
+pub(crate) fn open_panel_near_pet(app: &AppHandle) {
     let should_reposition = app.get_webview_window(WINDOW_PANEL).is_some_and(|panel| {
         !panel.is_visible().unwrap_or(false) && !panel.is_minimized().unwrap_or(false)
     });
@@ -465,17 +502,21 @@ pub fn open_panel_near_pet(app: &AppHandle) {
 }
 
 /// Hides Box 2 (`panel`) back to background/tray and broadcasts [`EVENT_WINDOW_PANEL_STATE`] (`open: false`).
-pub fn hide_panel(app: &AppHandle) {
+pub(crate) fn hide_panel(app: &AppHandle) {
     if let Some(panel) = app.get_webview_window(WINDOW_PANEL) {
         let _ = panel.hide();
-        app.state::<HomieAppState>().set_panel_frontmost(false);
-        publish_panel_open(app, false);
+        let transitioned = app
+            .state::<HomieAppState>()
+            .with_panel_ctrl(PanelWindowController::mark_hidden);
+        if transitioned {
+            emit_panel_open(app, false);
+        }
     }
 }
 
 /// Toggles Box 2 (`panel`): hides when already frontmost, otherwise immediately unminimizes,
 /// shows, and raises `panel` to the front in a single click.
-pub fn toggle_panel_visibility(app: &AppHandle) -> PanelWindowState {
+pub(crate) fn toggle_panel_visibility(app: &AppHandle) -> PanelWindowState {
     if panel_window_state(app).open {
         hide_panel(app);
         PanelWindowState { open: false }
@@ -487,7 +528,7 @@ pub fn toggle_panel_visibility(app: &AppHandle) -> PanelWindowState {
 
 /// Snaps Box 1 (`pet`) flush to the nearest horizontal monitor edge when released within
 /// `EDGE_SNAP_THRESHOLD_PT`, returning the resolved [`PetDockSide`].
-pub fn sync_pet_dock(app: &AppHandle) -> PetDockSide {
+pub(crate) fn sync_pet_dock(app: &AppHandle) -> PetDockSide {
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return PetDockSide::None;
     };
@@ -515,7 +556,7 @@ pub fn sync_pet_dock(app: &AppHandle) -> PetDockSide {
 }
 
 /// Toggles edge-docking manually from the Pet Action Bar or native pet context menu.
-pub fn toggle_pet_dock(app: &AppHandle) {
+pub(crate) fn toggle_pet_dock(app: &AppHandle) {
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };
@@ -526,7 +567,7 @@ pub fn toggle_pet_dock(app: &AppHandle) {
         .y
         .clamp(area.top, (area.bottom - rect.height).max(area.top));
 
-    hide_pet_satellites_for_drag(app);
+    hide_pet_satellites_immediately(app, true);
 
     let app_state = app.state::<HomieAppState>();
     let runtime = app_state.runtime();
@@ -568,10 +609,10 @@ pub fn toggle_pet_dock(app: &AppHandle) {
 }
 
 /// Toggles Box 1 (`pet`) visibility together with its companion satellites.
-pub fn toggle_pet(app: &AppHandle) {
+pub(crate) fn toggle_pet(app: &AppHandle) {
     if let Some(pet) = app.get_webview_window(WINDOW_PET) {
         if pet.is_visible().unwrap_or(false) {
-            hide_pet_satellites_for_drag(app);
+            hide_pet_satellites_immediately(app, false);
             let _ = pet.hide();
         } else {
             let _ = pet.show();
@@ -581,7 +622,7 @@ pub fn toggle_pet(app: &AppHandle) {
 }
 
 /// Opens a validated external `https://` or `http://` URL in the user's default OS browser.
-pub fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieErrorPayload> {
+pub(crate) fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieErrorPayload> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(HomieErrorPayload {
@@ -592,7 +633,7 @@ pub fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieErrorPay
     app.opener()
         .open_url(trimmed, None::<&str>)
         .map_err(|err| HomieErrorPayload {
-            code: "io_error".to_owned(),
+            code: "io".to_owned(),
             message: format!("failed to open external URL: {err}"),
         })
 }

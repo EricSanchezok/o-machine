@@ -1,5 +1,16 @@
+import { useEffect } from 'react';
 import { create } from 'zustand';
 import { HOMIE_EVENTS, homieBridge } from '@/bridge/client';
+import {
+  DEFAULT_AVATAR,
+  DEFAULT_BOTS,
+  DEFAULT_CHAT,
+  DEFAULT_EXTENSIONS,
+  DEFAULT_MACHINE,
+  DEFAULT_PET_OVERLAY,
+  DEFAULT_SETTINGS,
+  DEFAULT_WORKSPACE,
+} from '@/bridge/defaults';
 import type {
   AvatarIntent,
   AvatarInteraction,
@@ -24,7 +35,7 @@ import type {
   ThemeMode,
   WorkspaceConfigureInput,
 } from '@/bridge/generated';
-import { DEFAULT_SKIN_ID, resolveSkinId } from '@/design/skins';
+import { resolveSkinId } from '@/design/skins';
 
 export type PanelTabId =
   | 'chat'
@@ -68,7 +79,7 @@ interface HomieStoreState {
   loadHistory: (input: ChatHistoryInput) => Promise<ChatSnapshot>;
 
   talkBot: (input: BotTalkInput) => Promise<BotsSnapshot>;
-  stopBot: (botId: string) => Promise<boolean>;
+  stopBot: (botId: string) => Promise<BotsSnapshot>;
   closeBot: (botId: string) => Promise<BotsSnapshot>;
 
   refreshExtensions: () => Promise<ExtensionsSnapshot>;
@@ -83,15 +94,52 @@ interface HomieStoreState {
   togglePanel: () => Promise<boolean>;
   setPetTray: (tray: PetTrayMode) => Promise<PetOverlayState>;
   openPetComposer: (attachments?: string[]) => Promise<PetOverlayState>;
+  pickPetFiles: () => Promise<PetOverlayState>;
   clearPetAttachments: (path?: string) => Promise<PetOverlayState>;
   setPetBubbleFolded: (folded: boolean) => Promise<PetOverlayState>;
 }
 
+let activeThemeMode: ThemeMode = 'system';
+let systemColorSchemeMedia: MediaQueryList | null = null;
+
+function resolveEffectiveTheme(theme: ThemeMode): 'light' | 'dark' {
+  if (theme === 'light' || theme === 'dark') return theme;
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'light';
+}
+
+function handleSystemColorSchemeChange(): void {
+  if (activeThemeMode === 'system' && typeof document !== 'undefined') {
+    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme('system'));
+  }
+}
+
 function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
+  activeThemeMode = theme;
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (!systemColorSchemeMedia) {
+      systemColorSchemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+      systemColorSchemeMedia.addEventListener('change', handleSystemColorSchemeChange);
+    }
+  }
   if (typeof document !== 'undefined') {
-    document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme));
     document.documentElement.setAttribute('data-skin', resolveSkinId(panelSkin));
   }
+}
+
+function applyMachineUpdate(
+  prev: HomieStoreState,
+  machine: MachineSnapshot,
+): Partial<HomieStoreState> {
+  const switchedHost =
+    prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
+  if (switchedHost && prev.activeTab.startsWith('ext:')) {
+    return { machine, activeTab: 'chat' };
+  }
+  return { machine };
 }
 
 /**
@@ -176,81 +224,17 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   hydrated: false,
   panelOpen: false,
-  petOverlay: {
-    tray: 'closed',
-    trayPlacement: 'below',
-    bubbleFolded: false,
-    stagedAttachments: [],
-    trayAnchorXPt: 156,
-    bubbleAnchorXPt: 174,
-    trayAlign: 'center',
-    bubbleAlign: 'center',
-  },
+  petOverlay: DEFAULT_PET_OVERLAY,
   activeTab: 'chat',
   commandOpen: false,
   hasUnreadSignal: false,
-  machine: {
-    connection: 'unpaired',
-    activeMachine: null,
-    machines: [],
-    lastError: null,
-  },
-  avatar: {
-    connection: 'unpaired',
-    phase: 'idle',
-    mood: 'neutral',
-    activeBots: [],
-    activeCapability: null,
-    cue: null,
-    gaze: { dx: 0, dy: 0, isNear: false },
-    dock: { side: 'none', peeking: false },
-    audioLevel: 0,
-    unreadCount: 0,
-    dnd: false,
-    bubbles: [],
-  },
-  chat: {
-    messages: [],
-    stream: {
-      active: false,
-      silent: false,
-      turnId: null,
-      thinkingText: '',
-      steps: [],
-      activeCapability: null,
-      lastError: null,
-    },
-    hasMoreHistory: false,
-    oldestEventId: null,
-  },
-  bots: { bots: [], runningCount: 0 },
-  extensions: {
-    extensions: [],
-    controlServices: [],
-    declaredSignals: [],
-    recentSignals: [],
-  },
-  workspace: {
-    enabled: false,
-    status: 'disabled',
-    extensionId: null,
-    rootDir: null,
-    lastError: null,
-  },
-  settings: {
-    preferences: {
-      theme: 'system',
-      panelSkin: DEFAULT_SKIN_ID,
-      avatarSkin: 'auto',
-      avatarRoundness: 50,
-      avatarSize: 108,
-      wakeShortcut: 'Alt+Space',
-      petAlwaysOnTop: true,
-      dnd: false,
-      launchAtLogin: false,
-    },
-    dataDir: '~/.o-machine-homie',
-  },
+  machine: DEFAULT_MACHINE,
+  avatar: DEFAULT_AVATAR,
+  chat: DEFAULT_CHAT,
+  bots: DEFAULT_BOTS,
+  extensions: DEFAULT_EXTENSIONS,
+  workspace: DEFAULT_WORKSPACE,
+  settings: DEFAULT_SETTINGS,
 
   setActiveTab: (activeTab) =>
     set((prev) => ({
@@ -304,7 +288,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
     const unlisteners = await Promise.all([
       homieBridge.onEvent<MachineSnapshot>(HOMIE_EVENTS.MACHINE_CHANGED, (machine) => {
-        set({ machine });
+        set((prev) => applyMachineUpdate(prev, machine));
       }),
       homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
         const prevTopId = get().avatar.bubbles[0]?.id;
@@ -388,19 +372,19 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   pairMachine: async (input) => {
     const machine = await homieBridge.pairMachine(input);
-    set({ machine });
+    set((prev) => applyMachineUpdate(prev, machine));
     return machine;
   },
 
   connectDirect: async (input) => {
     const machine = await homieBridge.connectDirect(input);
-    set({ machine });
+    set((prev) => applyMachineUpdate(prev, machine));
     return machine;
   },
 
   selectMachine: async (name) => {
     const machine = await homieBridge.selectMachine(name);
-    set({ machine });
+    set((prev) => applyMachineUpdate(prev, machine));
     return machine;
   },
 
@@ -412,7 +396,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   removeMachine: async (name) => {
     const machine = await homieBridge.removeMachine(name);
-    set({ machine });
+    set((prev) => applyMachineUpdate(prev, machine));
     return machine;
   },
 
@@ -456,7 +440,11 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return bots;
   },
 
-  stopBot: async (botId) => homieBridge.stopBot(botId),
+  stopBot: async (botId) => {
+    const bots = await homieBridge.stopBot(botId);
+    set({ bots });
+    return bots;
+  },
 
   closeBot: async (botId) => {
     const bots = await homieBridge.closeBot(botId);
@@ -540,6 +528,12 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return petOverlay;
   },
 
+  pickPetFiles: async () => {
+    const petOverlay = await homieBridge.pickPetFiles();
+    set({ petOverlay });
+    return petOverlay;
+  },
+
   clearPetAttachments: async (path) => {
     const petOverlay = await homieBridge.clearPetAttachments(path);
     set({ petOverlay });
@@ -552,3 +546,30 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return petOverlay;
   },
 }));
+
+/**
+ * Shared window-surface store bootstrap: attaches live event listeners BEFORE hydrating snapshots
+ * so fast events emitted mid-hydration are never overwritten by stale snapshots.
+ */
+export function useHomieSurfaceSync(options?: { notifications?: boolean }): void {
+  const notifications = options?.notifications ?? true;
+  const hydrate = useHomieStore((s) => s.hydrate);
+  const subscribe = useHomieStore((s) => s.subscribe);
+
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void subscribe({ notifications }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      cleanup = unlisten;
+      void hydrate();
+    });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [hydrate, notifications, subscribe]);
+}

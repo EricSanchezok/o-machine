@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
@@ -85,6 +85,10 @@ export function MemoryBrowseTab({
   const [forgetTarget, setForgetTarget] = useState<MemoryRecord | null>(null);
   const [forgetting, setForgetting] = useState(false);
 
+  const reqIdRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const prevQueryKeyRef = useRef('');
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedQuery(searchQuery.trim());
@@ -95,15 +99,17 @@ export function MemoryBrowseTab({
   const isSearching = debouncedQuery.length > 0;
 
   const loadData = useCallback(
-    async (offset = 0, append = false) => {
+    async (offset = 0, append = false, silent = false) => {
+      const reqId = ++reqIdRef.current;
       if (!namespace) {
         setMemories([]);
         setSearchHits([]);
+        setLoading(false);
         return;
       }
       if (append) {
         setLoadingMore(true);
-      } else {
+      } else if (!silent || !hasLoadedRef.current) {
         setLoading(true);
       }
       try {
@@ -119,6 +125,8 @@ export function MemoryBrowseTab({
             limit: 24,
             explain: showExplain,
           });
+          if (reqId !== reqIdRef.current) return;
+          hasLoadedRef.current = true;
           setSearchHits(res.hits);
           setAbstained(res.abstained);
           setAbstainReason(res.abstain_reason ?? null);
@@ -132,6 +140,8 @@ export function MemoryBrowseTab({
             limit: PAGE_SIZE,
             offset,
           });
+          if (reqId !== reqIdRef.current) return;
+          hasLoadedRef.current = true;
           setMemories((prev) => (append ? [...prev, ...res.memories] : res.memories));
           setTotal(res.total);
           setHasMore(res.has_more);
@@ -141,20 +151,39 @@ export function MemoryBrowseTab({
           setSearchLatencyMs(null);
         }
       } catch (err) {
-        toast.error(formatBridgeError(err));
+        if (reqId === reqIdRef.current) {
+          toast.error(formatBridgeError(err));
+        }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [debouncedQuery, includeHistorical, kindFilter, namespace, selectedBank, showExplain],
   );
 
-  // Trigger reload on filters, debounced query, or parent refreshTick.
+  // Trigger reload on filters, debounced query, or parent refreshTick (silent on background signals).
   useEffect(() => {
+    const queryKey = `${namespace ?? ''}:${selectedBank}:${kindFilter}:${includeHistorical}:${debouncedQuery}:${showExplain}`;
+    const isQueryChange = prevQueryKeyRef.current !== queryKey;
+    prevQueryKeyRef.current = queryKey;
     void refreshTick;
-    void loadData(0, false);
-  }, [loadData, refreshTick]);
+    void loadData(0, false, !isQueryChange);
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [
+    debouncedQuery,
+    includeHistorical,
+    kindFilter,
+    loadData,
+    namespace,
+    refreshTick,
+    selectedBank,
+    showExplain,
+  ]);
 
   async function handleConfirmForget() {
     if (!namespace || !forgetTarget || forgetting) return;
@@ -254,6 +283,7 @@ export function MemoryBrowseTab({
         <Select
           value={kindFilter}
           onValueChange={(v) => setKindFilter(v as 'all' | MemoryKind)}
+          label="记忆类型"
           className="h-8.5 w-28 min-w-0 shrink-0 rounded-pill"
           options={[
             { value: 'all', label: '全部类型' },

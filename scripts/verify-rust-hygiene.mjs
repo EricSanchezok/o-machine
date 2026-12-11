@@ -42,9 +42,10 @@ const MPL_HEADER_PREFIX =
 const INLINE_TEST_ATTR_RE = /#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test\b)/;
 const DIRECT_STD_ENV_RE =
   /\b(?:use\s+std::env\b|std::env::(?:var(?:_os|s|s_os)?|current_exe|current_dir|temp_dir|args(?:_os)?|set_var|remove_var|split_paths)\b)/;
-const PROD_SRC_RE = /^(?:(?:crates|apps)\/[^/]+\/src\/|extensions\/(?:[^/]+\/)*src\/)/;
+const PROD_SRC_RE = /^(?:crates\/[^/]+\/src\/|(?:apps|extensions)\/(?:[^/]+\/)*src\/)/;
 const ALLOWED_STD_ENV_SRC_RE =
-  /^(?:apps\/[^/]+\/src\/env\.rs|extensions\/(?:[^/]+\/)*src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
+  /^(?:apps\/(?:[^/]+\/)*src\/env\.rs|extensions\/(?:[^/]+\/)*src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
+const FORBIDDEN_LIB_ENV_SRC_RE = /^apps\/homie\/core\/src\/env\.rs$/;
 const IN_MEMORY_STRUCT_RE = /\bpub(?:\s*\([^)]*\))?\s+struct\s+InMemory\w*\b/;
 const ENV_SPECS_EXPORT_RE = /\bpub\s+const\s+ENV_SPECS\b/;
 const ABBREVIATED_OM_ENV_RE =
@@ -293,7 +294,10 @@ export async function verifyRustHygiene(repoRoot) {
           `${rel}: inline #[cfg(test)] / #[test] forbidden in src/; place tests under <pkg>/tests/`
         );
       }
-      if (!ALLOWED_STD_ENV_SRC_RE.test(rel) && DIRECT_STD_ENV_RE.test(normalized)) {
+      if (
+        (!ALLOWED_STD_ENV_SRC_RE.test(rel) || FORBIDDEN_LIB_ENV_SRC_RE.test(rel)) &&
+        DIRECT_STD_ENV_RE.test(normalized)
+      ) {
         errors.push(
           `${rel}: direct std::env access forbidden outside {apps/*,extensions/**}/src/env.rs (route through the crate's env registry or pass an injectable lookup closure)`
         );

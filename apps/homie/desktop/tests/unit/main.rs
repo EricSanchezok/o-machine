@@ -3,5 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 mod oauth_loopback;
+mod window_controllers;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

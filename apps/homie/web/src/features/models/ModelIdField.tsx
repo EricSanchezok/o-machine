@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { homieBridge } from '@/bridge/client';
 import type { OracleCatalogModel } from '@/bridge/generated';
+import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
+import { formatCompactNumber } from '@/design/format';
 import { CaretDownIcon, CheckIcon, SearchIcon } from '@/design/icons';
 import { Input, Popover } from '@/design/primitives';
-import { formatCompactContext } from '@/features/models/modelState';
 
 const catalogModelsCache = new Map<string, OracleCatalogModel[]>();
+let cachedMachineKey: string | null = null;
 
 export interface ModelIdFieldProps {
   id?: string;
@@ -30,6 +32,7 @@ export function ModelIdField({
   placeholder = '模型 ID',
   className,
 }: ModelIdFieldProps) {
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('');
   const [models, setModels] = useState<OracleCatalogModel[]>([]);
@@ -38,11 +41,16 @@ export function ModelIdField({
   const normalizedProvider = providerId.trim();
 
   useEffect(() => {
+    if (cachedMachineKey !== activeMachine) {
+      catalogModelsCache.clear();
+      cachedMachineKey = activeMachine;
+    }
     if (!normalizedProvider) {
       setModels([]);
       return;
     }
-    const cached = catalogModelsCache.get(normalizedProvider);
+    const cacheKey = `${activeMachine ?? ''}:${normalizedProvider}`;
+    const cached = catalogModelsCache.get(cacheKey);
     if (cached) {
       setModels(cached);
       return;
@@ -54,7 +62,7 @@ export function ModelIdField({
       .then((res) => {
         if (cancelled) return;
         const active = res.models.filter((m) => !m.deprecated);
-        catalogModelsCache.set(normalizedProvider, active);
+        catalogModelsCache.set(cacheKey, active);
         setModels(active);
       })
       .catch(() => {
@@ -66,7 +74,7 @@ export function ModelIdField({
     return () => {
       cancelled = true;
     };
-  }, [normalizedProvider]);
+  }, [activeMachine, normalizedProvider]);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -125,7 +133,8 @@ export function ModelIdField({
               ) : (
                 filtered.map((item) => {
                   const selected = value === item.id;
-                  const ctx = formatCompactContext(item.maxContextTokens);
+                  const ctx =
+                    item.maxContextTokens > 0 ? formatCompactNumber(item.maxContextTokens) : '';
                   return (
                     <button
                       key={item.id}

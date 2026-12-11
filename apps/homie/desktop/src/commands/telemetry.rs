@@ -13,7 +13,7 @@ use crate::commands::map_err;
 
 /// Fetches a combined live OMS telemetry overview over the requested reporting window.
 #[tauri::command]
-pub async fn homie_telemetry_overview(
+pub(crate) async fn homie_telemetry_overview(
     state: State<'_, HomieAppState>,
     input: TelemetryOverviewInput,
 ) -> Result<TelemetryOverview, HomieErrorPayload> {

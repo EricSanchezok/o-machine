@@ -1,9 +1,10 @@
-import type {
-  EdgeKind,
-  EntitySummary,
-  MemoryGraphResponse,
-  MemoryKind,
-  MemoryRecord,
+import {
+  type EdgeKind,
+  type EntitySummary,
+  formatEntityKind,
+  type MemoryGraphResponse,
+  type MemoryKind,
+  type MemoryRecord,
 } from '@/features/extensions/views/memory/types';
 
 export type GraphNodeKind = 'memory' | 'entity';
@@ -94,7 +95,7 @@ function truncateVisual(text: string, maxUnits: number): string {
  * Strips repetitive date stamps (`On 2026-12-10, ...`, `As of 2026-12-10 ...`) and generic
  * boilerplate lead-ins so constellation labels stay informative at a glance.
  */
-export function formatMemoryNodeLabel(content: string): string {
+function formatMemoryNodeLabel(content: string): string {
   let text = content.replace(/\s+/g, ' ').trim();
   const withoutDate = text.replace(LEADING_DATE_PREFIX_RE, '').trim();
   if (withoutDate.length >= 6) {
@@ -200,12 +201,14 @@ export function buildGraphSimulation(
       const deg = degreeMap.get(entityNodeId) ?? 0;
       const angle = (snapshot.nodes.length + eIdx) * GOLDEN_ANGLE;
       const r = Math.sqrt((eIdx + 0.5) / Math.max(1, visibleEntityIds.size)) * (baseSpread * 0.72);
+      const kindLabel = formatEntityKind(ent.kind);
       const node: SimNode = {
         id: entityNodeId,
         nodeKind: 'entity',
         label: truncateVisual(ent.canonical_name, 22),
-        sublabel: ent.kind,
-        searchText: `${ent.canonical_name} ${ent.kind} ${ent.aliases.join(' ')}`.toLowerCase(),
+        sublabel: kindLabel,
+        searchText:
+          `${ent.canonical_name} ${ent.kind} ${kindLabel} ${ent.aliases.join(' ')}`.toLowerCase(),
         radius: Math.min(12.5, 6.5 + Math.sqrt(deg + ent.mention_count * 0.3) * 1.25),
         degree: deg,
         x: Math.cos(angle) * r * 1.35,

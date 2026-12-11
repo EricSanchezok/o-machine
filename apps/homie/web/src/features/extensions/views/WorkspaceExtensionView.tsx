@@ -1,16 +1,24 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { FolderIcon, FolderOpenIcon, RpcIcon, ServerIcon } from '@/design/icons';
-import { Badge, Button, EmptyState, SectionGroup, SettingRow, Switch } from '@/design/primitives';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  SectionGroup,
+  SettingRow,
+  StatusDot,
+  Switch,
+} from '@/design/primitives';
 import { DataTable, type HomieColumnDef } from '@/design/primitives/DataTable';
 import {
   ExtensionPageShell,
   MetricStrip,
 } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/registry';
+import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 
 interface MountedWorkspaceRow {
   node: string;
@@ -25,6 +33,21 @@ interface WorkspaceProcRow {
   workspaceId: string;
   state: string;
   command: string;
+}
+
+function procStateMeta(state: string): { label: string; tone: 'ok' | 'err' | 'neutral' } {
+  switch (state) {
+    case 'running':
+      return { label: '运行中', tone: 'ok' };
+    case 'exited':
+      return { label: '已退出', tone: 'neutral' };
+    case 'killed':
+      return { label: '已终止', tone: 'err' };
+    case 'failed':
+      return { label: '失败', tone: 'err' };
+    default:
+      return { label: state || '未知', tone: 'neutral' };
+  }
 }
 
 const PROC_COLUMNS: HomieColumnDef<WorkspaceProcRow>[] = [
@@ -47,19 +70,10 @@ const PROC_COLUMNS: HomieColumnDef<WorkspaceProcRow>[] = [
   {
     accessorKey: 'state',
     header: '状态',
-    cell: ({ row }) => (
-      <Badge
-        tone={
-          row.original.state === 'running'
-            ? 'ok'
-            : row.original.state === 'killed'
-              ? 'err'
-              : 'neutral'
-        }
-      >
-        {row.original.state}
-      </Badge>
-    ),
+    cell: ({ row }) => {
+      const meta = procStateMeta(row.original.state);
+      return <Badge tone={meta.tone}>{meta.label}</Badge>;
+    },
   },
   {
     accessorKey: 'command',
@@ -86,10 +100,35 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
   const [procs, setProcs] = useState<WorkspaceProcRow[]>([]);
   const [loading, setLoading] = useState(false);
 
+  const reqIdRef = useRef(0);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      reqIdRef.current += 1;
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const signalPrefixes = useMemo(() => {
+    const prefixes = new Set<string>(['workspace.']);
+    for (const svc of services) {
+      prefixes.add(`${svc.namespace}.`);
+    }
+    if (workspace.extensionId) {
+      prefixes.add(`${workspace.extensionId}.`);
+    }
+    return Array.from(prefixes);
+  }, [services, workspace.extensionId]);
+
   const loadWorkspaceData = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (services.length === 0) {
       setWorkspaces([]);
       setProcs([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -144,10 +183,13 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
         }),
       );
 
+      if (reqId !== reqIdRef.current) return;
       setWorkspaces(nextWorkspaces);
       setProcs(nextProcs);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [services]);
 
@@ -155,7 +197,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
 
-  useExtensionSignalRefresh('workspace.', () => {
+  useExtensionSignalRefresh(signalPrefixes, () => {
     void loadWorkspaceData();
   });
 
@@ -168,6 +210,20 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
+  }
+
+  function handleToggleLocal(enabled: boolean) {
+    void configureWorkspace({ enabled, rootDir: workspace.rootDir })
+      .then(() => {
+        if (refreshTimerRef.current !== null) {
+          window.clearTimeout(refreshTimerRef.current);
+        }
+        refreshTimerRef.current = window.setTimeout(() => {
+          refreshTimerRef.current = null;
+          void refreshExtensions();
+        }, 800);
+      })
+      .catch((err) => toast.error(formatBridgeError(err)));
   }
 
   const runningProcCount = procs.filter((p) => p.state === 'running').length;
@@ -187,9 +243,9 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
       }
       onRefresh={() => void loadWorkspaceData()}
       refreshing={loading}
-      configDialogDescription="镜像源、OS 沙箱策略与进程配额"
+      configDialogDescription="镜像源、沙箱策略与进程配额"
     >
-      <SectionGroup title="本机工作区伴随节点">
+      <SectionGroup title="本机工作区">
         <SettingRow
           icon={<FolderIcon className="h-4 w-4 text-accent" />}
           label="启用本机工作区"
@@ -203,15 +259,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
             <Switch
               label="启用本机工作区"
               checked={workspace.enabled}
-              onCheckedChange={(enabled) =>
-                void configureWorkspace({ enabled, rootDir: workspace.rootDir })
-                  .then(() => {
-                    window.setTimeout(() => {
-                      void refreshExtensions();
-                    }, 800);
-                  })
-                  .catch((err) => toast.error(formatBridgeError(err)))
-              }
+              onCheckedChange={handleToggleLocal}
             />
           </div>
         </SettingRow>
@@ -247,7 +295,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
                   </div>
                   <p className="mt-0.5 truncate font-mono text-2xs text-muted">{ws.root}</p>
                 </div>
-                <span className="h-2 w-2 shrink-0 rounded-pill bg-ok" />
+                <StatusDot tone="ok" />
               </div>
             );
           })

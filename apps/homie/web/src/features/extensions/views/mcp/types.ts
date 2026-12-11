@@ -5,7 +5,7 @@ import type { StatusDotTone } from '@/design/primitives';
  * Keep field names strictly `snake_case` to match the Rust Control Plane contract 1:1.
  */
 
-export type AgentExposure = 'bot' | 'both';
+export type AgentExposure = 'foreground' | 'bot' | 'both';
 export type McpPinPolicy = 'warn' | 'strict' | 'off';
 export type McpPinStatus = 'unpinned' | 'pinned' | 'drift_warned' | 'drift_blocked';
 export type McpServerState =
@@ -226,13 +226,14 @@ export const MCP_PIN_POLICY_LABELS: Record<McpPinPolicy, string> = {
 };
 
 export const MCP_PIN_STATUS_LABELS: Record<McpPinStatus, string> = {
-  unpinned: '未钉扎',
+  unpinned: '未锁定',
   pinned: '已验证',
   drift_warned: '有变动',
   drift_blocked: '已拦截',
 };
 
 export const MCP_EXPOSURE_LABELS: Record<AgentExposure, string> = {
+  foreground: '仅主脑',
   bot: '仅分身',
   both: '主脑与分身',
 };

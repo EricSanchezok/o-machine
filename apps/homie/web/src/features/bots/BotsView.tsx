@@ -13,6 +13,7 @@ import {
   IconButton,
   Input,
   ScrollArea,
+  StatusDot,
   SurfaceRow,
 } from '@/design/primitives';
 
@@ -36,7 +37,7 @@ function BotRow({
 
   const running = bot.status === 'running';
   const failed = bot.status === 'failed';
-  const dotClass = running ? 'bg-ok' : failed ? 'bg-err' : 'bg-muted';
+  const dotTone = running ? 'ok' : failed ? 'err' : 'idle';
 
   async function handleTalk(ev: FormEvent) {
     ev.preventDefault();
@@ -67,12 +68,7 @@ function BotRow({
       <SurfaceRow className="space-y-2.5">
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
-            <span className="relative flex h-2 w-2 shrink-0">
-              {running ? (
-                <span className="homie-pulse-ring absolute inline-flex h-full w-full rounded-pill bg-ok" />
-              ) : null}
-              <span className={cn('relative inline-flex h-2 w-2 rounded-pill', dotClass)} />
-            </span>
+            <StatusDot tone={dotTone} pulse={running} />
             <div className="min-w-0">
               <p className="truncate text-sm font-medium text-primary">{bot.name}</p>
               {bot.statusNote || bot.role ? (
@@ -119,6 +115,7 @@ function BotRow({
         <AnimatePresence initial={false}>
           {talkOpen ? (
             <motion.form
+              key="bot-talk-form"
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: 'auto' }}
               exit={{ opacity: 0, height: 0 }}
@@ -188,12 +185,14 @@ export function BotsView() {
 
   return (
     <>
-      <ScrollArea feathered className="h-full" viewportClassName="px-5 py-4 space-y-2.5">
-        <AnimatePresence initial={false}>
-          {bots.map((bot) => (
-            <BotRow key={bot.id} bot={bot} onRequestConfirm={setConfirmAction} />
-          ))}
-        </AnimatePresence>
+      <ScrollArea feathered className="h-full" viewportClassName="px-6 py-5">
+        <div className="mx-auto max-w-4xl space-y-2.5 pb-4">
+          <AnimatePresence initial={false}>
+            {bots.map((bot) => (
+              <BotRow key={bot.id} bot={bot} onRequestConfirm={setConfirmAction} />
+            ))}
+          </AnimatePresence>
+        </div>
       </ScrollArea>
 
       <ConfirmDialog

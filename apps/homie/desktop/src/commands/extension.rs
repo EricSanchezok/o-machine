@@ -7,8 +7,7 @@
 
 use o_machine_homie_core::contract::{
     ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
-    ExtensionSignalEmitInput, ExtensionToggleInput, ExtensionsSnapshot, OAuthLoopbackCallback,
-    OAuthLoopbackStart,
+    ExtensionToggleInput, ExtensionsSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -19,25 +18,25 @@ use crate::commands::map_err;
 /// Returns the current [`ExtensionsSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_extension_snapshot(state: State<'_, HomieAppState>) -> ExtensionsSnapshot {
+pub(crate) fn homie_extension_snapshot(state: State<'_, HomieAppState>) -> ExtensionsSnapshot {
     state.runtime().extension_snapshot()
 }
 
 /// Forces a fresh reload of `ext.list`, `control.list(Extensions)`, and `signal.list`.
 #[tauri::command]
-pub async fn homie_extension_refresh(
+pub(crate) async fn homie_extension_refresh(
     state: State<'_, HomieAppState>,
 ) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
     state
         .runtime()
-        .refresh_extensions()
+        .extension_refresh()
         .await
         .map_err(|err| map_err(&err))
 }
 
 /// Inspects full manifest, permissions, contracts, and stderr tail (`ext.get`).
 #[tauri::command]
-pub async fn homie_extension_get(
+pub(crate) async fn homie_extension_get(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<String, HomieErrorPayload> {
@@ -50,7 +49,7 @@ pub async fn homie_extension_get(
 
 /// Enables or disables a host-supervised extension (`ext.enable` / `ext.disable`).
 #[tauri::command]
-pub async fn homie_extension_toggle(
+pub(crate) async fn homie_extension_toggle(
     state: State<'_, HomieAppState>,
     input: ExtensionToggleInput,
 ) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
@@ -63,7 +62,7 @@ pub async fn homie_extension_toggle(
 
 /// Restarts an enabled host-supervised extension (`ext.reload`).
 #[tauri::command]
-pub async fn homie_extension_reload(
+pub(crate) async fn homie_extension_reload(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
@@ -76,7 +75,7 @@ pub async fn homie_extension_reload(
 
 /// Uninstalls a host-supervised extension (`ext.remove`).
 #[tauri::command]
-pub async fn homie_extension_remove(
+pub(crate) async fn homie_extension_remove(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<ExtensionsSnapshot, HomieErrorPayload> {
@@ -89,7 +88,7 @@ pub async fn homie_extension_remove(
 
 /// Fetches an extension's declarative `[config]` schema and redacted state (`ext.config.get`).
 #[tauri::command]
-pub async fn homie_extension_config_get(
+pub(crate) async fn homie_extension_config_get(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<String, HomieErrorPayload> {
@@ -102,7 +101,7 @@ pub async fn homie_extension_config_get(
 
 /// Applies an atomic delta patch to an extension's host-managed config (`ext.config.patch`).
 #[tauri::command]
-pub async fn homie_extension_config_patch(
+pub(crate) async fn homie_extension_config_patch(
     state: State<'_, HomieAppState>,
     input: ExtensionConfigPatchInput,
 ) -> Result<String, HomieErrorPayload> {
@@ -115,7 +114,7 @@ pub async fn homie_extension_config_patch(
 
 /// Runs an extension's connectivity probe (`ext.config.test`).
 #[tauri::command]
-pub async fn homie_extension_config_test(
+pub(crate) async fn homie_extension_config_test(
     state: State<'_, HomieAppState>,
     id: String,
 ) -> Result<String, HomieErrorPayload> {
@@ -128,7 +127,7 @@ pub async fn homie_extension_config_test(
 
 /// Invokes any live extension Control Plane `<namespace>.<action>` RPC.
 #[tauri::command]
-pub async fn homie_extension_control_call(
+pub(crate) async fn homie_extension_control_call(
     state: State<'_, HomieAppState>,
     input: ExtensionControlCallInput,
 ) -> Result<ExtensionControlCallOutput, HomieErrorPayload> {
@@ -139,22 +138,9 @@ pub async fn homie_extension_control_call(
         .map_err(|err| map_err(&err))
 }
 
-/// Emits a custom signal onto the unified Signal Bus (`signal.emit`).
-#[tauri::command]
-pub async fn homie_extension_signal_emit(
-    state: State<'_, HomieAppState>,
-    input: ExtensionSignalEmitInput,
-) -> Result<String, HomieErrorPayload> {
-    state
-        .runtime()
-        .extension_signal_emit(&input)
-        .await
-        .map_err(|err| map_err(&err))
-}
-
 /// Starts an ephemeral local `127.0.0.1` OAuth loopback callback listener.
 #[tauri::command]
-pub async fn homie_extension_oauth_start_loopback(
+pub(crate) async fn homie_extension_oauth_start_loopback(
     state: State<'_, HomieAppState>,
 ) -> Result<OAuthLoopbackStart, HomieErrorPayload> {
     state.oauth_loopback().start().await
@@ -162,7 +148,7 @@ pub async fn homie_extension_oauth_start_loopback(
 
 /// Awaits the single browser callback captured by `flow_id`.
 #[tauri::command]
-pub async fn homie_extension_oauth_wait_loopback(
+pub(crate) async fn homie_extension_oauth_wait_loopback(
     state: State<'_, HomieAppState>,
     flow_id: String,
 ) -> Result<OAuthLoopbackCallback, HomieErrorPayload> {
@@ -172,6 +158,9 @@ pub async fn homie_extension_oauth_wait_loopback(
 /// Cancels an active OAuth loopback listener and releases its ephemeral local port.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_extension_oauth_cancel_loopback(state: State<'_, HomieAppState>, flow_id: String) {
+pub(crate) fn homie_extension_oauth_cancel_loopback(
+    state: State<'_, HomieAppState>,
+    flow_id: String,
+) {
     state.oauth_loopback().cancel(&flow_id);
 }

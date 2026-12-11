@@ -10,6 +10,7 @@ import { extractBubbleHeadline, PetMarkdown } from '@/surfaces/pet/petMarkdown';
 export interface PetBubbleProps {
   bubbles: PetBubbleData[];
   dnd: boolean;
+  hostVisible?: boolean;
   stageWidthPx: number;
   avatarCenterXPt: number;
   align: PetOverlayAlign;
@@ -102,6 +103,7 @@ function CornerHoverIcons({
 export function PetBubble({
   bubbles,
   dnd,
+  hostVisible = true,
   stageWidthPx,
   avatarCenterXPt,
   align,
@@ -126,7 +128,7 @@ export function PetBubble({
 
   const hasCards = !dnd && !foldedToBadge && bubbles.length > 0;
   const isThinkingPill = !dnd && !hasCards && streaming;
-  const visible = isThinkingPill || hasCards;
+  const visible = hostVisible && (isThinkingPill || hasCards);
   const frontCard = hasCards ? (bubbles[0] ?? null) : null;
   const topCardId = frontCard?.id ?? null;
   const cardCount = bubbles.length;
@@ -144,15 +146,15 @@ export function PetBubble({
     }
   }, [topCardId]);
 
-  const frontTextLen = frontCard?.text.length ?? 0;
+  const frontText = frontCard?.text ?? '';
   useEffect(() => {
     const box = scrollRef.current;
-    if (!box || frontTextLen === 0) {
+    if (!box || !visible || fanned || frontText.length === 0) {
       setIsOverflowing(false);
       return;
     }
     setIsOverflowing(box.scrollHeight > box.clientHeight + 3);
-  }, [frontTextLen]);
+  }, [fanned, frontText, visible]);
 
   // Unified 15-second SMS-style auto-fold into micro unread badge (pauses on hover, fan-out,
   // active composer, or live streaming; resets whenever a newer bubble arrives or re-opens).
@@ -181,7 +183,12 @@ export function PetBubble({
             data-no-drag="true"
             initial={{ opacity: 0, y: 10, scale: 0.94 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.92 }}
+            exit={{
+              opacity: 0,
+              y: 6,
+              scale: 0.94,
+              transition: { duration: 0.14, ease: 'easeIn' },
+            }}
             transition={SPRING_FLUID}
             onMouseEnter={() => setHovered(true)}
             onMouseLeave={() => setHovered(false)}

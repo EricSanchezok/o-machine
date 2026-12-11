@@ -1,3 +1,4 @@
+import { formatDateTime } from '@/design/format';
 import type { StatusDotTone } from '@/design/primitives';
 
 /**
@@ -258,9 +259,9 @@ export interface SchedulerExportResponse {
 }
 
 export const HEARTBEAT_MANAGED_BY = 'config:heartbeat';
-export const HEARTBEAT_JOB_KEY = 'system:heartbeat';
+const HEARTBEAT_JOB_KEY = 'system:heartbeat';
 
-export const JOB_STATUS_META: Record<
+const JOB_STATUS_META: Record<
   JobStatus,
   { label: string; dotTone: StatusDotTone; badgeTone: 'ok' | 'warn' | 'err' | 'neutral' }
 > = {
@@ -275,7 +276,7 @@ export const RUN_OUTCOME_META: Record<
   { label: string; dotTone: StatusDotTone; badgeTone: 'ok' | 'warn' | 'err' | 'neutral' }
 > = {
   dispatched: { label: '已执行', dotTone: 'ok', badgeTone: 'ok' },
-  deferred_quiet: { label: '静默顺延', dotTone: 'warn', badgeTone: 'warn' },
+  deferred_quiet: { label: '勿扰顺延', dotTone: 'warn', badgeTone: 'warn' },
   skipped_overlap: { label: '重叠跳过', dotTone: 'idle', badgeTone: 'neutral' },
   skipped_misfire: { label: '漏跑跳过', dotTone: 'idle', badgeTone: 'neutral' },
   skipped_idle_inactive: { label: '久未活跃跳过', dotTone: 'idle', badgeTone: 'neutral' },
@@ -299,9 +300,9 @@ export const PRIORITY_LABELS: Record<Priority, string> = {
 };
 
 export const QUIET_POLICY_LABELS: Record<QuietPolicy, string> = {
-  defer: '顺延至结束',
+  defer: '顺延至勿扰结束',
   run_silent: '静默执行',
-  bypass: '强提醒（忽略静默）',
+  bypass: '强提醒（忽略勿扰）',
 };
 
 export const OVERLAP_POLICY_LABELS: Record<OverlapPolicy, string> = {
@@ -319,7 +320,7 @@ export const MISFIRE_POLICY_LABELS: Record<MisfirePolicy, string> = {
 export const TARGET_KIND_LABELS: Record<string, string> = {
   foreground: '主脑',
   bot: '分身',
-  ephemeral_bot: '一次性分身',
+  ephemeral_bot: '临时分身',
   signal: '信号',
 };
 
@@ -334,7 +335,7 @@ const WEEKDAY_NAMES: Record<string, string> = {
   '7': '周日',
 };
 
-export function formatDurationHuman(secs: number): string {
+function formatDurationHuman(secs: number): string {
   if (!Number.isFinite(secs) || secs <= 0) return '0 秒';
   if (secs % 86400 === 0) return `${secs / 86400} 天`;
   if (secs % 3600 === 0) return `${secs / 3600} 小时`;
@@ -391,12 +392,7 @@ export function formatCronSummary(expr: string): string {
 export function formatTriggerSummary(trigger: TriggerSpec): string {
   switch (trigger.kind) {
     case 'at':
-      return new Date(trigger.at_ms).toLocaleString('zh-CN', {
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
+      return formatDateTime(trigger.at_ms);
     case 'cron':
       return formatCronSummary(trigger.expr);
     case 'every':

@@ -47,7 +47,7 @@ export function usesEnvPlaceholder(value: string): boolean {
   return value.includes('${') && value.includes('}');
 }
 
-export function splitPlainAndSecretMap(raw: Record<string, string>): {
+function splitPlainAndSecretMap(raw: Record<string, string>): {
   plain: Record<string, string>;
   secret: Record<string, string>;
 } {
@@ -75,7 +75,7 @@ export function isValidMcpServerName(name: string): boolean {
   );
 }
 
-export function sanitizeMcpServerName(raw: string, fallback = 'mcp-server'): string {
+function sanitizeMcpServerName(raw: string, fallback = 'mcp-server'): string {
   let cleaned = raw
     .trim()
     .toLowerCase()
@@ -324,7 +324,8 @@ function parseNativeSpec(item: Record<string, unknown>): ParsedMcpCandidate {
     };
   }
 
-  const exposure: AgentExposure = item.exposure === 'both' ? 'both' : 'bot';
+  const exposure: AgentExposure =
+    item.exposure === 'both' || item.exposure === 'foreground' ? item.exposure : 'bot';
   const pinPolicy: McpPinPolicy =
     item.pin_policy === 'strict' || item.pin_policy === 'off' ? item.pin_policy : 'warn';
 

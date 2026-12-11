@@ -8,7 +8,7 @@ export interface IconButtonProps {
   label: string;
   active?: boolean;
   disabled?: boolean;
-  dotTone?: 'ok' | 'accent' | 'err';
+  dotTone?: 'ok' | 'accent' | 'warn' | 'err';
   tooltipSide?: 'top' | 'bottom' | 'left' | 'right';
   onClick?: () => void;
   className?: string;
@@ -18,6 +18,7 @@ export interface IconButtonProps {
 const DOT_CLASS: Record<NonNullable<IconButtonProps['dotTone']>, string> = {
   ok: 'bg-ok',
   accent: 'bg-accent',
+  warn: 'bg-warn',
   err: 'bg-err',
 };
 
@@ -61,8 +62,8 @@ export function IconButton({
         }
       />
       <Tooltip.Portal>
-        <Tooltip.Positioner side={tooltipSide} sideOffset={6}>
-          <Tooltip.Popup className="z-50 rounded-pill bg-floating px-2.5 py-1 text-2xs font-medium text-primary shadow-float select-none">
+        <Tooltip.Positioner side={tooltipSide} sideOffset={6} className="z-70">
+          <Tooltip.Popup className="rounded-pill bg-floating px-2.5 py-1 text-2xs font-medium text-primary shadow-float transition-[transform,opacity] duration-150 ease-out select-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
             {label}
           </Tooltip.Popup>
         </Tooltip.Positioner>

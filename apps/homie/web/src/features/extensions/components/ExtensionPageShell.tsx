@@ -2,9 +2,8 @@ import { Fragment, type ReactNode, useState } from 'react';
 import type { ExtensionItem } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ConfigIcon, MoreIcon, RefreshIcon } from '@/design/icons';
-import { Dialog, IconButton, Popover, ScrollArea } from '@/design/primitives';
-import { ExtensionConfigForm } from '@/features/extensions/components/ExtensionConfigForm';
-import { resolveExtensionName } from '@/features/extensions/views/registry';
+import { IconButton, Popover, ScrollArea } from '@/design/primitives';
+import { ExtensionConfigDialog } from '@/features/extensions/components/ExtensionConfigDialog';
 
 export interface ExtensionPageShellProps {
   extension: ExtensionItem | null;
@@ -102,22 +101,13 @@ export function ExtensionPageShell({
 
         {children}
 
-        {extension ? (
-          <Dialog
-            open={configOpen}
-            onOpenChange={setConfigOpen}
-            title={`扩展配置 · ${resolveExtensionName(extension)}`}
-            description={configDialogDescription ?? '保存后立即热更新至云端主机'}
-          >
-            <ExtensionConfigForm
-              extensionId={extension.id}
-              onSaved={() => {
-                setConfigOpen(false);
-                onConfigSaved?.();
-              }}
-            />
-          </Dialog>
-        ) : null}
+        <ExtensionConfigDialog
+          open={configOpen}
+          onOpenChange={setConfigOpen}
+          extension={extension}
+          description={configDialogDescription}
+          onSaved={onConfigSaved}
+        />
       </div>
     </ScrollArea>
   );

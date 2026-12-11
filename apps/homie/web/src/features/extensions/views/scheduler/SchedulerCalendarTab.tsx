@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { CalendarIcon, DreamIcon, HeartbeatIcon } from '@/design/icons';
@@ -42,30 +42,49 @@ export function SchedulerCalendarTab({
   const [includeManaged, setIncludeManaged] = useState(true);
   const [data, setData] = useState<CalendarResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const reqIdRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const prevQueryKeyRef = useRef('');
 
-  const loadCalendar = useCallback(async () => {
-    setLoading(true);
-    try {
-      const fromMs = Date.now();
-      const toMs = fromMs + Number(horizon) * DAY_MS;
-      const res = await callExtensionJson<CalendarResponse>(namespace, 'calendar', {
-        from_ms: fromMs,
-        to_ms: toMs,
-        include_managed: includeManaged,
-        limit: 200,
-      });
-      setData(res);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [horizon, includeManaged, namespace]);
+  const loadCalendar = useCallback(
+    async (silent = false) => {
+      const reqId = ++reqIdRef.current;
+      if (!silent || !hasLoadedRef.current) setLoading(true);
+      try {
+        const fromMs = Date.now();
+        const toMs = fromMs + Number(horizon) * DAY_MS;
+        const res = await callExtensionJson<CalendarResponse>(namespace, 'calendar', {
+          from_ms: fromMs,
+          to_ms: toMs,
+          include_managed: includeManaged,
+          limit: 200,
+        });
+        if (reqId !== reqIdRef.current) return;
+        hasLoadedRef.current = true;
+        setData(res);
+      } catch (err) {
+        if (reqId === reqIdRef.current) {
+          toast.error(formatBridgeError(err));
+        }
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [horizon, includeManaged, namespace],
+  );
 
   useEffect(() => {
+    const queryKey = `${namespace}:${horizon}:${includeManaged}`;
+    const isQueryChange = prevQueryKeyRef.current !== queryKey;
+    prevQueryKeyRef.current = queryKey;
     void refreshTick;
-    void loadCalendar();
-  }, [loadCalendar, refreshTick]);
+    void loadCalendar(!isQueryChange);
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [horizon, includeManaged, loadCalendar, namespace, refreshTick]);
 
   const grouped = useMemo(() => {
     const items = data?.occurrences ?? [];
@@ -79,10 +98,9 @@ export function SchedulerCalendarTab({
     return Array.from(byDay.entries());
   }, [data?.occurrences]);
 
-  const nowDate = new Date();
-  const todayKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`;
-  const tmr = new Date(nowDate.getTime() + DAY_MS);
-  const tomorrowKey = `${tmr.getFullYear()}-${String(tmr.getMonth() + 1).padStart(2, '0')}-${String(tmr.getDate()).padStart(2, '0')}`;
+  const nowMs = Date.now();
+  const todayKey = formatLocalDateKey(nowMs);
+  const tomorrowKey = formatLocalDateKey(nowMs + DAY_MS);
 
   return (
     <div className="space-y-4">

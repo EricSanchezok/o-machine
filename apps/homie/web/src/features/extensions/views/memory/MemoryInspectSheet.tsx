@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
+import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { formatDateTime } from '@/design/format';
 import { ArrowRightIcon, EntityTagIcon, HistoryClockIcon, TrashIcon } from '@/design/icons';
@@ -8,6 +9,8 @@ import { Badge, Button, Dialog, InlineConfirm, Skeleton } from '@/design/primiti
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   EDGE_KIND_META,
+  formatEntityKind,
+  formatMemoryActor,
   MEMORY_KIND_META,
   type MemoryDetail,
   type MemoryForgetResponse,
@@ -36,6 +39,8 @@ export function MemoryInspectSheet({
   onSearchEntity,
   onForgotten,
 }: MemoryInspectSheetProps) {
+  const bots = useHomieStore((s) => s.bots.bots);
+  const botNames = useMemo(() => new Map(bots.map((b) => [b.id, b.name || b.id])), [bots]);
   const [detail, setDetail] = useState<MemoryDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [forgetting, setForgetting] = useState(false);
@@ -233,7 +238,9 @@ export function MemoryInspectSheet({
             <div className="rounded-md bg-wash px-3 py-2">
               <p className="text-muted">{mem.valid_to_ms ? '失效时间' : '来源角色'}</p>
               <p className="mt-0.5 truncate font-mono text-primary">
-                {mem.valid_to_ms ? formatDateTime(mem.valid_to_ms) : mem.source_actor}
+                {mem.valid_to_ms
+                  ? formatDateTime(mem.valid_to_ms)
+                  : formatMemoryActor(mem.source_actor, botNames)}
               </p>
             </div>
           </div>
@@ -255,7 +262,7 @@ export function MemoryInspectSheet({
                   >
                     <EntityTagIcon className="h-3 w-3 text-muted" />
                     <span>{ent.canonical_name}</span>
-                    <span className="text-2xs text-muted">{ent.kind}</span>
+                    <span className="text-2xs text-muted">{formatEntityKind(ent.kind)}</span>
                   </button>
                 ))}
               </div>

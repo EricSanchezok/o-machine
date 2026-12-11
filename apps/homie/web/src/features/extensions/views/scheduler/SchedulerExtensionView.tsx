@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import {
@@ -9,17 +9,22 @@ import {
   RefreshIcon,
   SchedulerIcon,
 } from '@/design/icons';
-import { Button, EmptyState, SegmentedTabs } from '@/design/primitives';
+import { Button, EmptyState, MenuItem, SegmentedTabs, Switch } from '@/design/primitives';
+import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/registry';
+import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 import { SchedulerCalendarTab } from '@/features/extensions/views/scheduler/SchedulerCalendarTab';
-import { SchedulerExportDialog } from '@/features/extensions/views/scheduler/SchedulerExportDialog';
 import { SchedulerJobDialog } from '@/features/extensions/views/scheduler/SchedulerJobDialog';
 import { SchedulerJobSheet } from '@/features/extensions/views/scheduler/SchedulerJobSheet';
 import { SchedulerJobsTab } from '@/features/extensions/views/scheduler/SchedulerJobsTab';
 import { SchedulerRunsTab } from '@/features/extensions/views/scheduler/SchedulerRunsTab';
-import type { JobRecord, SchedulerStatusReport } from '@/features/extensions/views/scheduler/types';
+import type {
+  JobRecord,
+  SchedulerExportFormat,
+  SchedulerExportResponse,
+  SchedulerStatusReport,
+} from '@/features/extensions/views/scheduler/types';
 
 type SchedulerTabId = 'jobs' | 'calendar' | 'runs';
 
@@ -42,32 +47,48 @@ export default function SchedulerExtensionView({ extension, services }: Extensio
   const [jobDialogOpen, setJobDialogOpen] = useState(false);
   const [editingJob, setEditingJob] = useState<JobRecord | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<SchedulerExportFormat>('markdown');
+  const [exportIncludeTerminal, setExportIncludeTerminal] = useState(false);
+
+  const reqIdRef = useRef(0);
 
   const loadStatus = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (!primaryNamespace) {
       setStatus(null);
+      setRefreshing(false);
       return;
     }
     setRefreshing(true);
     try {
       const res = await callExtensionJson<SchedulerStatusReport>(primaryNamespace, 'status');
+      if (reqId !== reqIdRef.current) return;
       setStatus(res);
       if (res.heartbeat.job_id) {
+        const hbJobId = res.heartbeat.job_id;
         setJobTitles((prev) => {
+          if (prev.get(hbJobId) === '主动心跳') return prev;
           const next = new Map(prev);
-          if (res.heartbeat.job_id) next.set(res.heartbeat.job_id, '主动心跳');
+          next.set(hbJobId, '主动心跳');
           return next;
         });
       }
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === reqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setRefreshing(false);
+      if (reqId === reqIdRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [primaryNamespace]);
 
   useEffect(() => {
     void loadStatus();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadStatus]);
 
   const triggerFullRefresh = useCallback(() => {
@@ -141,29 +162,25 @@ export default function SchedulerExtensionView({ extension, services }: Extensio
       onConfigSaved={triggerFullRefresh}
       overflowMenu={(close) => (
         <>
-          <button
-            type="button"
+          <MenuItem
+            icon={<ExportIcon className="h-3.5 w-3.5" />}
             onClick={() => {
               close();
               setExportOpen(true);
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary"
           >
-            <ExportIcon className="h-3.5 w-3.5" />
-            <span>导出日程</span>
-          </button>
-          <button
-            type="button"
+            导出任务
+          </MenuItem>
+          <MenuItem
+            icon={<RefreshIcon className="h-3.5 w-3.5" />}
             disabled={refreshing}
             onClick={() => {
               close();
               triggerFullRefresh();
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary disabled:opacity-50"
           >
-            <RefreshIcon className="h-3.5 w-3.5" />
-            <span>刷新数据</span>
-          </button>
+            刷新数据
+          </MenuItem>
         </>
       )}
     >
@@ -216,10 +233,45 @@ export default function SchedulerExtensionView({ extension, services }: Extensio
         onSaved={triggerFullRefresh}
       />
 
-      <SchedulerExportDialog
+      <ExtensionExportDialog
         open={exportOpen}
         onOpenChange={setExportOpen}
-        namespace={primaryNamespace}
+        title="导出定时任务"
+        reloadKey={`${primaryNamespace}:${exportFormat}:${exportIncludeTerminal}`}
+        emptyPlaceholder="// 暂无可导出的任务"
+        copyLabel="复制内容"
+        copySuccessMessage="已复制任务配置"
+        load={async () => {
+          const res = await callExtensionJson<SchedulerExportResponse>(primaryNamespace, 'export', {
+            format: exportFormat,
+            include_managed: true,
+            include_terminal: exportIncludeTerminal,
+          });
+          return {
+            content:
+              res.format === 'markdown' ? (res.markdown ?? '') : JSON.stringify(res.jobs, null, 2),
+          };
+        }}
+        controls={
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SegmentedTabs
+              value={exportFormat}
+              onValueChange={setExportFormat}
+              options={[
+                { value: 'markdown', label: 'Markdown' },
+                { value: 'json', label: 'JSON' },
+              ]}
+            />
+            <div className="flex items-center gap-2 text-xs text-secondary">
+              <span>含已结束</span>
+              <Switch
+                checked={exportIncludeTerminal}
+                onCheckedChange={setExportIncludeTerminal}
+                label="导出包含已结束任务"
+              />
+            </div>
+          </div>
+        }
       />
     </ExtensionPageShell>
   );

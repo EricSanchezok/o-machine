@@ -23,7 +23,7 @@ const AUTO_SKIN_BY_PANEL_SKIN: Record<string, BoopFaceSkin> = {
   glass: '201', // 冰透蓝 (Ice glass · Blue)
 };
 
-export function isValidBoopFaceSkin(code: string): code is BoopFaceSkin {
+function isValidBoopFaceSkin(code: string): code is BoopFaceSkin {
   return Object.hasOwn(SKINS, code);
 }
 

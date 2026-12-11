@@ -2,14 +2,14 @@ import { AnimatePresence, MotionConfig } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { PetOverlayAlign, PetTrayMode, PetTrayPlacement } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
 import { PetActionBar } from '@/surfaces/pet/PetActionBar';
 import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
 
 const PET_TRAY_WIDTH_PT = 312;
-const PET_TRAY_HEIGHT_PT = 112;
+const PET_TRAY_HEIGHT_PT = 124;
 const ACTION_BAR_IDLE_MS = 6_000;
 
 function readBrowserTrayPreview(): {
@@ -37,6 +37,7 @@ function readBrowserTrayPreview(): {
  * droplet orbs (`PetActionBar`) and inline quick-chat capsule (`PetMiniComposer`).
  */
 export function PetTraySurface() {
+  useHomieSurfaceSync({ notifications: false });
   const preview = useMemo(() => readBrowserTrayPreview(), []);
 
   const petOverlay = useHomieStore((s) => s.petOverlay);
@@ -46,8 +47,6 @@ export function PetTraySurface() {
   const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
   const panelOpen = useHomieStore((s) => s.panelOpen);
 
-  const hydrate = useHomieStore((s) => s.hydrate);
-  const subscribe = useHomieStore((s) => s.subscribe);
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const patchSettings = useHomieStore((s) => s.patchSettings);
@@ -55,7 +54,7 @@ export function PetTraySurface() {
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
   const togglePanel = useHomieStore((s) => s.togglePanel);
   const setPetTray = useHomieStore((s) => s.setPetTray);
-  const openPetComposer = useHomieStore((s) => s.openPetComposer);
+  const pickPetFiles = useHomieStore((s) => s.pickPetFiles);
   const clearPetAttachments = useHomieStore((s) => s.clearPetAttachments);
 
   const [draft, setDraft] = useState('');
@@ -73,23 +72,6 @@ export function PetTraySurface() {
       : preview.align === 'right'
         ? PET_TRAY_WIDTH_PT - 70
         : petOverlay.trayAnchorXPt;
-
-  useEffect(() => {
-    void hydrate();
-    let disposed = false;
-    let cleanup: (() => void) | undefined;
-    void subscribe({ notifications: false }).then((unlisten) => {
-      if (disposed) {
-        unlisten();
-        return;
-      }
-      cleanup = unlisten;
-    });
-    return () => {
-      disposed = true;
-      cleanup?.();
-    };
-  }, [hydrate, subscribe]);
 
   const scheduleActionBarIdleClose = useCallback(() => {
     if (actionIdleTimerRef.current !== null) {
@@ -148,10 +130,7 @@ export function PetTraySurface() {
   }
 
   async function handlePickFiles() {
-    const picked = await homieBridge.pickFiles();
-    if (picked.length > 0) {
-      await openPetComposer(picked);
-    }
+    await pickPetFiles();
   }
 
   async function handleComposerSubmit() {
@@ -193,7 +172,6 @@ export function PetTraySurface() {
           )}
         >
           <AnimatePresence
-            mode="wait"
             onExitComplete={() => {
               if (useHomieStore.getState().petOverlay.tray === 'closed') {
                 void homieBridge.hidePetSatellite('tray');

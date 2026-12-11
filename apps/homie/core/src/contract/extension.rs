@@ -9,6 +9,8 @@
 //! Enables Homie to work dynamically with `memory@1.0`, `scheduler@1.0`, `todo@1.0`,
 //! `realtime@1.0`, or any future third-party extension with zero compile-time coupling.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -161,7 +163,7 @@ pub struct ExtensionControlCallOutput {
 }
 
 /// Request payload for patching an extension's host-managed declarative config (`ext.config.patch`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionConfigPatchInput {
     /// Target mounted `ExtensionId`.
@@ -173,6 +175,16 @@ pub struct ExtensionConfigPatchInput {
     pub unset: Vec<String>,
 }
 
+impl fmt::Debug for ExtensionConfigPatchInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtensionConfigPatchInput")
+            .field("id", &self.id)
+            .field("set_json", &"[REDACTED]")
+            .field("unset", &self.unset)
+            .finish()
+    }
+}
+
 /// Request payload for enabling or disabling a supervised extension (`ext.enable` / `ext.disable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -181,16 +193,6 @@ pub struct ExtensionToggleInput {
     pub id: String,
     /// `true` to enable (`ext.enable`), `false` to disable (`ext.disable`).
     pub enabled: bool,
-}
-
-/// Request payload for emitting an operator custom signal (`signal.emit`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct ExtensionSignalEmitInput {
-    /// Non-reserved `<namespace>.<event>` signal name.
-    pub name: String,
-    /// Serialized JSON payload (`"{}"` when empty).
-    pub payload_json: String,
 }
 
 /// Result returned when starting a one-shot local `127.0.0.1` loopback OAuth 2.1 callback listener.
@@ -204,9 +206,17 @@ pub struct OAuthLoopbackStart {
 }
 
 /// Captured browser redirect callback returned by a local `127.0.0.1` loopback OAuth listener.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthLoopbackCallback {
     /// Full redirected callback URL including query parameters (`code`, `state`, optional `iss`).
     pub callback_url: String,
+}
+
+impl fmt::Debug for OAuthLoopbackCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthLoopbackCallback")
+            .field("callback_url", &"[REDACTED]")
+            .finish()
+    }
 }

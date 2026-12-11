@@ -24,7 +24,7 @@ const PEEK_TRIGGER_MIN_DEPTH_PT: f64 = 52.0;
 /// Deliberately avoids toggling `NSWindow::setIgnoresMouseEvents(true/false)` at runtime: on
 /// macOS 26 (`WKWebView` inside a transparent `NSWindow`), toggling `setIgnoresMouseEvents(true)`
 /// and back to `false` permanently stalls subsequent `WebView` pointer delivery.
-pub fn spawn_gaze_sampler(app: AppHandle) {
+pub(crate) fn spawn_gaze_sampler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         let mut last_cursor: Option<(f64, f64)> = None;

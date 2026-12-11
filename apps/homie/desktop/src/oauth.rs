@@ -10,8 +10,8 @@
 //! closes the port immediately without ever exposing credentials outside loopback.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use o_machine_homie_core::contract::{OAuthLoopbackCallback, OAuthLoopbackStart};
@@ -44,7 +44,7 @@ struct PendingLoopbackFlow {
 #[derive(Default)]
 pub struct OAuthLoopbackRegistry {
     next_id: AtomicU64,
-    flows: Mutex<HashMap<String, PendingLoopbackFlow>>,
+    flows: Arc<Mutex<HashMap<String, PendingLoopbackFlow>>>,
 }
 
 impl std::fmt::Debug for OAuthLoopbackRegistry {
@@ -64,13 +64,13 @@ impl OAuthLoopbackRegistry {
             TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .map_err(|err| HomieErrorPayload {
-                    code: "io_error".to_owned(),
+                    code: "io".to_owned(),
                     message: format!("failed to bind local OAuth loopback listener: {err}"),
                 })?;
         let port = listener
             .local_addr()
             .map_err(|err| HomieErrorPayload {
-                code: "io_error".to_owned(),
+                code: "io".to_owned(),
                 message: format!("failed to inspect OAuth loopback address: {err}"),
             })?
             .port();
@@ -81,22 +81,39 @@ impl OAuthLoopbackRegistry {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (result_tx, result_rx) = oneshot::channel();
 
+        {
+            let mut map = self
+                .flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(
+                flow_id.clone(),
+                PendingLoopbackFlow {
+                    cancel_tx: Some(cancel_tx),
+                    result_rx: Some(result_rx),
+                },
+            );
+        }
+
+        let flows_cleanup = Arc::clone(&self.flows);
+        let cleanup_id = flow_id.clone();
         tokio::spawn(async move {
             let outcome = run_loopback_listener(listener, port, cancel_rx).await;
-            let _ = result_tx.send(outcome);
+            let unwaited_or_timed_out =
+                outcome.as_ref().is_err_and(|err| err.code == "timeout") || result_tx.is_closed();
+            let send_failed = result_tx.send(outcome).is_err();
+            if send_failed || unwaited_or_timed_out {
+                let mut map = flows_cleanup
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&cleanup_id)
+                    .is_some_and(|entry| entry.result_rx.is_some() || send_failed)
+                {
+                    map.remove(&cleanup_id);
+                }
+            }
         });
-
-        let mut map = self
-            .flows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.insert(
-            flow_id.clone(),
-            PendingLoopbackFlow {
-                cancel_tx: Some(cancel_tx),
-                result_rx: Some(result_rx),
-            },
-        );
 
         Ok(OAuthLoopbackStart {
             flow_id,
@@ -149,6 +166,22 @@ impl OAuthLoopbackRegistry {
             let _ = tx.send(());
         }
     }
+
+    /// Cancels every active loopback listener (invoked on desktop application exit).
+    pub fn cancel_all(&self) {
+        let drained: Vec<PendingLoopbackFlow> = {
+            let mut map = self
+                .flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, entry)| entry).collect()
+        };
+        for mut entry in drained {
+            if let Some(tx) = entry.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 }
 
 async fn run_loopback_listener(
@@ -178,7 +211,7 @@ async fn run_loopback_listener(
                     Ok((stream, _)) => stream,
                     Err(err) => {
                         return Err(HomieErrorPayload {
-                            code: "io_error".to_owned(),
+                            code: "io".to_owned(),
                             message: format!("OAuth loopback accept failed: {err}"),
                         });
                     }
@@ -219,7 +252,7 @@ async fn handle_http_request(mut stream: TcpStream, port: u16) -> Option<String>
         return None;
     }
 
-    if !target.starts_with("/callback") {
+    if !(target == "/callback" || target.starts_with("/callback?")) {
         let _ = write_http_response(&mut stream, "204 No Content", "text/plain", "").await;
         return None;
     }

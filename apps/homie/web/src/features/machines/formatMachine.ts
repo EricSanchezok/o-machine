@@ -1,4 +1,5 @@
 import type { ConnectionState, MachineSummary } from '@/bridge/generated';
+import type { StatusDotTone } from '@/design/primitives';
 
 /** Extracts a concise host/IP label from a server endpoint URL (e.g. `8.217.116.246`). */
 export function machineHost(endpoint: string | null | undefined): string | null {
@@ -37,16 +38,16 @@ export function machineSubtitle(item: MachineSummary): string | null {
   return machineTitle(item) === host ? null : host;
 }
 
-/** Semantic status dot utility class for the active connection posture. */
-export function connectionDotClass(connection: ConnectionState): string {
+/** Semantic `StatusDot` tone for the active connection posture. */
+export function connectionDotTone(connection: ConnectionState): StatusDotTone {
   switch (connection) {
     case 'connected':
-      return 'bg-ok';
+      return 'ok';
     case 'reconnecting':
-      return 'bg-warn';
+      return 'warn';
     case 'offline':
-      return 'bg-err';
+      return 'err';
     case 'unpaired':
-      return 'bg-muted';
+      return 'idle';
   }
 }

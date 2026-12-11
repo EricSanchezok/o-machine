@@ -159,6 +159,7 @@ impl WorkspaceSupervisor {
         &mut self,
         shared: &Arc<SharedRuntime>,
         client: &OMachineClient,
+        session_generation: u64,
         machine_name: &str,
         endpoints: &[String],
         allow_insecure_http: bool,
@@ -178,6 +179,19 @@ impl WorkspaceSupervisor {
             root_dir: Some(root_dir_str.clone()),
             last_error: None,
         };
+        shared.write_state().workspace_state = self.state.clone();
+        shared.emit(HomieEvent::WorkspaceChanged(self.state.clone()));
+
+        // Resolve the local sidecar binary FIRST so we never mint an orphaned server token
+        // when `oms-ext-workspace` is missing.
+        let binary = match resolve_workspace_binary(binary_override, exe_dir) {
+            Ok(path) => path,
+            Err(err) => {
+                self.state.status = LocalWorkspaceStatus::Error;
+                self.state.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
 
         ensure_secure_dir(root_dir).map_err(|err| {
             self.fail_state(format!("failed to prepare workspace directory: {err}"))
@@ -195,14 +209,10 @@ impl WorkspaceSupervisor {
                 }
             };
 
-        let binary = match resolve_workspace_binary(binary_override, exe_dir) {
-            Ok(path) => path,
-            Err(err) => {
-                self.state.status = LocalWorkspaceStatus::Error;
-                self.state.last_error = Some(err.to_string());
-                return Err(err);
-            }
-        };
+        if !shared.is_current_session(session_generation) {
+            self.state = LocalWorkspaceState::default();
+            return Err(HomieError::NotConnected);
+        }
 
         let endpoint_csv = endpoints.join(",");
         let mut cmd = Command::new(&binary);
@@ -434,26 +444,30 @@ impl HomieRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        // Validate and persist to `settings.toml` BEFORE mutating in-memory preferences.
         let persisted_doc = {
-            let mut guard = self.shared.write_state();
-            guard.workspace_prefs.enabled = input.enabled;
+            let guard = self.shared.read_state();
+            let mut next_ws = guard.workspace_prefs.clone();
+            next_ws.enabled = input.enabled;
             if input.root_dir.is_some() {
-                guard.workspace_prefs.root_dir.clone_from(&normalized_root);
+                next_ws.root_dir.clone_from(&normalized_root);
             }
             PersistedSettings {
                 schema_version: SETTINGS_SCHEMA_VERSION,
                 preferences: guard.preferences.clone(),
-                local_workspace: guard.workspace_prefs.clone(),
+                local_workspace: next_ws,
             }
         };
         self.shared.store.save_settings(&persisted_doc)?;
+        self.shared.write_state().workspace_prefs = persisted_doc.local_workspace.clone();
 
         if !input.enabled {
             let ws_state = {
                 let mut ws = self.shared.workspace.lock().await;
-                ws.stop().await
+                let ws_state = ws.stop().await;
+                self.shared.write_state().workspace_state = ws_state.clone();
+                ws_state
             };
-            self.shared.write_state().workspace_state = ws_state.clone();
             self.shared
                 .emit(HomieEvent::WorkspaceChanged(ws_state.clone()));
             return Ok(ws_state);
@@ -496,6 +510,7 @@ impl HomieRuntime {
                 .start(
                     &self.shared,
                     &session.client,
+                    session.generation,
                     &session.machine_name,
                     &endpoints,
                     session.allow_insecure_http,
@@ -505,9 +520,10 @@ impl HomieRuntime {
                     self.shared.current_exe_dir.as_deref(),
                 )
                 .await;
-            (res, ws.state())
+            let latest = ws.state();
+            self.shared.write_state().workspace_state = latest.clone();
+            (res, latest)
         };
-        self.shared.write_state().workspace_state = latest_state.clone();
         self.shared.emit(HomieEvent::WorkspaceChanged(latest_state));
         result
     }

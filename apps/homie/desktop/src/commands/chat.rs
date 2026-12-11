@@ -16,13 +16,13 @@ use crate::commands::map_err;
 /// Returns the current [`ChatSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_chat_snapshot(state: State<'_, HomieAppState>) -> ChatSnapshot {
+pub(crate) fn homie_chat_snapshot(state: State<'_, HomieAppState>) -> ChatSnapshot {
     state.runtime().chat_snapshot()
 }
 
 /// Submits a new user message (`Priority::High` or `Urgent`) with optional local file attachments.
 #[tauri::command]
-pub async fn homie_chat_send(
+pub(crate) async fn homie_chat_send(
     state: State<'_, HomieAppState>,
     input: SendMessageInput,
 ) -> Result<ChatSnapshot, HomieErrorPayload> {
@@ -35,7 +35,9 @@ pub async fn homie_chat_send(
 
 /// Cancels the active Foreground turn and purges queued inputs for Homie's channel.
 #[tauri::command]
-pub async fn homie_chat_cancel(state: State<'_, HomieAppState>) -> Result<(), HomieErrorPayload> {
+pub(crate) async fn homie_chat_cancel(
+    state: State<'_, HomieAppState>,
+) -> Result<(), HomieErrorPayload> {
     state
         .runtime()
         .cancel_turn()
@@ -45,7 +47,7 @@ pub async fn homie_chat_cancel(state: State<'_, HomieAppState>) -> Result<(), Ho
 
 /// Paginates older persisted `Timeline::Channel` messages strictly before a cursor event ID.
 #[tauri::command]
-pub async fn homie_chat_load_history(
+pub(crate) async fn homie_chat_load_history(
     state: State<'_, HomieAppState>,
     input: ChatHistoryInput,
 ) -> Result<ChatSnapshot, HomieErrorPayload> {
@@ -58,7 +60,7 @@ pub async fn homie_chat_load_history(
 
 /// Searches persisted `Timeline::Channel` messages via `event.search`.
 #[tauri::command]
-pub async fn homie_chat_search(
+pub(crate) async fn homie_chat_search(
     state: State<'_, HomieAppState>,
     input: ChatSearchInput,
 ) -> Result<ChatSearchResult, HomieErrorPayload> {

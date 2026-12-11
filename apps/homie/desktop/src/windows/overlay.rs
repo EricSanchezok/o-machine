@@ -11,11 +11,12 @@ use o_machine_homie_core::contract::{
     PetSatellitePlacement, PetTrayMode, pet_tight_size_pt,
 };
 use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _};
+use tauri_plugin_dialog::DialogExt as _;
 
-use crate::app::HomieAppState;
+use crate::app::{HomieAppState, PetOverlayController};
 use crate::windows::{WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY, pet_body_and_area};
 
-const SATELLITE_EXIT_FALLBACK_MS: u64 = 280;
+const SATELLITE_EXIT_FALLBACK_MS: u64 = 320;
 const TRAY_BLUR_CLOSE_DELAY_MS: u64 = 80;
 
 enum BubbleSyncAction {
@@ -79,9 +80,21 @@ fn schedule_satellite_hide_fallback(app: &AppHandle, kind: PetSatelliteKind, exp
 }
 
 pub(crate) fn schedule_tray_blur_check(app: &AppHandle) {
+    let app_state = app.state::<HomieAppState>();
+    if app_state.is_tray_blur_suspended() {
+        return;
+    }
+    let Some(expected_gen) =
+        app_state.with_pet_overlay(|ctrl| PetOverlayController::open_tray_generation(ctrl))
+    else {
+        return;
+    };
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(TRAY_BLUR_CLOSE_DELAY_MS)).await;
+        if app_handle.state::<HomieAppState>().is_tray_blur_suspended() {
+            return;
+        }
         let pet_focused = app_handle
             .get_webview_window(WINDOW_PET)
             .is_some_and(|w| w.is_focused().unwrap_or(false));
@@ -91,10 +104,10 @@ pub(crate) fn schedule_tray_blur_check(app: &AppHandle) {
         if pet_focused || tray_focused {
             return;
         }
-        let tray_open = app_handle
+        let still_matching = app_handle
             .state::<HomieAppState>()
-            .with_pet_overlay(|ctrl| ctrl.state.tray != PetTrayMode::Closed);
-        if tray_open {
+            .with_pet_overlay(|ctrl| ctrl.should_close_tray_for_blur(expected_gen));
+        if still_matching {
             let _ = set_pet_tray(&app_handle, PetTrayMode::Closed);
         }
     });
@@ -114,12 +127,12 @@ pub(crate) fn refresh_overlay_anchors(app: &AppHandle) {
 }
 
 /// Returns the current single-source [`PetOverlayState`] shared by `pet`, `pet-tray`, and `pet-bubble`.
-pub fn pet_overlay_state(app: &AppHandle) -> PetOverlayState {
+pub(crate) fn pet_overlay_state(app: &AppHandle) -> PetOverlayState {
     app.state::<HomieAppState>().pet_overlay_snapshot()
 }
 
 /// Transitions `pet-tray` (`closed` | `actions` | `composer`) while keeping `pet` 100% stationary.
-pub fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayState {
+pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
     if mode == PetTrayMode::Closed {
         let (state, hide_gen) = app_state.with_pet_overlay(|ctrl| {
@@ -175,7 +188,7 @@ pub fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayState {
 
 /// Opens `pet-tray` directly in `composer` mode, appending any non-empty file paths to
 /// `staged_attachments` (used by Finder file-drop onto `pet`, bubble reply, and file picker).
-pub fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> PetOverlayState {
+pub(crate) fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> PetOverlayState {
     if !attachments.is_empty() {
         app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
             for raw in attachments {
@@ -191,8 +204,32 @@ pub fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> PetOverla
     set_pet_tray(app, PetTrayMode::Composer)
 }
 
+/// Opens a native OS file picker for `PetMiniComposer` while temporarily suspending `pet-tray`
+/// blur auto-close, then stages any chosen files and returns focus cleanly to `pet-tray`.
+pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
+    let app_state = app.state::<HomieAppState>();
+    app_state.set_tray_blur_suspended(true);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |picked| {
+        let paths: Vec<String> = picked
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|fp| fp.into_path().ok())
+            .map(|p| p.display().to_string())
+            .collect();
+        let _ = tx.send(paths);
+    });
+    let picked = rx.await.unwrap_or_default();
+    let state = open_pet_composer(app, picked);
+    app_state.set_tray_blur_suspended(false);
+    if let Some(pet_tray) = app.get_webview_window(WINDOW_PET_TRAY) {
+        let _ = pet_tray.set_focus();
+    }
+    state
+}
+
 /// Toggles `pet-tray`'s inline mini composer via the global wake shortcut (`Alt+Space`).
-pub fn toggle_pet_composer(app: &AppHandle) {
+pub(crate) fn toggle_pet_composer(app: &AppHandle) {
     let app_state = app.state::<HomieAppState>();
     let composer_open = app_state.with_pet_overlay(|ctrl| ctrl.state.tray == PetTrayMode::Composer);
     let tray_focused = app
@@ -204,15 +241,22 @@ pub fn toggle_pet_composer(app: &AppHandle) {
         return;
     }
 
-    if let Some(pet) = app.get_webview_window(WINDOW_PET) {
+    let revealed_pet = if let Some(pet) = app.get_webview_window(WINDOW_PET) {
+        let was_visible = pet.is_visible().unwrap_or(false);
         let _ = pet.show();
         let _ = pet.unminimize();
+        !was_visible
+    } else {
+        false
+    };
+    if revealed_pet {
+        restore_pet_bubble_after_move(app);
     }
     let _ = open_pet_composer(app, Vec::new());
 }
 
 /// Removes one staged attachment path (`Some`) or clears all staged attachments (`None`).
-pub fn clear_pet_attachments(app: &AppHandle, path: Option<String>) -> PetOverlayState {
+pub(crate) fn clear_pet_attachments(app: &AppHandle, path: Option<String>) -> PetOverlayState {
     let state = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
         match path {
             Some(target) => ctrl.state.staged_attachments.retain(|item| item != &target),
@@ -225,7 +269,7 @@ pub fn clear_pet_attachments(app: &AppHandle, path: Option<String>) -> PetOverla
 }
 
 /// Folds (`true`) or unfolds (`false`) active replies between `pet-bubble` and Homie's unread badge.
-pub fn set_pet_bubble_folded(app: &AppHandle, folded: bool) -> PetOverlayState {
+pub(crate) fn set_pet_bubble_folded(app: &AppHandle, folded: bool) -> PetOverlayState {
     app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
         ctrl.state.bubble_folded = folded;
     });
@@ -235,7 +279,7 @@ pub fn set_pet_bubble_folded(app: &AppHandle, folded: bool) -> PetOverlayState {
 
 /// Immediately hides a companion satellite window after React's exit animation completes, guarded
 /// by live state so a rapid re-open is never mistakenly hidden.
-pub fn hide_pet_satellite(app: &AppHandle, kind: PetSatelliteKind) {
+pub(crate) fn hide_pet_satellite(app: &AppHandle, kind: PetSatelliteKind) {
     let can_hide = app
         .state::<HomieAppState>()
         .with_pet_overlay(|ctrl| match kind {
@@ -255,7 +299,7 @@ pub fn hide_pet_satellite(app: &AppHandle, kind: PetSatelliteKind) {
 }
 
 /// Synchronizes `pet-bubble` visibility, auto-unfold, and desktop anchor from live runtime state.
-pub fn sync_pet_bubble_from_runtime(app: &AppHandle) {
+pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     let app_state = app.state::<HomieAppState>();
     let runtime = app_state.runtime();
     let avatar = runtime.avatar_snapshot();
@@ -298,6 +342,7 @@ pub fn sync_pet_bubble_from_runtime(app: &AppHandle) {
 
         if should_show {
             ctrl.bubble_visible = true;
+            ctrl.state.bubble_visible = true;
             if !was_visible {
                 ctrl.bubble_gen = ctrl.bubble_gen.wrapping_add(1);
             }
@@ -312,6 +357,7 @@ pub fn sync_pet_bubble_from_runtime(app: &AppHandle) {
         }
 
         ctrl.bubble_visible = false;
+        ctrl.state.bubble_visible = false;
         if was_visible {
             ctrl.bubble_gen = ctrl.bubble_gen.wrapping_add(1);
             BubbleSyncAction::Hide {
@@ -361,16 +407,12 @@ fn apply_bubble_sync_action(app: &AppHandle, action: BubbleSyncAction) {
     }
 }
 
-/// Immediately hides both companion satellites when the user lifts Box 1 (`pet`) to drag it.
-pub fn hide_pet_satellites_for_drag(app: &AppHandle) {
-    let state = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        ctrl.dragging_hidden = true;
-        ctrl.state.tray = PetTrayMode::Closed;
-        ctrl.bubble_visible = false;
-        ctrl.tray_gen = ctrl.tray_gen.wrapping_add(1);
-        ctrl.bubble_gen = ctrl.bubble_gen.wrapping_add(1);
-        ctrl.state.clone()
-    });
+/// Immediately hides both companion satellites (setting `dragging_hidden` ONLY when dragging or
+/// toggling dock, never when toggling `pet` visibility from the menu).
+pub(crate) fn hide_pet_satellites_immediately(app: &AppHandle, mark_dragging: bool) {
+    let state = app
+        .state::<HomieAppState>()
+        .with_pet_overlay(|ctrl| ctrl.hide_satellites_immediately(mark_dragging));
     emit_pet_overlay(app, &state);
     if let Some(pet_tray) = app.get_webview_window(WINDOW_PET_TRAY) {
         let _ = pet_tray.hide();
@@ -381,7 +423,7 @@ pub fn hide_pet_satellites_for_drag(app: &AppHandle) {
 }
 
 /// Recomputes satellite anchors and restores any active unfolded bubble after `pet` finishes moving.
-pub fn restore_pet_bubble_after_move(app: &AppHandle) {
+pub(crate) fn restore_pet_bubble_after_move(app: &AppHandle) {
     app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
         ctrl.dragging_hidden = false;
     });
@@ -392,7 +434,7 @@ pub fn restore_pet_bubble_after_move(app: &AppHandle) {
 /// Resizes Box 1 (`pet`)'s immutable tight envelope ONLY when the user edits `avatarSize` in
 /// Settings, keeping Homie centered (or docked flush to its monitor edge) and re-anchoring any
 /// visible satellites cleanly.
-pub fn sync_pet_size(app: &AppHandle) {
+pub(crate) fn sync_pet_size(app: &AppHandle) {
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
+import { useCopyFeedback } from '@/design/clipboard';
 import {
   CaretDownIcon,
   CaretRightIcon,
@@ -10,7 +11,8 @@ import {
   KeyIcon,
   WarningIcon,
 } from '@/design/icons';
-import { Button, Dialog, Input, SegmentedTabs, Skeleton, Switch } from '@/design/primitives';
+import { Button, Dialog, Input, SegmentedTabs, Switch } from '@/design/primitives';
+import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import type {
   McpAuthBeginResult,
@@ -24,22 +26,29 @@ import type {
  * -------------------------------------------------------------------------- */
 
 export interface McpAuthDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   serverName: string | null;
   namespace: string | null;
-  onClose: () => void;
   onCompleted: () => void;
 }
 
 type AuthPhase = 'starting' | 'waiting' | 'completing' | 'error';
 
-export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: McpAuthDialogProps) {
+export function McpAuthDialog({
+  open,
+  onOpenChange,
+  serverName,
+  namespace,
+  onCompleted,
+}: McpAuthDialogProps) {
   const [phase, setPhase] = useState<AuthPhase>('starting');
   const [beginData, setBeginData] = useState<McpAuthBeginResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualUrl, setManualUrl] = useState('');
-  const [copied, setCopied] = useState(false);
   const [hasLoopback, setHasLoopback] = useState(false);
+  const { copied, copy } = useCopyFeedback(1_800);
 
   const flowIdRef = useRef<string | null>(null);
   const cancelledRef = useRef(false);
@@ -66,7 +75,7 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
         });
         toast.success(`${targetServer} 授权完成`);
         onCompleted();
-        onClose();
+        onOpenChange(false);
       } catch (err) {
         if (!cancelledRef.current) {
           setPhase('error');
@@ -74,7 +83,7 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
         }
       }
     },
-    [cancelActiveFlow, namespace, onClose, onCompleted],
+    [cancelActiveFlow, namespace, onCompleted, onOpenChange],
   );
 
   const startFlow = useCallback(
@@ -86,7 +95,6 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
       setBeginData(null);
       setErrorMsg(null);
       setManualUrl('');
-      setCopied(false);
 
       let flowId: string | null = null;
       let redirectUri = 'http://127.0.0.1/callback';
@@ -147,7 +155,6 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
         } catch (err) {
           if (cancelledRef.current) return;
           const msg = formatBridgeError(err);
-          // Ignore explicit cancellation triggered by manual fallback or dialog close.
           if (msg.toLowerCase().includes('cancel')) return;
           setPhase('error');
           setErrorMsg(msg);
@@ -158,7 +165,7 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
   );
 
   useEffect(() => {
-    if (!serverName) {
+    if (!open || !serverName) {
       cancelledRef.current = true;
       cancelActiveFlow();
       return;
@@ -168,29 +175,19 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
       cancelledRef.current = true;
       cancelActiveFlow();
     };
-  }, [cancelActiveFlow, serverName, startFlow]);
+  }, [cancelActiveFlow, open, serverName, startFlow]);
 
-  async function handleCopyUrl() {
-    if (!beginData) return;
-    try {
-      await navigator.clipboard.writeText(beginData.authorize_url);
-      setCopied(true);
-      toast.success('已复制授权链接');
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      toast.error('复制失败');
-    }
+  function handleDismiss() {
+    cancelledRef.current = true;
+    cancelActiveFlow();
+    onOpenChange(false);
   }
 
   return (
     <Dialog
-      open={serverName !== null}
-      onOpenChange={(open) => {
-        if (!open) {
-          cancelledRef.current = true;
-          cancelActiveFlow();
-          onClose();
-        }
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) handleDismiss();
       }}
       title={serverName ? `授权 · ${serverName}` : '授权服务'}
       footer={
@@ -202,15 +199,7 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
           ) : (
             <span />
           )}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              cancelledRef.current = true;
-              cancelActiveFlow();
-              onClose();
-            }}
-          >
+          <Button variant="ghost" size="sm" onClick={handleDismiss}>
             关闭
           </Button>
         </div>
@@ -257,7 +246,11 @@ export function McpAuthDialog({ serverName, namespace, onClose, onCompleted }: M
                   <ExternalLinkIcon className="h-3.5 w-3.5" />
                   <span>打开浏览器</span>
                 </Button>
-                <Button size="sm" variant="soft" onClick={() => void handleCopyUrl()}>
+                <Button
+                  size="sm"
+                  variant="soft"
+                  onClick={() => void copy(beginData.authorize_url, '已复制授权链接')}
+                >
                   {copied ? (
                     <CheckIcon className="h-3.5 w-3.5 text-ok" />
                   ) : (
@@ -325,69 +318,26 @@ export interface McpExportDialogProps {
 export function McpExportDialog({ open, onOpenChange, namespace }: McpExportDialogProps) {
   const [format, setFormat] = useState<McpExportFormat>('mcp_servers_json');
   const [includeDisabled, setIncludeDisabled] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [data, setData] = useState<McpExportResponse | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  const loadExport = useCallback(async () => {
-    if (!namespace) return;
-    setLoading(true);
-    try {
-      const res = await callExtensionJson<McpExportResponse>(namespace, 'export', {
-        format,
-        include_disabled: includeDisabled,
-      });
-      setData(res);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [format, includeDisabled, namespace]);
-
-  useEffect(() => {
-    if (!open) return;
-    setCopied(false);
-    void loadExport();
-  }, [loadExport, open]);
-
-  async function handleCopy() {
-    if (!data?.content) return;
-    try {
-      await navigator.clipboard.writeText(data.content);
-      setCopied(true);
-      toast.success('已复制脱敏配置');
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      toast.error('复制失败');
-    }
-  }
 
   return (
-    <Dialog
+    <ExtensionExportDialog
       open={open}
       onOpenChange={onOpenChange}
       title="导出 MCP 配置"
       description="密钥已自动脱敏，仅导出安全配置"
-      className="w-[min(560px,calc(100%-32px))]"
-      footer={
-        <>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-            关闭
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={loading || !data?.content}
-            onClick={() => void handleCopy()}
-          >
-            {copied ? <CheckIcon className="h-3.5 w-3.5" /> : <CopyIcon className="h-3.5 w-3.5" />}
-            <span>{copied ? '已复制' : '复制配置'}</span>
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-3.5">
+      reloadKey={`${namespace ?? ''}:${format}:${includeDisabled}`}
+      emptyPlaceholder="// 暂无可导出的服务配置"
+      copyLabel="复制配置"
+      copySuccessMessage="已复制脱敏配置"
+      load={async () => {
+        if (!namespace) return null;
+        const res = await callExtensionJson<McpExportResponse>(namespace, 'export', {
+          format,
+          include_disabled: includeDisabled,
+        });
+        return { content: res.content };
+      }}
+      controls={
         <div className="flex flex-wrap items-center justify-between gap-3">
           <SegmentedTabs
             value={format}
@@ -407,15 +357,7 @@ export function McpExportDialog({ open, onOpenChange, namespace }: McpExportDial
             />
           </div>
         </div>
-
-        {loading && !data ? (
-          <Skeleton className="h-52 w-full rounded-md" />
-        ) : (
-          <pre className="homie-scroll max-h-72 overflow-auto rounded-md bg-wash p-3.5 font-mono text-2xs leading-relaxed text-primary">
-            {data?.content || '// 暂无可导出的服务配置'}
-          </pre>
-        )}
-      </div>
-    </Dialog>
+      }
+    />
   );
 }

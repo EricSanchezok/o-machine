@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { cn } from '@/design/cn';
@@ -17,6 +17,7 @@ import {
   Button,
   EmptyState,
   FilterChips,
+  MenuItem,
   Skeleton,
   StatusDot,
   Switch,
@@ -27,6 +28,7 @@ import {
   type MetricStripItem,
 } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
+import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 import { McpAddDialog } from '@/features/extensions/views/mcp/McpAddDialog';
 import { McpAuthDialog, McpExportDialog } from '@/features/extensions/views/mcp/McpDialogs';
 import { McpServerSheet } from '@/features/extensions/views/mcp/McpServerSheet';
@@ -37,7 +39,6 @@ import {
   type McpServerSummary,
   type McpStatusReport,
 } from '@/features/extensions/views/mcp/types';
-import type { ExtensionViewProps } from '@/features/extensions/views/registry';
 
 type ServerFilter = 'all' | 'ready' | 'attention' | 'disabled';
 
@@ -76,8 +77,11 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
   const [inspectServer, setInspectServer] = useState<string | null>(null);
   const [authServer, setAuthServer] = useState<string | null>(null);
 
+  const reqIdRef = useRef(0);
+
   const loadFleet = useCallback(
     async (silent = false) => {
+      const reqId = ++reqIdRef.current;
       if (!primaryNamespace) {
         setStatus(null);
         setServers([]);
@@ -90,13 +94,16 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
           callExtensionJson<McpStatusReport>(primaryNamespace, 'status'),
           callExtensionJson<McpListResponse>(primaryNamespace, 'list'),
         ]);
+        if (reqId !== reqIdRef.current) return;
         setStatus(statusRes);
         setServers(listRes.servers);
       } catch (err) {
-        if (!silent) toast.error(formatBridgeError(err));
+        if (reqId === reqIdRef.current && !silent) toast.error(formatBridgeError(err));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [primaryNamespace],
@@ -104,6 +111,9 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
 
   useEffect(() => {
     void loadFleet(false);
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadFleet]);
 
   const triggerRefresh = useCallback(() => {
@@ -227,29 +237,25 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
       onConfigSaved={triggerRefresh}
       overflowMenu={(close) => (
         <>
-          <button
-            type="button"
+          <MenuItem
+            icon={<ExportIcon className="h-3.5 w-3.5" />}
             onClick={() => {
               close();
               setExportOpen(true);
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary"
           >
-            <ExportIcon className="h-3.5 w-3.5" />
-            <span>导出配置</span>
-          </button>
-          <button
-            type="button"
+            导出配置
+          </MenuItem>
+          <MenuItem
+            icon={<RefreshIcon className="h-3.5 w-3.5" />}
             disabled={refreshing}
             onClick={() => {
               close();
               void loadFleet(false);
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary disabled:opacity-50"
           >
-            <RefreshIcon className="h-3.5 w-3.5" />
-            <span>刷新列表</span>
-          </button>
+            刷新列表
+          </MenuItem>
         </>
       )}
     >
@@ -462,9 +468,12 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
       />
 
       <McpAuthDialog
+        open={authServer !== null}
+        onOpenChange={(open) => {
+          if (!open) setAuthServer(null);
+        }}
         serverName={authServer}
         namespace={primaryNamespace}
-        onClose={() => setAuthServer(null)}
         onCompleted={triggerRefresh}
       />
 

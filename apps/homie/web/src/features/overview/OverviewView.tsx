@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -15,6 +15,7 @@ import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { TelemetryOverview, TelemetryUsageItem, TelemetryWindow } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
+import { formatCompactNumber, formatDateTime } from '@/design/format';
 import {
   BotsIcon,
   CapabilitiesIcon,
@@ -40,12 +41,6 @@ const WINDOW_OPTIONS: readonly { value: TelemetryWindow; label: string }[] = [
   { value: 'month', label: '30 天' },
 ];
 
-function formatCompactNumber(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toLocaleString();
-}
-
 function formatUsd(cost: number): string {
   if (cost <= 0) return '$0.00';
   if (cost < 0.01) return `$${cost.toFixed(4)}`;
@@ -60,18 +55,13 @@ function formatBucketLabel(tsMs: number, window: TelemetryWindow): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-function formatRowTime(tsMs: number): string {
-  const d = new Date(tsMs);
-  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
 const USAGE_COLUMNS: HomieColumnDef<TelemetryUsageItem>[] = [
   {
     accessorKey: 'createdAt',
     header: '时间',
     cell: ({ row }) => (
       <span className="font-mono text-2xs text-muted tabular-nums">
-        {formatRowTime(row.original.createdAt)}
+        {formatDateTime(row.original.createdAt)}
       </span>
     ),
   },
@@ -142,21 +132,29 @@ export default function OverviewView() {
   const [windowRange, setWindowRange] = useState<TelemetryWindow>('day');
   const [overview, setOverview] = useState<TelemetryOverview | null>(null);
   const [loading, setLoading] = useState(false);
+  const reqIdRef = useRef(0);
 
   const loadOverview = useCallback(
     async (win: TelemetryWindow) => {
+      const reqId = ++reqIdRef.current;
       if (connection !== 'connected' || !activeMachine) {
         setOverview(null);
+        setLoading(false);
         return;
       }
       setLoading(true);
       try {
         const snap = await homieBridge.getTelemetryOverview({ window: win });
+        if (reqId !== reqIdRef.current) return;
         setOverview(snap);
       } catch (err) {
-        toast.error(formatBridgeError(err));
+        if (reqId === reqIdRef.current) {
+          toast.error(formatBridgeError(err));
+        }
       } finally {
-        setLoading(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [activeMachine, connection],
@@ -164,6 +162,9 @@ export default function OverviewView() {
 
   useEffect(() => {
     void loadOverview(windowRange);
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadOverview, windowRange]);
 
   const tokenTrendData = useMemo(() => {
@@ -209,7 +210,7 @@ export default function OverviewView() {
     return (
       <EmptyState
         icon={<ServerIcon className="h-8 w-8" />}
-        label="连接 O-Machine 服务器后查看实时遥测与统计图表"
+        label="连接 O-Machine 主机后查看实时统计图表"
         className="h-full"
       />
     );
@@ -237,7 +238,7 @@ export default function OverviewView() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="text-xs text-muted">
-              {status?.platform ? `运行平台 ${status.platform}` : '实时 OMS 内核遥测'}
+              {status?.platform ? `运行平台 ${status.platform}` : '实时统计'}
               {status?.foregroundBusy ? ' · 前台推理中' : ''}
             </p>
           </div>
@@ -310,7 +311,7 @@ export default function OverviewView() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <ChartCard
             title="Token 消耗趋势"
-            subtitle="按时间桶统计未缓存输入、KV 缓存命中与输出 Token"
+            subtitle="按时段统计未缓存输入、KV 缓存命中与输出 Token"
             legend={[
               { label: '输入', colorClass: 'bg-chart-1' },
               { label: '缓存命中', colorClass: 'bg-chart-2' },

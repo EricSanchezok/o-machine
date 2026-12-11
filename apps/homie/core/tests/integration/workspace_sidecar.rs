@@ -18,16 +18,13 @@ use crate::TestResult;
 use crate::harness::{HomieTestRig, wait_for_connected};
 
 #[tokio::test]
-async fn configure_workspace_mints_least_privilege_token_and_reports_missing_binary() -> TestResult
-{
+async fn configure_workspace_reports_missing_binary_without_minting_orphan_token() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (dir, runtime, _rx) = rig.pair_fresh_homie("ws-mac").await?;
     let admin = rig.admin_client()?;
 
-    // Enabling local workspace when `oms-ext-workspace` is absent must:
-    // 1. Mint a dedicated least-privilege `ws-homie-ws-mac` extension token on `oms`.
-    // 2. Persist that token at strict `0600` under `tokens/ws-mac.workspace.token`.
-    // 3. Return honest `HomieError::WorkspaceBinaryMissing` and set state to `Error`.
+    // Enabling local workspace when `oms-ext-workspace` is absent must fail BEFORE minting
+    // an orphaned server token, returning `HomieError::WorkspaceBinaryMissing`.
     let res = runtime
         .configure_workspace(&WorkspaceConfigureInput {
             enabled: true,
@@ -43,20 +40,81 @@ async fn configure_workspace_mints_least_privilege_token_and_reports_missing_bin
 
     let layout = HomieLayout::new(dir.path());
     let ws_token_path = layout.tokens_dir().join("ws-mac.workspace.token");
-    assert!(ws_token_path.is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(&ws_token_path)?.permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    assert!(
+        !ws_token_path.exists(),
+        "missing sidecar binary must not write an orphan workspace token"
+    );
+    let server_tokens = admin.tokens().list().await?;
+    assert!(
+        !server_tokens
+            .iter()
+            .any(|t| t.policy.source_id.as_str() == "ext:ws-homie-ws-mac"),
+        "missing sidecar binary must not mint an orphan server token"
+    );
 
-    // Verify server-side token policy enforces exact least-privilege workspace scope.
+    // Disabling transitions cleanly back to Disabled.
+    let disabled = runtime
+        .configure_workspace(&WorkspaceConfigureInput {
+            enabled: false,
+            root_dir: None,
+        })
+        .await?;
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.status, LocalWorkspaceStatus::Disabled);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sidecar_mints_least_privilege_token_and_reports_early_exit_diagnostic() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rig = HomieTestRig::start().await?;
+    let admin = rig.admin_client()?;
+    let dir = TempDir::new()?;
+    let homie_dir = dir.path().join("homie");
+    let fake_bin = dir.path().join("fake-oms-ext-workspace");
+    fs::write(
+        &fake_bin,
+        "#!/bin/sh\necho 'thread panicked: simulated tls provider failure' >&2\necho 'INFO oms-ext-workspace stopped cleanly' >&2\nexit 0\n",
+    )?;
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
+
+    let runtime = HomieRuntime::with_options(HomieLayout::new(&homie_dir), Some(fake_bin), None);
+    let mut rx = runtime.subscribe();
+    let uri = rig.mint_pairing_uri().await?;
+    let _ = runtime
+        .pair_machine(&PairMachineInput {
+            pairing_uri: uri,
+            machine_name: Some("ws-exit".to_owned()),
+            label: None,
+            device_label: Some("Homie Sidecar Test".to_owned()),
+            allow_insecure_http: false,
+        })
+        .await?;
+    wait_for_connected(&runtime, &mut rx).await?;
+
+    let _ = runtime
+        .configure_workspace(&WorkspaceConfigureInput {
+            enabled: true,
+            root_dir: None,
+        })
+        .await?;
+
+    // Verify dedicated `0600` workspace token and exact least-privilege server policy.
+    let layout = HomieLayout::new(&homie_dir);
+    let ws_token_path = layout.tokens_dir().join("ws-exit.workspace.token");
+    assert!(ws_token_path.is_file());
+    let mode = fs::metadata(&ws_token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
     let server_tokens = admin.tokens().list().await?;
     let ws_token = server_tokens
         .iter()
-        .find(|t| t.policy.source_id.as_str() == "ext:ws-homie-ws-mac")
-        .ok_or("expected minted ws-homie-ws-mac token on oms")?;
+        .find(|t| t.policy.source_id.as_str() == "ext:ws-homie-ws-exit")
+        .ok_or("expected minted ws-homie-ws-exit token on oms")?;
     let perms = ws_token
         .policy
         .extension
@@ -77,59 +135,6 @@ async fn configure_workspace_mints_least_privilege_token_and_reports_missing_bin
         BTreeSet::from([SyscallScope::Storage, SyscallScope::Skills])
     );
     assert!(!perms.allows_signal_transcript());
-
-    // Disabling transitions cleanly back to Disabled.
-    let disabled = runtime
-        .configure_workspace(&WorkspaceConfigureInput {
-            enabled: false,
-            root_dir: None,
-        })
-        .await?;
-    assert!(!disabled.enabled);
-    assert_eq!(disabled.status, LocalWorkspaceStatus::Disabled);
-
-    runtime.shutdown().await;
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn sidecar_early_exit_transitions_to_error_with_stderr_diagnostic() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let rig = HomieTestRig::start().await?;
-    let dir = TempDir::new()?;
-    let fake_bin = dir.path().join("fake-oms-ext-workspace");
-    fs::write(
-        &fake_bin,
-        "#!/bin/sh\necho 'thread panicked: simulated tls provider failure' >&2\necho 'INFO oms-ext-workspace stopped cleanly' >&2\nexit 0\n",
-    )?;
-    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
-
-    let runtime = HomieRuntime::with_options(
-        HomieLayout::new(dir.path().join("homie")),
-        Some(fake_bin),
-        None,
-    );
-    let mut rx = runtime.subscribe();
-    let uri = rig.mint_pairing_uri().await?;
-    let _ = runtime
-        .pair_machine(&PairMachineInput {
-            pairing_uri: uri,
-            machine_name: Some("ws-exit".to_owned()),
-            label: None,
-            device_label: Some("Homie Sidecar Test".to_owned()),
-            allow_insecure_http: false,
-        })
-        .await?;
-    wait_for_connected(&runtime, &mut rx).await?;
-
-    let _ = runtime
-        .configure_workspace(&WorkspaceConfigureInput {
-            enabled: true,
-            root_dir: None,
-        })
-        .await?;
 
     // Even though the failing sidecar exits with status 0, Homie's exit watcher must catch the
     // unexpected termination, prefer the panic stderr line over the trailing 'stopped cleanly'

@@ -14,13 +14,13 @@ use crate::commands::map_err;
 /// Returns the current [`BotsSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_bot_snapshot(state: State<'_, HomieAppState>) -> BotsSnapshot {
+pub(crate) fn homie_bot_snapshot(state: State<'_, HomieAppState>) -> BotsSnapshot {
     state.runtime().bot_snapshot()
 }
 
 /// Delivers an asynchronous message directly to a specialist Bot (`bot.talk`).
 #[tauri::command]
-pub async fn homie_bot_talk(
+pub(crate) async fn homie_bot_talk(
     state: State<'_, HomieAppState>,
     input: BotTalkInput,
 ) -> Result<BotsSnapshot, HomieErrorPayload> {
@@ -31,12 +31,12 @@ pub async fn homie_bot_talk(
         .map_err(|err| map_err(&err))
 }
 
-/// Stops an actively running specialist Bot (`bot.stop`).
+/// Stops an actively running specialist Bot (`bot.stop`) and returns the refreshed roster.
 #[tauri::command]
-pub async fn homie_bot_stop(
+pub(crate) async fn homie_bot_stop(
     state: State<'_, HomieAppState>,
     bot_id: String,
-) -> Result<bool, HomieErrorPayload> {
+) -> Result<BotsSnapshot, HomieErrorPayload> {
     state
         .runtime()
         .stop_bot(&bot_id)
@@ -46,7 +46,7 @@ pub async fn homie_bot_stop(
 
 /// Permanently closes/archives a specialist Bot (`bot.close`).
 #[tauri::command]
-pub async fn homie_bot_close(
+pub(crate) async fn homie_bot_close(
     state: State<'_, HomieAppState>,
     bot_id: String,
 ) -> Result<BotsSnapshot, HomieErrorPayload> {

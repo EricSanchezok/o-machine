@@ -2,76 +2,240 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Shared Tauri managed application state wrapping [`o_machine_homie_core::HomieRuntime`]
-//! and active native drag coordination.
+//! Shared Tauri managed application state wrapping [`o_machine_homie_core::HomieRuntime`],
+//! pure window/overlay state machines, and active native drag coordination.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use o_machine_homie_core::contract::{HomieEvent, PetOverlayState};
+use o_machine_homie_core::contract::{HomieEvent, PetOverlayState, PetTrayMode};
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::oauth::OAuthLoopbackRegistry;
 
+#[derive(Debug, Default)]
+struct DragOwnership {
+    active: Option<(u64, String)>,
+}
+
 /// Managed generation and window ownership tracker for native 120Hz OS-cursor dragging.
+///
+/// All state transitions (`begin`, `finish_if_current`, `cancel`, `cancel_for`) serialize under a
+/// single mutex while mirroring the active generation into an [`AtomicU64`] so the 120Hz cursor
+/// loop can check [`Self::is_current`] lock-free.
 #[derive(Debug, Default)]
 pub struct DesktopDragState {
     active_gen: AtomicU64,
-    active_label: Mutex<Option<String>>,
+    ownership: Mutex<DragOwnership>,
 }
 
 impl DesktopDragState {
     /// Begins a new native drag session for `window_label` and returns its unique generation token.
     pub fn begin(&self, window_label: &str) -> u64 {
+        let mut guard = self
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let generation = self
             .active_gen
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        if let Ok(mut guard) = self.active_label.lock() {
-            *guard = Some(window_label.to_owned());
-        }
+        guard.active = Some((generation, window_label.to_owned()));
         generation
     }
 
-    /// Returns `true` if `generation` is still the active drag session.
+    /// Returns `true` if `generation` is still the active drag session (lock-free hot-path check).
     #[inline]
     pub fn is_current(&self, generation: u64) -> bool {
         self.active_gen.load(Ordering::Acquire) == generation
     }
 
-    /// Clears the active window label when `generation` finishes naturally.
-    pub fn finish_if_current(&self, generation: u64) {
-        if self.is_current(generation)
-            && let Ok(mut guard) = self.active_label.lock()
+    /// Clears active ownership ONLY if `generation` is still the current drag session.
+    pub fn finish_if_current(&self, generation: u64) -> bool {
+        let mut guard = self
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|(active_gen, _)| *active_gen == generation)
         {
-            *guard = None;
+            guard.active = None;
+            true
+        } else {
+            false
         }
     }
 
     /// Cancels any active drag session, returning `(label, generation)` if one was active.
     pub fn cancel(&self) -> Option<(String, u64)> {
-        let prev_gen = self.active_gen.fetch_add(1, Ordering::AcqRel);
-        let label = self.active_label.lock().ok().and_then(|mut g| g.take());
-        label.map(|l| (l, prev_gen))
+        let mut guard = self
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.active_gen.fetch_add(1, Ordering::AcqRel);
+        guard.active.take().map(|(gen_id, label)| (label, gen_id))
     }
 
     /// Returns `true` if `window_label` currently owns an in-flight native drag session.
     pub fn is_active_for(&self, window_label: &str) -> bool {
-        self.active_label
+        let guard = self
+            .ownership
             .lock()
-            .is_ok_and(|guard| guard.as_deref() == Some(window_label))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .active
+            .as_ref()
+            .is_some_and(|(_, label)| label == window_label)
     }
 
-    /// Cancels the active drag session ONLY if it belongs to `window_label`.
+    /// Atomically cancels the active drag session ONLY if it currently belongs to `window_label`.
     pub fn cancel_for(&self, window_label: &str) -> Option<(String, u64)> {
-        if self.is_active_for(window_label) {
-            self.cancel()
+        let mut guard = self
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|(_, label)| label == window_label)
+        {
+            let _ = self.active_gen.fetch_add(1, Ordering::AcqRel);
+            guard.active.take().map(|(gen_id, label)| (label, gen_id))
         } else {
             None
         }
+    }
+}
+
+/// Pure generation-guarded state machine for Box 2 (`panel`) visibility, frontmost tracking,
+/// delayed blur checks, and macOS Dock unminimize settle windows.
+#[derive(Debug, Default)]
+pub struct PanelWindowController {
+    open: bool,
+    frontmost: bool,
+    generation: u64,
+    unminimizing_until: Option<Instant>,
+}
+
+impl PanelWindowController {
+    /// Records an explicit focus/show/unminimize transition, returning `(generation, transitioned)`.
+    pub fn begin_focus(
+        &mut self,
+        was_minimized: bool,
+        settle_window: Duration,
+        now: Instant,
+    ) -> (u64, bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.frontmost = true;
+        if was_minimized {
+            self.unminimizing_until = Some(now + settle_window);
+        }
+        let transitioned = !self.open;
+        self.open = true;
+        (self.generation, transitioned)
+    }
+
+    /// Finalizes a delayed unminimize focus re-assert if `expected_gen` is still current.
+    /// Returns `None` if superseded by a subsequent hide/close/focus transition.
+    pub fn complete_unminimize(&mut self, expected_gen: u64) -> Option<bool> {
+        if self.generation != expected_gen {
+            return None;
+        }
+        self.unminimizing_until = None;
+        self.frontmost = true;
+        let transitioned = !self.open;
+        self.open = true;
+        Some(transitioned)
+    }
+
+    /// Records an explicit hide/close transition, returning `true` if `open` changed to `false`.
+    pub fn mark_hidden(&mut self) -> bool {
+        self.generation = self.generation.wrapping_add(1);
+        self.unminimizing_until = None;
+        self.frontmost = false;
+        let transitioned = self.open;
+        self.open = false;
+        transitioned
+    }
+
+    /// Records OS focus gained on `panel`, returning `true` if `open` changed to `true`.
+    pub fn mark_focused(&mut self) -> bool {
+        self.generation = self.generation.wrapping_add(1);
+        self.unminimizing_until = None;
+        self.frontmost = true;
+        let transitioned = !self.open;
+        self.open = true;
+        transitioned
+    }
+
+    /// Starts a delayed blur check and returns its generation token.
+    pub fn begin_blur_check(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Applies the outcome of a delayed blur check if `expected_gen` is still current.
+    /// Returns `Some(new_open)` ONLY when effective `open` transitioned.
+    pub fn finish_blur_check(
+        &mut self,
+        expected_gen: u64,
+        any_homie_focused: bool,
+        visible_unminimized: bool,
+        now: Instant,
+    ) -> Option<bool> {
+        if self.generation != expected_gen {
+            return None;
+        }
+        if !any_homie_focused {
+            self.frontmost = false;
+        }
+        self.sync_os_visibility(visible_unminimized, false, now)
+    }
+
+    /// Reconciles live OS visibility (`is_visible && !is_minimized`) and focus, suppressing
+    /// transient `is_minimized == true` glitches while macOS Dock deminiaturization is in flight.
+    /// Returns `Some(new_open)` ONLY when effective `open` transitioned.
+    pub fn sync_os_visibility(
+        &mut self,
+        visible_unminimized: bool,
+        focused: bool,
+        now: Instant,
+    ) -> Option<bool> {
+        if visible_unminimized {
+            if self.unminimizing_until.is_some_and(|until| now >= until) {
+                self.unminimizing_until = None;
+            }
+            if focused {
+                self.frontmost = true;
+            }
+        } else {
+            if self.unminimizing_until.is_some_and(|until| now < until) {
+                return None;
+            }
+            self.unminimizing_until = None;
+            self.frontmost = false;
+        }
+
+        let next_open = self.frontmost;
+        if self.open == next_open {
+            None
+        } else {
+            self.open = next_open;
+            Some(next_open)
+        }
+    }
+
+    /// Returns whether Box 2 (`panel`) is currently open and frontmost relative to external apps.
+    #[inline]
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open
     }
 }
 
@@ -92,21 +256,48 @@ pub struct PetOverlayController {
     pub dragging_hidden: bool,
 }
 
+impl PetOverlayController {
+    /// Returns the active `tray_gen` if the tray is currently open, or `None` when closed.
+    #[must_use]
+    pub fn open_tray_generation(&self) -> Option<u64> {
+        (self.state.tray != PetTrayMode::Closed).then_some(self.tray_gen)
+    }
+
+    /// Returns `true` only if `expected_gen` still matches an open tray.
+    #[must_use]
+    pub fn should_close_tray_for_blur(&self, expected_gen: u64) -> bool {
+        self.tray_gen == expected_gen && self.state.tray != PetTrayMode::Closed
+    }
+
+    /// Immediately resets both satellites to hidden, optionally setting `dragging_hidden`.
+    pub fn hide_satellites_immediately(&mut self, mark_dragging: bool) -> PetOverlayState {
+        if mark_dragging {
+            self.dragging_hidden = true;
+        }
+        self.state.tray = PetTrayMode::Closed;
+        self.state.bubble_visible = false;
+        self.bubble_visible = false;
+        self.tray_gen = self.tray_gen.wrapping_add(1);
+        self.bubble_gen = self.bubble_gen.wrapping_add(1);
+        self.state.clone()
+    }
+}
+
 /// Managed desktop application state injected into Tauri IPC commands and window event handlers.
 #[derive(Debug, Clone)]
-pub struct HomieAppState {
+pub(crate) struct HomieAppState {
     runtime: HomieRuntime,
     drag_state: Arc<DesktopDragState>,
-    panel_open: Arc<AtomicBool>,
-    panel_frontmost: Arc<AtomicBool>,
+    panel_ctrl: Arc<Mutex<PanelWindowController>>,
     pet_overlay: Arc<Mutex<PetOverlayController>>,
+    tray_blur_suspended: Arc<AtomicBool>,
     oauth_loopback: Arc<OAuthLoopbackRegistry>,
 }
 
 impl HomieAppState {
     /// Initializes a new [`HomieAppState`] with explicit environment-resolved paths injected by
     /// the desktop binary entrypoint.
-    pub fn new(
+    pub(crate) fn new(
         homie_dir: PathBuf,
         workspace_bin_override: Option<PathBuf>,
         current_exe_dir: Option<PathBuf>,
@@ -116,33 +307,42 @@ impl HomieAppState {
         Self {
             runtime,
             drag_state: Arc::new(DesktopDragState::default()),
-            panel_open: Arc::new(AtomicBool::new(false)),
-            panel_frontmost: Arc::new(AtomicBool::new(false)),
+            panel_ctrl: Arc::new(Mutex::new(PanelWindowController::default())),
             pet_overlay: Arc::new(Mutex::new(PetOverlayController::default())),
+            tray_blur_suspended: Arc::new(AtomicBool::new(false)),
             oauth_loopback: Arc::new(OAuthLoopbackRegistry::default()),
         }
     }
 
     /// Borrows the underlying pure-Rust [`HomieRuntime`].
     #[inline]
-    pub const fn runtime(&self) -> &HomieRuntime {
+    pub(crate) const fn runtime(&self) -> &HomieRuntime {
         &self.runtime
     }
 
     /// Borrows the managed native drag coordinator.
     #[inline]
-    pub const fn drag_state(&self) -> &Arc<DesktopDragState> {
+    pub(crate) const fn drag_state(&self) -> &Arc<DesktopDragState> {
         &self.drag_state
     }
 
     /// Borrows the managed ephemeral `127.0.0.1` OAuth loopback callback registry.
     #[inline]
-    pub const fn oauth_loopback(&self) -> &Arc<OAuthLoopbackRegistry> {
+    pub(crate) const fn oauth_loopback(&self) -> &Arc<OAuthLoopbackRegistry> {
         &self.oauth_loopback
     }
 
+    /// Mutates or inspects the managed [`PanelWindowController`] under a single lock.
+    pub(crate) fn with_panel_ctrl<R>(&self, f: impl FnOnce(&mut PanelWindowController) -> R) -> R {
+        let mut guard = self
+            .panel_ctrl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+
     /// Returns a cloned snapshot of the current single-source [`PetOverlayState`].
-    pub fn pet_overlay_snapshot(&self) -> PetOverlayState {
+    pub(crate) fn pet_overlay_snapshot(&self) -> PetOverlayState {
         self.pet_overlay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -151,7 +351,7 @@ impl HomieAppState {
     }
 
     /// Mutates or inspects the managed [`PetOverlayController`] under a single lock.
-    pub fn with_pet_overlay<R>(&self, f: impl FnOnce(&mut PetOverlayController) -> R) -> R {
+    pub(crate) fn with_pet_overlay<R>(&self, f: impl FnOnce(&mut PetOverlayController) -> R) -> R {
         let mut guard = self
             .pet_overlay
             .lock()
@@ -159,31 +359,22 @@ impl HomieAppState {
         f(&mut guard)
     }
 
-    /// Updates the tracked Box 2 (`panel`) visibility flag, returning `true` only when the state
-    /// actually transitioned so callers avoid emitting duplicate `EVENT_WINDOW_PANEL_STATE` events.
+    /// Suspends or resumes `pet-tray` auto-close on blur (e.g. while an OS file dialog is open).
     #[inline]
-    pub fn record_panel_open(&self, open: bool) -> bool {
-        self.panel_open.swap(open, Ordering::AcqRel) != open
+    pub(crate) fn set_tray_blur_suspended(&self, suspended: bool) {
+        self.tray_blur_suspended.store(suspended, Ordering::Release);
     }
 
-    /// Records whether Box 2 (`panel`) is currently active/frontmost relative to external OS apps
-    /// (transitions to `pet`/`pet-tray` within Homie keep this `true`; switching to another app
-    /// or minimizing/hiding resets it to `false`).
+    /// Returns `true` while `pet-tray` auto-close on blur is temporarily suspended.
     #[inline]
-    pub fn set_panel_frontmost(&self, frontmost: bool) {
-        self.panel_frontmost.store(frontmost, Ordering::Release);
-    }
-
-    /// Returns whether Box 2 (`panel`) is currently considered frontmost relative to external apps.
-    #[inline]
-    pub fn is_panel_frontmost(&self) -> bool {
-        self.panel_frontmost.load(Ordering::Acquire)
+    pub(crate) fn is_tray_blur_suspended(&self) -> bool {
+        self.tray_blur_suspended.load(Ordering::Acquire)
     }
 
     /// Subscribes to [`HomieRuntime::subscribe`] and spawns the single event-bridge task that
     /// forwards every [`HomieEvent`] 1:1 to all webview windows (and keeps `pet-bubble` synced
     /// with live replies/streaming), then starts the runtime.
-    pub fn start_background_bridge(&self, app: AppHandle) {
+    pub(crate) fn start_background_bridge(&self, app: AppHandle) {
         let mut rx = self.runtime.subscribe();
         let emit_app = app;
         tauri::async_runtime::spawn(async move {
@@ -215,9 +406,10 @@ impl HomieAppState {
         });
     }
 
-    /// Synchronously executes [`HomieRuntime::shutdown`] during application exit so WebSocket
-    /// sessions and any bundled `oms-ext-workspace` sidecar terminate cleanly.
-    pub fn shutdown_blocking(&self) {
+    /// Synchronously cancels active OAuth loopback listeners and shuts down [`HomieRuntime`]
+    /// during application exit so WebSocket sessions and any bundled sidecar terminate cleanly.
+    pub(crate) fn shutdown_blocking(&self) {
+        self.oauth_loopback.cancel_all();
         let runtime = self.runtime.clone();
         tauri::async_runtime::block_on(async move {
             runtime.shutdown().await;

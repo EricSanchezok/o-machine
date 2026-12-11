@@ -186,17 +186,27 @@ impl HomieStore {
             return Ok(());
         };
         if profile_version >= profile.profile_version {
+            let mut changed = profile.profile_version != profile_version;
             profile.profile_version = profile_version;
-            if display_name.is_some() {
-                profile.display_name = display_name;
+            if let Some(next_name) = display_name
+                && profile.display_name.as_deref() != Some(next_name.as_str())
+            {
+                profile.display_name = Some(next_name);
+                changed = true;
             }
-            if handle.is_some() {
-                profile.handle = handle;
+            if let Some(next_handle) = handle
+                && profile.handle.as_deref() != Some(next_handle.as_str())
+            {
+                profile.handle = Some(next_handle);
+                changed = true;
             }
-            if !endpoints.is_empty() {
+            if !endpoints.is_empty() && profile.endpoints != endpoints {
                 profile.endpoints = endpoints.to_vec();
+                changed = true;
             }
-            machines::save_machines_config(&self.layout, &cfg)?;
+            if changed {
+                machines::save_machines_config(&self.layout, &cfg)?;
+            }
         }
         Ok(())
     }
@@ -229,12 +239,5 @@ impl HomieStore {
         }
         let _ = machines::read_token_file(&path)?;
         Ok(Some(path))
-    }
-
-    /// Deletes the cached workspace sidecar token file for `machine_name`.
-    pub fn remove_workspace_token(&self, machine_name: &str) -> Result<()> {
-        let valid = validate_machine_name(machine_name)?;
-        let path = machines::workspace_token_file_path(&self.layout, valid)?;
-        machines::delete_token_file_if_exists(&path)
     }
 }

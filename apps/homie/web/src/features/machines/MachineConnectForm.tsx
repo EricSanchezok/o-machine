@@ -9,14 +9,13 @@ import { Button, Input, Switch } from '@/design/primitives';
 
 export interface MachineConnectFormProps {
   onSuccess?: () => void;
-  showLabelField?: boolean;
 }
 
 /**
  * Reusable zero-fluff pairing (`om://p/...`) & direct-connect form shared by
  * `MachinesView` (Add Host dialog) and `ChatView` (first-run unpaired onboarding).
  */
-export function MachineConnectForm({ onSuccess, showLabelField = true }: MachineConnectFormProps) {
+export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
   const pairMachine = useHomieStore((s) => s.pairMachine);
   const connectDirect = useHomieStore((s) => s.connectDirect);
 
@@ -84,17 +83,15 @@ export function MachineConnectForm({ onSuccess, showLabelField = true }: Machine
 
   return (
     <form onSubmit={handleSubmit} className="space-y-2.5">
-      {showLabelField ? (
-        <Input
-          value={label}
-          onChange={(ev) => setLabel(ev.target.value)}
-          placeholder="名称（可选，留空显示 IP）"
-          autoComplete="off"
-          maxLength={64}
-          disabled={busy}
-          className="h-8 text-xs"
-        />
-      ) : null}
+      <Input
+        value={label}
+        onChange={(ev) => setLabel(ev.target.value)}
+        placeholder="名称（可选，留空显示 IP）"
+        autoComplete="off"
+        maxLength={64}
+        disabled={busy}
+        className="h-8 text-xs"
+      />
 
       {mode === 'pair' ? (
         <div className="flex items-center gap-1.5">
@@ -136,15 +133,7 @@ export function MachineConnectForm({ onSuccess, showLabelField = true }: Machine
             disabled={busy}
             className="h-8 font-mono text-xs"
           />
-          <div className="flex items-center justify-between pt-0.5">
-            <div className="flex items-center gap-2 text-2xs text-muted select-none">
-              <Switch
-                label="允许明文 HTTP"
-                checked={allowInsecureHttp}
-                onCheckedChange={setAllowInsecureHttp}
-              />
-              <span>HTTP</span>
-            </div>
+          <div className="flex justify-end pt-0.5">
             <Button
               type="submit"
               variant="primary"
@@ -175,16 +164,14 @@ export function MachineConnectForm({ onSuccess, showLabelField = true }: Machine
             </>
           )}
         </button>
-        {mode === 'pair' ? (
-          <div className="flex items-center gap-1.5 text-2xs text-muted select-none">
-            <Switch
-              label="允许明文 HTTP"
-              checked={allowInsecureHttp}
-              onCheckedChange={setAllowInsecureHttp}
-            />
-            <span>HTTP</span>
-          </div>
-        ) : null}
+        <div className="flex items-center gap-1.5 text-2xs text-muted select-none">
+          <Switch
+            label="允许明文 HTTP"
+            checked={allowInsecureHttp}
+            onCheckedChange={setAllowInsecureHttp}
+          />
+          <span>HTTP</span>
+        </div>
       </div>
     </form>
   );

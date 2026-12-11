@@ -7,13 +7,7 @@ import type {
   LocalWorkspaceState,
 } from '@/bridge/generated';
 import { FolderIcon, McpIcon, MemoryIcon, SchedulerIcon, TodoIcon } from '@/design/icons';
-
-export interface ExtensionViewProps {
-  slotId: string;
-  label: string;
-  extension: ExtensionItem | null;
-  services: ControlServiceItem[];
-}
+import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 
 export interface ExtensionSlotSpec {
   slotId: string;
@@ -43,7 +37,7 @@ const SchedulerExtensionView = lazy(
  * `mcp@1`, `memory@1`, `scheduler@1`) so both first-party and third-party implementations receive
  * dedicated views automatically without overriding extension-declared names or descriptions.
  */
-export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
+const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'workspace',
     label: '工作区',

@@ -1,14 +1,16 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ControlServiceItem, ExtensionItem } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
+import { useCopyFeedback } from '@/design/clipboard';
 import { cn } from '@/design/cn';
-import { CopyIcon, PlayIcon, RpcIcon, SignalIcon } from '@/design/icons';
-import { Button, Dialog, EmptyState, SegmentedTabs, Select } from '@/design/primitives';
+import { formatDateTime } from '@/design/format';
+import { CheckIcon, CopyIcon, PlayIcon, RpcIcon, SignalIcon } from '@/design/icons';
+import { Button, Dialog, EmptyState, SegmentedTabs, Select, Textarea } from '@/design/primitives';
 import { resolveExtensionName } from '@/features/extensions/views/registry';
 
-export interface ExtensionDevConsoleDialogProps {
+export interface ExtensionDevConsoleSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   extension: ExtensionItem | null;
@@ -20,12 +22,12 @@ export interface ExtensionDevConsoleDialogProps {
  * from an extension card's overflow menu so primary surfaces stay completely free of raw IDs,
  * package strings, protocol contracts, and JSON RPC forms.
  */
-export function ExtensionDevConsoleDialog({
+export function ExtensionDevConsoleSheet({
   open,
   onOpenChange,
   extension,
   services,
-}: ExtensionDevConsoleDialogProps) {
+}: ExtensionDevConsoleSheetProps) {
   const recentSignals = useHomieStore((s) => s.extensions.recentSignals);
   const [tab, setTab] = useState<'rpc' | 'signals' | 'inspect'>('rpc');
   const [selectedNs, setSelectedNs] = useState('');
@@ -34,9 +36,14 @@ export function ExtensionDevConsoleDialog({
   const [rpcOutput, setRpcOutput] = useState<string | null>(null);
   const [detailJson, setDetailJson] = useState<string | null>(null);
   const [calling, setCalling] = useState(false);
+  const { copied, copy } = useCopyFeedback();
+
+  const detailReqIdRef = useRef(0);
+  const invokeReqIdRef = useRef(0);
 
   useEffect(() => {
     if (!open || !extension) return;
+    const reqId = ++detailReqIdRef.current;
     const first = services[0];
     setSelectedNs(first?.namespace ?? '');
     setSelectedAction(first?.actions[0]?.action ?? '');
@@ -46,13 +53,21 @@ export function ExtensionDevConsoleDialog({
     void homieBridge
       .getExtensionDetail(extension.id)
       .then((raw) => {
+        if (reqId !== detailReqIdRef.current) return;
         try {
           setDetailJson(JSON.stringify(JSON.parse(raw), null, 2));
         } catch {
           setDetailJson(raw);
         }
       })
-      .catch(() => setDetailJson(null));
+      .catch(() => {
+        if (reqId === detailReqIdRef.current) {
+          setDetailJson(null);
+        }
+      });
+    return () => {
+      detailReqIdRef.current += 1;
+    };
   }, [extension, open, services]);
 
   const activeService = services.find((s) => s.namespace === selectedNs) ?? services[0];
@@ -71,18 +86,10 @@ export function ExtensionDevConsoleDialog({
     }
   }
 
-  async function handleCopyOutput(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast.success('已复制');
-    } catch {
-      toast.error('复制失败');
-    }
-  }
-
   async function handleInvoke(ev: FormEvent) {
     ev.preventDefault();
     if (!selectedNs || !selectedAction) return;
+    const reqId = ++invokeReqIdRef.current;
     setCalling(true);
     try {
       const out = await homieBridge.callExtensionControl({
@@ -90,15 +97,20 @@ export function ExtensionDevConsoleDialog({
         action: selectedAction,
         payloadJson: payloadJson.trim() || '{}',
       });
+      if (reqId !== invokeReqIdRef.current) return;
       try {
         setRpcOutput(JSON.stringify(JSON.parse(out.payloadJson), null, 2));
       } catch {
         setRpcOutput(out.payloadJson);
       }
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === invokeReqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setCalling(false);
+      if (reqId === invokeReqIdRef.current) {
+        setCalling(false);
+      }
     }
   }
 
@@ -142,7 +154,7 @@ export function ExtensionDevConsoleDialog({
                     label: s.namespace,
                     description: s.interface ?? undefined,
                   }))}
-                  ariaLabel="命名空间"
+                  label="命名空间"
                   className="w-full"
                 />
               ) : null}
@@ -174,13 +186,13 @@ export function ExtensionDevConsoleDialog({
               </div>
 
               <div className="space-y-2">
-                <textarea
+                <Textarea
                   rows={4}
                   value={payloadJson}
                   onChange={(ev) => setPayloadJson(ev.target.value)}
                   placeholder="{}"
                   spellCheck={false}
-                  className="homie-scroll w-full resize-none rounded-md bg-wash p-3 font-mono text-xs leading-relaxed text-primary placeholder:text-muted transition-colors focus:bg-floating"
+                  className="p-3 font-mono"
                 />
                 <div className="flex items-center justify-between gap-2">
                   <Button
@@ -213,11 +225,15 @@ export function ExtensionDevConsoleDialog({
                   {rpcOutput !== null ? (
                     <button
                       type="button"
-                      onClick={() => void handleCopyOutput(rpcOutput)}
+                      onClick={() => void copy(rpcOutput, '已复制')}
                       className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted transition-colors hover:text-primary"
                     >
-                      <CopyIcon className="h-3 w-3" />
-                      <span>复制</span>
+                      {copied ? (
+                        <CheckIcon className="h-3 w-3 text-ok" />
+                      ) : (
+                        <CopyIcon className="h-3 w-3" />
+                      )}
+                      <span>{copied ? '已复制' : '复制'}</span>
                     </button>
                   ) : null}
                 </div>
@@ -249,7 +265,7 @@ export function ExtensionDevConsoleDialog({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-2xs font-medium text-accent">{sig.name}</span>
                     <span className="font-mono text-2xs text-muted">
-                      {new Date(sig.tsMs).toLocaleTimeString()}
+                      {formatDateTime(sig.tsMs)}
                     </span>
                   </div>
                   <pre className="homie-scroll max-h-24 overflow-auto font-mono text-2xs text-secondary">

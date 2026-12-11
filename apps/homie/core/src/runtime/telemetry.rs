@@ -5,8 +5,6 @@
 //! Domain 9 (`telemetry`) runtime operations querying live OMS status gauges, usage billing
 //! summaries, recent inference records, and multi-day metrics curves.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use proto::telemetry::{MetricsPoint, UsageRecord, UsageSummary};
 
 use crate::contract::{
@@ -15,15 +13,10 @@ use crate::contract::{
 };
 use crate::error::Result;
 use crate::runtime::HomieRuntime;
+use crate::runtime::chat::now_epoch_ms;
 
 const RECENT_USAGE_LIMIT: usize = 60;
 const METRICS_SERIES_LIMIT: usize = 120;
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
 
 fn map_usage_summary(summary: &UsageSummary) -> TelemetryUsageTotals {
     TelemetryUsageTotals {

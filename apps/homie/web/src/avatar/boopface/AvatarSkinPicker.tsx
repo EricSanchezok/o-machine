@@ -10,9 +10,7 @@ import {
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CheckIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { Popover } from '@/design/primitives/Popover';
-import { ScrollArea } from '@/design/primitives/ScrollArea';
-import { Slider } from '@/design/primitives/Slider';
+import { Popover, ScrollArea, Slider } from '@/design/primitives';
 
 const SLIDER_SYNC_THROTTLE_MS = 75;
 const MIN_AVATAR_SIZE = 72;
@@ -56,7 +54,10 @@ function useThrottledSlider(
   const lastSentAtRef = useRef(0);
   const lastSentValueRef = useRef(externalValue);
   const pendingRef = useRef<number | null>(null);
+  const pendingFallbackRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
+  const externalValueRef = useRef(externalValue);
+  externalValueRef.current = externalValue;
   const onSyncRef = useRef(onSync);
   onSyncRef.current = onSync;
 
@@ -65,6 +66,10 @@ function useThrottledSlider(
       return;
     }
     pendingRef.current = null;
+    if (pendingFallbackRef.current !== null) {
+      window.clearTimeout(pendingFallbackRef.current);
+      pendingFallbackRef.current = null;
+    }
     lastSentValueRef.current = externalValue;
     setLocal(externalValue);
   }, [externalValue]);
@@ -73,6 +78,9 @@ function useThrottledSlider(
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
+      }
+      if (pendingFallbackRef.current !== null) {
+        window.clearTimeout(pendingFallbackRef.current);
       }
     };
   }, []);
@@ -86,6 +94,17 @@ function useThrottledSlider(
     lastSentAtRef.current = performance.now();
     lastSentValueRef.current = val;
     pendingRef.current = val;
+    if (pendingFallbackRef.current !== null) {
+      window.clearTimeout(pendingFallbackRef.current);
+    }
+    pendingFallbackRef.current = window.setTimeout(() => {
+      pendingFallbackRef.current = null;
+      if (pendingRef.current !== null) {
+        pendingRef.current = null;
+        lastSentValueRef.current = externalValueRef.current;
+        setLocal(externalValueRef.current);
+      }
+    }, 1_200);
     onSyncRef.current(val);
   }
 
@@ -257,7 +276,7 @@ export function AvatarSkinPicker({
             max={MAX_AVATAR_SIZE}
             step={2}
             value={sizeSlider.value}
-            onChange={sizeSlider.onChange}
+            onValueChange={sizeSlider.onChange}
             onCommit={sizeSlider.onCommit}
           />
           <span className="w-8 shrink-0 text-right font-mono text-2xs text-secondary tabular-nums select-none">
@@ -272,7 +291,7 @@ export function AvatarSkinPicker({
             min={0}
             max={100}
             value={roundnessSlider.value}
-            onChange={roundnessSlider.onChange}
+            onValueChange={roundnessSlider.onChange}
             onCommit={roundnessSlider.onCommit}
           />
           <span className="w-8 shrink-0 text-right font-mono text-2xs text-secondary tabular-nums select-none">

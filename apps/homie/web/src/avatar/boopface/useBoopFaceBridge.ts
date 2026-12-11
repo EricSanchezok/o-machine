@@ -1,6 +1,6 @@
 import 'boopface';
 import type { BoopFace, BoopFaceActionStateDetail, BoopFaceState } from 'boopface';
-import { type RefObject, useEffect, useRef } from 'react';
+import { type RefObject, useCallback, useEffect, useRef } from 'react';
 import { ensureBoopFaceSkinsLoaded, resolveBoopFaceSkin } from '@/avatar/boopface/skins';
 import type { AvatarInteraction } from '@/bridge/generated';
 import { bindPrimaryPointerSession, type PrimaryPointerSessionHandle } from '@/design/pointer';
@@ -332,6 +332,11 @@ export function useBoopFaceBridge({
     }
   }, [lifting, pressActive]);
 
+  const isLocalInteractionActive = useCallback(
+    () => gestureActiveRef.current || Boolean(sessionRef.current?.isActive()),
+    [],
+  );
+
   return {
     hostRef,
     avatarRef,
@@ -339,7 +344,6 @@ export function useBoopFaceBridge({
     gestureActiveRef,
     localPointerRef,
     lastUserActivityAtRef,
-    isLocalInteractionActive: () =>
-      gestureActiveRef.current || Boolean(sessionRef.current?.isActive()),
+    isLocalInteractionActive,
   };
 }

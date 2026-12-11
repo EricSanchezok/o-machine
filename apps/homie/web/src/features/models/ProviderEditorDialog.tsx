@@ -191,6 +191,9 @@ export function ProviderEditorDialog({
       title={editing ? `编辑 · ${editing.id}` : '添加供应商'}
       footer={
         <>
+          <Button variant="ghost" size="sm" disabled={saving} onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
           <Button
             variant="soft"
             size="sm"
@@ -228,7 +231,7 @@ export function ProviderEditorDialog({
                     className={cn(
                       'cursor-pointer rounded-pill px-2.5 py-1 text-2xs font-medium transition-colors outline-none',
                       idVal === preset.id
-                        ? 'bg-accent text-on-accent'
+                        ? 'homie-tactile-accent text-accent-fg'
                         : 'bg-wash text-secondary hover:bg-wash-hover hover:text-primary',
                     )}
                   >
@@ -259,7 +262,7 @@ export function ProviderEditorDialog({
               value={protocolVal}
               onValueChange={(next) => form.setValue('protocol', next)}
               options={PROTOCOL_OPTIONS}
-              ariaLabel="协议"
+              label="协议"
               className="w-full"
             />
           </div>

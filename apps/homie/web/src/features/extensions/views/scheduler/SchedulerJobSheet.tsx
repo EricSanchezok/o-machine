@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
@@ -72,19 +72,27 @@ export function SchedulerJobSheet({
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [showSystemPrompt, setShowSystemPrompt] = useState(false);
+  const reqIdRef = useRef(0);
+  const lastJobIdRef = useRef<string | null>(null);
 
   const loadJob = useCallback(
     async (id: string) => {
+      const reqId = ++reqIdRef.current;
       if (!namespace) return;
       setLoading(true);
       try {
         const res = await callExtensionJson<JobGetResponse>(namespace, 'job.get', { job_id: id });
+        if (reqId !== reqIdRef.current) return;
         setData(res);
       } catch (err) {
-        toast.error(formatBridgeError(err));
-        setData(null);
+        if (reqId === reqIdRef.current) {
+          toast.error(formatBridgeError(err));
+          setData(null);
+        }
       } finally {
-        setLoading(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [namespace],
@@ -92,13 +100,22 @@ export function SchedulerJobSheet({
 
   useEffect(() => {
     if (!jobId) {
+      reqIdRef.current += 1;
+      lastJobIdRef.current = null;
       setData(null);
       setShowSystemPrompt(false);
       return;
     }
+    if (lastJobIdRef.current !== jobId) {
+      lastJobIdRef.current = jobId;
+      setData(null);
+      setShowSystemPrompt(false);
+    }
     void refreshTick;
-    setShowSystemPrompt(false);
     void loadJob(jobId);
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [jobId, loadJob, refreshTick]);
 
   const job = data?.job ?? null;
@@ -118,7 +135,6 @@ export function SchedulerJobSheet({
       });
       toast.success(`已立即执行 ${displayTitle}`);
       onMutated();
-      await loadJob(job.id);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -137,7 +153,6 @@ export function SchedulerJobSheet({
       });
       toast.success(nextPaused ? '已暂停任务' : '已恢复任务');
       onMutated();
-      await loadJob(job.id);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -304,7 +319,7 @@ export function SchedulerJobSheet({
                     {fire.quiet_deferred ? (
                       <Badge tone="warn" className="text-2xs">
                         <DreamIcon className="h-3 w-3" />
-                        <span>静默顺延</span>
+                        <span>勿扰顺延</span>
                       </Badge>
                     ) : null}
                   </div>
@@ -337,7 +352,7 @@ export function SchedulerJobSheet({
                   <span>默认指令</span>
                 </button>
                 {showSystemPrompt ? (
-                  <pre className="homie-scroll max-h-48 overflow-auto rounded-sm bg-surface p-2.5 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-secondary">
+                  <pre className="homie-scroll max-h-48 overflow-auto rounded-sm bg-elevated p-2.5 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-secondary">
                     {job.target.prompt}
                   </pre>
                 ) : null}
@@ -358,7 +373,7 @@ export function SchedulerJobSheet({
               </span>
             </div>
             <div className="rounded-md bg-wash px-3 py-2">
-              <span className="block text-muted">漏跑 / 免打扰</span>
+              <span className="block text-muted">漏跑 / 勿扰</span>
               <span className="mt-0.5 block text-primary">
                 {MISFIRE_POLICY_LABELS[job.misfire_policy]}
                 {job.quiet_policy ? ` · ${QUIET_POLICY_LABELS[job.quiet_policy]}` : ''}

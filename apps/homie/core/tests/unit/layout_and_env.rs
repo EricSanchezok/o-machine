@@ -39,6 +39,34 @@ fn resolve_env_prefers_explicit_homie_dir_over_home() {
 }
 
 #[test]
+fn resolve_env_falls_back_through_home_userprofile_and_trims_whitespace() {
+    let from_home = resolve_env_from(|key| match key {
+        OMACHINE_HOMIE_DIR => Some("   ".to_owned()),
+        "HOME" => Some("  /Users/alice  ".to_owned()),
+        OMACHINE_HOMIE_WORKSPACE_BIN | OMACHINE_HOMIE_LOG_LEVEL => Some("\t \n".to_owned()),
+        _ => None,
+    });
+    assert_eq!(
+        from_home.homie_dir,
+        PathBuf::from("/Users/alice/.o-machine-homie")
+    );
+    assert!(from_home.workspace_bin.is_none());
+    assert!(from_home.log_level.is_none());
+
+    let from_userprofile = resolve_env_from(|key| match key {
+        "USERPROFILE" => Some("C:\\Users\\alice".to_owned()),
+        _ => None,
+    });
+    assert_eq!(
+        from_userprofile.homie_dir,
+        PathBuf::from("C:\\Users\\alice").join(".o-machine-homie")
+    );
+
+    let fallback = resolve_env_from(|_| None);
+    assert_eq!(fallback.homie_dir, PathBuf::from(".o-machine-homie"));
+}
+
+#[test]
 fn homie_layout_partitions_settings_machines_tokens_and_workspace() {
     let layout = HomieLayout::new("/Users/demo/.o-machine-homie");
     assert_eq!(

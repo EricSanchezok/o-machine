@@ -757,16 +757,23 @@ impl HomieRuntime {
         .await?;
 
         let idempotency_key = generate_idempotency_key();
-        let (optimistic_snap, cleared_avatar) = {
+        let (optimistic_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation)
+                || guard.connection != ConnectionState::Connected
+            {
+                return Err(HomieError::NotConnected);
+            }
             guard.chat.record_pending(idempotency_key.clone(), ui_parts);
-            let cleared = guard.clear_bubbles().then(|| guard.avatar_intent());
-            (guard.chat.snapshot(), cleared)
+            guard.clear_bubbles();
+            // Arm optimistic thinking state atomically BEFORE sending so a fast server reply
+            // or `StreamFrame::End` can never race ahead and get overwritten back to Thinking.
+            guard.chat.begin_pending_turn();
+            (guard.chat.snapshot(), guard.avatar_intent())
         };
-        self.shared.emit(HomieEvent::ChatChanged(optimistic_snap));
-        if let Some(avatar_snap) = cleared_avatar {
-            self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
-        }
+        self.shared
+            .emit(HomieEvent::ChatChanged(optimistic_snap.clone()));
+        self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
 
         let priority = if input.urgent {
             Priority::Urgent
@@ -780,26 +787,26 @@ impl HomieRuntime {
             meta: Map::new(),
         };
         if session.data_tx.send(frame).await.is_err() {
-            let rolled_back = {
+            let maybe_rolled_back = {
                 let mut guard = self.shared.write_state();
-                guard.chat.rollback_pending(&idempotency_key);
-                guard.chat.snapshot()
+                if self.shared.is_current_session(session.generation) {
+                    guard.chat.rollback_pending(&idempotency_key);
+                    if guard.chat.stream.turn_id.is_none() {
+                        guard.chat.clear_stream();
+                    }
+                    Some((guard.chat.snapshot(), guard.avatar_intent()))
+                } else {
+                    None
+                }
             };
-            self.shared.emit(HomieEvent::ChatChanged(rolled_back));
+            if let Some((rolled_back, rolled_avatar)) = maybe_rolled_back {
+                self.shared.emit(HomieEvent::ChatChanged(rolled_back));
+                self.shared.emit(HomieEvent::AvatarChanged(rolled_avatar));
+            }
             return Err(HomieError::NotConnected);
         }
 
-        let (chat_snap, avatar_snap) = {
-            let mut guard = self.shared.write_state();
-            if guard.connection == ConnectionState::Connected {
-                guard.chat.begin_pending_turn();
-            }
-            (guard.chat.snapshot(), guard.avatar_intent())
-        };
-        self.shared.emit(HomieEvent::ChatChanged(chat_snap.clone()));
-        self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
-
-        Ok(chat_snap)
+        Ok(optimistic_snap)
     }
 
     async fn upload_attachments(
@@ -832,7 +839,11 @@ impl HomieRuntime {
                 Ok(ticket) => {
                     let full =
                         resolve_presigned_url(&session.client.active_endpoint(), &ticket.url_path);
-                    self.shared.write_state().chat.record_presigned_url(
+                    let mut guard = self.shared.write_state();
+                    if !self.shared.is_current_session(session.generation) {
+                        return Err(HomieError::NotConnected);
+                    }
+                    guard.chat.record_presigned_url(
                         receipt.id.as_str(),
                         &full,
                         ticket.expires_at_ms,
@@ -863,6 +874,9 @@ impl HomieRuntime {
         let _ = session.client.timeline().cancel(None).await?;
         let (chat_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation) {
+                return Err(HomieError::NotConnected);
+            }
             guard.chat.clear_stream();
             self.shared.record_cue(&mut guard, AvatarCueKind::Cancelled);
             (guard.chat.snapshot(), guard.avatar_intent())
@@ -893,6 +907,9 @@ impl HomieRuntime {
 
         let (chat_snap, uncached) = {
             let mut guard = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation) {
+                return Err(HomieError::NotConnected);
+            }
             let uncached = guard.chat.ingest_events(&page.events, Some(page.has_more));
             (guard.chat.snapshot(), uncached)
         };

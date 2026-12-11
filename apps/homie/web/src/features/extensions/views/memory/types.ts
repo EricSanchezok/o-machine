@@ -274,6 +274,47 @@ export const BANK_PERMISSION_LABELS: Record<BankPermission, string> = {
   read_write: '读写',
 };
 
+const ENTITY_KIND_LABELS: Record<string, string> = {
+  person: '人物',
+  project: '项目',
+  organization: '组织',
+  org: '组织',
+  tool: '工具',
+  software: '工具',
+  service: '服务',
+  place: '地点',
+  location: '地点',
+  concept: '概念',
+  device: '设备',
+  host: '设备',
+  node: '设备',
+  topic: '主题',
+};
+
+export function formatEntityKind(kind: string): string {
+  const normalized = kind.trim().toLowerCase();
+  return ENTITY_KIND_LABELS[normalized] ?? kind;
+}
+
+export function formatMemoryActor(actor: string, botNames?: ReadonlyMap<string, string>): string {
+  const trimmed = actor.trim();
+  if (!trimmed) return '—';
+  if (trimmed === 'foreground') return '主脑';
+  if (trimmed === 'operator') return '手动';
+  if (trimmed === 'system') return '系统';
+  if (trimmed.startsWith('bot:')) {
+    const id = trimmed.slice(4);
+    return botNames?.get(id) ?? `分身 (${id})`;
+  }
+  if (trimmed.startsWith('bot_')) {
+    return botNames?.get(trimmed) ?? trimmed;
+  }
+  if (trimmed.startsWith('ext:')) {
+    return `扩展 (${trimmed.slice(4)})`;
+  }
+  return trimmed;
+}
+
 export function formatMentalModelTitle(slug: string): string {
   if (slug === 'self_private') return '个人画像';
   if (slug === 'self_prefs') return '偏好摘要';

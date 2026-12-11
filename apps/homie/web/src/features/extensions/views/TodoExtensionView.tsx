@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
+import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { CheckCircleIcon, TodoIcon } from '@/design/icons';
 import { Badge, EmptyState, SectionGroup } from '@/design/primitives';
@@ -9,12 +10,13 @@ import {
   MetricStrip,
 } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/registry';
+import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 
 interface TodoItemRow {
-  id?: string;
-  content?: string;
+  id?: number;
+  title?: string;
   status?: string;
+  note?: string;
 }
 
 interface BotTodoListRow {
@@ -24,19 +26,67 @@ interface BotTodoListRow {
   items?: TodoItemRow[];
 }
 
+function listStateMeta(state: string | undefined): {
+  label: string;
+  tone: 'ok' | 'warn' | 'neutral';
+} {
+  switch (state) {
+    case 'active':
+      return { label: '进行中', tone: 'ok' };
+    case 'paused':
+      return { label: '已暂停', tone: 'warn' };
+    case 'completed':
+      return { label: '已完成', tone: 'neutral' };
+    default:
+      return { label: state || '进行中', tone: 'neutral' };
+  }
+}
+
+function itemStatusMeta(status: string | undefined): {
+  label: string;
+  tone: 'ok' | 'accent' | 'err' | 'neutral';
+} {
+  switch (status) {
+    case 'done':
+      return { label: '已完成', tone: 'ok' };
+    case 'in_progress':
+      return { label: '进行中', tone: 'accent' };
+    case 'blocked':
+      return { label: '阻塞', tone: 'err' };
+    case 'skipped':
+      return { label: '已跳过', tone: 'neutral' };
+    case 'pending':
+      return { label: '待开始', tone: 'neutral' };
+    default:
+      return { label: status || '待开始', tone: 'neutral' };
+  }
+}
+
 /**
  * First-party L1 view for O-Machine's `todo@1.0` contract:
  * renders active Bot task checklists cleanly via `todo.list` with managed schema configuration.
  */
 export default function TodoExtensionView({ extension, services }: ExtensionViewProps) {
+  const bots = useHomieStore((s) => s.bots.bots);
   const [lists, setLists] = useState<BotTodoListRow[]>([]);
   const [loading, setLoading] = useState(false);
 
   const primaryNamespace = services[0]?.namespace ?? null;
+  const reqIdRef = useRef(0);
+
+  const botNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const bot of bots) {
+      map.set(bot.id, bot.name || bot.id);
+    }
+    return map;
+  }, [bots]);
 
   const loadTodos = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (!primaryNamespace) {
       setLists([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -46,16 +96,24 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
         'list',
         { include_items: true, limit: 30 },
       );
+      if (reqId !== reqIdRef.current) return;
       setLists(parsed.lists ?? []);
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === reqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [primaryNamespace]);
 
   useEffect(() => {
     void loadTodos();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadTodos]);
 
   useExtensionSignalRefresh('todo.', () => {
@@ -64,7 +122,7 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
 
   const totalItems = lists.reduce((sum, entry) => sum + (entry.items?.length ?? 0), 0);
   const completedItems = lists.reduce(
-    (sum, entry) => sum + (entry.items?.filter((item) => item.status === 'completed').length ?? 0),
+    (sum, entry) => sum + (entry.items?.filter((item) => item.status === 'done').length ?? 0),
     0,
   );
 
@@ -96,17 +154,17 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
         <div className="space-y-4">
           {lists.map((entry, idx) => {
             const items = entry.items ?? [];
-            const doneCount = items.filter((i) => i.status === 'completed').length;
+            const doneCount = items.filter((i) => i.status === 'done').length;
+            const stateBadge = listStateMeta(entry.state);
+            const title = entry.bot_id ? (botNameById.get(entry.bot_id) ?? entry.bot_id) : '分身';
             return (
               <SectionGroup
                 key={entry.bot_id ?? `list-${idx}`}
-                title={entry.bot_id ?? 'Bot'}
+                title={title}
                 description={entry.goal || undefined}
                 action={
                   <div className="flex items-center gap-1.5">
-                    <Badge tone={entry.state === 'active' ? 'ok' : 'neutral'}>
-                      {entry.state ?? 'active'}
-                    </Badge>
+                    <Badge tone={stateBadge.tone}>{stateBadge.label}</Badge>
                     <span className="font-mono text-2xs text-muted tabular-nums">
                       {doneCount}/{items.length}
                     </span>
@@ -117,7 +175,8 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
                   <p className="px-4 py-3 text-xs text-muted">暂无条目</p>
                 ) : (
                   items.map((item, itemIdx) => {
-                    const done = item.status === 'completed';
+                    const done = item.status === 'done';
+                    const badge = itemStatusMeta(item.status);
                     return (
                       <div
                         key={item.id ?? `item-${itemIdx}`}
@@ -130,18 +189,21 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
                               done ? 'text-ok' : 'text-muted opacity-50',
                             )}
                           />
-                          <span
-                            className={cn(
-                              'truncate',
-                              done ? 'text-muted line-through' : 'text-primary',
-                            )}
-                          >
-                            {item.content ?? '未命名事项'}
-                          </span>
+                          <div className="min-w-0">
+                            <p
+                              className={cn(
+                                'truncate',
+                                done ? 'text-muted line-through' : 'text-primary',
+                              )}
+                            >
+                              {item.title || '未命名事项'}
+                            </p>
+                            {item.note ? (
+                              <p className="mt-0.5 truncate text-2xs text-muted">{item.note}</p>
+                            ) : null}
+                          </div>
                         </div>
-                        <Badge tone={done ? 'ok' : item.status === 'blocked' ? 'err' : 'neutral'}>
-                          {item.status ?? 'pending'}
-                        </Badge>
+                        <Badge tone={badge.tone}>{badge.label}</Badge>
                       </div>
                     );
                   })

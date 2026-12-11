@@ -16,13 +16,13 @@ use crate::commands::map_err;
 /// Returns the current [`MachineSnapshot`].
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_machine_snapshot(state: State<'_, HomieAppState>) -> MachineSnapshot {
+pub(crate) fn homie_machine_snapshot(state: State<'_, HomieAppState>) -> MachineSnapshot {
     state.runtime().machine_snapshot()
 }
 
 /// Pairs Homie with an O-Machine server via an `om://p/...` pairing URI.
 #[tauri::command]
-pub async fn homie_machine_pair(
+pub(crate) async fn homie_machine_pair(
     state: State<'_, HomieAppState>,
     input: PairMachineInput,
 ) -> Result<MachineSnapshot, HomieErrorPayload> {
@@ -35,7 +35,7 @@ pub async fn homie_machine_pair(
 
 /// Connects directly to an O-Machine server via endpoint URL and bearer token.
 #[tauri::command]
-pub async fn homie_machine_connect_direct(
+pub(crate) async fn homie_machine_connect_direct(
     state: State<'_, HomieAppState>,
     input: DirectConnectInput,
 ) -> Result<MachineSnapshot, HomieErrorPayload> {
@@ -48,7 +48,7 @@ pub async fn homie_machine_connect_direct(
 
 /// Switches the active paired O-Machine server profile.
 #[tauri::command]
-pub async fn homie_machine_select(
+pub(crate) async fn homie_machine_select(
     state: State<'_, HomieAppState>,
     name: String,
 ) -> Result<MachineSnapshot, HomieErrorPayload> {
@@ -62,7 +62,7 @@ pub async fn homie_machine_select(
 /// Updates or clears the local display nickname for a paired O-Machine server profile.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_machine_rename(
+pub(crate) fn homie_machine_rename(
     state: State<'_, HomieAppState>,
     input: RenameMachineInput,
 ) -> Result<MachineSnapshot, HomieErrorPayload> {
@@ -74,7 +74,7 @@ pub fn homie_machine_rename(
 
 /// Removes a paired O-Machine server profile and its local `0600` token files.
 #[tauri::command]
-pub async fn homie_machine_remove(
+pub(crate) async fn homie_machine_remove(
     state: State<'_, HomieAppState>,
     name: String,
 ) -> Result<MachineSnapshot, HomieErrorPayload> {
@@ -88,7 +88,7 @@ pub async fn homie_machine_remove(
 /// Forces a clean reconnection to the active paired O-Machine server.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn homie_machine_reconnect(
+pub(crate) fn homie_machine_reconnect(
     state: State<'_, HomieAppState>,
 ) -> Result<MachineSnapshot, HomieErrorPayload> {
     state

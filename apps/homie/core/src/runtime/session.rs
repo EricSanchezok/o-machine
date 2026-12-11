@@ -105,53 +105,56 @@ pub(crate) fn homie_signal_filter() -> SignalFilter {
     .with_custom_patterns(["*"])
 }
 
-/// Spawns resilient Data Plane and Signal Bus tasks for `loaded`, returning the active session
-/// handle bound to a fresh monotonic generation and [`CancelToken`].
-pub(crate) fn spawn_session(
+/// Constructs an [`ActiveSession`] and its outbound Data Plane channel without spawning background
+/// tasks yet, allowing [`crate::runtime::HomieRuntime::launch_session`] to publish initial state
+/// before any network event can race in.
+pub(crate) fn prepare_session(
     shared: &Arc<SharedRuntime>,
     loaded: &LoadedMachine,
     generation: u64,
-    initial_since_id: u64,
-) -> Result<ActiveSession> {
+) -> Result<(ActiveSession, mpsc::Receiver<DataClientFrame>)> {
     let client = build_client_for_machine(shared, loaded)?;
     let cancel = CancelToken::new();
     let (data_tx, data_rx) = mpsc::channel::<DataClientFrame>(128);
 
-    let data_shared = Arc::clone(shared);
-    let data_client = client.clone();
-    let data_cancel = cancel.clone();
-    let data_source_id = loaded.profile.source_id.as_str().to_owned();
+    Ok((
+        ActiveSession {
+            generation,
+            machine_name: loaded.name.clone(),
+            source_id: loaded.profile.source_id.as_str().to_owned(),
+            allow_insecure_http: loaded.profile.allow_insecure_http,
+            client,
+            data_tx,
+            cancel,
+        },
+        data_rx,
+    ))
+}
+
+/// Spawns resilient Data Plane and Signal Bus tasks for an already-installed [`ActiveSession`].
+pub(crate) fn start_session_tasks(
+    shared: &Arc<SharedRuntime>,
+    session: &ActiveSession,
+    initial_since_id: u64,
+    data_rx: mpsc::Receiver<DataClientFrame>,
+) {
     tokio::spawn(run_data_loop(
-        data_shared,
-        data_client,
-        data_source_id,
-        generation,
+        Arc::clone(shared),
+        session.client.clone(),
+        session.source_id.clone(),
+        session.generation,
         initial_since_id,
         data_rx,
-        data_cancel,
+        session.cancel.clone(),
     ));
 
-    let sig_shared = Arc::clone(shared);
-    let sig_client = client.clone();
-    let sig_cancel = cancel.clone();
-    let sig_source_id = loaded.profile.source_id.as_str().to_owned();
     tokio::spawn(run_signal_loop(
-        sig_shared,
-        sig_client,
-        sig_source_id,
-        generation,
-        sig_cancel,
+        Arc::clone(shared),
+        session.client.clone(),
+        session.source_id.clone(),
+        session.generation,
+        session.cancel.clone(),
     ));
-
-    Ok(ActiveSession {
-        generation,
-        machine_name: loaded.name.clone(),
-        source_id: loaded.profile.source_id.as_str().to_owned(),
-        allow_insecure_http: loaded.profile.allow_insecure_http,
-        client,
-        data_tx,
-        cancel,
-    })
 }
 
 async fn run_data_loop(
@@ -749,8 +752,7 @@ pub(crate) async fn refresh_bots_roster(
     Ok(())
 }
 
-/// Refreshes `ext.list`, `control.list(Extensions)`, and `signal.list` concurrently and broadcasts
-/// an updated [`crate::contract::ExtensionsSnapshot`].
+/// Refreshes remote Oracle defaults, providers, and failover routes on runtime-change signals.
 async fn refresh_oracle_snapshot(
     shared: &Arc<SharedRuntime>,
     client: &OMachineClient,
@@ -768,6 +770,8 @@ async fn refresh_oracle_snapshot(
     }
 }
 
+/// Refreshes `ext.list`, `control.list(Extensions)`, and `signal.list` concurrently and broadcasts
+/// an updated [`crate::contract::ExtensionsSnapshot`].
 pub(crate) async fn refresh_extensions_catalog(
     shared: &Arc<SharedRuntime>,
     client: &OMachineClient,
@@ -831,9 +835,15 @@ pub(crate) fn spawn_blob_hydration(
                         .await
                     {
                         Ok(receipt) => {
+                            if !shared.is_current_session(generation) {
+                                return;
+                            }
                             let full_url =
                                 resolve_presigned_url(&client.active_endpoint(), &receipt.url_path);
                             let mut guard = shared.write_state();
+                            if !shared.is_current_session(generation) {
+                                return;
+                            }
                             guard.chat.record_presigned_url(
                                 blob_id.as_str(),
                                 &full_url,

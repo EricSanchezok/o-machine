@@ -108,11 +108,16 @@ export function RouteEditorDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={editing ? `编辑 · ${editing.alias}` : '新增容灾路由'}
+      title={editing ? `编辑 · ${editing.alias}` : '添加容灾路由'}
       footer={
-        <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
-          {saving ? '保存中…' : '保存'}
-        </Button>
+        <>
+          <Button variant="ghost" size="sm" disabled={saving} onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
+            {saving ? '保存中…' : '保存'}
+          </Button>
+        </>
       }
     >
       <div className="space-y-4">
@@ -147,7 +152,7 @@ export function RouteEditorDialog({
                     value={target.provider}
                     onValueChange={(val) => updateTarget(target.rowId, { provider: val })}
                     options={providerOptions}
-                    ariaLabel="选择供应商"
+                    label="选择供应商"
                     className="w-32 min-w-[112px] shrink-0"
                   />
                 ) : (

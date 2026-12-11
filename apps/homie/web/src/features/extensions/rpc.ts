@@ -24,11 +24,11 @@ export async function callExtensionJson<TRes, TReq = Record<string, unknown>>(
 
 /**
  * Silently triggers a debounced refresh callback whenever a new live `Signal::Custom` matching
- * `signalPrefix` (e.g. `"memory."` or `"todo."`) arrives on `WS /v1/signal`.
+ * `signalPrefixes` (e.g. `"memory."` or `["workspace.", "ws-homie-..."]`) arrives on `WS /v1/signal`.
  * Skips signals that were already buffered prior to mount so initial loads never double-fire.
  */
 export function useExtensionSignalRefresh(
-  signalPrefix: string,
+  signalPrefixes: string | readonly string[],
   onSignal: () => void,
   debounceMs = 250,
 ): void {
@@ -40,6 +40,11 @@ export function useExtensionSignalRefresh(
   const onSignalRef = useRef(onSignal);
   onSignalRef.current = onSignal;
 
+  const prefixesRef = useRef<readonly string[]>(
+    Array.isArray(signalPrefixes) ? signalPrefixes : [signalPrefixes],
+  );
+  prefixesRef.current = Array.isArray(signalPrefixes) ? signalPrefixes : [signalPrefixes];
+
   const lastSeenIdRef = useRef<string | null>(latestSignal?.id ?? null);
 
   useEffect(() => {
@@ -47,12 +52,15 @@ export function useExtensionSignalRefresh(
       return;
     }
     lastSeenIdRef.current = latestSignal.id;
-    if (!latestSignal.name.startsWith(signalPrefix)) {
+    const matched = prefixesRef.current.some(
+      (prefix) => prefix.length > 0 && latestSignal.name.startsWith(prefix),
+    );
+    if (!matched) {
       return;
     }
     const timer = window.setTimeout(() => {
       onSignalRef.current();
     }, debounceMs);
     return () => window.clearTimeout(timer);
-  }, [debounceMs, latestSignal, signalPrefix]);
+  }, [debounceMs, latestSignal]);
 }

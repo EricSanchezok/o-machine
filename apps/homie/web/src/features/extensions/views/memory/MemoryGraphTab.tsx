@@ -13,14 +13,12 @@ import { cn } from '@/design/cn';
 import {
   CloseIcon,
   EntityTagIcon,
-  ExpandDetailIcon,
   GraphNetworkIcon,
   MinusIcon,
   PlusIcon,
   SearchIcon,
 } from '@/design/icons';
 import {
-  Badge,
   EmptyState,
   IconButton,
   Input,
@@ -47,6 +45,8 @@ import {
   screenToWorld,
   zoomCameraAt,
 } from '@/features/extensions/views/memory/graphCanvas';
+import { MemoryEntitiesSubTab } from '@/features/extensions/views/memory/MemoryEntitiesSubTab';
+import { MemoryGraphFocusCard } from '@/features/extensions/views/memory/MemoryGraphFocusCard';
 import {
   ALL_EDGE_KINDS,
   type BankSummary,
@@ -88,6 +88,17 @@ type DragGesture =
       moved: boolean;
     };
 
+function computeTopologySignature(
+  snapshot: MemoryGraphResponse,
+  activeEdgeKinds: ReadonlySet<EdgeKind>,
+  includeEntities: boolean,
+): string {
+  const nodeIds = snapshot.nodes.map((n) => n.id).join(',');
+  const entityIds = includeEntities ? snapshot.entities.map((e) => e.id).join(',') : '';
+  const edgeKinds = Array.from(activeEdgeKinds).sort().join(',');
+  return `${nodeIds}|${entityIds}|${edgeKinds}|${snapshot.edges.length}|${snapshot.memory_entities.length}`;
+}
+
 /**
  * L1.5 Associative Memory Graph (`memory.graph`) & Canonical Entity Directory
  * (`memory.entity.list`).
@@ -124,6 +135,7 @@ export function MemoryGraphTab({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const simRef = useRef<GraphSimulation | null>(null);
+  const lastTopologySigRef = useRef<string | null>(null);
   const cameraRef = useRef<GraphCamera>({ x: 0, y: 0, scale: 1 });
   const targetCameraRef = useRef<GraphCamera | null>(null);
   const sizeRef = useRef<{ width: number; height: number; dpr: number }>({
@@ -142,10 +154,19 @@ export function MemoryGraphTab({
   const lastTapRef = useRef<{ nodeId: string; at: number } | null>(null);
   const zoomPercentRef = useRef(100);
 
+  const graphReqIdRef = useRef(0);
+  const entityReqIdRef = useRef(0);
+
   // Entity directory state
   const [entities, setEntities] = useState<EntitySummary[]>([]);
   const [entityQuery, setEntityQuery] = useState('');
+  const [debouncedEntityQuery, setDebouncedEntityQuery] = useState('');
   const [entityLoading, setEntityLoading] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedEntityQuery(entityQuery.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [entityQuery]);
 
   const syncZoomBadge = useCallback((scale: number) => {
     const pct = Math.round(scale * 100);
@@ -185,7 +206,6 @@ export function MemoryGraphTab({
       const sim = simRef.current;
       let needsAnother = false;
 
-      // 1. Live elastic drag physics OR smooth post-drag settling
       if (sim) {
         const drag = dragRef.current;
         if (drag?.mode === 'node' && drag.moved) {
@@ -202,7 +222,6 @@ export function MemoryGraphTab({
         }
       }
 
-      // 2. Smooth eased camera transitions (Fit-to-View & neighbor fly-to)
       const target = targetCameraRef.current;
       if (target) {
         const cur = cameraRef.current;
@@ -308,8 +327,10 @@ export function MemoryGraphTab({
   }, [hasGraph, scheduleFrame, subMode, syncZoomBadge]);
 
   const loadGraph = useCallback(async () => {
+    const reqId = ++graphReqIdRef.current;
     if (!namespace) {
       setSnapshot(null);
+      setGraphLoading(false);
       return;
     }
     setGraphLoading(true);
@@ -318,51 +339,69 @@ export function MemoryGraphTab({
         bank: selectedBank === '__all__' ? undefined : selectedBank,
         max_nodes: 120,
       });
+      if (reqId !== graphReqIdRef.current) return;
       setSnapshot(res);
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === graphReqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setGraphLoading(false);
+      if (reqId === graphReqIdRef.current) {
+        setGraphLoading(false);
+      }
     }
   }, [namespace, selectedBank]);
 
   const loadEntities = useCallback(async () => {
+    const reqId = ++entityReqIdRef.current;
     if (!namespace) {
       setEntities([]);
+      setEntityLoading(false);
       return;
     }
     setEntityLoading(true);
     try {
       const res = await callExtensionJson<MemoryEntityListResponse>(namespace, 'entity.list', {
         bank: selectedBank === '__all__' ? undefined : selectedBank,
-        query: entityQuery.trim() || undefined,
+        query: debouncedEntityQuery || undefined,
         active_only: true,
         limit: 100,
       });
+      if (reqId !== entityReqIdRef.current) return;
       setEntities(res.entities);
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === entityReqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setEntityLoading(false);
+      if (reqId === entityReqIdRef.current) {
+        setEntityLoading(false);
+      }
     }
-  }, [entityQuery, namespace, selectedBank]);
+  }, [debouncedEntityQuery, namespace, selectedBank]);
 
   useEffect(() => {
     void refreshTick;
     if (subMode === 'graph') {
       void loadGraph();
-    } else {
-      void loadEntities();
+      return () => {
+        graphReqIdRef.current += 1;
+      };
     }
+    void loadEntities();
+    return () => {
+      entityReqIdRef.current += 1;
+    };
   }, [loadEntities, loadGraph, refreshTick, subMode]);
 
-  // Rebuild open-world constellation and Fit-to-View whenever graph data or filters change.
+  // Rebuild open-world constellation only when topology/filters actually change so background
+  // refresh signals preserve user camera zoom/pan and active node focus.
   useEffect(() => {
-    relaxTicksRef.current = 0;
-    targetCameraRef.current = null;
-    dragRef.current = null;
-
     if (!snapshot || snapshot.nodes.length === 0) {
+      lastTopologySigRef.current = null;
+      relaxTicksRef.current = 0;
+      targetCameraRef.current = null;
+      dragRef.current = null;
       simRef.current = null;
       selectedIdRef.current = null;
       hoveredIdRef.current = null;
@@ -372,14 +411,40 @@ export function MemoryGraphTab({
       return;
     }
 
+    const nextSig = computeTopologySignature(snapshot, activeEdgeKinds, includeEntities);
+    if (nextSig === lastTopologySigRef.current && simRef.current) {
+      // Refresh node payloads in-place without disturbing positions, camera, or selection.
+      const memById = new Map(snapshot.nodes.map((m) => [m.id, m]));
+      const entById = new Map(snapshot.entities.map((e) => [`entity:${e.id}`, e]));
+      for (const node of simRef.current.nodes) {
+        if (node.nodeKind === 'memory') {
+          const fresh = memById.get(node.id);
+          if (fresh) node.memory = fresh;
+        } else {
+          const fresh = entById.get(node.id);
+          if (fresh) node.entity = fresh;
+        }
+      }
+      scheduleFrame();
+      return;
+    }
+
+    lastTopologySigRef.current = nextSig;
+    relaxTicksRef.current = 0;
+    targetCameraRef.current = null;
+    dragRef.current = null;
+
     const sim = buildGraphSimulation(snapshot, {
       activeEdgeKinds,
       includeEntities,
     });
     simRef.current = sim;
-    selectedIdRef.current = null;
+
+    const prevSelected = selectedIdRef.current;
+    const keepSelected = prevSelected && sim.nodeMap.has(prevSelected) ? prevSelected : null;
+    selectedIdRef.current = keepSelected;
     hoveredIdRef.current = null;
-    setSelectedId(null);
+    setSelectedId(keepSelected);
     setHoveredId(null);
 
     const { width, height } = sizeRef.current;
@@ -390,7 +455,6 @@ export function MemoryGraphTab({
     scheduleFrame();
   }, [activeEdgeKinds, includeEntities, scheduleFrame, snapshot, syncZoomBadge]);
 
-  // Recompute locate matches whenever search query or simulation changes.
   const searchMatchList = useMemo(() => {
     void simRevision;
     const sim = simRef.current;
@@ -414,19 +478,23 @@ export function MemoryGraphTab({
     scheduleFrame();
   }, [hoveredId, scheduleFrame]);
 
-  // Escape unlocks selection or clears locate query cleanly.
+  // Capture-phase Escape unlocks selection or clears locate query before PanelSurface's hide handler.
   useEffect(() => {
     if (subMode !== 'graph') return;
     function onKeyDown(ev: KeyboardEvent) {
       if (ev.key !== 'Escape') return;
       if (selectedIdRef.current) {
+        ev.preventDefault();
+        ev.stopPropagation();
         setSelectedId(null);
       } else if (locateQuery) {
+        ev.preventDefault();
+        ev.stopPropagation();
         setLocateQuery('');
       }
     }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [locateQuery, subMode]);
 
   // Native non-passive wheel listener: locks page scroll & executes smooth cursor-anchored zoom.
@@ -622,7 +690,6 @@ export function MemoryGraphTab({
             setSelectedId((prev) => (prev === node.id ? null : node.id));
           }
         } else {
-          // Gentle post-drag settle without snapping back to an artificial box.
           relaxTicksRef.current = 26;
           scheduleFrame();
         }
@@ -704,7 +771,6 @@ export function MemoryGraphTab({
 
   return (
     <div className="space-y-3">
-      {/* Top Sub-Mode, Locate Search & Bank Filter Row */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <SegmentedTabs
           value={subMode}
@@ -783,6 +849,7 @@ export function MemoryGraphTab({
             <Select
               value={selectedBank}
               onValueChange={onSelectBank}
+              label="记忆库"
               className="w-36 min-w-0"
               options={[
                 { value: '__all__', label: '全部记忆库' },
@@ -795,7 +862,6 @@ export function MemoryGraphTab({
 
       {subMode === 'graph' ? (
         <div className="space-y-2.5">
-          {/* Edge Family Filters with Semantic Color Dots */}
           <div className="flex flex-wrap items-center gap-1.5">
             {ALL_EDGE_KINDS.map((kind) => {
               const active = activeEdgeKinds.has(kind);
@@ -849,7 +915,6 @@ export function MemoryGraphTab({
               ref={containerRef}
               className="homie-row-luminous relative h-[clamp(420px,calc(100vh-236px),680px)] overflow-hidden rounded-lg"
             >
-              {/* High-DPI Interactive Canvas 2D Constellation */}
               <canvas
                 ref={canvasRef}
                 role="img"
@@ -863,159 +928,16 @@ export function MemoryGraphTab({
                 className="block h-full w-full cursor-grab touch-none select-none"
               />
 
-              {/* Top-Left Interactive Selection Focus Card (stays in-graph!) */}
-              {selectedNode ? (
-                <div className="homie-tactile absolute top-3 left-3 z-20 w-[312px] max-w-[calc(100%-24px)] rounded-md p-3 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className={cn(
-                          'h-2 w-2 shrink-0',
-                          selectedNode.nodeKind === 'entity'
-                            ? 'rotate-45 rounded-xs bg-chart-3'
-                            : cn(
-                                'rounded-pill',
-                                MEMORY_KIND_META[selectedNode.memoryKind ?? 'world'].dotClass,
-                              ),
-                        )}
-                      />
-                      <span className="truncate font-medium text-primary">
-                        {selectedNode.nodeKind === 'entity'
-                          ? selectedNode.entity?.canonical_name
-                          : MEMORY_KIND_META[selectedNode.memoryKind ?? 'world'].label}
-                      </span>
-                      <span className="shrink-0 font-mono text-2xs text-muted">
-                        {selectedNode.sublabel}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="解除聚焦"
-                      onClick={() => setSelectedId(null)}
-                      className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
-                    >
-                      <CloseIcon className="h-3 w-3" />
-                    </button>
-                  </div>
+              <MemoryGraphFocusCard
+                selectedNode={selectedNode}
+                hoveredNode={hoveredNode}
+                selectedNeighbors={selectedNeighbors}
+                onClearSelection={() => setSelectedId(null)}
+                onFocusNode={(nodeId) => selectAndFocusNode(nodeId, true)}
+                onInspectMemory={onInspectMemory}
+                onSearchEntity={onSearchEntity}
+              />
 
-                  {selectedNode.memory ? (
-                    <p className="mt-1.5 line-clamp-4 text-xs leading-relaxed text-secondary select-text">
-                      {selectedNode.memory.content}
-                    </p>
-                  ) : selectedNode.entity ? (
-                    <div className="mt-1 space-y-1 text-2xs text-secondary">
-                      <p className="text-muted tabular-nums">
-                        提及 {selectedNode.entity.mention_count} 次 · 关联{' '}
-                        {selectedNeighbors.length} 条记忆
-                      </p>
-                      {selectedNode.entity.aliases.length > 0 ? (
-                        <p className="truncate text-muted">
-                          别名：{selectedNode.entity.aliases.join(' · ')}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  {/* Clickable 1-hop Neighbor Chips for effortless in-graph hopping */}
-                  {selectedNeighbors.length > 0 ? (
-                    <div className="mt-2.5 flex flex-wrap gap-1">
-                      {selectedNeighbors.slice(0, 5).map((nbr) => (
-                        <button
-                          key={nbr.id}
-                          type="button"
-                          onClick={() => selectAndFocusNode(nbr.id, true)}
-                          className="inline-flex max-w-[140px] cursor-pointer items-center gap-1 rounded-pill bg-wash px-2 py-0.5 text-2xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
-                        >
-                          <span
-                            className={cn(
-                              'h-1.5 w-1.5 shrink-0',
-                              nbr.nodeKind === 'entity'
-                                ? 'rotate-45 rounded-xs bg-chart-3'
-                                : cn(
-                                    'rounded-pill',
-                                    MEMORY_KIND_META[nbr.memoryKind ?? 'world'].dotClass,
-                                  ),
-                            )}
-                          />
-                          <span className="truncate">{nbr.label}</span>
-                        </button>
-                      ))}
-                      {selectedNeighbors.length > 5 ? (
-                        <span className="inline-flex items-center px-1 text-2xs text-muted tabular-nums">
-                          +{selectedNeighbors.length - 5}
-                        </span>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  <div className="mt-2.5 flex items-center justify-between border-t border-hairline pt-2">
-                    <span className="text-2xs text-muted tabular-nums">
-                      {selectedNeighbors.length} 个关联节点
-                    </span>
-                    {selectedNode.memory ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (selectedNode.memory) onInspectMemory(selectedNode.memory.id);
-                        }}
-                        className="inline-flex cursor-pointer items-center gap-1 text-2xs font-medium text-accent transition-colors outline-none hover:text-accent-hover"
-                      >
-                        <ExpandDetailIcon className="h-3 w-3" />
-                        <span>查看详情</span>
-                      </button>
-                    ) : selectedNode.entity ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (selectedNode.entity) {
-                            onSearchEntity(selectedNode.entity.canonical_name);
-                          }
-                        }}
-                        className="inline-flex cursor-pointer items-center gap-1 text-2xs font-medium text-accent transition-colors outline-none hover:text-accent-hover"
-                      >
-                        <SearchIcon className="h-3 w-3" />
-                        <span>在记忆库筛选</span>
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-              ) : hoveredNode ? (
-                /* Lightweight passive preview while hovering an unselected node */
-                <div className="homie-tactile pointer-events-none absolute top-3 left-3 z-10 max-w-[300px] rounded-md px-3 py-2 text-xs">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={cn(
-                        'h-2 w-2 shrink-0',
-                        hoveredNode.nodeKind === 'entity'
-                          ? 'rotate-45 rounded-xs bg-chart-3'
-                          : cn(
-                              'rounded-pill',
-                              MEMORY_KIND_META[hoveredNode.memoryKind ?? 'world'].dotClass,
-                            ),
-                      )}
-                    />
-                    <span className="truncate font-medium text-primary">
-                      {hoveredNode.nodeKind === 'entity'
-                        ? hoveredNode.entity?.canonical_name
-                        : MEMORY_KIND_META[hoveredNode.memoryKind ?? 'world'].label}
-                    </span>
-                    <span className="shrink-0 font-mono text-2xs text-muted">
-                      {hoveredNode.sublabel}
-                    </span>
-                  </div>
-                  {hoveredNode.memory ? (
-                    <p className="mt-1 line-clamp-2 text-2xs leading-relaxed text-secondary">
-                      {hoveredNode.memory.content}
-                    </p>
-                  ) : (
-                    <p className="mt-0.5 text-2xs text-muted">
-                      提及 {hoveredNode.entity?.mention_count ?? 0} 次 · 单击锁定关联网络
-                    </p>
-                  )}
-                </div>
-              ) : null}
-
-              {/* Bottom-Left Compact Legend */}
               <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-3 rounded-pill bg-floating/85 px-3 py-1 text-2xs text-secondary backdrop-blur-xs">
                 {(['world', 'experience', 'observation'] as const).map((k) => (
                   <span key={k} className="inline-flex items-center gap-1">
@@ -1031,7 +953,6 @@ export function MemoryGraphTab({
                 ) : null}
               </div>
 
-              {/* Bottom-Right Center-Anchored Zoom Controls + Fit-to-View */}
               <div className="homie-tactile absolute right-3 bottom-3 flex items-center gap-0.5 rounded-pill p-0.5">
                 <IconButton
                   label="缩小"
@@ -1062,48 +983,13 @@ export function MemoryGraphTab({
             </div>
           )}
         </div>
-      ) : entityLoading && entities.length === 0 ? (
-        <div className="space-y-2">
-          <Skeleton className="h-14 rounded-lg" />
-          <Skeleton className="h-14 rounded-lg" />
-          <Skeleton className="h-14 rounded-lg" />
-        </div>
-      ) : entities.length === 0 ? (
-        <div className="homie-row-luminous rounded-lg">
-          <EmptyState
-            icon={<EntityTagIcon className="h-7 w-7" />}
-            label={entityQuery.trim() ? '没有匹配的实体' : '暂无已提取的规范化实体'}
-            className="py-14"
-          />
-        </div>
       ) : (
-        <div className="homie-row-luminous divide-y divide-hairline overflow-hidden rounded-lg">
-          {entities.map((ent) => (
-            <button
-              key={ent.id}
-              type="button"
-              onClick={() => onSearchEntity(ent.canonical_name)}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors outline-none hover:bg-wash"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="truncate text-sm font-medium text-primary">
-                    {ent.canonical_name}
-                  </span>
-                  <Badge tone="neutral">{ent.kind}</Badge>
-                </div>
-                {ent.aliases.length > 0 ? (
-                  <p className="mt-0.5 truncate text-2xs text-muted">
-                    别名：{ent.aliases.join(' · ')}
-                  </p>
-                ) : null}
-              </div>
-              <span className="shrink-0 font-mono text-2xs text-muted tabular-nums">
-                {ent.mention_count} 次提及
-              </span>
-            </button>
-          ))}
-        </div>
+        <MemoryEntitiesSubTab
+          entities={entities}
+          loading={entityLoading}
+          query={entityQuery}
+          onSearchEntity={onSearchEntity}
+        />
       )}
     </div>
   );

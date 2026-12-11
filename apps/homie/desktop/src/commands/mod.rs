@@ -5,16 +5,16 @@
 //! Symmetrical 10-domain Tauri IPC command wrappers forwarding thinly to
 //! [`o_machine_homie_core::HomieRuntime`].
 
-pub mod avatar;
-pub mod bot;
-pub mod chat;
-pub mod extension;
-pub mod machine;
-pub mod oracle;
-pub mod settings;
-pub mod telemetry;
-pub mod window;
-pub mod workspace;
+pub(crate) mod avatar;
+pub(crate) mod bot;
+pub(crate) mod chat;
+pub(crate) mod extension;
+pub(crate) mod machine;
+pub(crate) mod oracle;
+pub(crate) mod settings;
+pub(crate) mod telemetry;
+pub(crate) mod window;
+pub(crate) mod workspace;
 
 use o_machine_homie_core::error::{HomieError, HomieErrorPayload};
 use tauri::ipc::Invoke;
@@ -24,7 +24,7 @@ pub(crate) fn map_err(err: &HomieError) -> HomieErrorPayload {
 }
 
 /// Builds the complete Tauri IPC command handler matching `core::contract::ALL_IPC_COMMANDS` 1:1.
-pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         // Domain 1: machine
         machine::homie_machine_snapshot,
@@ -56,7 +56,6 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         extension::homie_extension_config_patch,
         extension::homie_extension_config_test,
         extension::homie_extension_control_call,
-        extension::homie_extension_signal_emit,
         extension::homie_extension_oauth_start_loopback,
         extension::homie_extension_oauth_wait_loopback,
         extension::homie_extension_oauth_cancel_loopback,
@@ -75,11 +74,11 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         window::homie_window_open_panel,
         window::homie_window_hide_panel,
         window::homie_window_toggle_panel,
-        window::homie_window_toggle_pet,
         window::homie_window_toggle_pet_dock,
         window::homie_window_pet_overlay_state,
         window::homie_window_set_pet_tray,
         window::homie_window_open_pet_composer,
+        window::homie_window_pick_pet_files,
         window::homie_window_clear_pet_attachments,
         window::homie_window_set_pet_bubble_folded,
         window::homie_window_hide_pet_satellite,

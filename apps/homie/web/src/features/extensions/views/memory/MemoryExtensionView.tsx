@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import {
@@ -11,25 +11,32 @@ import {
   ProfileDocIcon,
   RefreshIcon,
 } from '@/design/icons';
-import { Button, EmptyState, IconButton, SegmentedTabs } from '@/design/primitives';
+import {
+  Button,
+  EmptyState,
+  IconButton,
+  MenuItem,
+  SegmentedTabs,
+  Select,
+  Switch,
+} from '@/design/primitives';
+import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
+import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import { MemoryAclDialog } from '@/features/extensions/views/memory/MemoryAclDialog';
 import { MemoryBrowseTab } from '@/features/extensions/views/memory/MemoryBrowseTab';
-import {
-  MemoryAclDialog,
-  MemoryExportDialog,
-  RememberMemoryDialog,
-} from '@/features/extensions/views/memory/MemoryDialogs';
 import { MemoryGraphTab } from '@/features/extensions/views/memory/MemoryGraphTab';
 import { MemoryInspectSheet } from '@/features/extensions/views/memory/MemoryInspectSheet';
 import { MemoryModelsTab } from '@/features/extensions/views/memory/MemoryModelsTab';
+import { RememberMemoryDialog } from '@/features/extensions/views/memory/RememberMemoryDialog';
 import type {
   BankSummary,
   MemoryBankListResponse,
   MemoryDreamReport,
+  MemoryExportResponse,
   MemoryStatusReport,
 } from '@/features/extensions/views/memory/types';
-import type { ExtensionViewProps } from '@/features/extensions/views/registry';
 
 type MemoryTabId = 'browse' | 'models' | 'graph';
 
@@ -58,11 +65,18 @@ export default function MemoryExtensionView({ extension, services }: ExtensionVi
   const [rememberOpen, setRememberOpen] = useState(false);
   const [aclOpen, setAclOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportBank, setExportBank] = useState('__all__');
+  const [exportIncludeModels, setExportIncludeModels] = useState(true);
+  const [exportIncludeHistorical, setExportIncludeHistorical] = useState(false);
+
+  const reqIdRef = useRef(0);
 
   const loadSummary = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     if (!primaryNamespace) {
       setStatus(null);
       setBanks([]);
+      setRefreshing(false);
       return;
     }
     setRefreshing(true);
@@ -71,17 +85,25 @@ export default function MemoryExtensionView({ extension, services }: ExtensionVi
         callExtensionJson<MemoryStatusReport>(primaryNamespace, 'status'),
         callExtensionJson<MemoryBankListResponse>(primaryNamespace, 'bank.list'),
       ]);
+      if (reqId !== reqIdRef.current) return;
       setStatus(statusRes);
       setBanks(bankRes.banks);
     } catch (err) {
-      toast.error(formatBridgeError(err));
+      if (reqId === reqIdRef.current) {
+        toast.error(formatBridgeError(err));
+      }
     } finally {
-      setRefreshing(false);
+      if (reqId === reqIdRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [primaryNamespace]);
 
   useEffect(() => {
     void loadSummary();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [loadSummary]);
 
   const triggerFullRefresh = useCallback(() => {
@@ -177,40 +199,34 @@ export default function MemoryExtensionView({ extension, services }: ExtensionVi
       onConfigSaved={triggerFullRefresh}
       overflowMenu={(close) => (
         <>
-          <button
-            type="button"
+          <MenuItem
+            icon={<AclShieldIcon className="h-3.5 w-3.5" />}
             onClick={() => {
               close();
               setAclOpen(true);
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary"
           >
-            <AclShieldIcon className="h-3.5 w-3.5" />
-            <span>分身权限</span>
-          </button>
-          <button
-            type="button"
+            分身权限
+          </MenuItem>
+          <MenuItem
+            icon={<ExportIcon className="h-3.5 w-3.5" />}
             onClick={() => {
               close();
               setExportOpen(true);
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary"
           >
-            <ExportIcon className="h-3.5 w-3.5" />
-            <span>导出 Markdown</span>
-          </button>
-          <button
-            type="button"
+            导出 Markdown
+          </MenuItem>
+          <MenuItem
+            icon={<RefreshIcon className="h-3.5 w-3.5" />}
             disabled={refreshing}
             onClick={() => {
               close();
               triggerFullRefresh();
             }}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-secondary outline-none hover:bg-wash-hover hover:text-primary disabled:opacity-50"
           >
-            <RefreshIcon className="h-3.5 w-3.5" />
-            <span>刷新数据</span>
-          </button>
+            刷新数据
+          </MenuItem>
         </>
       )}
     >
@@ -267,11 +283,58 @@ export default function MemoryExtensionView({ extension, services }: ExtensionVi
 
       <MemoryAclDialog open={aclOpen} onOpenChange={setAclOpen} namespace={primaryNamespace} />
 
-      <MemoryExportDialog
+      <ExtensionExportDialog
         open={exportOpen}
         onOpenChange={setExportOpen}
-        namespace={primaryNamespace}
-        banks={banks}
+        title="导出记忆 Markdown"
+        reloadKey={`${primaryNamespace}:${exportBank}:${exportIncludeModels}:${exportIncludeHistorical}`}
+        copyLabel="复制全文"
+        copySuccessMessage="已复制 Markdown"
+        wrapText
+        load={async () => {
+          const res = await callExtensionJson<MemoryExportResponse>(primaryNamespace, 'export', {
+            bank: exportBank === '__all__' ? undefined : exportBank,
+            include_models: exportIncludeModels,
+            include_historical: exportIncludeHistorical,
+          });
+          return {
+            content: res.markdown,
+            description: `${res.models_count} 份画像 · ${res.active_count} 条活跃 · ${res.historical_count} 条历史`,
+          };
+        }}
+        controls={
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="w-44">
+              <Select
+                value={exportBank}
+                onValueChange={setExportBank}
+                label="导出记忆库"
+                options={[
+                  { value: '__all__', label: '全部记忆库' },
+                  ...banks.map((b) => ({ value: b.bank, label: b.bank })),
+                ]}
+              />
+            </div>
+            <div className="flex items-center gap-4 text-xs text-secondary">
+              <div className="flex items-center gap-2">
+                <span>含画像</span>
+                <Switch
+                  label="包含心智画像"
+                  checked={exportIncludeModels}
+                  onCheckedChange={setExportIncludeModels}
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span>含历史</span>
+                <Switch
+                  label="包含历史记录"
+                  checked={exportIncludeHistorical}
+                  onCheckedChange={setExportIncludeHistorical}
+                />
+              </div>
+            </div>
+          </div>
+        }
       />
     </ExtensionPageShell>
   );

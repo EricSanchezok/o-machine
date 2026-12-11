@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
@@ -81,15 +81,20 @@ export function SchedulerJobsTab({
   const [togglingJobId, setTogglingJobId] = useState<string | null>(null);
   const [heartbeatBusy, setHeartbeatBusy] = useState(false);
 
+  const reqIdRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const prevQueryKeyRef = useRef('');
+
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 200);
     return () => window.clearTimeout(timer);
   }, [search]);
 
   const loadJobs = useCallback(
-    async (cursor?: string | null, append = false) => {
+    async (cursor?: string | null, append = false, silent = false) => {
+      const reqId = ++reqIdRef.current;
       if (append) setLoadingMore(true);
-      else setLoading(true);
+      else if (!silent || !hasLoadedRef.current) setLoading(true);
       try {
         const apiStatus: JobStatusFilter = filter === 'ended' ? 'all' : filter;
         const payload: Record<string, unknown> = {
@@ -101,32 +106,41 @@ export function SchedulerJobsTab({
         if (cursor) payload.cursor = cursor;
 
         const res = await callExtensionJson<JobListResponse>(namespace, 'job.list', payload);
+        if (reqId !== reqIdRef.current) return;
         const filtered =
           filter === 'ended'
             ? res.jobs.filter((j) => ENDED_STATUSES.has(j.status))
             : res.jobs.filter((j) => j.managed_by !== HEARTBEAT_MANAGED_BY);
 
-        setJobs((prev) => {
-          const next = append ? [...prev, ...filtered] : filtered;
-          onJobsLoaded?.(next);
-          return next;
-        });
+        hasLoadedRef.current = true;
+        setJobs((prev) => (append ? [...prev, ...filtered] : filtered));
+        onJobsLoaded?.(filtered);
         setHasMore(res.has_more);
         setNextCursor(res.next_cursor ?? null);
       } catch (err) {
-        toast.error(formatBridgeError(err));
+        if (reqId === reqIdRef.current) {
+          toast.error(formatBridgeError(err));
+        }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [debouncedSearch, filter, namespace, onJobsLoaded],
   );
 
   useEffect(() => {
+    const queryKey = `${namespace}:${filter}:${debouncedSearch}`;
+    const isQueryChange = prevQueryKeyRef.current !== queryKey;
+    prevQueryKeyRef.current = queryKey;
     void refreshTick;
-    void loadJobs(null, false);
-  }, [loadJobs, refreshTick]);
+    void loadJobs(null, false, !isQueryChange);
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [debouncedSearch, filter, loadJobs, namespace, refreshTick]);
 
   const circuitOpenJobs = useMemo(
     () => jobs.filter((j) => j.status === 'paused' && j.pause_reason === 'circuit_open'),
@@ -183,7 +197,7 @@ export function SchedulerJobsTab({
           ? [
               {
                 value: status.quiet_hours_window,
-                label: status.quiet_hours_active ? '静默中' : '免打扰',
+                label: status.quiet_hours_active ? '勿扰中' : '勿扰',
                 muted: !status.quiet_hours_active,
               },
             ]

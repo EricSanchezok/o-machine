@@ -18,8 +18,7 @@ use proto::{ExtensionId, Value};
 use crate::contract::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
     ExtensionControlCallOutput, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
-    ExtensionSignalEmitInput, ExtensionSignalEvent, ExtensionToggleInput, ExtensionsSnapshot,
-    SignalDescriptor,
+    ExtensionSignalEvent, ExtensionToggleInput, ExtensionsSnapshot, SignalDescriptor,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -88,23 +87,6 @@ impl ExtensionState {
         }
         self.recent_signals.push_back(event.clone());
         event
-    }
-
-    /// Resolves the live Control Plane namespace providing an `InterfaceContract` family or exact
-    /// contract (e.g. `"memory@1.0"` or `"memory@1"`), decoupled from `--as <id>` mount aliases.
-    pub fn resolve_contract_namespace(&self, contract_prefix: &str) -> Option<&str> {
-        let needle = contract_prefix.trim();
-        if needle.is_empty() {
-            return None;
-        }
-        self.control_services.iter().find_map(|svc| {
-            let iface = svc.interface.as_deref()?;
-            if iface == needle || iface.starts_with(&format!("{needle}.")) {
-                Some(svc.namespace.as_str())
-            } else {
-                None
-            }
-        })
     }
 
     /// Builds an immutable UI-facing [`ExtensionsSnapshot`].
@@ -224,7 +206,7 @@ impl HomieRuntime {
     }
 
     /// Forces a fresh reload of `ext.list`, `control.list(Extensions)`, and `signal.list`.
-    pub async fn refresh_extensions(&self) -> Result<ExtensionsSnapshot> {
+    pub async fn extension_refresh(&self) -> Result<ExtensionsSnapshot> {
         let session = self.active_session()?;
         refresh_extensions_catalog(&self.shared, &session.client, session.generation).await?;
         Ok(self.extension_snapshot())
@@ -387,28 +369,6 @@ impl HomieRuntime {
             HomieError::InvalidArgument(format!("encode control output failed: {err}"))
         })?;
         Ok(ExtensionControlCallOutput { op, payload_json })
-    }
-
-    /// Emits a custom signal onto the unified Signal Bus (`signal.emit`) and returns the receipt JSON.
-    pub async fn extension_signal_emit(&self, input: &ExtensionSignalEmitInput) -> Result<String> {
-        let session = self.active_session()?;
-        let name = input.name.trim();
-        if name.is_empty() {
-            return Err(HomieError::InvalidArgument(
-                "signal name must not be empty".to_owned(),
-            ));
-        }
-        let payload: Value = if input.payload_json.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(&input.payload_json).map_err(|err| {
-                HomieError::InvalidArgument(format!("invalid payload_json: {err}"))
-            })?
-        };
-        let receipt = session.client.signals().emit_simple(name, payload).await?;
-        serde_json::to_string(&receipt).map_err(|err| {
-            HomieError::InvalidArgument(format!("encode signal emit receipt failed: {err}"))
-        })
     }
 }
 

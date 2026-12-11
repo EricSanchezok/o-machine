@@ -1,21 +1,26 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
+import { fileBasename } from '@/design/format';
 import { ArrowUpIcon, CloseIcon, FileIcon, PlusIcon, StopIcon, UrgentIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
-
-function fileBasename(rawPath: string): string {
-  const parts = rawPath.split(/[/\\]/);
-  return parts.at(-1) || rawPath;
-}
+import { useTypingSignal } from '@/design/useTypingSignal';
 
 export function ChatComposer() {
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
+  const interactAvatar = useHomieStore((s) => s.interactAvatar);
   const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
   const connection = useHomieStore((s) => s.machine.connection);
 
@@ -25,38 +30,14 @@ export function ChatComposer() {
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const typingActiveRef = useRef(false);
-  const typingTimerRef = useRef<number | null>(null);
 
-  function setTypingSignal(active: boolean) {
-    if (typingTimerRef.current !== null) {
-      window.clearTimeout(typingTimerRef.current);
-      typingTimerRef.current = null;
-    }
-    if (typingActiveRef.current !== active) {
-      typingActiveRef.current = active;
-      void homieBridge.interactAvatar({ kind: 'typing', active });
-    }
-    if (active) {
-      typingTimerRef.current = window.setTimeout(() => {
-        typingTimerRef.current = null;
-        if (typingActiveRef.current) {
-          typingActiveRef.current = false;
-          void homieBridge.interactAvatar({ kind: 'typing', active: false });
-        }
-      }, 1600);
-    }
-  }
-
-  useEffect(() => {
-    return () => {
-      if (typingTimerRef.current !== null) window.clearTimeout(typingTimerRef.current);
-      if (typingActiveRef.current) {
-        typingActiveRef.current = false;
-        void homieBridge.interactAvatar({ kind: 'typing', active: false });
-      }
-    };
-  }, []);
+  const handleTypingChange = useCallback(
+    (active: boolean) => {
+      void interactAvatar({ kind: 'typing', active });
+    },
+    [interactAvatar],
+  );
+  const setTypingSignal = useTypingSignal(handleTypingChange);
 
   // Subscribe to native Tauri file drag-and-drop events via bridge.
   useEffect(() => {
@@ -150,6 +131,7 @@ export function ChatComposer() {
       <AnimatePresence initial={false}>
         {attachments.length > 0 ? (
           <motion.div
+            key="chat-attachments"
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 6 }}

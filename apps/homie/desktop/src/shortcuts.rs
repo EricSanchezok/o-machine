@@ -15,7 +15,7 @@ use crate::windows;
 /// Replaces any active global wake shortcut with `accelerator` (e.g. `Alt+Space`), summoning
 /// Box 1 (`pet`)'s inline mini composer directly on the desktop.
 #[cfg(desktop)]
-pub fn register_wake_shortcut(app: &AppHandle, accelerator: &str) {
+pub(crate) fn register_wake_shortcut(app: &AppHandle, accelerator: &str) {
     let trimmed = accelerator.trim();
     if trimmed.is_empty() {
         return;
@@ -39,4 +39,4 @@ pub fn register_wake_shortcut(app: &AppHandle, accelerator: &str) {
 
 /// No-op placeholder on non-desktop targets.
 #[cfg(not(desktop))]
-pub fn register_wake_shortcut(_app: &AppHandle, _accelerator: &str) {}
+pub(crate) fn register_wake_shortcut(_app: &AppHandle, _accelerator: &str) {}

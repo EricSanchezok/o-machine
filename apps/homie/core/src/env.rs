@@ -82,11 +82,6 @@ pub fn resolve_env_from(lookup: impl Fn(&str) -> Option<String>) -> ResolvedHomi
     }
 }
 
-/// Resolves Homie environment settings from the active OS process environment.
-pub fn resolve_process_env() -> ResolvedHomieEnv {
-    resolve_env_from(|key| std::env::var(key).ok())
-}
-
 fn non_empty(raw: Option<String>) -> Option<String> {
     raw.and_then(|v| {
         let trimmed = v.trim();

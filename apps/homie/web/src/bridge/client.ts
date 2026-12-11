@@ -1,6 +1,18 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
+  DEFAULT_AVATAR,
+  DEFAULT_BOTS,
+  DEFAULT_CHAT,
+  DEFAULT_EXTENSIONS,
+  DEFAULT_MACHINE,
+  DEFAULT_ORACLE,
+  DEFAULT_PET_OVERLAY,
+  DEFAULT_SETTINGS,
+  DEFAULT_TELEMETRY_OVERVIEW,
+  DEFAULT_WORKSPACE,
+} from '@/bridge/defaults';
+import {
   type AvatarIntent,
   type AvatarInteraction,
   type BotsSnapshot,
@@ -13,7 +25,6 @@ import {
   type ExtensionConfigPatchInput,
   type ExtensionControlCallInput,
   type ExtensionControlCallOutput,
-  type ExtensionSignalEmitInput,
   type ExtensionsSnapshot,
   type ExtensionToggleInput,
   HOMIE_COMMANDS,
@@ -45,7 +56,6 @@ import {
   type WindowDragOutcome,
   type WorkspaceConfigureInput,
 } from '@/bridge/generated';
-import { DEFAULT_SKIN_ID } from '@/design/skins';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -61,128 +71,13 @@ export function formatBridgeError(err: unknown): string {
   return '操作失败';
 }
 
-const DEFAULT_MACHINE: MachineSnapshot = {
-  connection: 'unpaired',
-  activeMachine: null,
-  machines: [],
-  lastError: null,
-};
-
-const DEFAULT_AVATAR: AvatarIntent = {
-  connection: 'unpaired',
-  phase: 'idle',
-  mood: 'neutral',
-  activeBots: [],
-  activeCapability: null,
-  cue: null,
-  gaze: { dx: 0, dy: 0, isNear: false },
-  dock: { side: 'none', peeking: false },
-  audioLevel: 0,
-  unreadCount: 0,
-  dnd: false,
-  bubbles: [],
-};
-
-const DEFAULT_CHAT: ChatSnapshot = {
-  messages: [],
-  stream: {
-    active: false,
-    silent: false,
-    turnId: null,
-    thinkingText: '',
-    steps: [],
-    activeCapability: null,
-    lastError: null,
-  },
-  hasMoreHistory: false,
-  oldestEventId: null,
-};
-
-const DEFAULT_BOTS: BotsSnapshot = {
-  bots: [],
-  runningCount: 0,
-};
-
-const DEFAULT_EXTENSIONS: ExtensionsSnapshot = {
-  extensions: [],
-  controlServices: [],
-  declaredSignals: [],
-  recentSignals: [],
-};
-
-const DEFAULT_WORKSPACE: LocalWorkspaceState = {
-  enabled: false,
-  status: 'disabled',
-  extensionId: null,
-  rootDir: null,
-  lastError: null,
-};
-
-const DEFAULT_TELEMETRY_OVERVIEW: TelemetryOverview = {
-  window: 'day',
-  status: {
-    foregroundContextTokens: 0,
-    foregroundContextLimit: 0,
-    foregroundBusy: false,
-    activeBots: 0,
-    activeExtensionSessions: 0,
-    inferCallsTotal: 0,
-    inferErrorsTotal: 0,
-    capabilityCallsTotal: 0,
-    platform: null,
-  },
-  summary: {
-    calls: 0,
-    inputTokens: 0,
-    cachedReadTokens: 0,
-    cachedWriteTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
-    costUsd: 0,
-  },
-  recentUsage: [],
-  series: [],
-};
-
-const DEFAULT_ORACLE: OracleSnapshot = {
-  defaults: {
-    defaultModel: '',
-    defaultReasoningEffort: null,
-    botModel: null,
-    botReasoningEffort: null,
-    utilityModel: null,
-  },
-  providers: [],
-  routes: [],
-  models: [],
-};
-
 let browserSettings: SettingsSnapshot = {
-  preferences: {
-    theme: 'system',
-    panelSkin: DEFAULT_SKIN_ID,
-    avatarSkin: 'auto',
-    avatarRoundness: 50,
-    avatarSize: 108,
-    wakeShortcut: 'Alt+Space',
-    petAlwaysOnTop: true,
-    dnd: false,
-    launchAtLogin: false,
-  },
-  dataDir: '~/.o-machine-homie',
+  ...DEFAULT_SETTINGS,
+  preferences: { ...DEFAULT_SETTINGS.preferences },
 };
 
 let browserPanelOpen = false;
-let browserPetOverlay: PetOverlayState = {
-  tray: 'closed',
-  trayPlacement: 'below',
-  bubbleFolded: false,
-  stagedAttachments: [],
-  trayAnchorXPt: 156,
-  bubbleAnchorXPt: 174,
-  trayAlign: 'center',
-  bubbleAlign: 'center',
-};
+let browserPetOverlay: PetOverlayState = { ...DEFAULT_PET_OVERLAY };
 
 export const homieBridge = {
   // Domain 1: machine
@@ -193,14 +88,14 @@ export const homieBridge = {
 
   async pairMachine(input: PairMachineInput): Promise<MachineSnapshot> {
     if (!isTauriRuntime()) {
-      throw new Error('请在桌面端运行以配对 O-Machine 服务器');
+      throw new Error('请在桌面端运行以配对 O-Machine 主机');
     }
     return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_PAIR, { input });
   },
 
   async connectDirect(input: DirectConnectInput): Promise<MachineSnapshot> {
     if (!isTauriRuntime()) {
-      throw new Error('请在桌面端运行以连接 O-Machine 服务器');
+      throw new Error('请在桌面端运行以连接 O-Machine 主机');
     }
     return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_CONNECT_DIRECT, { input });
   },
@@ -233,7 +128,7 @@ export const homieBridge = {
 
   async sendMessage(input: SendMessageInput): Promise<ChatSnapshot> {
     if (!isTauriRuntime()) {
-      throw new Error('请先在桌面端配对 O-Machine 服务器');
+      throw new Error('请先在桌面端配对 O-Machine 主机');
     }
     return invoke<ChatSnapshot>(HOMIE_COMMANDS.CHAT_SEND, { input });
   },
@@ -266,9 +161,9 @@ export const homieBridge = {
     return invoke<BotsSnapshot>(HOMIE_COMMANDS.BOT_TALK, { input });
   },
 
-  async stopBot(botId: string): Promise<boolean> {
-    if (!isTauriRuntime()) return false;
-    return invoke<boolean>(HOMIE_COMMANDS.BOT_STOP, { botId });
+  async stopBot(botId: string): Promise<BotsSnapshot> {
+    if (!isTauriRuntime()) return DEFAULT_BOTS;
+    return invoke<BotsSnapshot>(HOMIE_COMMANDS.BOT_STOP, { botId });
   },
 
   async closeBot(botId: string): Promise<BotsSnapshot> {
@@ -331,11 +226,6 @@ export const homieBridge = {
     return invoke<ExtensionControlCallOutput>(HOMIE_COMMANDS.EXTENSION_CONTROL_CALL, { input });
   },
 
-  async emitExtensionSignal(input: ExtensionSignalEmitInput): Promise<string> {
-    if (!isTauriRuntime()) return '{}';
-    return invoke<string>(HOMIE_COMMANDS.EXTENSION_SIGNAL_EMIT, { input });
-  },
-
   async startExtensionOAuthLoopback(): Promise<OAuthLoopbackStart> {
     if (!isTauriRuntime()) {
       throw new Error('请在桌面端运行以启用本地 OAuth 自动回调');
@@ -380,20 +270,20 @@ export const homieBridge = {
     return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_SNAPSHOT);
   },
 
-  async interactAvatar(interaction: AvatarInteraction): Promise<AvatarIntent> {
+  async interactAvatar(input: AvatarInteraction): Promise<AvatarIntent> {
     if (!isTauriRuntime()) {
       return {
         ...DEFAULT_AVATAR,
         dnd: browserSettings.preferences.dnd,
         phase: browserSettings.preferences.dnd
           ? 'sleepy'
-          : interaction.kind === 'typing' && interaction.active
+          : input.kind === 'typing' && input.active
             ? 'typing'
             : 'idle',
-        mood: interaction.kind === 'poke' ? 'happy' : 'curious',
+        mood: input.kind === 'poke' ? 'happy' : 'curious',
       };
     }
-    return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { interaction });
+    return invoke<AvatarIntent>(HOMIE_COMMANDS.AVATAR_INTERACT, { input });
   },
 
   async dismissAvatarBubble(bubbleId?: string): Promise<AvatarIntent> {
@@ -409,26 +299,26 @@ export const homieBridge = {
     return invoke<SettingsSnapshot>(HOMIE_COMMANDS.SETTINGS_SNAPSHOT);
   },
 
-  async patchSettings(patch: SettingsPatchInput): Promise<SettingsSnapshot> {
+  async patchSettings(input: SettingsPatchInput): Promise<SettingsSnapshot> {
     if (!isTauriRuntime()) {
       browserSettings = {
         ...browserSettings,
         preferences: {
           ...browserSettings.preferences,
-          ...(patch.theme !== null ? { theme: patch.theme } : {}),
-          ...(patch.panelSkin !== null ? { panelSkin: patch.panelSkin } : {}),
-          ...(patch.avatarSkin !== null ? { avatarSkin: patch.avatarSkin } : {}),
-          ...(patch.avatarRoundness !== null ? { avatarRoundness: patch.avatarRoundness } : {}),
-          ...(patch.avatarSize !== null ? { avatarSize: patch.avatarSize } : {}),
-          ...(patch.wakeShortcut !== null ? { wakeShortcut: patch.wakeShortcut } : {}),
-          ...(patch.petAlwaysOnTop !== null ? { petAlwaysOnTop: patch.petAlwaysOnTop } : {}),
-          ...(patch.dnd !== null ? { dnd: patch.dnd } : {}),
-          ...(patch.launchAtLogin !== null ? { launchAtLogin: patch.launchAtLogin } : {}),
+          ...(input.theme !== null ? { theme: input.theme } : {}),
+          ...(input.panelSkin !== null ? { panelSkin: input.panelSkin } : {}),
+          ...(input.avatarSkin !== null ? { avatarSkin: input.avatarSkin } : {}),
+          ...(input.avatarRoundness !== null ? { avatarRoundness: input.avatarRoundness } : {}),
+          ...(input.avatarSize !== null ? { avatarSize: input.avatarSize } : {}),
+          ...(input.wakeShortcut !== null ? { wakeShortcut: input.wakeShortcut } : {}),
+          ...(input.petAlwaysOnTop !== null ? { petAlwaysOnTop: input.petAlwaysOnTop } : {}),
+          ...(input.dnd !== null ? { dnd: input.dnd } : {}),
+          ...(input.launchAtLogin !== null ? { launchAtLogin: input.launchAtLogin } : {}),
         },
       };
       return browserSettings;
     }
-    return invoke<SettingsSnapshot>(HOMIE_COMMANDS.SETTINGS_PATCH, { patch });
+    return invoke<SettingsSnapshot>(HOMIE_COMMANDS.SETTINGS_PATCH, { input });
   },
 
   // Domain 8: window
@@ -459,11 +349,6 @@ export const homieBridge = {
       return { open: browserPanelOpen };
     }
     return invoke<PanelWindowState>(HOMIE_COMMANDS.WINDOW_TOGGLE_PANEL);
-  },
-
-  async togglePet(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET);
   },
 
   async togglePetDock(): Promise<void> {
@@ -500,6 +385,11 @@ export const homieBridge = {
       return { ...browserPetOverlay };
     }
     return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_OPEN_PET_COMPOSER, { attachments });
+  },
+
+  async pickPetFiles(): Promise<PetOverlayState> {
+    if (!isTauriRuntime()) return { ...browserPetOverlay };
+    return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_PICK_PET_FILES);
   },
 
   async clearPetAttachments(path?: string): Promise<PetOverlayState> {

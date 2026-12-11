@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useState } from 'react';
-import { toast } from 'sonner';
 import type { ChatToolCall } from '@/bridge/generated';
+import { useCopyFeedback } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CaretRightIcon, CheckIcon, CloseIcon, CopyIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
@@ -40,22 +40,13 @@ function StepStatusGlyph({ status }: { status: ChatToolCall['status'] }) {
 
 function ToolStepItem({ step }: { step: ChatToolCall }) {
   const [expanded, setExpanded] = useState(false);
-  const [copiedField, setCopiedField] = useState<'args' | 'output' | null>(null);
+  const argsCopy = useCopyFeedback();
+  const outputCopy = useCopyFeedback();
 
   const hasDetail = Boolean(
     (step.argsJson && step.argsJson !== '{}') || step.outputText || step.outputSummary,
   );
   const duration = formatDuration(step.durationMs);
-
-  async function handleCopy(field: 'args' | 'output', text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedField(field);
-      window.setTimeout(() => setCopiedField(null), 1400);
-    } catch {
-      toast.error('复制失败');
-    }
-  }
 
   return (
     <div className="space-y-1">
@@ -96,6 +87,7 @@ function ToolStepItem({ step }: { step: ChatToolCall }) {
       <AnimatePresence initial={false}>
         {expanded && hasDetail ? (
           <motion.div
+            key="tool-detail"
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
@@ -109,15 +101,15 @@ function ToolStepItem({ step }: { step: ChatToolCall }) {
                     <span className="text-2xs text-muted">参数</span>
                     <button
                       type="button"
-                      onClick={() => void handleCopy('args', step.argsJson)}
+                      onClick={() => void argsCopy.copy(step.argsJson)}
                       className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted transition-colors outline-none hover:text-primary"
                     >
-                      {copiedField === 'args' ? (
+                      {argsCopy.copied ? (
                         <CheckIcon className="h-3 w-3 text-ok" />
                       ) : (
                         <CopyIcon className="h-3 w-3" />
                       )}
-                      <span>{copiedField === 'args' ? '已复制' : '复制'}</span>
+                      <span>{argsCopy.copied ? '已复制' : '复制'}</span>
                     </button>
                   </div>
                   <pre className="homie-scroll max-h-44 overflow-auto rounded-sm bg-wash px-2.5 py-2 font-mono text-2xs leading-relaxed text-secondary">
@@ -139,15 +131,15 @@ function ToolStepItem({ step }: { step: ChatToolCall }) {
                     </span>
                     <button
                       type="button"
-                      onClick={() => void handleCopy('output', step.outputText ?? '')}
+                      onClick={() => void outputCopy.copy(step.outputText ?? '')}
                       className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted transition-colors outline-none hover:text-primary"
                     >
-                      {copiedField === 'output' ? (
+                      {outputCopy.copied ? (
                         <CheckIcon className="h-3 w-3 text-ok" />
                       ) : (
                         <CopyIcon className="h-3 w-3" />
                       )}
-                      <span>{copiedField === 'output' ? '已复制' : '复制'}</span>
+                      <span>{outputCopy.copied ? '已复制' : '复制'}</span>
                     </button>
                   </div>
                   <pre
@@ -220,6 +212,7 @@ export function ToolTrace({ steps, live = false }: ToolTraceProps) {
       <AnimatePresence initial={false}>
         {open ? (
           <motion.div
+            key="tool-list"
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}

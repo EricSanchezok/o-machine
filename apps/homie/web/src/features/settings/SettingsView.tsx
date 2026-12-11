@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import type { ThemeMode } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
+import { copyToClipboard } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import {
   AppearanceIcon,
@@ -83,10 +84,8 @@ export function SettingsView() {
   }
 
   async function handleCopyDataDir() {
-    try {
-      await navigator.clipboard.writeText(settings.dataDir);
-      toast.success('已复制本地数据目录');
-    } catch {
+    const ok = await copyToClipboard(settings.dataDir, '已复制本地数据目录');
+    if (!ok) {
       toast(settings.dataDir);
     }
   }
@@ -94,7 +93,7 @@ export function SettingsView() {
   return (
     <ScrollArea className="h-full" viewportClassName="px-6 py-5">
       <div className="mx-auto max-w-2xl space-y-6 pb-4">
-        <SectionGroup title="外观与桌宠" description="实时同步主面板与桌面陪伴体视觉风格">
+        <SectionGroup title="外观与桌宠" description="实时同步主面板与桌宠视觉风格">
           <SettingRow
             icon={<AppearanceIcon className="h-4 w-4" />}
             label="色彩模式"
@@ -230,7 +229,7 @@ export function SettingsView() {
           <SettingRow
             icon={<AutostartIcon className="h-4 w-4" />}
             label="开机启动"
-            description="登录系统后自动启动 Homie 桌面陪伴"
+            description="登录系统后自动启动 Homie 桌宠"
           >
             <Switch
               label="开机启动"

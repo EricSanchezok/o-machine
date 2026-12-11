@@ -17,7 +17,7 @@ const PET_MENU_TOGGLE_DOCK: &str = "pet_toggle_dock";
 const PET_MENU_HIDE_PET: &str = "pet_hide_pet";
 
 /// Registers the native context menu action dispatcher once on Box 1 (`pet`).
-pub fn attach_pet_menu_handler(app: &AppHandle, pet: &WebviewWindow) {
+pub(crate) fn attach_pet_menu_handler(app: &AppHandle, pet: &WebviewWindow) {
     let handle = app.clone();
     pet.on_menu_event(move |_win, event| match event.id().as_ref() {
         PET_MENU_TOGGLE_PANEL => {
@@ -39,7 +39,7 @@ pub fn attach_pet_menu_handler(app: &AppHandle, pet: &WebviewWindow) {
 }
 
 /// Pops up Homie's native OS right-click context menu anchored to Box 1 (`pet`).
-pub fn show_pet_context_menu(app: &AppHandle) {
+pub(crate) fn show_pet_context_menu(app: &AppHandle) {
     let Some(pet) = app.get_webview_window(WINDOW_PET) else {
         return;
     };

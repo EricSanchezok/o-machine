@@ -1,5 +1,6 @@
 /**
- * Shared human-readable date, relative time, and byte-size formatters used across Homie views.
+ * Shared human-readable date, relative time, byte-size, compact count, and path formatters
+ * used across Homie views.
  */
 
 export function formatRelativeTime(tsMs: number | null | undefined): string {
@@ -31,4 +32,22 @@ export function formatBytes(bytes: number): string {
   const kb = bytes / 1024;
   if (kb < 1024) return `${kb.toFixed(kb >= 10 ? 0 : 1)} KB`;
   return `${(kb / 1024).toFixed(1)} MB`;
+}
+
+export function formatCompactNumber(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (value >= 1_000_000) {
+    const m = value / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    const k = value / 1_000;
+    return `${k >= 10 || Number.isInteger(k) ? Math.round(k) : k.toFixed(1)}K`;
+  }
+  return String(Math.round(value));
+}
+
+export function fileBasename(rawPath: string): string {
+  const parts = rawPath.split(/[/\\]/);
+  return parts.at(-1) || rawPath;
 }
