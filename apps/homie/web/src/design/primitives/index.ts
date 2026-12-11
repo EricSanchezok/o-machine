@@ -12,6 +12,11 @@ export {
   type CommandMenuProps,
 } from '@/design/primitives/CommandMenu';
 export { Dialog, type DialogProps } from '@/design/primitives/Dialog';
+export {
+  type FilterChipOption,
+  FilterChips,
+  type FilterChipsProps,
+} from '@/design/primitives/FilterChips';
 export { IconButton, type IconButtonProps } from '@/design/primitives/IconButton';
 export { Input, type InputProps } from '@/design/primitives/Input';
 export { Popover, type PopoverProps } from '@/design/primitives/Popover';

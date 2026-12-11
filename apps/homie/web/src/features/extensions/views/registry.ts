@@ -28,6 +28,9 @@ const WorkspaceExtensionView = lazy(
   () => import('@/features/extensions/views/WorkspaceExtensionView'),
 );
 const TodoExtensionView = lazy(() => import('@/features/extensions/views/TodoExtensionView'));
+const MemoryExtensionView = lazy(
+  () => import('@/features/extensions/views/memory/MemoryExtensionView'),
+);
 const ExtensionSlotView = lazy(() => import('@/features/extensions/views/ExtensionSlotView'));
 
 /**
@@ -64,7 +67,7 @@ export const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
     label: '记忆库',
     matchInterface: 'memory@1',
     icon: MemoryIcon,
-    component: ExtensionSlotView,
+    component: MemoryExtensionView,
   },
   {
     slotId: 'scheduler',

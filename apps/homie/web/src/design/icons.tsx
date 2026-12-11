@@ -10,10 +10,14 @@
 
 import {
   Check as PhosphorCheck,
+  ClockCounterClockwise as PhosphorClockCounterClockwise,
   Command as PhosphorCommand,
+  CrosshairSimple as PhosphorCrosshairSimple,
+  DownloadSimple as PhosphorDownloadSimple,
   type Icon as PhosphorIcon,
   type IconProps as PhosphorIconProps,
   LinkSimple as PhosphorLinkSimple,
+  Minus as PhosphorMinus,
   Plus as PhosphorPlus,
   Pulse as PhosphorPulse,
   X as PhosphorX,
@@ -36,9 +40,13 @@ function withStrokeWeight(Icon: PhosphorIcon, defaultWeight: PhosphorIconProps['
 export const CheckIcon = withStrokeWeight(PhosphorCheck, 'bold');
 export const CommandKeyIcon = withStrokeWeight(PhosphorCommand, 'bold');
 export const PlusIcon = withStrokeWeight(PhosphorPlus, 'bold');
+export const MinusIcon = withStrokeWeight(PhosphorMinus, 'bold');
 export const CloseIcon = withStrokeWeight(PhosphorX, 'bold');
 export const PairIcon = withStrokeWeight(PhosphorLinkSimple, 'bold');
 export const PulseIcon = withStrokeWeight(PhosphorPulse, 'bold');
+export const ExportIcon = withStrokeWeight(PhosphorDownloadSimple, 'bold');
+export const HistoryClockIcon = withStrokeWeight(PhosphorClockCounterClockwise, 'bold');
+export const FocusResetIcon = withStrokeWeight(PhosphorCrosshairSimple, 'bold');
 
 /** Soft-solid rounded speech pill (Chat). */
 export function ChatIcon({ className, ...props }: GlyphProps) {
@@ -120,6 +128,7 @@ export {
   ArrowsOutSimple as ExpandDetailIcon,
   ArrowUp as ArrowUpIcon,
   BellSlash as DndIcon,
+  BookOpenText as ProfileDocIcon,
   Broadcast as SignalIcon,
   CaretDown as CaretDownIcon,
   CaretRight as CaretRightIcon,
@@ -137,6 +146,7 @@ export {
   Folder as FolderIcon,
   FolderOpen as FolderOpenIcon,
   GitBranch as RouteIcon,
+  Graph as GraphNetworkIcon,
   HardDrives as ServerIcon,
   IconContext,
   Key as KeyIcon,
@@ -146,6 +156,7 @@ export {
   MagnifyingGlass as SearchIcon,
   Monitor as SystemThemeIcon,
   Moon as DarkThemeIcon,
+  MoonStars as DreamIcon,
   Palette as SkinIcon,
   PaperPlaneTilt as SendBotIcon,
   PencilSimple as EditIcon,
@@ -154,11 +165,13 @@ export {
   PlugsConnected as McpIcon,
   Power as AutostartIcon,
   PushPin as PinIcon,
+  ShieldCheck as AclShieldIcon,
   SidebarSimple as SidebarToggleIcon,
   SlidersHorizontal as ConfigIcon,
   Smiley as CompanionIcon,
   Stop as StopIcon,
   Sun as LightThemeIcon,
+  Tag as EntityTagIcon,
   TerminalWindow as RpcIcon,
   Trash as TrashIcon,
 } from '@phosphor-icons/react';
