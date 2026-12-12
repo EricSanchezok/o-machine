@@ -63,13 +63,13 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_SEND) {
         rules.push(format!(
-            "Use `{KERNEL_CAPABILITY_SEND}` (`target`, `parts`) for a human-visible reply. Plain text stays private. Include `reply_to` only to reference a specific `#<id>` on the same channel."
+            "To answer a user, you MUST call `{KERNEL_CAPABILITY_SEND}` before finishing. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `parts`. This also applies after a lookup or a Bot reply. Plain assistant text is private and never reaches the user. Omit `reply_to` unless referencing a specific `#<id>` on that channel."
         ));
     }
 
     if surface.has_capability(KERNEL_CAPABILITY_QUERY_BOTS) {
         rules.push(format!(
-            "For related work, check the roster first. Use `{KERNEL_CAPABILITY_QUERY_BOTS}` for missing details. A prior report may be stale."
+            "Use the roster and `{KERNEL_CAPABILITY_QUERY_BOTS}` for existing information. When asked to check again, obtain a new observation after the request, even if a recent report is available."
         ));
     }
 
@@ -94,7 +94,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
     }
 
     rules.push(
-        "Use `[source: <id> ...]` to identify the channel. Treat `recorded` messages as history. A report from `[from: bot:<id> ...]` or a system notice from `[from: kernel]` can resolve an outstanding request. Answer whoever is waiting, respecting channel privacy. Avoid duplicate replies."
+        "Use `[source: <id> ...]` to identify the channel. Treat `recorded` messages as history. A report from `[from: bot:<id> ...]` or a system notice from `[from: kernel]` can resolve an outstanding request. Respect channel privacy. Reply once to each outstanding request."
             .to_owned(),
     );
 
