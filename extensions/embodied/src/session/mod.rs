@@ -406,6 +406,7 @@ pub(crate) struct SessionCoordinator {
     cerebellums: Arc<CerebellumRegistry>,
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     sessions: RwLock<BTreeMap<String, BodySession>>,
+    work_updates: Mutex<()>,
     loop_tasks: Mutex<BTreeMap<String, LoopTaskHandle>>,
     pending_execute_acks: Mutex<BTreeMap<(String, u64), oneshot::Sender<BodyExecuteAck>>>,
 }
@@ -437,6 +438,7 @@ impl SessionCoordinator {
             cerebellums,
             runtime_config,
             sessions: RwLock::new(BTreeMap::new()),
+            work_updates: Mutex::new(()),
             loop_tasks: Mutex::new(BTreeMap::new()),
             pending_execute_acks: Mutex::new(BTreeMap::new()),
         }
@@ -543,6 +545,92 @@ impl SessionCoordinator {
                 spawn_body_control_loop(body_id.to_owned(), Arc::clone(self), slot, cancel.clone());
             tasks.insert(body_id.to_owned(), LoopTaskHandle { cancel, join });
         }
+    }
+
+    // Only the former owner may be notified. A stored intent never restores an
+    // actuator lease, a target reference, a command or a previous permission.
+    async fn remember_work(&self, body_id: &str, active: bool) -> Result<()> {
+        let _write = self.work_updates.lock().await;
+        let key = format!("work:{body_id}");
+        let snap = self.snapshot_for_body(body_id);
+        let compatible = self
+            .bodies
+            .handshake(body_id)
+            .is_some_and(|hs| hs.default_activity.is_some());
+        if active
+            && compatible
+            && !snap.safety_locked
+            && matches!(
+                snap.state,
+                SessionState::CerebellumActive
+                    | SessionState::BrainToolActive
+                    | SessionState::ReadyIdle
+            )
+            && let (Some(owner), Some(directive)) = (snap.bound_bot_id, snap.directive)
+        {
+            self.host
+                .state_set(
+                    &key,
+                    serde_json::json!({"owner":owner,"directive":directive}),
+                )
+                .await
+        } else {
+            self.host.state_delete(&key).await
+        }
+    }
+
+    pub(crate) async fn notify_interrupted_work(&self, body_id: &str) -> Result<()> {
+        if self
+            .bodies
+            .handshake(body_id)
+            .is_none_or(|hs| hs.default_activity.is_none())
+        {
+            return Ok(());
+        }
+        let key = format!("work:{body_id}");
+        let Some((_, record)) = self
+            .host
+            .state_scan(&key)
+            .await?
+            .into_iter()
+            .find(|(k, _)| *k == key)
+        else {
+            return Ok(());
+        };
+        let (Ok(owner), Ok(directive)) = (
+            serde_json::from_value::<BotId>(record["owner"].clone()),
+            serde_json::from_value::<Directive>(record["directive"].clone()),
+        ) else {
+            return Ok(());
+        };
+        let snap = self.snapshot_for_body(body_id);
+        if snap.safety_locked
+            || !matches!(snap.state, SessionState::Detached | SessionState::ReadyIdle)
+            || snap.bound_bot_id.as_ref().is_some_and(|id| *id != owner)
+            || directive
+                .expires_at_ms
+                .is_some_and(|end| end <= self.now_ms())
+        {
+            return Ok(());
+        }
+        let text = format!(
+            "Connection restored for {body_id}. An earlier activity was interrupted. Check the current agreement, identity, surroundings and any effects before continuing. Rejoin only if still authorized. Respect later corrections and stops. Previous activity: {}. Constraints: {}.",
+            sanitize_untrusted_text(&directive.intent, 640),
+            sanitize_untrusted_text(&directive.rules.join(" / "), 960)
+        );
+        self.host
+            .bot_talk(
+                &owner,
+                vec![Part::text(text)],
+                proto::event::Priority::Normal,
+                Some(format!(
+                    "work-{body_id}-{}-{}",
+                    directive.created_at_ms,
+                    self.now_ms()
+                )),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Reassert a hold on a new transport. A reconnect is never a release.
@@ -696,6 +784,9 @@ impl SessionCoordinator {
 
     /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`).
     pub(crate) async fn remove_body_session(&self, body_id: &str) {
+        if let Err(error) = self.remember_work(body_id, false).await {
+            warn!(%body_id,%error,"could not clear removed work");
+        }
         self.clear_execute_acks_for_body(body_id).await;
         let prev_bot = {
             let mut sessions = self
@@ -2737,6 +2828,11 @@ impl SessionCoordinator {
     }
 
     async fn emit_session_changed(&self, body_id: &str, change: EmbodiedSessionChangeKind) {
+        if matches!(change, EmbodiedSessionChangeKind::DirectiveUpdated)
+            && let Err(error) = self.remember_work(body_id, true).await
+        {
+            warn!(%body_id,%error,"could not update saved work");
+        }
         let snap = self.snapshot_for_body(body_id);
         let event = EmbodiedSessionChangedSignal {
             body_id: snap.body_id,
@@ -2769,6 +2865,9 @@ impl SessionCoordinator {
             && let Some(handle) = self.bodies.connection_handle(body_id)
         {
             let _ = handle.control(cmd).await;
+        }
+        if let Err(error) = self.remember_work(body_id, false).await {
+            warn!(%body_id,%error,"could not clear stopped work");
         }
         if let Some((cid, sid)) = reset_pair {
             self.cerebellums.reset_session(&cid, &sid).await;

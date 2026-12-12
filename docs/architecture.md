@@ -113,3 +113,5 @@ flowchart LR
 Public Body dialogue follows the bound Bot lease and bypasses alert cooldowns. See [Body work](specs/0035-embodied-work.md).
 
 [Conditional remote skills](decisions/0036-conditional-skills.md) declare `requires`, a list of interface versions and operation names. Groups advertise an optional `interface`. Each condition matches one compatible group on the actor's mounted surface. An explicitly declared Body tool input `json_blob` selects a host JSON attachment of at most 2 MiB. The extension substitutes the parsed data before invoking that tool. See the [Body work contract](specs/0035-embodied-work.md).
+
+For a Body with a default activity, an explicit directive saves a scoped work record under `work:<body_id>` in extension state. Reconnection may notify its previous owner when the deadline and current session allow it. A notification neither grants control nor replays input. A stop, takeover, detach or removal clears the record. Choosing direct control disables ongoing reactions for that session.
