@@ -8,8 +8,8 @@ pub mod ui;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::io::{IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -21,6 +21,7 @@ use proto::{BotId, ReasoningEffort, Value};
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 use serde::Serialize;
+use zeroize::Zeroize as _;
 
 use crate::client::EmbodiedControlHandle;
 use crate::contract::{
@@ -29,13 +30,14 @@ use crate::contract::{
     CerebellumListRequest, CerebellumPatchRequest, CerebellumProtocol, CerebellumUpsertRequest,
     EMBODIED_CONTROL_NAMESPACE, EmbodiedError, Result, SessionDetachRequest,
     SessionEmergencyStopRequest, SessionListRequest, SessionListResponse, SessionState,
-    SessionTraceRequest,
+    SessionTraceRequest, validate_env_key,
 };
 use crate::env::{
     OMACHINE_EMBODIED_CONTROL_NAMESPACE, detect_cli_color_mode, is_json_env_set, read_env_secret,
 };
 
 const MAX_WATCH_RECENT_EVENTS: usize = 8;
+const MAX_SECRET_INPUT_BYTES: usize = 64 * 1024;
 
 /// Top-level `om-embodied` companion CLI parser.
 #[derive(Debug, Parser)]
@@ -162,8 +164,18 @@ pub enum BodyCommand {
     Patch(Box<BodyPatchArgs>),
     /// Capture an on-demand read-only perception & optional media snapshot (`<ns>.body.sense`).
     Sense(BodySenseArgs),
-    /// Remove a Body, revoke its token, and unmount its dynamic tools.
+    /// Remove a Body, revoke its token, delete its vault secrets, and unmount its dynamic tools.
     Remove {
+        /// Body ID.
+        body_id: String,
+    },
+    /// Enable a Body and start/accept its transport immediately.
+    Enable {
+        /// Body ID.
+        body_id: String,
+    },
+    /// Disable a Body and unmount its dynamic tools without deleting config, token, or vault secrets.
+    Disable {
         /// Body ID.
         body_id: String,
     },
@@ -209,6 +221,9 @@ pub struct BodyListArgs {
     /// Filter by live connection status (`true` = online, `false` = offline).
     #[arg(long)]
     pub online: Option<bool>,
+    /// Filter by enabled toggle (`true` = enabled, `false` = disabled).
+    #[arg(long)]
+    pub enabled: Option<bool>,
     /// Filter by session state machine phase.
     #[arg(long, value_enum)]
     pub state: Option<CliSessionState>,
@@ -603,8 +618,8 @@ pub enum CliBodyTransport {
     ForwardWs,
 }
 
-/// Arguments for `om embodied body add`.
-#[derive(Debug, Args)]
+/// Arguments for `om embodied body add` (manual redacted `Debug`).
+#[derive(Args)]
 pub struct BodyAddArgs {
     /// Unique Body identifier.
     pub body_id: String,
@@ -612,20 +627,39 @@ pub struct BodyAddArgs {
     #[arg(long)]
     pub name: Option<String>,
     /// Transport driver (`reverse-ws`, `stdio`, `forward-ws`).
-    #[arg(long, value_enum, default_value_t = CliBodyTransport::ReverseWs)]
-    pub transport: CliBodyTransport,
-    /// For `--transport stdio`: executable command path/name.
-    #[arg(long)]
+    /// Inferred automatically when omitted (`--command` -> `stdio`, `--url` -> `forward-ws`, otherwise `reverse-ws`).
+    #[arg(long, value_enum)]
+    pub transport: Option<CliBodyTransport>,
+    /// Local `stdio` executable command path/name (infers `--transport stdio`; conflicts with `--url`).
+    #[arg(long, conflicts_with = "url")]
     pub command: Option<String>,
-    /// For `--transport stdio`: repeatable command arguments.
-    #[arg(long = "arg")]
+    /// Positional argument passed to `--command` (repeatable; accepts values starting with `-`).
+    #[arg(long = "arg", allow_hyphen_values = true)]
     pub args: Vec<String>,
-    /// For `--transport stdio`: optional working directory.
+    /// Optional trailing arguments passed to `--command` after `--` (e.g. `-- -y @omachine/body-minecraft --transport stdio`).
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub trailing_args: Vec<String>,
+    /// Working directory for `--command` (`stdio` transport).
     #[arg(long)]
     pub cwd: Option<String>,
-    /// For `--transport forward-ws`: target `ws://` or `wss://` URL.
-    #[arg(long)]
+    /// Non-secret environment variable passed to `--command` (`KEY=VALUE`; repeatable, `stdio` transport).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Secret `stdio` env var stored encrypted in `EmbodiedVault` (`KEY=VALUE`; repeatable, `stdio` transport).
+    #[arg(long = "secret-env")]
+    pub secret_env: Vec<String>,
+    /// Read one secret `stdio` env var value for `KEY` from `stdin` (avoids process argv exposure).
+    #[arg(long = "secret-env-stdin", value_name = "KEY")]
+    pub secret_env_stdin: Option<String>,
+    /// Read secret `stdio` env var value(s) from files (`KEY=PATH`; repeatable, `stdio` transport).
+    #[arg(long = "secret-env-file", value_name = "KEY=PATH")]
+    pub secret_env_files: Vec<String>,
+    /// Outbound WebSocket `ws://` or `wss://` URL (infers `--transport forward-ws`; conflicts with `--command`).
+    #[arg(long, conflicts_with = "command")]
     pub url: Option<String>,
+    /// Register this Body initially disabled (do not spawn connector or accept inbound sessions until enabled).
+    #[arg(long)]
+    pub disabled: bool,
     /// Optional default remote Cerebellum ID.
     #[arg(long)]
     pub cerebellum: Option<String>,
@@ -640,8 +674,82 @@ pub struct BodyAddArgs {
     pub max_rate_hz: Option<u32>,
 }
 
-/// Arguments for `om embodied body patch`.
-#[derive(Debug, Args)]
+impl Drop for BodyAddArgs {
+    fn drop(&mut self) {
+        for item in &mut self.secret_env {
+            item.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for BodyAddArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BodyAddArgs")
+            .field("body_id", &self.body_id)
+            .field("transport", &self.transport)
+            .field("command", &self.command)
+            .field("url", &self.url)
+            .field("disabled", &self.disabled)
+            .field("secret_env_count", &self.secret_env.len())
+            .field("secret_env_stdin", &self.secret_env_stdin)
+            .field("secret_env_file_count", &self.secret_env_files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BodyAddArgs {
+    /// Resolves and validates the target [`BodyTransportSpec`] from CLI flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbodiedError::InvalidArgument`] when transport-specific options conflict or
+    /// required fields (`--command` for `stdio`, `--url` for `forward-ws`) are missing.
+    pub fn resolve_transport(&self) -> Result<BodyTransportSpec> {
+        let inferred_kind = match self.transport {
+            Some(kind) => kind,
+            None if self.command.is_some() => CliBodyTransport::Stdio,
+            None if self.url.is_some() => CliBodyTransport::ForwardWs,
+            None => CliBodyTransport::ReverseWs,
+        };
+        let has_secret_env = !self.secret_env.is_empty()
+            || self.secret_env_stdin.is_some()
+            || !self.secret_env_files.is_empty();
+        if has_secret_env && inferred_kind != CliBodyTransport::Stdio {
+            return Err(EmbodiedError::InvalidArgument(
+                "--secret-env/--secret-env-stdin/--secret-env-file are only valid for stdio transport"
+                    .to_owned(),
+            ));
+        }
+        build_transport(
+            inferred_kind,
+            self.command.as_deref(),
+            &self.args,
+            &self.trailing_args,
+            self.cwd.as_deref(),
+            &self.env,
+            self.url.as_deref(),
+        )
+    }
+
+    /// Collects write-only `stdio` secret environment variables from inline, file, and stdin flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbodiedError::InvalidArgument`] on invalid `KEY=VALUE`/`KEY=PATH` syntax,
+    /// invalid POSIX env key names, or unreadable/empty secret files/stdin.
+    pub fn resolve_secret_env(&self) -> Result<Option<BTreeMap<String, String>>> {
+        let map = collect_secret_env_map(
+            &self.secret_env,
+            self.secret_env_stdin.as_deref(),
+            &self.secret_env_files,
+        )?;
+        Ok((!map.is_empty()).then_some(map))
+    }
+}
+
+/// Arguments for `om embodied body patch` (manual redacted `Debug`).
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BodyPatchArgs {
     /// Existing Body identifier to patch.
     pub body_id: String,
@@ -652,20 +760,53 @@ pub struct BodyPatchArgs {
     #[arg(long)]
     pub clear_name: bool,
     /// Replace transport driver (`reverse-ws`, `stdio`, `forward-ws`).
+    /// Inferred automatically when omitted and `--command` or `--url` is provided.
     #[arg(long, value_enum)]
     pub transport: Option<CliBodyTransport>,
-    /// For `--transport stdio`: executable command path/name.
-    #[arg(long)]
+    /// Replacement `stdio` executable command path/name (infers `--transport stdio`; conflicts with `--url`).
+    #[arg(long, conflicts_with = "url")]
     pub command: Option<String>,
-    /// For `--transport stdio`: repeatable command arguments.
-    #[arg(long = "arg")]
+    /// Positional argument passed to `--command` (repeatable; accepts values starting with `-`).
+    #[arg(long = "arg", allow_hyphen_values = true)]
     pub args: Vec<String>,
-    /// For `--transport stdio`: optional working directory.
+    /// Optional trailing arguments passed to `--command` after `--`.
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub trailing_args: Vec<String>,
+    /// Working directory for `--command` (`stdio` transport).
     #[arg(long)]
     pub cwd: Option<String>,
-    /// For `--transport forward-ws`: target `ws://` or `wss://` URL.
+    /// Non-secret environment variable passed to `--command` (`KEY=VALUE`; repeatable, `stdio` transport).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Upsert secret `stdio` env var in `EmbodiedVault` while preserving untouched keys (`KEY=VALUE`; repeatable).
+    #[arg(long = "secret-env", conflicts_with = "clear_secret_env")]
+    pub secret_env: Vec<String>,
+    /// Read one replacement secret `stdio` env var for `KEY` from `stdin`.
+    #[arg(
+        long = "secret-env-stdin",
+        value_name = "KEY",
+        conflicts_with = "clear_secret_env"
+    )]
+    pub secret_env_stdin: Option<String>,
+    /// Read replacement secret `stdio` env var(s) from files (`KEY=PATH`; repeatable).
+    #[arg(
+        long = "secret-env-file",
+        value_name = "KEY=PATH",
+        conflicts_with = "clear_secret_env"
+    )]
+    pub secret_env_files: Vec<String>,
+    /// Delete specific secret `stdio` env var key(s) from `EmbodiedVault` (`KEY`; repeatable).
+    #[arg(long = "unset-secret-env", value_name = "KEY")]
+    pub unset_secret_env: Vec<String>,
+    /// Delete all stored secret `stdio` env vars for this Body from `EmbodiedVault`.
     #[arg(long)]
+    pub clear_secret_env: bool,
+    /// Replacement `forward-ws` target `ws://` or `wss://` URL (infers `--transport forward-ws`; conflicts with `--command`).
+    #[arg(long, conflicts_with = "command")]
     pub url: Option<String>,
+    /// Hot-enable or disable this Body (`true`/`false`).
+    #[arg(long)]
+    pub enabled: Option<bool>,
     /// Replace default remote Cerebellum ID.
     #[arg(long, conflicts_with = "clear_cerebellum")]
     pub cerebellum: Option<String>,
@@ -684,6 +825,92 @@ pub struct BodyPatchArgs {
     /// Clear max cadence cap override.
     #[arg(long)]
     pub clear_max_rate_hz: bool,
+}
+
+impl Drop for BodyPatchArgs {
+    fn drop(&mut self) {
+        for item in &mut self.secret_env {
+            item.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for BodyPatchArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BodyPatchArgs")
+            .field("body_id", &self.body_id)
+            .field("transport", &self.transport)
+            .field("enabled", &self.enabled)
+            .field("secret_env_count", &self.secret_env.len())
+            .field("secret_env_stdin", &self.secret_env_stdin)
+            .field("secret_env_file_count", &self.secret_env_files.len())
+            .field("unset_secret_env", &self.unset_secret_env)
+            .field("clear_secret_env", &self.clear_secret_env)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BodyPatchArgs {
+    /// Resolves and validates an optional replacement [`BodyTransportSpec`] from CLI flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbodiedError::InvalidArgument`] when stdio-only flags are passed without
+    /// `--command`, or when transport-specific flags conflict.
+    pub fn resolve_transport(&self) -> Result<Option<BodyTransportSpec>> {
+        let has_stdio_extras = !self.args.is_empty()
+            || !self.trailing_args.is_empty()
+            || self.cwd.is_some()
+            || !self.env.is_empty();
+        let kind = match self.transport {
+            Some(kind) => Some(kind),
+            None if self.command.is_some() => Some(CliBodyTransport::Stdio),
+            None if self.url.is_some() => Some(CliBodyTransport::ForwardWs),
+            None if has_stdio_extras => {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--command is required when specifying stdio flags (--arg, -- <args>, --cwd, or --env)"
+                        .to_owned(),
+                ));
+            }
+            None => None,
+        };
+        let has_secret_env = !self.secret_env.is_empty()
+            || self.secret_env_stdin.is_some()
+            || !self.secret_env_files.is_empty();
+        if has_secret_env && kind.is_some_and(|resolved| resolved != CliBodyTransport::Stdio) {
+            return Err(EmbodiedError::InvalidArgument(
+                "--secret-env/--secret-env-stdin/--secret-env-file are only valid for stdio transport"
+                    .to_owned(),
+            ));
+        }
+        kind.map(|resolved| {
+            build_transport(
+                resolved,
+                self.command.as_deref(),
+                &self.args,
+                &self.trailing_args,
+                self.cwd.as_deref(),
+                &self.env,
+                self.url.as_deref(),
+            )
+        })
+        .transpose()
+    }
+
+    /// Collects write-only `stdio` secret environment variable upserts from inline, file, and stdin flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbodiedError::InvalidArgument`] on invalid `KEY=VALUE`/`KEY=PATH` syntax,
+    /// invalid POSIX env key names, or unreadable/empty secret files/stdin.
+    pub fn resolve_secret_env(&self) -> Result<Option<BTreeMap<String, String>>> {
+        let map = collect_secret_env_map(
+            &self.secret_env,
+            self.secret_env_stdin.as_deref(),
+            &self.secret_env_files,
+        )?;
+        Ok((!map.is_empty()).then_some(map))
+    }
 }
 
 /// Executes a parsed [`EmbodiedCli`] command against the connected O-Machine server.
@@ -1051,6 +1278,7 @@ async fn dispatch_body(
             let list = handle
                 .body_list(&BodyListRequest {
                     online: args.online,
+                    enabled: args.enabled,
                     state: args.state.map(Into::into),
                     bot_id,
                 })
@@ -1063,13 +1291,16 @@ async fn dispatch_body(
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::Add(args) => {
-            let transport =
-                build_transport(args.transport, args.command, args.args, args.cwd, args.url)?;
+            let transport = args.resolve_transport()?;
+            let secret_env = args.resolve_secret_env()?;
             let req = BodyUpsertRequest {
-                body_id: args.body_id,
-                display_name: args.name,
+                body_id: args.body_id.clone(),
+                display_name: args.name.clone(),
                 transport,
-                default_cerebellum_id: args.cerebellum,
+                enabled: !args.disabled,
+                secret_env,
+                clear_secret_env: false,
+                default_cerebellum_id: args.cerebellum.clone(),
                 cerebellum_disabled: args.brain_only,
                 force_require_safety_unlock: args.force_safety_unlock,
                 hysteresis_override: None,
@@ -1079,21 +1310,20 @@ async fn dispatch_body(
             print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::Patch(args) => {
-            let transport = match args.transport {
-                Some(kind) => Some(build_transport(
-                    kind,
-                    args.command,
-                    args.args,
-                    args.cwd,
-                    args.url,
-                )?),
-                None => None,
-            };
+            let transport = args.resolve_transport()?;
+            let secret_env = args.resolve_secret_env()?;
             let req = BodyPatchRequest {
-                body_id: args.body_id,
-                display_name: field_patch_opt(args.name, args.clear_name),
+                body_id: args.body_id.clone(),
+                display_name: field_patch_opt(args.name.clone(), args.clear_name),
                 transport,
-                default_cerebellum_id: field_patch_opt(args.cerebellum, args.clear_cerebellum),
+                enabled: args.enabled,
+                secret_env,
+                unset_secret_env: args.unset_secret_env.clone(),
+                clear_secret_env: args.clear_secret_env,
+                default_cerebellum_id: field_patch_opt(
+                    args.cerebellum.clone(),
+                    args.clear_cerebellum,
+                ),
                 cerebellum_disabled: args.brain_only,
                 force_require_safety_unlock: args.force_safety_unlock,
                 hysteresis_override: FieldPatch::Unchanged,
@@ -1153,6 +1383,20 @@ async fn dispatch_body(
                     format!("Body '{}' was not registered.", resp.id)
                 }
             })
+        }
+        BodyCommand::Enable { body_id } => {
+            let item = handle
+                .body_set_enabled(&body_id, true)
+                .await
+                .map_err(map_gw)?;
+            print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
+        }
+        BodyCommand::Disable { body_id } => {
+            let item = handle
+                .body_set_enabled(&body_id, false)
+                .await
+                .map_err(map_gw)?;
+            print_or_render(&item, json_mode, || ui::render_body_detail(&item, color))
         }
         BodyCommand::Bind {
             body_id,
@@ -1323,35 +1567,210 @@ async fn dispatch_session(
 
 fn build_transport(
     kind: CliBodyTransport,
-    command: Option<String>,
-    args: Vec<String>,
-    cwd: Option<String>,
-    url: Option<String>,
+    command: Option<&str>,
+    args: &[String],
+    trailing_args: &[String],
+    cwd: Option<&str>,
+    env_entries: &[String],
+    url: Option<&str>,
 ) -> Result<BodyTransportSpec> {
+    let has_stdio_flags = command.is_some()
+        || !args.is_empty()
+        || !trailing_args.is_empty()
+        || cwd.is_some()
+        || !env_entries.is_empty();
     match kind {
-        CliBodyTransport::ReverseWs => Ok(BodyTransportSpec::ReverseWs),
+        CliBodyTransport::ReverseWs => {
+            if has_stdio_flags {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--command/--arg/-- <args>/--cwd/--env are only valid for stdio transport"
+                        .to_owned(),
+                ));
+            }
+            if url.is_some() {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--url is only valid for forward-ws transport".to_owned(),
+                ));
+            }
+            Ok(BodyTransportSpec::ReverseWs)
+        }
         CliBodyTransport::Stdio => {
-            let command = command.ok_or_else(|| {
-                EmbodiedError::InvalidArgument(
-                    "--command is required when --transport stdio".to_owned(),
-                )
-            })?;
+            if url.is_some() {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--url cannot be combined with --transport stdio".to_owned(),
+                ));
+            }
+            let command = command
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    EmbodiedError::InvalidArgument(
+                        "--command is required when --transport stdio".to_owned(),
+                    )
+                })?
+                .to_owned();
+            let mut merged_args = Vec::with_capacity(args.len() + trailing_args.len());
+            merged_args.extend(args.iter().cloned());
+            merged_args.extend(trailing_args.iter().cloned());
+            let mut env = BTreeMap::new();
+            for entry in env_entries {
+                let (k, v) = parse_env_kv(entry, "env")?;
+                env.insert(k, v);
+            }
             Ok(BodyTransportSpec::Stdio {
                 command,
-                args,
-                cwd,
-                env: BTreeMap::new(),
+                args: merged_args,
+                cwd: cwd.map(ToOwned::to_owned),
+                env,
             })
         }
         CliBodyTransport::ForwardWs => {
-            let url = url.ok_or_else(|| {
-                EmbodiedError::InvalidArgument(
-                    "--url is required when --transport forward-ws".to_owned(),
-                )
-            })?;
+            if has_stdio_flags {
+                return Err(EmbodiedError::InvalidArgument(
+                    "--command/--arg/-- <args>/--cwd/--env cannot be combined with --transport forward-ws"
+                        .to_owned(),
+                ));
+            }
+            let url = url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    EmbodiedError::InvalidArgument(
+                        "--url is required when --transport forward-ws".to_owned(),
+                    )
+                })?
+                .to_owned();
             Ok(BodyTransportSpec::ForwardWs { url })
         }
     }
+}
+
+fn parse_env_kv(raw: &str, flag_label: &str) -> Result<(String, String)> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid --{flag_label} '{raw}': expected KEY=VALUE"
+        )));
+    };
+    let key = k.trim();
+    validate_env_key(key)?;
+    if v.contains('\0') {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid --{flag_label} '{key}': value cannot contain NUL bytes"
+        )));
+    }
+    Ok((key.to_owned(), v.to_owned()))
+}
+
+fn collect_secret_env_map(
+    inline: &[String],
+    stdin_key: Option<&str>,
+    file_entries: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for entry in inline {
+        let (k, v) = parse_env_kv(entry, "secret-env")?;
+        map.insert(k, v);
+    }
+    for entry in file_entries {
+        let Some((raw_key, raw_path)) = entry.split_once('=') else {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "invalid --secret-env-file '{entry}': expected KEY=PATH"
+            )));
+        };
+        let key = raw_key.trim();
+        let path = raw_path.trim();
+        validate_env_key(key)?;
+        if path.is_empty() {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "invalid --secret-env-file '{entry}': path cannot be empty"
+            )));
+        }
+        let val = read_secret_from_file(Path::new(path), key)?;
+        map.insert(key.to_owned(), val);
+    }
+    if let Some(raw_key) = stdin_key {
+        let key = raw_key.trim();
+        validate_env_key(key)?;
+        let val = read_secret_from_stdin(key)?;
+        map.insert(key.to_owned(), val);
+    }
+    Ok(map)
+}
+
+fn read_secret_from_file(path: &Path, label: &str) -> Result<String> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        EmbodiedError::InvalidArgument(format!(
+            "failed reading secret '{label}' from '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if meta.len() > MAX_SECRET_INPUT_BYTES as u64 {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "secret file '{}' for '{label}' exceeds maximum size of {MAX_SECRET_INPUT_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let raw = std::fs::read(path).map_err(|err| {
+        EmbodiedError::InvalidArgument(format!(
+            "failed reading secret '{label}' from '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mut text = String::from_utf8(raw).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        EmbodiedError::InvalidArgument(format!(
+            "secret file '{}' for '{label}' is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let trimmed = text.trim_end_matches(['\r', '\n']).to_owned();
+    text.zeroize();
+    if trimmed.is_empty() {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "secret file '{}' for '{label}' is empty",
+            path.display()
+        )));
+    }
+    if trimmed.contains('\0') {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "secret '{label}' from '{}' cannot contain NUL bytes",
+            path.display()
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn read_secret_from_stdin(label: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    let mut limited = io::stdin().take((MAX_SECRET_INPUT_BYTES + 1) as u64);
+    limited.read_to_end(&mut buf).map_err(|err| {
+        EmbodiedError::InvalidArgument(format!("failed reading secret '{label}' from stdin: {err}"))
+    })?;
+    if buf.len() > MAX_SECRET_INPUT_BYTES {
+        buf.zeroize();
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "secret '{label}' from stdin exceeds maximum size of {MAX_SECRET_INPUT_BYTES} bytes"
+        )));
+    }
+    let mut text = String::from_utf8(buf).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        EmbodiedError::InvalidArgument(format!("secret '{label}' from stdin is not valid UTF-8"))
+    })?;
+    let trimmed = text.trim_end_matches(['\r', '\n']).to_owned();
+    text.zeroize();
+    if trimmed.is_empty() {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "secret '{label}' read from stdin is empty"
+        )));
+    }
+    if trimmed.contains('\0') {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "secret '{label}' read from stdin cannot contain NUL bytes"
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn field_patch_opt<T>(value: Option<T>, clear: bool) -> FieldPatch<T> {

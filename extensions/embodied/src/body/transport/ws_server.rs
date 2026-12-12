@@ -32,6 +32,9 @@ use crate::vault::EmbodiedVault;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_QUEUE_CAP: usize = 128;
 
+/// Callback checking whether an authenticated `body_id` is currently enabled.
+pub(crate) type BodyEnabledCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Live Reverse WebSocket server handle.
 pub(crate) struct ReverseWsTransport {
     bound_addr: SocketAddr,
@@ -52,6 +55,7 @@ impl ReverseWsTransport {
     pub(crate) async fn start(
         listen_addr: SocketAddr,
         vault: Arc<EmbodiedVault>,
+        is_body_enabled: BodyEnabledCheck,
         runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
         event_tx: mpsc::Sender<BodyTransportEvent>,
         parent_cancel: &CancelToken,
@@ -77,11 +81,21 @@ impl ReverseWsTransport {
                 match accept_res {
                     Ok((stream, peer)) => {
                         let vault = Arc::clone(&vault);
+                        let enabled_check = Arc::clone(&is_body_enabled);
                         let cfg = Arc::clone(&runtime_config);
                         let tx = event_tx.clone();
                         let conn_cancel = loop_cancel.child();
                         tokio::spawn(async move {
-                            handle_incoming_socket(stream, peer, vault, cfg, tx, conn_cancel).await;
+                            handle_incoming_socket(
+                                stream,
+                                peer,
+                                vault,
+                                enabled_check,
+                                cfg,
+                                tx,
+                                conn_cancel,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -119,6 +133,7 @@ async fn handle_incoming_socket(
     stream: TcpStream,
     peer: SocketAddr,
     vault: Arc<EmbodiedVault>,
+    is_body_enabled: BodyEnabledCheck,
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     event_tx: mpsc::Sender<BodyTransportEvent>,
     conn_cancel: CancelToken,
@@ -127,6 +142,7 @@ async fn handle_incoming_socket(
     let authed_body: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let authed_for_cb = Arc::clone(&authed_body);
     let vault_for_cb = Arc::clone(&vault);
+    let enabled_for_cb = Arc::clone(&is_body_enabled);
 
     let ws_stream = match accept_hdr_async(
         stream,
@@ -160,6 +176,12 @@ async fn handle_incoming_socket(
                     "invalid or revoked body bearer token",
                 ));
             };
+            if !enabled_for_cb(&body_id) {
+                return Err(http_reject(
+                    StatusCode::FORBIDDEN,
+                    "body is disabled by operator",
+                ));
+            }
             *authed_for_cb
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body_id);

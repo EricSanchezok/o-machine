@@ -298,7 +298,9 @@ pub fn render_body_list(list: &BodyListResponse, color: ColorMode) -> String {
         .bodies
         .iter()
         .map(|b| {
-            let online = if b.online {
+            let online = if !b.spec.enabled {
+                muted("disabled", color)
+            } else if b.online {
                 success_badge("online", color)
             } else {
                 muted("offline", color)
@@ -370,6 +372,14 @@ pub fn render_body_detail(b: &BodySummary, color: ColorMode) -> String {
         rows.push(("Kind", kind.clone()));
     }
     rows.extend([
+        (
+            "Enabled",
+            if b.spec.enabled {
+                "yes".to_owned()
+            } else {
+                warning_badge("no (disabled)", color)
+            },
+        ),
         ("Transport", transport),
         ("Online", online),
         ("State", format_session_state_badge(b.session.state, color)),
@@ -410,15 +420,18 @@ pub fn render_body_detail(b: &BodySummary, color: ColorMode) -> String {
             "Reverse-WS Token",
             if b.has_token { "configured" } else { "none" }.to_owned(),
         ),
-        (
-            "Dynamic Group",
-            b.session
-                .namespaced_group_name
-                .as_deref()
-                .unwrap_or("-")
-                .to_owned(),
-        ),
     ]);
+    if !b.secret_env_keys.is_empty() {
+        rows.push(("Secret Env Keys", b.secret_env_keys.join(", ")));
+    }
+    rows.push((
+        "Dynamic Group",
+        b.session
+            .namespaced_group_name
+            .as_deref()
+            .unwrap_or("-")
+            .to_owned(),
+    ));
     if let Some(ref hs) = b.handshake {
         let modes: Vec<&str> = hs
             .supported_action_modes

@@ -7,6 +7,8 @@
 //! - Stores remote Cerebellum API keys (zeroized in memory, write-only across Control Plane).
 //! - Stores salted SHA-256 hashes of external Body Reverse-WS Bearer tokens with constant-time
 //!   authentication (plaintext tokens are returned exactly once on `body.token_create`).
+//! - Stores `stdio` Body secret environment variables (zeroized in memory, write-only across
+//!   Control Plane, injected exclusively into the managed child process).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::contract::{EmbodiedError, Result, validate_identifier};
+use crate::contract::{
+    EmbodiedError, Result, validate_env_key, validate_env_map, validate_identifier,
+};
 use crate::layout::{EmbodiedLayout, ensure_dir_0700};
 
 const MASTER_KEY_PREFIX: &str = "om-emk-";
@@ -174,12 +178,19 @@ struct SaltedTokenRecord {
 struct VaultPayload {
     cerebellum_secrets: BTreeMap<String, String>,
     body_tokens: BTreeMap<String, SaltedTokenRecord>,
+    #[serde(default)]
+    body_secret_envs: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Drop for VaultPayload {
     fn drop(&mut self) {
         for value in self.cerebellum_secrets.values_mut() {
             value.zeroize();
+        }
+        for env_map in self.body_secret_envs.values_mut() {
+            for value in env_map.values_mut() {
+                value.zeroize();
+            }
         }
     }
 }
@@ -201,6 +212,7 @@ impl fmt::Debug for EmbodiedVault {
             .field("vault_path", &self.vault_path)
             .field("cerebellum_secrets_count", &guard.cerebellum_secrets.len())
             .field("body_tokens_count", &guard.body_tokens.len())
+            .field("body_secret_envs_count", &guard.body_secret_envs.len())
             .finish_non_exhaustive()
     }
 }
@@ -389,6 +401,162 @@ impl EmbodiedVault {
         if let Err(err) = self.persist_locked(&guard) {
             guard.body_tokens.insert(body_id.to_owned(), removed);
             return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Replaces the entire `stdio` secret environment map for `body_id` (`0600` atomic persist).
+    /// Passing an empty map deletes any stored entries.
+    pub fn set_body_secret_env(
+        &self,
+        body_id: &str,
+        secret_env: BTreeMap<String, String>,
+    ) -> Result<()> {
+        validate_identifier(body_id, "body")?;
+        validate_env_map(&secret_env)?;
+        let mut guard = self
+            .data
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = if secret_env.is_empty() {
+            guard.body_secret_envs.remove(body_id)
+        } else {
+            guard
+                .body_secret_envs
+                .insert(body_id.to_owned(), secret_env)
+        };
+        if let Err(err) = self.persist_locked(&guard) {
+            if let Some(old) = prev {
+                guard.body_secret_envs.insert(body_id.to_owned(), old);
+            } else {
+                guard.body_secret_envs.remove(body_id);
+            }
+            return Err(err);
+        }
+        if let Some(mut old) = prev {
+            for val in old.values_mut() {
+                val.zeroize();
+            }
+        }
+        Ok(())
+    }
+
+    /// Partially updates the `stdio` secret environment map for `body_id`, removing `unset_keys`,
+    /// upserting `upsert` entries while preserving untouched sibling keys, or clearing all when
+    /// `clear_all == true`. Returns `true` if the stored secrets changed.
+    pub fn patch_body_secret_env(
+        &self,
+        body_id: &str,
+        upsert: Option<&BTreeMap<String, String>>,
+        unset_keys: &[String],
+        clear_all: bool,
+    ) -> Result<bool> {
+        validate_identifier(body_id, "body")?;
+        if let Some(map) = upsert {
+            validate_env_map(map)?;
+        }
+        for key in unset_keys {
+            validate_env_key(key)?;
+        }
+        let mut guard = self
+            .data
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = guard.body_secret_envs.get(body_id).cloned();
+        let mut next = if clear_all {
+            BTreeMap::new()
+        } else {
+            prev.clone().unwrap_or_default()
+        };
+        for key in unset_keys {
+            if let Some(mut removed) = next.remove(key) {
+                removed.zeroize();
+            }
+        }
+        if let Some(map) = upsert {
+            for (k, v) in map {
+                next.insert(k.clone(), v.clone());
+            }
+        }
+        let unchanged = match &prev {
+            Some(existing) => existing == &next,
+            None => next.is_empty(),
+        };
+        if unchanged {
+            for val in next.values_mut() {
+                val.zeroize();
+            }
+            return Ok(false);
+        }
+        if next.is_empty() {
+            guard.body_secret_envs.remove(body_id);
+        } else {
+            guard.body_secret_envs.insert(body_id.to_owned(), next);
+        }
+        if let Err(err) = self.persist_locked(&guard) {
+            if let Some(old) = prev {
+                guard.body_secret_envs.insert(body_id.to_owned(), old);
+            } else {
+                guard.body_secret_envs.remove(body_id);
+            }
+            return Err(err);
+        }
+        if let Some(mut old) = prev {
+            for val in old.values_mut() {
+                val.zeroize();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads the zeroizing `stdio` secret environment map for `body_id` (strictly for spawning the
+    /// managed child process).
+    #[must_use]
+    pub fn get_body_secret_env(&self, body_id: &str) -> BTreeMap<String, Zeroizing<String>> {
+        let guard = self
+            .data
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .body_secret_envs
+            .get(body_id)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), Zeroizing::new(v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns sorted secret environment variable key names configured for `body_id` (values redacted).
+    #[must_use]
+    pub fn body_secret_env_keys(&self, body_id: &str) -> Vec<String> {
+        let guard = self
+            .data
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .body_secret_envs
+            .get(body_id)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Deletes all stored `stdio` secret environment variables for `body_id`, returning `true` if any existed.
+    pub fn delete_body_secret_env(&self, body_id: &str) -> Result<bool> {
+        let mut guard = self
+            .data
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut removed) = guard.body_secret_envs.remove(body_id) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.persist_locked(&guard) {
+            guard.body_secret_envs.insert(body_id.to_owned(), removed);
+            return Err(err);
+        }
+        for val in removed.values_mut() {
+            val.zeroize();
         }
         Ok(true)
     }

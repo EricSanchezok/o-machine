@@ -10,7 +10,7 @@
 //! - Upcall #3 (`Hook`): `< 1 ms` KV-cache-safe `BeforeInfer` hook (`embodied_state`).
 //! - Upcall #4 (`Signal`): `Bots` (`BotStatus::Closed`), `Auth` (`TokenRevoked`), `Custom`
 //!   (`realtime` Floor Control), plus emitting `<namespace>.*`.
-//! - Upcall #5 (`Control`): 24 symmetrical `<namespace>.*` RPCs with 3-tier authorization.
+//! - Upcall #5 (`Control`): 25 symmetrical `<namespace>.*` RPCs with 3-tier authorization.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -43,29 +43,29 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::body::transport::ws_server::ReverseWsTransport;
+use crate::body::transport::ws_server::{BodyEnabledCheck, ReverseWsTransport};
 use crate::body::{BodyRegistry, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
     AttachToolArgs, BodyBindCerebellumRequest, BodyIdRequest, BodyListRequest, BodyListResponse,
-    BodyPatchRequest, BodySafetyLockRequest, BodySenseRpcRequest, BodySummary,
-    BodyTokenCreateResponse, BodyTransportSpec, BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM,
-    CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK, CONTROL_BODY_PATCH,
-    CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE,
-    CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST,
-    CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST,
-    CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP,
-    CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, CerebellumIdRequest, CerebellumListRequest, CerebellumPatchRequest,
-    CerebellumUpsertRequest, DEFAULT_BEFORE_INFER_TIMEOUT_MS, DEFAULT_EMBODIED_GROUP,
-    DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport, EmbodiedError,
-    EmbodiedStatusReport, HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY, ListBodiesToolArgs,
-    ObserveToolArgs, RemoveResponse, Result, SessionDetachRequest, SessionEmergencyStopRequest,
-    SessionEmergencyStopResponse, SessionListRequest, SessionListResponse, SessionSnapshot,
-    SessionTraceRequest, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
-    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, control_service_spec,
-    signal_specs,
+    BodyPatchRequest, BodySafetyLockRequest, BodySenseRpcRequest, BodySetEnabledRequest,
+    BodySummary, BodyTokenCreateResponse, BodyTransportSpec, BodyUpsertRequest,
+    CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK,
+    CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_SET_ENABLED,
+    CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT,
+    CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH,
+    CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT,
+    CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT,
+    CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    CerebellumIdRequest, CerebellumListRequest, CerebellumPatchRequest, CerebellumUpsertRequest,
+    DEFAULT_BEFORE_INFER_TIMEOUT_MS, DEFAULT_EMBODIED_GROUP, DetachToolArgs,
+    EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport, EmbodiedError, EmbodiedStatusReport,
+    HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY, ListBodiesToolArgs, ObserveToolArgs, RemoveResponse,
+    Result, SessionDetachRequest, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
+    SessionListRequest, SessionListResponse, SessionSnapshot, SessionTraceRequest,
+    SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE,
+    TOOL_SET_DIRECTIVE, TOOL_STOP, control_service_spec, signal_specs,
 };
 use crate::host_port::{EmbodiedHostPort, GatewayEmbodiedHostPort};
 use crate::layout::EmbodiedLayout;
@@ -222,9 +222,13 @@ impl EmbodiedManager {
                         "invalid ws_listen_addr '{addr_str}': {err}"
                     ))
                 })?;
+                let bodies_for_ws = Arc::clone(&bodies);
+                let is_body_enabled: BodyEnabledCheck =
+                    Arc::new(move |body_id| bodies_for_ws.is_enabled(body_id));
                 let listener = ReverseWsTransport::start(
                     addr,
                     Arc::clone(&vault),
+                    is_body_enabled,
                     Arc::clone(&runtime_config),
                     event_tx.clone(),
                     &lifecycle_cancel,
@@ -289,9 +293,13 @@ impl EmbodiedManager {
                 return;
             }
         };
+        let bodies_for_ws = Arc::clone(&self.bodies);
+        let is_body_enabled: BodyEnabledCheck =
+            Arc::new(move |body_id| bodies_for_ws.is_enabled(body_id));
         match ReverseWsTransport::start(
             addr,
             Arc::clone(&self.vault),
+            is_body_enabled,
             Arc::clone(&self.runtime_config),
             self.event_tx.clone(),
             &self.lifecycle_cancel,
@@ -542,6 +550,10 @@ impl EmbodiedManager {
                 handshake,
                 handle,
             } => {
+                if !self.bodies.is_enabled(&body_id) {
+                    handle.close();
+                    return;
+                }
                 let (caps_changed, skills_changed) = self
                     .bodies
                     .on_connected(&body_id, connection_id, *handshake, handle)
@@ -645,6 +657,7 @@ impl EmbodiedManager {
         let (dynamic_group_name, grace_expires_at_ms) = self.bodies.mounted_group_info(body_id);
         Ok(BodySummary {
             has_token: self.vault.has_body_token(body_id),
+            secret_env_keys: self.vault.body_secret_env_keys(body_id),
             online: self.bodies.is_online(body_id),
             handshake: self.bodies.handshake(body_id),
             dynamic_group_name,
@@ -652,6 +665,14 @@ impl EmbodiedManager {
             grace_expires_at_ms,
             spec,
         })
+    }
+
+    async fn teardown_disabled_body_session(&self, body_id: &str) {
+        let _ = self
+            .sessions
+            .detach(None, Some(body_id), None, "body disabled by operator")
+            .await;
+        self.sessions.remove_body_session(body_id).await;
     }
 
     fn list_bodies_output(&self, include_offline: bool) -> CapabilityOutput {
@@ -672,6 +693,7 @@ impl EmbodiedManager {
             if let Some(desc) = hs.as_ref().and_then(|h| h.description.as_deref()) {
                 row.insert("description".to_owned(), json!(desc));
             }
+            row.insert("enabled".to_owned(), json!(spec.enabled));
             row.insert("online".to_owned(), json!(snap.online));
             row.insert("state".to_owned(), json!(snap.state));
             if let Some(ref bound_bot_id) = snap.bound_bot_id {
@@ -956,7 +978,8 @@ impl EmbodiedManager {
                 let missing_tokens: Vec<String> = specs
                     .iter()
                     .filter(|s| {
-                        matches!(s.transport, BodyTransportSpec::ReverseWs)
+                        s.enabled
+                            && matches!(s.transport, BodyTransportSpec::ReverseWs)
                             && !self.vault.has_body_token(&s.id)
                     })
                     .map(|s| s.id.clone())
@@ -1051,6 +1074,9 @@ impl EmbodiedManager {
                     if req.online.is_some_and(|o| summary.online != o) {
                         continue;
                     }
+                    if req.enabled.is_some_and(|e| summary.spec.enabled != e) {
+                        continue;
+                    }
                     if req.state.is_some_and(|st| summary.session.state != st) {
                         continue;
                     }
@@ -1071,12 +1097,63 @@ impl EmbodiedManager {
             }
             CONTROL_BODY_UPSERT => {
                 let req: BodyUpsertRequest = decode_args(payload)?;
-                let spec = self.bodies.upsert(req).await?;
+                let will_disable = !req.enabled
+                    && self
+                        .bodies
+                        .get_spec(&req.body_id)
+                        .is_some_and(|s| s.enabled);
+                let body_id_for_disable = req.body_id.clone();
+                let (spec, caps_changed, skills_changed) = self.bodies.upsert(req).await?;
+                if will_disable {
+                    self.teardown_disabled_body_session(&body_id_for_disable)
+                        .await;
+                }
+                if caps_changed {
+                    self.sync_all_capabilities().await;
+                }
+                if skills_changed {
+                    self.sync_all_skills().await;
+                }
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_PATCH => {
                 let req: BodyPatchRequest = decode_args(payload)?;
-                let spec = self.bodies.patch(req).await?;
+                let will_disable = req.enabled == Some(false)
+                    && self
+                        .bodies
+                        .get_spec(&req.body_id)
+                        .is_some_and(|s| s.enabled);
+                let body_id_for_disable = req.body_id.clone();
+                let (spec, caps_changed, skills_changed) = self.bodies.patch(req).await?;
+                if will_disable {
+                    self.teardown_disabled_body_session(&body_id_for_disable)
+                        .await;
+                }
+                if caps_changed {
+                    self.sync_all_capabilities().await;
+                }
+                if skills_changed {
+                    self.sync_all_skills().await;
+                }
+                encode_value(self.build_body_summary(&spec.id)?)
+            }
+            CONTROL_BODY_SET_ENABLED => {
+                let req: BodySetEnabledRequest = decode_args(payload)?;
+                let was_enabled = self
+                    .bodies
+                    .get_spec(&req.body_id)
+                    .is_some_and(|s| s.enabled);
+                if !req.enabled && was_enabled {
+                    self.teardown_disabled_body_session(&req.body_id).await;
+                }
+                let (spec, caps_changed, skills_changed) =
+                    self.bodies.set_enabled(&req.body_id, req.enabled).await?;
+                if caps_changed {
+                    self.sync_all_capabilities().await;
+                }
+                if skills_changed {
+                    self.sync_all_skills().await;
+                }
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_REMOVE => {

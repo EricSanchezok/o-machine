@@ -605,6 +605,11 @@ impl SessionCoordinator {
             .bodies
             .get_spec(body_id)
             .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{body_id}'")))?;
+        if !body_spec.enabled {
+            return Err(EmbodiedError::Conflict(format!(
+                "body '{body_id}' is disabled"
+            )));
+        }
         if !self.bodies.is_online(body_id) {
             return Err(EmbodiedError::TemporarilyUnavailable(format!(
                 "body '{body_id}' is currently offline"
