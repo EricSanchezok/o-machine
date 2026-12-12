@@ -990,6 +990,29 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> TestResult {
+    let result = read_truncated_skill(BotPolicy::default()).await?;
+    assert!(result.contains("read_blob(id="));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_skill_omits_unavailable_blob_reader() -> TestResult {
+    let mut policy = BotPolicy::default();
+    policy.layers.insert(
+        "restricted".to_owned(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![CapabilitySelector::Tool("read_blob".to_owned())],
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let result = read_truncated_skill(policy).await?;
+    assert!(!result.contains("read_blob"));
+    Ok(())
+}
+
+async fn read_truncated_skill(policy: BotPolicy) -> Result<String, Box<dyn std::error::Error>> {
     let mut cfg = TestHarness::default_config();
     cfg.max_inline_result_bytes = 512;
     let h = TestHarness::with_config(cfg);
@@ -1021,7 +1044,8 @@ async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> Te
         .bots()
         .spawn(
             &BotSender::foreground(),
-            proto::control::BotSpawnRequest::new("reader", "Reads large skills"),
+            proto::control::BotSpawnRequest::new("reader", "Reads large skills")
+                .with_policy(policy),
         )
         .await?;
 
@@ -1073,9 +1097,7 @@ async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> Te
         result_text.contains("more)"),
         "expected bounded files manifest ellipsis: {result_text}"
     );
-    assert!(
-        result_text.contains("read_blob(id=") && !result_text.contains("[offloaded"),
-        "must point directly to the skill blob without double-offloading: {result_text}"
-    );
-    Ok(())
+    assert!(result_text.contains("truncated=true"));
+    assert!(!result_text.contains("[offloaded"));
+    Ok(result_text)
 }

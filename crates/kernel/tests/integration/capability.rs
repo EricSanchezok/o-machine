@@ -1611,8 +1611,6 @@ fn spawn_single_reply_remote_worker(
 #[tokio::test]
 async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves_raw_wire_names()
 -> TestResult {
-    use std::collections::BTreeMap;
-
     use kernel::bot::BotSender;
     use proto::policy::{BotPolicy, BotPolicyLayer, CapabilitySelector, PolicyRule};
 
@@ -1627,12 +1625,13 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
         "from-mac",
     );
 
-    let mut layers = BTreeMap::new();
-    layers.insert(
+    let mut policy = BotPolicy::default();
+    policy.layers.insert(
         "restrict".to_owned(),
         BotPolicyLayer {
             capabilities: Some(PolicyRule::All {
                 deny: vec![
+                    CapabilitySelector::Tool("talk".to_owned()),
                     CapabilitySelector::Tool("query_bots".to_owned()),
                     CapabilitySelector::Tool("read_skill".to_owned()),
                     CapabilitySelector::Tool("ext_ws-mac_ws__proc".to_owned()),
@@ -1641,10 +1640,6 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
             ..BotPolicyLayer::default()
         },
     );
-    let policy = BotPolicy {
-        layers,
-        ..BotPolicy::default()
-    };
 
     h.oracle.push_step(
         "bot",
@@ -1676,6 +1671,8 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
     let bot_sys = concat_parts_text(&bot_req.system);
     assert!(!bot_req.capability_names.iter().any(|n| n == "query_bots"));
     assert!(!bot_req.capability_names.iter().any(|n| n == "read_skill"));
+    assert!(!bot_sys.contains("`talk`"));
+    assert!(!bot_sys.contains("OMACHINE_SKILLS_DIR"));
     assert!(!bot_sys.contains("query_bots"));
     assert!(!bot_sys.contains("read_skill"));
     assert!(!bot_sys.contains("Timeline::Bot"));

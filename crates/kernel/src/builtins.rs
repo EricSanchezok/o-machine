@@ -125,27 +125,27 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SPAWN.to_owned(),
-                description: "Create a persistent specialist Bot and asynchronously enqueue optional initial task parts (returns immediately without waiting for completion). New Bots run in isolated contexts and cannot see your conversation history—include self-contained goals, facts, and needed blobs, and pass minimal `groups`/`skills` (plus optional `model`, `reasoning_effort`, and `labels`).".to_owned(),
+                description: "Create a reusable Bot for a distinct responsibility when no existing Bot fits. An optional first message starts work asynchronously.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
                     "properties": {
                         "name": { "type": "string", "description": "Short handle (e.g. 'code-reviewer')" },
-                        "role": { "type": "string", "description": "One-sentence responsibility summary" },
-                        "instructions": { "type": "string", "description": "Detailed domain or workflow system prompt for this Bot" },
+                        "role": { "type": "string", "description": "Briefly describe what this Bot handles over time." },
+                        "instructions": { "type": "string", "description": "Standing domain knowledge, principles and constraints. Put one-time requests in the first message." },
                         "groups": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional exact group names from `# Delegatable Bot Capability Groups` to mount (built-in tools are included automatically; omit to allow all Bot groups, or scope tightly to avoid tool clutter)"
+                            "description": "Exact capability group names to grant. Omit to allow all otherwise permitted groups."
                         },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional exact skill names from `# Delegatable Bot Skills` to mount (omit to allow all Skills)"
+                            "description": "Exact skill names to grant. Omit to allow all otherwise permitted skills."
                         },
                         "model": {
                             "type": "string",
-                            "description": "Optional model route alias from `# Available Bot Model Routes` or explicit `provider/model` ID (omit to inherit the default Bot model)"
+                            "description": "Model alias or provider/model ID. Omit to inherit the default Bot model."
                         },
                         "reasoning_effort": {
                             "type": "string",
@@ -157,7 +157,7 @@ impl SpawnCapability {
                             "additionalProperties": { "type": "string" },
                             "description": "Optional key-value tags for organizing and filtering Bots (up to 32 entries; lowercase ASCII keys; keys starting with 'kernel:' are reserved)"
                         },
-                        "parts": multimodal_parts_schema("Optional self-contained initial task parts delivered immediately")
+                        "parts": multimodal_parts_schema("Optional first message to the new Bot.")
                     },
                     "additionalProperties": false
                 }),
@@ -271,31 +271,31 @@ impl PatchBotCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_PATCH_BOT.to_owned(),
-                description: "Partially update an existing Bot's name, role, instructions, model, reasoning_effort, labels, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
+                description: "Change a Bot's lasting configuration. Changes persist immediately and apply on its next run. Send one-time requests as messages.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
                     "properties": {
                         "bot_id": { "type": "string", "description": "Target persistent Bot ID" },
                         "name": { "type": "string", "description": "Replacement short handle" },
-                        "role": { "type": "string", "description": "Replacement one-sentence responsibility summary" },
+                        "role": { "type": "string", "description": "Replacement ongoing responsibility." },
                         "instructions": {
                             "type": ["string", "null"],
-                            "description": "Replacement domain system prompt, or null to clear"
+                            "description": "Replacement standing guidance, or null to clear it."
                         },
                         "groups": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement exact capability group names from `# Delegatable Bot Capability Groups` (built-in tools are included automatically), or null to clear the capability mount restriction"
+                            "description": "Replacement group names, or null to clear this restriction."
                         },
                         "skills": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement exact skill names from `# Delegatable Bot Skills`, or null to clear the skill mount restriction"
+                            "description": "Replacement skill names, or null to clear this restriction."
                         },
                         "model": {
                             "type": ["string", "null"],
-                            "description": "Replacement model route alias from `# Available Bot Model Routes` or explicit `provider/model` ID, or null to revert to the default Bot model"
+                            "description": "Replacement model alias or provider/model ID, or null to use the default."
                         },
                         "reasoning_effort": {
                             "type": ["string", "null"],
@@ -414,9 +414,8 @@ impl StopCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_STOP.to_owned(),
-                description:
-                    "Interrupt a Bot's currently active run while preserving its identity and conversation history (use `close` to permanently retire a Bot instead)"
-                        .to_owned(),
+                description: "Interrupt a Bot's active work. Keep its role and history available."
+                    .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
@@ -464,7 +463,7 @@ impl CloseCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_CLOSE.to_owned(),
                 description:
-                    "Irreversibly retire a finished Bot: stops any active run, removes it from the live roster, blocks future `talk` calls, and triggers cleanup of its background processes, wakeups, and browser tabs"
+                    "Permanently retire a Bot and stop its work. It will leave the roster, stop receiving messages and lose its background processes, wakeups and browser tabs."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -624,13 +623,13 @@ impl TalkCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_TALK.to_owned(),
                 description:
-                    "Enqueue an asynchronous non-blocking message to a Bot ('<bot_id>') or, when called by a Bot, to 'foreground' (returns immediately without waiting for a reply)"
+                    "Send a message when the recipient needs to act or is waiting for a result. This can wake an idle recipient and returns without waiting for a reply."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["to", "parts"],
                     "properties": {
-                        "to": { "type": "string", "description": "Target '<bot_id>' (or 'foreground' when called by a Bot to report back to the coordinator)" },
+                        "to": { "type": "string", "description": "Recipient ID." },
                         "parts": multimodal_parts_schema("Non-empty array of message parts to deliver"),
                         "priority": {
                             "type": "string",
@@ -711,7 +710,7 @@ impl QueryBotsCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_QUERY_BOTS.to_owned(),
                 description:
-                    "Inspect one Bot's summary and mounted groups/skills by `bot_id`, or search/paginate Bots by status, in_roster, labels, and keyword (do not poll in a loop waiting for a running Bot; Bots report back via `talk`)"
+                    "Look up a Bot's existing summary, access and skills by ID, or search for suitable Bots. This is read-only and does not wake anyone. Reports can be stale. Avoid polling."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -897,9 +896,8 @@ impl ReadSkillCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_READ_SKILL.to_owned(),
-                description: format!(
-                    "Read SKILL.md (default, including its file manifest) or a nested relative UTF-8 file from a mounted Skill. If output is truncated, call `{KERNEL_CAPABILITY_READ_BLOB}` with the returned `blob_id` and `offset` to read the rest."
-                ),
+                description: "Read a skill's SKILL.md and file list, or one of its UTF-8 files."
+                    .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name"],
@@ -972,7 +970,11 @@ impl Capability for ReadSkillCapability {
         }
         out.push_str("\n\n");
         out.push_str(&loaded.content);
-        if loaded.truncated {
+        if loaded.truncated
+            && ctx.bot_policy.as_ref().is_none_or(|policy| {
+                policy.allows_capability(KERNEL_CAPABILITY_READ_BLOB, KERNEL_GROUP_NAME, None)
+            })
+        {
             let _ = write!(
                 out,
                 "\n[truncated at {} of {} bytes; call {KERNEL_CAPABILITY_READ_BLOB}(id=\"{}\", offset={}) to inspect the remainder]",

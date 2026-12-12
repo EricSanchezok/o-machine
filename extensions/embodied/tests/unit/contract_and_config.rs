@@ -592,14 +592,21 @@ fn base_capability_group_links_cleanly_and_avoids_jargon_or_cli_commands() -> Te
             TOOL_STOP,
             TOOL_OBSERVE,
         ] {
-            let expected = encode_remote_capability_name(&source_id, DEFAULT_EMBODIED_GROUP, tool);
+            assert!(raw_names.contains(&tool), "missing body operation {tool}");
+            let linked_name =
+                encode_remote_capability_name(&source_id, DEFAULT_EMBODIED_GROUP, tool);
             assert!(
-                linked_inst.text.contains(&expected),
-                "expected '{expected}' in linked instructions: {}",
-                linked_inst.text
+                !linked_inst.text.contains(&linked_name),
+                "shared guidance must be usable without access to {linked_name}"
             );
         }
-        assert!(linked_inst.text.contains("`talk`"));
+        assert!(!linked_inst.text.contains("`talk`"));
+        assert!(linked_inst.text.contains("do not attempt motion"));
+        assert!(
+            linked_inst
+                .text
+                .contains("Return results to anyone waiting")
+        );
         for forbidden in [
             "om embodied",
             "Part::Blob",

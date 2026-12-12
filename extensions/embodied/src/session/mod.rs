@@ -39,8 +39,8 @@ use crate::contract::{
     ActionMode, BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame,
     BodySenseRpcResponse, BodySpec, BodyStopCommand, BodyStopMode, CerebellumConfidence,
     CerebellumEscalation, CerebellumMediaFrame, CerebellumStepRequest, CerebellumStepResponse,
-    DEFAULT_EMBODIED_GROUP, Directive, EMBODIED_CONTROL_NAMESPACE, EmbodiedEmergencySource,
-    EmbodiedError, EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
+    DEFAULT_EMBODIED_GROUP, Directive, EmbodiedEmergencySource, EmbodiedError,
+    EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
     EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal, EmbodiedSessionEscalatedSignal,
     EscalationUrgency, HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES,
     Result, SIGNAL_SUFFIX_SESSION_CHANGED, SIGNAL_SUFFIX_SESSION_EMERGENCY,
@@ -1730,36 +1730,17 @@ impl SessionCoordinator {
 
         let per_body_budget = (MAX_BEFORE_INFER_BYTES / body_ids.len()).max(256);
         let mut out = Vec::with_capacity(body_ids.len());
-        let source_id = self.host.source_id();
-        let signal_prefix = self.host.signal_prefix();
-        let custom_node = (signal_prefix != EMBODIED_CONTROL_NAMESPACE).then_some(signal_prefix);
-
         for body_id in body_ids {
             let Some(session) = sessions.get(&body_id) else {
                 continue;
             };
             let online = self.bodies.is_online(&body_id);
-            let (raw_group, _) = self.bodies.mounted_group_info(&body_id);
-            let ns_group = raw_group
-                .as_deref()
-                .map(|g| namespace_remote_group(source_id, g));
-
             let mut body_text = String::new();
-            if let Some(node) = custom_node {
-                let _ = writeln!(body_text, "node={node}");
-            }
             let _ = writeln!(
                 body_text,
-                "online={} state={} safety_locked={} directive_rev={} cerebellum={}",
-                online,
-                session.state,
-                session.safety_locked,
-                session.directive_revision,
-                session.last_used_cerebellum_id.as_deref().unwrap_or("none")
+                "online={} state={} safety_locked={}",
+                online, session.state, session.safety_locked
             );
-            if let Some(ref g) = ns_group {
-                let _ = writeln!(body_text, "domain_tool_group={g}__*");
-            }
             if let Some(ref dir) = session.directive {
                 let _ = writeln!(
                     body_text,
@@ -2406,7 +2387,7 @@ impl SessionCoordinator {
         };
 
         let mut text = format!(
-            "[Embodied Escalation]\nbody_id: {body_id}\ncode: {}\nurgency: {}\nhalt_cerebellum: {}\ndirective_revision: {rev}\n",
+            "[Body update]\nbody_id: {body_id}\ncode: {}\nurgency: {}\npause_requested: {}\n",
             decision.code, decision.urgency, decision.halt_cerebellum
         );
         let untrusted_detail = match summary_preview {

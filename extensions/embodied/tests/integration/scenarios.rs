@@ -868,6 +868,10 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         "volatile Body telemetry must stay out of Zone 0..2 system prompt"
     );
     assert!(turn2_items.contains("<untrusted_body_telemetry body=\"craftbot\">"));
+    assert!(turn2_items.contains("online=true state="));
+    assert!(turn2_items.contains("safety_locked=false"));
+    assert!(!turn2_items.contains("domain_tool_group="));
+    assert!(!turn2_items.contains("directive_rev="));
     assert_eq!(
         turn2_items.matches("</untrusted_body_telemetry>").count(),
         1,
@@ -931,7 +935,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         if let EventKind::User { parts } = &e.kind {
             let has_text = parts
                 .iter()
-                .any(|p| matches!(p, Part::Text { text } if text.contains("thermal_overheat")));
+                .any(|p| matches!(p, Part::Text { text } if text.contains("[Body update]") && text.contains("thermal_overheat") && text.contains("pause_requested:") && !text.contains("halt_cerebellum")));
             let has_blob = parts
                 .iter()
                 .any(|p| matches!(p, Part::Blob { mime, .. } if mime == "image/jpeg"));
