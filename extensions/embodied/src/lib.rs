@@ -80,9 +80,9 @@ pub use contract::{
     SessionEmergencyStopRequest, SessionEmergencyStopResponse, SessionListRequest,
     SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceRequest,
     SessionTraceResponse, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
-    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name,
-    control_service_spec, sanitize_untrusted_text, signal_name, signal_specs,
-    validate_body_handshake, validate_cerebellum_spec, validate_identifier,
+    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, Utterance,
+    body_dynamic_group_name, control_service_spec, sanitize_untrusted_text, signal_name,
+    signal_specs, validate_body_handshake, validate_cerebellum_spec, validate_identifier,
     wrap_untrusted_body_telemetry,
 };
 #[cfg(feature = "host")]

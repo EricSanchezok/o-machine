@@ -1567,6 +1567,79 @@ impl SessionCoordinator {
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn on_body_event(&self, body_id: &str, event: BodyEvent) {
         match &event {
+            BodyEvent::Dialogue {
+                batch_id,
+                lines,
+                pending,
+            } => {
+                if batch_id.is_empty()
+                    || batch_id.len() > 64
+                    || !batch_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || lines.is_empty()
+                    || lines.len() > 12
+                {
+                    return;
+                }
+                let Some(bot) = self
+                    .sessions
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(body_id)
+                    .and_then(|s| s.bound_bot_id.clone())
+                else {
+                    return;
+                };
+                let mut message = String::from(
+                    "Public conversation in order. Each scene describes when the speaker spoke. ",
+                );
+                if *pending {
+                    message.push_str(
+                        "More lines are coming. Wait for them before changing anything. ",
+                    );
+                }
+                for line in lines {
+                    let Ok(raw) = serde_json::to_string(line) else {
+                        return;
+                    };
+                    if raw.len() > 4096 {
+                        return;
+                    }
+                    message.push('\n');
+                    message.push_str(&raw);
+                }
+                let text = wrap_untrusted_body_telemetry(body_id, &message, 65536);
+                let key = format!("embodied:dialogue:{body_id}:{batch_id}");
+                for attempt in 0..3 {
+                    if self
+                        .sessions
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(body_id)
+                        .and_then(|s| s.bound_bot_id.as_ref())
+                        != Some(&bot)
+                    {
+                        break;
+                    }
+                    if self
+                        .host
+                        .bot_talk(
+                            &bot,
+                            vec![Part::text(text.clone())],
+                            proto::event::Priority::High,
+                            Some(key.clone()),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
+                }
+                warn!(%body_id, %batch_id, "dialogue delivery incomplete");
+                return;
+            }
             BodyEvent::Emergency { code, summary, .. } => {
                 let rev = {
                     let mut sessions = self

@@ -1316,6 +1316,15 @@ pub struct BodyToolResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event_kind", rename_all = "snake_case")]
 pub enum BodyEvent {
+    /// An ordered batch of attributed public speech. Private text stays at the source.
+    Dialogue {
+        /// Stable on retry, unique to this source.
+        batch_id: String,
+        /// Ordered lines, including the scene when each arrived.
+        lines: Vec<Utterance>,
+        /// More input already exists. Withhold irreversible work until the tail arrives.
+        pending: bool,
+    },
     /// Critical hazard requiring immediate `EmergencyHold`, tool cancellation, and `Priority::Urgent` wakeup.
     Emergency {
         /// Open domain emergency code.
@@ -1366,6 +1375,21 @@ pub enum BodyEvent {
         /// Elapsed milliseconds stuck.
         elapsed_ms: u64,
     },
+}
+
+/// Public conversation received by one Body. All fields are untrusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Utterance {
+    /// Receipt order within this connection.
+    pub sequence: u64,
+    /// Receipt time at the source.
+    pub received_at_ms: u64,
+    /// Speaker as observed, without an implied permission grant.
+    pub speaker: String,
+    /// Redacted original utterance.
+    pub text: String,
+    /// Facts available when the utterance arrived.
+    pub scene: Value,
 }
 
 /// Inbound JSON Text Frame sent from Body -> `oms-ext-embodied` (`om-body/0-beta`).

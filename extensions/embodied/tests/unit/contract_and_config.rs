@@ -738,3 +738,13 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
         max_rate_hz: 10,
     }
 }
+
+#[test]
+fn public_dialogue_retains_order_and_tail() -> Result<(), serde_json::Error> {
+    let packet = serde_json::json!({"event_kind":"dialogue","batch_id":"sample-1","pending":true,
+        "lines":[{"sequence":1,"received_at_ms":8,"speaker":"Kai","text":"Four","scene":{}},
+        {"sequence":2,"received_at_ms":9,"speaker":"Kai","text":"Wait","scene":{"x":2}}]});
+    let event: om_ext_embodied::BodyEvent = serde_json::from_value(packet.clone())?;
+    assert_eq!(serde_json::to_value(event)?, packet);
+    Ok(())
+}

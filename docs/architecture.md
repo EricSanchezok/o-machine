@@ -109,3 +109,5 @@ flowchart LR
 3. Record durable design choices in [docs/decisions/](../docs/decisions/) when genuine alternatives exist.
 4. Update this document and the owning module docs in the same change.
 5. Run `node scripts/run-gates.mjs` and relevant crate tests; commit verified progress promptly in atomic commits.
+
+Public Body dialogue follows the bound Bot lease and bypasses alert cooldowns. See [Body work](specs/0035-embodied-work.md).
