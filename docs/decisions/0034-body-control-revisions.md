@@ -1,7 +1,7 @@
 # Bind execution to the Body control revision
 
 ## Status
-Proposed
+Accepted
 Class: architecture
 
 ## Context and Problem Statement

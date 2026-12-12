@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Internal `BodyTransport` abstractions, connection handles, and shared `om-body/0-alpha`
+//! Internal `BodyTransport` abstractions, connection handles, and shared `om-body/0-beta`
 //! handshake negotiation helpers shared by `ReverseWsTransport`, `ForwardWsTransport`, and
 //! `StdioTransport`.
 
@@ -18,9 +18,9 @@ use tokio::sync::mpsc;
 
 use crate::body::transport::frame::DecodedMediaFrame;
 use crate::contract::{
-    BODY_PROTOCOL_VERSION, BodyEvent, BodyExecuteAck, BodyExecuteCommand, BodyHandshake,
-    BodyHandshakeAck, BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame,
-    BodySenseRequest, BodyStopCommand, BodyToolCancelCommand, BodyToolProgress, BodyToolResult,
+    BODY_PROTOCOL_VERSION, BodyControlCommand, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
+    BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand, BodyOutboundEnvelope,
+    BodyPerceptionFrame, BodySenseRequest, BodyToolCancelCommand, BodyToolProgress, BodyToolResult,
     EmbodiedError, Result, validate_body_handshake,
 };
 
@@ -80,9 +80,9 @@ impl BodyConnectionHandle {
         self.send(BodyOutboundEnvelope::Execute(cmd)).await
     }
 
-    /// Sends a `body.stop` command.
-    pub(crate) async fn stop(&self, cmd: BodyStopCommand) -> Result<()> {
-        self.send(BodyOutboundEnvelope::Stop(cmd)).await
+    /// Sends a `body.control` command.
+    pub(crate) async fn control(&self, cmd: BodyControlCommand) -> Result<()> {
+        self.send(BodyOutboundEnvelope::Control(cmd)).await
     }
 
     /// Sends a pull `body.sense` request.
@@ -130,6 +130,13 @@ pub(crate) enum BodyTransportEvent {
     SenseResult {
         request_id: String,
         perception: Box<BodyPerceptionFrame>,
+    },
+    /// Authority after applying control.
+    ControlAck {
+        body_id: String,
+        directive_revision: u64,
+        control_revision: u64,
+        held: bool,
     },
     /// Execution ack returned by Body's local S0 layer.
     ExecuteAck {

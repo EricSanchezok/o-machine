@@ -36,8 +36,8 @@ use crate::body::{BodyConnectionHandle, BodyRegistry, ToolProgressSender};
 use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    ActionMode, BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame,
-    BodySenseRpcResponse, BodySpec, BodyStopCommand, BodyStopMode, CerebellumConfidence,
+    ActionMode, BodyControlCommand, BodyControlMode, BodyEvent, BodyExecuteAck, BodyHandshake,
+    BodyPerceptionFrame, BodySenseRpcResponse, BodySpec, CerebellumConfidence,
     CerebellumEscalation, CerebellumMediaFrame, CerebellumStepRequest, CerebellumStepResponse,
     DEFAULT_EMBODIED_GROUP, Directive, EmbodiedEmergencySource, EmbodiedError,
     EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
@@ -86,6 +86,7 @@ struct BodySession {
     directive: Option<Directive>,
     step_sequence: u64,
     execute_sequence: u64,
+    control_revision: u64,
     last_perception_sequence: u64,
     last_perception_at_ms: Option<i64>,
     last_summary_preview: Option<String>,
@@ -121,6 +122,7 @@ impl BodySession {
             directive: None,
             step_sequence: 0,
             execute_sequence: 0,
+            control_revision: 0,
             last_perception_sequence: 0,
             last_perception_at_ms: None,
             last_summary_preview: None,
@@ -217,7 +219,12 @@ fn bodies_bound_to_bot(sessions: &BTreeMap<String, BodySession>, bot_id: &BotId)
         .collect()
 }
 
-type TakeoverTransition = (bool, Option<BodyStopCommand>, Option<BotId>, SessionState);
+type TakeoverTransition = (
+    bool,
+    Option<BodyControlCommand>,
+    Option<BotId>,
+    SessionState,
+);
 
 fn apply_human_takeover_activate(
     session: &mut BodySession,
@@ -266,8 +273,8 @@ fn apply_human_takeover_activate(
         session.human_takeover_realtime_session_id = Some(rt_sid.to_owned());
         session.human_takeover_floor_epoch = epoch;
     }
-    let cmd = BodyStopCommand {
-        mode: BodyStopMode::SoftPause,
+    let cmd = BodyControlCommand {
+        mode: BodyControlMode::Manual,
         directive_revision: rev,
         reason,
     };
@@ -301,7 +308,22 @@ fn apply_human_takeover_release(
     } else {
         session.idle_or_locked_state()
     };
-    Some((true, None, session.bound_bot_id.clone(), session.state))
+    session.directive_revision = session.directive_revision.saturating_add(1);
+    let command = BodyControlCommand {
+        mode: if session.safety_locked {
+            BodyControlMode::SafetyLock
+        } else {
+            BodyControlMode::Release
+        },
+        directive_revision: session.directive_revision,
+        reason: "Manual control released".to_owned(),
+    };
+    Some((
+        true,
+        Some(command),
+        session.bound_bot_id.clone(),
+        session.state,
+    ))
 }
 
 struct CapturedBodySense {
@@ -502,6 +524,71 @@ impl SessionCoordinator {
         }
     }
 
+    /// Reassert a hold on a new transport. A reconnect is never a release.
+    pub(crate) async fn sync_control_hold(&self, body_id: &str) -> Result<()> {
+        let (directive_revision, state) = self.current_revision_and_state(body_id);
+        let mode = match state {
+            SessionState::SafetyLocked => BodyControlMode::SafetyLock,
+            SessionState::EmergencyHold => BodyControlMode::EmergencyHold,
+            SessionState::PausedByHuman => BodyControlMode::Manual,
+            _ => return Ok(()),
+        };
+        if let Some(handle) = self.bodies.connection_handle(body_id) {
+            handle
+                .control(BodyControlCommand {
+                    mode,
+                    directive_revision,
+                    reason: "Control remains suspended".into(),
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_control(
+        &self,
+        body_id: &str,
+        directive_revision: u64,
+        control_revision: u64,
+        held: bool,
+    ) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = sessions.get_mut(body_id) {
+            if control_revision < session.control_revision {
+                return;
+            }
+            session.control_revision = control_revision;
+            if held
+                && directive_revision == session.directive_revision
+                && !matches!(
+                    session.state,
+                    SessionState::PausedByHuman
+                        | SessionState::EmergencyHold
+                        | SessionState::SafetyLocked
+                )
+            {
+                session.safety_locked = true;
+                session.halt_actuation(
+                    SessionState::SafetyLocked,
+                    true,
+                    true,
+                    Some("Local interlock active".into()),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn control_revision(&self, body_id: &str) -> Option<u64> {
+        self.sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .map(|session| session.control_revision)
+    }
+
     /// Pushes an incoming atomic `BodyPerceptionFrame` into the Body's Latest-Wins slot and
     /// updates its lightweight `< 1 ms` `BeforeInfer` preview cache.
     pub(crate) async fn on_perception(&self, body_id: &str, frame: BodyPerceptionFrame) {
@@ -514,6 +601,10 @@ impl SessionCoordinator {
             let Some(session) = sessions.get_mut(body_id) else {
                 return;
             };
+            if frame.control_revision < session.control_revision {
+                return;
+            }
+            session.control_revision = frame.control_revision;
             session.last_perception_sequence = frame.sequence;
             session.last_perception_at_ms = Some(frame.timestamp_ms);
             session.last_summary_preview = Some(preview);
@@ -531,6 +622,8 @@ impl SessionCoordinator {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(session) = sessions.get_mut(body_id) {
+                session.control_revision = 0;
+                session.last_perception_sequence = 0;
                 session.cancel_in_flight_step();
                 session.cancel_all_tools();
                 if matches!(
@@ -660,6 +753,7 @@ impl SessionCoordinator {
             }
         }
 
+        self.sync_control_hold(body_id).await?;
         self.sync_bot_body_label(bot_id, KnownLabel::Observed(label_body_id))
             .await;
         self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Attached)
@@ -732,8 +826,8 @@ impl SessionCoordinator {
         }
         self.finalize_halt(
             &body_id,
-            Some(BodyStopCommand {
-                mode: BodyStopMode::SoftPause,
+            Some(BodyControlCommand {
+                mode: BodyControlMode::SoftPause,
                 directive_revision: rev,
                 reason: reason.to_owned(),
             }),
@@ -932,11 +1026,11 @@ impl SessionCoordinator {
 
         self.finalize_halt(
             &body_id,
-            Some(BodyStopCommand {
+            Some(BodyControlCommand {
                 mode: if emergency {
-                    BodyStopMode::EmergencyHold
+                    BodyControlMode::EmergencyHold
                 } else {
-                    BodyStopMode::SoftPause
+                    BodyControlMode::SoftPause
                 },
                 directive_revision: rev,
                 reason: reason_str,
@@ -974,6 +1068,7 @@ impl SessionCoordinator {
             let session = sessions
                 .entry(body_id.to_owned())
                 .or_insert_with(|| BodySession::new(body_id, cap, now_ms));
+            session.directive_revision = session.directive_revision.saturating_add(1);
             session.safety_locked = false;
             session.hold_reason = None;
             session.human_takeover_realtime_session_id = None;
@@ -992,6 +1087,15 @@ impl SessionCoordinator {
             }
         }
         let snap = self.snapshot_for_body(body_id);
+        if let Some(handle) = self.bodies.connection_handle(body_id) {
+            handle
+                .control(BodyControlCommand {
+                    mode: BodyControlMode::Release,
+                    directive_revision: snap.directive_revision,
+                    reason: reason_str.clone(),
+                })
+                .await?;
+        }
         emit_typed_signal(
             &*self.host,
             SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
@@ -1007,7 +1111,7 @@ impl SessionCoordinator {
         Ok(snap)
     }
 
-    /// Operator explicit safety lock (`-> SafetyLocked` + `body.stop(SoftPause)`).
+    /// Operator explicit safety lock (`-> SafetyLocked` + `body.control(SafetyLock)`).
     pub(crate) async fn lock_body(
         &self,
         body_id: &str,
@@ -1042,8 +1146,8 @@ impl SessionCoordinator {
         };
         self.finalize_halt(
             body_id,
-            Some(BodyStopCommand {
-                mode: BodyStopMode::SoftPause,
+            Some(BodyControlCommand {
+                mode: BodyControlMode::SafetyLock,
                 directive_revision: rev,
                 reason: reason_str.clone(),
             }),
@@ -1066,7 +1170,7 @@ impl SessionCoordinator {
         Ok(snap)
     }
 
-    /// Operator kill-switch (`PausedByHuman` + `body.stop(EmergencyHold)` + cancel in-flight S1/S2).
+    /// Operator kill-switch (`PausedByHuman` + `body.control(EmergencyHold)` + cancel in-flight S1/S2).
     pub(crate) async fn operator_emergency_stop(
         &self,
         target_body_id: Option<&str>,
@@ -1117,8 +1221,8 @@ impl SessionCoordinator {
 
             self.finalize_halt(
                 &body_id,
-                Some(BodyStopCommand {
-                    mode: BodyStopMode::EmergencyHold,
+                Some(BodyControlCommand {
+                    mode: BodyControlMode::EmergencyHold,
                     directive_revision: rev,
                     reason: reason_str.clone(),
                 }),
@@ -1178,6 +1282,7 @@ impl SessionCoordinator {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(s) = sessions.get_mut(body_id) {
+                s.control_revision = s.control_revision.max(perception.control_revision);
                 s.last_perception_sequence = perception.sequence;
                 s.last_perception_at_ms = Some(perception.timestamp_ms);
                 s.last_summary_preview =
@@ -1332,7 +1437,7 @@ impl SessionCoordinator {
         caller_cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
         let tool_cancel = caller_cancel.child();
-        let (tool_token_id, prev_state) = {
+        let (tool_token_id, prev_state, control_revision) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -1373,7 +1478,7 @@ impl SessionCoordinator {
             session
                 .active_tool_cancels
                 .insert(token_id, tool_cancel.clone());
-            (token_id, prev)
+            (token_id, prev, session.control_revision)
         };
 
         let _guard = ToolLeaseGuard {
@@ -1384,7 +1489,14 @@ impl SessionCoordinator {
         };
 
         self.bodies
-            .invoke_domain_tool(body_id, tool_name, args, progress_tx, &tool_cancel)
+            .invoke_domain_tool(
+                body_id,
+                tool_name,
+                control_revision,
+                args,
+                progress_tx,
+                &tool_cancel,
+            )
             .await
     }
 
@@ -1419,8 +1531,8 @@ impl SessionCoordinator {
                 };
                 self.finalize_halt(
                     body_id,
-                    Some(BodyStopCommand {
-                        mode: BodyStopMode::EmergencyHold,
+                    Some(BodyControlCommand {
+                        mode: BodyControlMode::EmergencyHold,
                         directive_revision: rev,
                         reason: format!("body emergency: {code}"),
                     }),
@@ -1496,8 +1608,8 @@ impl SessionCoordinator {
             {
                 let (rev, _) = self.current_revision_and_state(body_id);
                 let _ = handle
-                    .stop(BodyStopCommand {
-                        mode: BodyStopMode::SoftPause,
+                    .control(BodyControlCommand {
+                        mode: BodyControlMode::SoftPause,
                         directive_revision: rev,
                         reason: format!("body alert halt: {}", esc.code),
                     })
@@ -2214,6 +2326,7 @@ impl SessionCoordinator {
                 top1_probability: None,
                 normalized_entropy: None,
                 disposition: HysteresisDecisionKind::StepFailed,
+                execute_status: None,
                 execute_sequence: None,
                 escalation_code: None,
                 note: Some(format!("step failed: {error}")),
@@ -2285,8 +2398,8 @@ impl SessionCoordinator {
         };
         self.finalize_halt(
             body_id,
-            Some(BodyStopCommand {
-                mode: BodyStopMode::SoftPause,
+            Some(BodyControlCommand {
+                mode: BodyControlMode::SoftPause,
                 directive_revision: rev,
                 reason: "directive ttl expired".to_owned(),
             }),
@@ -2446,8 +2559,8 @@ impl SessionCoordinator {
         };
         self.finalize_halt(
             body_id,
-            Some(BodyStopCommand {
-                mode: BodyStopMode::SoftPause,
+            Some(BodyControlCommand {
+                mode: BodyControlMode::SoftPause,
                 directive_revision: rev,
                 reason: "cerebellum unavailable".to_owned(),
             }),
@@ -2496,13 +2609,13 @@ impl SessionCoordinator {
     async fn finalize_halt(
         &self,
         body_id: &str,
-        stop_cmd: Option<BodyStopCommand>,
+        stop_cmd: Option<BodyControlCommand>,
         reset_pair: Option<(String, String)>,
     ) {
         if let Some(cmd) = stop_cmd
             && let Some(handle) = self.bodies.connection_handle(body_id)
         {
-            let _ = handle.stop(cmd).await;
+            let _ = handle.control(cmd).await;
         }
         if let Some((cid, sid)) = reset_pair {
             self.cerebellums.reset_session(&cid, &sid).await;

@@ -29,9 +29,9 @@ use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_embodied::{
-    ActionMode, BODY_PROTOCOL_VERSION, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
-    BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope, BodyInvokeToolCommand,
-    BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyStopCommand,
+    ActionMode, BODY_PROTOCOL_VERSION, BodyControlCommand, BodyEvent, BodyExecuteAck,
+    BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope,
+    BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest,
     BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
     EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager, EmbodiedRuntimeConfig,
     MediaFrameCodec, MediaFrameHeader, MediaKindByte,
@@ -757,14 +757,14 @@ async fn handle_reset(
 }
 
 // ---------------------------------------------------------------------------
-// Real Loopback WebSocket Mock Body Client (`om-body/0-alpha` + `OMBF`)
+// Real Loopback WebSocket Mock Body Client (`om-body/0-beta` + `OMBF`)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct MockWsBody {
     pub(crate) ack: BodyHandshakeAck,
     out_tx: mpsc::Sender<Message>,
     pub(crate) executes: Arc<Mutex<Vec<BodyExecuteCommand>>>,
-    pub(crate) stops: Arc<Mutex<Vec<BodyStopCommand>>>,
+    pub(crate) controls: Arc<Mutex<Vec<BodyControlCommand>>>,
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
@@ -805,7 +805,7 @@ impl MockWsBody {
 
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(128);
         let executes = Arc::new(Mutex::new(Vec::new()));
-        let stops = Arc::new(Mutex::new(Vec::new()));
+        let controls = Arc::new(Mutex::new(Vec::new()));
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
@@ -813,7 +813,7 @@ impl MockWsBody {
         let cancel = CancelToken::new();
 
         let executes_bg = Arc::clone(&executes);
-        let stops_bg = Arc::clone(&stops);
+        let controls_bg = Arc::clone(&controls);
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
         let delay_bg = Arc::clone(&tool_delay_ms);
@@ -850,8 +850,15 @@ impl MockWsBody {
                                         let _ = tx_bg.send(Message::Text(s.into())).await;
                                     }
                                 }
-                                BodyOutboundEnvelope::Stop(cmd) => {
-                                    stops_bg.lock().await.push(cmd);
+                                BodyOutboundEnvelope::Control(cmd) => {
+                                    let ack = BodyInboundEnvelope::ControlAck {
+                                        mode: cmd.mode, directive_revision: cmd.directive_revision, control_revision: 0,
+                                        held: matches!(cmd.mode, om_ext_embodied::BodyControlMode::SafetyLock | om_ext_embodied::BodyControlMode::EmergencyHold | om_ext_embodied::BodyControlMode::Manual),
+                                    };
+                                    controls_bg.lock().await.push(cmd);
+                                    if let Ok(s) = serde_json::to_string(&ack) {
+                                        let _ = tx_bg.send(Message::Text(s.into())).await;
+                                    }
                                 }
                                 BodyOutboundEnvelope::Sense(BodySenseRequest { request_id, include_media, .. }) => {
                                     let mut frames = Vec::new();
@@ -881,6 +888,7 @@ impl MockWsBody {
                                     let res = BodyInboundEnvelope::SenseResult {
                                         request_id,
                                         perception: Box::new(BodyPerceptionFrame {
+                                            control_revision: 0,
                                             sequence: 900,
                                             timestamp_ms: 1_796_738_000_000,
                                             summary_text: "fresh sense snapshot".to_owned(),
@@ -945,7 +953,7 @@ impl MockWsBody {
             ack,
             out_tx,
             executes,
-            stops,
+            controls,
             tool_calls,
             tool_cancels,
             tool_delay_ms,
@@ -1019,6 +1027,7 @@ pub(crate) fn make_handshake(
         escalation_codes: vec!["goal_done".to_owned(), "blocked".to_owned()],
         domain_tools,
         skills: Vec::new(),
+        disconnect_policy: om_ext_embodied::DisconnectPolicy::Stop,
         require_safety_unlock,
         watchdog_ms: Some(3_000),
         hysteresis_hint: None,

@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `StdioTransport`: managed local NDJSON subprocess transport (`process-wrap` `ProcessGroup` /
-//! `JobObject` + `KillOnDrop`) speaking `om-body/0-alpha` over stdin/stdout lines.
+//! `JobObject` + `KillOnDrop`) speaking `om-body/0-beta` over stdin/stdout lines.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;

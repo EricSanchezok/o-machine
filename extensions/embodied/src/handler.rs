@@ -543,6 +543,9 @@ impl EmbodiedManager {
                     .on_connected(&body_id, connection_id, *handshake, handle)
                     .await;
                 self.sessions.ensure_session_loop(&body_id).await;
+                if let Err(error) = self.sessions.sync_control_hold(&body_id).await {
+                    tracing::warn!(%body_id, %error, "failed to restore control hold");
+                }
                 if caps_changed {
                     self.sync_all_capabilities().await;
                 }
@@ -562,6 +565,15 @@ impl EmbodiedManager {
                 ..
             } => {
                 self.bodies.complete_sense(&request_id, *perception).await;
+            }
+            BodyTransportEvent::ControlAck {
+                body_id,
+                directive_revision,
+                control_revision,
+                held,
+            } => {
+                self.sessions
+                    .confirm_control(&body_id, directive_revision, control_revision, held);
             }
             BodyTransportEvent::ExecuteAck { body_id, ack, .. } => {
                 if ack.status != crate::contract::BodyExecuteStatus::Accepted {

@@ -8,7 +8,7 @@
 //! and [Spec 0025](../../docs/specs/0025-embodied-extension.md).
 //!
 //! Minimal public API surface:
-//! - [`contract`]: Pure serializable Body Protocol (`om-body/0-alpha`), Cerebellum Policy
+//! - [`contract`]: Pure serializable Body Protocol (`om-body/0-beta`), Cerebellum Policy
 //!   Interface, Control RPC, and Bot tool DTOs + validators.
 //! - [`config::EmbodiedRuntimeConfig`]: Declarative hot-reloadable configuration.
 //! - [`client::EmbodiedControlClient`]: Typed `embodied.*` Control Plane trait for [`sdk::OMachineClient`].
@@ -51,28 +51,28 @@ pub use client::{EmbodiedControlClient, EmbodiedControlHandle, EmbodiedControlTr
 pub use config::EmbodiedRuntimeConfig;
 pub use contract::{
     ActionChunkPayload, ActionDimensionSpec, ActionMode, ActionSpaceSpec, ActiveExecution,
-    AttachToolArgs, BODY_PROTOCOL_VERSION, BodyBindCerebellumRequest, BodyEvent, BodyExecuteAck,
-    BodyExecuteCommand, BodyExecutePayload, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck,
-    BodyIdRequest, BodyInboundEnvelope, BodyInvokeToolCommand, BodyListRequest, BodyListResponse,
-    BodyOutboundEnvelope, BodyPatchRequest, BodyPerceptionFrame, BodySafetyLockRequest,
-    BodySenseRequest, BodySenseRpcRequest, BodySenseRpcResponse, BodySkillSpec, BodySpec,
-    BodyStopCommand, BodyStopMode, BodySummary, BodyTokenCreateResponse, BodyToolCancelCommand,
-    BodyToolPart, BodyToolProgress, BodyToolResult, BodyTransportSpec, BodyUpsertRequest,
-    CerebellumActionRequest, CerebellumChunkSpec, CerebellumConfidence, CerebellumDecision,
-    CerebellumDirectiveInput, CerebellumEscalation, CerebellumIdRequest, CerebellumListRequest,
-    CerebellumListResponse, CerebellumMediaFrame, CerebellumPatchRequest,
-    CerebellumPerceptionInput, CerebellumProtocol, CerebellumSpec, CerebellumStepRequest,
-    CerebellumStepResponse, CerebellumSummary, CerebellumTestReport, CerebellumUpsertRequest,
-    DEFAULT_EMBODIED_GROUP, DecisionAxisSpec, DetachToolArgs, Directive, DiscreteOption,
-    EMBODIED_CONTROL_NAMESPACE, EMBODIED_EXTENSION_ID, EmbodiedBodyOfflineSignal,
-    EmbodiedBodyOnlineSignal, EmbodiedConfigTestReport, EmbodiedEmergencySource, EmbodiedError,
-    EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity,
-    EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
-    EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal, EmbodiedSessionEscalatedSignal,
-    EmbodiedStatusReport, EscalationUrgency, HOOK_EMBODIED_STATE, HysteresisDecisionKind,
-    HysteresisHint, LABEL_EMBODIED_BODY, ListBodiesToolArgs, MediaFrameRef, MediaStreamSpec,
-    NamedTensor, ObserveToolArgs, RemoveResponse, Result, SIGNAL_BODY_OFFLINE, SIGNAL_BODY_ONLINE,
-    SIGNAL_REGISTRY_CHANGED, SIGNAL_SESSION_CHANGED, SIGNAL_SESSION_EMERGENCY,
+    AttachToolArgs, BODY_PROTOCOL_VERSION, BodyBindCerebellumRequest, BodyControlCommand,
+    BodyControlMode, BodyEvent, BodyExecuteAck, BodyExecuteCommand, BodyExecutePayload,
+    BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyIdRequest, BodyInboundEnvelope,
+    BodyInvokeToolCommand, BodyListRequest, BodyListResponse, BodyOutboundEnvelope,
+    BodyPatchRequest, BodyPerceptionFrame, BodySafetyLockRequest, BodySenseRequest,
+    BodySenseRpcRequest, BodySenseRpcResponse, BodySkillSpec, BodySpec, BodySummary,
+    BodyTokenCreateResponse, BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
+    BodyTransportSpec, BodyUpsertRequest, CerebellumActionRequest, CerebellumChunkSpec,
+    CerebellumConfidence, CerebellumDecision, CerebellumDirectiveInput, CerebellumEscalation,
+    CerebellumIdRequest, CerebellumListRequest, CerebellumListResponse, CerebellumMediaFrame,
+    CerebellumPatchRequest, CerebellumPerceptionInput, CerebellumProtocol, CerebellumSpec,
+    CerebellumStepRequest, CerebellumStepResponse, CerebellumSummary, CerebellumTestReport,
+    CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DecisionAxisSpec, DetachToolArgs, Directive,
+    DisconnectPolicy, DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EMBODIED_EXTENSION_ID,
+    EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal, EmbodiedConfigTestReport,
+    EmbodiedEmergencySource, EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal,
+    EmbodiedRegistryEntity, EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame,
+    EmbodiedSessionChangeKind, EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal,
+    EmbodiedSessionEscalatedSignal, EmbodiedStatusReport, EscalationUrgency, HOOK_EMBODIED_STATE,
+    HysteresisDecisionKind, HysteresisHint, LABEL_EMBODIED_BODY, ListBodiesToolArgs, MediaFrameRef,
+    MediaStreamSpec, NamedTensor, ObserveToolArgs, RemoveResponse, Result, SIGNAL_BODY_OFFLINE,
+    SIGNAL_BODY_ONLINE, SIGNAL_REGISTRY_CHANGED, SIGNAL_SESSION_CHANGED, SIGNAL_SESSION_EMERGENCY,
     SIGNAL_SESSION_ESCALATED, SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SIGNAL_SUFFIX_BODY_OFFLINE,
     SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED, SIGNAL_SUFFIX_SESSION_CHANGED,
     SIGNAL_SUFFIX_SESSION_EMERGENCY, SIGNAL_SUFFIX_SESSION_ESCALATED,

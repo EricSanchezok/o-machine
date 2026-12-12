@@ -28,8 +28,8 @@ pub const EMBODIED_EXTENSION_ID: &str = "embodied";
 pub const EMBODIED_CONTROL_NAMESPACE: &str = "embodied";
 /// Default raw Capability Group name for the base 6 Bot tools (`ext_embodied_body__*`).
 pub const DEFAULT_EMBODIED_GROUP: &str = "body";
-/// Wire protocol version for external Body Adapters (`om-body/0-alpha`).
-pub const BODY_PROTOCOL_VERSION: &str = "om-body/0-alpha";
+/// Wire protocol version for external Body Adapters (`om-body/0-beta`).
+pub const BODY_PROTOCOL_VERSION: &str = "om-body/0-beta";
 /// `BeforeInfer` hook identifier injecting compact bound-body telemetry into `Zone 3A`.
 pub const HOOK_EMBODIED_STATE: &str = "embodied_state";
 /// Extension-namespaced `Bot.labels` coordinate key (`ext:embodied:body`) binding a specialist
@@ -105,7 +105,7 @@ pub const CONTROL_SESSION_INSPECT: &str = "session.inspect";
 pub const CONTROL_SESSION_TRACE: &str = "session.trace";
 /// Forcefully detach a Body session from its bound Bot.
 pub const CONTROL_SESSION_DETACH: &str = "session.detach";
-/// Trigger operator emergency stop (`PausedByHuman` + `body.stop(EmergencyHold)`).
+/// Trigger operator emergency stop (`PausedByHuman` + `body.control(EmergencyHold)`).
 pub const CONTROL_SESSION_EMERGENCY_STOP: &str = "session.emergency_stop";
 
 /// Relative `SignalBus` event suffixes combined with the active instance prefix via [`signal_name`].
@@ -828,7 +828,7 @@ pub struct CerebellumStepResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Body Protocol (`om-body/0-alpha`) & Body Registry DTOs
+// Body Protocol (`om-body/0-beta`) & Body Registry DTOs
 // ---------------------------------------------------------------------------
 
 /// Transport mechanism connecting `oms-ext-embodied` with an external Body Adapter.
@@ -963,10 +963,21 @@ pub struct BodySkillSpec {
     pub content: String,
 }
 
+/// What the Body may initiate while the controlling connection is down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectPolicy {
+    /// Stop voluntary actuation. Hardware safety remains independent.
+    #[default]
+    Stop,
+    /// Permit declared local protection when no hold is active.
+    LocalProtection,
+}
+
 /// Initial self-description sent by an external Body Adapter upon connecting (`body.handshake`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyHandshake {
-    /// Must equal [`BODY_PROTOCOL_VERSION`] (`"om-body/0-alpha"`).
+    /// Must equal [`BODY_PROTOCOL_VERSION`] (`"om-body/0-beta"`).
     pub protocol_version: String,
     /// Body identifier matching the registered `BodySpec::id` (and Bearer token).
     pub body_id: String,
@@ -1004,6 +1015,9 @@ pub struct BodyHandshake {
     /// Optional operational manuals mounted via `UpcallKind::Skill`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<BodySkillSpec>,
+    /// Local protection allowed after transport loss.
+    #[serde(default)]
+    pub disconnect_policy: DisconnectPolicy,
     /// Explicit safety-lock declaration: `true` enforces `SafetyLocked` on attach until operator `unlock`.
     #[serde(default)]
     pub require_safety_unlock: bool,
@@ -1021,7 +1035,7 @@ pub struct BodyHandshake {
 /// Handshake acknowledgement sent from `oms-ext-embodied` to the Body (`body.handshake_ack`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodyHandshakeAck {
-    /// Confirmed protocol version (`"om-body/0-alpha"`).
+    /// Confirmed protocol version (`"om-body/0-beta"`).
     pub protocol_version: String,
     /// Confirmed Body identifier.
     pub body_id: String,
@@ -1057,6 +1071,8 @@ pub struct MediaFrameRef {
 /// Atomic same-tick perception frame pushed by Body (`body.perception`) or returned by `body.sense`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyPerceptionFrame {
+    /// Authority under which this sample was captured.
+    pub control_revision: u64,
     /// Strictly monotonic per-connection sequence number.
     pub sequence: u64,
     /// Body-reported Unix timestamp in milliseconds.
@@ -1114,6 +1130,10 @@ pub enum BodyExecutePayload {
 /// Command sent from `oms-ext-embodied` to Body (`body.execute`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyExecuteCommand {
+    /// Authority of the observation used for this decision.
+    pub control_revision: u64,
+    /// Original observation sequence, independent of dispatch order.
+    pub source_perception_sequence: u64,
     /// Active `Directive` revision that produced this command.
     pub directive_revision: u64,
     /// Strictly monotonic command sequence number.
@@ -1128,6 +1148,8 @@ pub struct BodyExecuteCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BodyExecuteStatus {
+    /// Not started. A new decision may try again from a new sample.
+    Deferred,
     /// Accepted by local S0 controller.
     Accepted,
     /// Dropped because `sequence` was non-monotonic or `valid_until_ms` expired.
@@ -1148,21 +1170,27 @@ pub struct BodyExecuteAck {
     pub reason: Option<String>,
 }
 
-/// Stop mode sent to Body (`body.stop`).
+/// Stop mode sent to Body (`body.control`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BodyStopMode {
+pub enum BodyControlMode {
+    /// Operator interlock. Only explicit release restores remote control.
+    SafetyLock,
+    /// An operator has assumed direct control.
+    Manual,
+    /// Release remote holds without reviving interrupted work.
+    Release,
     /// Controlled deceleration / pause retaining safe posture.
     SoftPause,
     /// Immediate hardware/simulation emergency stop.
     EmergencyHold,
 }
 
-/// Stop command sent from `oms-ext-embodied` to Body (`body.stop`).
+/// Stop command sent from `oms-ext-embodied` to Body (`body.control`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodyStopCommand {
+pub struct BodyControlCommand {
     /// Stop severity.
-    pub mode: BodyStopMode,
+    pub mode: BodyControlMode,
     /// Current `directive_revision`.
     pub directive_revision: u64,
     /// Human-readable stop reason.
@@ -1185,6 +1213,8 @@ pub struct BodySenseRequest {
 /// System-2 domain tool invocation forwarded from Brain to Body (`body.invoke_tool`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodyInvokeToolCommand {
+    /// Body authority when this invocation began.
+    pub control_revision: u64,
     /// Correlation call identifier.
     pub call_id: String,
     /// Raw `CapabilitySpec::name` declared in `body.handshake.domain_tools`.
@@ -1304,7 +1334,7 @@ pub enum BodyEvent {
     },
 }
 
-/// Inbound JSON Text Frame sent from Body -> `oms-ext-embodied` (`om-body/0-alpha`).
+/// Inbound JSON Text Frame sent from Body -> `oms-ext-embodied` (`om-body/0-beta`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BodyInboundEnvelope {
@@ -1325,6 +1355,18 @@ pub enum BodyInboundEnvelope {
     /// Execution acknowledgement for `body.execute`.
     #[serde(rename = "body.execute_ack")]
     ExecuteAck(BodyExecuteAck),
+    /// Confirmation after the Body applied a control command.
+    #[serde(rename = "body.control_ack")]
+    ControlAck {
+        /// Task revision sent in the request.
+        directive_revision: u64,
+        /// Effective local control revision.
+        control_revision: u64,
+        /// Requested transition.
+        mode: BodyControlMode,
+        /// Whether motion remains inhibited.
+        held: bool,
+    },
     /// In-flight tool liveness heartbeat.
     #[serde(rename = "body.tool_progress")]
     ToolProgress(BodyToolProgress),
@@ -1342,7 +1384,7 @@ pub enum BodyInboundEnvelope {
     },
 }
 
-/// Outbound JSON Text Frame sent from `oms-ext-embodied` -> Body (`om-body/0-alpha`).
+/// Outbound JSON Text Frame sent from `oms-ext-embodied` -> Body (`om-body/0-beta`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BodyOutboundEnvelope {
@@ -1364,8 +1406,8 @@ pub enum BodyOutboundEnvelope {
     #[serde(rename = "body.execute")]
     Execute(BodyExecuteCommand),
     /// Stop Body execution.
-    #[serde(rename = "body.stop")]
-    Stop(BodyStopCommand),
+    #[serde(rename = "body.control")]
+    Control(BodyControlCommand),
     /// Invoke a Body-declared System-2 domain tool.
     #[serde(rename = "body.invoke_tool")]
     InvokeTool(BodyInvokeToolCommand),
@@ -1525,6 +1567,9 @@ pub struct SessionTraceEntry {
     pub normalized_entropy: Option<f32>,
     /// Hysteresis / arbitration disposition.
     pub disposition: HysteresisDecisionKind,
+    /// Admission at the Body. Absence leaves the outcome unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_status: Option<BodyExecuteStatus>,
     /// Dispatched `body.execute` command sequence (when executed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execute_sequence: Option<u64>,
@@ -1844,7 +1889,7 @@ pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
     Ok(())
 }
 
-/// Validates a [`BodyHandshake`] according to `om-body/0-alpha` and Spec 0020 strict schema rules.
+/// Validates a [`BodyHandshake`] according to `om-body/0-beta` and Spec 0020 strict schema rules.
 pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> Result<()> {
     if handshake.protocol_version != BODY_PROTOCOL_VERSION {
         return Err(EmbodiedError::Incompatible(format!(

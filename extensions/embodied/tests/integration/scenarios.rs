@@ -12,13 +12,12 @@ use kernel::bot::BotSender;
 use kernel::capability::Caller;
 use om_ext_embodied::{
     ActionDimensionSpec, ActionMode, ActionSpaceSpec, ActiveExecution, BODY_PROTOCOL_VERSION,
-    BodyBindCerebellumRequest, BodyEvent, BodyExecutePayload, BodyPerceptionFrame,
-    BodySafetyLockRequest, BodySkillSpec, BodyStopMode, BodyTransportSpec, BodyUpsertRequest,
-    CerebellumProtocol, CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DiscreteOption,
-    EmbodiedControlClient as _, EmbodiedRuntimeConfig, HysteresisDecisionKind, LABEL_EMBODIED_BODY,
-    MediaFrameHeader, SessionEmergencyStopRequest, SessionState, SessionTraceRequest, TOOL_ATTACH,
-    TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP,
-    body_dynamic_group_name,
+    BodyBindCerebellumRequest, BodyControlMode, BodyEvent, BodyExecutePayload, BodyPerceptionFrame,
+    BodySafetyLockRequest, BodySkillSpec, BodyTransportSpec, BodyUpsertRequest, CerebellumProtocol,
+    CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DiscreteOption, EmbodiedControlClient as _,
+    EmbodiedRuntimeConfig, HysteresisDecisionKind, LABEL_EMBODIED_BODY, MediaFrameHeader,
+    SessionEmergencyStopRequest, SessionState, SessionTraceRequest, TOOL_ATTACH, TOOL_DETACH,
+    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name,
 };
 use proto::capability::{
     CapabilityCall, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
@@ -73,6 +72,7 @@ fn simple_perception(
     active: Option<ActiveExecution>,
 ) -> BodyPerceptionFrame {
     BodyPerceptionFrame {
+        control_revision: 0,
         sequence: seq,
         timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 50,
         summary_text: summary.to_owned(),
@@ -297,6 +297,8 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
     {
         let execs = body.executes.lock().await;
         assert_eq!(execs.len(), 1);
+        assert_eq!(execs[0].source_perception_sequence, 2);
+        assert_eq!(execs[0].control_revision, 0);
         match &execs[0].payload {
             BodyExecutePayload::Discrete {
                 option_id,
@@ -540,6 +542,16 @@ async fn scenario_3_safety_unlock_kill_switch_and_realtime_floor_control() -> Te
         .await?;
     assert_eq!(unlocked.state, SessionState::ReadyIdle);
     assert!(!unlocked.safety_locked);
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            body.controls
+                .lock()
+                .await
+                .iter()
+                .any(|cmd| cmd.mode == BodyControlMode::Release)
+        })
+        .await
+    );
 
     harness.oracle.push_turn(vec![CapabilityCall::new(
         "c3",
@@ -663,7 +675,7 @@ async fn scenario_3_safety_unlock_kill_switch_and_realtime_floor_control() -> Te
         .await
     );
 
-    // Operator global kill-switch -> PausedByHuman + body.stop(EmergencyHold)!
+    // Operator global kill-switch -> PausedByHuman + body.control(EmergencyHold)!
     let stop_resp = harness
         .admin
         .embodied_session_emergency_stop(&SessionEmergencyStopRequest {
@@ -674,11 +686,11 @@ async fn scenario_3_safety_unlock_kill_switch_and_realtime_floor_control() -> Te
     assert_eq!(stop_resp.stopped_bodies, vec!["arm_safe".to_owned()]);
     assert!(
         wait_until(Duration::from_secs(3), || async {
-            body.stops
+            body.controls
                 .lock()
                 .await
                 .iter()
-                .any(|s| s.mode == BodyStopMode::EmergencyHold)
+                .any(|s| s.mode == BodyControlMode::EmergencyHold)
         })
         .await
     );
@@ -1518,7 +1530,7 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
         "observe must use RFC 3339 observed_utc instead of raw timestamp_ms: {obs}"
     );
 
-    // Closing Bot (`bot.close`) must deterministically send `body.stop` and detach!
+    // Closing Bot (`bot.close`) must deterministically send `body.control` and detach!
     let _ = harness.admin.bots().close(&bot.id).await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -1531,7 +1543,7 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
         .await,
         "BotStatus::Closed must detach leased Body deterministically"
     );
-    assert_ne!(body.stops.lock().await.len(), 0);
+    assert_ne!(body.controls.lock().await.len(), 0);
 
     // Revoking Body Bearer token must drop live connection and reject reconnect!
     let rev = harness.admin.embodied_body_token_revoke("cam_body").await?;
@@ -2367,11 +2379,11 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
         "halt_cerebellum Alert must transition CerebellumActive -> ReadyIdle and escalate once"
     );
     assert!(
-        body.stops
+        body.controls
             .lock()
             .await
             .iter()
-            .any(|s| s.mode == BodyStopMode::SoftPause),
+            .any(|s| s.mode == BodyControlMode::SoftPause),
         "halt_cerebellum Alert must dispatch SoftPause to Body"
     );
     let _ = harness.wait_bot_idle(&bot.id).await?;
@@ -3084,7 +3096,7 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
     );
 
     // 2. Open a robot teleop realtime room linked via `resource_key = "body:dual_arm"` ->
-    //    `realtime.floor.acquire` drives `embodied` directly into `PausedByHuman` + `SoftPause`!
+    //    `realtime.floor.acquire` drives `embodied` directly into `PausedByHuman` + `Manual`!
     let robot_open = harness
         .admin
         .realtime_session_open(
@@ -3132,14 +3144,14 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
     );
     assert!(
         wait_until(Duration::from_secs(3), || async {
-            body.stops
+            body.controls
                 .lock()
                 .await
                 .iter()
-                .any(|s| s.mode == BodyStopMode::SoftPause)
+                .any(|s| s.mode == BodyControlMode::Manual)
         })
         .await,
-        "realtime.floor.acquire takeover must dispatch SoftPause stop command to Body"
+        "realtime.floor.acquire takeover must dispatch Manual stop command to Body"
     );
 
     // 2b. An unrelated `realtime.session.closed` targeting `dual_arm` from a DIFFERENT session_id
@@ -4090,6 +4102,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
     //    MUST NOT emit `StepFailed`, and MUST NOT increment circuit-breaker failure count!
     for seq in 1..=3 {
         body.send_perception(BodyPerceptionFrame {
+            control_revision: 0,
             sequence: seq,
             timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 100,
             summary_text: "Lobby (not connected to any server)".to_owned(),

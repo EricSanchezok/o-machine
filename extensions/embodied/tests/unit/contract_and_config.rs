@@ -730,6 +730,7 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
             description: "Manual for generic test body".to_owned(),
             content: "# Generic Body\nFollow standard rules.".to_owned(),
         }],
+        disconnect_policy: om_ext_embodied::DisconnectPolicy::Stop,
         require_safety_unlock: false,
         watchdog_ms: Some(3_000),
         hysteresis_hint: None,

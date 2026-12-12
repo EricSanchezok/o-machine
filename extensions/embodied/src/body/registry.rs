@@ -38,9 +38,9 @@ use crate::body::transport::{BodyConnectionHandle, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyHandshake, BodyInvokeToolCommand, BodyPatchRequest, BodyPerceptionFrame, BodySenseRequest,
-    BodySpec, BodyStopCommand, BodyStopMode, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
-    BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame,
+    BodyControlCommand, BodyControlMode, BodyHandshake, BodyInvokeToolCommand, BodyPatchRequest,
+    BodyPerceptionFrame, BodySenseRequest, BodySpec, BodyToolCancelCommand, BodyToolPart,
+    BodyToolProgress, BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame,
     EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal, EmbodiedError, EmbodiedRegistryAction,
     EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, MediaFrameRef, Result,
     SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
@@ -603,8 +603,8 @@ impl BodyRegistry {
         if let Some(slot) = removed_slot {
             let _ = slot
                 .handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
+                .control(BodyControlCommand {
+                    mode: BodyControlMode::SoftPause,
                     directive_revision: 0,
                     reason: "body removed by operator".to_owned(),
                 })
@@ -673,8 +673,8 @@ impl BodyRegistry {
             .map(|s| s.handle.clone());
         if let Some(slot) = live_handle {
             let _ = slot
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
+                .control(BodyControlCommand {
+                    mode: BodyControlMode::SoftPause,
                     directive_revision: 0,
                     reason: "body token revoked".to_owned(),
                 })
@@ -1064,6 +1064,7 @@ impl BodyRegistry {
         &self,
         body_id: &str,
         tool_name: &str,
+        control_revision: u64,
         args: Value,
         progress_tx: Option<ToolProgressSender>,
         cancel: &CancelToken,
@@ -1083,6 +1084,7 @@ impl BodyRegistry {
 
         if let Err(err) = handle
             .invoke_tool(BodyInvokeToolCommand {
+                control_revision,
                 call_id: call_id.clone(),
                 tool_name: tool_name.to_owned(),
                 args,
