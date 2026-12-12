@@ -1274,7 +1274,7 @@ pub struct JobGetResponse {
     pub recent_runs: Vec<JobRunRecord>,
 }
 
-/// Request for `scheduler.job.create` (and underlying payload of `ext_scheduler_jobs__create`).
+/// Request for `scheduler.job.create` (Control Plane & engine request; also constructed from flat `ext_scheduler_jobs__create` args).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobCreateRequest {
@@ -1322,7 +1322,7 @@ pub struct JobCreateResponse {
     pub job: JobRecord,
 }
 
-/// Request for `scheduler.job.update` (and underlying payload of `ext_scheduler_jobs__update`).
+/// Request for `scheduler.job.update` (Control Plane & engine request; also constructed from flat `ext_scheduler_jobs__update` args).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobUpdateRequest {
@@ -1369,11 +1369,32 @@ pub struct JobUpdateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     /// Optional update (`Some(Some(n))`) or clear (`Some(None)`) for `max_runs`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_runs: Option<Option<u32>>,
     /// Optional update (`Some(Some(iso))`) or clear (`Some(None)`) for `expires_at`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expires_at: Option<Option<String>>,
+}
+
+/// Deserializes a nullable patch field where omitted -> `None`, explicit JSON `null` ->
+/// `Some(None)`, and a concrete value -> `Some(Some(val))`.
+#[allow(clippy::option_option)]
+pub(crate) fn deserialize_nullable_patch<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Response for `scheduler.job.update`.

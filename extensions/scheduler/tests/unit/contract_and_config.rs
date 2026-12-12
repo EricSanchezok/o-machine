@@ -428,3 +428,87 @@ fn scheduler_capability_effects_are_valid_and_semantically_honest() -> TestResul
     }
     Ok(())
 }
+
+#[test]
+fn flat_scheduler_tool_schemas_omit_ops_knobs_and_nullable_patch_distinguishes_null() -> TestResult
+{
+    use om_ext_scheduler::{
+        JobUpdateRequest, SCHEDULER_JOBS_GROUP, SchedulerManager, TOOL_JOBS_CREATE,
+        TOOL_JOBS_UPDATE,
+    };
+
+    let groups = SchedulerManager::capability_groups();
+    let jobs = groups
+        .iter()
+        .find(|g| g.name == SCHEDULER_JOBS_GROUP)
+        .ok_or("missing jobs group")?;
+
+    for tool_name in [TOOL_JOBS_CREATE, TOOL_JOBS_UPDATE] {
+        let spec = jobs
+            .entries
+            .iter()
+            .find(|e| e.name == tool_name)
+            .ok_or_else(|| format!("missing tool '{tool_name}'"))?;
+        let schema_str = spec.params_schema.to_string();
+        assert!(
+            !schema_str.contains("oneOf") && !schema_str.contains("anyOf"),
+            "{tool_name} must stay flat without oneOf/anyOf"
+        );
+        let props = spec.params_schema["properties"]
+            .as_object()
+            .ok_or("missing properties object")?;
+        for expected in [
+            "title",
+            "prompt",
+            "after_secs",
+            "at",
+            "cron",
+            "tz",
+            "every_secs",
+            "idle_secs",
+            "on_signal",
+        ] {
+            assert!(
+                props.contains_key(expected),
+                "{tool_name} must expose flat '{expected}'"
+            );
+        }
+        for removed in [
+            "trigger",
+            "target",
+            "overlap_policy",
+            "misfire_policy",
+            "jitter_secs",
+            "cooldown_secs",
+            "metadata",
+            "on_bot_close",
+            "data",
+        ] {
+            assert!(
+                !props.contains_key(removed),
+                "{tool_name} must not expose legacy/ops field '{removed}'"
+            );
+        }
+    }
+
+    let omitted: JobUpdateRequest = serde_json::from_value(json!({ "key": "k" }))?;
+    assert_eq!(omitted.max_runs, None);
+    assert_eq!(omitted.expires_at, None);
+
+    let cleared: JobUpdateRequest =
+        serde_json::from_value(json!({ "key": "k", "max_runs": null, "expires_at": null }))?;
+    assert_eq!(cleared.max_runs, Some(None));
+    assert_eq!(cleared.expires_at, Some(None));
+
+    let updated: JobUpdateRequest = serde_json::from_value(json!({
+        "key": "k",
+        "max_runs": 5,
+        "expires_at": "2030-01-01T00:00:00Z"
+    }))?;
+    assert_eq!(updated.max_runs, Some(Some(5)));
+    assert_eq!(
+        updated.expires_at,
+        Some(Some("2030-01-01T00:00:00Z".to_owned()))
+    );
+    Ok(())
+}

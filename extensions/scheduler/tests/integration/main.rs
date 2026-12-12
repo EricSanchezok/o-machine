@@ -412,8 +412,8 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
             json!({
                 "title": "Hydrate reminder",
                 "key": "hydrate",
-                "trigger": { "kind": "at", "after_secs": 1 },
-                "target": { "prompt": "SECRET_PROMPT_DO_NOT_LEAK_IN_ZONE3A: drink water" }
+                "after_secs": 1,
+                "prompt": "SECRET_PROMPT_DO_NOT_LEAK_IN_ZONE3A: drink water"
             }),
         ),
         CapabilityCall::new(
@@ -422,8 +422,8 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
             json!({
                 "title": "Weekday morning brief",
                 "key": "morning-brief",
-                "trigger": { "kind": "cron", "expr": "0 9 * * 1-5" },
-                "target": { "kind": "foreground", "prompt": "ANOTHER_SECRET_CRON_PROMPT" }
+                "cron": "0 9 * * 1-5",
+                "prompt": "ANOTHER_SECRET_CRON_PROMPT"
             }),
         ),
     ]);
@@ -1707,6 +1707,67 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
 /// Scenario 8 (ADR 0019 alignment): kernel precompiled JSON Schema validation rejects nested
 /// `trigger` and `target` field typos with self-correcting `"did you mean"` hints before calling
 /// `oms-ext-scheduler`, and surfaces semantic `[not_found]` errors without legacy wrapping.
+fn build_invalid_flat_scheduler_calls(h: &SchedulerHarness) -> Vec<CapabilityCall> {
+    vec![
+        CapabilityCall::new(
+            "bad_trigger_typo",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({ "title": "Typo in trigger", "after_sec": 30, "prompt": "check" }),
+        ),
+        CapabilityCall::new(
+            "bad_prompt_typo",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({ "title": "Typo in prompt", "after_secs": 30, "promtp": "check" }),
+        ),
+        CapabilityCall::new(
+            "legacy_wrapper_rejected",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Legacy wrapper",
+                "prompt": "check",
+                "trigger": { "kind": "at", "after_secs": 30 },
+                "overlap_policy": "skip"
+            }),
+        ),
+        CapabilityCall::new(
+            "conflict_triggers",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({ "title": "Two triggers", "after_secs": 30, "cron": "0 9 * * *", "prompt": "check" }),
+        ),
+        CapabilityCall::new(
+            "tz_without_cron",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({ "title": "Orphan tz", "after_secs": 30, "tz": "Asia/Shanghai", "prompt": "check" }),
+        ),
+        CapabilityCall::new(
+            "conflict_targets",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Two targets",
+                "after_secs": 30,
+                "prompt": "check",
+                "bot_id": "bot_1",
+                "ephemeral_bot": { "name": "tmp", "role": "helper" }
+            }),
+        ),
+        CapabilityCall::new(
+            "recurring_signal_timeout",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Bad recurring timeout",
+                "after_secs": 30,
+                "on_signal": { "pattern": "ci.*", "one_shot": false },
+                "prompt": "check"
+            }),
+        ),
+        CapabilityCall::new(
+            "missing_cancel",
+            h.fg_tool(TOOL_JOBS_CANCEL),
+            json!({ "key": "does-not-exist" }),
+        ),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> TestResult {
     let tmp = tempdir()?;
@@ -1718,31 +1779,7 @@ async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> Te
     };
     let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
 
-    h.oracle.push_turn(vec![
-        CapabilityCall::new(
-            "bad_trigger_typo",
-            h.fg_tool(TOOL_JOBS_CREATE),
-            json!({
-                "title": "Typo in trigger",
-                "trigger": { "kind": "at", "after_sec": 30 },
-                "target": { "prompt": "check" }
-            }),
-        ),
-        CapabilityCall::new(
-            "bad_target_typo",
-            h.fg_tool(TOOL_JOBS_CREATE),
-            json!({
-                "title": "Typo in target",
-                "trigger": { "kind": "at", "after_secs": 30 },
-                "target": { "promtp": "check" }
-            }),
-        ),
-        CapabilityCall::new(
-            "missing_cancel",
-            h.fg_tool(TOOL_JOBS_CANCEL),
-            json!({ "key": "does-not-exist" }),
-        ),
-    ]);
+    h.oracle.push_turn(build_invalid_flat_scheduler_calls(&h));
     h.oracle.push_turn(Vec::new());
 
     h.admin
@@ -1759,27 +1796,185 @@ async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> Te
         .await?;
     let evs = h.wait_fg_turns(2).await?;
 
-    let (e1, out1) = find_cap_result(&evs, "bad_trigger_typo").ok_or("missing bad_trigger_typo")?;
-    assert!(
-        e1 && out1.starts_with("[invalid_arguments]") && out1.contains("did you mean 'after_secs'"),
-        "expected nested trigger typo suggestion, got: {out1}"
-    );
-    let (e2, out2) = find_cap_result(&evs, "bad_target_typo").ok_or("missing bad_target_typo")?;
-    assert!(
-        e2 && out2.starts_with("[invalid_arguments]") && out2.contains("did you mean 'prompt'"),
-        "expected nested target typo suggestion, got: {out2}"
-    );
-    let (e3, out3) = find_cap_result(&evs, "missing_cancel").ok_or("missing missing_cancel")?;
-    assert!(
-        e3 && out3.starts_with("[not_found]"),
-        "expected clean [not_found] error pass-through, got: {out3}"
-    );
+    let expected_errors = [
+        (
+            "bad_trigger_typo",
+            "[invalid_arguments]",
+            "did you mean 'after_secs'",
+        ),
+        (
+            "bad_prompt_typo",
+            "[invalid_arguments]",
+            "did you mean 'prompt'",
+        ),
+        (
+            "legacy_wrapper_rejected",
+            "[invalid_arguments]",
+            "unknown fields 'overlap_policy', 'trigger'",
+        ),
+        (
+            "conflict_triggers",
+            "[invalid_argument]",
+            "specify only one trigger mode",
+        ),
+        (
+            "tz_without_cron",
+            "[invalid_argument]",
+            "'tz' is only valid together with 'cron'",
+        ),
+        (
+            "conflict_targets",
+            "[invalid_argument]",
+            "at most one of 'bot_id' or 'ephemeral_bot'",
+        ),
+        (
+            "recurring_signal_timeout",
+            "[invalid_argument]",
+            "on_signal.one_shot",
+        ),
+        ("missing_cancel", "[not_found]", ""),
+    ];
+    for (cid, prefix, needle) in expected_errors {
+        let (is_err, out) = find_cap_result(&evs, cid).ok_or_else(|| format!("missing {cid}"))?;
+        assert!(
+            is_err && out.starts_with(prefix) && out.contains(needle),
+            "expected '{prefix}' containing '{needle}' for {cid}, got: {out}"
+        );
+    }
 
     let listed = h
         .admin
         .scheduler_job_list(&JobListRequest::default())
         .await?;
     assert_eq!(listed.jobs, Vec::new());
+
+    h.shutdown().await;
+    Ok(())
+}
+
+fn build_flat_create_calls(h: &SchedulerHarness, bot_id: &proto::BotId) -> Vec<CapabilityCall> {
+    vec![
+        CapabilityCall::new(
+            "c_every_bot",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Poll builds",
+                "key": "poll-builds",
+                "every_secs": 30,
+                "bot_id": bot_id,
+                "prompt": "Check CI status",
+                "max_runs": 3
+            }),
+        ),
+        CapabilityCall::new(
+            "c_idle_eph",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Idle cleanup",
+                "key": "idle-cleanup",
+                "idle_secs": 60,
+                "ephemeral_bot": { "name": "cleaner", "role": "Tidies notes" },
+                "prompt": "Summarize recent notes"
+            }),
+        ),
+        CapabilityCall::new(
+            "c_signal_race",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Wait auth",
+                "key": "wait-auth",
+                "after_secs": 120,
+                "on_signal": { "pattern": "auth.completed" },
+                "prompt": "Continue after login"
+            }),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_11_flat_create_update_all_triggers_targets_and_nullable_clear() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: false,
+        heartbeat_enabled: false,
+        min_interval_secs: 10,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("sched-worker", "Checks builds"),
+        )
+        .await?;
+
+    h.oracle.push_turn(build_flat_create_calls(&h, &bot.id));
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "u_flat",
+        h.fg_tool(TOOL_JOBS_UPDATE),
+        json!({
+            "key": "poll-builds",
+            "cron": "0 9 * * *",
+            "tz": "Asia/Shanghai",
+            "prompt": "Daily CI summary",
+            "max_runs": null
+        }),
+    )]);
+    h.oracle.push_turn(Vec::new());
+
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("create and update flat jobs")],
+            priority: Priority::Normal,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: None,
+            reply_to: None,
+            meta: Map::new(),
+        })
+        .await?;
+    let evs = h.wait_fg_turns(3).await?;
+    for cid in ["c_every_bot", "c_idle_eph", "c_signal_race", "u_flat"] {
+        let (is_err, out) = find_cap_result(&evs, cid).ok_or_else(|| format!("missing {cid}"))?;
+        assert!(!is_err, "{cid} failed: {out}");
+    }
+
+    let updated = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            key: Some("poll-builds".to_owned()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert_eq!(updated.job.max_runs, None);
+    assert_eq!(
+        updated.job.trigger,
+        TriggerSpec::Cron {
+            expr: "0 9 * * *".to_owned(),
+            tz: "Asia/Shanghai".to_owned(),
+        }
+    );
+    assert!(matches!(
+        &updated.job.target,
+        TargetSpec::Bot { bot_id, prompt, .. } if bot_id == &bot.id && prompt == "Daily CI summary"
+    ));
+
+    let sig_job = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            key: Some("wait-auth".to_owned()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert!(matches!(
+        sig_job.job.trigger,
+        TriggerSpec::Signal { ref pattern, one_shot: true, timeout_at_ms: Some(_), .. }
+            if pattern == "auth.completed"
+    ));
 
     h.shutdown().await;
     Ok(())

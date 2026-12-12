@@ -49,12 +49,13 @@ use crate::contract::{
     CONTROL_STATUS, CONTROL_TEST_CONFIG, CalendarRequest, DEFAULT_WAKE_KEY,
     HOOK_SCHEDULER_AWARENESS, JobCancelBatchRequest, JobCancelRequest, JobCreateRequest,
     JobGetRequest, JobListRequest, JobPreviewRequest, JobRecord, JobStatusFilter,
-    JobTriggerRequest, JobUpdateRequest, MisfirePolicy, OnBotClose, OverlapPolicy, Result,
-    RunGetRequest, RunListRequest, SCHEDULER_CONTROL_NAMESPACE, SCHEDULER_JOBS_GROUP,
+    JobTriggerRequest, JobUpdateRequest, MisfirePolicy, OnBotClose, OverlapPolicy, QuietPolicy,
+    Result, RunGetRequest, RunListRequest, SCHEDULER_CONTROL_NAMESPACE, SCHEDULER_JOBS_GROUP,
     SCHEDULER_WAKE_GROUP, SIGNAL_JOB_CHANGED, SIGNAL_RUN_FAILED, SIGNAL_RUN_FIRED,
     SIGNAL_RUN_SKIPPED, SchedulerError, SchedulerExportRequest, SchedulerStatsRequest,
     TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_CANCEL,
     TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec, TriggerInput, TriggerSpec,
+    deserialize_nullable_patch,
 };
 use crate::engine::SchedulerEngine;
 use crate::store::SchedulerStore;
@@ -135,28 +136,103 @@ impl SchedulerManager {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn capability_groups() -> Vec<CapabilityGroup> {
-        let trigger_schema = json!({
-            "type": "object",
-            "description": "Trigger definition. Set kind to 'at', 'cron', 'every', 'idle', or 'signal'.",
-            "properties": {
-                "kind": { "type": "string", "enum": ["at", "cron", "every", "idle", "signal"], "description": "Trigger type: 'at' (one-shot), 'cron' (calendar), 'every' (interval), 'idle' (inactivity), or 'signal' (custom event)." },
-                "at": { "type": "string", "description": "For kind='at': RFC 3339 timestamp (e.g. '2026-12-16T09:00:00+08:00'). Mutually exclusive with after_secs." },
-                "after_secs": { "type": "integer", "minimum": 1, "description": "For kind='at': relative delay in seconds from now. Mutually exclusive with at." },
-                "expr": { "type": "string", "description": "For kind='cron': standard 5-field cron ('min hour dom month dow') or @hourly/@daily/@weekly/@monthly." },
-                "tz": { "type": "string", "description": "For kind='cron': optional IANA timezone override (defaults to local timezone)." },
-                "interval_secs": { "type": "integer", "minimum": 10, "description": "For kind='every': interval in seconds (must meet the configured minimum interval)." },
-                "jitter_secs": { "type": "integer", "minimum": 0, "description": "For kind='every': optional random jitter upper bound (<= interval_secs / 2)." },
-                "idle_secs": { "type": "integer", "minimum": 10, "description": "For kind='idle': continuous idle duration after real user activity." },
-                "cooldown_secs": { "type": "integer", "minimum": 0, "description": "Minimum cooldown seconds between fires (for kind='idle' or recurring kind='signal' with one_shot=false)." },
-                "pattern": { "type": "string", "description": "For kind='signal': custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*'). Check 'Watchable custom signals' in <scheduler_context> for live registered signals." },
-                "payload_match": { "type": "object", "description": "For kind='signal': optional shallow dot-path JSON equality filter." },
-                "one_shot": { "type": "boolean", "default": true, "description": "For kind='signal': true completes on first match/timeout; false keeps listening with cooldown_secs." },
-                "timeout_secs": { "type": "integer", "minimum": 1, "description": "For one-shot kind='signal': optional fallback timeout in seconds." },
-                "timeout_at": { "type": "string", "description": "For one-shot kind='signal': optional absolute RFC 3339 fallback timeout." }
-            },
-            "required": ["kind"],
-            "additionalProperties": false
-        });
+        let mut create_props = Map::new();
+        create_props.insert(
+            "title".to_owned(),
+            json!({ "type": "string", "minLength": 1, "maxLength": 120, "description": "Concise 1-line human label surfaced in <scheduler_context> and UI lists." }),
+        );
+        create_props.insert(
+            "prompt".to_owned(),
+            json!({ "type": "string", "minLength": 1, "description": "Full self-contained instructions delivered inside <scheduled_task> when triggered." }),
+        );
+        insert_flat_trigger_properties(&mut create_props);
+        create_props.insert(
+            "bot_id".to_owned(),
+            json!({ "type": "string", "minLength": 1, "description": "Optional persistent Bot ID to wake directly instead of Foreground (mutually exclusive with `ephemeral_bot`)." }),
+        );
+        create_props.insert(
+            "ephemeral_bot".to_owned(),
+            json!({
+                "type": "object",
+                "description": "Optional one-shot isolated Bot spawned per fire and closed on completion (mutually exclusive with `bot_id`).",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Short handle prefix for spawned Bot instances." },
+                    "role": { "type": "string", "minLength": 1, "description": "One-sentence responsibility summary." },
+                    "instructions": { "type": "string", "description": "Optional domain system prompt." },
+                    "groups": { "type": "array", "items": { "type": "string" }, "description": "Optional mounted capability groups." },
+                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Optional mounted cloud skill names." }
+                },
+                "required": ["name", "role"],
+                "additionalProperties": false
+            }),
+        );
+        create_props.insert(
+            "key".to_owned(),
+            json!({ "type": "string", "description": "Optional caller-scoped upsert key (1..=128 chars [a-zA-Z0-9:._-]; 'system:' reserved). Reusing a key replaces the live job." }),
+        );
+        create_props.insert(
+            "priority".to_owned(),
+            json!({ "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal", "description": "Inbox priority when triggered ('urgent' preempts an active step—reserve for true alarms)." }),
+        );
+        create_props.insert(
+            "quiet_policy".to_owned(),
+            json!({ "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Quiet-hours disposition for Foreground jobs (default 'defer'; omit for Bot targets)." }),
+        );
+        create_props.insert(
+            "tags".to_owned(),
+            json!({ "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional short lowercase labels for filtering (up to 8)." }),
+        );
+        create_props.insert(
+            "max_runs".to_owned(),
+            json!({ "type": "integer", "minimum": 1, "description": "Optional maximum successful fires before auto-completing." }),
+        );
+        create_props.insert(
+            "expires_at".to_owned(),
+            json!({ "type": "string", "description": "Optional RFC 3339 absolute expiration timestamp." }),
+        );
+
+        let mut update_props = Map::new();
+        update_props.insert(
+            "job_id".to_owned(),
+            json!({ "type": "string", "description": "Exact job ID to update (specify either job_id or key)." }),
+        );
+        update_props.insert(
+            "key".to_owned(),
+            json!({ "type": "string", "description": "Caller-scoped live job key to update (specify either job_id or key)." }),
+        );
+        update_props.insert(
+            "title".to_owned(),
+            json!({ "type": "string", "minLength": 1, "maxLength": 120, "description": "Replacement 1-line human label." }),
+        );
+        update_props.insert(
+            "prompt".to_owned(),
+            json!({ "type": "string", "minLength": 1, "description": "Replacement self-contained task instructions." }),
+        );
+        insert_flat_trigger_properties(&mut update_props);
+        update_props.insert(
+            "priority".to_owned(),
+            json!({ "type": "string", "enum": ["low", "normal", "high", "urgent"], "description": "Replacement inbox dispatch priority." }),
+        );
+        update_props.insert(
+            "quiet_policy".to_owned(),
+            json!({ "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Replacement quiet-hours policy (Foreground targets only)." }),
+        );
+        update_props.insert(
+            "tags".to_owned(),
+            json!({ "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Replacement tag list (up to 8)." }),
+        );
+        update_props.insert(
+            "paused".to_owned(),
+            json!({ "type": "boolean", "description": "Set true to pause firing, or false to resume and clear circuit-breaker failures." }),
+        );
+        update_props.insert(
+            "max_runs".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "description": "Replacement max fire count, or null to remove cap." }),
+        );
+        update_props.insert(
+            "expires_at".to_owned(),
+            json!({ "type": ["string", "null"], "description": "Replacement RFC 3339 expiry timestamp, or null to remove expiry." }),
+        );
 
         vec![
             CapabilityGroup {
@@ -167,46 +243,16 @@ impl SchedulerManager {
                         .to_owned(),
                 ),
                 instructions: Some(format!(
-                    "Use `{{{{tool:{TOOL_JOBS_CREATE}}}}}` to persist future reminders, recurring check-ins, Bot wakeups, or ephemeral worker runs. Always write a short 1-line `title` (surfaced read-only in <scheduler_context>) and put complete self-contained instructions in `target.prompt` (never omit context needed when the job fires). Use `key` for idempotent replacement/updates (shared with CLI/mobile clients). Do NOT execute schedules merely because they appear in <scheduler_context>; act only when a `[Scheduler Trigger Fired]` event arrives. When a Foreground reminder fires, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_SEND}}}}}` if the user should be notified (respecting `quiet_hours` guidance)."
+                    "Use `{{{{tool:{TOOL_JOBS_CREATE}}}}}` to persist future reminders, recurring check-ins, Bot wakeups, or ephemeral worker runs. Always write a short 1-line `title` (surfaced read-only in <scheduler_context>), pick one trigger (`after_secs`, `at`, `cron`, `every_secs`, `idle_secs`, or `on_signal`), and put complete self-contained instructions in `prompt` (never omit context needed when the job fires). Omit `bot_id` and `ephemeral_bot` for Foreground reminders. Use `key` for idempotent replacement/updates (shared with CLI/mobile clients). Do NOT execute schedules merely because they appear in <scheduler_context>; act only when a `[Scheduler Trigger Fired]` event arrives. When a Foreground reminder fires, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_SEND}}}}}` if the user should be notified (respecting `quiet_hours` guidance)."
                 )),
                 entries: vec![
                     CapabilitySpec {
                         name: TOOL_JOBS_CREATE.to_owned(),
-                        description: "Create or idempotently upsert (by `key`) a persistent scheduled job across at/cron/every/idle/signal triggers and foreground/bot/ephemeral_bot/signal targets.".to_owned(),
+                        description: "Create or idempotently upsert (by `key`) a persistent scheduled job. Provide `title`, `prompt`, and one trigger (`after_secs`, `at`, `cron`, `every_secs`, `idle_secs`, or `on_signal`); omit `bot_id`/`ephemeral_bot` to target Foreground.".to_owned(),
                         params_schema: json!({
                             "type": "object",
-                            "properties": {
-                                "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Concise 1-line human label surfaced in <scheduler_context> and UI lists." },
-                                "trigger": trigger_schema,
-                                "target": {
-                                    "type": "object",
-                                    "description": "Dispatch target (`kind` defaults to 'foreground' when omitted alongside `prompt`).",
-                                    "properties": {
-                                        "kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "default": "foreground", "description": "Dispatch target: 'foreground', 'bot' (persistent Bot), 'ephemeral_bot' (one-shot isolated Bot), or 'signal' (custom event)." },
-                                        "prompt": { "type": "string", "description": "Full self-contained instructions delivered inside <scheduled_task> when triggered." },
-                                        "bot_id": { "type": "string", "description": "For kind='bot': target persistent Bot ID." },
-                                        "on_bot_close": { "type": "string", "enum": ["cancel", "pause"], "default": "cancel", "description": "For kind='bot': whether closing the target Bot cancels or pauses this schedule (default 'cancel')." },
-                                        "name": { "type": "string", "description": "For kind='ephemeral_bot': short handle prefix." },
-                                        "role": { "type": "string", "description": "For kind='ephemeral_bot': one-sentence responsibility summary." },
-                                        "instructions": { "type": "string", "description": "For kind='ephemeral_bot': optional domain system prompt." },
-                                        "groups": { "type": "array", "items": { "type": "string" }, "description": "For kind='ephemeral_bot': optional mounted capability groups." },
-                                        "skills": { "type": "array", "items": { "type": "string" }, "description": "For kind='ephemeral_bot': optional mounted cloud skill names." },
-                                        "slug": { "type": "string", "description": "For kind='signal': single-segment suffix emitting 'scheduler.tick.<slug>'." },
-                                        "data": { "description": "For kind='signal': arbitrary JSON payload embedded in the tick signal." }
-                                    },
-                                    "additionalProperties": false
-                                },
-                                "key": { "type": "string", "description": "Optional caller-scoped upsert key (1..=128 chars [a-zA-Z0-9:._-]; 'system:' reserved)." },
-                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal", "description": "Inbox priority when triggered ('urgent' preempts an active step—reserve for true alarms)." },
-                                "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Quiet-hours disposition (valid strictly for target.kind='foreground'; default 'defer')." },
-                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"], "description": "Behavior if previous run is still active: 'skip' drops overlap, 'coalesce' runs once when idle, 'queue' delivers anyway." },
-                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"], "description": "Downtime recovery: 'skip_stale' skips past grace window, 'run_once' fires one catch-up, 'skip_all' drops missed runs." },
-                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional short lowercase labels for filtering (up to 8)." },
-                                "metadata": { "type": "object", "description": "Optional pass-through JSON metadata attached to the schedule." },
-                                "max_runs": { "type": "integer", "minimum": 1, "description": "Optional maximum successful fires before auto-completing." },
-                                "expires_at": { "type": "string", "description": "Optional RFC 3339 absolute expiration timestamp." }
-                            },
-                            "required": ["title", "trigger", "target"],
+                            "properties": Value::Object(create_props),
+                            "required": ["title", "prompt"],
                             "additionalProperties": false
                         }),
                         exposure: None,
@@ -238,26 +284,10 @@ impl SchedulerManager {
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_UPDATE.to_owned(),
-                        description: "Partially update a live scheduled job's title, trigger, prompt/data, policies, tags, metadata, or pause/resume state (setting paused=false also resets circuit-breaker failures).".to_owned(),
+                        description: "Partially update a live scheduled job's title, schedule trigger, prompt, priority, quiet_policy, tags, limits, or pause/resume state (setting paused=false also resets circuit-breaker failures).".to_owned(),
                         params_schema: json!({
                             "type": "object",
-                            "properties": {
-                                "job_id": { "type": "string", "description": "Exact job ID to update (specify either job_id or key)." },
-                                "key": { "type": "string", "description": "Caller-scoped live job key to update (specify either job_id or key)." },
-                                "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Replacement 1-line human label." },
-                                "trigger": trigger_schema,
-                                "prompt": { "type": "string", "description": "Replacement self-contained task prompt (for foreground/bot/ephemeral_bot targets)." },
-                                "data": { "description": "Replacement JSON payload (for signal targets only)." },
-                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "description": "Replacement inbox dispatch priority." },
-                                "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Replacement quiet-hours policy (Foreground targets only)." },
-                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"], "description": "Replacement overlap disposition ('skip', 'coalesce', or 'queue')." },
-                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"], "description": "Replacement downtime misfire policy." },
-                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Replacement tag list (up to 8)." },
-                                "metadata": { "type": "object", "description": "Replacement pass-through metadata object." },
-                                "paused": { "type": "boolean", "description": "Set true to pause firing, or false to resume and clear circuit-breaker failures." },
-                                "max_runs": { "type": ["integer", "null"], "minimum": 1, "description": "Replacement max fire count, or null to remove cap." },
-                                "expires_at": { "type": ["string", "null"], "description": "Replacement RFC 3339 expiry timestamp, or null to remove expiry." }
-                            },
+                            "properties": Value::Object(update_props),
                             "additionalProperties": false
                         }),
                         exposure: None,
@@ -513,14 +543,40 @@ impl SchedulerManager {
     // -----------------------------------------------------------------------
 
     async fn handle_jobs_create(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
-        let mut normalized = if args.is_null() { json!({}) } else { args };
-        // Ergonomic default: if `target` is an object omitting `kind`, default to `"foreground"`.
-        if let Some(target_obj) = normalized.get_mut("target").and_then(Value::as_object_mut)
-            && !target_obj.contains_key("kind")
-        {
-            target_obj.insert("kind".to_owned(), json!("foreground"));
-        }
-        let req: JobCreateRequest = decode_args(TOOL_JOBS_CREATE, normalized)?;
+        let cap: CapJobsCreateArgs = decode_args(TOOL_JOBS_CREATE, args)?;
+        let trigger = resolve_flat_trigger(
+            FlatTriggerFields {
+                after_secs: cap.after_secs,
+                at: cap.at,
+                cron: cap.cron,
+                tz: cap.tz,
+                every_secs: cap.every_secs,
+                idle_secs: cap.idle_secs,
+                on_signal: cap.on_signal,
+            },
+            true,
+        )?
+        .ok_or_else(|| {
+            SchedulerError::InvalidArgument(
+                "specify one trigger: 'after_secs', 'at', 'cron', 'every_secs', 'idle_secs', or 'on_signal'"
+                    .to_owned(),
+            )
+        })?;
+        let target = resolve_flat_target(cap.prompt, cap.bot_id, cap.ephemeral_bot)?;
+        let req = JobCreateRequest {
+            title: cap.title,
+            trigger,
+            target,
+            key: cap.key,
+            priority: cap.priority,
+            quiet_policy: cap.quiet_policy,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: cap.tags,
+            metadata: Map::new(),
+            max_runs: cap.max_runs,
+            expires_at: cap.expires_at,
+        };
         let resp = self.engine.create_job(actor, req).await?;
         let summary = json!({
             "job_id": resp.job.id,
@@ -557,7 +613,37 @@ impl SchedulerManager {
     }
 
     async fn handle_jobs_update(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
-        let req: JobUpdateRequest = decode_args(TOOL_JOBS_UPDATE, args)?;
+        let cap: CapJobsUpdateArgs = decode_args(TOOL_JOBS_UPDATE, args)?;
+        let trigger = resolve_flat_trigger(
+            FlatTriggerFields {
+                after_secs: cap.after_secs,
+                at: cap.at,
+                cron: cap.cron,
+                tz: cap.tz,
+                every_secs: cap.every_secs,
+                idle_secs: cap.idle_secs,
+                on_signal: cap.on_signal,
+            },
+            false,
+        )?;
+        let req = JobUpdateRequest {
+            job_id: cap.job_id,
+            key: cap.key,
+            owner_scope: None,
+            title: cap.title,
+            trigger,
+            prompt: cap.prompt,
+            data: None,
+            priority: cap.priority,
+            quiet_policy: cap.quiet_policy,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: cap.tags,
+            metadata: None,
+            paused: cap.paused,
+            max_runs: cap.max_runs,
+            expires_at: cap.expires_at,
+        };
         let resp = self.engine.update_job(actor, req).await?;
         Ok(CapabilityOutput::text(compact_json(&project_job_summary(
             &resp.job,
@@ -994,6 +1080,277 @@ impl ExtensionHandler for SchedulerManager {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapJobSignalTrigger {
+    pattern: String,
+    #[serde(default)]
+    payload_match: Option<Map<String, Value>>,
+    #[serde(default)]
+    one_shot: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapEphemeralBotTarget {
+    name: String,
+    role: String,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapJobsCreateArgs {
+    title: String,
+    prompt: String,
+    #[serde(default)]
+    after_secs: Option<u64>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    tz: Option<String>,
+    #[serde(default)]
+    every_secs: Option<u64>,
+    #[serde(default)]
+    idle_secs: Option<u64>,
+    #[serde(default)]
+    on_signal: Option<CapJobSignalTrigger>,
+    #[serde(default)]
+    bot_id: Option<proto::BotId>,
+    #[serde(default)]
+    ephemeral_bot: Option<CapEphemeralBotTarget>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    priority: Option<Priority>,
+    #[serde(default)]
+    quiet_policy: Option<QuietPolicy>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    max_runs: Option<u32>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::option_option)]
+struct CapJobsUpdateArgs {
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    after_secs: Option<u64>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    tz: Option<String>,
+    #[serde(default)]
+    every_secs: Option<u64>,
+    #[serde(default)]
+    idle_secs: Option<u64>,
+    #[serde(default)]
+    on_signal: Option<CapJobSignalTrigger>,
+    #[serde(default)]
+    priority: Option<Priority>,
+    #[serde(default)]
+    quiet_policy: Option<QuietPolicy>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    max_runs: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    expires_at: Option<Option<String>>,
+}
+
+struct FlatTriggerFields {
+    after_secs: Option<u64>,
+    at: Option<String>,
+    cron: Option<String>,
+    tz: Option<String>,
+    every_secs: Option<u64>,
+    idle_secs: Option<u64>,
+    on_signal: Option<CapJobSignalTrigger>,
+}
+
+fn insert_flat_trigger_properties(props: &mut Map<String, Value>) {
+    props.insert(
+        "after_secs".to_owned(),
+        json!({ "type": "integer", "minimum": 1, "description": "One-shot relative delay in seconds from now (also acts as fallback timeout when combined with one-shot `on_signal`)." }),
+    );
+    props.insert(
+        "at".to_owned(),
+        json!({ "type": "string", "description": "One-shot absolute RFC 3339 timestamp (e.g. '2026-12-16T09:00:00+08:00'; also acts as fallback timeout when combined with one-shot `on_signal`)." }),
+    );
+    props.insert(
+        "cron".to_owned(),
+        json!({ "type": "string", "description": "Recurring 5-field cron expression ('min hour dom month dow') or @hourly/@daily/@weekly/@monthly." }),
+    );
+    props.insert(
+        "tz".to_owned(),
+        json!({ "type": "string", "description": "Optional IANA timezone override for `cron` (defaults to local timezone)." }),
+    );
+    props.insert(
+        "every_secs".to_owned(),
+        json!({ "type": "integer", "minimum": 10, "description": "Recurring fixed interval in seconds (must meet the configured minimum interval)." }),
+    );
+    props.insert(
+        "idle_secs".to_owned(),
+        json!({ "type": "integer", "minimum": 10, "description": "Fire after continuous user inactivity in seconds." }),
+    );
+    props.insert(
+        "on_signal".to_owned(),
+        json!({
+            "type": "object",
+            "description": "Wait for a custom signal (check 'Watchable custom signals' in <scheduler_context>). Combine with top-level `after_secs` or `at` for a one-shot timeout race.",
+            "properties": {
+                "pattern": { "type": "string", "description": "Custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*')." },
+                "payload_match": { "type": "object", "description": "Optional shallow dot-path JSON equality filter." },
+                "one_shot": { "type": "boolean", "default": true, "description": "True completes on first match/timeout (default); false keeps listening." }
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        }),
+    );
+}
+
+fn resolve_flat_trigger(fields: FlatTriggerFields, required: bool) -> Result<Option<TriggerInput>> {
+    if fields.after_secs.is_some() && fields.at.is_some() {
+        return Err(SchedulerError::InvalidArgument(
+            "specify at most one of 'after_secs' or 'at', not both".to_owned(),
+        ));
+    }
+    if fields.tz.is_some() && fields.cron.is_none() {
+        return Err(SchedulerError::InvalidArgument(
+            "'tz' is only valid together with 'cron'".to_owned(),
+        ));
+    }
+
+    let mut modes = Vec::with_capacity(5);
+    if fields.on_signal.is_some() {
+        modes.push("on_signal");
+    } else if fields.after_secs.is_some() {
+        modes.push("after_secs");
+    } else if fields.at.is_some() {
+        modes.push("at");
+    }
+    if fields.cron.is_some() {
+        modes.push("cron");
+    }
+    if fields.every_secs.is_some() {
+        modes.push("every_secs");
+    }
+    if fields.idle_secs.is_some() {
+        modes.push("idle_secs");
+    }
+
+    if modes.is_empty() {
+        if required {
+            return Err(SchedulerError::InvalidArgument(
+                "specify one trigger: 'after_secs', 'at', 'cron', 'every_secs', 'idle_secs', or 'on_signal'"
+                    .to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    if modes.len() > 1 {
+        return Err(SchedulerError::InvalidArgument(format!(
+            "specify only one trigger mode, got: {}",
+            modes.join(", ")
+        )));
+    }
+
+    if let Some(sig) = fields.on_signal {
+        let one_shot = sig.one_shot.unwrap_or(true);
+        if !one_shot && (fields.after_secs.is_some() || fields.at.is_some()) {
+            return Err(SchedulerError::InvalidArgument(
+                "'after_secs'/'at' fallback timeout is only valid when 'on_signal.one_shot' is true"
+                    .to_owned(),
+            ));
+        }
+        return Ok(Some(TriggerInput::Signal {
+            pattern: sig.pattern,
+            payload_match: sig.payload_match,
+            one_shot,
+            timeout_secs: fields.after_secs,
+            timeout_at: fields.at,
+            cooldown_secs: None,
+        }));
+    }
+    if fields.after_secs.is_some() || fields.at.is_some() {
+        return Ok(Some(TriggerInput::At {
+            at: fields.at,
+            after_secs: fields.after_secs,
+        }));
+    }
+    if let Some(expr) = fields.cron {
+        return Ok(Some(TriggerInput::Cron {
+            expr,
+            tz: fields.tz,
+        }));
+    }
+    if let Some(interval_secs) = fields.every_secs {
+        return Ok(Some(TriggerInput::Every {
+            interval_secs,
+            jitter_secs: None,
+        }));
+    }
+    if let Some(idle_secs) = fields.idle_secs {
+        return Ok(Some(TriggerInput::Idle {
+            idle_secs,
+            cooldown_secs: None,
+        }));
+    }
+    Ok(None)
+}
+
+fn resolve_flat_target(
+    prompt: String,
+    bot_id: Option<proto::BotId>,
+    ephemeral_bot: Option<CapEphemeralBotTarget>,
+) -> Result<TargetSpec> {
+    if bot_id.is_some() && ephemeral_bot.is_some() {
+        return Err(SchedulerError::InvalidArgument(
+            "specify at most one of 'bot_id' or 'ephemeral_bot', not both".to_owned(),
+        ));
+    }
+    if let Some(bot_id) = bot_id {
+        return Ok(TargetSpec::Bot {
+            bot_id,
+            prompt,
+            on_bot_close: OnBotClose::Cancel,
+        });
+    }
+    if let Some(eph) = ephemeral_bot {
+        return Ok(TargetSpec::EphemeralBot {
+            name: eph.name,
+            role: eph.role,
+            instructions: eph.instructions,
+            prompt,
+            groups: eph.groups,
+            skills: eph.skills,
+        });
+    }
+    Ok(TargetSpec::Foreground { prompt })
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
