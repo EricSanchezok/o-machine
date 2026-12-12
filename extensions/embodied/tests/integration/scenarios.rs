@@ -4171,6 +4171,16 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         }],
         topics: [("notice".into(), "Ask about the route".into())].into(),
     });
+    let mut dense = fresh.clone();
+    dense.sequence += 1;
+    let template = &fresh.options[0];
+    dense.options = (0..320)
+        .map(|index| DiscreteOption {
+            id: format!("object_{index:03}"),
+            label: format!("Inspect object {index}"),
+            ..template.clone()
+        })
+        .collect();
     body.send_perception(fresh).await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -4215,8 +4225,88 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
     );
     drop(captured);
 
+    body.send_perception(dense).await?;
+    assert!(
+        wait_until(Duration::from_secs(4), || async {
+            body.executes.lock().await.len() == 2
+        })
+        .await,
+        "a dense menu must execute a concrete choice"
+    );
+    let commands = body.executes.lock().await;
+    let issued = serde_json::to_value(&commands[1])?;
+    assert_eq!(
+        issued.pointer("/payload/option_id"),
+        Some(&json!("object_000"))
+    );
+    drop(commands);
+    let requests = cereb_cfg.step_requests.lock().await;
+    let questions = &requests[1]["questions"];
+    assert_eq!(
+        questions["group0"]["criteria"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(255)
+    );
+    assert!(questions["group1"]["criteria"]["object_319"].is_string());
+    drop(requests);
+
     body.disconnect().await;
     cereb_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_body_manual_survives_duplicate_connections_and_disconnect() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    let mut bodies = Vec::new();
+    for name in ["island", "forest"] {
+        harness
+            .admin
+            .embodied_body_upsert(&BodyUpsertRequest {
+                body_id: name.into(),
+                display_name: Some(name.into()),
+                transport: BodyTransportSpec::ReverseWs,
+                default_cerebellum_id: None,
+                cerebellum_disabled: true,
+                force_require_safety_unlock: false,
+                hysteresis_override: None,
+                max_rate_hz_override: None,
+            })
+            .await?;
+        let token = harness.admin.embodied_body_token_create(name).await?;
+        let mut hs = make_handshake(name, false, vec![ActionMode::DiscreteChoice], Vec::new());
+        for manual in ["shared", name] {
+            hs.skills.push(BodySkillSpec {
+                name: manual.into(),
+                description: format!("{manual} guide"),
+                content: format!("# {manual} guide"),
+            });
+        }
+        bodies.push(MockWsBody::connect(harness.ws_addr, &token.bearer_token, hs).await?);
+    }
+    for expected in [3, 2] {
+        assert!(
+            wait_until(Duration::from_secs(4), || async {
+                harness.admin.skills().list(None).await.is_ok_and(|list| {
+                    let manuals = list
+                        .skills
+                        .iter()
+                        .filter(|s| matches!(s.name.as_str(), "shared" | "island" | "forest"))
+                        .collect::<Vec<_>>();
+                    manuals.len() == expected
+                        && manuals.iter().filter(|s| s.name == "shared").count() == 1
+                })
+            })
+            .await
+        );
+        let Some(body) = bodies.pop() else {
+            unreachable!()
+        };
+        body.disconnect().await;
+    }
     harness.shutdown().await;
     Ok(())
 }

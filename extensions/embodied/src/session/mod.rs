@@ -2188,14 +2188,14 @@ impl SessionCoordinator {
             return None;
         }
 
-        if handshake.default_activity.is_some()
-            && frame.projection.as_ref()?.directive_revision != directive.directive_revision
-        {
-            return None;
+        if handshake.default_activity.is_some() {
+            frame
+                .projection
+                .as_ref()
+                .filter(|p| p.directive_revision == directive.directive_revision)?;
         }
-
         if frame.options.is_empty()
-            && handshake.supported_action_modes.as_slice() == [ActionMode::DiscreteChoice]
+            && handshake.supported_action_modes == [ActionMode::DiscreteChoice]
         {
             return None;
         }
@@ -2224,7 +2224,10 @@ impl SessionCoordinator {
         // Commit step counters and active cerebellum ID atomically — bail out if the session
         // paused, locked, or switched directive_revision while resolving.
         let step_sequence = {
-            let mut sessions = self.sessions.write().ok()?;
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let s = sessions.get_mut(body_id)?;
             if s.state != SessionState::CerebellumActive
                 || s.safety_locked

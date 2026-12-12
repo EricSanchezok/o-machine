@@ -322,12 +322,18 @@ impl BodyRegistry {
 
     /// Returns all currently cached [`RemoteSkillSpec`] trees across connected Bodies.
     pub(crate) async fn all_remote_skills(&self) -> Vec<RemoteSkillSpec> {
-        self.cached_skills
-            .lock()
-            .await
-            .values()
-            .flat_map(|skills| skills.iter().cloned())
-            .collect()
+        // Skill names are unique across the extension. Multiple instances of
+        // one Body share a manual. Never publish an ambiguous manual.
+        let cache = self.cached_skills.lock().await;
+        let mut manuals = BTreeMap::new();
+        for skill in cache.values().flatten() {
+            let entry = manuals.entry(&skill.name).or_insert(Some(skill));
+            if entry.is_some_and(|previous| previous != skill) {
+                warn!(skill = %skill.name, "conflicting Body manuals omitted");
+                *entry = None;
+            }
+        }
+        manuals.into_values().flatten().cloned().collect()
     }
 
     /// Upserts a validated Body registry entry into `StateStore` and reconciles any managed

@@ -584,7 +584,7 @@ async fn handle_typesafe_systemone(
     );
     if let Some(questions) = payload.get("questions").and_then(Value::as_object) {
         for (name, q) in questions {
-            if name.starts_with("axis:")
+            if (name.starts_with("axis:") || name.starts_with("group"))
                 && let Some(criteria) = q.get("criteria").and_then(Value::as_object)
                 && let Some((first_key, _)) = criteria.iter().next()
             {
