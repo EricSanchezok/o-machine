@@ -7,7 +7,7 @@ Status: Approved
 The owner approved sustained Body activities and generic capability-aware skill discovery on 2026-12-13.
 
 ## Contract
-Preserve attributed utterances as untrusted input for the bound Bot. Store working records within the extension's namespace. A restart requires fresh authority. A skill can narrow its visibility to callers with the required operations on compatible providers. Requirements never grant access.
+Preserve attributed utterances as untrusted input for the bound Bot. Store working records within the extension's namespace. A restart requires fresh authority. The attach receipt and body listing expose the optional directive_params_schema of the selected body so a caller can supply valid settings. A skill can narrow its visibility to callers with the required operations on compatible providers. Requirements never grant access.
 
 ## Plan
 Reuse the current turn surface, extension state, blob store and Body transport. Keep domain policy in the Body.

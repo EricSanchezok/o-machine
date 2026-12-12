@@ -431,7 +431,7 @@ impl EmbodiedManager {
                             "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit when a single body is assigned." },
                             "intent": { "type": "string", "minLength": 1, "description": "Describe the goal and when to stop." },
                             "rules": { "type": "array", "items": { "type": "string", "description": "Single behavioral constraint or escalation rule." }, "description": "Behavioral constraints and escalation criteria." },
-                            "params": { "type": "object", "description": "Optional settings supported by this body." },
+                            "params": { "type": "object", "description": "Use the settings shown in directive_params_schema when you attach or list bodies. Omit params when no settings are needed." },
                             "cerebellum_override": { "type": "string", "description": "Omit to keep continuous control. Select a different cerebellum policy ID for this goal only when needed. Selecting 'none' disables ongoing activity." },
                             "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional directive expiration TTL in seconds." }
                         },
@@ -701,6 +701,9 @@ impl EmbodiedManager {
                 row.insert("domain_tool_group".to_owned(), json!(group));
             }
             if let Some(ref hs) = hs {
+                if let Some(schema) = &hs.directive_params_schema {
+                    row.insert("directive_params_schema".to_owned(), schema.clone());
+                }
                 row.insert(
                     "supported_action_modes".to_owned(),
                     json!(&hs.supported_action_modes),
@@ -743,7 +746,15 @@ impl EmbodiedManager {
                         req.cerebellum_id,
                     )
                     .await?;
-                Ok(json_output(&project_session_receipt(&snap)))
+                let mut receipt = project_session_receipt(&snap);
+                if let Some(schema) = self
+                    .bodies
+                    .handshake(&snap.body_id)
+                    .and_then(|hs| hs.directive_params_schema.clone())
+                {
+                    receipt["directive_params_schema"] = schema;
+                }
+                Ok(json_output(&receipt))
             }
             TOOL_DETACH => {
                 let req: DetachToolArgs = decode_args(args)?;

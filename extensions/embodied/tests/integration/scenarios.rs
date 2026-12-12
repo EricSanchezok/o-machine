@@ -2525,16 +2525,17 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
         .admin
         .embodied_body_token_create("label_arm")
         .await?;
-    let body = MockWsBody::connect(
-        harness.ws_addr,
-        &tok.bearer_token,
-        make_handshake(
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, {
+        let mut handshake = make_handshake(
             "label_arm",
             false,
             vec![ActionMode::DiscreteChoice],
             Vec::new(),
-        ),
-    )
+        );
+        handshake.directive_params_schema =
+            Some(json!({"type":"object","properties":{"distance":{"type":"integer"}}}));
+        handshake
+    })
     .await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -2586,6 +2587,9 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
         )
         .await?;
     let pre_events = harness.wait_bot_idle(&prelabeled.id).await?;
+    assert!(pre_events.iter().any(|e| matches!(&e.kind,
+        EventKind::CapabilityResult { call_id, parts, is_error: false, .. } if call_id == "l1_attach" && parts.iter().any(|p|matches!(p,
+        Part::Text { text } if serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["directive_params_schema"]["properties"]["distance"]["type"]=="integer"))))));
     for cid in ["l1_attach", "l2_observe", "l3_detach"] {
         assert!(
             pre_events.iter().any(|e| matches!(
