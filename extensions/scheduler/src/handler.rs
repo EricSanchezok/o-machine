@@ -236,6 +236,7 @@ impl SchedulerManager {
 
         vec![
             CapabilityGroup {
+                interface: None,
                 name: SCHEDULER_JOBS_GROUP.to_owned(),
                 exposure: AgentExposure::Foreground,
                 claim: Some(
@@ -320,6 +321,7 @@ impl SchedulerManager {
                 ],
             },
             CapabilityGroup {
+                interface: None,
                 name: SCHEDULER_WAKE_GROUP.to_owned(),
                 exposure: AgentExposure::Bot,
                 claim: Some(

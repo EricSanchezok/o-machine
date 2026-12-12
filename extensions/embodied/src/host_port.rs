@@ -83,6 +83,9 @@ pub(crate) trait EmbodiedHostPort: Send + Sync + 'static {
         cancel: &CancelToken,
     ) -> Result<UploadedBlob>;
 
+    /// Resolves one explicitly supplied declarative document.
+    async fn read_json_blob(&self, id: &str) -> Result<Value>;
+
     /// Uploads a UTF-8 skill document as a blob and returns its [`BlobId`].
     async fn upload_skill_blob(&self, content: &str, path_name: &str) -> Result<BlobId>;
 
@@ -234,6 +237,26 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
         cancel: &CancelToken,
     ) -> Result<UploadedBlob> {
         <OMachineClient as BlobBridge>::upload_blob(&self.omachine, bytes, mime, name, cancel).await
+    }
+
+    async fn read_json_blob(&self, id: &str) -> Result<Value> {
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        let invalid = || {
+            EmbodiedError::InvalidArgument(
+                "Supply an accessible JSON document of at most 2 MiB.".to_owned(),
+            )
+        };
+        let id = BlobId::new(id).map_err(|_| invalid())?;
+        let blobs = self.omachine.blobs();
+        let meta = blobs.head(&id).await.map_err(|_| invalid())?;
+        if meta.size_bytes > LIMIT {
+            return Err(invalid());
+        }
+        let file = blobs.download(&id).await.map_err(|_| invalid())?;
+        if file.bytes.len() as u64 > LIMIT {
+            return Err(invalid());
+        }
+        serde_json::from_slice(&file.bytes).map_err(|_| invalid())
     }
 
     async fn upload_skill_blob(&self, content: &str, path_name: &str) -> Result<BlobId> {

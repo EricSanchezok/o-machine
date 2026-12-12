@@ -727,6 +727,7 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
         escalation_codes: vec!["done".to_owned(), "blocked".to_owned()],
         domain_tools: Vec::new(),
         skills: vec![BodySkillSpec {
+            requires: Vec::new(),
             name: "generic-manual".to_owned(),
             description: "Manual for generic test body".to_owned(),
             content: "# Generic Body\nFollow standard rules.".to_owned(),

@@ -758,6 +758,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         }],
     );
     hs.skills.push(BodySkillSpec {
+        requires: Vec::new(),
         name: "craftbot-manual".to_owned(),
         description: "Craftbot operating guidelines".to_owned(),
         content: "# Craftbot Manual\nUse craft_item for exact crafting.".to_owned(),
@@ -4280,6 +4281,7 @@ async fn shared_body_manual_survives_duplicate_connections_and_disconnect() -> T
         let mut hs = make_handshake(name, false, vec![ActionMode::DiscreteChoice], Vec::new());
         for manual in ["shared", name] {
             hs.skills.push(BodySkillSpec {
+                requires: Vec::new(),
                 name: manual.into(),
                 description: format!("{manual} guide"),
                 content: format!("# {manual} guide"),

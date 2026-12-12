@@ -864,6 +864,7 @@ async fn remote_errors_preserve_multimodal_parts_and_disconnect_or_timeout_avoid
         .set_memory_token("tok-ext", TokenPolicy::extension(perms))?;
 
     let group = CapabilityGroup {
+        interface: None,
         name: "ui".to_owned(),
         exposure: AgentExposure::Foreground,
         claim: None,

@@ -326,6 +326,7 @@ impl Kernel {
                 &core.skills,
                 &core.foreground_inbox,
                 &deps.events,
+                &core.capabilities,
                 &gateway,
                 live_config.max_inline_atomic(),
             ));

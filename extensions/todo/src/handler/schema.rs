@@ -31,6 +31,7 @@ const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 100;
 #[must_use]
 pub(super) fn build_capability_groups() -> Vec<CapabilityGroup> {
     vec![CapabilityGroup {
+        interface: None,
         name: TODO_GROUP.to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some(

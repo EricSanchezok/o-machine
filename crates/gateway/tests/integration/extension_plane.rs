@@ -32,6 +32,7 @@ use crate::harness::{
 
 fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
     vec![CapabilityGroup {
+        interface: None,
         name: "mac_tools".to_owned(),
         exposure: AgentExposure::Both,
         claim: Some("Run local commands on MacBook".to_owned()),
@@ -278,6 +279,7 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         ))
         .await?;
     let sample_skill = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "live-ext-skill".to_owned(),
         description: "Mounted over WS /v1/extension".to_owned(),
         files: vec![SkillPutFile {

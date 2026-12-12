@@ -156,6 +156,9 @@ pub struct SkillFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillRecord {
+    /// All listed operations must be available together on a compatible provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<SkillRequirement>,
     /// Unique `agentskills.io`-aligned skill identifier (`1..=64` `[a-z0-9-]`).
     pub name: String,
     /// High-level Tier-1 description exposed to Foreground (`Zone 0B`) and Bots (`Zone B0C`).
@@ -180,6 +183,7 @@ impl SkillRecord {
             .iter()
             .fold(0_u64, |acc, f| acc.saturating_add(f.size_bytes));
         SkillSummary {
+            requires: self.requires.clone(),
             name: self.name.clone(),
             description: self.description.clone(),
             source: self.source.clone(),
@@ -258,6 +262,9 @@ impl SkillRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillSummary {
+    /// All listed operations must be available together on a compatible provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<SkillRequirement>,
     /// Unique `agentskills.io`-aligned skill identifier.
     pub name: String,
     /// High-level Tier-1 description.
@@ -330,6 +337,9 @@ pub struct SkillPutRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteSkillSpec {
+    /// All listed operations must be available together on a compatible provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<SkillRequirement>,
     /// Unique `agentskills.io`-aligned skill identifier (`1..=64` `[a-z0-9-]`).
     pub name: String,
     /// High-level Tier-1 description (`1..=1024` chars).
@@ -581,4 +591,14 @@ fn unquote_yaml_scalar(raw: &str) -> String {
         return raw[1..raw.len() - 1].replace("''", "'");
     }
     raw.to_owned()
+}
+
+/// A visibility condition. Matching operations never grant access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRequirement {
+    /// Required provider and minimum compatible version.
+    pub interface: crate::InterfaceContract,
+    /// Unqualified operation names expected from one group.
+    pub operations: Vec<String>,
 }

@@ -197,6 +197,7 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
     let mut rig = GatewayTestRig::start().await?;
     let source = Source::new(SourceId::new("ext:macbook")?, "extension");
     let groups = vec![CapabilityGroup {
+        interface: None,
         name: "edge".to_owned(),
         exposure: AgentExposure::Both,
         claim: Some("Edge node tools".to_owned()),
@@ -389,6 +390,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
     let mut ext_conn = peer_client.connect_extension_resilient(
         ExtensionRegistration::new(Source::new(paired.source_id.clone(), "node"))
             .with_capability_groups(vec![CapabilityGroup {
+                interface: None,
                 name: "rev".to_owned(),
                 exposure: AgentExposure::Foreground,
                 claim: None,

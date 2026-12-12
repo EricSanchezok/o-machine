@@ -56,6 +56,7 @@ pub struct SkillFileContent {
 /// Validated remote skill prepared off-lock for atomic [`SkillRegistry::replace_remote_skills`].
 #[derive(Debug, Clone)]
 pub struct ResolvedRemoteSkill {
+    requires: Vec<proto::skill::SkillRequirement>,
     name: String,
     description: String,
     tree_sha256: String,
@@ -320,6 +321,7 @@ impl SkillRegistry {
         };
 
         let record = SkillRecord {
+            requires: Vec::new(),
             name: name.clone(),
             description,
             source: None,
@@ -503,7 +505,21 @@ impl SkillRegistry {
             }
             let files = self.resolve_multifile_tree(spec.files).await?;
             let tree_sha256 = compute_skill_tree_sha256(&name, &description, &files);
+            if spec.requires.len() > 32
+                || spec.requires.iter().any(|r| {
+                    r.operations.is_empty()
+                        || r.operations.len() > 64
+                        || r.operations
+                            .iter()
+                            .any(|op| !proto::capability::is_valid_capability_name(op))
+                })
+            {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid operation requirements for skill '{name}'"
+                )));
+            }
             prepared.push(ResolvedRemoteSkill {
+                requires: spec.requires,
                 name,
                 description,
                 tree_sha256,
@@ -646,6 +662,7 @@ impl SkillRegistry {
 
         for item in accepted {
             let record = SkillRecord {
+                requires: item.requires,
                 name: item.name.clone(),
                 description: item.description,
                 source: Some(source_id.clone()),
@@ -890,6 +907,12 @@ fn compute_skill_root_sha256(by_name: &BTreeMap<String, SkillRecord>) -> String 
     for (name, rec) in by_name {
         hash_len_str(&mut hasher, name);
         hash_len_str(&mut hasher, &rec.tree_sha256);
+        for requirement in &rec.requires {
+            hash_len_str(&mut hasher, &requirement.interface.to_string());
+            for op in &requirement.operations {
+                hash_len_str(&mut hasher, op);
+            }
+        }
     }
     format_sha256_digest(&hasher.finalize())
 }

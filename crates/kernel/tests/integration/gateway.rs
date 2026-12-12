@@ -1699,6 +1699,7 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
     let mut reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"))
         .with_control_services(["demo"]);
     reg.capability_groups = vec![CapabilityGroup {
+        interface: None,
         name: "tools".to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some("Demo tools".to_owned()),

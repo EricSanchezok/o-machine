@@ -172,6 +172,7 @@ impl BrowserManager {
         let instructions = self.render_static_instructions();
 
         vec![CapabilityGroup {
+            interface: proto::InterfaceContract::parse("browser@1.0").ok(),
             name: group_name.clone(),
             exposure: AgentExposure::Bot,
             claim: Some(claim),

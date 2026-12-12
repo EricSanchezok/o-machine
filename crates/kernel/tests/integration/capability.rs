@@ -216,6 +216,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
         .set_memory_token("tok-node", kernel::gateway::TokenPolicy::extension(perms))?;
 
     let group = CapabilityGroup {
+        interface: None,
         name: "shell".to_owned(),
         exposure: AgentExposure::Both,
         claim: Some("Remote lab shell".to_owned()),
@@ -404,6 +405,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let mut detach_spec = simple_spec("deploy");
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
     let group = CapabilityGroup {
+        interface: None,
         name: "build".to_owned(),
         exposure: AgentExposure::Foreground,
         claim: None,
@@ -713,6 +715,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
         .set_memory_token("tok-b", kernel::gateway::TokenPolicy::extension(perms_b))?;
 
     let shell_group = CapabilityGroup {
+        interface: None,
         name: "shell".to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some("Shell".to_owned()),
@@ -969,6 +972,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     let mut locked_spec = simple_spec("build");
     locked_spec.locks = vec!["cargo_target".to_owned()];
     let group = CapabilityGroup {
+        interface: None,
         name: "ci".to_owned(),
         exposure: AgentExposure::Both,
         claim: None,
@@ -1518,8 +1522,9 @@ async fn foreground_receives_linked_group_instructions_and_empty_groups_are_supp
     Ok(())
 }
 
-fn sample_remote_ws_group() -> CapabilityGroup {
+pub(super) fn sample_remote_ws_group() -> CapabilityGroup {
     CapabilityGroup {
+        interface: None,
         name: "ws".to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some("Workspace {{group}}".to_owned()),
@@ -2004,6 +2009,7 @@ async fn invalid_capability_effect_patterns_fail_local_and_remote_registration()
                 "bad-eff-tok",
                 ExtensionRegistration::new(Source::new(src_id, "extension"))
                     .with_capability_groups(vec![CapabilityGroup {
+                        interface: None,
                         name: "jobs".to_owned(),
                         exposure: AgentExposure::Foreground,
                         claim: None,

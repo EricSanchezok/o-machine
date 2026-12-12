@@ -1064,6 +1064,34 @@ impl BodyRegistry {
         }
     }
 
+    async fn resolve_tool_document(
+        &self,
+        body_id: &str,
+        tool_name: &str,
+        mut args: Value,
+        cancel: &CancelToken,
+    ) -> Result<Value> {
+        // Resolve only the field explicitly declared by the active tool. Never open paths or execute content.
+        if let Some(id) = args.get("json_blob").and_then(Value::as_str)
+            && self.handshake(body_id).is_some_and(|hs| {
+                hs.domain_tools.iter().any(|tool| {
+                    tool.name == tool_name
+                        && tool
+                            .params_schema
+                            .pointer("/properties/json_blob/type")
+                            .and_then(Value::as_str)
+                            == Some("string")
+                })
+            })
+        {
+            args["json_blob"] = cancel
+                .run_until_cancelled(self.host.read_json_blob(id))
+                .await
+                .ok_or(EmbodiedError::Cancelled)??;
+        }
+        Ok(args)
+    }
+
     /// Invokes a Body-declared System-2 domain tool via `body.invoke_tool`, relaying progress and
     /// cooperative `body.tool_cancel` on `cancel`, and converting media parts via `/v1/blobs`.
     pub(crate) async fn invoke_domain_tool(
@@ -1081,6 +1109,9 @@ impl BodyRegistry {
             )));
         };
 
+        let args = self
+            .resolve_tool_document(body_id, tool_name, args, cancel)
+            .await?;
         let call_id = next_req_id("btool");
         let (tx, rx) = oneshot::channel();
         self.pending_tools
@@ -1243,6 +1274,7 @@ impl BodyRegistry {
             {
                 Ok(blob_id) => {
                     uploaded.push(RemoteSkillSpec {
+                        requires: skill.requires.clone(),
                         name: skill.name.clone(),
                         description: skill.description.clone(),
                         files: vec![SkillPutFile {
@@ -1346,6 +1378,7 @@ fn build_dynamic_body_group(
         "These actions affect '{body_id}' directly. Use them only while you control the body and it is unlocked. Ongoing activity may resume after a single action."
     );
     CapabilityGroup {
+        interface: proto::InterfaceContract::parse("body@1.0").ok(),
         name: raw_group_name.to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some(claim),

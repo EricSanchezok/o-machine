@@ -286,6 +286,7 @@ impl MemoryManager {
     #[must_use]
     pub fn capability_groups() -> Vec<CapabilityGroup> {
         vec![CapabilityGroup {
+            interface: None,
             name: MEMORY_CAPABILITY_GROUP.to_owned(),
             exposure: AgentExposure::Both,
             claim: Some(

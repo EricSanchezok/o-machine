@@ -362,6 +362,7 @@ impl EmbodiedManager {
     #[allow(clippy::too_many_lines)]
     pub fn base_capability_group() -> CapabilityGroup {
         CapabilityGroup {
+            interface: None,
             name: DEFAULT_EMBODIED_GROUP.to_owned(),
             exposure: AgentExposure::Bot,
             claim: Some(

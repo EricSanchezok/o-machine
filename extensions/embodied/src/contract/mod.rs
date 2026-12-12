@@ -961,6 +961,9 @@ pub struct MediaStreamSpec {
 /// `Skill` via `UpcallKind::Skill`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodySkillSpec {
+    /// All listed operations must be available together on a compatible provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<proto::skill::SkillRequirement>,
     /// `agentskills.io`-valid lowercase skill name (`[a-z0-9-]`).
     pub name: String,
     /// Concise Tier-1 summary (`<= 1024` chars).

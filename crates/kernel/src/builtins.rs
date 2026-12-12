@@ -31,7 +31,9 @@ use proto::{BlobId, CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
-use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
+use crate::capability::{
+    Caller, Capability, CapabilityRegistry, InvokeContext, ReadBlobCapability,
+};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::runtime::{Envelope, PriorityInbox, prepend_attribution};
@@ -51,6 +53,7 @@ pub(crate) fn build_kernel_builtins(
     skills: &Arc<SkillRegistry>,
     foreground_inbox: &Arc<PriorityInbox>,
     events: &Arc<dyn EventStore>,
+    capabilities: &Arc<CapabilityRegistry>,
     gateway: &Arc<Gateway>,
     max_inline_bytes: Arc<AtomicUsize>,
 ) -> Vec<(AgentExposure, Arc<dyn Capability>)> {
@@ -81,6 +84,7 @@ pub(crate) fn build_kernel_builtins(
         (
             AgentExposure::Bot,
             Arc::new(ReadSkillCapability::new(
+                Arc::downgrade(capabilities),
                 Arc::downgrade(skills),
                 Arc::clone(&max_inline_bytes),
             )),
@@ -892,14 +896,20 @@ impl Capability for QueryBotsCapability {
 }
 
 struct ReadSkillCapability {
+    capabilities: Weak<CapabilityRegistry>,
     spec: CapabilitySpec,
     skills: Weak<SkillRegistry>,
     max_inline_bytes: Arc<AtomicUsize>,
 }
 
 impl ReadSkillCapability {
-    fn new(skills: Weak<SkillRegistry>, max_inline_bytes: Arc<AtomicUsize>) -> Self {
+    fn new(
+        capabilities: Weak<CapabilityRegistry>,
+        skills: Weak<SkillRegistry>,
+        max_inline_bytes: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
+            capabilities,
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_READ_SKILL.to_owned(),
                 description: "Read a skill's SKILL.md and file list, or one of its UTF-8 files."
@@ -944,7 +954,7 @@ impl Capability for ReadSkillCapability {
         };
 
         let skills = upgrade_skills(&self.skills)?;
-        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
+        ensure_bot_skill_allowed(&ctx, &skills, clean_name, &self.capabilities)?;
 
         let max_inline = self.max_inline_bytes.load(Ordering::Acquire).max(256);
         let requested_path = path.map(str::trim).filter(|p| !p.is_empty());
@@ -1036,12 +1046,24 @@ fn ensure_bot_skill_allowed(
     ctx: &InvokeContext,
     skills: &SkillRegistry,
     skill_name: &str,
+    capabilities: &Weak<CapabilityRegistry>,
 ) -> Result<()> {
     let Some(policy) = ctx.bot_policy.as_deref() else {
         return Ok(());
     };
-    let source = skills.get(skill_name).and_then(|rec| rec.source);
-    if policy.allows_skill(skill_name, source.as_ref()) {
+    let record = skills.get(skill_name);
+    let mounted = record.as_ref().is_none_or(|skill| {
+        skill.requires.is_empty()
+            || capabilities
+                .upgrade()
+                .is_some_and(|host| host.bot_surface_for(policy).supports(&skill.requires))
+    });
+    if mounted
+        && policy.allows_skill(
+            skill_name,
+            record.as_ref().and_then(|skill| skill.source.as_ref()),
+        )
+    {
         Ok(())
     } else {
         Err(KernelError::Unauthorized(format!(

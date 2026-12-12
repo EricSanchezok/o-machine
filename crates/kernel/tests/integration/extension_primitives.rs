@@ -1025,6 +1025,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     let make_reg = |namespaces: Vec<String>| {
         ExtensionRegistration::new(proto::event::Source::new(ext_src.clone(), "extension"))
             .with_capability_groups(vec![proto::capability::CapabilityGroup {
+                interface: None,
                 name: "tools".to_owned(),
                 exposure: AgentExposure::Foreground,
                 claim: None,

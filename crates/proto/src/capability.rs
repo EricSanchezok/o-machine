@@ -367,6 +367,9 @@ impl CapabilitySpec {
 /// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityGroup {
+    /// Optional portable interface provided by this group, independent of its routing name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<crate::InterfaceContract>,
     /// Group identifier (`^[a-zA-Z0-9_-]{1,30}$`, without consecutive `"__"`).
     pub name: String,
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`; defaults to `Bot`).

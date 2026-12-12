@@ -96,6 +96,7 @@ fn skill_record_validates_invariants_summarizes_and_rejects_unknown_fields() -> 
     let b1 = BlobId::new(sample_digest('1'))?;
     let b2 = BlobId::new(sample_digest('2'))?;
     let record = SkillRecord {
+        requires: Vec::new(),
         name: "pdf-report".to_owned(),
         description: "Generate structured PDF reports".to_owned(),
         source: Some(SourceId::new("ext:mcp")?),
@@ -340,6 +341,7 @@ fn upcall_kind_skill_and_remote_skill_wire_frames_validate_tags() -> TestResult 
     assert_eq!(serde_json::to_string(&UpcallKind::Skill)?, "\"skill\"");
 
     let spec = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "pdf-processing".to_owned(),
         description: "Extract and assemble PDFs".to_owned(),
         files: vec![SkillPutFile {

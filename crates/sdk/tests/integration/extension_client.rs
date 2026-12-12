@@ -141,6 +141,7 @@ impl ExtensionHandler for FullDemoExtension {
 fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
     ExtensionRegistration::new(Source::new(ext_source_id, "extension"))
         .with_capability_groups(vec![CapabilityGroup {
+            interface: None,
             name: "search".to_owned(),
             exposure: AgentExposure::Both,
             claim: Some("Demo search".to_owned()),
@@ -1512,6 +1513,7 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
         effect: proto::capability::CapabilityEffect::default(),
     };
     let group = CapabilityGroup {
+        interface: None,
         name: "diag".to_owned(),
         exposure: AgentExposure::Foreground,
         claim: None,
@@ -1728,6 +1730,7 @@ async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hoo
     });
     let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
         .with_capability_groups(vec![CapabilityGroup {
+            interface: None,
             name: "ops".to_owned(),
             exposure: AgentExposure::Bot,
             claim: Some("Label probe".to_owned()),

@@ -430,6 +430,7 @@ async fn materialize_single_skill(
 
     put_files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(RemoteSkillSpec {
+        requires: Vec::new(),
         name: candidate.mounted_name.clone(),
         description: candidate.description.clone(),
         files: put_files,

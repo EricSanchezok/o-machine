@@ -162,12 +162,30 @@ pub use proto::capability::{GroupClaim, GroupInstructions};
 /// Single-lock capability surface resolved once at the start of an actor turn.
 #[derive(Debug, Clone)]
 pub(crate) struct CapabilitySurface {
+    interfaces: BTreeMap<String, proto::InterfaceContract>,
     /// Exact encoded specs passed to `Oracle::infer` (`TurnDeps.capability_specs`).
     pub(crate) capabilities: Arc<[CapabilitySpec]>,
     /// Sorted instructions for every group with >= 1 mounted capability and non-empty instructions.
     pub(crate) group_instructions: Arc<[GroupInstructions]>,
     /// Foreground-only: Bot-delegatable capability group claims (empty for Bots).
     pub(crate) bot_claims: Arc<[GroupClaim]>,
+}
+
+impl CapabilitySurface {
+    pub(crate) fn supports(&self, requirements: &[proto::skill::SkillRequirement]) -> bool {
+        requirements.iter().all(|required| {
+            self.interfaces.iter().any(|(group, provider)| {
+                provider.satisfies(&required.interface)
+                    && !required.operations.is_empty()
+                    && required.operations.iter().all(|op| {
+                        let name = proto::capability::encode_capability_name(group, op);
+                        self.capabilities
+                            .binary_search_by(|spec| spec.name.cmp(&name))
+                            .is_ok()
+                    })
+            })
+        })
+    }
 }
 
 /// Validated remote capability group plus its constructed [`Capability`] bridges.
@@ -195,6 +213,7 @@ struct RegisteredCapability {
 }
 
 struct RegisteredGroupRecord {
+    interface: Option<proto::InterfaceContract>,
     exposure: AgentExposure,
     claim: Option<String>,
     instructions: Option<String>,
@@ -231,6 +250,13 @@ impl Default for RegistryState {
 }
 
 impl RegistryState {
+    fn interfaces(&self) -> BTreeMap<String, proto::InterfaceContract> {
+        self.groups
+            .iter()
+            .filter_map(|(name, group)| Some((name.clone(), group.interface.clone()?)))
+            .collect()
+    }
+
     fn rebuild_snapshots(&mut self) {
         self.by_encoded_name.clear();
         let mut foreground_specs = Vec::new();
@@ -477,6 +503,7 @@ impl CapabilityRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CapabilitySurface {
+            interfaces: state.interfaces(),
             capabilities: Arc::clone(&state.foreground_specs),
             group_instructions: Arc::clone(&state.foreground_instructions),
             bot_claims: Arc::clone(&state.bot_claims),
@@ -492,6 +519,7 @@ impl CapabilityRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if policy.is_unrestricted_capabilities() {
             return CapabilitySurface {
+                interfaces: state.interfaces(),
                 capabilities: Arc::clone(&state.bot_specs),
                 group_instructions: Arc::clone(&state.bot_instructions),
                 bot_claims: Arc::from([]),
@@ -531,6 +559,7 @@ impl CapabilityRegistry {
         }
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         CapabilitySurface {
+            interfaces: state.interfaces(),
             capabilities: Arc::from(specs),
             group_instructions: Arc::from(group_instructions),
             bot_claims: Arc::from([]),
@@ -560,6 +589,7 @@ impl CapabilityRegistry {
         state.groups.insert(
             KERNEL_GROUP_NAME.to_owned(),
             RegisteredGroupRecord {
+                interface: None,
                 exposure: AgentExposure::Both,
                 claim: None,
                 instructions: None,
@@ -630,6 +660,7 @@ impl CapabilityRegistry {
         state.groups.insert(
             meta.name,
             RegisteredGroupRecord {
+                interface: None,
                 exposure: meta.exposure,
                 claim: linked.claim,
                 instructions: linked.instructions,
@@ -715,6 +746,7 @@ impl CapabilityRegistry {
             compiled_groups.push((
                 namespaced_name,
                 RegisteredGroupRecord {
+                    interface: raw_group.interface,
                     exposure,
                     claim: linked.claim,
                     instructions: linked.instructions,

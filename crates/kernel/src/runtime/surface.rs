@@ -66,10 +66,15 @@ impl TurnSurface {
             .cloned()
             .collect();
         Self {
+            skills: skills
+                .list_summaries()
+                .iter()
+                .filter(|skill| cap_surface.supports(&skill.requires))
+                .cloned()
+                .collect(),
             capabilities: cap_surface.capabilities,
             group_instructions: cap_surface.group_instructions,
             bot_claims: cap_surface.bot_claims,
-            skills: skills.list_summaries().to_vec(),
             model_routes,
             static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
@@ -96,10 +101,14 @@ impl TurnSurface {
             .cloned()
             .collect();
         Self {
+            skills: skills
+                .summaries_for_policy(Some(policy))
+                .into_iter()
+                .filter(|skill| cap_surface.supports(&skill.requires))
+                .collect(),
             capabilities: cap_surface.capabilities,
             group_instructions: cap_surface.group_instructions,
             bot_claims: cap_surface.bot_claims,
-            skills: skills.summaries_for_policy(Some(policy)),
             model_routes: Vec::new(),
             static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,

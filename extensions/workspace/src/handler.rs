@@ -2705,6 +2705,7 @@ fn build_node_capability_group(
         );
 
     CapabilityGroup {
+        interface: proto::InterfaceContract::parse("workspace@1.0").ok(),
         name: DEFAULT_WORKSPACE_GROUP.to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some(claim),

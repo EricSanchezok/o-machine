@@ -274,6 +274,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
     let probe_reg =
         ExtensionRegistration::new(Source::new(SourceId::new("ext:probe")?, "extension"))
             .with_capability_groups(vec![CapabilityGroup {
+                interface: None,
                 name: "tools".to_owned(),
                 exposure: AgentExposure::Both,
                 claim: None,

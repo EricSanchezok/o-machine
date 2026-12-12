@@ -748,6 +748,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
         .await?;
 
     let mcp_skill = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "mcp-guide".to_owned(),
         description: "MCP remote workflow".to_owned(),
         files: vec![
@@ -810,6 +811,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
         .await?;
 
     let colliding_cloud = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "cloud-first".to_owned(),
         description: "Attempted remote shadow".to_owned(),
         files: vec![SkillPutFile {
@@ -883,6 +885,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
                 vec![
                     mcp_skill.clone(),
                     RemoteSkillSpec {
+                        requires: Vec::new(),
                         name: "peer-kit".to_owned(),
                         description: "Peer remote workflow".to_owned(),
                         files: vec![SkillPutFile {
@@ -1100,4 +1103,95 @@ async fn read_truncated_skill(policy: BotPolicy) -> Result<String, Box<dyn std::
     assert!(result_text.contains("truncated=true"));
     assert!(!result_text.contains("[offloaded"));
     Ok(result_text)
+}
+
+#[tokio::test]
+async fn skill_requirements_follow_the_callers_actual_tools() -> TestResult {
+    use proto::policy::CapabilitySelector;
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let id = ExtensionId::new("portable")?;
+    let src = id.source_id();
+    let mut permissions = ExtensionPermissions::minimal(id);
+    permissions
+        .upcalls
+        .extend([UpcallKind::Capability, UpcallKind::Skill]);
+    gw.set_memory_token("portable", TokenPolicy::extension(permissions))?;
+    let mut group = super::capability::sample_remote_ws_group();
+    group.interface = Some(proto::InterfaceContract::parse("work@1.3")?);
+    let doc = put_blob_str(&h, "text/markdown", "SKILL.md", "# Combined guide").await?;
+    let skill = RemoteSkillSpec {
+        name: "combined-guide".into(),
+        description: "Requires both operations".into(),
+        requires: vec![proto::skill::SkillRequirement {
+            interface: proto::InterfaceContract::parse("work@1.1")?,
+            operations: vec!["exec".into(), "proc".into()],
+        }],
+        files: vec![put_file("SKILL.md", &doc, false)],
+    };
+    let (session, _rx, _) = gw
+        .connect_extension(
+            "portable",
+            ExtensionRegistration::new(Source::new(src, "extension"))
+                .with_capability_groups(vec![group])
+                .with_skills(vec![skill]),
+        )
+        .await?;
+    for (name, restricted) in [("partial", true), ("complete", false)] {
+        let mut policy = BotPolicy::default();
+        if restricted {
+            policy.layers.insert(
+                "restrict".into(),
+                BotPolicyLayer {
+                    capabilities: Some(PolicyRule::All {
+                        deny: vec![CapabilitySelector::Tool("ext_portable_ws__proc".into())],
+                    }),
+                    ..BotPolicyLayer::default()
+                },
+            );
+        }
+        let bot = h
+            .kernel
+            .bots()
+            .spawn(
+                &BotSender::foreground(),
+                proto::control::BotSpawnRequest::new(name, "Try guide").with_policy(policy),
+            )
+            .await?;
+        h.oracle.push_step(
+            "bot",
+            ScriptedStep::turn(call_turn(
+                "guide",
+                "read_skill",
+                json!({"name":"combined-guide"}),
+            )),
+        );
+        h.oracle
+            .push_step("bot", ScriptedStep::turn(text_turn("done")));
+        h.kernel
+            .bots()
+            .talk(
+                &BotSender::foreground(),
+                &bot.id,
+                vec![Part::text("read")],
+                Priority::Normal,
+                None,
+            )
+            .await?;
+        h.wait_until_bots_idle().await;
+        let requests = h.oracle.recorded_requests();
+        let req = requests
+            .iter()
+            .rev()
+            .find(|r| r.model == "bot")
+            .ok_or("missing inference")?;
+        assert_eq!(
+            concat_parts_text(&req.system).contains("combined-guide"),
+            !restricted
+        );
+        let results = collect_bot_cap_results(&h, &bot.id).await?;
+        assert_eq!(results[0].1, restricted);
+    }
+    session.disconnect();
+    Ok(())
 }

@@ -111,3 +111,5 @@ flowchart LR
 5. Run `node scripts/run-gates.mjs` and relevant crate tests; commit verified progress promptly in atomic commits.
 
 Public Body dialogue follows the bound Bot lease and bypasses alert cooldowns. See [Body work](specs/0035-embodied-work.md).
+
+[Conditional remote skills](decisions/0036-conditional-skills.md) declare `requires`, a list of interface versions and operation names. Groups advertise an optional `interface`. Each condition matches one compatible group on the actor's mounted surface. An explicitly declared Body tool input `json_blob` selects a host JSON attachment of at most 2 MiB. The extension substitutes the parsed data before invoking that tool. See the [Body work contract](specs/0035-embodied-work.md).
