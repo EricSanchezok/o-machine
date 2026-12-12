@@ -66,7 +66,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 "name": "sql-bot",
                 "role": "Database analyst",
                 "instructions": "Count rows accurately.",
-                "parts": [{ "type": "text", "text": "Count active users and report back." }]
+                "text": "Count active users and report back."
             }),
         )),
     );
@@ -93,7 +93,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
             "talk",
             json!({
                 "to": "foreground",
-                "parts": [{ "type": "text", "text": "Active users = 42" }]
+                "text": "Active users = 42"
             }),
         )),
     );
@@ -108,7 +108,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
             "send",
             json!({
                 "target": "tg:chat1",
-                "parts": [{ "type": "text", "text": "There are 42 active users." }]
+                "text": "There are 42 active users."
             }),
         )),
     );
@@ -185,7 +185,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
                 "talk",
                 json!({
                     "to": target_b,
-                    "parts": [{ "type": "text", "text": "please review draft v1" }]
+                    "text": "please review draft v1"
                 }),
             ),
         },
@@ -737,16 +737,6 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
     Ok(())
 }
 
-fn has_user_blob(items: &[EventKind], target: &BlobId) -> bool {
-    items.iter().any(|item| {
-        matches!(
-            item,
-            EventKind::User { parts }
-                if parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == target))
-        )
-    })
-}
-
 fn script_multimodal_pdf_and_chart_flow(
     h: &TestHarness,
     pdf_id: &BlobId,
@@ -760,10 +750,8 @@ fn script_multimodal_pdf_and_chart_flow(
             json!({
                 "name": "pdf-analyst",
                 "role": "PDF & chart analyst",
-                "parts": [
-                    { "type": "text", "text": "Summarize this PDF and render chart" },
-                    { "type": "blob", "id": pdf_id, "mime": "application/pdf", "name": "q4.pdf" }
-                ]
+                "text": "Summarize this PDF and render chart",
+                "blobs": [pdf_id]
             }),
         )),
     );
@@ -781,10 +769,8 @@ fn script_multimodal_pdf_and_chart_flow(
                 "talk",
                 json!({
                     "to": "foreground",
-                    "parts": [
-                        { "type": "text", "text": "Chart attached for review" },
-                        { "type": "blob", "id": chart_id, "mime": "image/png", "name": "chart.png" }
-                    ]
+                    "text": "Chart attached for review",
+                    "blobs": [chart_id]
                 }),
             ),
         },
@@ -793,17 +779,116 @@ fn script_multimodal_pdf_and_chart_flow(
         .push_step("bot", ScriptedStep::turn(text_turn("reported chart")));
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(call_turn(
-            "bad_send",
-            "send",
-            json!({ "target": "cli:mm", "parts": [{ "type": "text", "text": "   " }] }),
-        )),
+        ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                proto::capability::CapabilityCall::new(
+                    "bad_send",
+                    "send",
+                    json!({ "target": "cli:mm", "text": "   " }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "missing_blob_send",
+                    "send",
+                    json!({ "target": "cli:mm", "blobs": ["blob_does_not_exist"] }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "missing_blob_spawn",
+                    "spawn",
+                    json!({ "name": "ghost", "role": "Ghost", "blobs": ["blob_does_not_exist"] }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "blank_spawn_tool",
+                    "spawn",
+                    json!({ "name": "blank-tool", "role": "Blank", "text": "   " }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "blobs_only_send",
+                    "send",
+                    json!({ "target": "cli:mm", "blobs": [chart_id] }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "empty_blobs_ok_send",
+                    "send",
+                    json!({ "target": "cli:mm", "text": "Summary ready", "blobs": [] }),
+                ),
+            ],
+        }),
     );
     h.oracle.push_step(
         "foreground",
         ScriptedStep::turn(text_turn("reviewed chart")),
     );
     bot_release
+}
+
+fn has_user_blob_with_meta(
+    items: &[EventKind],
+    target: &BlobId,
+    expected_mime: &str,
+    expected_name: &str,
+) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            EventKind::User { parts }
+                if parts.iter().any(|p| matches!(
+                    p,
+                    Part::Blob { id, mime, name }
+                        if id == target
+                            && mime == expected_mime
+                            && name.as_deref() == Some(expected_name)
+                ))
+        )
+    })
+}
+
+fn assert_multimodal_tool_receipts(
+    fg_items: &[EventKind],
+    ch_events: &[proto::event::Event],
+    chart_id: &BlobId,
+) {
+    for (cid, expected_prefix) in [
+        ("bad_send", "[invalid_argument]"),
+        ("missing_blob_send", "[blob_not_found]"),
+        ("missing_blob_spawn", "[blob_not_found]"),
+        ("blank_spawn_tool", "[invalid_argument]"),
+    ] {
+        assert!(
+            fg_items.iter().any(|item| matches!(
+                item,
+                EventKind::CapabilityResult { call_id, parts, is_error: true }
+                    if call_id == cid && concat_parts_text(parts).starts_with(expected_prefix)
+            )),
+            "expected error result '{expected_prefix}' for {cid}"
+        );
+    }
+    for cid in ["blobs_only_send", "empty_blobs_ok_send"] {
+        assert!(
+            fg_items.iter().any(|item| matches!(
+                item,
+                EventKind::CapabilityResult { call_id, is_error: false, .. } if call_id == cid
+            )),
+            "expected successful result for {cid}"
+        );
+    }
+    assert!(ch_events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::Assistant(t)
+            if t.parts.len() == 1
+                && matches!(
+                    &t.parts[0],
+                    Part::Blob { id, mime, name }
+                        if id == chart_id
+                            && mime == "image/png"
+                            && name.as_deref() == Some("chart.png")
+                )
+    )));
+    assert!(ch_events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::Assistant(t) if concat_parts_text(&t.parts) == "Summary ready"
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -875,17 +960,28 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
         .iter()
         .find(|r| r.model == "bot")
         .ok_or("missing bot req")?;
-    assert!(has_user_blob(&bot_req.items, &pdf_id));
+    assert!(has_user_blob_with_meta(
+        &bot_req.items,
+        &pdf_id,
+        "application/pdf",
+        "q4.pdf"
+    ));
     let fg_turn2 = reqs
         .iter()
         .rev()
         .find(|r| r.model == "foreground")
         .ok_or("missing fg turn 2")?;
-    assert!(has_user_blob(&fg_turn2.items, &chart_id));
-    assert!(fg_turn2.items.iter().any(|item| matches!(
-        item,
-        EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "bad_send"
-    )));
+    assert!(has_user_blob_with_meta(
+        &fg_turn2.items,
+        &chart_id,
+        "image/png",
+        "chart.png"
+    ));
+    let ch_events = h
+        .events
+        .list_since(Timeline::Channel("cli:mm"), 0, 16)
+        .await?;
+    assert_multimodal_tool_receipts(&fg_turn2.items, &ch_events, &chart_id);
 
     // `chart_id` reported to `Timeline::Foreground` was automatically pinned and survives TTL sweep!
     h.clock.advance_ms(120_000);
@@ -1689,7 +1785,7 @@ async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
         ScriptedStep::turn(call_turn(
             "send_ack",
             "send",
-            json!({ "target": "cli:fg-q", "parts": [{ "type": "text", "text": "done" }] }),
+            json!({ "target": "cli:fg-q", "text": "done" }),
         )),
     );
     h.oracle

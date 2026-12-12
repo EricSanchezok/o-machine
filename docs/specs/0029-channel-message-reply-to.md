@@ -14,7 +14,7 @@ Give Foreground and external clients/IM bridges a single-track, fail-closed caus
 5. **Fast Pre-Ack Rejection in CLI**: Exit/reset immediately in `om ask` and `om chat` when the server rejects an unacknowledged `DataClientFrame::Send` (`DataServerFrame::Stream { turn_id: 0, frame: StreamFrame::Error { .. } }`).
 
 Non-goals:
-- Allowing `reply_to` pointers across different `SourceId` channels (cross-channel references belong in message content `parts`, and multi-device sync of one personal conversation shares a `SourceId`).
+- Allowing `reply_to` pointers across different `SourceId` channels (cross-channel references belong in message content `text`/`blobs` or wire `parts`, and multi-device sync of one personal conversation shares a `SourceId`).
 - Inferring `target` automatically from `reply_to` alone (omitting `target` would allow a 1-digit ID typo to misroute private replies into another channel).
 - Exposing `reply_to` on `Timeline::Foreground` or `Timeline::Bot` events.
 

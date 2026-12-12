@@ -99,3 +99,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0029 — Multi-contributor release automation, channel isolation, zero-recompile containers, and SLSA supply-chain provenance](0029-multi-contributor-release-and-supply-chain-pipeline.md)
 - [0030 — Concurrent Foreground Trajectory Execution: Algebraic `CapabilityEffect`, Single-Track Commutativity Config, and Versioned Commit Ledger](0030-concurrent-foreground-trajectory-execution.md)
 - [0031 — Single-Source 4-Slot Model Routing (`ModelSlot`), Independent Per-Slot `ReasoningEffort`, and Compile-Time-Safe `InferenceTarget`](0031-four-slot-model-routing-and-explicit-inference-target.md)
+- [0032 — Flat Agent-Native Message Tool Arguments (`text` + `blobs`) with Kernel-Authoritative `BlobStore::head` Resolution](0032-flat-agent-native-message-tool-arguments.md)

@@ -154,10 +154,8 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
                     "send",
                     json!({
                         "target": "cli:smoke",
-                        "parts": [
-                            { "type": "text", "text": "Here is your report" },
-                            { "type": "blob", "id": report_id, "mime": "application/pdf", "name": "report.pdf" }
-                        ]
+                        "text": "Here is your report",
+                        "blobs": [report_id]
                     }),
                 )],
             },

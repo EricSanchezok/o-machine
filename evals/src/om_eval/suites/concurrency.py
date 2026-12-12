@@ -350,7 +350,7 @@ async def immediate_barrier_spawn_lease(ctx: EvalContext) -> ScenarioOutcome:
     data = await ctx.open_data_client()
     h_spawn = await data.submit(
         "请立刻调用 spawn 工具创建一个新的 specialist Bot：name 必须严格为 'audit-helper'，"
-        "role 为 'log-analyst'，不要传 parts 初始任务，创建成功后把新 Bot 的 bot_id 告诉我。",
+        "role 为 'log-analyst'，不要传 text 或 blobs 初始消息，创建成功后把新 Bot 的 bot_id 告诉我。",
         label="A_immediate_spawn",
     )
     await h_spawn.wait_bound(timeout=30.0)

@@ -640,6 +640,39 @@ fn base_capability_group_links_cleanly_and_avoids_jargon_or_cli_commands() -> Te
 }
 
 #[test]
+fn embodied_tool_descriptions_disambiguate_session_lease_and_cerebellum_policy() {
+    use om_ext_embodied::{EmbodiedManager, TOOL_ATTACH, TOOL_DETACH};
+
+    let group = EmbodiedManager::base_capability_group();
+    for entry in &group.entries {
+        if entry.name == TOOL_ATTACH || entry.name == TOOL_DETACH {
+            assert!(
+                entry.description.contains("session") && !entry.description.contains("controller"),
+                "avoid 'controller' homonym collision in '{}' description: {}",
+                entry.name,
+                entry.description
+            );
+        }
+        if let Some(desc) = entry
+            .params_schema
+            .pointer("/properties/cerebellum_id/description")
+            .or_else(|| {
+                entry
+                    .params_schema
+                    .pointer("/properties/cerebellum_override/description")
+            })
+            .and_then(serde_json::Value::as_str)
+        {
+            assert!(
+                desc.contains("cerebellum policy ID") && !desc.contains("controller"),
+                "disambiguate cerebellum policy parameter on '{}': {desc}",
+                entry.name
+            );
+        }
+    }
+}
+
+#[test]
 fn embodied_base_capability_effects_distinguish_pure_reads_from_physical_controls() {
     use om_ext_embodied::{EmbodiedManager, TOOL_LIST_BODIES, TOOL_OBSERVE};
     use proto::capability::CapabilityEffect;

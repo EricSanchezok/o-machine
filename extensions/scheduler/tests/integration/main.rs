@@ -628,7 +628,7 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
         seen2.iter().any(|(_, u, _)| {
             u.contains("[Scheduler Wakeup — Automated Timer]")
                 && u.contains("Inspect epoch 3 loss")
-                && u.contains("talk(to: \"foreground\"")
+                && u.contains("talk(to: \"foreground\", text:")
         }),
         "Bot must wake directly via bot.talk"
     );

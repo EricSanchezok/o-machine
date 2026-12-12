@@ -1327,7 +1327,7 @@ fn build_dynamic_body_group(
         .map(|d| sanitize_untrusted_text(d, 240));
     let claim = match safe_desc {
         Some(desc) if !desc.is_empty() => {
-            format!("Embodied domain tools for Body '{body_id}' ({safe_display}): {desc}")
+            format!("Actions for body '{body_id}' ({safe_display}): {desc}")
         }
         _ => format!(
             "Actions for body '{body_id}' ({safe_display}; {} tools)",

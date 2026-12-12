@@ -128,7 +128,7 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
             json!({
                 "name": "mc-bot",
                 "role": "Minecraft builder",
-                "parts": [{ "type": "text", "text": "mine 1 block" }]
+                "text": "mine 1 block"
             }),
         )),
     );
@@ -1676,6 +1676,10 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
     assert!(!bot_sys.contains("query_bots"));
     assert!(!bot_sys.contains("read_skill"));
     assert!(!bot_sys.contains("Timeline::Bot"));
+    assert!(bot_sys.contains("# Bot Profile\n"));
+    assert!(bot_sys.contains("[source: <id> (control...)]"));
+    assert!(bot_sys.contains("`read_blob`"));
+    assert!(!bot_sys.contains("via `blobs`"));
     assert!(bot_sys.contains(
         "## Group: ext_ws-cloud_ws (capabilities: ext_ws-cloud_ws__exec, ext_ws-cloud_ws__proc)"
     ));
@@ -2123,5 +2127,86 @@ async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> Te
             }
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> TestResult {
+    use proto::capability::{
+        KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
+        KERNEL_CAPABILITY_TALK,
+    };
+
+    let h = TestHarness::new();
+    let specs: std::collections::BTreeMap<_, _> = h
+        .kernel
+        .capabilities()
+        .online_capabilities()
+        .iter()
+        .map(|spec| (spec.name.clone(), spec.clone()))
+        .collect();
+
+    // Flat Agent-Native message tool schemas: zero `parts` / `oneOf` on `send`, `talk`, `spawn`.
+    for tool_name in [
+        KERNEL_CAPABILITY_SEND,
+        KERNEL_CAPABILITY_TALK,
+        KERNEL_CAPABILITY_SPAWN,
+    ] {
+        let schema = &specs[tool_name].params_schema;
+        let props = schema["properties"]
+            .as_object()
+            .ok_or_else(|| format!("missing properties on '{tool_name}'"))?;
+        assert!(props.contains_key("text"), "{tool_name} must expose 'text'");
+        assert!(
+            props.contains_key("blobs"),
+            "{tool_name} must expose 'blobs'"
+        );
+        assert!(
+            !props.contains_key("parts"),
+            "{tool_name} must not expose legacy 'parts'"
+        );
+        let schema_str = schema.to_string();
+        assert!(
+            !schema_str.contains("oneOf") && !schema_str.contains("anyOf"),
+            "{tool_name} schema must stay flat without oneOf/anyOf: {schema_str}"
+        );
+    }
+
+    // Decoupled `render_blob_rule`: denying `read_blob` still teaches blob forwarding in `talk`.
+    let mut no_read_blob_policy = proto::policy::BotPolicy::default();
+    no_read_blob_policy.layers.insert(
+        "deny-read-blob".to_owned(),
+        proto::policy::BotPolicyLayer {
+            capabilities: Some(proto::policy::PolicyRule::All {
+                deny: vec![proto::policy::CapabilitySelector::Tool(
+                    KERNEL_CAPABILITY_READ_BLOB.to_owned(),
+                )],
+            }),
+            ..proto::policy::BotPolicyLayer::default()
+        },
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("ok")));
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("blob-fwd", "Forwards media")
+                .with_parts(vec![Part::text("hello")])
+                .with_policy(no_read_blob_policy),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let bot_reqs = h.oracle.recorded_requests();
+    let bot_sys = concat_parts_text(
+        &bot_reqs
+            .iter()
+            .find(|r| r.model == "bot")
+            .ok_or("missing bot req")?
+            .system,
+    );
+    assert!(bot_sys.contains("Forward media or file blobs in `talk` via `blobs`"));
+    assert!(!bot_sys.contains("read_blob"));
     Ok(())
 }

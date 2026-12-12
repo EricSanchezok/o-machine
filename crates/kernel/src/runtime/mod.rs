@@ -34,8 +34,9 @@ pub(crate) use align::{
 };
 pub(crate) use config::{LiveConfig, LiveConfigSnapshot};
 pub(crate) use prompt::{
-    append_static_slots, has_rendered_static_slots, render_capability_group_instructions,
-    render_delegatable_capability_groups, render_model_routes_section, render_skills_section,
+    append_static_slots, has_rendered_static_slots, render_blob_rule,
+    render_capability_group_instructions, render_delegatable_capability_groups,
+    render_model_routes_section, render_skills_section,
 };
 pub(crate) use surface::TurnSurface;
 pub(crate) use turn::{

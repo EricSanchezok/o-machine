@@ -84,7 +84,7 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": "mac-run-finished" }]
+            "text": "mac-run-finished"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));

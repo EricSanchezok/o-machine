@@ -315,7 +315,7 @@ fn format_assistant_event<S: BuildHasher>(
             if channel_id.is_none() {
                 channel_id = maybe_chan;
             }
-            let text = strip_recalled_memory_blocks(&extract_call_parts_text(call));
+            let text = strip_recalled_memory_blocks(&extract_call_message_text(call));
             if !text.is_empty() {
                 has_explicit_speech_call = true;
                 if !is_trivial_ack(&text) {
@@ -333,7 +333,7 @@ fn format_assistant_event<S: BuildHasher>(
                 .get("to")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let text = strip_recalled_memory_blocks(&extract_call_parts_text(call));
+            let text = strip_recalled_memory_blocks(&extract_call_message_text(call));
             if !text.is_empty() {
                 has_explicit_speech_call = true;
                 if !is_trivial_ack(&text) {
@@ -493,36 +493,25 @@ fn render_parts_text(parts: &[Part]) -> String {
     segments.join("\n")
 }
 
-fn extract_call_parts_text(call: &CapabilityCall) -> String {
-    let Some(parts_val) = call.args.get("parts") else {
-        return call
-            .args
-            .get("text")
-            .and_then(Value::as_str)
-            .map_or_default(str::trim)
-            .to_owned();
-    };
-    if let Ok(parts) = serde_json::from_value::<Vec<Part>>(parts_val.clone()) {
-        return render_parts_text(&parts);
+fn extract_call_message_text(call: &CapabilityCall) -> String {
+    let mut segments = Vec::new();
+    if let Some(text) = call
+        .args
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        segments.push(text.to_owned());
     }
-    if let Some(arr) = parts_val.as_array() {
-        let mut texts = Vec::new();
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    texts.push(trimmed.to_owned());
-                }
-            } else if let Some(s) = item.get("text").and_then(Value::as_str) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    texts.push(trimmed.to_owned());
-                }
+    if let Some(blobs) = call.args.get("blobs").and_then(Value::as_array) {
+        for item in blobs {
+            if let Some(blob_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                segments.push(format!("[attachment: {blob_id}]"));
             }
         }
-        return texts.join("\n");
     }
-    String::new()
+    segments.join("\n")
 }
 
 fn extract_send_target(call: &CapabilityCall) -> (Option<String>, Option<SourceId>) {

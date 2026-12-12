@@ -128,7 +128,7 @@ async def bot_mesh_async_delegation(ctx: EvalContext) -> ScenarioOutcome:
     data = await ctx.open_data_client()
     h = await data.submit(
         "请完成一次 Bot 异步协作：1）立刻调用 spawn 创建一个名为 'math-bot'、role 为 'calculator' 的 specialist Bot，"
-        "并在 parts 中给它清晰指令：计算 1 到 50 之间所有质数的和（2+3+5+7+11+13+17+19+23+29+31+37+41+43+47），"
+        "并在 text 中给它清晰指令：计算 1 到 50 之间所有质数的和（2+3+5+7+11+13+17+19+23+29+31+37+41+43+47），"
         "算完后立刻调用 talk(to='foreground') 把最终数字汇报给 foreground；"
         "2）你先回复我已派发，等收到 math-bot 汇报后，再通过 send 把最终数字发给我。",
         label="A_delegate_math_bot",

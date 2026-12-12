@@ -1515,7 +1515,7 @@ async fn same_channel_independent_sends_commute_via_tier2_without_rebase() -> Te
                             "send",
                             json!({
                                 "target": "cli:same",
-                                "parts": [{"type": "text", "text": "no running bots"}],
+                                "text": "no running bots",
                             }),
                         ),
                     ));
@@ -1532,7 +1532,7 @@ async fn same_channel_independent_sends_commute_via_tier2_without_rebase() -> Te
                         "send",
                         json!({
                             "target": "cli:same",
-                            "parts": [{"type": "text", "text": "quicksort explanation"}],
+                            "text": "quicksort explanation",
                         }),
                     ),
                 ));

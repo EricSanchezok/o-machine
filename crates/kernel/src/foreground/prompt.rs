@@ -7,13 +7,13 @@
 use std::fmt::Write as _;
 
 use proto::capability::{
-    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB,
-    KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_TALK,
+    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_SEND,
+    KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_TALK,
 };
 use proto::event::Part;
 
 use crate::runtime::{
-    TurnSurface, append_static_slots, has_rendered_static_slots,
+    TurnSurface, append_static_slots, has_rendered_static_slots, render_blob_rule,
     render_capability_group_instructions, render_delegatable_capability_groups,
     render_model_routes_section, render_skills_section,
 };
@@ -63,7 +63,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_SEND) {
         rules.push(format!(
-            "To answer a user, you MUST call `{KERNEL_CAPABILITY_SEND}` before finishing. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `parts`. This also applies after a lookup or a Bot reply. Plain assistant text is private and never reaches the user. Omit `reply_to` unless referencing a specific `#<id>` on that channel."
+            "To answer a user, you MUST call `{KERNEL_CAPABILITY_SEND}` before finishing. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `text` (and optional `blobs`). This also applies after a lookup or a Bot reply. Plain assistant text is private and never reaches the user. Omit `reply_to` unless referencing a specific `#<id>` on that channel."
         ));
     }
 
@@ -98,27 +98,15 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
             .to_owned(),
     );
 
-    if surface.has_capability(KERNEL_CAPABILITY_READ_BLOB) {
-        let mut forwarders = Vec::new();
-        for cap in [
+    if let Some(blob_rule) = render_blob_rule(
+        surface,
+        &[
             KERNEL_CAPABILITY_SPAWN,
             KERNEL_CAPABILITY_TALK,
             KERNEL_CAPABILITY_SEND,
-        ] {
-            if surface.has_capability(cap) {
-                forwarders.push(format!("`{cap}`"));
-            }
-        }
-        if forwarders.is_empty() {
-            rules.push(format!(
-                "Call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs."
-            ));
-        } else {
-            rules.push(format!(
-                "Forward media or file blobs across {} as `{{\"type\":\"blob\",\"id\":\"...\",\"mime\":\"...\",\"name\":\"...\"}}` parts (never bare `blob_id` text alone); call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs.",
-                forwarders.join(", ")
-            ));
-        }
+        ],
+    ) {
+        rules.push(blob_rule);
     }
 
     rules.push(

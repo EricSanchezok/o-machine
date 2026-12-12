@@ -40,7 +40,7 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": "online-reply-1" }]
+            "text": "online-reply-1"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done-1")));
@@ -136,7 +136,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": reply_text }]
+            "text": reply_text
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done-2")));

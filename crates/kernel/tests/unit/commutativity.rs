@@ -102,7 +102,7 @@ fn trajectory_footprint_omits_reasoning_and_tool_outputs_bounds_text_and_keeps_l
     traj.stage_action(StagedAction {
         call_id: "c1".to_owned(),
         name: "send".to_owned(),
-        args: json!({"target": "cli:boss", "parts": "draft"}),
+        args: json!({"target": "cli:boss", "text": "draft"}),
         access: ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:channel:cli:boss".to_owned()],

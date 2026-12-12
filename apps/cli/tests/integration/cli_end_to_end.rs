@@ -121,7 +121,7 @@ impl Oracle for ScriptedCliOracle {
                     "send",
                     json!({
                         "target": target_source,
-                        "parts": [{ "type": "text", "text": reply }],
+                        "text": reply,
                     }),
                 )],
             },
@@ -1597,7 +1597,7 @@ impl Oracle for ConcurrentAskOracle {
                         "send",
                         json!({
                             "target": target_source,
-                            "parts": [{ "type": "text", "text": "slow-answer" }],
+                            "text": "slow-answer",
                         }),
                     )],
                 },
@@ -1615,7 +1615,7 @@ impl Oracle for ConcurrentAskOracle {
                     "send",
                     json!({
                         "target": target_source,
-                        "parts": [{ "type": "text", "text": "fast-answer" }],
+                        "text": "fast-answer",
                     }),
                 )],
             },

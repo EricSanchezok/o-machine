@@ -935,7 +935,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         if let EventKind::User { parts } = &e.kind {
             let has_text = parts
                 .iter()
-                .any(|p| matches!(p, Part::Text { text } if text.contains("[Body update]") && text.contains("thermal_overheat") && text.contains("pause_requested:") && !text.contains("halt_cerebellum")));
+                .any(|p| matches!(p, Part::Text { text } if text.contains("[Body update]") && text.contains("thermal_overheat") && text.contains("motion_paused:") && !text.contains("halt_cerebellum") && !text.contains("pause_requested")));
             let has_blob = parts
                 .iter()
                 .any(|p| matches!(p, Part::Blob { mime, .. } if mime == "image/jpeg"));

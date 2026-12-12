@@ -471,7 +471,7 @@ async fn seed_foreground_send_turn(h: &TestHarness) -> TestResult {
                     "send",
                     json!({
                         "target": "cli:args",
-                        "parts": [{ "type": "text", "text": "Confirmed deployment window 03:00 UTC" }]
+                        "text": "Confirmed deployment window 03:00 UTC"
                     }),
                 )],
             }),

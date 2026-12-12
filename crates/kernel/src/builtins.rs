@@ -27,18 +27,18 @@ use proto::policy::{
 };
 use proto::skill::is_valid_skill_name;
 use proto::time::format_utc_rfc3339;
-use proto::{CapabilityOutput, ReasoningEffort, SourceId, Value};
+use proto::{BlobId, CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
 use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_empty_parts};
+use crate::runtime::{Envelope, PriorityInbox, prepend_attribution};
 use crate::skill::SkillRegistry;
 use crate::store::{
-    BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore, NewEvent,
-    pin_event_blobs, validate_channel_reply_to,
+    BlobStore, BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore,
+    NewEvent, pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Assembles all 9 `"kernel"` built-in `(AgentExposure, Arc<dyn Capability>)` pairs.
@@ -157,7 +157,8 @@ impl SpawnCapability {
                             "additionalProperties": { "type": "string" },
                             "description": "Optional key-value tags for organizing and filtering Bots (up to 32 entries; lowercase ASCII keys; keys starting with 'kernel:' are reserved)"
                         },
-                        "parts": multimodal_parts_schema("Optional first message to the new Bot.")
+                        "text": message_text_schema("Optional first message text to send to the new Bot."),
+                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the first message (metadata is resolved automatically).")
                     },
                     "additionalProperties": false
                 }),
@@ -201,7 +202,7 @@ impl Capability for SpawnCapability {
                 })?,
             ),
         };
-        let initial_parts = parse_optional_parts(&args)?;
+        let initial_parts = resolve_optional_message_parts(&args, ctx.blobs.as_ref()).await?;
         let labels = parse_optional_labels_map(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
@@ -514,13 +515,14 @@ impl SendCapability {
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
-                    "required": ["target", "parts"],
+                    "required": ["target"],
                     "properties": {
                         "target": {
                             "type": "string",
                             "description": "Destination channel ID from `active_sources` or an incoming `[source: <id> ...]` header (e.g. 'tg:chat1', 'cli:local')"
                         },
-                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver"),
+                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
+                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
                         "reply_to": {
                             "type": "integer",
                             "minimum": 1,
@@ -570,7 +572,7 @@ impl Capability for SendCapability {
         let target_str = required_str(&args, "target")?;
         let target = Self::resolve_target(&gateway, target_str)?;
 
-        let parts = parse_required_parts(&args)?;
+        let parts = resolve_message_parts(&args, ctx.blobs.as_ref()).await?;
         let raw_reply_to = match args.get("reply_to") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().ok_or_else(|| {
@@ -627,10 +629,14 @@ impl TalkCapability {
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
-                    "required": ["to", "parts"],
+                    "required": ["to"],
                     "properties": {
-                        "to": { "type": "string", "description": "Recipient ID." },
-                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver"),
+                        "to": {
+                            "type": "string",
+                            "description": "Target Bot ID (`bot_...`), or 'foreground' when replying from a Bot to Foreground."
+                        },
+                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
+                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
                         "priority": {
                             "type": "string",
                             "enum": ["low", "normal", "high", "urgent"],
@@ -658,7 +664,7 @@ impl Capability for TalkCapability {
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let to = required_str(&args, "to")?;
-        let parts = parse_required_parts(&args)?;
+        let parts = resolve_message_parts(&args, ctx.blobs.as_ref()).await?;
         let priority = match args.get("priority") {
             Some(Value::Null) | None => Priority::Normal,
             Some(v) => serde_json::from_value(v.clone())
@@ -1092,72 +1098,84 @@ fn summarize_mounted_policy(policy: &BotPolicy) -> (Value, Value) {
     (groups, skills)
 }
 
-fn multimodal_parts_schema(description: &str) -> Value {
+fn message_text_schema(description: &str) -> Value {
     json!({
-        "type": "array",
-        "minItems": 1,
-        "description": description,
-        "items": {
-            "oneOf": [
-                {
-                    "type": "object",
-                    "description": "Plain text or Markdown content (use for normal messages)",
-                    "required": ["type", "text"],
-                    "properties": {
-                        "type": { "const": "text" },
-                        "text": { "type": "string", "description": "UTF-8 message text" }
-                    },
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "description": "Reference to an existing stored file or media blob",
-                    "required": ["type", "id", "mime"],
-                    "properties": {
-                        "type": { "const": "blob" },
-                        "id": { "type": "string", "description": "Existing blob ID" },
-                        "mime": { "type": "string", "description": "MIME type (e.g. 'image/png', 'application/pdf')" },
-                        "name": { "type": "string", "description": "Optional display filename" }
-                    },
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "description": "Structured JSON payload for specialized channel/extension data (prefer 'text' for normal messages)",
-                    "required": ["type", "kind", "payload"],
-                    "properties": {
-                        "type": { "const": "data" },
-                        "kind": { "type": "string", "description": "Semantic data type tag" },
-                        "payload": { "description": "Arbitrary JSON payload" }
-                    },
-                    "additionalProperties": false
-                }
-            ]
-        }
+        "type": "string",
+        "description": description
     })
 }
 
-fn parse_required_parts(args: &Value) -> Result<Vec<Part>> {
-    let parts_val = args
-        .get("parts")
-        .cloned()
-        .ok_or_else(|| KernelError::InvalidArgument("missing field 'parts'".to_owned()))?;
-    let parts: Vec<Part> = serde_json::from_value(parts_val)
-        .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
-    validate_non_empty_parts(&parts)?;
+fn message_blobs_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "description": description
+    })
+}
+
+async fn resolve_message_parts(args: &Value, blobs: &dyn BlobStore) -> Result<Vec<Part>> {
+    let mut parts = Vec::new();
+    if let Some(raw_text) = args.get("text") {
+        match raw_text {
+            Value::String(s) if !s.trim().is_empty() => parts.push(Part::text(s.clone())),
+            Value::Null | Value::String(_) => {}
+            _ => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'text': expected string".to_owned(),
+                ));
+            }
+        }
+    }
+    if let Some(raw_blobs) = args.get("blobs") {
+        match raw_blobs {
+            Value::Null => {}
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let raw_id = item.as_str().ok_or_else(|| {
+                        KernelError::InvalidArgument(format!(
+                            "invalid 'blobs[{idx}]': expected non-empty blob ID string"
+                        ))
+                    })?;
+                    let id = BlobId::new(raw_id.trim())?;
+                    let meta = blobs.head(&id).await?;
+                    parts.push(Part::blob(meta.id, meta.mime, meta.name));
+                }
+            }
+            _ => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'blobs': expected array of blob ID strings".to_owned(),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "message must include non-empty 'text' or at least one blob ID in 'blobs'".to_owned(),
+        ));
+    }
     Ok(parts)
 }
 
-fn parse_optional_parts(args: &Value) -> Result<Option<Vec<Part>>> {
-    match args.get("parts") {
-        Some(Value::Null) | None => Ok(None),
-        Some(v) => {
-            let parts: Vec<Part> = serde_json::from_value(v.clone())
-                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
-            validate_non_empty_parts(&parts)?;
-            Ok(Some(parts))
-        }
+async fn resolve_optional_message_parts(
+    args: &Value,
+    blobs: &dyn BlobStore,
+) -> Result<Option<Vec<Part>>> {
+    let has_text = !matches!(args.get("text"), None | Some(Value::Null));
+    let has_blobs = !matches!(args.get("blobs"), None | Some(Value::Null));
+    if !has_text && !has_blobs {
+        return Ok(None);
     }
+    resolve_message_parts(args, blobs)
+        .await
+        .map(Some)
+        .map_err(|err| match err {
+            KernelError::InvalidArgument(msg) if msg.starts_with("message must include") => {
+                KernelError::InvalidArgument(format!(
+                    "{msg}; omit both 'text' and 'blobs' to spawn without an initial message"
+                ))
+            }
+            other => other,
+        })
 }
 
 enum MountFieldPatch {

@@ -201,7 +201,7 @@ async fn hot_reload_day0_passthrough_etag_refresh_and_live_kernel_smoke() -> Tes
         MockResponse::json(200, catalog_json, vec![("etag".to_owned(), "\"v1\"".to_owned())]),
         MockResponse::empty(304, vec![("etag".to_owned(), "\"v1\"".to_owned())]),
         MockResponse::sse(&[
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"k_send\",\"type\":\"function\",\"function\":{\"name\":\"send\",\"arguments\":\"{\\\"target\\\":\\\"cli:live\\\",\\\"parts\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"Hello from real HTTP SSE!\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"k_send\",\"type\":\"function\",\"function\":{\"name\":\"send\",\"arguments\":\"{\\\"target\\\":\\\"cli:live\\\",\\\"text\\\":\\\"Hello from real HTTP SSE!\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n",
         ]),
         MockResponse::sse(&[

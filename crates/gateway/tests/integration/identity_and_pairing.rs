@@ -81,7 +81,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
         "send",
         json!({
             "target": "mobile:iphone16",
-            "parts": [{ "type": "text", "text": "welcome-iphone" }]
+            "text": "welcome-iphone"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));

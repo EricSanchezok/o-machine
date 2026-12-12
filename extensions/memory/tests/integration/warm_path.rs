@@ -175,13 +175,17 @@ async fn run_foreground_anti_echo_and_causal_turn(
     sig_sub: &mut SignalSubscription,
 ) -> TestResult {
     h.oracle.push_turn(vec![
-        CapabilityCall::new("warm_fg_recall", h.tool_name(TOOL_RECALL), json!({ "query": "Helios roadmap" })),
+        CapabilityCall::new(
+            "warm_fg_recall",
+            h.tool_name(TOOL_RECALL),
+            json!({ "query": "Helios roadmap" }),
+        ),
         CapabilityCall::new(
             "warm_fg_send",
             "send",
             json!({
                 "target": "cli:admin",
-                "parts": [{"type": "text", "text": "Confirmed: enabling SQLite WAL mode for Helios."}]
+                "text": "Confirmed: enabling SQLite WAL mode for Helios."
             }),
         ),
     ]);

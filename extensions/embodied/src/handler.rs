@@ -392,12 +392,12 @@ impl EmbodiedManager {
                 },
                 CapabilitySpec {
                     name: TOOL_ATTACH.to_owned(),
-                    description: "Take exclusive control of an available online body before observing or acting. Only one controller can hold it at a time.".to_owned(),
+                    description: "Take exclusive control of an available online body before observing or acting. Only one session can hold control at a time.".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
                             "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit only if a body is already assigned." },
-                            "cerebellum_id": { "type": "string", "description": "Optional controller ID for this session. Use 'none' for direct actions only." }
+                            "cerebellum_id": { "type": "string", "description": "Optional cerebellum policy ID for continuous control in this session. Use 'none' for direct actions only." }
                         },
                         "additionalProperties": false
                     }),
@@ -408,7 +408,7 @@ impl EmbodiedManager {
                 },
                 CapabilitySpec {
                     name: TOOL_DETACH.to_owned(),
-                    description: "Pause movement and release control so another controller can take over.".to_owned(),
+                    description: "Pause movement and release control so another session can take over.".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
@@ -431,7 +431,7 @@ impl EmbodiedManager {
                             "intent": { "type": "string", "minLength": 1, "description": "Describe the goal and when to stop." },
                             "rules": { "type": "array", "items": { "type": "string", "description": "Single behavioral constraint or escalation rule." }, "description": "Behavioral constraints and escalation criteria." },
                             "params": { "type": "object", "description": "Optional settings supported by this body." },
-                            "cerebellum_override": { "type": "string", "description": "Optional controller ID for this goal. Use 'none' for direct actions only." },
+                            "cerebellum_override": { "type": "string", "description": "Optional cerebellum policy ID override for this goal. Use 'none' for direct actions only." },
                             "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional directive expiration TTL in seconds." }
                         },
                         "required": ["intent"],

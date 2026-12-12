@@ -2387,7 +2387,7 @@ impl SessionCoordinator {
         };
 
         let mut text = format!(
-            "[Body update]\nbody_id: {body_id}\ncode: {}\nurgency: {}\npause_requested: {}\n",
+            "[Body update]\nbody_id: {body_id}\ncode: {}\nurgency: {}\nmotion_paused: {}\n",
             decision.code, decision.urgency, decision.halt_cerebellum
         );
         let untrusted_detail = match summary_preview {

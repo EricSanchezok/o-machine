@@ -112,7 +112,7 @@ async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hol
                 "send",
                 json!({
                     "target": "web:tab1",
-                    "parts": [{ "type": "text", "text": "Hi from Emily!" }]
+                    "text": "Hi from Emily!"
                 }),
             ),
             input_tokens: 100,
@@ -2731,7 +2731,7 @@ async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult 
             json!({
                 "target": "cli:beta",
                 "reply_to": alpha_ev2_id,
-                "parts": [{ "type": "text", "text": "misrouted reply" }]
+                "text": "misrouted reply"
             }),
         )),
     );
@@ -2743,7 +2743,7 @@ async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult 
             json!({
                 "target": "cli:alpha",
                 "reply_to": alpha_ev2_id,
-                "parts": [{ "type": "text", "text": "answering alpha #2" }]
+                "text": "answering alpha #2"
             }),
         )),
     );

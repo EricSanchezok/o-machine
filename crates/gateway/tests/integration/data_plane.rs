@@ -31,7 +31,7 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
             "send",
             json!({
                 "target": "cli:alice",
-                "parts": [{ "type": "text", "text": "Hello from O-Machine!" }]
+                "text": "Hello from O-Machine!"
             }),
         ),
     ));
@@ -152,7 +152,7 @@ async fn data_plane_gzip_codec_and_browser_subprotocol_never_echoes_bearer() -> 
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": "gzip-reply-ok" }]
+            "text": "gzip-reply-ok"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));

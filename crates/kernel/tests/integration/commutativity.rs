@@ -76,7 +76,7 @@ fn sample_boss_footprint() -> Result<TrajectoryFootprint, Box<dyn std::error::Er
     traj.stage_action(StagedAction {
         call_id: "c1".to_owned(),
         name: "send".to_owned(),
-        args: json!({"target": "cli:boss", "parts": [{"type": "text", "text": "本周进度"}]}),
+        args: json!({"target": "cli:boss", "text": "本周进度"}),
         access: ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:channel:cli:boss".to_owned()],
@@ -85,7 +85,7 @@ fn sample_boss_footprint() -> Result<TrajectoryFootprint, Box<dyn std::error::Er
     traj.stage_action(StagedAction {
         call_id: "c2".to_owned(),
         name: "talk".to_owned(),
-        args: json!({"to": "bot_1", "parts": [{"type": "text", "text": "同步进度"}]}),
+        args: json!({"to": "bot_1", "text": "同步进度"}),
         access: ResourceAccess {
             reads: Vec::new(),
             writes: vec!["kernel:bot:bot_1".to_owned()],

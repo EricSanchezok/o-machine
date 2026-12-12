@@ -430,7 +430,7 @@ async fn exposure_and_policy_denials_provide_actionable_remediation_hints() -> T
                 CapabilityCall::new(
                     "bot_send",
                     "send",
-                    json!({ "target": "cli:exp", "parts": [{ "type": "text", "text": "hi" }] }),
+                    json!({ "target": "cli:exp", "text": "hi" }),
                 ),
                 CapabilityCall::new("bot_denied", "ws__proc", json!({})),
             ],
@@ -504,6 +504,28 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
                     "type": "array",
                     "minItems": 1,
                     "items": { "type": "string" }
+                },
+                "payload": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["type", "text"],
+                            "properties": {
+                                "type": { "const": "text" },
+                                "text": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        },
+                        {
+                            "type": "object",
+                            "required": ["type", "id"],
+                            "properties": {
+                                "type": { "const": "blob" },
+                                "id": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        }
+                    ]
                 }
             },
             "additionalProperties": false
@@ -557,13 +579,23 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
                         "tags": []
                     }),
                 ),
-                // Generic `oneOf` union error on built-in `send.parts`.
+                // Generic `oneOf` union error on `custom__run_job.payload`.
                 CapabilityCall::new(
-                    "c_send_oneof",
+                    "c_oneof",
+                    "custom__run_job",
+                    json!({
+                        "cmd": "ls",
+                        "mode": "fast",
+                        "payload": "plain-string-not-object"
+                    }),
+                ),
+                // Legacy `parts` rejected cleanly on flat `send`.
+                CapabilityCall::new(
+                    "c_send_legacy_parts",
                     "send",
                     json!({
                         "target": "cli:val",
-                        "parts": ["plain-string-not-part"]
+                        "parts": [{ "type": "text", "text": "hi" }]
                     }),
                 ),
                 // Nested object unknown field on built-in `query_bots.cursor`.
@@ -636,15 +668,25 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
         "expected minItems hint: {t_multi}"
     );
 
-    let (e_send, _, t_send) =
-        find_cap_result(&after_batch1.items, "c_send_oneof").ok_or("missing c_send_oneof")?;
+    let (e_oneof, _, t_oneof) =
+        find_cap_result(&after_batch1.items, "c_oneof").ok_or("missing c_oneof")?;
+    assert!(e_oneof);
+    assert!(
+        t_oneof.starts_with("[invalid_arguments]")
+            && t_oneof.contains("payload")
+            && t_oneof.contains("type=\"text\"")
+            && t_oneof.contains("type=\"blob\""),
+        "expected generic oneOf variant summary: {t_oneof}"
+    );
+
+    let (e_send, _, t_send) = find_cap_result(&after_batch1.items, "c_send_legacy_parts")
+        .ok_or("missing c_send_legacy_parts")?;
     assert!(e_send);
     assert!(
         t_send.starts_with("[invalid_arguments]")
-            && t_send.contains("parts[0]")
-            && t_send.contains("type=\"text\"")
-            && t_send.contains("type=\"blob\""),
-        "expected generic oneOf variant summary: {t_send}"
+            && t_send.contains("unknown field 'parts'")
+            && t_send.contains("allowed fields: blobs, reply_to, target, text"),
+        "expected legacy 'parts' rejection with allowed fields: {t_send}"
     );
 
     let (e_nested, _, t_nested) =

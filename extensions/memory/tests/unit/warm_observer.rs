@@ -153,7 +153,8 @@ fn build_anti_echo_fixture(own_group: &str, cli_source: &Source) -> (Vec<Event>,
                         "send",
                         json!({
                             "target": "cli:mac",
-                            "parts": [{"type": "text", "text": "Confirmed: enabling SQLite WAL mode across O-Machine."}]
+                            "text": "Confirmed: enabling SQLite WAL mode across O-Machine.",
+                            "blobs": ["blob_wal_plan"]
                         }),
                     ),
                 ],
@@ -210,6 +211,11 @@ fn tape_formatter_anchors_created_at_renders_send_and_strips_memory_calls() -> T
         chunk
             .rendered_text
             .contains("Assistant -> [target: cli:mac]: Confirmed: enabling SQLite WAL mode")
+    );
+    assert!(
+        chunk.rendered_text.contains("[attachment: blob_wal_plan]"),
+        "expected flat blobs attachment rendering: {}",
+        chunk.rendered_text
     );
     for forbidden in [
         "INJECTED ECHO",
@@ -334,7 +340,7 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
                     "talk",
                     json!({
                         "to": "foreground",
-                        "parts": [{"type": "text", "text": "Alice prefers concise technical answers."}]
+                        "text": "Alice prefers concise technical answers."
                     }),
                 )],
             }),

@@ -7,13 +7,12 @@
 use std::fmt::Write as _;
 
 use proto::capability::{
-    KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_READ_SKILL,
-    KERNEL_CAPABILITY_TALK,
+    KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_TALK,
 };
 use proto::event::Part;
 
 use crate::runtime::{
-    TurnSurface, append_static_slots, has_rendered_static_slots,
+    TurnSurface, append_static_slots, has_rendered_static_slots, render_blob_rule,
     render_capability_group_instructions, render_skills_section,
 };
 use crate::store::BotRecord;
@@ -25,7 +24,7 @@ pub(crate) fn compose_bot_system(record: &BotRecord, surface: &TurnSurface) -> V
     let mut system = vec![Part::text(render_bot_protocol(surface))];
 
     let mut profile = format!(
-        "# Bot profile\n- id: {}\n- name: {}\n- role: {}",
+        "# Bot Profile\n- id: {}\n- name: {}\n- role: {}",
         record.id, record.name, record.role
     );
     if let Some(instructions) = record
@@ -63,20 +62,20 @@ pub(crate) fn compose_bot_system(record: &BotRecord, surface: &TurnSurface) -> V
 }
 
 fn render_bot_protocol(surface: &TurnSurface) -> String {
-    let mut rules = Vec::with_capacity(7);
+    let mut rules = Vec::with_capacity(6);
 
     rules.push(
         "Follow your configured identity while working in the role below. Handle direct requests where they arrive. Reply through the appropriate channel and keep private exchanges private."
             .to_owned(),
     );
     rules.push(
-        "For direct operator requests marked `[source: ... (control)]`, answer in your final response. Keep summaries brief and distinguish observations from inferences."
+        "For direct operator requests marked `[source: <id> (control...)]`, answer in your final response. Keep summaries brief and distinguish observations from inferences."
             .to_owned(),
     );
 
     if surface.has_capability(KERNEL_CAPABILITY_TALK) {
         rules.push(format!(
-            "If `[from: foreground]` requests a result, you MUST call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` and the answer in `parts` before finishing, even for a read-only check. For `[from: bot:<id> (<name>)]` use that Bot's ID. Plain text reaches neither recipient. Send the result once or explain what blocks it. Honor requested notifications. Skip routine updates and acknowledgments."
+            "If `[from: foreground]` requests a result, you MUST call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` and the answer in `text` (and optional `blobs`) before finishing, even for a read-only check. For `[from: bot:<id> (<name>)]` use that Bot's ID. Plain text reaches neither recipient. Send the result once or explain what blocks it. Honor requested notifications. Skip routine updates and acknowledgments."
         ));
     }
 
@@ -86,16 +85,8 @@ fn render_bot_protocol(surface: &TurnSurface) -> String {
         ));
     }
 
-    if surface.has_capability(KERNEL_CAPABILITY_READ_BLOB) {
-        if surface.has_capability(KERNEL_CAPABILITY_TALK) {
-            rules.push(format!(
-                "Forward media or file blobs via `{KERNEL_CAPABILITY_TALK}` as `{{\"type\":\"blob\",\"id\":\"...\",\"mime\":\"...\",\"name\":\"...\"}}` parts (never bare `blob_id` text alone); call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs."
-            ));
-        } else {
-            rules.push(format!(
-                "Call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs."
-            ));
-        }
+    if let Some(blob_rule) = render_blob_rule(surface, &[KERNEL_CAPABILITY_TALK]) {
+        rules.push(blob_rule);
     }
 
     rules.push(
