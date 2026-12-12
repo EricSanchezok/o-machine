@@ -690,6 +690,9 @@ pub struct CerebellumChunkSpec {
 /// Action-space request payload inside [`CerebellumStepRequest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CerebellumActionRequest {
+    /// Descriptions of available requests for assistance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub topics: BTreeMap<String, String>,
     /// Requested action mode for this step.
     pub mode: ActionMode,
     /// Physically valid discrete options (populated in `DiscreteChoice` / `StructuredCommand`).
@@ -807,6 +810,9 @@ pub struct CerebellumEscalation {
 /// Canonical remote Cerebellum inference response envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CerebellumStepResponse {
+    /// Measured usage when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<InferenceUsage>,
     /// Correlated request identifier.
     pub request_id: String,
     /// Identifier of the Cerebellum that produced this response.
@@ -977,6 +983,9 @@ pub enum DisconnectPolicy {
 /// Initial self-description sent by an external Body Adapter upon connecting (`body.handshake`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyHandshake {
+    /// Opt in to synchronized discrete projection and free activity on an unlocked lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_activity: Option<String>,
     /// Must equal [`BODY_PROTOCOL_VERSION`] (`"om-body/0-beta"`).
     pub protocol_version: String,
     /// Body identifier matching the registered `BodySpec::id` (and Bearer token).
@@ -1068,9 +1077,34 @@ pub struct MediaFrameRef {
     pub data_base64: Option<String>,
 }
 
+/// Control metadata kept separate from model-visible state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BodyProjection {
+    /// Assignment that the Body used to generate its options.
+    pub directive_revision: u64,
+    /// Only choices the Body can apply in this frame.
+    #[serde(default)]
+    pub decision_axes: Vec<DecisionAxisSpec>,
+    /// Stable topic identifier and evidence to send when selected.
+    #[serde(default)]
+    pub topics: BTreeMap<String, String>,
+}
+
+/// Provider measurements for the actual request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceUsage {
+    /// Version returned by the endpoint.
+    pub model: String,
+    /// Provider-reported total input consumption.
+    pub input_tokens: u64,
+}
+
 /// Atomic same-tick perception frame pushed by Body (`body.perception`) or returned by `body.sense`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyPerceptionFrame {
+    /// Controls and decision topics available for this exact sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<BodyProjection>,
     /// Authority under which this sample was captured.
     pub control_revision: u64,
     /// Strictly monotonic per-connection sequence number.
@@ -1405,6 +1439,9 @@ pub enum BodyOutboundEnvelope {
     /// Execute a Cerebellum motor decision.
     #[serde(rename = "body.execute")]
     Execute(BodyExecuteCommand),
+    /// Install the effective assignment before publishing a menu.
+    #[serde(rename = "body.projection_context")]
+    ProjectionContext(Directive),
     /// Stop Body execution.
     #[serde(rename = "body.control")]
     Control(BodyControlCommand),
@@ -1540,6 +1577,15 @@ impl fmt::Display for HysteresisDecisionKind {
 /// Single bounded black-box tick recorded by `SessionRecorder` (`embodied.session.trace`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTraceEntry {
+    /// Requested secondary choices, before local arbitration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_choices: BTreeMap<String, String>,
+    /// Observed sample age at disposition, including remote inference and admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_age_ms: Option<i64>,
+    /// Measured usage when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<InferenceUsage>,
     /// Wall-clock timestamp (Unix ms).
     pub timestamp_ms: i64,
     /// Body identifier.

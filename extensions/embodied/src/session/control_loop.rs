@@ -219,10 +219,21 @@ async fn process_single_tick(
             active_execution: frame.active_execution.clone(),
         },
         action_request: CerebellumActionRequest {
+            topics: frame
+                .projection
+                .as_ref()
+                .map(|p| p.topics.clone())
+                .unwrap_or_default(),
             mode: ctx.resolved.action_mode,
             options: frame.options.clone(),
-            decision_axes: ctx.handshake.decision_axes.clone(),
-            escalation_codes: ctx.handshake.escalation_codes.clone(),
+            decision_axes: frame.projection.as_ref().map_or_else(
+                || ctx.handshake.decision_axes.clone(),
+                |p| p.decision_axes.clone(),
+            ),
+            escalation_codes: frame.projection.as_ref().map_or_else(
+                || ctx.handshake.escalation_codes.clone(),
+                |p| p.topics.keys().cloned().collect(),
+            ),
             chunk_spec,
         },
     };
@@ -270,6 +281,14 @@ async fn process_single_tick(
         coordinator.record_stale_drop(
             body_id,
             SessionTraceEntry {
+                usage: response.usage.clone(),
+                axis_choices: response.decision.axis_choices.clone(),
+                frame_age_ms: Some(
+                    coordinator
+                        .now_ms()
+                        .saturating_sub(frame.timestamp_ms)
+                        .max(0),
+                ),
                 timestamp_ms: coordinator.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision: response.directive_revision,
@@ -317,6 +336,14 @@ async fn process_single_tick(
         coordinator.record_trace(
             body_id,
             SessionTraceEntry {
+                usage: response.usage.clone(),
+                axis_choices: response.decision.axis_choices.clone(),
+                frame_age_ms: Some(
+                    coordinator
+                        .now_ms()
+                        .saturating_sub(frame.timestamp_ms)
+                        .max(0),
+                ),
                 timestamp_ms: coordinator.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision: response.directive_revision,
@@ -348,11 +375,17 @@ async fn process_single_tick(
         return;
     }
 
-    // Evaluate three-gate escalation (Gates 1 & 2).
+    // A wide menu can have many equally good answers. Defer to explicit topics and stalls.
+    let ambiguous = crate::contract::CerebellumConfidence::default();
+    let confidence = if frame.projection.is_some() {
+        &ambiguous
+    } else {
+        &response.confidence
+    };
     let escalation_decision = coordinator.evaluate_step_escalation(
         body_id,
         &response.escalation,
-        &response.confidence,
+        confidence,
         frame.active_execution.as_ref(),
         response.decision.stop_probability,
     );
@@ -489,6 +522,14 @@ async fn process_single_tick(
     coordinator.record_trace(
         body_id,
         SessionTraceEntry {
+            usage: response.usage.clone(),
+            axis_choices: response.decision.axis_choices.clone(),
+            frame_age_ms: Some(
+                coordinator
+                    .now_ms()
+                    .saturating_sub(frame.timestamp_ms)
+                    .max(0),
+            ),
             timestamp_ms: coordinator.now_ms(),
             body_id: body_id.to_owned(),
             directive_revision: response.directive_revision,

@@ -283,6 +283,7 @@ Rules:\n\
         }
 
         Ok(CerebellumStepResponse {
+            usage: None,
             request_id: req.request_id.clone(),
             cerebellum_id: spec.id.clone(),
             directive_revision: req.directive_revision,
@@ -338,6 +339,7 @@ Rules:\n\
                 active_execution: None,
             },
             action_request: crate::contract::CerebellumActionRequest {
+                topics: std::collections::BTreeMap::new(),
                 mode: ActionMode::DiscreteChoice,
                 options: vec![
                     crate::contract::DiscreteOption {

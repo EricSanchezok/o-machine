@@ -22,3 +22,6 @@ Check activation, replacement, expiry, stop, disconnect, late responses, dynamic
 
 ## Evidence
 Acceptance uses isolated local servers and real model responses. No remote deployment.
+
+## Interface reference
+A discrete Body may opt in with a handshake `default_activity`. Its connection receives `body.projection_context` carrying the effective directive. A matching perception `projection` echoes the revision, supplies `decision_axes` and maps topic identifiers to evidence for requests for assistance. The driver evaluates dense action families in parallel and applies the winning family's concrete choice. Session traces report provider usage when present, the requested axes, sample age and admission. See [decision 0035](../decisions/0035-contextual-discrete-control.md).

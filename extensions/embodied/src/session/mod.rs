@@ -171,6 +171,27 @@ impl BodySession {
         }
     }
 
+    fn start_default_activity(&mut self, intent: &str, now: i64) {
+        if self.safety_locked
+            || self.state != SessionState::ReadyIdle
+            || self.bound_bot_id.is_none()
+        {
+            return;
+        }
+        self.directive = Some(Directive {
+            directive_revision: self.directive_revision,
+            intent: intent.to_owned(),
+            rules: Vec::new(),
+            params: serde_json::Map::new(),
+            cerebellum_override: None,
+            ttl_secs: None,
+            created_at_ms: now,
+            expires_at_ms: None,
+        });
+        self.state = SessionState::CerebellumActive;
+        self.escalation_gate.reset_for_new_directive();
+    }
+
     const fn idle_or_locked_state(&self) -> SessionState {
         if self.safety_locked {
             SessionState::SafetyLocked
@@ -545,6 +566,30 @@ impl SessionCoordinator {
         Ok(())
     }
 
+    async fn publish_projection_context(&self, body_id: &str) -> Result<()> {
+        if self
+            .bodies
+            .handshake(body_id)
+            .is_none_or(|h| h.default_activity.is_none())
+        {
+            return Ok(());
+        }
+        let directive = self
+            .sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .and_then(|session| session.directive.clone());
+        if let (Some(handle), Some(context)) = (self.bodies.connection_handle(body_id), directive) {
+            handle
+                .send(crate::contract::BodyOutboundEnvelope::ProjectionContext(
+                    context,
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn confirm_control(
         &self,
         body_id: &str,
@@ -750,10 +795,20 @@ impl SessionCoordinator {
                 session.directive_revision = session.directive_revision.saturating_add(1);
                 session.escalation_gate.reset_for_new_directive();
                 session.remote_session_id = format!("sess_{body_id}_{}", self.now_ms());
+                if let Some(activity) = handshake.default_activity.as_deref()
+                    && session
+                        .session_cerebellum_override
+                        .as_ref()
+                        .or(body_spec.default_cerebellum_id.as_ref())
+                        .is_some_and(|id| !id.eq_ignore_ascii_case("none"))
+                {
+                    session.start_default_activity(activity, self.now_ms());
+                }
             }
         }
 
         self.sync_control_hold(body_id).await?;
+        self.publish_projection_context(body_id).await?;
         self.sync_bot_body_label(bot_id, KnownLabel::Observed(label_body_id))
             .await;
         self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Attached)
@@ -966,6 +1021,7 @@ impl SessionCoordinator {
             (reset_old, Arc::clone(&session.perception_slot))
         };
 
+        self.publish_projection_context(&body_id).await?;
         if let Some((old_cid, old_sid)) = reset_old {
             self.cerebellums.reset_session(&old_cid, &old_sid).await;
         }
@@ -1436,6 +1492,11 @@ impl SessionCoordinator {
         progress_tx: Option<ToolProgressSender>,
         caller_cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
+        let read_only = self.bodies.handshake(body_id).is_some_and(|h| {
+            h.domain_tools
+                .iter()
+                .any(|tool| tool.name == tool_name && tool.effect.is_read_only())
+        });
         let tool_cancel = caller_cancel.child();
         let (tool_token_id, prev_state, control_revision) = {
             let mut sessions = self
@@ -1474,7 +1535,9 @@ impl SessionCoordinator {
             let prev = session.state;
             let token_id = session.next_tool_token_id;
             session.next_tool_token_id = session.next_tool_token_id.saturating_add(1);
-            session.state = SessionState::BrainToolActive;
+            if !read_only {
+                session.state = SessionState::BrainToolActive;
+            }
             session
                 .active_tool_cancels
                 .insert(token_id, tool_cancel.clone());
@@ -2107,14 +2170,12 @@ impl SessionCoordinator {
             if session.state != SessionState::CerebellumActive || session.safety_locked {
                 return None;
             }
-            let directive = session.directive.clone()?;
-            let rtc_prefix = session.compute_rtc_frozen_prefix(now_ms);
             (
-                directive,
+                session.directive.clone()?,
                 session.session_cerebellum_override.clone(),
                 session.remote_session_id.clone(),
                 session.active_step_cancel.clone(),
-                rtc_prefix,
+                session.compute_rtc_frozen_prefix(now_ms),
             )
         };
 
@@ -2127,12 +2188,15 @@ impl SessionCoordinator {
             return None;
         }
 
-        // Fast-path skip for DiscreteChoice-only Bodies with empty `options[]` before resolving a
-        // remote Cerebellum so offline endpoints do not falsely escalate and counters stay exact.
+        if handshake.default_activity.is_some()
+            && frame.projection.as_ref()?.directive_revision != directive.directive_revision
+        {
+            return None;
+        }
+
         if frame.options.is_empty()
             && handshake.supported_action_modes.as_slice() == [ActionMode::DiscreteChoice]
         {
-            debug!(body_id = %body_id, perception_sequence = frame.sequence, "skipping discrete_choice tick with empty options[]");
             return None;
         }
 
@@ -2154,17 +2218,13 @@ impl SessionCoordinator {
 
         // Hybrid Bodies may still resolve to `DiscreteChoice` with empty `options[]`.
         if resolved.action_mode == ActionMode::DiscreteChoice && frame.options.is_empty() {
-            debug!(body_id = %body_id, perception_sequence = frame.sequence, "skipping discrete_choice tick with empty options[]");
             return None;
         }
 
         // Commit step counters and active cerebellum ID atomically — bail out if the session
         // paused, locked, or switched directive_revision while resolving.
         let step_sequence = {
-            let mut sessions = self
-                .sessions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sessions = self.sessions.write().ok()?;
             let s = sessions.get_mut(body_id)?;
             if s.state != SessionState::CerebellumActive
                 || s.safety_locked
@@ -2314,6 +2374,9 @@ impl SessionCoordinator {
         self.record_trace(
             body_id,
             SessionTraceEntry {
+                usage: None,
+                axis_choices: std::collections::BTreeMap::new(),
+                frame_age_ms: None,
                 timestamp_ms: self.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision,
@@ -2379,6 +2442,10 @@ impl SessionCoordinator {
     }
 
     pub(crate) async fn handle_directive_expired(&self, body_id: &str, revision: u64) {
+        let default = self
+            .bodies
+            .handshake(body_id)
+            .and_then(|h| h.default_activity);
         let new_rev = {
             let mut sessions = self
                 .sessions
@@ -2388,7 +2455,11 @@ impl SessionCoordinator {
                 && s.directive_revision == revision
             {
                 let next_state = s.idle_or_locked_state();
-                Some(s.halt_actuation(next_state, false, true, None))
+                let revision = s.halt_actuation(next_state, false, true, None);
+                if let Some(intent) = default.as_deref() {
+                    s.start_default_activity(intent, self.now_ms());
+                }
+                Some(revision)
             } else {
                 None
             }
@@ -2408,6 +2479,12 @@ impl SessionCoordinator {
         .await;
         self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
             .await;
+        if default.is_some() {
+            if let Err(err) = self.publish_projection_context(body_id).await {
+                warn!(body_id, error = %err, "failed to publish default activity");
+            }
+            return;
+        }
         self.dispatch_escalation(
             body_id,
             EscalationDecision {

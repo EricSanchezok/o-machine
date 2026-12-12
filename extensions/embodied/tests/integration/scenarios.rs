@@ -72,6 +72,7 @@ fn simple_perception(
     active: Option<ActiveExecution>,
 ) -> BodyPerceptionFrame {
     BodyPerceptionFrame {
+        projection: None,
         control_revision: 0,
         sequence: seq,
         timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 50,
@@ -4050,16 +4051,16 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         })
         .await?;
     let tok = harness.admin.embodied_body_token_create("mc_lobby").await?;
-    let body = MockWsBody::connect(
-        harness.ws_addr,
-        &tok.bearer_token,
-        make_handshake(
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, {
+        let mut hello = make_handshake(
             "mc_lobby",
             false,
             vec![ActionMode::DiscreteChoice],
             Vec::new(),
-        ),
-    )
+        );
+        hello.default_activity = Some("Observe the world".into());
+        hello
+    })
     .await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -4102,6 +4103,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
     //    MUST NOT emit `StepFailed`, and MUST NOT increment circuit-breaker failure count!
     for seq in 1..=3 {
         body.send_perception(BodyPerceptionFrame {
+            projection: None,
             control_revision: 0,
             sequence: seq,
             timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 100,
@@ -4148,8 +4150,28 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
 
     // 4. Transition to Connected state with non-empty `options[]` -> TypeSafe SystemOne fires
     //    with `state` + object `questions` (`action`, `axis:pace`, `escalation`) and executes!
-    body.send_perception(simple_perception(4, "Connected in forest biome", None))
+    body.send_perception(simple_perception(4, "Obsolete task", None))
         .await?;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("mc_lobby")
+            .await?
+            .total_steps,
+        0
+    );
+    let mut fresh = simple_perception(5, "Connected in forest biome", None);
+    fresh.projection = Some(om_ext_embodied::contract::BodyProjection {
+        directive_revision: session_lobby.directive_revision,
+        decision_axes: vec![om_ext_embodied::contract::DecisionAxisSpec {
+            name: "speed_mode".into(),
+            instructions: "Choose a pace".into(),
+            choices: [("walk".into(), "Walk".into()), ("run".into(), "Run".into())].into(),
+        }],
+        topics: [("notice".into(), "Ask about the route".into())].into(),
+    });
+    body.send_perception(fresh).await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
             !body.executes.lock().await.is_empty()

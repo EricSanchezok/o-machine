@@ -395,6 +395,9 @@ mod client_ui_tests {
             &SessionTraceResponse {
                 body_id: "b1".to_owned(),
                 entries: vec![SessionTraceEntry {
+                    usage: None,
+                    axis_choices: std::collections::BTreeMap::new(),
+                    frame_age_ms: None,
                     timestamp_ms: 1_796_738_000_000,
                     body_id: "b1".to_owned(),
                     directive_revision: 3,
@@ -438,6 +441,9 @@ mod client_ui_tests {
         let paged = SessionTraceResponse {
             body_id: "b1".to_owned(),
             entries: vec![SessionTraceEntry {
+                usage: None,
+                axis_choices: std::collections::BTreeMap::new(),
+                frame_age_ms: None,
                 timestamp_ms: 1_796_738_000_000,
                 body_id: "b1".to_owned(),
                 directive_revision: 1,

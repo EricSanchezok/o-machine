@@ -705,6 +705,7 @@ fn embodied_base_capability_effects_distinguish_pure_reads_from_physical_control
 
 fn sample_handshake(body_id: &str) -> BodyHandshake {
     BodyHandshake {
+        default_activity: None,
         protocol_version: BODY_PROTOCOL_VERSION.to_owned(),
         body_id: body_id.to_owned(),
         display_name: format!("Body {body_id}"),

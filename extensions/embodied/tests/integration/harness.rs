@@ -888,6 +888,7 @@ impl MockWsBody {
                                     let res = BodyInboundEnvelope::SenseResult {
                                         request_id,
                                         perception: Box::new(BodyPerceptionFrame {
+                                            projection: None,
                                             control_revision: 0,
                                             sequence: 900,
                                             timestamp_ms: 1_796_738_000_000,
@@ -999,6 +1000,7 @@ pub(crate) fn make_handshake(
     domain_tools: Vec<proto::capability::CapabilitySpec>,
 ) -> BodyHandshake {
     BodyHandshake {
+        default_activity: None,
         protocol_version: BODY_PROTOCOL_VERSION.to_owned(),
         body_id: body_id.to_owned(),
         display_name: format!("Mock Body {body_id}"),
