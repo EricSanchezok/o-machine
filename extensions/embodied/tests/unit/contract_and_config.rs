@@ -270,9 +270,12 @@ fn alert_halt_cerebellum_defaults_false_and_step_failed_serializes()
 }
 
 #[test]
-fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
+fn attach_args_and_all_eight_cerebellum_protocols_roundtrip_and_validate()
 -> Result<(), Box<dyn std::error::Error>> {
-    use om_ext_embodied::{AttachToolArgs, CerebellumUpsertRequest, LABEL_EMBODIED_BODY};
+    use om_ext_embodied::{
+        AttachToolArgs, CerebellumUpsertRequest, LABEL_EMBODIED_BODY, SetDirectiveToolArgs,
+        resolve_cerebellum_endpoint,
+    };
     use proto::ReasoningEffort;
 
     assert_eq!(LABEL_EMBODIED_BODY, "ext:embodied:body");
@@ -280,19 +283,51 @@ fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
     let empty_attach: AttachToolArgs = serde_json::from_value(serde_json::json!({}))?;
     assert_eq!(empty_attach, AttachToolArgs::default());
 
+    // Regression: Bot tool args reject removed per-Bot cerebellum routing overrides fail-closed.
+    assert!(
+        serde_json::from_value::<AttachToolArgs>(json!({ "cerebellum_id": "jev" })).is_err(),
+        "attach must reject removed cerebellum_id argument"
+    );
+    assert!(
+        serde_json::from_value::<SetDirectiveToolArgs>(json!({
+            "intent": "explore",
+            "cerebellum_override": "jev"
+        }))
+        .is_err(),
+        "set_directive must reject removed cerebellum_override argument"
+    );
+
     // Regression: every CerebellumProtocol::as_str() must exactly match its serde wire value.
-    for proto_variant in [
-        CerebellumProtocol::DjevEvaluate,
-        CerebellumProtocol::OpenAiChat,
-        CerebellumProtocol::ActionChunk,
-        CerebellumProtocol::HttpCustom,
-    ] {
+    assert_eq!(CerebellumProtocol::ALL.len(), 8);
+    for &proto_variant in CerebellumProtocol::ALL {
         assert_eq!(
             serde_json::to_value(proto_variant)?,
             json!(proto_variant.as_str()),
             "CerebellumProtocol::as_str() diverged from serde wire label"
         );
+        if let Some(default_ep) = proto_variant.default_endpoint() {
+            assert_eq!(
+                resolve_cerebellum_endpoint(proto_variant, None)?,
+                default_ep,
+                "protocol with default_endpoint must resolve when endpoint omitted"
+            );
+        } else {
+            assert!(
+                resolve_cerebellum_endpoint(proto_variant, None).is_err(),
+                "protocol without default_endpoint must require explicit endpoint"
+            );
+        }
     }
+    assert_eq!(
+        CerebellumProtocol::GeminiDecisions.default_auth_header(),
+        Some("x-goog-api-key")
+    );
+    assert!(CerebellumProtocol::OpenRouterDecisions.requires_model());
+    assert!(CerebellumProtocol::OpenAiChat.requires_model());
+    assert!(!CerebellumProtocol::TypeSafeSystemOne.requires_model());
+    assert!(!CerebellumProtocol::GeminiDecisions.requires_model());
+    assert!(!CerebellumProtocol::OpenAiDecisions.requires_model());
+    assert!(!CerebellumProtocol::DecisionEvaluate.requires_model());
 
     let upsert: CerebellumUpsertRequest = serde_json::from_value(serde_json::json!({
         "id": "fast_s1",
@@ -312,65 +347,67 @@ fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
         }))
         .is_err()
     );
+    Ok(())
+}
 
-    // Regression: `djev_evaluate` `extra.dialect` enforces canonical enum values fail-closed.
-    for valid_dialect in [
-        "typesafe_systemone",
-        "openrouter_decisions",
-        "local_evaluate",
-    ] {
-        let mut extra = serde_json::Map::new();
-        extra.insert("dialect".to_owned(), json!(valid_dialect));
-        let spec = om_ext_embodied::CerebellumSpec {
-            id: "jev_test".to_owned(),
-            display_name: None,
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: "https://api.typesafe.ai/v1".to_owned(),
-            model: None,
-            supported_action_modes: vec![om_ext_embodied::ActionMode::DiscreteChoice],
-            supports_vision: false,
-            action_space_id: None,
-            stateful_session: false,
-            timeout_ms: None,
-            max_tokens: None,
-            reasoning_effort: None,
-            fallback_id: None,
-            auth_secret_ref: None,
-            auth_header_name: None,
-            extra,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-        };
-        om_ext_embodied::validate_cerebellum_spec(&spec)?;
-    }
-    for invalid_dialect in [json!("type_safe"), json!("typesafe"), json!(42)] {
-        let mut extra = serde_json::Map::new();
-        extra.insert("dialect".to_owned(), invalid_dialect);
-        let spec = om_ext_embodied::CerebellumSpec {
-            id: "jev_bad".to_owned(),
-            display_name: None,
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: "https://api.typesafe.ai".to_owned(),
-            model: None,
-            supported_action_modes: vec![om_ext_embodied::ActionMode::DiscreteChoice],
-            supports_vision: false,
-            action_space_id: None,
-            stateful_session: false,
-            timeout_ms: None,
-            max_tokens: None,
-            reasoning_effort: None,
-            fallback_id: None,
-            auth_secret_ref: None,
-            auth_header_name: None,
-            extra,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-        };
-        assert!(
-            om_ext_embodied::validate_cerebellum_spec(&spec).is_err(),
-            "expected invalid extra.dialect to be rejected fail-closed"
-        );
-    }
+#[test]
+fn decision_protocol_validation_and_draft_probe_redacted_debug()
+-> Result<(), Box<dyn std::error::Error>> {
+    use om_ext_embodied::{CerebellumDraftSpec, CerebellumTestRequest};
+
+    // Decision protocols must reject non-discrete modes; OpenRouter Decisions requires explicit model.
+    let mut or_spec = om_ext_embodied::CerebellumSpec {
+        id: "or_test".to_owned(),
+        display_name: None,
+        protocol: CerebellumProtocol::OpenRouterDecisions,
+        endpoint: "https://openrouter.ai/api/alpha/decisions".to_owned(),
+        model: None,
+        supported_action_modes: vec![ActionMode::DiscreteChoice],
+        supports_vision: true,
+        action_space_id: None,
+        stateful_session: false,
+        timeout_ms: None,
+        max_tokens: None,
+        reasoning_effort: None,
+        fallback_id: None,
+        auth_secret_ref: None,
+        auth_header_name: None,
+        extra: Map::new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    assert!(
+        validate_cerebellum_spec(&or_spec).is_err(),
+        "openrouter_decisions without model must fail validation"
+    );
+    or_spec.model = Some("liquid/d1.3-ultra".to_owned());
+    validate_cerebellum_spec(&or_spec)?;
+    or_spec.supported_action_modes = vec![ActionMode::ActionChunk];
+    assert!(
+        validate_cerebellum_spec(&or_spec).is_err(),
+        "decision protocol with ActionChunk mode must fail validation"
+    );
+
+    // Regression: CerebellumTestRequest & CerebellumDraftSpec redact api_key in Debug.
+    let draft_req = CerebellumTestRequest::by_draft(CerebellumDraftSpec {
+        protocol: CerebellumProtocol::OpenRouterDecisions,
+        endpoint: None,
+        model: Some("liquid/d1.3-ultra".to_owned()),
+        supported_action_modes: Vec::new(),
+        supports_vision: true,
+        action_space_id: None,
+        stateful_session: false,
+        timeout_ms: Some(1_500),
+        max_tokens: None,
+        reasoning_effort: None,
+        api_key: Some("sk-or-super-secret".to_owned()),
+        reuse_secret_from_id: None,
+        auth_header_name: None,
+        extra: Map::new(),
+    });
+    let dbg = format!("{draft_req:?}");
+    assert!(!dbg.contains("sk-or-super-secret"));
+    assert!(dbg.contains("has_api_key: true"));
     Ok(())
 }
 
@@ -397,7 +434,7 @@ fn embodied_registration_declares_metadata_and_control_interface()
             proto::ContractVersion::new(1, 0),
         )?)
     );
-    assert_eq!(reg.control_services[0].actions.len(), 24);
+    assert_eq!(reg.control_services[0].actions.len(), 26);
     assert_eq!(reg.signal_specs.len(), 7);
 
     // `--no-control-namespace` registers zero control services while preserving `<source-suffix>.*` signals.
@@ -433,7 +470,7 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
             proto::ContractVersion::new(1, 0),
         )?)
     );
-    assert_eq!(svc.actions.len(), 24);
+    assert_eq!(svc.actions.len(), 26);
     for action in &svc.actions {
         let schema = action
             .input_schema
@@ -638,8 +675,8 @@ fn base_capability_group_links_cleanly_and_avoids_jargon_or_cli_commands() -> Te
 }
 
 #[test]
-fn embodied_tool_descriptions_disambiguate_session_lease_and_cerebellum_policy() {
-    use om_ext_embodied::{EmbodiedManager, TOOL_ATTACH, TOOL_DETACH};
+fn embodied_tool_descriptions_disambiguate_session_lease_and_omit_cerebellum_routing() {
+    use om_ext_embodied::{EmbodiedManager, TOOL_ATTACH, TOOL_DETACH, TOOL_SET_DIRECTIVE};
 
     let group = EmbodiedManager::base_capability_group();
     for entry in &group.entries {
@@ -651,19 +688,17 @@ fn embodied_tool_descriptions_disambiguate_session_lease_and_cerebellum_policy()
                 entry.description
             );
         }
-        if let Some(desc) = entry
-            .params_schema
-            .pointer("/properties/cerebellum_id/description")
-            .or_else(|| {
+        if entry.name == TOOL_ATTACH || entry.name == TOOL_SET_DIRECTIVE {
+            assert!(
                 entry
                     .params_schema
-                    .pointer("/properties/cerebellum_override/description")
-            })
-            .and_then(serde_json::Value::as_str)
-        {
-            assert!(
-                desc.contains("cerebellum policy ID") && !desc.contains("controller"),
-                "disambiguate cerebellum policy parameter on '{}': {desc}",
+                    .pointer("/properties/cerebellum_id")
+                    .is_none()
+                    && entry
+                        .params_schema
+                        .pointer("/properties/cerebellum_override")
+                        .is_none(),
+                "Bot tool '{}' must not expose operator-managed cerebellum routing parameters",
                 entry.name
             );
         }
@@ -813,7 +848,6 @@ fn projection_context_dto_omits_internal_directive_fields_and_preserves_created_
         intent: "Survey the ridge".to_owned(),
         rules: vec!["Stay dry".to_owned()],
         params: serde_json::Map::from_iter([("radius".to_owned(), serde_json::json!(16))]),
-        cerebellum_override: Some("fast_jev".to_owned()),
         ttl_secs: Some(60),
         created_at_ms: 1_797_095_708_000,
         expires_at_ms: Some(1_797_095_768_000),
@@ -824,7 +858,6 @@ fn projection_context_dto_omits_internal_directive_fields_and_preserves_created_
     assert_eq!(wire["type"], "body.projection_context");
     assert_eq!(wire["directive_revision"], 4);
     assert_eq!(wire["created_at_ms"], 1_797_095_708_000_i64);
-    assert!(wire.get("cerebellum_override").is_none());
     assert!(wire.get("ttl_secs").is_none());
     Ok(())
 }

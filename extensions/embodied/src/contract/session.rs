@@ -26,9 +26,6 @@ pub struct Directive {
     /// Opaque structured parameters (validated against Body's `directive_params_schema` if present).
     #[serde(default)]
     pub params: Map<String, Value>,
-    /// Optional per-directive Cerebellum override (`Some("none")` disables Cerebellum explicitly).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cerebellum_override: Option<String>,
     /// Optional TTL in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
@@ -264,9 +261,6 @@ pub struct AttachToolArgs {
     /// Target Body identifier (optional when the Bot carries `ext:embodied:body`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_id: Option<String>,
-    /// Optional explicit Cerebellum binding for this session (`"none"` forces Brain-only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cerebellum_id: Option<String>,
 }
 
 /// Arguments for `detach`.
@@ -293,9 +287,6 @@ pub struct SetDirectiveToolArgs {
     /// Optional structured Body-specific parameters (validated against `directive_params_schema`).
     #[serde(default)]
     pub params: Map<String, Value>,
-    /// Optional per-directive Cerebellum override (`"none"` disables Cerebellum).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cerebellum_override: Option<String>,
     /// Optional directive TTL in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,

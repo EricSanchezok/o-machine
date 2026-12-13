@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Extension-internal multi-model remote [`CerebellumRegistry`] managing persistence in scoped
-//! `StateStore` (`cerebellum:*`), vault secret binding, Body compatibility checks, routing
-//! precedence (`Directive.cerebellum_override -> Body binding -> mode default -> fallback_id`),
-//! circuit-breaker failover, and stateful session resets.
+//! `StateStore` (`cerebellum:*`), vault secret binding, Body compatibility checks, operator-owned
+//! routing precedence (`Body binding -> mode default -> fallback_id`), circuit-breaker failover,
+//! saved/draft connectivity probing, live catalog discovery, and stateful session resets.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -16,15 +16,17 @@ use sdk::CancelToken;
 use serde_json::Value;
 use tracing::{info, warn};
 
+use crate::cerebellum::catalog::ModelDiscoveryCache;
 use crate::cerebellum::driver::build_driver;
 use crate::contract::{
-    ActionMode, BodyHandshake, BodySpec, CerebellumListRequest, CerebellumListResponse,
-    CerebellumPatchRequest, CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse,
-    CerebellumSummary, CerebellumTestReport, CerebellumUpsertRequest, Directive, EmbodiedError,
-    EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, Result,
-    SIGNAL_SUFFIX_REGISTRY_CHANGED, STATE_PREFIX_CEREBELLUM, STATE_PREFIX_MODE_DEFAULT,
-    default_modes_for_protocol, resolve_compatible_action_mode, validate_cerebellum_spec,
-    validate_identifier,
+    ActionMode, BodyHandshake, BodySpec, CerebellumDiscoverModelsRequest,
+    CerebellumDiscoverModelsResponse, CerebellumDraftSpec, CerebellumListRequest,
+    CerebellumListResponse, CerebellumPatchRequest, CerebellumSpec, CerebellumStepRequest,
+    CerebellumStepResponse, CerebellumSummary, CerebellumTestReport, CerebellumTestRequest,
+    CerebellumUpsertRequest, EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal,
+    EmbodiedRegistryEntity, Result, SIGNAL_SUFFIX_REGISTRY_CHANGED, STATE_PREFIX_CEREBELLUM,
+    STATE_PREFIX_MODE_DEFAULT, resolve_cerebellum_endpoint, resolve_compatible_action_mode,
+    validate_cerebellum_spec, validate_identifier,
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
@@ -49,6 +51,7 @@ pub(crate) struct CerebellumRegistry {
     host: Arc<dyn EmbodiedHostPort>,
     vault: Arc<EmbodiedVault>,
     http: reqwest::Client,
+    discovery_cache: ModelDiscoveryCache,
     specs: RwLock<BTreeMap<String, CerebellumSpec>>,
     mode_defaults: RwLock<BTreeMap<ActionMode, String>>,
     health: RwLock<BTreeMap<String, CerebellumHealth>>,
@@ -79,6 +82,7 @@ impl CerebellumRegistry {
             host,
             vault,
             http,
+            discovery_cache: ModelDiscoveryCache::new(),
             specs: RwLock::new(BTreeMap::new()),
             mode_defaults: RwLock::new(BTreeMap::new()),
             health: RwLock::new(BTreeMap::new()),
@@ -198,14 +202,26 @@ impl CerebellumRegistry {
             .cloned()
     }
 
+    /// Discovers live decision models from a supported multi-model gateway (e.g. `OpenRouter`).
+    pub(crate) async fn discover_models(
+        &self,
+        req: &CerebellumDiscoverModelsRequest,
+        cancel: &CancelToken,
+    ) -> Result<CerebellumDiscoverModelsResponse> {
+        self.discovery_cache
+            .discover(&self.http, req, self.host.now_ms(), cancel)
+            .await
+    }
+
     /// Upserts a validated remote Cerebellum specification, updating `EmbodiedVault` and `StateStore`.
     pub(crate) async fn upsert(&self, req: CerebellumUpsertRequest) -> Result<CerebellumSummary> {
         validate_identifier(&req.id, "cerebellum")?;
         let now_ms = self.host.now_ms();
         let existing = self.get_spec(&req.id);
+        let endpoint = resolve_cerebellum_endpoint(req.protocol, req.endpoint.as_deref())?;
 
         let supported_modes = if req.supported_action_modes.is_empty() {
-            default_modes_for_protocol(req.protocol)
+            req.protocol.default_action_modes()
         } else {
             req.supported_action_modes
         };
@@ -218,7 +234,6 @@ impl CerebellumRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(fb)
         {
-            // Allow setting fallback_id only to an already-registered cerebellum.
             return Err(EmbodiedError::NotFound(format!(
                 "fallback_id '{fb}' does not reference a registered cerebellum"
             )));
@@ -228,7 +243,7 @@ impl CerebellumRegistry {
             id: req.id.clone(),
             display_name: req.display_name,
             protocol: req.protocol,
-            endpoint: req.endpoint.trim().to_owned(),
+            endpoint,
             model: req
                 .model
                 .map(|m| m.trim().to_owned())
@@ -252,6 +267,7 @@ impl CerebellumRegistry {
             req.api_key,
             req.clear_api_key,
             req.set_default_for_mode,
+            None,
             EmbodiedRegistryAction::Upserted,
         )
         .await
@@ -263,12 +279,20 @@ impl CerebellumRegistry {
         api_key: Option<String>,
         clear_api_key: bool,
         set_default_for_mode: Option<ActionMode>,
+        clear_default_for_mode: Option<ActionMode>,
         action: EmbodiedRegistryAction,
     ) -> Result<CerebellumSummary> {
         if clear_api_key && api_key.is_some() {
             return Err(EmbodiedError::InvalidArgument(
                 "cannot specify both 'api_key' and 'clear_api_key=true'".to_owned(),
             ));
+        }
+        if let (Some(set_mode), Some(clear_mode)) = (set_default_for_mode, clear_default_for_mode)
+            && set_mode == clear_mode
+        {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "cannot set and clear global default for the same mode '{set_mode}'"
+            )));
         }
         let next_has_secret = if clear_api_key {
             false
@@ -301,6 +325,16 @@ impl CerebellumRegistry {
             .state_set(&format!("{STATE_PREFIX_CEREBELLUM}{}", spec.id), serialized)
             .await?;
 
+        if let Some(mode) = clear_default_for_mode {
+            let _ = self
+                .host
+                .state_delete(&format!("{STATE_PREFIX_MODE_DEFAULT}{}", mode.as_str()))
+                .await;
+            self.mode_defaults
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&mode);
+        }
         if let Some(mode) = set_default_for_mode {
             self.host
                 .state_set(
@@ -346,6 +380,10 @@ impl CerebellumRegistry {
             .get_spec(&req.id)
             .ok_or_else(|| EmbodiedError::NotFound(format!("unknown cerebellum '{}'", req.id)))?;
 
+        let protocol_changed = req.protocol.is_some_and(|p| p != spec.protocol);
+        if let Some(next_proto) = req.protocol {
+            spec.protocol = next_proto;
+        }
         match req.display_name {
             FieldPatch::Unchanged => {}
             FieldPatch::Clear => spec.display_name = None,
@@ -356,6 +394,8 @@ impl CerebellumRegistry {
         }
         if let Some(ep) = req.endpoint {
             ep.trim().clone_into(&mut spec.endpoint);
+        } else if protocol_changed && let Some(default_ep) = spec.protocol.default_endpoint() {
+            default_ep.clone_into(&mut spec.endpoint);
         }
         match req.model {
             FieldPatch::Unchanged => {}
@@ -367,10 +407,12 @@ impl CerebellumRegistry {
         }
         if let Some(modes) = req.supported_action_modes {
             spec.supported_action_modes = if modes.is_empty() {
-                default_modes_for_protocol(spec.protocol)
+                spec.protocol.default_action_modes()
             } else {
                 modes
             };
+        } else if protocol_changed {
+            spec.supported_action_modes = spec.protocol.default_action_modes();
         }
         if let Some(v) = req.supports_vision {
             spec.supports_vision = v;
@@ -435,6 +477,7 @@ impl CerebellumRegistry {
             req.api_key,
             req.clear_api_key,
             req.set_default_for_mode,
+            req.clear_default_for_mode,
             EmbodiedRegistryAction::Patched,
         )
         .await
@@ -496,33 +539,131 @@ impl CerebellumRegistry {
         Ok(true)
     }
 
-    /// Probes connectivity to registered Cerebellum `id`.
+    /// Probes connectivity to either a registered Cerebellum (`req.id`) or an unsaved draft
+    /// configuration (`req.draft`).
     ///
-    /// When the live probe succeeds (`report.ok`), resets any open circuit breaker and clears
-    /// `consecutive_failures` so sessions can immediately resume using this Cerebellum without
-    /// re-upserting its configuration.
-    pub(crate) async fn test_endpoint(
+    /// When probing a saved ID and the live probe succeeds (`report.ok`), resets any open circuit
+    /// breaker and clears `consecutive_failures`. Draft probes never mutate `StateStore`,
+    /// `EmbodiedVault`, or circuit-breaker metrics.
+    pub(crate) async fn test_request(
         &self,
-        id: &str,
+        req: CerebellumTestRequest,
         default_timeout_ms: u64,
+        cancel: &CancelToken,
     ) -> Result<CerebellumTestReport> {
-        let spec = self
-            .get_spec(id)
-            .ok_or_else(|| EmbodiedError::NotFound(format!("unknown cerebellum '{id}'")))?;
-        let api_key = self.vault.get_cerebellum_secret(id);
-        let timeout =
-            Duration::from_millis(spec.timeout_ms.unwrap_or(default_timeout_ms).max(1_000));
-        let driver = build_driver(spec.protocol, self.http.clone());
-        let report = driver
-            .probe(&spec, api_key.as_deref().map(String::as_str), timeout)
-            .await?;
-        if report.ok && self.record_success(id, report.latency_ms) {
-            info!(
-                cerebellum_id = %id,
-                latency_ms = report.latency_ms,
-                "cerebellum live probe succeeded; closed tripped circuit breaker"
-            );
+        match (req.id, req.draft) {
+            (Some(id), None) => {
+                let spec = self
+                    .get_spec(&id)
+                    .ok_or_else(|| EmbodiedError::NotFound(format!("unknown cerebellum '{id}'")))?;
+                let api_key = self.vault.get_cerebellum_secret(&id);
+                let timeout =
+                    Duration::from_millis(spec.timeout_ms.unwrap_or(default_timeout_ms).max(1_000));
+                let driver = build_driver(spec.protocol, self.http.clone());
+                let report = driver
+                    .probe(
+                        &spec,
+                        api_key.as_deref().map(String::as_str),
+                        timeout,
+                        cancel,
+                    )
+                    .await?;
+                if report.ok && self.record_success(&id, report.latency_ms) {
+                    info!(
+                        cerebellum_id = %id,
+                        latency_ms = report.latency_ms,
+                        "cerebellum live probe succeeded; closed tripped circuit breaker"
+                    );
+                }
+                Ok(report)
+            }
+            (None, Some(draft)) => self.probe_draft(draft, default_timeout_ms, cancel).await,
+            (Some(_), Some(_)) => Err(EmbodiedError::InvalidArgument(
+                "cerebellum.test accepts either 'id' or 'draft', not both".to_owned(),
+            )),
+            (None, None) => Err(EmbodiedError::InvalidArgument(
+                "cerebellum.test requires either 'id' or 'draft'".to_owned(),
+            )),
         }
+    }
+
+    async fn probe_draft(
+        &self,
+        draft: CerebellumDraftSpec,
+        default_timeout_ms: u64,
+        cancel: &CancelToken,
+    ) -> Result<CerebellumTestReport> {
+        if draft.api_key.is_some() && draft.reuse_secret_from_id.is_some() {
+            return Err(EmbodiedError::InvalidArgument(
+                "draft probe cannot specify both 'api_key' and 'reuse_secret_from_id'".to_owned(),
+            ));
+        }
+        let api_key_owned = if let Some(key) = draft.api_key {
+            let trimmed = key.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(EmbodiedError::InvalidArgument(
+                    "draft 'api_key' must not be empty; omit it for unauthenticated probes"
+                        .to_owned(),
+                ));
+            }
+            Some(trimmed)
+        } else if let Some(ref src_id) = draft.reuse_secret_from_id {
+            validate_identifier(src_id, "reuse_secret_from_id")?;
+            if self.get_spec(src_id).is_none() {
+                return Err(EmbodiedError::NotFound(format!(
+                    "reuse_secret_from_id '{src_id}' does not reference a registered cerebellum"
+                )));
+            }
+            self.vault
+                .get_cerebellum_secret(src_id)
+                .map(|z| (*z).clone())
+        } else {
+            None
+        };
+
+        let endpoint = resolve_cerebellum_endpoint(draft.protocol, draft.endpoint.as_deref())?;
+        let supported_action_modes = if draft.supported_action_modes.is_empty() {
+            draft.protocol.default_action_modes()
+        } else {
+            draft.supported_action_modes
+        };
+        let mut ephemeral = CerebellumSpec {
+            id: "draft_probe".to_owned(),
+            display_name: None,
+            protocol: draft.protocol,
+            endpoint,
+            model: draft
+                .model
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty()),
+            supported_action_modes,
+            supports_vision: draft.supports_vision,
+            action_space_id: draft.action_space_id,
+            stateful_session: draft.stateful_session,
+            timeout_ms: draft.timeout_ms,
+            max_tokens: draft.max_tokens,
+            reasoning_effort: draft.reasoning_effort,
+            fallback_id: None,
+            auth_secret_ref: None,
+            auth_header_name: draft.auth_header_name,
+            extra: draft.extra,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        validate_cerebellum_spec(&ephemeral)?;
+        ephemeral.id.clear();
+
+        let timeout = Duration::from_millis(
+            ephemeral
+                .timeout_ms
+                .unwrap_or(default_timeout_ms)
+                .max(1_000),
+        );
+        let driver = build_driver(ephemeral.protocol, self.http.clone());
+        let mut report = driver
+            .probe(&ephemeral, api_key_owned.as_deref(), timeout, cancel)
+            .await?;
+        report.cerebellum_id = None;
         Ok(report)
     }
 
@@ -538,9 +679,9 @@ impl CerebellumRegistry {
         resolve_compatible_action_mode(handshake, &spec)
     }
 
-    /// Resolves the active Cerebellum following strict routing precedence:
-    /// `Directive.cerebellum_override` -> `session_cerebellum_id` -> `BodySpec.default_cerebellum_id`
-    /// -> global `mode_defaults` -> `None` (Brain-only mode).
+    /// Resolves the active Cerebellum following operator-authoritative routing precedence:
+    /// `BodySpec.cerebellum_disabled` -> `BodySpec.default_cerebellum_id` -> global `mode_defaults`
+    /// -> `None` (Brain-only mode).
     ///
     /// Automatically walks `fallback_id` (cycle-safe) when the primary Cerebellum's circuit breaker
     /// is open.
@@ -548,20 +689,8 @@ impl CerebellumRegistry {
         &self,
         body_spec: &BodySpec,
         handshake: &BodyHandshake,
-        session_override: Option<&str>,
-        directive: Option<&Directive>,
     ) -> Result<Option<ResolvedCerebellum>> {
-        let explicit = directive
-            .and_then(|d| d.cerebellum_override.as_deref())
-            .or(session_override);
-
-        let primary_id = if let Some(raw) = explicit {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
-                return Ok(None);
-            }
-            Some(trimmed.to_owned())
-        } else if body_spec.cerebellum_disabled {
+        let primary_id = if body_spec.cerebellum_disabled {
             return Ok(None);
         } else if let Some(ref bound) = body_spec.default_cerebellum_id {
             Some(bound.clone())

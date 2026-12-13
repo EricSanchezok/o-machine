@@ -229,22 +229,26 @@ impl CerebellumDriver for ActionChunkDriver {
         spec: &CerebellumSpec,
         api_key: Option<&str>,
         timeout: Duration,
+        cancel: &CancelToken,
     ) -> Result<CerebellumTestReport> {
         let started = Instant::now();
         let url = Self::health_url(&spec.endpoint);
-        let cancel = CancelToken::new();
         let builder = apply_auth_header(self.http.get(&url), spec, api_key);
-        match run_bounded(builder.send(), timeout, &cancel, "action_chunk health").await {
+        match run_bounded(builder.send(), timeout, cancel, "action_chunk health").await {
             Ok(resp) if resp.status().is_success() => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::ActionChunk,
+                resolved_endpoint: url,
+                resolved_model: spec.model.clone(),
                 ok: true,
                 latency_ms: elapsed_ms(started),
                 message: format!("action_chunk health probe OK (HTTP {})", resp.status()),
             }),
             Ok(resp) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::ActionChunk,
+                resolved_endpoint: url,
+                resolved_model: spec.model.clone(),
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: format!(
@@ -253,8 +257,10 @@ impl CerebellumDriver for ActionChunkDriver {
                 ),
             }),
             Err(err) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::ActionChunk,
+                resolved_endpoint: url,
+                resolved_model: spec.model.clone(),
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: err.to_string(),

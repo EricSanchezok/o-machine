@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `CustomHttpDriver` passing canonical `CerebellumStepRequest` / `CerebellumStepResponse` JSON
+//! `HttpCustomDriver` passing canonical `CerebellumStepRequest` / `CerebellumStepResponse` JSON
 //! envelopes verbatim to third-party or bespoke remote policy servers.
 
 use std::time::{Duration, Instant};
@@ -20,11 +20,11 @@ use crate::contract::{
 };
 
 /// Remote driver for canonical pass-through `http_custom` endpoints.
-pub(crate) struct CustomHttpDriver {
+pub(crate) struct HttpCustomDriver {
     http: reqwest::Client,
 }
 
-impl CustomHttpDriver {
+impl HttpCustomDriver {
     #[must_use]
     pub(crate) const fn new(http: reqwest::Client) -> Self {
         Self { http }
@@ -36,7 +36,7 @@ impl CustomHttpDriver {
 }
 
 #[async_trait]
-impl CerebellumDriver for CustomHttpDriver {
+impl CerebellumDriver for HttpCustomDriver {
     async fn step(
         &self,
         spec: &CerebellumSpec,
@@ -103,22 +103,26 @@ impl CerebellumDriver for CustomHttpDriver {
         spec: &CerebellumSpec,
         api_key: Option<&str>,
         timeout: Duration,
+        cancel: &CancelToken,
     ) -> Result<CerebellumTestReport> {
         let started = Instant::now();
-        let cancel = CancelToken::new();
         let health_url = format!("{}/health", spec.endpoint.trim_end_matches('/'));
         let builder = apply_auth_header(self.http.get(&health_url), spec, api_key);
-        match run_bounded(builder.send(), timeout, &cancel, "http_custom health").await {
+        match run_bounded(builder.send(), timeout, cancel, "http_custom health").await {
             Ok(resp) if resp.status().is_success() => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::HttpCustom,
+                resolved_endpoint: health_url,
+                resolved_model: spec.model.clone(),
                 ok: true,
                 latency_ms: elapsed_ms(started),
                 message: format!("http_custom health probe OK (HTTP {})", resp.status()),
             }),
             Ok(resp) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::HttpCustom,
+                resolved_endpoint: health_url,
+                resolved_model: spec.model.clone(),
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: format!(
@@ -127,8 +131,10 @@ impl CerebellumDriver for CustomHttpDriver {
                 ),
             }),
             Err(err) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::HttpCustom,
+                resolved_endpoint: health_url,
+                resolved_model: spec.model.clone(),
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: err.to_string(),

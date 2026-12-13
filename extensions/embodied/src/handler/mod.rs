@@ -401,12 +401,11 @@ impl EmbodiedManager {
                 },
                 CapabilitySpec {
                     name: TOOL_ATTACH.to_owned(),
-                    description: "Start an exclusive session on an available body. Normally supply just its ID to keep ongoing movement, reactions and independent activity available between conversations. Precise actions are also available in this session.".to_owned(),
+                    description: "Start an exclusive session on an available body. Ongoing movement, reactions, and direct actions become available while attached.".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit only if a body is already assigned." },
-                            "cerebellum_id": { "type": "string", "description": "Omit this field to use the body's default continuous control policy. Only change the cerebellum policy ID deliberately. Selecting 'none' disables all independent activity and reactions between your actions." }
+                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit only if a body is already assigned." }
                         },
                         "additionalProperties": false
                     }),
@@ -432,7 +431,7 @@ impl EmbodiedManager {
                 },
                 CapabilitySpec {
                     name: TOOL_SET_DIRECTIVE.to_owned(),
-                    description: "Start or replace an ongoing goal. Work continues after the call returns. Use a precise action for a single change when available.".to_owned(),
+                    description: "Start or replace an ongoing goal. Work continues after the call returns. Use a precise action for a single change when available, or stop to pause ongoing activity.".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
@@ -440,7 +439,6 @@ impl EmbodiedManager {
                             "intent": { "type": "string", "minLength": 1, "description": "Describe the goal and when to stop." },
                             "rules": { "type": "array", "items": { "type": "string", "description": "Single behavioral constraint or escalation rule." }, "description": "Behavioral constraints and escalation criteria." },
                             "params": { "type": "object", "description": "Use the settings shown in directive_params_schema when you attach. Omit params when no settings are needed." },
-                            "cerebellum_override": { "type": "string", "description": "Omit to keep continuous control. Select a different cerebellum policy ID for this goal only when needed. Selecting 'none' disables ongoing activity." },
                             "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional duration limit in seconds before the goal expires." }
                         },
                         "required": ["intent"],
@@ -870,9 +868,10 @@ impl EmbodiedManager {
                 json!(snap.require_safety_unlock),
             );
             row.insert("safety_locked".to_owned(), json!(snap.safety_locked));
-            if let Some(ref cereb_id) = snap.active_cerebellum_id {
-                row.insert("active_cerebellum_id".to_owned(), json!(cereb_id));
-            }
+            row.insert(
+                "autonomous_control".to_owned(),
+                json!(snap.active_cerebellum_id.is_some()),
+            );
             if let Some(ref group) = snap.namespaced_group_name {
                 row.insert("domain_tool_group".to_owned(), json!(group));
             }
@@ -925,12 +924,7 @@ impl EmbodiedManager {
                 let req: AttachToolArgs = decode_args(args)?;
                 let snap = self
                     .sessions
-                    .attach(
-                        &bot_id,
-                        req.body_id.as_deref(),
-                        label_body,
-                        req.cerebellum_id,
-                    )
+                    .attach(&bot_id, req.body_id.as_deref(), label_body)
                     .await?;
                 let mut receipt = project_session_receipt(&snap);
                 if let Some(schema) = self
@@ -1233,9 +1227,10 @@ fn project_session_receipt(snap: &SessionSnapshot) -> Value {
     if let Some(ref bound_bot_id) = snap.bound_bot_id {
         obj.insert("bound_bot_id".to_owned(), json!(bound_bot_id));
     }
-    if let Some(ref cereb_id) = snap.active_cerebellum_id {
-        obj.insert("active_cerebellum_id".to_owned(), json!(cereb_id));
-    }
+    obj.insert(
+        "autonomous_control".to_owned(),
+        json!(snap.active_cerebellum_id.is_some()),
+    );
     if let Some(ref group) = snap.namespaced_group_name {
         obj.insert("domain_tool_group".to_owned(), json!(group));
     }

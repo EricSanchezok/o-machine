@@ -64,6 +64,10 @@ pub const TOOL_OBSERVE: &str = "observe";
 pub const CONTROL_STATUS: &str = "status";
 /// Validate current declarative runtime configuration.
 pub const CONTROL_TEST_CONFIG: &str = "test_config";
+/// Return built-in Cerebellum protocol presets and curated recommended models.
+pub const CONTROL_CEREBELLUM_CATALOG: &str = "cerebellum.catalog";
+/// Discover live decision models from a supported multi-model gateway (e.g. `OpenRouter`).
+pub const CONTROL_CEREBELLUM_DISCOVER_MODELS: &str = "cerebellum.discover_models";
 /// List registered remote Cerebellums.
 pub const CONTROL_CEREBELLUM_LIST: &str = "cerebellum.list";
 /// Inspect one remote Cerebellum by ID.

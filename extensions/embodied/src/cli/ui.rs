@@ -18,9 +18,9 @@ use proto::time::format_utc_rfc3339;
 
 use crate::contract::{
     BodyListResponse, BodySenseRpcResponse, BodySummary, BodyTokenCreateResponse,
-    BodyTransportSpec, CerebellumListResponse, CerebellumSummary, CerebellumTestReport,
-    EmbodiedConfigTestReport, EmbodiedStatusReport, SessionListResponse, SessionSnapshot,
-    SessionState, SessionTraceResponse,
+    BodyTransportSpec, CerebellumCatalogResponse, CerebellumDiscoverModelsResponse,
+    CerebellumListResponse, CerebellumSummary, CerebellumTestReport, EmbodiedConfigTestReport,
+    EmbodiedStatusReport, SessionListResponse, SessionSnapshot, SessionState, SessionTraceResponse,
 };
 
 /// Renders the `om embodied status` overview card.
@@ -237,6 +237,7 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
             c.spec
                 .auth_header_name
                 .as_deref()
+                .or_else(|| c.spec.protocol.default_auth_header())
                 .unwrap_or("Authorization (Bearer)")
                 .to_owned(),
         ),
@@ -266,7 +267,7 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
     render_kv_table_for_width(&rows, color, terminal_width())
 }
 
-/// Renders a [`CerebellumTestReport`].
+/// Renders a [`CerebellumTestReport`] for either a saved Cerebellum or an unsaved draft.
 #[must_use]
 pub fn render_cerebellum_test(report: &CerebellumTestReport, color: ColorMode) -> String {
     let badge = if report.ok {
@@ -274,10 +275,174 @@ pub fn render_cerebellum_test(report: &CerebellumTestReport, color: ColorMode) -
     } else {
         error_badge("FAIL", color)
     };
+    let target = report.cerebellum_id.as_deref().unwrap_or("<draft>");
+    let model_suffix = report
+        .resolved_model
+        .as_deref()
+        .map_or_else(String::new, |m| format!(" model={m}"));
     format!(
-        "{badge} {} ({}) in {}ms — {}",
-        report.cerebellum_id, report.protocol, report.latency_ms, report.message
+        "{badge} {target} ({}{model_suffix} @ {}) in {}ms — {}",
+        report.protocol, report.resolved_endpoint, report.latency_ms, report.message
     )
+}
+
+/// Renders the `om embodied cerebellum catalog` protocol overview and curated model list.
+#[must_use]
+pub fn render_cerebellum_catalog(catalog: &CerebellumCatalogResponse, color: ColorMode) -> String {
+    if catalog.protocols.is_empty() {
+        return muted("No built-in Cerebellum protocols available.", color);
+    }
+    let rows: Vec<Vec<String>> = catalog
+        .protocols
+        .iter()
+        .map(|p| {
+            let model_col = match (p.default_model.as_deref(), p.requires_model) {
+                (Some(m), _) => m.to_owned(),
+                (None, true) => "<required>".to_owned(),
+                (None, false) => "-".to_owned(),
+            };
+            let endpoint_col = p
+                .default_endpoint
+                .as_deref()
+                .unwrap_or("<required>")
+                .to_owned();
+            vec![
+                p.protocol.as_str().to_owned(),
+                p.category.as_str().to_owned(),
+                model_col,
+                if p.supports_vision_by_default {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .to_owned(),
+                if p.supports_live_model_discovery {
+                    "live"
+                } else {
+                    "-"
+                }
+                .to_owned(),
+                endpoint_col,
+            ]
+        })
+        .collect();
+    let mut out = render_header("Cerebellum Protocol Catalog", color);
+    out.push('\n');
+    out.push_str(&render_table_for_width(
+        &[
+            "Protocol",
+            "Category",
+            "Default Model",
+            "Vision",
+            "Models",
+            "Default Endpoint",
+        ],
+        &rows,
+        &[5],
+        color,
+        terminal_width(),
+    ));
+
+    let preset_rows: Vec<Vec<String>> = catalog
+        .protocols
+        .iter()
+        .flat_map(|p| {
+            p.recommended_models.iter().map(move |m| {
+                vec![
+                    p.protocol.as_str().to_owned(),
+                    m.id.clone(),
+                    if m.supports_vision { "yes" } else { "no" }.to_owned(),
+                    format_price_per_million(m.prompt_price_per_million_usd),
+                    m.summary.clone(),
+                ]
+            })
+        })
+        .collect();
+    if !preset_rows.is_empty() {
+        let _ = write!(out, "\n\n{}\n", accent("Curated Models", color));
+        out.push_str(&render_table_for_width(
+            &["Protocol", "Model ID", "Vision", "Input Price", "Notes"],
+            &preset_rows,
+            &[4],
+            color,
+            terminal_width(),
+        ));
+    }
+    out
+}
+
+/// Renders the `om embodied cerebellum models` live discovery table.
+#[must_use]
+pub fn render_discovered_models(
+    resp: &CerebellumDiscoverModelsResponse,
+    color: ColorMode,
+) -> String {
+    let mut out = render_header("Discovered Cerebellum Models", color);
+    let cache_tag = if resp.cached { "cached" } else { "live" };
+    let _ = write!(
+        out,
+        "\n{}\n",
+        muted(
+            &format!(
+                "protocol={}  count={}  source={cache_tag} ({})  fetched={}",
+                resp.protocol,
+                resp.models.len(),
+                resp.source_url,
+                format_utc_rfc3339(resp.fetched_at_ms),
+            ),
+            color,
+        )
+    );
+    if resp.models.is_empty() {
+        out.push_str(&muted("No matching decision models found.", color));
+        return out;
+    }
+    let rows: Vec<Vec<String>> = resp
+        .models
+        .iter()
+        .map(|m| {
+            let price = if m.is_free {
+                success_badge("free", color)
+            } else {
+                format!("${:.3}/M", m.prompt_price_per_million_usd)
+            };
+            vec![
+                m.id.clone(),
+                if m.supports_vision { "yes" } else { "no" }.to_owned(),
+                format_context_length(m.context_length),
+                price,
+                m.name.clone(),
+            ]
+        })
+        .collect();
+    out.push_str(&render_table_for_width(
+        &["Model ID", "Vision", "Context", "Input Price", "Name"],
+        &rows,
+        &[4],
+        color,
+        terminal_width(),
+    ));
+    out
+}
+
+fn format_price_per_million(price: Option<f64>) -> String {
+    match price {
+        Some(p) if p <= 0.0 => "free".to_owned(),
+        Some(p) => format!("${p:.3}/M"),
+        None => "-".to_owned(),
+    }
+}
+
+fn format_context_length(tokens: u64) -> String {
+    if tokens == 0 {
+        "-".to_owned()
+    } else if tokens >= 1_000_000 {
+        format!("{}.{}M", tokens / 1_000_000, (tokens % 1_000_000) / 100_000)
+    } else if tokens >= 1_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
 }
 
 /// Renders the `om embodied body list` table.

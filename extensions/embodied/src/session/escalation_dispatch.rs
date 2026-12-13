@@ -46,10 +46,6 @@ impl SessionCoordinator {
             }
             let can_run_default = default_intent.is_some()
                 && !s.is_safety_locked()
-                && !s
-                    .session_cerebellum_override
-                    .as_deref()
-                    .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("none"))
                 && body_spec
                     .as_ref()
                     .zip(handshake.as_ref())
@@ -57,12 +53,7 @@ impl SessionCoordinator {
                         !spec.cerebellum_disabled
                             && self
                                 .cerebellums
-                                .resolve_for_session(
-                                    spec,
-                                    hs,
-                                    s.session_cerebellum_override.as_deref(),
-                                    None,
-                                )
+                                .resolve_for_session(spec, hs)
                                 .ok()
                                 .flatten()
                                 .is_some()

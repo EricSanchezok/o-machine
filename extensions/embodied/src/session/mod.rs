@@ -261,7 +261,6 @@ impl SessionCoordinator {
         bot_id: &BotId,
         explicit_body_id: Option<&str>,
         label_body_id: Option<&str>,
-        cerebellum_id: Option<String>,
     ) -> Result<SessionSnapshot> {
         let body_id_owned = explicit_body_id
             .or(label_body_id)
@@ -291,25 +290,15 @@ impl SessionCoordinator {
             ))
         })?;
 
-        // Validate optional session cerebellum override eagerly.
-        let normalized_override = cerebellum_id
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty());
-        if let Some(ref cid) = normalized_override
-            && !cid.eq_ignore_ascii_case("none")
-        {
-            let _ = self.cerebellums.validate_binding(&handshake, cid)?;
-        }
-
         let default_resolved = self
             .cerebellums
-            .resolve_for_session(&body_spec, &handshake, normalized_override.as_deref(), None)
+            .resolve_for_session(&body_spec, &handshake)
             .ok()
             .flatten();
         let require_unlock = self.effective_require_safety_unlock(&body_spec, &handshake);
         self.ensure_session_loop(body_id).await;
 
-        let (is_new_lease, prev_override, started_default, slot) = {
+        let (is_new_lease, started_default, slot) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -327,9 +316,7 @@ impl SessionCoordinator {
             }
 
             let is_new_lease = session.bound_bot_id.is_none();
-            let prev_override = session.session_cerebellum_override.clone();
             session.bound_bot_id = Some(bot_id.clone());
-            session.session_cerebellum_override = normalized_override;
             let mut started_default = false;
             if is_new_lease {
                 session.lease_epoch = session.lease_epoch.saturating_add(1);
@@ -353,7 +340,6 @@ impl SessionCoordinator {
             }
             (
                 is_new_lease,
-                prev_override,
                 started_default,
                 Arc::clone(&session.perception_slot),
             )
@@ -371,13 +357,12 @@ impl SessionCoordinator {
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(session) = sessions.get_mut(body_id) {
-                session.session_cerebellum_override = prev_override;
-                if is_new_lease {
-                    session.halt_actuation(SessionState::Detached, true, true, None);
-                    session.bound_bot_id = None;
-                    session.lease_epoch = session.lease_epoch.saturating_add(1);
-                }
+            if let Some(session) = sessions.get_mut(body_id)
+                && is_new_lease
+            {
+                session.halt_actuation(SessionState::Detached, true, true, None);
+                session.bound_bot_id = None;
+                session.lease_epoch = session.lease_epoch.saturating_add(1);
             }
             return Err(err);
         }
@@ -441,7 +426,6 @@ impl SessionCoordinator {
             session.hold_reason = None;
             session.human_takeover_realtime_session_id = None;
             session.human_takeover_floor_epoch = None;
-            session.session_cerebellum_override = None;
             session.escalation_gate.reset_for_new_directive();
             let prev = session.bound_bot_id.take();
             let reset = session
@@ -521,11 +505,6 @@ impl SessionCoordinator {
             }
         }
 
-        let normalized_override = args
-            .cerebellum_override
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty());
-
         let now_ms = self.now_ms();
         let expires_at_ms = args.ttl_secs.map(|ttl| {
             now_ms.saturating_add(i64::try_from(ttl.saturating_mul(1_000)).unwrap_or(i64::MAX))
@@ -566,19 +545,15 @@ impl SessionCoordinator {
                 intent: args.intent.trim().to_owned(),
                 rules: args.rules,
                 params: args.params,
-                cerebellum_override: normalized_override,
                 ttl_secs: args.ttl_secs,
                 created_at_ms: now_ms,
                 expires_at_ms,
             };
 
             // Validate resolved Cerebellum compatibility eagerly.
-            let resolved = self.cerebellums.resolve_for_session(
-                &body_spec,
-                &handshake,
-                session.session_cerebellum_override.as_deref(),
-                Some(&directive),
-            )?;
+            let resolved = self
+                .cerebellums
+                .resolve_for_session(&body_spec, &handshake)?;
 
             let prev_snapshot = (
                 session.state,
@@ -969,19 +944,17 @@ impl SessionCoordinator {
             _ => false,
         };
 
+        let resolved_id = self.resolve_snapshot_cerebellum_id(spec.as_ref(), hs.as_ref());
+
         let sessions = self
             .sessions
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = sessions.get(body_id) {
-            let active_cerebellum_id = if session.is_cerebellum_disabled_override() {
+            let active_cerebellum_id = if spec.as_ref().is_some_and(|s| s.cerebellum_disabled) {
                 None
             } else {
-                session.last_used_cerebellum_id.clone().or_else(|| {
-                    spec.as_ref()
-                        .filter(|s| !s.cerebellum_disabled)
-                        .and_then(|s| s.default_cerebellum_id.clone())
-                })
+                session.last_used_cerebellum_id.clone().or(resolved_id)
             };
             SessionSnapshot {
                 body_id: body_id.to_owned(),
@@ -1009,10 +982,6 @@ impl SessionCoordinator {
                 hold_reason: session.hold_reason.clone(),
             }
         } else {
-            let active_cerebellum_id = spec
-                .as_ref()
-                .filter(|s| !s.cerebellum_disabled)
-                .and_then(|s| s.default_cerebellum_id.clone());
             SessionSnapshot {
                 body_id: body_id.to_owned(),
                 display_name,
@@ -1025,7 +994,7 @@ impl SessionCoordinator {
                 operator_safety_locked: require_safety_unlock,
                 body_safety_locked: false,
                 disconnect_policy,
-                active_cerebellum_id,
+                active_cerebellum_id: resolved_id,
                 directive_revision: 0,
                 directive: None,
                 dynamic_group_name: raw_group,
@@ -1043,6 +1012,25 @@ impl SessionCoordinator {
 
     /// Exports up to `limit` black-box trace ticks from `SessionRecorder`, optionally after
     /// `after_step_sequence` for cursor-based live tailing.
+    fn resolve_snapshot_cerebellum_id(
+        &self,
+        spec: Option<&BodySpec>,
+        hs: Option<&BodyHandshake>,
+    ) -> Option<String> {
+        spec.zip(hs)
+            .and_then(|(s, h)| {
+                self.cerebellums
+                    .resolve_for_session(s, h)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.spec.id)
+            })
+            .or_else(|| {
+                spec.filter(|s| !s.cerebellum_disabled)
+                    .and_then(|s| s.default_cerebellum_id.clone())
+            })
+    }
+
     pub(crate) fn session_trace(
         &self,
         body_id: &str,
@@ -1074,6 +1062,127 @@ impl SessionCoordinator {
             latest_step_sequence,
             has_more,
         })
+    }
+
+    /// Live-reconciles an active Body session after an operator changes its Cerebellum binding
+    /// (zero-downtime model swap or switch to/from Brain-only mode).
+    pub(crate) async fn on_cerebellum_binding_changed(&self, body_id: &str) {
+        let Some(body_spec) = self.bodies.get_spec(body_id) else {
+            return;
+        };
+        let handshake = self.bodies.handshake(body_id);
+        let resolved_id = handshake
+            .as_ref()
+            .and_then(|hs| {
+                self.cerebellums
+                    .resolve_for_session(&body_spec, hs)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.spec.id)
+            })
+            .or_else(|| {
+                (!body_spec.cerebellum_disabled)
+                    .then(|| body_spec.default_cerebellum_id.clone())
+                    .flatten()
+            });
+
+        let (reset_old, soft_pause_rev, wake_slot, changed) = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = sessions.get_mut(body_id) else {
+                return;
+            };
+            let prev_cid = session.last_used_cerebellum_id.clone();
+            let cid_changed = prev_cid != resolved_id;
+            let reset_old = match (prev_cid, &resolved_id) {
+                (Some(old), Some(new)) if old != *new => {
+                    Some((old, session.remote_session_id.clone()))
+                }
+                (Some(old), None) => Some((old, session.remote_session_id.clone())),
+                _ => None,
+            };
+
+            let mut soft_pause_rev = None;
+            let mut wake_slot = None;
+            let mut state_changed = false;
+
+            if cid_changed {
+                session.cancel_in_flight_step();
+                session.axis_commits.clear();
+                session.last_used_cerebellum_id.clone_from(&resolved_id);
+            }
+
+            if resolved_id.is_none() {
+                if session.state == SessionState::CerebellumActive {
+                    session.state = session.idle_or_locked_state();
+                    soft_pause_rev = Some(session.directive_revision);
+                    state_changed = true;
+                }
+            } else if session.bound_bot_id.is_some()
+                && !session.is_safety_locked()
+                && session.state == SessionState::ReadyIdle
+            {
+                if session.directive.is_some() {
+                    session.state = SessionState::CerebellumActive;
+                    wake_slot = Some(Arc::clone(&session.perception_slot));
+                    state_changed = true;
+                } else if let Some(activity) = handshake
+                    .as_ref()
+                    .and_then(|hs| hs.default_activity.as_deref())
+                    && session.start_default_activity(activity, self.now_ms())
+                {
+                    wake_slot = Some(Arc::clone(&session.perception_slot));
+                    state_changed = true;
+                }
+            } else if cid_changed && session.state == SessionState::CerebellumActive {
+                wake_slot = Some(Arc::clone(&session.perception_slot));
+            }
+
+            (
+                reset_old,
+                soft_pause_rev,
+                wake_slot,
+                cid_changed || state_changed,
+            )
+        };
+
+        if let Some((old_cid, remote_sess)) = reset_old {
+            self.cerebellums.reset_session(&old_cid, &remote_sess).await;
+        }
+        if let Some(rev) = soft_pause_rev
+            && let Some(handle) = self.bodies.connection_handle(body_id)
+        {
+            let _ = handle
+                .control(BodyControlCommand {
+                    mode: BodyControlMode::SoftPause,
+                    directive_revision: rev,
+                    reason: "operator switched body to Brain-only mode".to_owned(),
+                })
+                .await;
+        }
+        if let Some(slot) = wake_slot {
+            slot.wake();
+        }
+        if changed {
+            self.emit_session_changed(body_id, EmbodiedSessionChangeKind::DirectiveUpdated)
+                .await;
+        }
+    }
+
+    /// Reconciles every active Body session after global `mode_defaults` or a Cerebellum record changes.
+    pub(crate) async fn on_all_cerebellum_bindings_changed(&self) {
+        let body_ids: Vec<String> = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.keys().cloned().collect()
+        };
+        for body_id in body_ids {
+            self.on_cerebellum_binding_changed(&body_id).await;
+        }
     }
 
     /// Stops all per-Body control loops and dialogue workers cleanly on daemon shutdown.
@@ -1139,7 +1248,6 @@ impl SessionCoordinator {
         let now_ms = self.now_ms();
         let (
             directive,
-            session_override,
             remote_session_id,
             step_cancel,
             rtc_frozen_prefix,
@@ -1163,7 +1271,6 @@ impl SessionCoordinator {
             );
             (
                 directive,
-                session.session_cerebellum_override.clone(),
                 session.remote_session_id.clone(),
                 session.active_step_cancel.clone(),
                 session.compute_rtc_frozen_prefix(now_ms),
@@ -1193,12 +1300,7 @@ impl SessionCoordinator {
             return None;
         }
 
-        let resolved = match self.cerebellums.resolve_for_session(
-            &body_spec,
-            &handshake,
-            session_override.as_deref(),
-            Some(&directive),
-        ) {
+        let resolved = match self.cerebellums.resolve_for_session(&body_spec, &handshake) {
             Ok(Some(r)) => r,
             Ok(None) => return None,
             Err(err) => {

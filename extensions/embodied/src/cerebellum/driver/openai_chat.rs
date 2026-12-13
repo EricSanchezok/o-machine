@@ -327,9 +327,11 @@ Rules:\n\
         spec: &CerebellumSpec,
         api_key: Option<&str>,
         timeout: Duration,
+        cancel: &CancelToken,
     ) -> Result<CerebellumTestReport> {
         let started = Instant::now();
-        let cancel = CancelToken::new();
+        let resolved_endpoint = Self::completions_url(&spec.endpoint);
+        let resolved_model = spec.model.clone();
         let synthetic = CerebellumStepRequest {
             request_id: "probe_openai".to_owned(),
             session_id: None,
@@ -383,10 +385,12 @@ Rules:\n\
             recent_steps: Vec::new(),
         };
 
-        match self.step(spec, api_key, &synthetic, timeout, &cancel).await {
+        match self.step(spec, api_key, &synthetic, timeout, cancel).await {
             Ok(resp) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::OpenAiChat,
+                resolved_endpoint,
+                resolved_model,
                 ok: true,
                 latency_ms: elapsed_ms(started),
                 message: format!(
@@ -396,8 +400,10 @@ Rules:\n\
                 ),
             }),
             Err(err) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::OpenAiChat,
+                resolved_endpoint,
+                resolved_model,
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: err.to_string(),

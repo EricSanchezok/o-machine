@@ -44,14 +44,58 @@ impl fmt::Display for ActionMode {
     }
 }
 
+/// High-level functional family of a [`CerebellumProtocol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CerebellumProtocolCategory {
+    /// Zero-output-token parallel decision model returning calibrated probabilities.
+    Decision,
+    /// Generative chat-completion LLM coerced into structured JSON output.
+    Generative,
+    /// Continuous trajectory action-chunk VLA service.
+    ActionChunk,
+    /// Canonical `CerebellumStepRequest` / `CerebellumStepResponse` pass-through HTTP service.
+    Custom,
+}
+
+impl CerebellumProtocolCategory {
+    /// Stable lowercase wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Generative => "generative",
+            Self::ActionChunk => "action_chunk",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl fmt::Display for CerebellumProtocolCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Wire protocol spoken by a registered remote Cerebellum endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CerebellumProtocol {
-    /// `TypeSafe` AI `SystemOne` (`POST /v1/systemone`), `OpenRouter` Decisions, or self-hosted
-    /// `DJev-serve` / `NanoJev` (`POST /api/evaluate`) parallel choice evaluation.
-    DjevEvaluate,
-    /// OpenAI-compatible `/chat/completions` endpoint with strict JSON output.
+    /// `OpenRouter` unified Decisions API (`POST /api/alpha/decisions`, multimodal `state` +
+    /// `image_url`, 48+ decision models behind one endpoint).
+    #[serde(rename = "openrouter_decisions")]
+    OpenRouterDecisions,
+    /// `TypeSafe` AI `SystemOne` API (`POST /v1/systemone`, e.g. `jev-latest`).
+    #[serde(rename = "typesafe_systemone")]
+    TypeSafeSystemOne,
+    /// Google Gemini Decisions API (`POST /v1beta/decisions`, e.g. `gemini-decision-1`,
+    /// `x-goog-api-key`, native multimodal `input`).
+    GeminiDecisions,
+    /// `OpenAI` Decisions API (`POST /v1/decisions`, e.g. `gpt-6-luna`, array `questions`/`answers`).
+    OpenAiDecisions,
+    /// Self-hosted parallel choice evaluation (`POST /api/evaluate`, e.g. `DJev-serve` / `NanoJev`).
+    DecisionEvaluate,
+    /// `OpenAI`-compatible `/chat/completions` endpoint with strict JSON output.
     OpenAiChat,
     /// Remote VLA action-chunking server (`POST /step` + optional `POST /reset`).
     ActionChunk,
@@ -60,15 +104,198 @@ pub enum CerebellumProtocol {
 }
 
 impl CerebellumProtocol {
+    /// Every supported [`CerebellumProtocol`] in canonical catalog display order.
+    pub const ALL: &'static [Self] = &[
+        Self::OpenRouterDecisions,
+        Self::TypeSafeSystemOne,
+        Self::GeminiDecisions,
+        Self::OpenAiDecisions,
+        Self::DecisionEvaluate,
+        Self::OpenAiChat,
+        Self::ActionChunk,
+        Self::HttpCustom,
+    ];
+
     /// Stable lowercase wire label matching serde representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DjevEvaluate => "djev_evaluate",
+            Self::OpenRouterDecisions => "openrouter_decisions",
+            Self::TypeSafeSystemOne => "typesafe_systemone",
+            Self::GeminiDecisions => "gemini_decisions",
+            Self::OpenAiDecisions => "open_ai_decisions",
+            Self::DecisionEvaluate => "decision_evaluate",
             Self::OpenAiChat => "open_ai_chat",
             Self::ActionChunk => "action_chunk",
             Self::HttpCustom => "http_custom",
         }
+    }
+
+    /// Human-readable display title for client selectors and CLI tables.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenRouterDecisions => "OpenRouter Decisions",
+            Self::TypeSafeSystemOne => "TypeSafe SystemOne (Jev)",
+            Self::GeminiDecisions => "Google Gemini Decisions",
+            Self::OpenAiDecisions => "OpenAI Decisions",
+            Self::DecisionEvaluate => "Self-Hosted Decision Evaluate",
+            Self::OpenAiChat => "OpenAI-Compatible Chat JSON",
+            Self::ActionChunk => "Remote VLA Action Chunk",
+            Self::HttpCustom => "Custom HTTP Pass-Through",
+        }
+    }
+
+    /// Concise capability summary for client forms and `cerebellum.catalog`.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::OpenRouterDecisions => {
+                "Unified multi-vendor Decisions gateway (48+ decision models including Liquid d1.3-ultra, Cloudflare Clef 2, Gemini Decision 1, GPT-6 Luna, TypeSafe Jev, and free Perplexity Decider)."
+            }
+            Self::TypeSafeSystemOne => {
+                "Direct TypeSafe AI SystemOne endpoint (jev-latest) with ultra-low latency discrete choice evaluation and image support."
+            }
+            Self::GeminiDecisions => {
+                "Direct Google Gemini Decisions endpoint (gemini-decision-1) with x-goog-api-key auth and native multimodal input."
+            }
+            Self::OpenAiDecisions => {
+                "Direct OpenAI Decisions endpoint (gpt-6-luna) with prompt caching and multimodal input."
+            }
+            Self::DecisionEvaluate => {
+                "Self-hosted parallel choice evaluation server (POST /api/evaluate, e.g. DJev-serve, NanoJev, or local vLLM/SGLang gateway)."
+            }
+            Self::OpenAiChat => {
+                "OpenAI-compatible /chat/completions fallback coerced into strict JSON decisions (DeepSeek, Groq, vLLM, etc.)."
+            }
+            Self::ActionChunk => {
+                "Continuous motor trajectory chunk server (POST /step + optional /reset) for VLA robotics policies."
+            }
+            Self::HttpCustom => {
+                "Canonical CerebellumStepRequest / CerebellumStepResponse JSON pass-through HTTP endpoint."
+            }
+        }
+    }
+
+    /// High-level functional category of this protocol.
+    #[must_use]
+    pub const fn category(self) -> CerebellumProtocolCategory {
+        match self {
+            Self::OpenRouterDecisions
+            | Self::TypeSafeSystemOne
+            | Self::GeminiDecisions
+            | Self::OpenAiDecisions
+            | Self::DecisionEvaluate => CerebellumProtocolCategory::Decision,
+            Self::OpenAiChat => CerebellumProtocolCategory::Generative,
+            Self::ActionChunk => CerebellumProtocolCategory::ActionChunk,
+            Self::HttpCustom => CerebellumProtocolCategory::Custom,
+        }
+    }
+
+    /// Returns `true` for zero-output-token parallel decision model protocols.
+    #[must_use]
+    pub const fn is_decision(self) -> bool {
+        matches!(self.category(), CerebellumProtocolCategory::Decision)
+    }
+
+    /// Canonical default HTTP(S) endpoint URL when one exists for this vendor protocol.
+    #[must_use]
+    pub const fn default_endpoint(self) -> Option<&'static str> {
+        match self {
+            Self::OpenRouterDecisions => Some("https://openrouter.ai/api/alpha/decisions"),
+            Self::TypeSafeSystemOne => Some("https://api.typesafe.ai/v1/systemone"),
+            Self::GeminiDecisions => {
+                Some("https://generativelanguage.googleapis.com/v1beta/decisions")
+            }
+            Self::OpenAiDecisions => Some("https://api.openai.com/v1/decisions"),
+            Self::DecisionEvaluate | Self::OpenAiChat | Self::ActionChunk | Self::HttpCustom => {
+                None
+            }
+        }
+    }
+
+    /// Canonical default model identifier when the endpoint serves a single flagship model.
+    #[must_use]
+    pub const fn default_model(self) -> Option<&'static str> {
+        match self {
+            Self::TypeSafeSystemOne => Some("jev-latest"),
+            Self::GeminiDecisions => Some("gemini-decision-1"),
+            Self::OpenAiDecisions => Some("gpt-6-luna"),
+            Self::DecisionEvaluate => Some("local-decision"),
+            Self::OpenRouterDecisions | Self::OpenAiChat | Self::ActionChunk | Self::HttpCustom => {
+                None
+            }
+        }
+    }
+
+    /// Default custom HTTP authentication header (`None` means `Authorization: Bearer <key>`).
+    #[must_use]
+    pub const fn default_auth_header(self) -> Option<&'static str> {
+        match self {
+            Self::GeminiDecisions => Some("x-goog-api-key"),
+            _ => None,
+        }
+    }
+
+    /// Suggested API key environment variable names for CLI and GUI hints.
+    #[must_use]
+    pub const fn default_env_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenRouterDecisions => &["OPENROUTER_API_KEY"],
+            Self::TypeSafeSystemOne => &["TYPESAFE_API_KEY"],
+            Self::GeminiDecisions => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::OpenAiDecisions => &["OPENAI_API_KEY"],
+            Self::DecisionEvaluate | Self::OpenAiChat | Self::ActionChunk | Self::HttpCustom => &[],
+        }
+    }
+
+    /// Default supported [`ActionMode`]s when omitted on upsert.
+    #[must_use]
+    pub fn default_action_modes(self) -> Vec<ActionMode> {
+        match self {
+            Self::OpenRouterDecisions
+            | Self::TypeSafeSystemOne
+            | Self::GeminiDecisions
+            | Self::OpenAiDecisions
+            | Self::DecisionEvaluate => vec![ActionMode::DiscreteChoice],
+            Self::OpenAiChat => vec![ActionMode::StructuredCommand, ActionMode::DiscreteChoice],
+            Self::ActionChunk => vec![ActionMode::ActionChunk],
+            Self::HttpCustom => vec![
+                ActionMode::DiscreteChoice,
+                ActionMode::StructuredCommand,
+                ActionMode::ActionChunk,
+            ],
+        }
+    }
+
+    /// Whether `model` must be supplied explicitly (multi-model gateways/endpoints).
+    #[must_use]
+    pub const fn requires_model(self) -> bool {
+        matches!(self, Self::OpenRouterDecisions | Self::OpenAiChat)
+    }
+
+    /// Whether `endpoint` must be supplied explicitly (no single canonical vendor URL).
+    #[must_use]
+    pub const fn requires_endpoint(self) -> bool {
+        self.default_endpoint().is_none()
+    }
+
+    /// Whether this protocol natively accepts multimodal image frames by default.
+    #[must_use]
+    pub const fn supports_vision_by_default(self) -> bool {
+        matches!(
+            self,
+            Self::OpenRouterDecisions
+                | Self::TypeSafeSystemOne
+                | Self::GeminiDecisions
+                | Self::OpenAiDecisions
+        )
+    }
+
+    /// Whether `<ns>.cerebellum.discover_models` supports live catalog discovery for this protocol.
+    #[must_use]
+    pub const fn supports_live_model_discovery(self) -> bool {
+        matches!(self, Self::OpenRouterDecisions)
     }
 }
 
@@ -136,7 +363,8 @@ pub struct CerebellumSpec {
     pub protocol: CerebellumProtocol,
     /// Remote HTTP(S) base URL or endpoint URL.
     pub endpoint: String,
-    /// Optional model identifier (required for `open_ai_chat`; optional for `djev_evaluate`/`action_chunk`).
+    /// Optional model identifier (required for `openrouter_decisions` and `open_ai_chat`;
+    /// defaults to each vendor's flagship model on direct decision endpoints).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Supported [`ActionMode`]s declared for compatibility verification.
@@ -200,6 +428,7 @@ pub struct CerebellumSummary {
 
 /// Request payload for `embodied.cerebellum.upsert` (manual redacted `Debug` for `api_key`).
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CerebellumUpsertRequest {
     /// Unique identifier (`1..=64` ASCII `[a-zA-Z0-9._-]`).
     pub id: String,
@@ -208,9 +437,10 @@ pub struct CerebellumUpsertRequest {
     pub display_name: Option<String>,
     /// Wire protocol driver.
     pub protocol: CerebellumProtocol,
-    /// Remote HTTP(S) endpoint URL.
-    pub endpoint: String,
-    /// Optional model name.
+    /// Optional remote HTTP(S) endpoint URL (defaults to `protocol.default_endpoint()` when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Optional model name (required for `openrouter_decisions` and `open_ai_chat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Supported action modes (defaults based on `protocol` when empty).
@@ -243,7 +473,7 @@ pub struct CerebellumUpsertRequest {
     /// Clear any stored API key from `EmbodiedVault`.
     #[serde(default)]
     pub clear_api_key: bool,
-    /// Optional custom auth header name (default `Authorization` with `Bearer ` prefix).
+    /// Optional custom auth header name (overrides protocol default header).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_header_name: Option<String>,
     /// Optional extra driver options.
@@ -267,19 +497,212 @@ impl fmt::Debug for CerebellumUpsertRequest {
     }
 }
 
+/// Ephemeral draft Cerebellum configuration probed via `embodied.cerebellum.test` without persisting
+/// to `StateStore` or `EmbodiedVault` (manual redacted `Debug` for `api_key`).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CerebellumDraftSpec {
+    /// Wire protocol driver to test.
+    pub protocol: CerebellumProtocol,
+    /// Optional HTTP(S) endpoint URL (defaults to `protocol.default_endpoint()` when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Optional model identifier (required for `openrouter_decisions` and `open_ai_chat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional supported action modes (defaults from `protocol` when empty).
+    #[serde(default)]
+    pub supported_action_modes: Vec<ActionMode>,
+    /// Whether this draft endpoint accepts visual frames.
+    #[serde(default)]
+    pub supports_vision: bool,
+    /// Optional continuous action space ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_space_id: Option<String>,
+    /// Optional stateful session flag.
+    #[serde(default)]
+    pub stateful_session: bool,
+    /// Optional per-request timeout in milliseconds (`50..=60000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional `max_tokens` for `open_ai_chat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Optional normalized `reasoning_effort` for `open_ai_chat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional ephemeral plaintext API key used only for this probe (never persisted or echoed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Optional existing Cerebellum ID whose vault secret is reused for this probe when `api_key`
+    /// is omitted (mutually exclusive with `api_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_secret_from_id: Option<String>,
+    /// Optional custom auth header name (overrides protocol default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header_name: Option<String>,
+    /// Optional extra driver options.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for CerebellumDraftSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CerebellumDraftSpec")
+            .field("protocol", &self.protocol)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("reuse_secret_from_id", &self.reuse_secret_from_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Connectivity & inference test report returned by `embodied.cerebellum.test`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CerebellumTestReport {
-    /// Tested Cerebellum identifier.
-    pub cerebellum_id: String,
+    /// Registered Cerebellum identifier when probing a saved entry (`None` for unsaved drafts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cerebellum_id: Option<String>,
     /// Protocol driver tested.
     pub protocol: CerebellumProtocol,
+    /// Effective resolved endpoint URL probed.
+    pub resolved_endpoint: String,
+    /// Effective resolved model identifier probed, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
     /// Whether the probe succeeded.
     pub ok: bool,
     /// Measured round-trip latency in milliseconds.
     pub latency_ms: u64,
     /// Concise status summary or error diagnostic.
     pub message: String,
+}
+
+/// Curated recommended model metadata surfaced inside [`CerebellumCatalogProtocol`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CerebellumCatalogPresetModel {
+    /// Exact model identifier to pass in `model`.
+    pub id: String,
+    /// Human-friendly display title.
+    pub name: String,
+    /// Whether this model accepts image frames.
+    pub supports_vision: bool,
+    /// Approximate context window in tokens (`None` when provider-variable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    /// Approximate input price per million tokens in USD (`0.0` for free tier, `None` if unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_price_per_million_usd: Option<f64>,
+    /// Concise positioning note for client UIs.
+    pub summary: String,
+}
+
+/// Built-in protocol descriptor returned by `<ns>.cerebellum.catalog` for multi-client forms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CerebellumCatalogProtocol {
+    /// Canonical protocol enum value.
+    pub protocol: CerebellumProtocol,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// High-level functional category (`decision`, `generative`, `action_chunk`, `custom`).
+    pub category: CerebellumProtocolCategory,
+    /// Concise protocol summary.
+    pub description: String,
+    /// Canonical default HTTP(S) endpoint URL, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_endpoint: Option<String>,
+    /// Canonical default model identifier, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Default custom auth header name (`None` = `Authorization: Bearer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_auth_header: Option<String>,
+    /// Suggested API key environment variable names.
+    #[serde(default)]
+    pub default_env_vars: Vec<String>,
+    /// Default supported [`ActionMode`]s.
+    pub default_action_modes: Vec<ActionMode>,
+    /// Whether `endpoint` must be supplied explicitly.
+    pub requires_endpoint: bool,
+    /// Whether `model` must be supplied explicitly.
+    pub requires_model: bool,
+    /// Whether this protocol natively accepts image frames by default.
+    pub supports_vision_by_default: bool,
+    /// Whether `<ns>.cerebellum.discover_models` supports live remote model listing.
+    pub supports_live_model_discovery: bool,
+    /// Curated recommended models for quick selection.
+    #[serde(default)]
+    pub recommended_models: Vec<CerebellumCatalogPresetModel>,
+}
+
+/// Response for `<ns>.cerebellum.catalog`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CerebellumCatalogResponse {
+    /// All supported protocols in canonical display order.
+    pub protocols: Vec<CerebellumCatalogProtocol>,
+}
+
+/// Request for `<ns>.cerebellum.discover_models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CerebellumDiscoverModelsRequest {
+    /// Target protocol supporting live model discovery (currently `openrouter_decisions`).
+    pub protocol: CerebellumProtocol,
+    /// Optional custom gateway base URL (operator Control actor only when specified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Optional case-insensitive substring filter over model `id` and `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Only return models accepting image inputs.
+    #[serde(default)]
+    pub vision_only: bool,
+    /// Only return free-tier (`$0`) models.
+    #[serde(default)]
+    pub free_only: bool,
+    /// Bypass the in-memory TTL cache and fetch freshly from upstream.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Single live-discovered decision model returned by `<ns>.cerebellum.discover_models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredCerebellumModel {
+    /// Exact model slug (e.g. `"liquid/d1.3-ultra"`).
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Maximum context window in tokens (`0` when unspecified upstream).
+    pub context_length: u64,
+    /// Declared input modalities (e.g. `["text", "image"]`).
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    /// Whether `"image"` is present in `input_modalities`.
+    pub supports_vision: bool,
+    /// Input token price in USD per 1M tokens (`0.0` when free).
+    pub prompt_price_per_million_usd: f64,
+    /// `true` when input price is `$0`.
+    pub is_free: bool,
+    /// Upstream creation timestamp (Unix seconds), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_secs: Option<i64>,
+}
+
+/// Response for `<ns>.cerebellum.discover_models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CerebellumDiscoverModelsResponse {
+    /// Protocol queried.
+    pub protocol: CerebellumProtocol,
+    /// Upstream catalog URL queried.
+    pub source_url: String,
+    /// Whether this result was served from the in-memory TTL cache.
+    pub cached: bool,
+    /// Timestamp (Unix ms) when the upstream list was fetched.
+    pub fetched_at_ms: i64,
+    /// Filtered models sorted newest-first (upstream order).
+    pub models: Vec<DiscoveredCerebellumModel>,
 }
 
 /// Canonical directive subset forwarded to a remote Cerebellum.
@@ -381,7 +804,7 @@ pub struct DiscreteOption {
     pub estimated_duration_ms: Option<u64>,
 }
 
-/// Dynamic Body-declared auxiliary decision axis evaluated in parallel by `djev_evaluate` or
+/// Dynamic Body-declared auxiliary decision axis evaluated in parallel by decision protocols or
 /// structured Cerebellum drivers (zero hardcoded domain enums).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionAxisSpec {

@@ -57,7 +57,6 @@ pub(super) struct BodySession {
     pub(super) body_safety_locked: bool,
     /// Operator emergency stop latch (never clearable by Body `HumanTakeover { active: false }`).
     pub(super) operator_emergency_stop: bool,
-    pub(super) session_cerebellum_override: Option<String>,
     pub(super) last_used_cerebellum_id: Option<String>,
     pub(super) remote_session_id: String,
     pub(super) directive_revision: u64,
@@ -104,7 +103,6 @@ impl BodySession {
             operator_safety_locked: false,
             body_safety_locked: false,
             operator_emergency_stop: false,
-            session_cerebellum_override: None,
             last_used_cerebellum_id: None,
             directive_revision: 0,
             directive: None,
@@ -138,15 +136,6 @@ impl BodySession {
     #[inline]
     pub(super) const fn is_safety_locked(&self) -> bool {
         self.operator_safety_locked || self.body_safety_locked
-    }
-
-    /// Returns `true` when the active directive or session explicitly disables Cerebellum (`"none"`).
-    pub(super) fn is_cerebellum_disabled_override(&self) -> bool {
-        self.directive
-            .as_ref()
-            .and_then(|d| d.cerebellum_override.as_deref())
-            .or(self.session_cerebellum_override.as_deref())
-            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("none"))
     }
 
     pub(super) fn cancel_in_flight_step(&mut self) {
@@ -192,7 +181,6 @@ impl BodySession {
             intent: intent.to_owned(),
             rules: Vec::new(),
             params: serde_json::Map::new(),
-            cerebellum_override: None,
             ttl_secs: None,
             created_at_ms: now,
             expires_at_ms: None,
@@ -325,7 +313,6 @@ impl Drop for ToolLeaseGuard<'_> {
                     let prev = session.pre_tool_state.take();
                     let resume_cerebellum = session.directive.is_some()
                         && !session.is_safety_locked()
-                        && !session.is_cerebellum_disabled_override()
                         && (prev == Some(SessionState::CerebellumActive)
                             || session.last_used_cerebellum_id.is_some());
                     session.state = if resume_cerebellum {

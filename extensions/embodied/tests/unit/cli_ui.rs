@@ -9,14 +9,17 @@ mod client_ui_tests {
     use clap::{CommandFactory as _, Parser as _};
     use host::theme::ColorMode;
     use om_ext_embodied::cli::{
-        BodyCommand, CerebellumCommand, CliReasoningEffort, EmbodiedCli, EmbodiedCommand,
-        SessionCommand, ui,
+        BodyCommand, CerebellumCommand, CliProtocol, CliReasoningEffort, EmbodiedCli,
+        EmbodiedCommand, SessionCommand, ui,
     };
     use om_ext_embodied::{
         ActionMode, BodyListResponse, BodySenseRpcResponse, BodyTokenCreateResponse,
-        CerebellumListResponse, CerebellumProtocol, CerebellumTestReport, EmbodiedConfigTestReport,
-        EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind, SessionListResponse,
-        SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceResponse,
+        CerebellumCatalogPresetModel, CerebellumCatalogProtocol, CerebellumCatalogResponse,
+        CerebellumDiscoverModelsResponse, CerebellumListResponse, CerebellumProtocol,
+        CerebellumProtocolCategory, CerebellumTestReport, DiscoveredCerebellumModel,
+        EmbodiedConfigTestReport, EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind,
+        SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry,
+        SessionTraceResponse,
     };
     use proto::control::{DoctorCheck, DoctorStatus};
     use proto::{BlobId, ReasoningEffort};
@@ -195,22 +198,105 @@ mod client_ui_tests {
             "cerebellum",
             "patch",
             "s1",
+            "--protocol",
+            "openrouter-decisions",
+            "--model",
+            "liquid/d1.3-ultra",
             "--extra",
             "temperature=0.2",
             "--clear-extra",
             "legacy_flag",
             "--clear-fallback",
+            "--clear-default-for-mode",
+            "discrete-choice",
         ])?;
         match cpatch.command {
             EmbodiedCommand::Cerebellum {
                 action: CerebellumCommand::Patch(args),
             } => {
                 assert_eq!(args.id, "s1");
+                assert_eq!(args.protocol, Some(CliProtocol::OpenrouterDecisions));
+                assert_eq!(args.model.as_deref(), Some("liquid/d1.3-ultra"));
                 assert_eq!(args.extra, vec!["temperature=0.2".to_owned()]);
                 assert_eq!(args.clear_extra, vec!["legacy_flag".to_owned()]);
                 assert!(args.clear_fallback);
+                assert!(args.clear_default_for_mode.is_some());
             }
             other => return Err(format!("unexpected cerebellum patch parse: {other:?}").into()),
+        }
+
+        let catalog_cmd = EmbodiedCli::try_parse_from(["om-embodied", "cerebellum", "catalog"])?;
+        assert!(matches!(
+            catalog_cmd.command,
+            EmbodiedCommand::Cerebellum {
+                action: CerebellumCommand::Catalog
+            }
+        ));
+
+        let models_cmd = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "cerebellum",
+            "models",
+            "--query",
+            "liquid",
+            "--vision",
+            "--free",
+            "--refresh",
+        ])?;
+        match models_cmd.command {
+            EmbodiedCommand::Cerebellum {
+                action: CerebellumCommand::Models(args),
+            } => {
+                assert_eq!(args.protocol, CliProtocol::OpenrouterDecisions);
+                assert_eq!(args.query.as_deref(), Some("liquid"));
+                assert!(args.vision);
+                assert!(args.free);
+                assert!(args.refresh);
+            }
+            other => return Err(format!("unexpected cerebellum models parse: {other:?}").into()),
+        }
+
+        let add_default_ep = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "cerebellum",
+            "add",
+            "or_main",
+            "--protocol",
+            "openrouter-decisions",
+            "--model",
+            "liquid/d1.3-ultra",
+        ])?;
+        match add_default_ep.command {
+            EmbodiedCommand::Cerebellum {
+                action: CerebellumCommand::Add(args),
+            } => {
+                assert_eq!(args.protocol, CliProtocol::OpenrouterDecisions);
+                assert_eq!(args.url, None);
+                assert_eq!(args.model.as_deref(), Some("liquid/d1.3-ultra"));
+            }
+            other => return Err(format!("unexpected cerebellum add parse: {other:?}").into()),
+        }
+
+        let draft_test = EmbodiedCli::try_parse_from([
+            "om-embodied",
+            "cerebellum",
+            "test",
+            "--draft",
+            "--protocol",
+            "gemini-decisions",
+            "--reuse-secret-from",
+            "gem_saved",
+        ])?;
+        match draft_test.command {
+            EmbodiedCommand::Cerebellum {
+                action: CerebellumCommand::Test(args),
+            } => {
+                assert!(args.draft);
+                assert_eq!(args.id, None);
+                assert_eq!(args.protocol, Some(CliProtocol::GeminiDecisions));
+                assert_eq!(args.reuse_secret_from.as_deref(), Some("gem_saved"));
+            }
+            other => return Err(format!("unexpected cerebellum draft test: {other:?}").into()),
         }
 
         let trace = EmbodiedCli::try_parse_from([
@@ -334,8 +420,10 @@ mod client_ui_tests {
 
         let probe = ui::render_cerebellum_test(
             &CerebellumTestReport {
-                cerebellum_id: "c1".to_owned(),
-                protocol: CerebellumProtocol::DjevEvaluate,
+                cerebellum_id: Some("c1".to_owned()),
+                protocol: CerebellumProtocol::TypeSafeSystemOne,
+                resolved_endpoint: "https://api.typesafe.ai/v1/systemone".to_owned(),
+                resolved_model: Some("jev-latest".to_owned()),
                 ok: true,
                 latency_ms: 42,
                 message: "ok".to_owned(),
@@ -344,6 +432,77 @@ mod client_ui_tests {
         );
         assert!(probe.contains("PASS"));
         assert!(probe.contains("42ms"));
+        assert!(probe.contains("jev-latest"));
+
+        let draft_probe = ui::render_cerebellum_test(
+            &CerebellumTestReport {
+                cerebellum_id: None,
+                protocol: CerebellumProtocol::OpenRouterDecisions,
+                resolved_endpoint: "https://openrouter.ai/api/alpha/decisions".to_owned(),
+                resolved_model: Some("liquid/d1.3-ultra".to_owned()),
+                ok: true,
+                latency_ms: 55,
+                message: "ok".to_owned(),
+            },
+            ColorMode::Plain,
+        );
+        assert!(draft_probe.contains("<draft>"));
+        assert!(draft_probe.contains("liquid/d1.3-ultra"));
+
+        let catalog_out = ui::render_cerebellum_catalog(
+            &CerebellumCatalogResponse {
+                protocols: vec![CerebellumCatalogProtocol {
+                    protocol: CerebellumProtocol::OpenRouterDecisions,
+                    display_name: "OpenRouter Decisions".to_owned(),
+                    category: CerebellumProtocolCategory::Decision,
+                    description: "Multi-model gateway".to_owned(),
+                    default_endpoint: Some("https://openrouter.ai/api/alpha/decisions".to_owned()),
+                    default_model: None,
+                    default_auth_header: None,
+                    default_env_vars: vec!["OPENROUTER_API_KEY".to_owned()],
+                    default_action_modes: vec![ActionMode::DiscreteChoice],
+                    requires_endpoint: false,
+                    requires_model: true,
+                    supports_vision_by_default: true,
+                    supports_live_model_discovery: true,
+                    recommended_models: vec![CerebellumCatalogPresetModel {
+                        id: "liquid/d1.3-ultra".to_owned(),
+                        name: "Liquid D1.3 Ultra".to_owned(),
+                        supports_vision: true,
+                        context_length: Some(128_000),
+                        prompt_price_per_million_usd: Some(0.042),
+                        summary: "Fast multimodal decision model".to_owned(),
+                    }],
+                }],
+            },
+            ColorMode::Plain,
+        );
+        assert!(catalog_out.contains("openrouter_decisions"));
+        assert!(catalog_out.contains("liquid/d1.3-ultra"));
+
+        let models_out = ui::render_discovered_models(
+            &CerebellumDiscoverModelsResponse {
+                protocol: CerebellumProtocol::OpenRouterDecisions,
+                source_url: "https://openrouter.ai/api/v1/models?output_modalities=decisions"
+                    .to_owned(),
+                cached: false,
+                fetched_at_ms: 1_796_738_000_000,
+                models: vec![DiscoveredCerebellumModel {
+                    id: "liquid/d1.3-ultra".to_owned(),
+                    name: "Liquid D1.3 Ultra".to_owned(),
+                    context_length: 128_000,
+                    input_modalities: vec!["text".to_owned(), "image".to_owned()],
+                    supports_vision: true,
+                    prompt_price_per_million_usd: 0.042,
+                    is_free: false,
+                    created_at_secs: Some(1_796_700_000),
+                }],
+            },
+            ColorMode::Plain,
+        );
+        assert!(models_out.contains("liquid/d1.3-ultra"));
+        assert!(models_out.contains("128k"));
+        assert!(models_out.contains("$0.042/M"));
 
         assert!(
             ui::render_body_list(&BodyListResponse { bodies: Vec::new() }, ColorMode::Plain)

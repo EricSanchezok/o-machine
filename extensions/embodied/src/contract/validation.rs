@@ -17,13 +17,6 @@ use super::{
     MAX_TOOL_BLOB_INPUT_BYTES, Result,
 };
 
-/// Canonical `extra.dialect` values supported by `CerebellumProtocol::DjevEvaluate`.
-pub const DJEV_DIALECT_TYPESAFE_SYSTEMONE: &str = "typesafe_systemone";
-/// Canonical `extra.dialect` value for `OpenRouter` Decisions (`/api/alpha/decisions`).
-pub const DJEV_DIALECT_OPENROUTER_DECISIONS: &str = "openrouter_decisions";
-/// Canonical `extra.dialect` value for self-hosted `DJev-serve` / `NanoJev` (`/api/evaluate`).
-pub const DJEV_DIALECT_LOCAL_EVALUATE: &str = "local_evaluate";
-
 /// Validates a Body or Cerebellum identifier: `1..=64` ASCII `[a-zA-Z0-9._-]`, no leading/trailing
 /// dots, and never `"none"`.
 pub fn validate_identifier(raw: &str, kind: &str) -> Result<()> {
@@ -81,21 +74,29 @@ pub fn body_dynamic_group_name(body_id: &str) -> String {
     }
 }
 
-/// Validates a remote Cerebellum's default supported action modes when caller omitted them.
+/// Returns the canonical default supported action modes for `protocol` when omitted by caller.
 #[must_use]
 pub fn default_modes_for_protocol(protocol: CerebellumProtocol) -> Vec<ActionMode> {
-    match protocol {
-        CerebellumProtocol::DjevEvaluate => vec![ActionMode::DiscreteChoice],
-        CerebellumProtocol::OpenAiChat => {
-            vec![ActionMode::StructuredCommand, ActionMode::DiscreteChoice]
-        }
-        CerebellumProtocol::ActionChunk => vec![ActionMode::ActionChunk],
-        CerebellumProtocol::HttpCustom => vec![
-            ActionMode::DiscreteChoice,
-            ActionMode::StructuredCommand,
-            ActionMode::ActionChunk,
-        ],
+    protocol.default_action_modes()
+}
+
+/// Resolves an optional user-supplied `endpoint` against `protocol.default_endpoint()`.
+pub fn resolve_cerebellum_endpoint(
+    protocol: CerebellumProtocol,
+    endpoint: Option<&str>,
+) -> Result<String> {
+    if let Some(trimmed) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(trimmed.to_owned());
     }
+    protocol
+        .default_endpoint()
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            EmbodiedError::InvalidArgument(format!(
+                "protocol '{}' requires an explicit HTTP(S) 'endpoint'",
+                protocol.as_str()
+            ))
+        })
 }
 
 /// Returns `true` when `actual_mime` matches at least one entry in `allowed_mimes`, ignoring any
@@ -128,35 +129,35 @@ pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
             spec.id
         )));
     }
-    if spec.protocol == CerebellumProtocol::OpenAiChat
-        && spec.model.as_deref().map_or("", str::trim).is_empty()
-    {
+    if spec.protocol.requires_model() && spec.model.as_deref().map_or("", str::trim).is_empty() {
         return Err(EmbodiedError::InvalidArgument(format!(
-            "cerebellum '{}' with protocol open_ai_chat requires non-empty 'model'",
-            spec.id
+            "cerebellum '{}' with protocol '{}' requires non-empty 'model'",
+            spec.id,
+            spec.protocol.as_str()
         )));
     }
-    if spec.protocol == CerebellumProtocol::DjevEvaluate
-        && let Some(raw_dialect) = spec.extra.get("dialect")
+    if spec.protocol.is_decision()
+        && spec
+            .supported_action_modes
+            .iter()
+            .any(|m| *m != ActionMode::DiscreteChoice)
     {
-        let Some(dialect_str) = raw_dialect.as_str() else {
-            return Err(EmbodiedError::InvalidArgument(format!(
-                "cerebellum '{}' extra.dialect must be a string ('{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
-                spec.id
-            )));
-        };
-        let normalized = dialect_str.trim().to_ascii_lowercase();
-        if !matches!(
-            normalized.as_str(),
-            DJEV_DIALECT_TYPESAFE_SYSTEMONE
-                | DJEV_DIALECT_OPENROUTER_DECISIONS
-                | DJEV_DIALECT_LOCAL_EVALUATE
-        ) {
-            return Err(EmbodiedError::InvalidArgument(format!(
-                "cerebellum '{}' has invalid extra.dialect '{dialect_str}' (expected '{DJEV_DIALECT_TYPESAFE_SYSTEMONE}', '{DJEV_DIALECT_OPENROUTER_DECISIONS}', or '{DJEV_DIALECT_LOCAL_EVALUATE}')",
-                spec.id
-            )));
-        }
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "cerebellum '{}' with decision protocol '{}' supports only 'discrete_choice' action mode",
+            spec.id,
+            spec.protocol.as_str()
+        )));
+    }
+    if spec.protocol == CerebellumProtocol::ActionChunk
+        && spec
+            .supported_action_modes
+            .iter()
+            .any(|m| *m != ActionMode::ActionChunk)
+    {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "cerebellum '{}' with protocol 'action_chunk' supports only 'action_chunk' action mode",
+            spec.id
+        )));
     }
     if let Some(timeout_ms) = spec.timeout_ms
         && !(50..=60_000).contains(&timeout_ms)

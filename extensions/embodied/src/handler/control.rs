@@ -11,20 +11,23 @@ use proto::Value;
 use proto::actor::Actor;
 use sdk::ExtensionCallContext;
 
+use crate::cerebellum::builtin_cerebellum_catalog;
 use crate::contract::{
     BodyBindCerebellumRequest, BodyIdRequest, BodyListRequest, BodyListResponse, BodyPatchRequest,
     BodySafetyLockRequest, BodySenseRpcRequest, BodyTokenCreateResponse, BodyUpsertRequest,
     CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK,
     CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE,
-    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET,
+    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT,
+    CONTROL_CEREBELLUM_CATALOG, CONTROL_CEREBELLUM_DISCOVER_MODELS, CONTROL_CEREBELLUM_GET,
     CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE,
     CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH,
     CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST,
-    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, CerebellumIdRequest,
-    CerebellumListRequest, CerebellumPatchRequest, CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP,
-    EMBODIED_CONTROL_NAMESPACE, EmbodiedError, EmbodiedStatusReport, RemoveResponse, Result,
-    SessionDetachRequest, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
-    SessionListRequest, SessionListResponse, SessionTraceRequest,
+    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, CerebellumDiscoverModelsRequest,
+    CerebellumIdRequest, CerebellumListRequest, CerebellumPatchRequest, CerebellumTestRequest,
+    CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, EMBODIED_CONTROL_NAMESPACE, EmbodiedError,
+    EmbodiedStatusReport, RemoveResponse, Result, SessionDetachRequest,
+    SessionEmergencyStopRequest, SessionEmergencyStopResponse, SessionListRequest,
+    SessionListResponse, SessionTraceRequest,
 };
 use crate::handler::{EmbodiedManager, decode_args, encode_value};
 use crate::host_port::EmbodiedHostPort as _;
@@ -44,6 +47,8 @@ fn control_access_tier(action: &str) -> ControlAccessTier {
     match action {
         CONTROL_STATUS
         | CONTROL_TEST_CONFIG
+        | CONTROL_CEREBELLUM_CATALOG
+        | CONTROL_CEREBELLUM_DISCOVER_MODELS
         | CONTROL_CEREBELLUM_LIST
         | CONTROL_CEREBELLUM_GET
         | CONTROL_BODY_LIST
@@ -134,6 +139,17 @@ impl EmbodiedManager {
                 encode_value(report)
             }
             CONTROL_TEST_CONFIG => encode_value(self.build_doctor_report().await),
+            CONTROL_CEREBELLUM_CATALOG => encode_value(builtin_cerebellum_catalog()),
+            CONTROL_CEREBELLUM_DISCOVER_MODELS => {
+                let req: CerebellumDiscoverModelsRequest = decode_args(payload)?;
+                if req.endpoint.is_some() && !matches!(ctx.actor(), Some(Actor::Control { .. })) {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "custom endpoint override on '{ns_label}.{CONTROL_CEREBELLUM_DISCOVER_MODELS}' requires operator Control actor"
+                    )));
+                }
+                let resp = self.cerebellums.discover_models(&req, ctx.cancel()).await?;
+                encode_value(resp)
+            }
             CONTROL_CEREBELLUM_LIST => {
                 let req: CerebellumListRequest = decode_args(payload)?;
                 encode_value(self.cerebellums.list(&req))
@@ -144,22 +160,36 @@ impl EmbodiedManager {
             }
             CONTROL_CEREBELLUM_UPSERT => {
                 let req: CerebellumUpsertRequest = decode_args(payload)?;
-                encode_value(self.cerebellums.upsert(req).await?)
+                let affects_defaults = req.set_default_for_mode.is_some();
+                let summary = self.cerebellums.upsert(req).await?;
+                if affects_defaults {
+                    self.sessions.on_all_cerebellum_bindings_changed().await;
+                }
+                encode_value(summary)
             }
             CONTROL_CEREBELLUM_PATCH => {
                 let req: CerebellumPatchRequest = decode_args(payload)?;
-                encode_value(self.cerebellums.patch(req).await?)
+                let affects_bindings =
+                    req.set_default_for_mode.is_some() || req.clear_default_for_mode.is_some();
+                let summary = self.cerebellums.patch(req).await?;
+                if affects_bindings {
+                    self.sessions.on_all_cerebellum_bindings_changed().await;
+                }
+                encode_value(summary)
             }
             CONTROL_CEREBELLUM_REMOVE => {
                 let req: CerebellumIdRequest = decode_args(payload)?;
                 let removed = self.cerebellums.remove(&req.id).await?;
+                if removed {
+                    self.sessions.on_all_cerebellum_bindings_changed().await;
+                }
                 encode_value(RemoveResponse {
                     id: req.id,
                     removed,
                 })
             }
             CONTROL_CEREBELLUM_TEST => {
-                let req: CerebellumIdRequest = decode_args(payload)?;
+                let req: CerebellumTestRequest = decode_args(payload)?;
                 let default_timeout = self
                     .runtime_config
                     .read()
@@ -167,7 +197,7 @@ impl EmbodiedManager {
                     .default_cerebellum_timeout_ms;
                 let report = self
                     .cerebellums
-                    .test_endpoint(&req.id, default_timeout)
+                    .test_request(req, default_timeout, ctx.cancel())
                     .await?;
                 encode_value(report)
             }
@@ -201,11 +231,13 @@ impl EmbodiedManager {
             CONTROL_BODY_UPSERT => {
                 let req: BodyUpsertRequest = decode_args(payload)?;
                 let spec = self.bodies.upsert(req).await?;
+                self.sessions.on_cerebellum_binding_changed(&spec.id).await;
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_PATCH => {
                 let req: BodyPatchRequest = decode_args(payload)?;
                 let spec = self.bodies.patch(req).await?;
+                self.sessions.on_cerebellum_binding_changed(&spec.id).await;
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_REMOVE => {
@@ -227,6 +259,7 @@ impl EmbodiedManager {
                     .bodies
                     .bind_cerebellum(&req.body_id, req.cerebellum_id)
                     .await?;
+                self.sessions.on_cerebellum_binding_changed(&spec.id).await;
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_TOKEN_CREATE => {

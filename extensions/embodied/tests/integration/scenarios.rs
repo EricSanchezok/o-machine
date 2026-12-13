@@ -106,14 +106,14 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
     let cereb_cfg = MockCerebellumConfig::default();
     let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
 
-    // Register DJev cerebellum + body + mint Bearer token.
+    // Register local DecisionEvaluate cerebellum + body + mint Bearer token.
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "djev_fast".to_owned(),
             display_name: Some("Mock DJev".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: mock_cereb.base_url.clone(),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(mock_cereb.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -1047,14 +1047,14 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
 }
 
 /// Scenario 6:
-/// - Multi-Cerebellum routing across `OpenAI`, `ActionChunk` (stateful `/reset` + `stop_probability`),
-///   and `CustomHttp` drivers
+/// - Multi-Cerebellum routing across `OpenAiChat`, `ActionChunk` (stateful `/reset` + `stop_probability`),
+///   and `HttpCustom` drivers
 /// - Incompatible `action_space_id` rejection at bind time
 /// - Circuit-breaker automatic failover to `fallback_id`
-/// - `cerebellum_override = "none"` Brain-only mode
+/// - Operator live hot-rebind (`body.bind_cerebellum` -> `vla_arm` -> Brain-only `None` + `/reset`)
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> TestResult {
+async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_live_hot_rebind() -> TestResult {
     let tmp = tempdir()?;
     let cfg = EmbodiedRuntimeConfig {
         circuit_breaker_threshold: 2,
@@ -1083,7 +1083,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "openai_fb".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::OpenAiChat,
-            endpoint: format!("{}/v1/chat/completions", fallback_srv.base_url),
+            endpoint: Some(format!("{}/v1/chat/completions", fallback_srv.base_url)),
             model: Some("mock-fast-llm".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice, ActionMode::StructuredCommand],
             supports_vision: false,
@@ -1107,7 +1107,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "custom_primary".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::HttpCustom,
-            endpoint: format!("{}/custom", primary_srv.base_url),
+            endpoint: Some(format!("{}/custom", primary_srv.base_url)),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -1132,7 +1132,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "vla_arm".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: vla_srv.base_url.clone(),
+            endpoint: Some(vla_srv.base_url.clone()),
             model: Some("smolvla-mock".to_owned()),
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
@@ -1156,7 +1156,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "vla_wrong_space".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: vla_srv.base_url.clone(),
+            endpoint: Some(vla_srv.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
@@ -1335,23 +1335,17 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         "recovered custom_primary must resume executing opt_a after passing cerebellum.test"
     );
 
-    // Switch per-directive to stateful `vla_arm` (`ActionChunk`), verify chunk execution + `/reset` on detach!
-    harness.oracle.push_turn(vec![CapabilityCall::new(
-        "c3",
-        cap_dir.clone(),
-        json!({ "intent": "Reach target", "cerebellum_override": "vla_arm" }),
-    )]);
+    // Operator live hot-rebind to stateful `vla_arm` (`ActionChunk`) while Bot stays attached!
     harness
         .admin
-        .bots()
-        .talk(&proto::control::BotTalkRequest {
-            bot_id: bot.id.clone(),
-            parts: vec![Part::text("Switch to vla_arm.")],
-            priority: proto::event::Priority::Normal,
-            idempotency_key: None,
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "hybrid_bot".to_owned(),
+            cerebellum_id: Some("vla_arm".to_owned()),
         })
         .await?;
-    let _ = harness.wait_bot_call_idle(&bot.id, "c3").await?;
+    let snap_vla = harness.admin.embodied_session_inspect("hybrid_bot").await?;
+    assert_eq!(snap_vla.active_cerebellum_id.as_deref(), Some("vla_arm"));
+    assert_eq!(snap_vla.state, SessionState::CerebellumActive);
 
     body.send_perception(simple_perception(4, "vla tick", None))
         .await?;
@@ -1364,32 +1358,24 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
                 .any(|e| matches!(&e.payload, BodyExecutePayload::ActionChunk { steps, .. } if steps.len() == 2))
         })
         .await,
-        "vla_arm must dispatch ActionChunk payload"
+        "vla_arm must dispatch ActionChunk payload after operator live hot-rebind"
     );
 
-    // Switch to `cerebellum_override = "none"` (Brain-only) -> triggers stateful `/reset` on `vla_arm`!
-    harness.oracle.push_turn(vec![CapabilityCall::new(
-        "c4",
-        cap_dir,
-        json!({ "intent": "Manual Brain-only inspection", "cerebellum_override": "none" }),
-    )]);
+    // Operator live hot-rebind to Brain-only (`None`) -> triggers stateful `/reset` on `vla_arm`
+    // and pauses the session (`CerebellumActive -> ReadyIdle`) without dropping the Bot lease!
     harness
         .admin
-        .bots()
-        .talk(&proto::control::BotTalkRequest {
-            bot_id: bot.id.clone(),
-            parts: vec![Part::text("Switch to Brain-only.")],
-            priority: proto::event::Priority::Normal,
-            idempotency_key: None,
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "hybrid_bot".to_owned(),
+            cerebellum_id: None,
         })
         .await?;
-    let _ = harness.wait_bot_call_idle(&bot.id, "c4").await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
             !vla_cfg.reset_calls.lock().await.is_empty()
         })
         .await,
-        "switching away from stateful VLA must call POST /reset"
+        "switching away from stateful VLA via live hot-rebind must call POST /reset"
     );
     let snap_none = harness.admin.embodied_session_inspect("hybrid_bot").await?;
     assert_eq!(snap_none.state, SessionState::ReadyIdle);
@@ -1399,6 +1385,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
     harness
         .oracle
         .push_turn(vec![CapabilityCall::new("c5", cap_detach, json!({}))]);
+    let _ = &cap_dir;
     harness
         .admin
         .bots()
@@ -1868,8 +1855,8 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "djev_tool_resume".to_owned(),
             display_name: None,
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: djev_server.base_url.clone(),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(djev_server.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -1893,7 +1880,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
             id: "vla_rtc".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: chunk_server.base_url.clone(),
+            endpoint: Some(chunk_server.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
@@ -2225,7 +2212,7 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
             id: "vla_lockstep".to_owned(),
             display_name: Some("Lockstep VLA".to_owned()),
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: chunk_server.base_url.clone(),
+            endpoint: Some(chunk_server.base_url.clone()),
             model: Some("smolvla-test".to_owned()),
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
@@ -3319,7 +3306,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         embodied_svc.interface,
         Some(expected_embodied_iface.clone())
     );
-    assert_eq!(embodied_svc.actions.len(), 24);
+    assert_eq!(embodied_svc.actions.len(), 26);
     for act in &embodied_svc.actions {
         assert!(
             act.input_schema.is_some(),
@@ -3400,7 +3387,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             id: "oai_s1".to_owned(),
             display_name: Some("Initial OAI".to_owned()),
             protocol: CerebellumProtocol::OpenAiChat,
-            endpoint: format!("{}/v1/chat/completions", cereb_server.base_url),
+            endpoint: Some(format!("{}/v1/chat/completions", cereb_server.base_url)),
             model: Some("fast-vlm".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -3955,20 +3942,15 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
     let cereb_cfg = MockCerebellumConfig::default();
     let cereb_server = MockCerebellumServer::start(cereb_cfg.clone()).await?;
 
-    // 1. Register TypeSafe SystemOne dialect using `/v1` base prefix + explicit `extra.dialect`
+    // 1. Register first-class TypeSafe SystemOne using `/v1` base prefix
     //    (verifies no `/v1/v1/systemone` double-path regression) and verify live `cerebellum.test`.
-    let mut ts_extra = Map::new();
-    ts_extra.insert(
-        "dialect".to_owned(),
-        serde_json::Value::String("typesafe_systemone".to_owned()),
-    );
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "typesafe_jev".to_owned(),
             display_name: Some("TypeSafe Jev".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: format!("{}/v1", cereb_server.base_url),
+            protocol: CerebellumProtocol::TypeSafeSystemOne,
+            endpoint: Some(format!("{}/v1", cereb_server.base_url)),
             model: Some("jev-latest".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -3981,7 +3963,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             api_key: Some("apikey_mock_typesafe".to_owned()),
             clear_api_key: false,
             auth_header_name: None,
-            extra: ts_extra,
+            extra: Map::new(),
             set_default_for_mode: None,
         })
         .await?;
@@ -3992,20 +3974,15 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         .await?;
     assert!(probe.ok, "TypeSafe SystemOne probe failed: {probe:?}");
 
-    // Also verify OpenRouter Decisions dialect using `/api/alpha` base prefix + explicit `extra.dialect`
+    // Also verify first-class OpenRouter Decisions using `/api/alpha` base prefix
     // (verifies no `/api/alpha/api/alpha/decisions` double-path regression and `choices` parsing).
-    let mut or_extra = Map::new();
-    or_extra.insert(
-        "dialect".to_owned(),
-        serde_json::Value::String("openrouter_decisions".to_owned()),
-    );
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "openrouter_jev".to_owned(),
             display_name: Some("OpenRouter Decisions".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: format!("{}/api/alpha", cereb_server.base_url),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha", cereb_server.base_url)),
             model: Some("~typesafe/jev-latest".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -4018,7 +3995,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             api_key: None,
             clear_api_key: false,
             auth_header_name: None,
-            extra: or_extra,
+            extra: Map::new(),
             set_default_for_mode: None,
         })
         .await?;
@@ -4679,8 +4656,8 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "djev_s15".to_owned(),
             display_name: Some("S15 DJev".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: mock_cereb.base_url.clone(),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(mock_cereb.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -5112,8 +5089,8 @@ async fn scenario_16_temporal_cue_merge_trajectory_memory_and_axis_hysteresis() 
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "s16_djev".to_owned(),
             display_name: Some("S16 DJev".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: mock_cereb.base_url.clone(),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(mock_cereb.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
@@ -5333,6 +5310,688 @@ async fn scenario_16_temporal_cue_merge_trajectory_memory_and_axis_hysteresis() 
             axis_choices.get("gaze").map(String::as_str),
             Some("sight_a"),
             "high-margin axis switch must break min_hold_ms immediately"
+        );
+    }
+
+    body.disconnect().await;
+    mock_cereb.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 17:
+/// - `<ns>.cerebellum.catalog` returns all 8 first-class protocols, canonical defaults, and curated models.
+/// - `<ns>.cerebellum.discover_models` supports live `OpenRouter` discovery, 5-min TTL caching,
+///   `vision_only` / `free_only` / `query` / `refresh` filtering, and rejects custom `endpoint`
+///   from non-Control actors fail-closed.
+/// - `<ns>.cerebellum.test` probes unsaved drafts (ephemeral `api_key` AND `reuse_secret_from_id`)
+///   without persisting anything to the registry or vault.
+/// - `<ns>.cerebellum.patch` supports switching `protocol` and `clear_default_for_mode`.
+/// - Live multimodal ticks across `openrouter_decisions`, `typesafe_systemone`, `gemini_decisions`
+///   (both wrapped `answers` and flat top-level responses), and `open_ai_decisions` verify every
+///   wire format, multimodal payload, auth header (`x-goog-api-key`, `TypeSafe-Danger-Zone-Images`,
+///   `Authorization`), and `extra` pass-through.
+/// - Bot surface (`list_bodies` / `attach` / `set_directive`) exposes `autonomous_control: bool`,
+///   omits `active_cerebellum_id`, and rejects removed `cerebellum_id` / `cerebellum_override`.
+async fn send_visual_tick(body: &MockWsBody, seq: u64, frame_id: &str) -> TestResult {
+    let fid = frame_id.to_owned();
+    let hdr = MediaFrameHeader {
+        stream_id: "primary_rgb".to_owned(),
+        frame_id: fid.clone(),
+        sequence: seq,
+        mime: "image/jpeg".to_owned(),
+        width: Some(64),
+        height: Some(64),
+        timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 100,
+    };
+    body.send_media_frame(&hdr, TINY_JPEG).await?;
+    let mut perc = simple_perception(seq, &format!("visual tick {seq}"), None);
+    perc.frames.push(om_ext_embodied::MediaFrameRef {
+        stream_id: "primary_rgb".to_owned(),
+        frame_id: fid,
+        mime: "image/jpeg".to_owned(),
+        width: Some(64),
+        height: Some(64),
+        data_base64: None,
+    });
+    body.send_perception(perc).await
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_17_first_class_decision_protocols_catalog_discovery_draft_probe_and_bot_surface()
+-> TestResult {
+    use om_ext_embodied::{
+        CerebellumDiscoverModelsRequest, CerebellumDraftSpec, CerebellumPatchRequest,
+    };
+    use sdk::{ClientConfig, OMachineClient};
+
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    let cereb_cfg = MockCerebellumConfig::default();
+    let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+
+    // 1. `<ns>.cerebellum.catalog` returns all 8 protocols with accurate defaults & curated models.
+    let catalog = harness.admin.embodied_cerebellum_catalog().await?;
+    assert_eq!(catalog.protocols.len(), 8);
+    let or_desc = catalog
+        .protocols
+        .iter()
+        .find(|p| p.protocol == CerebellumProtocol::OpenRouterDecisions)
+        .ok_or("missing openrouter_decisions in catalog")?;
+    assert!(or_desc.requires_model);
+    assert!(or_desc.supports_live_model_discovery);
+    assert!(or_desc.supports_vision_by_default);
+    assert!(!or_desc.recommended_models.is_empty());
+    let gem_desc = catalog
+        .protocols
+        .iter()
+        .find(|p| p.protocol == CerebellumProtocol::GeminiDecisions)
+        .ok_or("missing gemini_decisions in catalog")?;
+    assert_eq!(
+        gem_desc.default_auth_header.as_deref(),
+        Some("x-goog-api-key")
+    );
+    assert_eq!(gem_desc.default_model.as_deref(), Some("gemini-decision-1"));
+
+    // 2. `<ns>.cerebellum.discover_models`: live fetch -> TTL cache hit -> filters -> refresh + SSRF guard.
+    let disc_live = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: false,
+            free_only: false,
+            refresh: false,
+        })
+        .await?;
+    assert!(!disc_live.cached);
+    assert_eq!(disc_live.models.len(), 3);
+    assert_eq!(cereb_cfg.models_fetch_count.load(Ordering::Relaxed), 1);
+
+    let disc_vision = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: true,
+            free_only: false,
+            refresh: false,
+        })
+        .await?;
+    assert!(disc_vision.cached);
+    assert_eq!(disc_vision.models.len(), 2);
+    assert_eq!(cereb_cfg.models_fetch_count.load(Ordering::Relaxed), 1);
+
+    let disc_free = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: false,
+            free_only: true,
+            refresh: false,
+        })
+        .await?;
+    assert!(disc_free.cached);
+    assert_eq!(disc_free.models.len(), 1);
+    assert_eq!(disc_free.models[0].id, "openrouter/free-text-decision");
+
+    let disc_query = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: Some("liquid".to_owned()),
+            vision_only: false,
+            free_only: false,
+            refresh: false,
+        })
+        .await?;
+    assert_eq!(disc_query.models.len(), 1);
+    assert_eq!(disc_query.models[0].id, "liquid/d1.3-ultra");
+
+    let disc_refresh = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: false,
+            free_only: false,
+            refresh: true,
+        })
+        .await?;
+    assert!(!disc_refresh.cached);
+    assert_eq!(cereb_cfg.models_fetch_count.load(Ordering::Relaxed), 2);
+
+    // Non-Control actor passing a custom endpoint must be rejected fail-closed (SSRF boundary).
+    let ext_as_caller =
+        OMachineClient::new(ClientConfig::new(&harness.endpoint, &harness.ext_token))?;
+    assert!(
+        ext_as_caller
+            .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+                protocol: CerebellumProtocol::OpenRouterDecisions,
+                endpoint: Some(mock_cereb.base_url.clone()),
+                query: None,
+                vision_only: false,
+                free_only: false,
+                refresh: false,
+            })
+            .await
+            .is_err(),
+        "non-Control caller must not override discover_models upstream endpoint"
+    );
+
+    // 3. Draft probe with ephemeral `api_key` leaves zero persisted records.
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    let draft_or = harness
+        .admin
+        .embodied_cerebellum_test_draft(&CerebellumDraftSpec {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", mock_cereb.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: Vec::new(),
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            api_key: Some("sk-or-ephemeral-probe".to_owned()),
+            reuse_secret_from_id: None,
+            auth_header_name: None,
+            extra: Map::new(),
+        })
+        .await?;
+    assert!(draft_or.ok, "draft OpenRouter probe failed: {draft_or:?}");
+    assert_eq!(draft_or.cerebellum_id, None);
+    assert_eq!(
+        draft_or.resolved_model.as_deref(),
+        Some("liquid/d1.3-ultra")
+    );
+    assert_eq!(
+        cereb_cfg
+            .step_headers
+            .lock()
+            .await
+            .last()
+            .and_then(|h| h.get("authorization"))
+            .map(String::as_str),
+        Some("Bearer sk-or-ephemeral-probe")
+    );
+    let list_after_draft = harness
+        .admin
+        .embodied_cerebellum_list(&om_ext_embodied::CerebellumListRequest::default())
+        .await?;
+    assert!(
+        list_after_draft.cerebellums.is_empty(),
+        "draft probe must not persist cerebellum records"
+    );
+
+    // 4. Register all 4 cloud decision protocols + test `reuse_secret_from_id` + `patch(protocol, clear_default_for_mode)`.
+    let mut or_extra = Map::new();
+    or_extra.insert("provider".to_owned(), json!({ "sort": "latency" }));
+    // Reserved key `model` in extra must NEVER clobber the explicit spec.model!
+    or_extra.insert("model".to_owned(), json!("evil/override"));
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_openrouter".to_owned(),
+            display_name: Some("OpenRouter Liquid".to_owned()),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", mock_cereb.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("sk-or-saved".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: or_extra,
+            set_default_for_mode: Some(ActionMode::DiscreteChoice),
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_typesafe".to_owned(),
+            display_name: Some("TypeSafe SystemOne".to_owned()),
+            protocol: CerebellumProtocol::TypeSafeSystemOne,
+            endpoint: Some(format!("{}/v1/systemone", mock_cereb.base_url)),
+            model: None, // defaults to jev-latest
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("ts-key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_gemini".to_owned(),
+            display_name: Some("Gemini Decisions".to_owned()),
+            protocol: CerebellumProtocol::GeminiDecisions,
+            endpoint: Some(format!("{}/v1beta/decisions", mock_cereb.base_url)),
+            model: None, // defaults to gemini-decision-1
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("gem-vault-secret".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    // Draft probe reusing Gemini vault secret without transmitting plaintext api_key!
+    cereb_cfg.step_headers.lock().await.clear();
+    let draft_gem = harness
+        .admin
+        .embodied_cerebellum_test_draft(&CerebellumDraftSpec {
+            protocol: CerebellumProtocol::GeminiDecisions,
+            endpoint: Some(format!("{}/v1beta/decisions", mock_cereb.base_url)),
+            model: None,
+            supported_action_modes: Vec::new(),
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            api_key: None,
+            reuse_secret_from_id: Some("c_gemini".to_owned()),
+            auth_header_name: None,
+            extra: Map::new(),
+        })
+        .await?;
+    assert!(
+        draft_gem.ok,
+        "draft Gemini reuse_secret probe failed: {draft_gem:?}"
+    );
+    assert_eq!(
+        draft_gem.resolved_model.as_deref(),
+        Some("gemini-decision-1")
+    );
+    assert_eq!(
+        cereb_cfg
+            .step_headers
+            .lock()
+            .await
+            .last()
+            .and_then(|h| h.get("x-goog-api-key"))
+            .map(String::as_str),
+        Some("gem-vault-secret")
+    );
+
+    // Register OpenAI Decisions via `patch` switching a placeholder from `decision_evaluate` -> `open_ai_decisions`
+    // AND verify `clear_default_for_mode` clears `c_openrouter` as global default.
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_openai".to_owned(),
+            display_name: Some("OpenAI Decisions".to_owned()),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(format!("{}/api/evaluate", mock_cereb.base_url)),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("oai-dec-key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+    let patched_oai = harness
+        .admin
+        .embodied_cerebellum_patch(&CerebellumPatchRequest {
+            id: "c_openai".to_owned(),
+            protocol: Some(CerebellumProtocol::OpenAiDecisions),
+            endpoint: Some(format!("{}/v1/decisions", mock_cereb.base_url)),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(
+        patched_oai.spec.protocol,
+        CerebellumProtocol::OpenAiDecisions
+    );
+
+    let cleared_default = harness
+        .admin
+        .embodied_cerebellum_patch(&CerebellumPatchRequest {
+            id: "c_openrouter".to_owned(),
+            clear_default_for_mode: Some(ActionMode::DiscreteChoice),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(cleared_default.spec.id, "c_openrouter");
+    let listed = harness
+        .admin
+        .embodied_cerebellum_list(&om_ext_embodied::CerebellumListRequest::default())
+        .await?;
+    assert!(
+        !listed
+            .mode_defaults
+            .contains_key(&ActionMode::DiscreteChoice)
+    );
+
+    // 5. Connect Body, attach Bot, verify zero-cognitive-load Bot receipts & rejected legacy args.
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "proto_body".to_owned(),
+            display_name: Some("Protocol Test Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("c_openrouter".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("proto_body")
+        .await?;
+    let body = MockWsBody::connect(
+        harness.ws_addr,
+        &tok.bearer_token,
+        make_handshake(
+            "proto_body",
+            false,
+            vec![ActionMode::DiscreteChoice],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("proto_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_list = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_LIST_BODIES,
+    );
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("s17_list", cap_list, json!({})),
+        CapabilityCall::new(
+            "s17_bad_attach",
+            cap_attach.clone(),
+            json!({ "body_id": "proto_body", "cerebellum_id": "c_gemini" }),
+        ),
+        CapabilityCall::new("s17_attach", cap_attach, json!({ "body_id": "proto_body" })),
+        CapabilityCall::new(
+            "s17_bad_dir",
+            cap_dir.clone(),
+            json!({ "intent": "Move", "cerebellum_override": "c_gemini" }),
+        ),
+        CapabilityCall::new("s17_dir", cap_dir, json!({ "intent": "Explore visually" })),
+    ]);
+
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("proto-bot", "Verify multimodal decision protocols")
+                .with_parts(vec![Part::text("List, attach, and start exploring.")]),
+        )
+        .await?;
+    let bot_events = harness.wait_bot_call_idle(&bot.id, "s17_dir").await?;
+
+    let mut saw_list_ok = false;
+    let mut saw_attach_ok = false;
+    let mut saw_bad_attach_err = false;
+    let mut saw_bad_dir_err = false;
+    for ev in &bot_events {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+            ..
+        } = &ev.kind
+        {
+            let text: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            match call_id.as_str() {
+                "s17_list" => {
+                    assert!(!is_error, "list_bodies failed: {text}");
+                    assert!(
+                        text.contains("\"autonomous_control\":true")
+                            || text.contains("\"autonomous_control\": true")
+                    );
+                    assert!(!text.contains("active_cerebellum_id"));
+                    assert!(!text.contains("c_openrouter"));
+                    saw_list_ok = true;
+                }
+                "s17_attach" => {
+                    assert!(!is_error, "attach failed: {text}");
+                    assert!(
+                        text.contains("\"autonomous_control\":true")
+                            || text.contains("\"autonomous_control\": true")
+                    );
+                    assert!(!text.contains("active_cerebellum_id"));
+                    assert!(!text.contains("c_openrouter"));
+                    saw_attach_ok = true;
+                }
+                "s17_bad_attach" => saw_bad_attach_err = *is_error,
+                "s17_bad_dir" => saw_bad_dir_err = *is_error,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_list_ok && saw_attach_ok,
+        "expected clean list_bodies & attach receipts"
+    );
+    assert!(
+        saw_bad_attach_err,
+        "attach with removed cerebellum_id must error"
+    );
+    assert!(
+        saw_bad_dir_err,
+        "set_directive with removed cerebellum_override must error"
+    );
+
+    // 6. Drive live multimodal ticks across OpenRouter -> TypeSafe -> Gemini (wrapped & flat) -> OpenAI!
+    // 6a. OpenRouter Decisions multimodal tick.
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    send_visual_tick(&body, 1, "frm_or").await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing OpenRouter request")?;
+        assert_eq!(last["model"], "liquid/d1.3-ultra");
+        assert_eq!(last["provider"], json!({ "sort": "latency" }));
+        assert!(
+            last["state"].is_array(),
+            "multimodal OpenRouter state must be array: {last}"
+        );
+        assert!(
+            last["state"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|p| p["type"] == "image_url")),
+            "OpenRouter state must include image_url part"
+        );
+        assert!(
+            last.pointer("/questions/action/options").is_none(),
+            "OpenRouter question must not send redundant options alongside criteria"
+        );
+    }
+
+    // 6b. Live hot-rebind -> TypeSafe SystemOne multimodal tick.
+    harness
+        .admin
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "proto_body".to_owned(),
+            cerebellum_id: Some("c_typesafe".to_owned()),
+        })
+        .await?;
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    send_visual_tick(&body, 2, "frm_ts").await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() >= 2
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing TypeSafe request")?;
+        assert_eq!(last["model"], "jev-latest");
+        assert!(last["images"].is_array());
+        let hdrs = cereb_cfg.step_headers.lock().await;
+        assert_eq!(
+            hdrs.last()
+                .and_then(|h| h.get("typesafe-danger-zone-images"))
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    // 6c. Live hot-rebind -> Gemini Decisions (wrapped `answers` AND flat top-level response).
+    harness
+        .admin
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "proto_body".to_owned(),
+            cerebellum_id: Some("c_gemini".to_owned()),
+        })
+        .await?;
+    for (seq, fid, flat) in [
+        (3_u64, "frm_gem_wrapped", false),
+        (4_u64, "frm_gem_flat", true),
+    ] {
+        cereb_cfg
+            .gemini_flat_response
+            .store(flat, Ordering::Relaxed);
+        cereb_cfg.step_requests.lock().await.clear();
+        cereb_cfg.step_headers.lock().await.clear();
+        let before = body.executes.lock().await.len();
+        send_visual_tick(&body, seq, fid).await?;
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                body.executes.lock().await.len() > before
+            })
+            .await,
+            "Gemini tick (flat={flat}) must execute cleanly"
+        );
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing Gemini request")?;
+        assert_eq!(last["model"], "gemini-decision-1");
+        assert!(
+            last["input"].as_array().is_some_and(|arr| arr
+                .iter()
+                .any(|p| p["type"] == "image" && p["mime_type"] == "image/jpeg")),
+            "Gemini input must contain typed raw-base64 image part: {last}"
+        );
+        let hdrs = cereb_cfg.step_headers.lock().await;
+        assert_eq!(
+            hdrs.last()
+                .and_then(|h| h.get("x-goog-api-key"))
+                .map(String::as_str),
+            Some("gem-vault-secret")
+        );
+    }
+
+    // 6d. Live hot-rebind -> OpenAI Decisions multimodal tick.
+    harness
+        .admin
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "proto_body".to_owned(),
+            cerebellum_id: Some("c_openai".to_owned()),
+        })
+        .await?;
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    let before_oai = body.executes.lock().await.len();
+    send_visual_tick(&body, 5, "frm_oai").await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() > before_oai
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing OpenAI Decisions request")?;
+        assert_eq!(last["model"], "gpt-6-luna");
+        assert!(last["questions"].is_array());
+        assert!(
+            last["input"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|msg| msg["content"].as_array())
+                .is_some_and(|c| c.iter().any(|p| p["type"] == "input_image")),
+            "OpenAI Decisions multimodal input must contain input_image part: {last}"
+        );
+        let hdrs = cereb_cfg.step_headers.lock().await;
+        assert_eq!(
+            hdrs.last()
+                .and_then(|h| h.get("authorization"))
+                .map(String::as_str),
+            Some("Bearer oai-dec-key")
         );
     }
 
