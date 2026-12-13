@@ -6,15 +6,21 @@
 //! synchronization with disconnect grace preservation.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
-use proto::capability::{AgentExposure, CapabilityGroup};
+use proto::SourceId;
+use proto::capability::{AgentExposure, CapabilityGroup, encode_remote_capability_name};
 use proto::skill::{RemoteSkillSpec, SKILL_ENTRY_FILE, SkillPutFile};
+use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::body::registry::{BodyRegistry, CachedBodySkills};
 use crate::contract::{
-    BodyHandshake, BodyTransportSpec, EmbodiedError, Result, sanitize_untrusted_text,
+    BodyHandshake, BodyTransportSpec, DEFAULT_EMBODIED_GROUP, EmbodiedError, Result, TOOL_OBSERVE,
+    TOOL_SET_DIRECTIVE, sanitize_untrusted_text,
 };
+
+const MAX_DYNAMIC_INSTRUCTIONS_BYTES: usize = 1_536;
 
 impl BodyRegistry {
     /// Returns all currently cached [`RemoteSkillSpec`] trees across connected or grace-retained Bodies.
@@ -123,7 +129,55 @@ impl BodyRegistry {
     }
 }
 
+fn summarize_schema_type(prop: &Value) -> String {
+    if let Some(c) = prop.get("const") {
+        return c.to_string();
+    }
+    if let Some(arr) = prop.get("enum").and_then(Value::as_array) {
+        let vals: Vec<String> = arr
+            .iter()
+            .take(8)
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if !vals.is_empty() {
+            let suffix = if arr.len() > 8 { "|..." } else { "" };
+            return format!("{}{suffix}", vals.join("|"));
+        }
+    }
+    let kind = prop.get("type").and_then(Value::as_str).unwrap_or("value");
+    match kind {
+        "object" => {
+            if let Some(sub) = prop.get("properties").and_then(Value::as_object) {
+                let keys: Vec<&str> = sub.keys().map(String::as_str).collect();
+                if !keys.is_empty() {
+                    return format!("{{{}}}", keys.join(","));
+                }
+            }
+            "object".to_owned()
+        }
+        "array" => prop.get("items").map_or_else(
+            || "array".to_owned(),
+            |i| format!("{}[]", summarize_schema_type(i)),
+        ),
+        other => other.to_owned(),
+    }
+}
+
+fn summarize_directive_params_for_instructions(schema: &Value) -> Option<String> {
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(props.len());
+    for (key, prop) in props {
+        entries.push(format!("{key}: {}", summarize_schema_type(prop)));
+    }
+    Some(entries.join("; "))
+}
+
 pub(super) fn build_dynamic_body_group(
+    source_id: &SourceId,
     body_id: &str,
     raw_group_name: &str,
     handshake: &BodyHandshake,
@@ -142,9 +196,37 @@ pub(super) fn build_dynamic_body_group(
             handshake.domain_tools.len()
         ),
     };
-    let instructions = format!(
-        "These actions affect '{body_id}' directly. Use them only while you control the body and it is unlocked. Ongoing activity may resume after a single action."
+    let observe_tool =
+        encode_remote_capability_name(source_id, DEFAULT_EMBODIED_GROUP, TOOL_OBSERVE);
+    let directive_tool =
+        encode_remote_capability_name(source_id, DEFAULT_EMBODIED_GROUP, TOOL_SET_DIRECTIVE);
+    let mut instructions = format!(
+        "Direct actions for body '{body_id}'. Use them only while you control the body and it is unlocked. Ongoing autonomous work may resume after a single direct action."
     );
+    if !handshake.media_streams.is_empty() {
+        let streams: Vec<String> = handshake
+            .media_streams
+            .iter()
+            .map(|s| sanitize_untrusted_text(&s.stream_id, 48))
+            .collect();
+        let _ = write!(
+            instructions,
+            "\nVisual streams for `{observe_tool}(include_media=true, stream_ids=[...])`: {}.",
+            streams.join(", ")
+        );
+    }
+    if let Some(schema) = handshake.directive_params_schema.as_ref()
+        && let Some(param_summary) = summarize_directive_params_for_instructions(schema)
+    {
+        let budget = MAX_DYNAMIC_INSTRUCTIONS_BYTES.saturating_sub(instructions.len() + 64);
+        if budget >= 64 {
+            let safe_params = sanitize_untrusted_text(&param_summary, budget);
+            let _ = write!(
+                instructions,
+                "\nOptional `{directive_tool}` params keys: {safe_params}."
+            );
+        }
+    }
     CapabilityGroup {
         name: raw_group_name.to_owned(),
         exposure: AgentExposure::Bot,

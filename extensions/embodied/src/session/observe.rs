@@ -8,16 +8,16 @@
 use std::fmt::Write as _;
 
 use proto::actor::Actor;
-use proto::capability::sanitize_group_segment;
+use proto::capability::{encode_remote_capability_name, sanitize_group_segment};
 use proto::event::Part;
 use proto::time::format_utc_rfc3339;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
 
 use crate::contract::{
-    BodyPerceptionFrame, BodySenseRpcResponse, EmbodiedError, EmbodiedSenseFrame,
-    MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES, Result, sanitize_untrusted_text,
-    validate_identifier, wrap_untrusted_body_telemetry,
+    BodyPerceptionFrame, BodySenseRpcResponse, DEFAULT_EMBODIED_GROUP, EmbodiedError,
+    EmbodiedSenseFrame, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES, Result, TOOL_LIST_BODIES,
+    sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
 };
 use crate::session::SessionCoordinator;
 use crate::session::state::{BrainCallGuard, bodies_bound_to_bot};
@@ -167,6 +167,7 @@ impl SessionCoordinator {
     /// - Strictly bounds total aggregate output across all bound Bodies to `<= MAX_BEFORE_INFER_BYTES`
     ///   (`2 KiB`), regardless of how many Bodies are bound.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn render_before_infer(&self, actor: Option<&Actor>) -> Vec<String> {
         let Some(Actor::Bot { id: bot_id, .. }) = actor else {
             return Vec::new();
@@ -198,8 +199,13 @@ impl SessionCoordinator {
             let share = remaining / bodies_left;
             if share < 64 {
                 let omitted = total_bodies - idx;
+                let list_tool = encode_remote_capability_name(
+                    self.host.source_id(),
+                    DEFAULT_EMBODIED_GROUP,
+                    TOOL_LIST_BODIES,
+                );
                 let note = format!(
-                    "<embodied_session summary=\"truncated\">\n{omitted} additional bound bodies omitted (call list_bodies for details)\n</embodied_session>"
+                    "<embodied_session summary=\"truncated\">\n{omitted} additional bound bodies omitted (call {list_tool} for details)\n</embodied_session>"
                 );
                 if note.len() <= remaining {
                     out.push(note);

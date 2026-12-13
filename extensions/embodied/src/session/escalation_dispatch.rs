@@ -305,7 +305,9 @@ impl SessionCoordinator {
                 code: "cerebellum_unavailable".to_owned(),
                 urgency: EscalationUrgency::High,
                 halt_cerebellum: true,
-                reason: format!("remote cerebellum failed or circuit open: {err_detail}"),
+                reason: format!(
+                    "autonomous motion control is temporarily unavailable; pause or act directly until recovered ({err_detail})"
+                ),
                 frame_id: None,
                 frame: None,
             },

@@ -261,8 +261,9 @@ impl SessionCoordinator {
         }
     }
 
-    /// Attaches specialist `bot_id` as the exclusive write lease holder for `body_id` (falling
-    /// back to Bot label `ext:embodied:body` when `explicit_body_id` is omitted).
+    /// Attaches specialist `bot_id` as the exclusive write lease holder for `body_id`.
+    /// When `explicit_body_id` is omitted, resolves via `label_body_id`, an existing sole lease,
+    /// or the sole online available Body so single-body bots can call `attach({})` directly.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn attach(
         self: &Arc<Self>,
@@ -270,17 +271,60 @@ impl SessionCoordinator {
         explicit_body_id: Option<&str>,
         label_body_id: Option<&str>,
     ) -> Result<SessionSnapshot> {
-        let body_id_owned = explicit_body_id
+        let body_id_owned = if let Some(raw) = explicit_body_id
             .or(label_body_id)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                EmbodiedError::InvalidArgument(
-                    "body_id is required (pass body_id or set Bot label 'ext:embodied:body')"
-                        .to_owned(),
-                )
-            })?
-            .to_owned();
+        {
+            raw.to_owned()
+        } else {
+            // Auto-select when exactly one online body is available (either unleased or already
+            // leased by this bot); avoid leaking internal operator label keys to the model.
+            let online_specs: Vec<String> = self
+                .bodies
+                .list_specs()
+                .into_iter()
+                .filter(|spec| self.bodies.is_online(&spec.id))
+                .map(|spec| spec.id)
+                .collect();
+            let available: Vec<String> = {
+                let sessions = self
+                    .sessions
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                online_specs
+                    .iter()
+                    .filter(|id| {
+                        sessions
+                            .get(id.as_str())
+                            .and_then(|s| s.bound_bot_id.as_ref())
+                            .is_none_or(|owner| owner == bot_id)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            match available.as_slice() {
+                [only] => only.clone(),
+                [] if online_specs.is_empty() => {
+                    return Err(EmbodiedError::TemporarilyUnavailable(
+                        "no body is currently online; wait for a body to connect before attaching"
+                            .to_owned(),
+                    ));
+                }
+                [] => {
+                    return Err(EmbodiedError::Conflict(format!(
+                        "all online bodies ({}) are currently leased by other sessions",
+                        online_specs.join(", ")
+                    )));
+                }
+                many => {
+                    return Err(EmbodiedError::InvalidArgument(format!(
+                        "multiple bodies are available ({}); specify body_id",
+                        many.join(", ")
+                    )));
+                }
+            }
+        };
         let body_id = body_id_owned.as_str();
         validate_identifier(body_id, "body")?;
         let body_spec = self
@@ -511,8 +555,30 @@ impl SessionCoordinator {
             })?;
             let params_val = Value::Object(args.params.clone());
             if let Err(err) = validator.validate(&params_val) {
+                let path = err.instance_path().to_string();
+                let loc = if path.is_empty() {
+                    "params".to_owned()
+                } else {
+                    format!("params{path}")
+                };
+                let valid_keys = schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map(|props| {
+                        props
+                            .keys()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let hint = if valid_keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Valid top-level params keys: {valid_keys}.")
+                };
                 return Err(EmbodiedError::InvalidArgument(format!(
-                    "directive params failed body '{body_id}' directive_params_schema: {err}"
+                    "invalid {loc} for body '{body_id}': {err}.{hint}"
                 )));
             }
         }

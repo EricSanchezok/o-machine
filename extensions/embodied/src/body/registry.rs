@@ -768,7 +768,12 @@ impl BodyRegistry {
                 );
                 false
             } else {
-                let group = build_dynamic_body_group(body_id, &raw_group_name, &handshake);
+                let group = build_dynamic_body_group(
+                    self.host.source_id(),
+                    body_id,
+                    &raw_group_name,
+                    &handshake,
+                );
                 let mut groups = self
                     .mounted_groups
                     .write()

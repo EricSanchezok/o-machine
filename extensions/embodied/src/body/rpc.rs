@@ -32,7 +32,7 @@ use crate::contract::{
 const MAX_CACHED_MEDIA_FRAMES_PER_BODY: usize = 32;
 const DEFAULT_SENSE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
-const MAX_TOOL_PART_OUTPUT_BYTES: usize = 8_192;
+const MAX_TOOL_PART_OUTPUT_BYTES: usize = 16_384;
 
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -444,16 +444,44 @@ impl BodyRegistry {
             Some(Ok(Ok(res))) => res,
         };
 
-        let mut parts = Vec::with_capacity(raw_result.parts.len());
-        for part in raw_result.parts {
+        let parts = self
+            .render_tool_result_parts(body_id, raw_result.parts, cancel)
+            .await;
+
+        let output = if raw_result.is_error {
+            CapabilityOutput::error(parts)
+        } else {
+            CapabilityOutput::ok(parts)
+        };
+        Ok((output, raw_result.dialogue_watermark))
+    }
+
+    async fn render_tool_result_parts(
+        &self,
+        body_id: &str,
+        raw_parts: Vec<BodyToolPart>,
+        cancel: &CancelToken,
+    ) -> Vec<Part> {
+        let mut parts = Vec::with_capacity(raw_parts.len());
+        let mut text_sections: Vec<String> = Vec::new();
+        let flush_text = |sections: &mut Vec<String>, out: &mut Vec<Part>| {
+            if sections.is_empty() {
+                return;
+            }
+            let combined = sections.join("\n\n");
+            sections.clear();
+            out.push(Part::text(wrap_bounded_tool_text(body_id, &combined)));
+        };
+        for part in raw_parts {
             match part {
                 BodyToolPart::Text { text } => {
-                    parts.push(Part::text(wrap_bounded_tool_text(body_id, &text)));
+                    text_sections.push(format_bounded_tool_text_section(&text));
                 }
                 BodyToolPart::Json { value } => {
-                    parts.push(Part::text(wrap_bounded_tool_json(body_id, &value)));
+                    text_sections.push(format_bounded_tool_json_section(&value));
                 }
                 BodyToolPart::Media { frame } => {
+                    flush_text(&mut text_sections, &mut parts);
                     match self.upload_media_ref_to_blob(body_id, &frame, cancel).await {
                         Ok((uploaded, _, _)) => parts.push(uploaded.part),
                         Err(err) => {
@@ -466,16 +494,11 @@ impl BodyRegistry {
                 }
             }
         }
+        flush_text(&mut text_sections, &mut parts);
         if parts.is_empty() {
             parts.push(Part::text("ok"));
         }
-
-        let output = if raw_result.is_error {
-            CapabilityOutput::error(parts)
-        } else {
-            CapabilityOutput::ok(parts)
-        };
-        Ok((output, raw_result.dialogue_watermark))
+        parts
     }
 
     /// Relays a `body.tool_progress` heartbeat to the active caller after verifying ownership.
@@ -532,6 +555,19 @@ impl BodyRegistry {
     }
 }
 
+fn format_bounded_tool_text_section(text: &str) -> String {
+    const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 256;
+    if text.len() <= CONTENT_CAP {
+        return text.to_owned();
+    }
+    let notice = format!(
+        "\n[truncated: {} bytes total; query a narrower filter or inspect specific fields]",
+        text.len()
+    );
+    let prefix = sanitize_untrusted_text(text, CONTENT_CAP.saturating_sub(notice.len()));
+    format!("{prefix}{notice}")
+}
+
 fn wrap_bounded_tool_text(body_id: &str, text: &str) -> String {
     const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 128;
     if text.len() <= CONTENT_CAP {
@@ -549,11 +585,11 @@ fn wrap_bounded_tool_text(body_id: &str, text: &str) -> String {
     )
 }
 
-fn wrap_bounded_tool_json(body_id: &str, value: &Value) -> String {
-    const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 128;
+fn format_bounded_tool_json_section(value: &Value) -> String {
+    const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 256;
     let rendered = serde_json::to_string(value).unwrap_or_default();
     if rendered.len() <= CONTENT_CAP {
-        return wrap_untrusted_body_telemetry(body_id, &rendered, MAX_TOOL_PART_OUTPUT_BYTES);
+        return rendered;
     }
     // Never emit broken mid-JSON syntax: build a valid truncated JSON summary envelope.
     let mut summary = serde_json::Map::new();
@@ -599,8 +635,7 @@ fn wrap_bounded_tool_json(body_id: &str, value: &Value) -> String {
             Value::String(sanitize_untrusted_text(&rendered, 512)),
         );
     }
-    let safe_json = serde_json::to_string(&Value::Object(summary)).unwrap_or_default();
-    wrap_untrusted_body_telemetry(body_id, &safe_json, MAX_TOOL_PART_OUTPUT_BYTES)
+    serde_json::to_string(&Value::Object(summary)).unwrap_or_default()
 }
 
 fn mime_extension(mime: &str) -> &'static str {
