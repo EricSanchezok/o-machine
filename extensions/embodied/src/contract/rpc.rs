@@ -17,7 +17,7 @@ use super::{
     ActionMode, ActiveExecution, BodyHandshake, BodySpec, BodyTransportSpec, CerebellumDraftSpec,
     CerebellumProtocol, CerebellumSummary, DiscreteOption, EscalationUrgency, HysteresisHint,
     NamedTensor, SensoryCue, SessionSnapshot, SessionState, SessionTraceEntry,
-    default_body_transport,
+    default_body_transport, default_true,
 };
 
 // ---------------------------------------------------------------------------
@@ -31,6 +31,9 @@ pub struct BodySummary {
     pub spec: BodySpec,
     /// Whether a Reverse-WS Bearer token hash is configured for this Body.
     pub has_token: bool,
+    /// Sorted names of Vault-encrypted `stdio` secret environment variables (values never echoed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env_keys: Vec<String>,
     /// Whether the Body transport is currently connected.
     pub online: bool,
     /// Live handshake metadata when connected (or cached during disconnect grace window).
@@ -259,6 +262,9 @@ pub struct BodyListRequest {
     /// Filter by current live connection state (`Some(true)` = online only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// Filter by enabled toggle (`Some(true)` = enabled only, `Some(false)` = disabled only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// Filter by session state machine phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<SessionState>,
@@ -282,9 +288,10 @@ pub struct BodyIdRequest {
     pub body_id: String,
 }
 
-/// Request for `<ns>.body.upsert`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Request for `<ns>.body.upsert` (manual redacted `Debug` for write-only `secret_env`).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BodyUpsertRequest {
     /// Unique Body identifier.
     pub body_id: String,
@@ -294,6 +301,15 @@ pub struct BodyUpsertRequest {
     /// Transport configuration (defaults to `ReverseWs` when omitted).
     #[serde(default = "default_body_transport")]
     pub transport: BodyTransportSpec,
+    /// Whether this Body is enabled (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional write-only `stdio` secret environment variables stored encrypted in `EmbodiedVault`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<BTreeMap<String, String>>,
+    /// Delete any stored `stdio` secret environment variables for this Body from `EmbodiedVault`.
+    #[serde(default)]
+    pub clear_secret_env: bool,
     /// Optional default Cerebellum binding (`None` leaves unchanged or unset on create).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_cerebellum_id: Option<String>,
@@ -311,8 +327,44 @@ pub struct BodyUpsertRequest {
     pub max_rate_hz_override: Option<u32>,
 }
 
-/// Partial update request for `<ns>.body.patch` preserving omitted fields.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+impl Default for BodyUpsertRequest {
+    fn default() -> Self {
+        Self {
+            body_id: String::new(),
+            display_name: None,
+            transport: BodyTransportSpec::ReverseWs,
+            enabled: true,
+            secret_env: None,
+            clear_secret_env: false,
+            default_cerebellum_id: None,
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        }
+    }
+}
+
+impl fmt::Debug for BodyUpsertRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_keys: Vec<&str> = self
+            .secret_env
+            .as_ref()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        f.debug_struct("BodyUpsertRequest")
+            .field("body_id", &self.body_id)
+            .field("display_name", &self.display_name)
+            .field("transport", &self.transport)
+            .field("enabled", &self.enabled)
+            .field("secret_env_keys", &secret_keys)
+            .field("clear_secret_env", &self.clear_secret_env)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Partial update request for `<ns>.body.patch` preserving omitted fields (manual redacted `Debug`).
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyPatchRequest {
     /// Existing Body identifier to patch.
@@ -323,6 +375,18 @@ pub struct BodyPatchRequest {
     /// Optional replacement transport configuration (restarts supervised connector if changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<BodyTransportSpec>,
+    /// Optional hot-enable or disable toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional write-only `stdio` secret env entries to upsert in `EmbodiedVault` (preserving untouched keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<BTreeMap<String, String>>,
+    /// Specific `stdio` secret env keys to delete from `EmbodiedVault`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_secret_env: Vec<String>,
+    /// Delete all stored `stdio` secret env entries for this Body from `EmbodiedVault`.
+    #[serde(default)]
+    pub clear_secret_env: bool,
     /// Optional replacement or removal (`null`) of default Cerebellum binding.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub default_cerebellum_id: FieldPatch<String>,
@@ -338,6 +402,34 @@ pub struct BodyPatchRequest {
     /// Optional replacement or removal (`null`) of max cadence cap (Hz).
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub max_rate_hz_override: FieldPatch<u32>,
+}
+
+impl fmt::Debug for BodyPatchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_keys: Vec<&str> = self
+            .secret_env
+            .as_ref()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        f.debug_struct("BodyPatchRequest")
+            .field("body_id", &self.body_id)
+            .field("transport", &self.transport)
+            .field("enabled", &self.enabled)
+            .field("secret_env_keys", &secret_keys)
+            .field("unset_secret_env", &self.unset_secret_env)
+            .field("clear_secret_env", &self.clear_secret_env)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Request for `<ns>.body.set_enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodySetEnabledRequest {
+    /// Target Body identifier.
+    pub body_id: String,
+    /// `true` to enable (spawn connector / accept inbound sessions), `false` to disable immediately.
+    pub enabled: bool,
 }
 
 /// Request for `<ns>.body.bind_cerebellum`.
@@ -717,6 +809,10 @@ pub enum EmbodiedRegistryAction {
     Patched,
     /// Entry deleted (`remove`).
     Removed,
+    /// Body enabled (`body.set_enabled(true)`).
+    Enabled,
+    /// Body disabled (`body.set_enabled(false)`).
+    Disabled,
     /// Body-to-Cerebellum binding updated (`bind_cerebellum`).
     Bound,
     /// Body Reverse-WS Bearer token minted (`token_create`).

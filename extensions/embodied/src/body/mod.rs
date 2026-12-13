@@ -9,7 +9,7 @@ mod rpc;
 mod skills_sync;
 pub(crate) mod transport;
 
-pub(crate) use registry::BodyRegistry;
+pub(crate) use registry::{BodyRegistry, InstallConnectionResult};
 pub(crate) use rpc::ToolProgressSender;
 pub use transport::frame::{
     DecodedMediaFrame, MediaFrameCodec, MediaFrameHeader, MediaKindByte, OMBF_MAGIC, OMBF_VERSION,

@@ -154,6 +154,20 @@ pub fn init_daemon_tracing() {
     sdk::daemon::init_extension_tracing_from(|key| std::env::var(key).ok());
 }
 
+/// Returns all currently set host `OMACHINE_*` and forbidden loader/credential environment variable
+/// keys that must be scrubbed before launching a supervised `stdio` Body child process.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn host_scrubbed_child_env_keys() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|key| {
+            key.starts_with(host::extension::OMACHINE_ENV_PREFIX)
+                || proto::extension::is_forbidden_pass_env_key(key)
+        })
+        .collect()
+}
+
 /// Resolves the default persistent data directory when `--data-dir` and `OMACHINE_EXT_DATA_DIR` are unset.
 #[cfg(feature = "host")]
 #[must_use]

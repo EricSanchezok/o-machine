@@ -236,7 +236,29 @@ impl SessionCoordinator {
         slot.push(frame);
     }
 
-    /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`).
+    /// Tears down any active Bot lease and per-Body session when an operator disables a Body.
+    ///
+    /// Runs while the live transport socket is still open so an active Body receives `SoftPause`
+    /// with its monotonic `directive_revision`, the Bot's `ext:embodied:body` label is cleared,
+    /// and `session.changed(Detached)` is emitted before the socket is closed.
+    ///
+    /// Returns `true` if a `SoftPause` command was already dispatched to the live Body.
+    pub(crate) async fn teardown_disabled_body(&self, body_id: &str, reason: &str) -> bool {
+        let had_lease = self
+            .sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .is_some_and(|s| s.bound_bot_id.is_some());
+        if had_lease {
+            let _ = self.detach(None, Some(body_id), None, reason).await;
+        }
+        self.remove_body_session(body_id).await;
+        had_lease
+    }
+
+    /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`
+    /// and `embodied.body.set_enabled(false)`).
     pub(crate) async fn remove_body_session(&self, body_id: &str) {
         self.clear_saved_work(body_id).await;
         self.stop_dialogue_worker(body_id).await;
@@ -284,7 +306,7 @@ impl SessionCoordinator {
                 .bodies
                 .list_specs()
                 .into_iter()
-                .filter(|spec| self.bodies.is_online(&spec.id))
+                .filter(|spec| spec.enabled && self.bodies.is_online(&spec.id))
                 .map(|spec| spec.id)
                 .collect();
             let available: Vec<String> = {
@@ -331,6 +353,11 @@ impl SessionCoordinator {
             .bodies
             .get_spec(body_id)
             .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{body_id}'")))?;
+        if !body_spec.enabled {
+            return Err(EmbodiedError::Conflict(format!(
+                "body '{body_id}' is currently disabled by operator; wait until it is re-enabled before attaching"
+            )));
+        }
         if !self.bodies.is_online(body_id) {
             return Err(EmbodiedError::TemporarilyUnavailable(format!(
                 "body '{body_id}' is currently offline"

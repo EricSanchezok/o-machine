@@ -5,7 +5,7 @@
 //! Pure validators, collision-safe naming helpers, MIME matching, and untrusted telemetry
 //! prompt-injection sanitizers shared across host, CLI, and external clients.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proto::Value;
 use proto::capability::{CapabilitySpec, is_valid_group_name, sanitize_group_segment};
@@ -43,6 +43,68 @@ pub fn validate_identifier(raw: &str, kind: &str) -> Result<()> {
         return Err(EmbodiedError::InvalidArgument(format!(
             "invalid {kind} id '{raw}': only ASCII [a-zA-Z0-9._-] permitted"
         )));
+    }
+    Ok(())
+}
+
+/// Validates a POSIX-style environment variable key name (`1..=128` ASCII `[A-Za-z_][A-Za-z0-9_]*`).
+pub fn validate_env_key(raw: &str) -> Result<()> {
+    const MAX_ENV_KEY_LEN: usize = 128;
+    if raw.is_empty() || raw.len() > MAX_ENV_KEY_LEN {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid env key '{raw}': must be 1..={MAX_ENV_KEY_LEN} ASCII characters"
+        )));
+    }
+    let bytes = raw.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid env key '{raw}': must match [A-Za-z_][A-Za-z0-9_]*"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an environment variable map (all keys valid POSIX identifiers, no NUL bytes in values).
+pub fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
+    for (k, v) in env {
+        validate_env_key(k)?;
+        if v.contains('\0') {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "env variable '{k}' value cannot contain NUL bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `secret_env` update payload, rejecting invalid keys/values, combinations with
+/// `clear_secret_env`, and conflicting keys present in both `secret_env` and `unset_secret_env`.
+pub fn validate_secret_env_update(
+    secret_env: Option<&BTreeMap<String, String>>,
+    unset_secret_env: &[String],
+    clear_secret_env: bool,
+) -> Result<()> {
+    let has_upserts = secret_env.is_some_and(|m| !m.is_empty());
+    let has_unsets = !unset_secret_env.is_empty();
+    if clear_secret_env && (has_upserts || has_unsets) {
+        return Err(EmbodiedError::InvalidArgument(
+            "clear_secret_env cannot be combined with secret_env or unset_secret_env".to_owned(),
+        ));
+    }
+    if let Some(map) = secret_env {
+        validate_env_map(map)?;
+    }
+    for key in unset_secret_env {
+        validate_env_key(key)?;
+        if secret_env.is_some_and(|map| map.contains_key(key)) {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "secret_env key '{key}' cannot be both set and unset in the same request"
+            )));
+        }
     }
     Ok(())
 }

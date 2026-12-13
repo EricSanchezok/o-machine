@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::contract::{EmbodiedError, Result, validate_identifier};
+use crate::contract::{
+    EmbodiedError, Result, validate_env_map, validate_identifier, validate_secret_env_update,
+};
 use crate::layout::{EmbodiedLayout, ensure_dir_0700};
 
 const MASTER_KEY_PREFIX: &str = "om-emk-";
@@ -174,6 +176,8 @@ struct SaltedTokenRecord {
 struct VaultPayload {
     cerebellum_secrets: BTreeMap<String, String>,
     body_tokens: BTreeMap<String, SaltedTokenRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    body_secret_envs: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Drop for VaultPayload {
@@ -181,6 +185,15 @@ impl Drop for VaultPayload {
         for value in self.cerebellum_secrets.values_mut() {
             value.zeroize();
         }
+        for env_map in self.body_secret_envs.values_mut() {
+            zeroize_string_map(env_map);
+        }
+    }
+}
+
+fn zeroize_string_map(map: &mut BTreeMap<String, String>) {
+    for val in map.values_mut() {
+        val.zeroize();
     }
 }
 
@@ -201,6 +214,7 @@ impl fmt::Debug for EmbodiedVault {
             .field("vault_path", &self.vault_path)
             .field("cerebellum_secrets_count", &guard.cerebellum_secrets.len())
             .field("body_tokens_count", &guard.body_tokens.len())
+            .field("body_secret_envs_count", &guard.body_secret_envs.len())
             .finish_non_exhaustive()
     }
 }
@@ -390,6 +404,177 @@ impl EmbodiedVault {
             guard.body_tokens.insert(body_id.to_owned(), removed);
             return Err(err);
         }
+        Ok(true)
+    }
+
+    /// Replaces the `stdio` secret environment variable map for `body_id` (`0600` atomic persist).
+    /// Passing an empty map deletes any stored secret env entries for `body_id`.
+    pub fn set_body_secret_env(
+        &self,
+        body_id: &str,
+        mut env: BTreeMap<String, String>,
+    ) -> Result<()> {
+        validate_identifier(body_id, "body")?;
+        if let Err(err) = validate_env_map(&env) {
+            zeroize_string_map(&mut env);
+            return Err(err);
+        }
+        let mut guard = self
+            .data
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = if env.is_empty() {
+            guard.body_secret_envs.remove(body_id)
+        } else {
+            guard.body_secret_envs.insert(body_id.to_owned(), env)
+        };
+        if let Err(err) = self.persist_locked(&guard) {
+            if let Some(old) = prev {
+                if let Some(mut failed) = guard.body_secret_envs.insert(body_id.to_owned(), old) {
+                    zeroize_string_map(&mut failed);
+                }
+            } else if let Some(mut failed) = guard.body_secret_envs.remove(body_id) {
+                zeroize_string_map(&mut failed);
+            }
+            return Err(err);
+        }
+        if let Some(mut old) = prev {
+            zeroize_string_map(&mut old);
+        }
+        Ok(())
+    }
+
+    /// Partially updates the `stdio` secret environment map for `body_id`, removing `unset_keys`,
+    /// upserting `upsert` entries while preserving untouched sibling keys, or clearing all when
+    /// `clear_all == true`. Returns `true` if the stored secrets changed.
+    pub fn patch_body_secret_env(
+        &self,
+        body_id: &str,
+        upsert: Option<&BTreeMap<String, String>>,
+        unset_keys: &[String],
+        clear_all: bool,
+    ) -> Result<bool> {
+        validate_identifier(body_id, "body")?;
+        validate_secret_env_update(upsert, unset_keys, clear_all)?;
+        let mut guard = self
+            .data
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = guard.body_secret_envs.get(body_id).cloned();
+        let mut next = if clear_all {
+            BTreeMap::new()
+        } else {
+            prev.clone().unwrap_or_default()
+        };
+        for key in unset_keys {
+            if let Some(mut removed) = next.remove(key) {
+                removed.zeroize();
+            }
+        }
+        if let Some(map) = upsert {
+            for (k, v) in map {
+                if let Some(mut replaced) = next.insert(k.clone(), v.clone()) {
+                    replaced.zeroize();
+                }
+            }
+        }
+        let unchanged = match &prev {
+            Some(existing) => existing == &next,
+            None => next.is_empty(),
+        };
+        if unchanged {
+            zeroize_string_map(&mut next);
+            if let Some(mut prev_copy) = prev {
+                zeroize_string_map(&mut prev_copy);
+            }
+            return Ok(false);
+        }
+        if next.is_empty() {
+            if let Some(mut removed_live) = guard.body_secret_envs.remove(body_id) {
+                zeroize_string_map(&mut removed_live);
+            }
+        } else if let Some(mut replaced_live) =
+            guard.body_secret_envs.insert(body_id.to_owned(), next)
+        {
+            zeroize_string_map(&mut replaced_live);
+        }
+        if let Err(err) = self.persist_locked(&guard) {
+            if let Some(old) = prev {
+                if let Some(mut failed) = guard.body_secret_envs.insert(body_id.to_owned(), old) {
+                    zeroize_string_map(&mut failed);
+                }
+            } else if let Some(mut failed) = guard.body_secret_envs.remove(body_id) {
+                zeroize_string_map(&mut failed);
+            }
+            return Err(err);
+        }
+        if let Some(mut old) = prev {
+            zeroize_string_map(&mut old);
+        }
+        Ok(true)
+    }
+
+    /// Reads the zeroizing `stdio` secret environment map for `body_id` (strictly for spawning the
+    /// managed child process or snapshotting before a fallible `StateStore` write).
+    #[must_use]
+    pub fn get_body_secret_env(&self, body_id: &str) -> BTreeMap<String, Zeroizing<String>> {
+        let guard = self
+            .data
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .body_secret_envs
+            .get(body_id)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), Zeroizing::new(v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Restores a previously snapshotted `stdio` secret environment map (used to roll back Vault
+    /// changes when a paired `StateStore` write fails).
+    pub fn restore_body_secret_env(
+        &self,
+        body_id: &str,
+        snapshot: &BTreeMap<String, Zeroizing<String>>,
+    ) -> Result<()> {
+        let plain: BTreeMap<String, String> = snapshot
+            .iter()
+            .map(|(k, v)| (k.clone(), (**v).clone()))
+            .collect();
+        self.set_body_secret_env(body_id, plain)
+    }
+
+    /// Returns sorted secret environment variable key names configured for `body_id` (values redacted).
+    #[must_use]
+    pub fn body_secret_env_keys(&self, body_id: &str) -> Vec<String> {
+        let guard = self
+            .data
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .body_secret_envs
+            .get(body_id)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Deletes all stored `stdio` secret environment variables for `body_id`, returning `true` if any existed.
+    pub fn delete_body_secret_env(&self, body_id: &str) -> Result<bool> {
+        let mut guard = self
+            .data
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut removed) = guard.body_secret_envs.remove(body_id) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.persist_locked(&guard) {
+            guard.body_secret_envs.insert(body_id.to_owned(), removed);
+            return Err(err);
+        }
+        zeroize_string_map(&mut removed);
         Ok(true)
     }
 

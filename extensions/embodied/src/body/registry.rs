@@ -18,7 +18,7 @@ use proto::skill::RemoteSkillSpec;
 use sdk::CancelToken;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::body::rpc::{PendingSenseCall, PendingToolCall};
 use crate::body::skills_sync::{build_dynamic_body_group, validate_transport_spec};
@@ -33,7 +33,7 @@ use crate::contract::{
     BodyTransportSpec, BodyUpsertRequest, EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal,
     EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity,
     Result, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
-    STATE_PREFIX_BODY, body_dynamic_group_name, validate_identifier,
+    STATE_PREFIX_BODY, body_dynamic_group_name, validate_identifier, validate_secret_env_update,
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
@@ -59,12 +59,24 @@ pub(super) struct CachedBodySkills {
     pub(super) grace_expires_at_ms: Option<i64>,
 }
 
-/// Outcome returned by [`BodyRegistry::on_connected`] so the coordinator can clean up any
-/// superseded connection and sync dynamic capabilities/skills.
+/// Outcome returned by [`BodyRegistry::install_live_connection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallConnectionResult {
+    /// Body was registered and enabled; connection installed into `live`.
+    Installed {
+        /// Connection ID of the previous live connection that was superseded, if any.
+        superseded_connection_id: Option<u64>,
+    },
+    /// Body was missing or disabled; connection handle was closed immediately.
+    RejectedDisabled,
+}
+
+/// Outcome returned by [`BodyRegistry::finish_connected_io`] so the coordinator can sync dynamic
+/// capabilities/skills or skip setup if the connection was disabled/superseded mid-flight.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConnectedSyncOutcome {
-    /// Connection ID of the previous live connection that was replaced, if any.
-    pub(crate) superseded_connection_id: Option<u64>,
+    /// `true` when the Body was disabled or superseded before mounting completed.
+    pub(crate) aborted: bool,
     /// Whether dynamic capability groups changed and require `CapabilitiesSync`.
     pub(crate) caps_changed: bool,
     /// Whether mounted Body remote skills changed and require `SkillsSync`.
@@ -85,6 +97,18 @@ impl SupervisedConnector {
     }
 }
 
+struct SecretEnvGuard(Option<BTreeMap<String, String>>);
+
+impl Drop for SecretEnvGuard {
+    fn drop(&mut self) {
+        if let Some(ref mut map) = self.0 {
+            for val in map.values_mut() {
+                val.zeroize();
+            }
+        }
+    }
+}
+
 /// Registry and dynamic capability manager for external Body Adapters.
 pub(crate) struct BodyRegistry {
     pub(super) host: Arc<dyn EmbodiedHostPort>,
@@ -101,6 +125,7 @@ pub(crate) struct BodyRegistry {
     pub(super) pending_senses: Mutex<BTreeMap<String, PendingSenseCall>>,
     pub(super) pending_tools: Mutex<BTreeMap<String, PendingToolCall>>,
     connectors: Mutex<BTreeMap<String, SupervisedConnector>>,
+    op_lock: Mutex<()>,
     pub(super) cached_skills: Mutex<BTreeMap<String, CachedBodySkills>>,
 }
 
@@ -148,6 +173,7 @@ impl BodyRegistry {
             pending_senses: Mutex::new(BTreeMap::new()),
             pending_tools: Mutex::new(BTreeMap::new()),
             connectors: Mutex::new(BTreeMap::new()),
+            op_lock: Mutex::new(()),
             cached_skills: Mutex::new(BTreeMap::new()),
         }
     }
@@ -174,7 +200,9 @@ impl BodyRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded;
 
         for spec in specs_to_start {
-            self.reconcile_connector(&spec).await;
+            if spec.enabled {
+                self.reconcile_connector(&spec).await;
+            }
         }
         Ok(())
     }
@@ -225,6 +253,16 @@ impl BodyRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(body_id)
             .cloned()
+    }
+
+    /// Returns `true` when `body_id` is registered and currently enabled.
+    #[must_use]
+    pub(crate) fn is_enabled(&self, body_id: &str) -> bool {
+        self.specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .is_some_and(|spec| spec.enabled)
     }
 
     /// Returns `true` when `body_id` has a live active transport connection.
@@ -318,10 +356,27 @@ impl BodyRegistry {
     }
 
     /// Upserts a validated Body registry entry into `StateStore` and reconciles any managed
-    /// `Stdio` / `ForwardWs` connector.
-    pub(crate) async fn upsert(&self, req: BodyUpsertRequest) -> Result<BodySpec> {
+    /// `Stdio` / `ForwardWs` connector (rolling back Vault writes on `StateStore` failure).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn upsert(&self, mut req: BodyUpsertRequest) -> Result<BodySpec> {
+        let secret_env = SecretEnvGuard(req.secret_env.take());
+        let _op_guard = self.op_lock.lock().await;
         validate_identifier(&req.body_id, "body")?;
         validate_transport_spec(&req.transport)?;
+        validate_secret_env_update(secret_env.0.as_ref(), &[], req.clear_secret_env)?;
+        let is_stdio = matches!(req.transport, BodyTransportSpec::Stdio { .. });
+        if secret_env.0.as_ref().is_some_and(|m| !m.is_empty()) && !is_stdio {
+            return Err(EmbodiedError::InvalidArgument(
+                "secret_env is only valid for stdio transport".to_owned(),
+            ));
+        }
+        if let Some(hz) = req.max_rate_hz_override
+            && hz == 0
+        {
+            return Err(EmbodiedError::InvalidArgument(
+                "max_rate_hz_override must be >= 1".to_owned(),
+            ));
+        }
 
         // Guard against dynamic capability group name collisions with another registered Body.
         let desired_group = body_dynamic_group_name(&req.body_id);
@@ -357,7 +412,7 @@ impl BodyRegistry {
         let default_cerebellum_id = if req.cerebellum_disabled {
             None
         } else {
-            req.default_cerebellum_id.or_else(|| {
+            req.default_cerebellum_id.clone().or_else(|| {
                 existing
                     .as_ref()
                     .and_then(|e| e.default_cerebellum_id.clone())
@@ -368,8 +423,10 @@ impl BodyRegistry {
             id: req.body_id.clone(),
             display_name: req
                 .display_name
+                .clone()
                 .or_else(|| existing.as_ref().and_then(|e| e.display_name.clone())),
-            transport: req.transport,
+            transport: req.transport.clone(),
+            enabled: req.enabled,
             default_cerebellum_id,
             cerebellum_disabled: req.cerebellum_disabled,
             force_require_safety_unlock: req.force_require_safety_unlock,
@@ -381,15 +438,51 @@ impl BodyRegistry {
 
         let val = serde_json::to_value(&spec)
             .map_err(|err| EmbodiedError::Internal(format!("serialize BodySpec: {err}")))?;
-        self.host
+
+        // Snapshot prior Vault secrets so any failure in `state_set` rolls back cleanly.
+        let prev_secret_env = self.vault.get_body_secret_env(&spec.id);
+        let vault_mutated = if is_stdio {
+            if req.clear_secret_env {
+                self.vault.delete_body_secret_env(&spec.id)?
+            } else if let Some(ref secret_map) = secret_env.0 {
+                self.vault
+                    .set_body_secret_env(&spec.id, secret_map.clone())?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if let Err(err) = self
+            .host
             .state_set(&format!("{STATE_PREFIX_BODY}{}", spec.id), val)
-            .await?;
+            .await
+        {
+            if vault_mutated
+                && let Err(rb_err) = self
+                    .vault
+                    .restore_body_secret_env(&spec.id, &prev_secret_env)
+            {
+                warn!(body_id = %spec.id, error = %rb_err, "failed to roll back body secret_env after StateStore error");
+            }
+            return Err(err);
+        }
+
+        // Destructive cleanup when switching away from `stdio` runs strictly AFTER `state_set` succeeds.
+        if !is_stdio && let Err(err) = self.vault.delete_body_secret_env(&spec.id) {
+            warn!(body_id = %spec.id, error = %err, "failed to prune old stdio secret_env after transport switch");
+        }
+
         self.specs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(spec.id.clone(), spec.clone());
 
-        self.reconcile_connector(&spec).await;
+        if spec.enabled {
+            self.reconcile_connector(&spec).await;
+        }
         emit_typed_signal(
             &*self.host,
             SIGNAL_SUFFIX_REGISTRY_CHANGED,
@@ -405,13 +498,22 @@ impl BodyRegistry {
     }
 
     /// Partially updates an existing Body registry entry while preserving omitted fields.
-    pub(crate) async fn patch(&self, req: BodyPatchRequest) -> Result<BodySpec> {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn patch(&self, mut req: BodyPatchRequest) -> Result<BodySpec> {
+        let secret_env = SecretEnvGuard(req.secret_env.take());
+        let _op_guard = self.op_lock.lock().await;
         validate_identifier(&req.body_id, "body")?;
+        validate_secret_env_update(
+            secret_env.0.as_ref(),
+            &req.unset_secret_env,
+            req.clear_secret_env,
+        )?;
         let mut spec = self
             .get_spec(&req.body_id)
             .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{}'", req.body_id)))?;
 
-        match req.display_name {
+        let prev_enabled = spec.enabled;
+        match &req.display_name {
             FieldPatch::Unchanged => {}
             FieldPatch::Clear => spec.display_name = None,
             FieldPatch::Set(name) => {
@@ -419,18 +521,30 @@ impl BodyRegistry {
                 spec.display_name = (!trimmed.is_empty()).then_some(trimmed);
             }
         }
-        let transport_changed = if let Some(transport) = req.transport {
-            validate_transport_spec(&transport)?;
-            let changed = spec.transport != transport;
-            spec.transport = transport;
+        let transport_changed = if let Some(ref transport) = req.transport {
+            validate_transport_spec(transport)?;
+            let changed = spec.transport != *transport;
+            spec.transport = transport.clone();
             changed
         } else {
             false
         };
+        if let Some(enabled) = req.enabled {
+            spec.enabled = enabled;
+        }
+        let is_stdio = matches!(spec.transport, BodyTransportSpec::Stdio { .. });
+        let has_secret_updates = secret_env.0.as_ref().is_some_and(|m| !m.is_empty())
+            || !req.unset_secret_env.is_empty();
+        if has_secret_updates && !is_stdio {
+            return Err(EmbodiedError::InvalidArgument(
+                "secret_env and unset_secret_env are only valid for stdio transport".to_owned(),
+            ));
+        }
+
         self.apply_cerebellum_binding_patch(
             &mut spec,
             req.cerebellum_disabled,
-            req.default_cerebellum_id,
+            req.default_cerebellum_id.clone(),
         )?;
         if let Some(force) = req.force_require_safety_unlock {
             spec.force_require_safety_unlock = force;
@@ -457,14 +571,46 @@ impl BodyRegistry {
         spec.updated_at_ms = now_ms;
         let val = serde_json::to_value(&spec)
             .map_err(|err| EmbodiedError::Internal(format!("serialize BodySpec: {err}")))?;
-        self.host
+
+        let prev_secret_env = self.vault.get_body_secret_env(&spec.id);
+        let secret_env_changed = if is_stdio && (has_secret_updates || req.clear_secret_env) {
+            self.vault.patch_body_secret_env(
+                &spec.id,
+                secret_env.0.as_ref(),
+                &req.unset_secret_env,
+                req.clear_secret_env,
+            )?
+        } else {
+            false
+        };
+
+        if let Err(err) = self
+            .host
             .state_set(&format!("{STATE_PREFIX_BODY}{}", spec.id), val)
-            .await?;
+            .await
+        {
+            if secret_env_changed
+                && let Err(rb_err) = self
+                    .vault
+                    .restore_body_secret_env(&spec.id, &prev_secret_env)
+            {
+                warn!(body_id = %spec.id, error = %rb_err, "failed to roll back body secret_env after StateStore error");
+            }
+            return Err(err);
+        }
+
+        if !is_stdio
+            && (transport_changed || req.clear_secret_env)
+            && let Err(err) = self.vault.delete_body_secret_env(&spec.id)
+        {
+            warn!(body_id = %spec.id, error = %err, "failed to prune stdio secret_env after transport switch");
+        }
+
         self.specs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(spec.id.clone(), spec.clone());
-        if transport_changed {
+        if spec.enabled && (transport_changed || secret_env_changed || !prev_enabled) {
             self.reconcile_connector(&spec).await;
         }
         emit_typed_signal(
@@ -479,6 +625,126 @@ impl BodyRegistry {
         )
         .await;
         Ok(spec)
+    }
+
+    /// Hot-enables or disables a Body in `StateStore` and in-memory specs without deleting its
+    /// configuration, Reverse-WS token, or Vault `secret_env`.
+    ///
+    /// When disabling (`enabled == false`), `spec.enabled = false` is persisted FIRST so new
+    /// `attach()` calls and Reverse-WS handshakes are blocked immediately; the caller then runs
+    /// [`crate::session::SessionCoordinator::teardown_disabled_body`] and
+    /// [`Self::disconnect_and_unmount`] so active leases receive `SoftPause` before socket close.
+    pub(crate) async fn set_enabled(&self, body_id: &str, enabled: bool) -> Result<BodySpec> {
+        let _op_guard = self.op_lock.lock().await;
+        validate_identifier(body_id, "body")?;
+        let mut spec = self
+            .get_spec(body_id)
+            .ok_or_else(|| EmbodiedError::NotFound(format!("unknown body '{body_id}'")))?;
+        if spec.enabled == enabled {
+            return Ok(spec);
+        }
+        let now_ms = self.host.now_ms();
+        spec.enabled = enabled;
+        spec.updated_at_ms = now_ms;
+        let val = serde_json::to_value(&spec)
+            .map_err(|err| EmbodiedError::Internal(format!("serialize BodySpec: {err}")))?;
+        self.host
+            .state_set(&format!("{STATE_PREFIX_BODY}{}", spec.id), val)
+            .await?;
+        self.specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.id.clone(), spec.clone());
+
+        if enabled {
+            self.reconcile_connector(&spec).await;
+        }
+        emit_typed_signal(
+            &*self.host,
+            SIGNAL_SUFFIX_REGISTRY_CHANGED,
+            &EmbodiedRegistryChangedSignal {
+                entity: EmbodiedRegistryEntity::Body,
+                id: spec.id.clone(),
+                action: if enabled {
+                    EmbodiedRegistryAction::Enabled
+                } else {
+                    EmbodiedRegistryAction::Disabled
+                },
+                changed_at_ms: now_ms,
+            },
+        )
+        .await;
+        Ok(spec)
+    }
+
+    /// Stops any supervised connector, closes any live connection, fails all pending RPCs, clears
+    /// cached media frames and remote skills, unmounts the dynamic capability group, and emits
+    /// `body.offline` (`grace_secs = 0`) if the Body was online.
+    ///
+    /// Pass `send_soft_pause = false` when the caller already sent `SoftPause` with the session's
+    /// monotonic `directive_revision` via `SessionCoordinator::teardown_disabled_body`.
+    ///
+    /// Returns `(caps_changed, skills_changed)`.
+    pub(crate) async fn disconnect_and_unmount(
+        &self,
+        body_id: &str,
+        reason: &str,
+        send_soft_pause: bool,
+    ) -> (bool, bool) {
+        let _op_guard = self.op_lock.lock().await;
+        self.disconnect_and_unmount_locked(body_id, reason, true, send_soft_pause)
+            .await
+    }
+
+    async fn disconnect_and_unmount_locked(
+        &self,
+        body_id: &str,
+        reason: &str,
+        emit_offline: bool,
+        send_soft_pause: bool,
+    ) -> (bool, bool) {
+        self.stop_connector(body_id).await;
+        let removed_slot = self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(body_id);
+        let was_online = removed_slot.is_some();
+        if let Some(slot) = removed_slot {
+            if send_soft_pause {
+                let _ = slot
+                    .handle
+                    .control(BodyControlCommand {
+                        mode: BodyControlMode::SoftPause,
+                        directive_revision: 0,
+                        reason: reason.to_owned(),
+                    })
+                    .await;
+            }
+            slot.handle.close();
+        }
+        self.fail_pending_for_body(body_id).await;
+        self.media_frames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(body_id);
+        let skills_changed = self.clear_body_skills(body_id).await;
+        let caps_changed = self.unmount_dynamic_group(body_id);
+
+        if emit_offline && was_online {
+            emit_typed_signal(
+                &*self.host,
+                SIGNAL_SUFFIX_BODY_OFFLINE,
+                &EmbodiedBodyOfflineSignal {
+                    body_id: body_id.to_owned(),
+                    reason: reason.to_owned(),
+                    grace_secs: 0,
+                    disconnected_at_ms: self.host.now_ms(),
+                },
+            )
+            .await;
+        }
+        (caps_changed, skills_changed)
     }
 
     fn apply_cerebellum_binding_patch(
@@ -588,9 +854,10 @@ impl BodyRegistry {
     }
 
     /// Removes a Body completely: stops supervised connector, closes live socket, fails pending
-    /// RPCs, revokes token, unregisters its dynamic `CapabilityGroup` & remote `Skill`s, and
-    /// deletes `StateStore` row.
+    /// RPCs, revokes token, deletes Vault `secret_env`, unregisters its dynamic `CapabilityGroup`
+    /// & remote `Skill`s, and deletes `StateStore` row.
     pub(crate) async fn remove(&self, body_id: &str) -> Result<(bool, bool)> {
+        let _op_guard = self.op_lock.lock().await;
         validate_identifier(body_id, "body")?;
         let existed = self
             .specs
@@ -599,31 +866,11 @@ impl BodyRegistry {
             .remove(body_id)
             .is_some();
 
-        self.stop_connector(body_id).await;
-        let removed_slot = self
-            .live
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(body_id);
-        if let Some(slot) = removed_slot {
-            let _ = slot
-                .handle
-                .control(BodyControlCommand {
-                    mode: BodyControlMode::SoftPause,
-                    directive_revision: 0,
-                    reason: "body removed by operator".to_owned(),
-                })
-                .await;
-            slot.handle.close();
-        }
-        self.fail_pending_for_body(body_id).await;
+        let (group_removed, _skills_changed) = self
+            .disconnect_and_unmount_locked(body_id, "body removed by operator", false, true)
+            .await;
         let _ = self.vault.revoke_body_token(body_id);
-        self.media_frames
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(body_id);
-        self.clear_body_skills(body_id).await;
-        let group_removed = self.unmount_dynamic_group(body_id);
+        let _ = self.vault.delete_body_secret_env(body_id);
 
         if existed {
             self.host
@@ -703,15 +950,19 @@ impl BodyRegistry {
         Ok(revoked)
     }
 
-    /// Synchronously installs a newly connected Body into `live`, closing any superseded handle
-    /// and returning its `connection_id` so subsequent fast-path perceptions match immediately.
+    /// Synchronously installs a newly connected Body into `live` iff the Body is still enabled,
+    /// closing any superseded handle (or rejecting and closing `handle` immediately if disabled).
     pub(crate) fn install_live_connection(
         &self,
         body_id: &str,
         connection_id: u64,
         handshake: BodyHandshake,
         handle: BodyConnectionHandle,
-    ) -> Option<u64> {
+    ) -> InstallConnectionResult {
+        if !self.is_enabled(body_id) {
+            handle.close();
+            return InstallConnectionResult::RejectedDisabled;
+        }
         let prev = self
             .live
             .write()
@@ -724,13 +975,32 @@ impl BodyRegistry {
                     handshake,
                 },
             );
-        if let Some(old) = prev
+        // Re-check enabled under no stale race: if disabled concurrently right before insert,
+        // immediately evict and close.
+        if !self.is_enabled(body_id) {
+            if let Some(evicted) = self
+                .live
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(body_id)
+            {
+                evicted.handle.close();
+            }
+            if let Some(old) = prev {
+                old.handle.close();
+            }
+            return InstallConnectionResult::RejectedDisabled;
+        }
+        let superseded_connection_id = if let Some(old) = prev
             && old.connection_id != connection_id
         {
             old.handle.close();
             Some(old.connection_id)
         } else {
             None
+        };
+        InstallConnectionResult::Installed {
+            superseded_connection_id,
         }
     }
 
@@ -739,12 +1009,19 @@ impl BodyRegistry {
     pub(crate) async fn finish_connected_io(
         &self,
         body_id: &str,
+        connection_id: u64,
         superseded_connection_id: Option<u64>,
         handshake: BodyHandshake,
     ) -> ConnectedSyncOutcome {
         let now_ms = self.host.now_ms();
         if let Some(old_id) = superseded_connection_id {
             self.fail_pending_for_connection(body_id, old_id).await;
+        }
+        if !self.is_enabled(body_id) || !self.is_current_connection(body_id, connection_id) {
+            return ConnectedSyncOutcome {
+                aborted: true,
+                ..ConnectedSyncOutcome::default()
+            };
         }
 
         // Update or mount dynamic per-Body CapabilityGroup (Option A), guarding against collisions.
@@ -801,6 +1078,18 @@ impl BodyRegistry {
         // Upload and mount Body-declared remote skills via UpcallKind::Skill.
         let skills_changed = self.refresh_body_skills(body_id, &handshake).await;
 
+        // Re-verify enabled & current after async skill uploads so a concurrent disable never
+        // leaves orphaned dynamic groups/skills or emits a stale `body.online` signal.
+        if !self.is_enabled(body_id) || !self.is_current_connection(body_id, connection_id) {
+            let unmounted = self.unmount_dynamic_group(body_id);
+            let cleared = self.clear_body_skills(body_id).await;
+            return ConnectedSyncOutcome {
+                aborted: true,
+                caps_changed: caps_changed || unmounted,
+                skills_changed: skills_changed || cleared,
+            };
+        }
+
         let media_stream_ids: Vec<String> = handshake
             .media_streams
             .iter()
@@ -822,7 +1111,7 @@ impl BodyRegistry {
         .await;
 
         ConnectedSyncOutcome {
-            superseded_connection_id,
+            aborted: false,
             caps_changed,
             skills_changed,
         }
@@ -992,6 +1281,9 @@ impl BodyRegistry {
 
     async fn reconcile_connector(&self, spec: &BodySpec) {
         self.stop_connector(&spec.id).await;
+        if !spec.enabled {
+            return;
+        }
         match &spec.transport {
             BodyTransportSpec::ReverseWs => {}
             BodyTransportSpec::Stdio {
@@ -1000,6 +1292,7 @@ impl BodyRegistry {
                 cwd,
                 env,
             } => {
+                let secret_env = self.vault.get_body_secret_env(&spec.id);
                 let transport = StdioTransport::spawn(
                     spec.id.clone(),
                     StdioLaunchSpec {
@@ -1007,6 +1300,7 @@ impl BodyRegistry {
                         args: args.clone(),
                         cwd: cwd.clone(),
                         env: env.clone(),
+                        secret_env,
                     },
                     Arc::clone(&self.runtime_config),
                     self.transport_event_tx.clone(),

@@ -10,7 +10,7 @@
 //! - Upcall #3 (`Hook`): `< 1 ms` KV-cache-safe `BeforeInfer` hook (`embodied_state`).
 //! - Upcall #4 (`Signal`): `Bots` (`BotStatus::Closed`), `Auth` (`TokenRevoked`), `Custom`
 //!   (`realtime` Floor Control), plus emitting `<namespace>.*`.
-//! - Upcall #5 (`Control`): 24 symmetrical `<namespace>.*` RPCs (`control.rs`, `doctor.rs`).
+//! - Upcall #5 (`Control`): 27 symmetrical `<namespace>.*` RPCs (`control.rs`, `doctor.rs`).
 //!
 //! Transport event architecture:
 //! - Fast-path events (`Perception`, `MediaFrame`, `ControlAck`, `ExecuteAck`, `SenseResult`,
@@ -53,7 +53,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::body::transport::ws_server::ReverseWsTransport;
-use crate::body::{BodyRegistry, BodyTransportEvent};
+use crate::body::{BodyRegistry, BodyTransportEvent, InstallConnectionResult};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
@@ -77,6 +77,7 @@ const MAX_PROJECTED_ATTACH_SCHEMA_BYTES: usize = 8_192;
 enum SlowBodyWork {
     Connected {
         body_id: String,
+        connection_id: u64,
         superseded_connection_id: Option<u64>,
         reset_cerebellum: Option<(String, String)>,
         handshake: Box<BodyHandshake>,
@@ -218,9 +219,14 @@ impl EmbodiedManager {
                         "invalid ws_listen_addr '{addr_str}': {err}"
                     ))
                 })?;
+                let enabled_check = {
+                    let bodies_ref = Arc::clone(&bodies);
+                    Arc::new(move |id: &str| bodies_ref.is_enabled(id))
+                };
                 let listener = ReverseWsTransport::start(
                     addr,
                     Arc::clone(&vault),
+                    enabled_check,
                     Arc::clone(&runtime_config),
                     event_tx.clone(),
                     &lifecycle_cancel,
@@ -286,9 +292,14 @@ impl EmbodiedManager {
                 return;
             }
         };
+        let enabled_check = {
+            let bodies_ref = Arc::clone(&self.bodies);
+            Arc::new(move |id: &str| bodies_ref.is_enabled(id))
+        };
         match ReverseWsTransport::start(
             addr,
             Arc::clone(&self.vault),
+            enabled_check,
             Arc::clone(&self.runtime_config),
             self.event_tx.clone(),
             &self.lifecycle_cancel,
@@ -584,6 +595,7 @@ impl EmbodiedManager {
         match work {
             SlowBodyWork::Connected {
                 body_id,
+                connection_id,
                 superseded_connection_id,
                 reset_cerebellum,
                 handshake,
@@ -595,8 +607,22 @@ impl EmbodiedManager {
                 }
                 let outcome = self
                     .bodies
-                    .finish_connected_io(&body_id, superseded_connection_id, *handshake)
+                    .finish_connected_io(
+                        &body_id,
+                        connection_id,
+                        superseded_connection_id,
+                        *handshake,
+                    )
                     .await;
+                if outcome.aborted {
+                    if outcome.caps_changed {
+                        self.sync_all_capabilities().await;
+                    }
+                    if outcome.skills_changed {
+                        self.sync_all_skills().await;
+                    }
+                    return;
+                }
                 self.sessions.ensure_session_loop(&body_id).await;
                 if let Err(error) = self.sessions.sync_control_hold(&body_id).await {
                     warn!(%body_id, %error, "failed to restore control hold");
@@ -652,12 +678,24 @@ impl EmbodiedManager {
                 handshake,
                 handle,
             } => {
-                let superseded_connection_id = self.bodies.install_live_connection(
+                let superseded_connection_id = match self.bodies.install_live_connection(
                     &body_id,
                     connection_id,
                     (*handshake).clone(),
                     handle,
-                );
+                ) {
+                    InstallConnectionResult::Installed {
+                        superseded_connection_id,
+                    } => superseded_connection_id,
+                    InstallConnectionResult::RejectedDisabled => {
+                        debug!(
+                            body_id = %body_id,
+                            connection_id,
+                            "rejected late connection for disabled or removed body"
+                        );
+                        return;
+                    }
+                };
                 let reset_cerebellum = self
                     .sessions
                     .begin_connected_session(&body_id, superseded_connection_id.is_some());
@@ -665,6 +703,7 @@ impl EmbodiedManager {
                     &body_id,
                     SlowBodyWork::Connected {
                         body_id: body_id.clone(),
+                        connection_id,
                         superseded_connection_id,
                         reset_cerebellum,
                         handshake,
@@ -835,6 +874,7 @@ impl EmbodiedManager {
         let (dynamic_group_name, grace_expires_at_ms) = self.bodies.mounted_group_info(body_id);
         Ok(BodySummary {
             has_token: self.vault.has_body_token(body_id),
+            secret_env_keys: self.vault.body_secret_env_keys(body_id),
             online: self.bodies.is_online(body_id),
             handshake: self.bodies.handshake(body_id),
             dynamic_group_name,
@@ -866,6 +906,9 @@ impl EmbodiedManager {
                 );
             }
             row.insert("online".to_owned(), json!(snap.online));
+            if !spec.enabled {
+                row.insert("enabled".to_owned(), json!(false));
+            }
             row.insert("state".to_owned(), json!(snap.state));
             if let Some(ref bound_bot_id) = snap.bound_bot_id {
                 row.insert("bound_bot_id".to_owned(), json!(bound_bot_id));

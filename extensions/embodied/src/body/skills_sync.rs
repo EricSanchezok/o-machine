@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use crate::body::registry::{BodyRegistry, CachedBodySkills};
 use crate::contract::{
     BodyHandshake, BodyTransportSpec, DEFAULT_EMBODIED_GROUP, EmbodiedError, Result, TOOL_OBSERVE,
-    TOOL_SET_DIRECTIVE, sanitize_untrusted_text,
+    TOOL_SET_DIRECTIVE, sanitize_untrusted_text, validate_env_map,
 };
 
 const MAX_DYNAMIC_INSTRUCTIONS_BYTES: usize = 1_536;
@@ -240,12 +240,13 @@ pub(super) fn build_dynamic_body_group(
 pub(super) fn validate_transport_spec(transport: &BodyTransportSpec) -> Result<()> {
     match transport {
         BodyTransportSpec::ReverseWs => Ok(()),
-        BodyTransportSpec::Stdio { command, .. } => {
+        BodyTransportSpec::Stdio { command, env, .. } => {
             if command.trim().is_empty() {
                 return Err(EmbodiedError::InvalidArgument(
                     "stdio transport requires non-empty command".to_owned(),
                 ));
             }
+            validate_env_map(env)?;
             Ok(())
         }
         BodyTransportSpec::ForwardWs { url } => {

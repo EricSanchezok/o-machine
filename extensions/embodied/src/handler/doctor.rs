@@ -103,21 +103,31 @@ impl EmbodiedManager {
         });
 
         let specs = self.bodies.list_specs();
+        let enabled_count = specs.iter().filter(|s| s.enabled).count();
+        let disabled_count = specs.len().saturating_sub(enabled_count);
         let missing_tokens: Vec<String> = specs
             .iter()
             .filter(|s| {
-                matches!(s.transport, BodyTransportSpec::ReverseWs)
+                s.enabled
+                    && matches!(s.transport, BodyTransportSpec::ReverseWs)
                     && !self.vault.has_body_token(&s.id)
             })
             .map(|s| s.id.clone())
             .collect();
         let online = self.bodies.online_body_count();
         let active = self.sessions.active_session_count();
+        let disabled_suffix = if disabled_count > 0 {
+            format!(", {disabled_count} disabled")
+        } else {
+            String::new()
+        };
         checks.push(if missing_tokens.is_empty() {
             DoctorCheck {
                 name: "bodies".to_owned(),
                 status: DoctorStatus::Pass,
-                summary: format!("{online}/{} online, {active} active sessions", specs.len()),
+                summary: format!(
+                    "{online}/{enabled_count} enabled online{disabled_suffix}, {active} active sessions"
+                ),
                 details: None,
             }
         } else {
@@ -125,8 +135,7 @@ impl EmbodiedManager {
                 name: "bodies".to_owned(),
                 status: DoctorStatus::Warn,
                 summary: format!(
-                    "{online}/{} online, {active} active ({} missing reverse-WS token)",
-                    specs.len(),
+                    "{online}/{enabled_count} enabled online{disabled_suffix}, {active} active ({} missing reverse-WS token)",
                     missing_tokens.len()
                 ),
                 details: Some(format!("missing tokens: {}", missing_tokens.join(", "))),

@@ -31,7 +31,13 @@ const OUTBOUND_QUEUE_CAP: usize = 128;
 /// Supervised outbound WebSocket connector handle for one `ForwardWs` Body.
 pub(crate) struct ForwardWsTransport {
     cancel: CancelToken,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for ForwardWsTransport {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl std::fmt::Debug for ForwardWsTransport {
@@ -80,13 +86,18 @@ impl ForwardWsTransport {
                 backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
             }
         });
-        Self { cancel, task }
+        Self {
+            cancel,
+            task: Some(task),
+        }
     }
 
     /// Stops the outbound reconnect loop and drops any active WebSocket stream.
-    pub(crate) async fn shutdown(self) {
+    pub(crate) async fn shutdown(mut self) {
         self.cancel.cancel();
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 

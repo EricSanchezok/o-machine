@@ -23,22 +23,23 @@ use serde_json::json;
 
 use crate::contract::{
     BodyBindCerebellumRequest, BodyIdRequest, BodyListRequest, BodyListResponse, BodyPatchRequest,
-    BodySafetyLockRequest, BodySenseRpcRequest, BodySenseRpcResponse, BodySummary,
-    BodyTokenCreateResponse, BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET,
-    CONTROL_BODY_LIST, CONTROL_BODY_LOCK, CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE,
-    CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK,
-    CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_CATALOG, CONTROL_CEREBELLUM_DISCOVER_MODELS,
-    CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH,
-    CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT,
-    CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT,
-    CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    CerebellumCatalogResponse, CerebellumDiscoverModelsRequest, CerebellumDiscoverModelsResponse,
-    CerebellumDraftSpec, CerebellumIdRequest, CerebellumListRequest, CerebellumListResponse,
-    CerebellumPatchRequest, CerebellumSummary, CerebellumTestReport, CerebellumTestRequest,
-    CerebellumUpsertRequest, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport,
-    EmbodiedStatusReport, RemoveResponse, SessionDetachRequest, SessionEmergencyStopRequest,
-    SessionEmergencyStopResponse, SessionListRequest, SessionListResponse, SessionSnapshot,
-    SessionTraceRequest, SessionTraceResponse,
+    BodySafetyLockRequest, BodySenseRpcRequest, BodySenseRpcResponse, BodySetEnabledRequest,
+    BodySummary, BodyTokenCreateResponse, BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM,
+    CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK, CONTROL_BODY_PATCH,
+    CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_SET_ENABLED, CONTROL_BODY_TOKEN_CREATE,
+    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT,
+    CONTROL_CEREBELLUM_CATALOG, CONTROL_CEREBELLUM_DISCOVER_MODELS, CONTROL_CEREBELLUM_GET,
+    CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE,
+    CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH,
+    CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST,
+    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, CerebellumCatalogResponse,
+    CerebellumDiscoverModelsRequest, CerebellumDiscoverModelsResponse, CerebellumDraftSpec,
+    CerebellumIdRequest, CerebellumListRequest, CerebellumListResponse, CerebellumPatchRequest,
+    CerebellumSummary, CerebellumTestReport, CerebellumTestRequest, CerebellumUpsertRequest,
+    EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport, EmbodiedStatusReport, RemoveResponse,
+    SessionDetachRequest, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
+    SessionListRequest, SessionListResponse, SessionSnapshot, SessionTraceRequest,
+    SessionTraceResponse,
 };
 
 mod sealed {
@@ -258,6 +259,18 @@ impl<'a, T: EmbodiedControlTransport> EmbodiedControlHandle<'a, T> {
         self.call_typed(CONTROL_BODY_PATCH, req).await
     }
 
+    /// Hot-enables or disables an external Body Adapter (`"<ns>.body.set_enabled"`).
+    pub async fn body_set_enabled(&self, body_id: &str, enabled: bool) -> sdk::Result<BodySummary> {
+        self.call_typed(
+            CONTROL_BODY_SET_ENABLED,
+            &BodySetEnabledRequest {
+                body_id: body_id.to_owned(),
+                enabled,
+            },
+        )
+        .await
+    }
+
     /// Removes a Body and revokes its token (`"<ns>.body.remove"`).
     pub async fn body_remove(&self, body_id: &str) -> sdk::Result<RemoveResponse> {
         self.call_typed(
@@ -402,6 +415,12 @@ pub trait EmbodiedControlClient: EmbodiedControlTransport {
     async fn embodied_body_upsert(&self, req: &BodyUpsertRequest) -> sdk::Result<BodySummary>;
     /// Partially updates an external Body Adapter (`"embodied.body.patch"`).
     async fn embodied_body_patch(&self, req: &BodyPatchRequest) -> sdk::Result<BodySummary>;
+    /// Hot-enables or disables an external Body Adapter (`"embodied.body.set_enabled"`).
+    async fn embodied_body_set_enabled(
+        &self,
+        body_id: &str,
+        enabled: bool,
+    ) -> sdk::Result<BodySummary>;
     /// Removes a Body (`"embodied.body.remove"`).
     async fn embodied_body_remove(&self, body_id: &str) -> sdk::Result<RemoveResponse>;
     /// Binds a Body to a remote Cerebellum (`"embodied.body.bind_cerebellum"`).
@@ -556,6 +575,16 @@ impl<T: EmbodiedControlTransport + Sized> EmbodiedControlClient for T {
     async fn embodied_body_patch(&self, req: &BodyPatchRequest) -> sdk::Result<BodySummary> {
         EmbodiedControlHandle::default_namespace(self)
             .body_patch(req)
+            .await
+    }
+
+    async fn embodied_body_set_enabled(
+        &self,
+        body_id: &str,
+        enabled: bool,
+    ) -> sdk::Result<BodySummary> {
+        EmbodiedControlHandle::default_namespace(self)
+            .body_set_enabled(body_id, enabled)
             .await
     }
 

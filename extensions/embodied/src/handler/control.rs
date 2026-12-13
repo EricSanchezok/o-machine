@@ -14,20 +14,20 @@ use sdk::ExtensionCallContext;
 use crate::cerebellum::builtin_cerebellum_catalog;
 use crate::contract::{
     BodyBindCerebellumRequest, BodyIdRequest, BodyListRequest, BodyListResponse, BodyPatchRequest,
-    BodySafetyLockRequest, BodySenseRpcRequest, BodyTokenCreateResponse, BodyUpsertRequest,
-    CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK,
-    CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE,
-    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT,
-    CONTROL_CEREBELLUM_CATALOG, CONTROL_CEREBELLUM_DISCOVER_MODELS, CONTROL_CEREBELLUM_GET,
-    CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE,
-    CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH,
-    CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST,
-    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, CerebellumDiscoverModelsRequest,
-    CerebellumIdRequest, CerebellumListRequest, CerebellumPatchRequest, CerebellumTestRequest,
-    CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, EMBODIED_CONTROL_NAMESPACE, EmbodiedError,
-    EmbodiedStatusReport, RemoveResponse, Result, SessionDetachRequest,
-    SessionEmergencyStopRequest, SessionEmergencyStopResponse, SessionListRequest,
-    SessionListResponse, SessionTraceRequest,
+    BodySafetyLockRequest, BodySenseRpcRequest, BodySetEnabledRequest, BodyTokenCreateResponse,
+    BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST,
+    CONTROL_BODY_LOCK, CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE,
+    CONTROL_BODY_SET_ENABLED, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE,
+    CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_CATALOG,
+    CONTROL_CEREBELLUM_DISCOVER_MODELS, CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST,
+    CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST,
+    CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP,
+    CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, CerebellumDiscoverModelsRequest, CerebellumIdRequest,
+    CerebellumListRequest, CerebellumPatchRequest, CerebellumTestRequest, CerebellumUpsertRequest,
+    DEFAULT_EMBODIED_GROUP, EMBODIED_CONTROL_NAMESPACE, EmbodiedError, EmbodiedStatusReport,
+    RemoveResponse, Result, SessionDetachRequest, SessionEmergencyStopRequest,
+    SessionEmergencyStopResponse, SessionListRequest, SessionListResponse, SessionTraceRequest,
 };
 use crate::handler::{EmbodiedManager, decode_args, encode_value};
 use crate::host_port::EmbodiedHostPort as _;
@@ -65,6 +65,23 @@ fn control_access_tier(action: &str) -> ControlAccessTier {
 }
 
 impl EmbodiedManager {
+    /// Completes runtime teardown for a disabled Body: detaches any active lease with `SoftPause`
+    /// while the live socket is still open, removes session state, stops connectors/sockets,
+    /// clears skills & unmounts dynamic capability group, and syncs capabilities/skills to `oms`.
+    async fn finalize_body_disable(&self, body_id: &str, reason: &str) {
+        let sent_soft_pause = self.sessions.teardown_disabled_body(body_id, reason).await;
+        let (caps_changed, skills_changed) = self
+            .bodies
+            .disconnect_and_unmount(body_id, reason, !sent_soft_pause)
+            .await;
+        if caps_changed {
+            self.sync_all_capabilities().await;
+        }
+        if skills_changed {
+            self.sync_all_skills().await;
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) async fn handle_control_action(
         &self,
@@ -207,6 +224,9 @@ impl EmbodiedManager {
                 let mut bodies = Vec::with_capacity(specs.len());
                 for s in specs {
                     let summary = self.build_body_summary(&s.id)?;
+                    if req.enabled.is_some_and(|e| summary.spec.enabled != e) {
+                        continue;
+                    }
                     if req.online.is_some_and(|o| summary.online != o) {
                         continue;
                     }
@@ -231,13 +251,32 @@ impl EmbodiedManager {
             CONTROL_BODY_UPSERT => {
                 let req: BodyUpsertRequest = decode_args(payload)?;
                 let spec = self.bodies.upsert(req).await?;
-                self.sessions.on_cerebellum_binding_changed(&spec.id).await;
+                if spec.enabled {
+                    self.sessions.on_cerebellum_binding_changed(&spec.id).await;
+                } else {
+                    self.finalize_body_disable(&spec.id, "body disabled by operator")
+                        .await;
+                }
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_PATCH => {
                 let req: BodyPatchRequest = decode_args(payload)?;
                 let spec = self.bodies.patch(req).await?;
-                self.sessions.on_cerebellum_binding_changed(&spec.id).await;
+                if spec.enabled {
+                    self.sessions.on_cerebellum_binding_changed(&spec.id).await;
+                } else {
+                    self.finalize_body_disable(&spec.id, "body disabled by operator")
+                        .await;
+                }
+                encode_value(self.build_body_summary(&spec.id)?)
+            }
+            CONTROL_BODY_SET_ENABLED => {
+                let req: BodySetEnabledRequest = decode_args(payload)?;
+                let spec = self.bodies.set_enabled(&req.body_id, req.enabled).await?;
+                if !spec.enabled {
+                    self.finalize_body_disable(&spec.id, "body disabled by operator")
+                        .await;
+                }
                 encode_value(self.build_body_summary(&spec.id)?)
             }
             CONTROL_BODY_REMOVE => {

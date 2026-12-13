@@ -90,6 +90,8 @@ pub const CONTROL_BODY_UPSERT: &str = "body.upsert";
 pub const CONTROL_BODY_PATCH: &str = "body.patch";
 /// Remove a Body registry entry (disconnects and unregisters its dynamic tools).
 pub const CONTROL_BODY_REMOVE: &str = "body.remove";
+/// Hot-enable or disable a Body without deleting its config, Reverse-WS token, or vault secrets.
+pub const CONTROL_BODY_SET_ENABLED: &str = "body.set_enabled";
 /// Bind or clear a Body's default remote Cerebellum (`null` = Brain-only `none` mode).
 pub const CONTROL_BODY_BIND_CEREBELLUM: &str = "body.bind_cerebellum";
 /// Mint a fresh Bearer token for a Reverse-WS Body (returned once; stored hashed).

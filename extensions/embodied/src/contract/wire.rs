@@ -76,6 +76,10 @@ pub struct BodySpec {
     pub display_name: Option<String>,
     /// Transport configuration.
     pub transport: BodyTransportSpec,
+    /// Whether this Body is enabled (`false` prevents connector spawn and rejects inbound sessions
+    /// without deleting config, Reverse-WS tokens, or vault secrets).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Optional default remote Cerebellum ID (`None` means Brain-only unless overridden or mode-default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_cerebellum_id: Option<String>,
@@ -691,7 +695,7 @@ pub enum BodyEvent {
     },
 }
 
-const fn default_true() -> bool {
+pub(crate) const fn default_true() -> bool {
     true
 }
 
