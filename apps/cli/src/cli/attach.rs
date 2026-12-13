@@ -39,14 +39,44 @@ pub async fn upload_attachment(
     Ok((part, receipt))
 }
 
-/// Detects a standard IANA MIME type using magic-byte inspection first, falling back to
-/// extension matching via [`infer_mime_type`].
+/// Detects a standard IANA MIME type using magic-byte inspection first, refining ZIP/XML
+/// container formats (`.docx`, `.xlsx`, `.pptx`, `.svg`) and falling back to [`infer_mime_type`].
 #[must_use]
 pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
     if let Some(kind) = infer::get(bytes) {
-        return kind.mime_type();
+        let detected = kind.mime_type();
+        if detected == "application/zip"
+            && let Some(refined) = refine_zip_container_mime(ext.as_deref())
+        {
+            return refined;
+        }
+        if detected == "text/xml" && ext.as_deref() == Some("svg") {
+            return "image/svg+xml";
+        }
+        return detected;
     }
     infer_mime_type(path)
+}
+
+fn refine_zip_container_mime(ext: Option<&str>) -> Option<&'static str> {
+    match ext {
+        Some("docx") => {
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
+        Some("xlsx") => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        Some("pptx") => {
+            Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
+        Some("odt") => Some("application/vnd.oasis.opendocument.text"),
+        Some("ods") => Some("application/vnd.oasis.opendocument.spreadsheet"),
+        Some("odp") => Some("application/vnd.oasis.opendocument.presentation"),
+        Some("epub") => Some("application/epub+zip"),
+        _ => None,
+    }
 }
 
 /// Infers a clean standard IANA MIME type from a file's extension, defaulting to
@@ -57,6 +87,9 @@ pub fn infer_mime_type(path: &Path) -> &'static str {
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase);
+    if let Some(ooxml) = refine_zip_container_mime(ext.as_deref()) {
+        return ooxml;
+    }
     match ext.as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -65,12 +98,18 @@ pub fn infer_mime_type(path: &Path) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
+        Some("doc") => "application/msword",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("ppt") => "application/vnd.ms-powerpoint",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
         Some("ogg") => "audio/ogg",
         Some("m4a") => "audio/mp4",
-        Some("mp4") => "video/mp4",
+        Some("flac") => "audio/flac",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
         Some("json") => "application/json",
         Some("toml") => "application/toml",
         Some("yaml" | "yml") => "application/yaml",

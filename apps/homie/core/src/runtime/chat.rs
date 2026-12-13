@@ -947,30 +947,86 @@ pub fn generate_idempotency_key() -> String {
     format!("homie-{ts}-{suffix:016x}")
 }
 
-/// Detects MIME type from raw file bytes via `infer`, falling back to common text extensions.
+/// Detects a canonical IANA MIME type from raw magic bytes via `infer`, refining ZIP/XML
+/// container formats (such as `.docx`/`.xlsx`/`.pptx`/`.svg`) and falling back to extension lookup.
 pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
-    if let Some(kind) = infer::get(bytes) {
-        return kind.mime_type().to_owned();
-    }
-    match path
+    let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("txt" | "log") => "text/plain; charset=utf-8",
-        Some("md" | "markdown") => "text/markdown; charset=utf-8",
-        Some("json") => "application/json",
-        Some("csv") => "text/csv; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
+        .map(str::to_ascii_lowercase);
+
+    if let Some(kind) = infer::get(bytes) {
+        let detected = kind.mime_type();
+        if detected == "application/zip"
+            && let Some(refined) = refine_zip_container_mime(ext.as_deref())
+        {
+            return refined.to_owned();
+        }
+        if detected == "text/xml" && ext.as_deref() == Some("svg") {
+            return "image/svg+xml".to_owned();
+        }
+        return detected.to_owned();
+    }
+
+    infer_extension_mime(ext.as_deref()).to_owned()
+}
+
+fn refine_zip_container_mime(ext: Option<&str>) -> Option<&'static str> {
+    match ext {
+        Some("docx") => {
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
+        Some("xlsx") => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        Some("pptx") => {
+            Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
+        Some("odt") => Some("application/vnd.oasis.opendocument.text"),
+        Some("ods") => Some("application/vnd.oasis.opendocument.spreadsheet"),
+        Some("odp") => Some("application/vnd.oasis.opendocument.presentation"),
+        Some("epub") => Some("application/epub+zip"),
+        _ => None,
+    }
+}
+
+fn infer_extension_mime(ext: Option<&str>) -> &'static str {
+    if let Some(ooxml) = refine_zip_container_mime(ext) {
+        return ooxml;
+    }
+    match ext {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
         Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("doc") => "application/msword",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("json") => "application/json",
+        Some("toml") => "application/toml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("csv") => "text/csv",
+        Some("md" | "markdown") => "text/markdown",
+        Some(
+            "txt" | "log" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "c" | "h" | "cpp"
+            | "sh",
+        ) => "text/plain",
+        Some("html" | "htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
         _ => "application/octet-stream",
     }
-    .to_owned()
 }
 
 /// Joins a server origin (`https://host:port`) with a presigned relative `url_path` (`/?ticket=...`).

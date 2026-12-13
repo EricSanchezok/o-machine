@@ -283,6 +283,109 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
     Ok(())
 }
 
+#[tokio::test]
+async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("panel-mac").await?;
+    let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
+
+    // Deliver one normal reply first so a bubble is populated, then activate Panel chat suppression.
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "call-send-initial",
+        "send",
+        json!({ "target": source_id, "text": "Initial bubble before Panel opens" }),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "before panel".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+    wait_for_event(&mut rx, "initial reply", |ev| {
+        matches!(
+            ev,
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
+        )
+    })
+    .await?;
+    assert!(!runtime.avatar_snapshot().bubbles.is_empty());
+
+    // Activating Panel chat clears existing bubbles immediately and suppresses new ones while
+    // preserving live BoopFace animations and lossless UTF-8 attachment uploads.
+    runtime.set_bubble_suppressed(true);
+    assert!(runtime.avatar_snapshot().bubbles.is_empty());
+    assert_eq!(runtime.avatar_snapshot().unread_count, 0);
+    // Drain any pre-suppression Turn 1 events still buffered in `rx` before asserting Turn 2.
+    while rx.try_recv().is_ok() {}
+
+    let utf8_file = dir.path().join("中文报告.docx");
+    std::fs::write(&utf8_file, b"PK\x03\x04\x14\x00\x00\x00\x00\x00test-docx")?;
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "call-send-suppressed",
+        "send",
+        json!({ "target": source_id, "text": "Panel reply stays off pet-bubble" }),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "panel chat with utf8 docx".to_owned(),
+            attachment_paths: vec![utf8_file.display().to_string()],
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+
+    let mut saw_thinking_animation = false;
+    loop {
+        let ev = timeout_op("suppressed turn event", rx.recv()).await??;
+        match ev {
+            HomieEvent::AvatarChanged(intent) => {
+                if intent.phase == AvatarPhase::Thinking {
+                    saw_thinking_animation = true;
+                }
+                assert!(
+                    intent.bubbles.is_empty(),
+                    "pet bubbles must stay suppressed while Panel chat is active"
+                );
+                assert_eq!(intent.unread_count, 0);
+            }
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == ChatMessageRole::Assistant)
+                        .count()
+                        >= 2 =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_thinking_animation);
+    let final_snap = runtime.chat_snapshot();
+    assert!(final_snap.messages.iter().any(|m| {
+        m.parts.iter().any(|p| {
+            matches!(
+                p,
+                ChatPart::Attachment { name, mime, .. }
+                    if name.as_deref() == Some("中文报告.docx")
+                        && mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+        })
+    }));
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
 async fn drain_turn_two_events(
     rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
 ) -> TestResult<(usize, usize)> {

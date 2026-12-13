@@ -236,6 +236,7 @@ fn configure_pet_window(app: &AppHandle, is_unpaired: bool) {
 fn configure_pet_satellites(app: &AppHandle) {
     if let Some(pet_tray) = app.get_webview_window(WINDOW_PET_TRAY) {
         let _ = pet_tray.set_decorations(false);
+        let _ = pet_tray.set_focusable(true);
         let _ = pet_tray.set_size(LogicalSize::new(
             f64::from(PET_TRAY_WIDTH_PT),
             f64::from(PET_TRAY_HEIGHT_PT),
@@ -383,6 +384,44 @@ fn any_homie_window_focused(app: &AppHandle) -> bool {
 
 fn emit_panel_open(app: &AppHandle, open: bool) {
     let _ = app.emit(EVENT_WINDOW_PANEL_STATE, PanelWindowState { open });
+    sync_panel_chat_suppression(app);
+}
+
+/// Returns `true` when Box 2 (`panel`) is open/frontmost AND currently showing the `chat` tab.
+pub(crate) fn is_panel_viewing_chat(app: &AppHandle) -> bool {
+    app.state::<HomieAppState>()
+        .with_panel_ctrl(|ctrl| ctrl.is_viewing_chat())
+}
+
+/// Updates whether Box 2 (`panel`) is currently displaying the primary `chat` view and reconciles
+/// `PetBubble` suppression accordingly.
+pub(crate) fn set_panel_chat_active(app: &AppHandle, active: bool) {
+    let transitioned = app
+        .state::<HomieAppState>()
+        .with_panel_ctrl(|ctrl| ctrl.set_on_chat_tab(active));
+    if transitioned {
+        sync_panel_chat_suppression(app);
+    }
+}
+
+fn sync_panel_chat_suppression(app: &AppHandle) {
+    let viewing_chat = is_panel_viewing_chat(app);
+    app.state::<HomieAppState>()
+        .runtime()
+        .set_bubble_suppressed(viewing_chat);
+    overlay::sync_pet_bubble_from_runtime(app);
+}
+
+/// Brings a Tauri webview window to key focus AND makes its underlying `WKWebView` the macOS
+/// `NSWindow`'s first responder (`wry::WebView::focus`), ensuring TSM / IMK CJK IMEs attach to
+/// `WKContentView` instead of remaining on the parent `TaoView`.
+pub(crate) fn focus_webview_window(app: &AppHandle, label: &str) {
+    if let Some(win) = app.get_webview_window(label) {
+        let _ = win.set_focusable(true);
+        let _ = win.set_focus();
+        let webview: &tauri::Webview = win.as_ref();
+        let _ = webview.set_focus();
+    }
 }
 
 fn read_panel_os_flags(app: &AppHandle) -> (bool, bool) {
@@ -460,7 +499,7 @@ pub(crate) fn focus_panel(app: &AppHandle) {
         let _ = panel.unminimize();
     }
     let _ = panel.show();
-    let _ = panel.set_focus();
+    focus_webview_window(app, WINDOW_PANEL);
     if transitioned {
         emit_panel_open(app, true);
     }
@@ -479,8 +518,8 @@ pub(crate) fn focus_panel(app: &AppHandle) {
             };
             if let Some(win) = app_handle.get_webview_window(WINDOW_PANEL) {
                 let _ = win.show();
-                let _ = win.set_focus();
             }
+            focus_webview_window(&app_handle, WINDOW_PANEL);
             if transitioned {
                 emit_panel_open(&app_handle, true);
             }

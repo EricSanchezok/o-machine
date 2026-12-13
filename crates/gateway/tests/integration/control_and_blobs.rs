@@ -1059,5 +1059,46 @@ async fn verify_client_surface_sdk_round_trips(admin: &gateway::OMachineClient) 
         .telemetry()
         .metrics_series(None, None, Some(10))
         .await?;
+
+    // UTF-8 / Chinese filenames round-trip cleanly across upload, HEAD, GET, and RFC 5987 presigned download.
+    let utf8_name = "录屏2026-12-13 测试.mov";
+    let utf8_bytes = Bytes::from_static(b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00qt  ");
+    let utf8_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "video/quicktime",
+            Some(utf8_name.to_owned()),
+            utf8_bytes.clone(),
+        ))
+        .await?;
+    assert_eq!(utf8_receipt.name.as_deref(), Some(utf8_name));
+
+    let utf8_meta = admin.blobs().head(&utf8_receipt.id).await?;
+    assert_eq!(utf8_meta.name.as_deref(), Some(utf8_name));
+
+    let utf8_downloaded = admin.blobs().download(&utf8_receipt.id).await?;
+    assert_eq!(utf8_downloaded.name.as_deref(), Some(utf8_name));
+    assert_eq!(utf8_downloaded.bytes, utf8_bytes);
+
+    let utf8_ticket = admin
+        .blobs()
+        .presign(
+            &utf8_receipt.id,
+            Some(60),
+            proto::control::BlobDisposition::Attachment,
+        )
+        .await?;
+    let utf8_ticket_url = format!("{}{}", admin.active_endpoint(), utf8_ticket.url_path);
+    let utf8_resp = reqwest::Client::new().get(&utf8_ticket_url).send().await?;
+    assert_eq!(utf8_resp.status().as_u16(), 200);
+    let utf8_cd = utf8_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        utf8_cd.contains("filename*=UTF-8''") && utf8_cd.contains("%E5%BD%95%E5%B1%8F"),
+        "expected RFC 5987 UTF-8 Content-Disposition, got '{utf8_cd}'"
+    );
     Ok(())
 }

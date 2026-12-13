@@ -125,6 +125,35 @@ function renderAttachmentPart(msgId: string, part: Extract<ChatPart, { type: 'at
     );
   }
 
+  const isVideo = part.mime.startsWith('video/') && Boolean(part.presignedUrl);
+  if (isVideo && part.presignedUrl) {
+    const url = part.presignedUrl;
+    return (
+      <div key={`${msgId}-vid-${part.blobId}`} className="space-y-1">
+        {/* biome-ignore lint/a11y/useMediaCaption: user-uploaded personal video attachments have no caption track */}
+        <video
+          src={url}
+          controls
+          preload="metadata"
+          playsInline
+          className="max-h-56 max-w-full rounded-md bg-wash shadow-float"
+        />
+        {part.name ? (
+          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(ev) => handleExternalLinkClick(url, ev)}
+            className="inline-flex max-w-full items-center gap-1 text-2xs text-muted transition-colors hover:text-secondary"
+          >
+            <FileIcon className="h-3 w-3 shrink-0" />
+            <span className="truncate">{part.name}</span>
+          </a>
+        ) : null}
+      </div>
+    );
+  }
+
   const label = part.name ?? part.blobId.slice(0, 14);
   const content = (
     <span className="inline-flex items-center gap-1.5 rounded-pill bg-wash px-3 py-1 text-xs text-secondary">
@@ -156,15 +185,22 @@ function MessageHoverActions({
   message,
   copyableText,
   onReply,
+  visible = false,
 }: {
   message: ChatMessage;
   copyableText: string;
   onReply: (target: ChatReplyTarget) => void;
+  visible?: boolean;
 }) {
   const { copied, copy } = useCopyFeedback();
 
   return (
-    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+    <div
+      className={cn(
+        'flex shrink-0 items-center gap-0.5',
+        !visible && 'opacity-0 transition-opacity group-hover:opacity-100',
+      )}
+    >
       {message.eventId !== null ? (
         <button
           type="button"
@@ -234,49 +270,72 @@ function ReplyQuoteStrip({
   );
 }
 
-function UserDeliveryStatus({
-  delivery,
+function deliveryReceiptLabel(delivery: ChatDeliveryState): string | null {
+  switch (delivery.state) {
+    case 'sending':
+      return '发送中';
+    case 'delivered':
+      return '已送达';
+    case 'processing':
+      return '已读';
+    case 'settled':
+    case 'failed':
+      return null;
+  }
+}
+
+function UserBubbleSideSlot({
+  message,
+  copyableText,
+  onReply,
   onCancelTurn,
 }: {
-  delivery: ChatDeliveryState;
+  message: ChatMessage;
+  copyableText: string;
+  onReply: (target: ChatReplyTarget) => void;
   onCancelTurn: (turnId: number) => void;
 }) {
-  if (delivery.state === 'settled') return null;
-
-  if (delivery.state === 'sending') {
-    return <span className="text-2xs text-muted">发送中…</span>;
-  }
-
-  if (delivery.state === 'delivered') {
-    return <span className="text-2xs text-muted">已送达</span>;
-  }
-
-  if (delivery.state === 'processing') {
-    return (
-      <div className="inline-flex items-center gap-1.5 text-2xs text-muted">
-        <span className="relative flex h-1.5 w-1.5 shrink-0">
-          <span className="homie-pulse-ring absolute inline-flex h-full w-full rounded-pill bg-accent" />
-          <span className="relative inline-flex h-1.5 w-1.5 rounded-pill bg-accent" />
-        </span>
-        <span>已读</span>
-        <button
-          type="button"
-          aria-label="取消这条处理"
-          title="取消"
-          onClick={() => onCancelTurn(delivery.turnId)}
-          className="inline-flex cursor-pointer items-center gap-0.5 rounded-pill px-1.5 py-0.5 text-2xs text-muted opacity-0 transition-all outline-none group-hover:opacity-100 hover:bg-err-wash hover:text-err"
-        >
-          <CloseIcon className="h-2.5 w-2.5" />
-          <span>取消</span>
-        </button>
-      </div>
-    );
-  }
+  const receiptLabel = deliveryReceiptLabel(message.delivery);
+  const processingTurnId = message.delivery.state === 'processing' ? message.delivery.turnId : null;
 
   return (
-    <div className="inline-flex max-w-[80%] items-center gap-1 text-2xs text-err">
-      <WarningIcon className="h-3 w-3 shrink-0" />
-      <span className="truncate">{delivery.message}</span>
+    <div className="relative flex min-w-10 shrink-0 items-center justify-end pb-0.5">
+      <div className="pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
+        {processingTurnId !== null ? (
+          <button
+            type="button"
+            aria-label="取消这条处理"
+            title="取消"
+            onClick={() => onCancelTurn(processingTurnId)}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-sm text-muted transition-colors outline-none hover:bg-err-wash hover:text-err"
+          >
+            <CloseIcon className="h-3 w-3" />
+          </button>
+        ) : null}
+        <MessageHoverActions
+          message={message}
+          copyableText={copyableText}
+          onReply={onReply}
+          visible
+        />
+      </div>
+
+      <span className="pointer-events-none absolute right-0 bottom-1 transition-opacity duration-150 group-hover:opacity-0">
+        <AnimatePresence mode="wait" initial={false}>
+          {receiptLabel ? (
+            <motion.span
+              key={receiptLabel}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.14 }}
+              className="block whitespace-nowrap text-2xs leading-none text-muted/60 select-none"
+            >
+              {receiptLabel}
+            </motion.span>
+          ) : null}
+        </AnimatePresence>
+      </span>
     </div>
   );
 }
@@ -328,7 +387,12 @@ function MessageItem({
         ) : null}
 
         <div className="flex max-w-full items-end justify-end gap-1.5">
-          <MessageHoverActions message={message} copyableText={copyableText} onReply={onReply} />
+          <UserBubbleSideSlot
+            message={message}
+            copyableText={copyableText}
+            onReply={onReply}
+            onCancelTurn={onCancelTurn}
+          />
           <div className="max-w-[80%] space-y-2 rounded-lg rounded-br-sm bg-wash px-4 py-2.5 text-base leading-relaxed text-primary">
             {message.parts.map((part, idx) =>
               part.type === 'text' ? (
@@ -343,7 +407,12 @@ function MessageItem({
           </div>
         </div>
 
-        <UserDeliveryStatus delivery={message.delivery} onCancelTurn={onCancelTurn} />
+        {message.delivery.state === 'failed' ? (
+          <div className="inline-flex max-w-[80%] items-center gap-1 text-2xs text-err">
+            <WarningIcon className="h-3 w-3 shrink-0" />
+            <span className="truncate">{message.delivery.message}</span>
+          </div>
+        ) : null}
       </motion.div>
     );
   }

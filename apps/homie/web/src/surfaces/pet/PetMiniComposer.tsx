@@ -48,17 +48,33 @@ export function PetMiniComposer({
   onClose,
 }: PetMiniComposerProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
   const setTypingSignal = useTypingSignal(onTypingChange);
 
   const [sending, setSending] = useState(false);
   const [errorNote, setErrorNote] = useState<string | null>(null);
 
   useEffect(() => {
-    const raf = requestAnimationFrame(() => {
+    const focusInput = () => {
       inputRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(raf);
+    };
+    const raf = requestAnimationFrame(focusInput);
+    window.addEventListener('focus', focusInput);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('focus', focusInput);
+    };
   }, []);
+
+  function isImeActive(ev: KeyboardEvent<HTMLInputElement>): boolean {
+    return (
+      composingRef.current ||
+      ev.nativeEvent.isComposing ||
+      ev.keyCode === 229 ||
+      performance.now() - compositionEndedAtRef.current < 30
+    );
+  }
 
   async function handleFormSubmit(ev: FormEvent) {
     ev.preventDefault();
@@ -81,15 +97,20 @@ export function PetMiniComposer({
   }
 
   function handleKeyDown(ev: KeyboardEvent<HTMLInputElement>) {
+    if (isImeActive(ev)) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+      }
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+      }
+      return;
+    }
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
       setTypingSignal(false);
       onClose();
-      return;
-    }
-    if (ev.key === 'Enter' && ev.nativeEvent.isComposing) {
-      ev.preventDefault();
     }
   }
 
@@ -203,11 +224,21 @@ export function PetMiniComposer({
           ref={inputRef}
           type="text"
           value={draft}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={(ev) => {
+            composingRef.current = false;
+            compositionEndedAtRef.current = performance.now();
+            setTypingSignal(ev.currentTarget.value.trim().length > 0);
+          }}
           onChange={(ev) => {
             const next = ev.target.value;
             onDraftChange(next);
             setErrorNote(null);
-            setTypingSignal(next.trim().length > 0);
+            if (!composingRef.current) {
+              setTypingSignal(next.trim().length > 0);
+            }
           }}
           onBlur={() => setTypingSignal(false)}
           onKeyDown={handleKeyDown}
@@ -221,7 +252,7 @@ export function PetMiniComposer({
                   : '跟 Homie 说点什么…'
           }
           aria-label="桌宠快捷消息"
-          className="min-w-0 flex-1 bg-transparent px-0.5 py-1 text-xs text-primary placeholder:text-muted outline-none"
+          className="min-w-0 flex-1 bg-transparent px-0.5 py-1 text-xs text-primary placeholder:text-muted outline-none select-text"
         />
 
         <motion.button

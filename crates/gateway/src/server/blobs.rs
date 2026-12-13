@@ -31,7 +31,10 @@ use serde_json::json;
 use super::auth::{error_response, extract_http_bearer, map_kernel_error};
 use super::{MaybePeerIp, ServerState};
 use crate::error::GatewayError;
-use crate::protocol::{ByteRange, HEADER_BLOB_NAME, HEADER_BLOB_PINNED, sanitize_header_filename};
+use crate::protocol::{
+    ByteRange, HEADER_BLOB_NAME, HEADER_BLOB_PINNED, format_attachment_content_disposition,
+    percent_decode_utf8, percent_encode_utf8, sanitize_header_filename,
+};
 
 const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 const BLOB_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
@@ -145,7 +148,9 @@ pub(super) async fn handle_upload(
     let name = headers
         .get(HEADER_BLOB_NAME)
         .and_then(|v| v.to_str().ok())
-        .or(query.name.as_deref())
+        .map(percent_decode_utf8)
+        .or(query.name)
+        .as_deref()
         .and_then(sanitize_header_filename);
 
     let mut writer = match state
@@ -370,25 +375,15 @@ fn apply_blob_headers(
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     let sanitized_name = meta.name.as_deref().and_then(sanitize_header_filename);
     if let Some(ref name) = sanitized_name
-        && let Ok(val) = HeaderValue::from_str(name)
+        && let Ok(val) = HeaderValue::from_str(&percent_encode_utf8(name))
     {
         headers.insert(HeaderName::from_static(HEADER_BLOB_NAME), val);
     }
     if ticket_disposition == Some(BlobDisposition::Attachment) {
-        let cd = match sanitized_name {
-            Some(ref name) => {
-                let safe: String = name
-                    .chars()
-                    .filter(|&c| c != '"' && c != '\\' && c != ';')
-                    .collect();
-                if safe.is_empty() {
-                    "attachment".to_owned()
-                } else {
-                    format!("attachment; filename=\"{safe}\"")
-                }
-            }
-            None => "attachment".to_owned(),
-        };
+        let cd = sanitized_name.as_deref().map_or_else(
+            || "attachment".to_owned(),
+            format_attachment_content_disposition,
+        );
         if let Ok(val) = HeaderValue::from_str(&cd) {
             headers.insert(CONTENT_DISPOSITION, val);
         }

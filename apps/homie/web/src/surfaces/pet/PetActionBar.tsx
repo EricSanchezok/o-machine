@@ -166,7 +166,7 @@ export function PetActionBar({
       onPointerMove={onPointerActivity}
       role="toolbar"
       aria-label="Homie 快捷动作"
-      className="inline-flex items-center gap-2.5"
+      className="inline-flex items-center gap-2.5 select-none"
     >
       {orbs.map((orb, index) => {
         const Icon = orb.icon;

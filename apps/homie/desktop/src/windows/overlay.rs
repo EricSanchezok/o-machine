@@ -14,7 +14,10 @@ use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _}
 use tauri_plugin_dialog::DialogExt as _;
 
 use crate::app::{HomieAppState, PetOverlayController};
-use crate::windows::{WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY, pet_body_and_area};
+use crate::windows::{
+    WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY, focus_webview_window, is_panel_viewing_chat,
+    pet_body_and_area,
+};
 
 const SATELLITE_EXIT_FALLBACK_MS: u64 = 320;
 const TRAY_BLUR_CLOSE_DELAY_MS: u64 = 80;
@@ -177,7 +180,7 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
             let _ = pet_tray.show();
         }
         if mode == PetTrayMode::Composer {
-            let _ = pet_tray.set_focus();
+            focus_webview_window(app, WINDOW_PET_TRAY);
         }
     } else {
         emit_pet_overlay(app, &state);
@@ -222,9 +225,7 @@ pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
     let picked = rx.await.unwrap_or_default();
     let state = open_pet_composer(app, picked);
     app_state.set_tray_blur_suspended(false);
-    if let Some(pet_tray) = app.get_webview_window(WINDOW_PET_TRAY) {
-        let _ = pet_tray.set_focus();
-    }
+    focus_webview_window(app, WINDOW_PET_TRAY);
     state
 }
 
@@ -309,6 +310,7 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     let pet_visible = app
         .get_webview_window(WINDOW_PET)
         .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let panel_viewing_chat = is_panel_viewing_chat(app);
     let bubble_place = compute_satellite_placements(app).map(|(_, bubble)| bubble);
 
     let action = app_state.with_pet_overlay(|ctrl| {
@@ -333,6 +335,7 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
         let should_show = !ctrl.dragging_hidden
             && pet_visible
             && !avatar.dnd
+            && !panel_viewing_chat
             && (streaming || (!avatar.bubbles.is_empty() && !ctrl.state.bubble_folded));
 
         if let Some(place) = bubble_place {

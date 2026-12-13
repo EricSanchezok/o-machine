@@ -9,9 +9,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use gateway::codec::CodecKind;
 use gateway::error::GatewayError;
 use gateway::protocol::{
-    ByteRange, SUBPROTOCOL_GZIP, SUBPROTOCOL_JSON, build_ws_url, is_loopback_endpoint,
-    is_secure_or_loopback_endpoint, normalize_endpoint_url, parse_bearer_authorization,
-    parse_ip_net, parse_ws_subprotocols, resolve_client_ip_from_xff, sanitize_header_filename,
+    ByteRange, SUBPROTOCOL_GZIP, SUBPROTOCOL_JSON, build_ws_url,
+    format_attachment_content_disposition, is_loopback_endpoint, is_secure_or_loopback_endpoint,
+    normalize_endpoint_url, parse_bearer_authorization, parse_ip_net, parse_ws_subprotocols,
+    percent_decode_utf8, percent_encode_utf8, resolve_client_ip_from_xff, sanitize_header_filename,
 };
 
 use crate::TestResult;
@@ -155,6 +156,24 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
         Some("reportX-Injected: 1.pdf")
     );
     assert_eq!(sanitize_header_filename("\r\n\t  "), None);
+
+    let utf8_name = "录屏 2026-12-13 (测试).mov";
+    let encoded = percent_encode_utf8(utf8_name);
+    assert!(encoded.is_ascii());
+    assert_eq!(percent_decode_utf8(&encoded), utf8_name);
+    assert_eq!(percent_decode_utf8("plain-report.pdf"), "plain-report.pdf");
+    assert_eq!(percent_decode_utf8("100% done.txt"), "100% done.txt");
+
+    assert_eq!(
+        format_attachment_content_disposition("report.bin"),
+        "attachment; filename=\"report.bin\""
+    );
+    let cd_utf8 = format_attachment_content_disposition("录屏2026-12-13.mov");
+    assert!(cd_utf8.is_ascii());
+    assert!(cd_utf8.starts_with("attachment; filename=\"2026-12-13.mov\"; filename*=UTF-8''"));
+    assert!(cd_utf8.contains("%E5%BD%95%E5%B1%8F"));
+    let cd_all_cjk = format_attachment_content_disposition("中文报告.docx");
+    assert!(cd_all_cjk.starts_with("attachment; filename=\"download.docx\"; filename*=UTF-8''"));
     Ok(())
 }
 

@@ -46,6 +46,8 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
 
   const handleTypingChange = useCallback(
     (active: boolean) => {
@@ -141,13 +143,19 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
   }
 
   function handleKeyDown(ev: KeyboardEvent<HTMLTextAreaElement>) {
+    const imeActive =
+      composingRef.current ||
+      ev.nativeEvent.isComposing ||
+      ev.keyCode === 229 ||
+      performance.now() - compositionEndedAtRef.current < 30;
+    if (imeActive) return;
     if (ev.key === 'Escape' && replyTarget) {
       ev.preventDefault();
       ev.stopPropagation();
       onClearReplyTarget();
       return;
     }
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.nativeEvent.isComposing) {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
       ev.preventDefault();
       void submitDraft();
     }
@@ -237,17 +245,27 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
           rows={1}
           value={draft}
           disabled={disabled}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={(ev) => {
+            composingRef.current = false;
+            compositionEndedAtRef.current = performance.now();
+            setTypingSignal(ev.currentTarget.value.trim().length > 0);
+          }}
           onChange={(ev) => {
             const next = ev.target.value;
             setDraft(next);
             adjustHeight();
-            setTypingSignal(next.trim().length > 0);
+            if (!composingRef.current) {
+              setTypingSignal(next.trim().length > 0);
+            }
           }}
           onBlur={() => setTypingSignal(false)}
           onKeyDown={handleKeyDown}
           placeholder={dragHover ? '松开添加附件…' : streaming ? '随时发下一条…' : '说点什么…'}
           aria-label="消息输入"
-          className="homie-scroll max-h-32 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-snug text-primary placeholder:text-muted outline-none disabled:opacity-45"
+          className="homie-scroll max-h-32 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-snug text-primary placeholder:text-muted outline-none select-text disabled:opacity-45"
         />
 
         {streaming && hasContent ? (

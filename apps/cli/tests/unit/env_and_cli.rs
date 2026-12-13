@@ -55,6 +55,11 @@ fn env_registry_redacts_omachine_token_and_mime_detector_maps_common_types() {
         ),
         "image/png"
     );
+    assert_eq!(
+        detect_attachment_mime(Path::new("中文报告.docx"), b"PK\x03\x04\x14\x00\x00\x00"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(infer_mime_type(Path::new("录屏.mov")), "video/quicktime");
 }
 
 #[test]

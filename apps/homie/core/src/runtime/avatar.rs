@@ -127,6 +127,27 @@ impl HomieRuntime {
         avatar
     }
 
+    /// Suppresses (`true`) or restores (`false`) proactive `PetBubble` accumulation (e.g. while
+    /// the user is actively chatting inside Box 2 `panel`) without affecting live `BoopFace`
+    /// animations (`phase`, `mood`, `cue`, `gaze`, `active_capability`).
+    pub fn set_bubble_suppressed(&self, suppressed: bool) {
+        let maybe_avatar = {
+            let mut guard = self.shared.write_state();
+            if guard.bubble_suppressed == suppressed {
+                return;
+            }
+            guard.bubble_suppressed = suppressed;
+            if suppressed && guard.clear_bubbles() {
+                Some(guard.avatar_intent())
+            } else {
+                None
+            }
+        };
+        if let Some(avatar) = maybe_avatar {
+            self.shared.emit(HomieEvent::AvatarChanged(avatar));
+        }
+    }
+
     /// Dismisses either a single floating card (`Some(bubble_id)`) or the entire unread bubble stack
     /// (`None`), keeping `unread_count` and `AvatarPhase` synchronized.
     pub fn dismiss_bubble(&self, bubble_id: Option<&str>) -> AvatarIntent {

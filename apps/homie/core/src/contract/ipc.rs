@@ -116,6 +116,9 @@ pub const CMD_WINDOW_OPEN_PANEL: &str = "homie_window_open_panel";
 pub const CMD_WINDOW_HIDE_PANEL: &str = "homie_window_hide_panel";
 /// Toggle Box 2 (`panel`) open or closed cleanly, returning its updated [`super::PanelWindowState`].
 pub const CMD_WINDOW_TOGGLE_PANEL: &str = "homie_window_toggle_panel";
+/// Report whether Box 2 (`panel`) is currently displaying the primary `chat` view so Pet suppresses
+/// duplicate reply bubbles while keeping all live avatar animations active.
+pub const CMD_WINDOW_SET_PANEL_CHAT_ACTIVE: &str = "homie_window_set_panel_chat_active";
 /// Toggle Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
 pub const CMD_WINDOW_TOGGLE_PET_DOCK: &str = "homie_window_toggle_pet_dock";
 /// Query the current single-source [`super::PetOverlayState`] for `pet`, `pet-tray`, and `pet-bubble`.
@@ -252,6 +255,10 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_OPEN_PANEL", CMD_WINDOW_OPEN_PANEL),
     ("WINDOW_HIDE_PANEL", CMD_WINDOW_HIDE_PANEL),
     ("WINDOW_TOGGLE_PANEL", CMD_WINDOW_TOGGLE_PANEL),
+    (
+        "WINDOW_SET_PANEL_CHAT_ACTIVE",
+        CMD_WINDOW_SET_PANEL_CHAT_ACTIVE,
+    ),
     ("WINDOW_TOGGLE_PET_DOCK", CMD_WINDOW_TOGGLE_PET_DOCK),
     ("WINDOW_PET_OVERLAY_STATE", CMD_WINDOW_PET_OVERLAY_STATE),
     ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),

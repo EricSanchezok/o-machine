@@ -69,6 +69,32 @@ fn panel_controller_guards_unminimize_grace_and_rejects_stale_timers() {
 }
 
 #[test]
+fn panel_controller_tracks_viewing_chat_strictly_across_open_and_tab_switches() {
+    let mut ctrl = PanelWindowController::default();
+    assert!(!ctrl.is_viewing_chat());
+
+    // Default tab is `chat`: focusing Panel activates `is_viewing_chat`.
+    assert!(ctrl.mark_focused());
+    assert!(ctrl.is_viewing_chat());
+
+    // Switching off `chat` tab clears `is_viewing_chat` while keeping `open == true`.
+    assert!(ctrl.set_on_chat_tab(false));
+    assert!(ctrl.is_open());
+    assert!(!ctrl.is_viewing_chat());
+    assert!(!ctrl.set_on_chat_tab(false));
+
+    // Switching back to `chat` tab re-activates `is_viewing_chat`.
+    assert!(ctrl.set_on_chat_tab(true));
+    assert!(ctrl.is_viewing_chat());
+
+    // Hiding Panel clears `is_viewing_chat`; switching tabs while closed does not trigger transition.
+    assert!(ctrl.mark_hidden());
+    assert!(!ctrl.is_viewing_chat());
+    assert!(!ctrl.set_on_chat_tab(false));
+    assert!(!ctrl.set_on_chat_tab(true));
+}
+
+#[test]
 fn desktop_drag_state_enforces_atomic_window_ownership_and_generations() {
     let drag = DesktopDragState::default();
 

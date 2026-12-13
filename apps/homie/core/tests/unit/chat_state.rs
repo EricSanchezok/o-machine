@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::path::Path;
+
 use o_machine_homie_core::contract::{ChatDeliveryState, ChatPart, ChatPresenceKind};
 use o_machine_homie_core::runtime::{
-    ChatState, ForegroundActivity, extract_bubble_preview, format_tool_args_json,
-    format_tool_output, summarize_tool_args,
+    ChatState, ForegroundActivity, detect_attachment_mime, extract_bubble_preview,
+    format_tool_args_json, format_tool_output, summarize_tool_args,
 };
 use proto::event::{
     AssistantTurn, Event, EventKind, EventStream, Part, StreamFrame, TrajectoryTrigger,
@@ -345,4 +347,37 @@ fn bot_tool_formatting_helpers_extract_priority_args_and_output() {
     let (summary, full) = format_tool_output(&[Part::text("line 1\nline 2")]);
     assert_eq!(summary.as_deref(), Some("line 1 line 2"));
     assert_eq!(full.as_deref(), Some("line 1\nline 2"));
+}
+
+#[test]
+fn detect_attachment_mime_refines_ooxml_zip_and_video_formats() {
+    let zip_magic = b"PK\x03\x04\x14\x00\x00\x00\x00\x00";
+    assert_eq!(
+        detect_attachment_mime(Path::new("中文报告.docx"), zip_magic),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("预算.xlsx"), zip_magic),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("演示.pptx"), zip_magic),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("归档.zip"), zip_magic),
+        "application/zip"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("数据表格.csv"), b"a,b\n1,2\n"),
+        "text/csv"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("录屏2026-12-13.mov"), b""),
+        "video/quicktime"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("icon.svg"), b"<?xml version=\"1.0\"?><svg/>"),
+        "image/svg+xml"
+    );
 }

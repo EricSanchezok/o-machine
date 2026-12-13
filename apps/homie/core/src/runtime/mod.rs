@@ -73,6 +73,7 @@ pub(crate) struct RuntimeState {
     pub(crate) audio_level: f32,
     pub(crate) unread_count: u32,
     pub(crate) bubbles: Vec<PetBubble>,
+    pub(crate) bubble_suppressed: bool,
 }
 
 impl RuntimeState {
@@ -258,6 +259,7 @@ impl HomieRuntime {
                 audio_level: 0.0,
                 unread_count: 0,
                 bubbles: Vec::new(),
+                bubble_suppressed: false,
             }),
             session: RwLock::new(None),
             workspace: tokio::sync::Mutex::new(WorkspaceSupervisor::default()),

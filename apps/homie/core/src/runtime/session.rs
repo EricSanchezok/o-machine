@@ -331,17 +331,20 @@ fn handle_data_frame(
                 };
                 let uncached = guard.chat.ingest_live_event(&event);
                 let dnd = guard.preferences.dnd;
+                let suppressed = guard.bubble_suppressed;
                 let avatar = if is_assistant {
-                    if !dnd && let Some((text, truncated)) = bubble_preview {
-                        let seq = shared.next_bubble_id();
-                        guard.push_bubble(PetBubble {
-                            id: seq,
-                            text,
-                            truncated,
-                            reply_preview,
-                        });
-                    } else {
-                        guard.unread_count = guard.unread_count.saturating_add(1);
+                    if !suppressed {
+                        if !dnd && let Some((text, truncated)) = bubble_preview {
+                            let seq = shared.next_bubble_id();
+                            guard.push_bubble(PetBubble {
+                                id: seq,
+                                text,
+                                truncated,
+                                reply_preview,
+                            });
+                        } else {
+                            guard.unread_count = guard.unread_count.saturating_add(1);
+                        }
                     }
                     Some(guard.avatar_intent())
                 } else {
@@ -430,7 +433,7 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
             || guard.chat.active_capability() != prev_capability;
         if let Some(err_msg) = stream_error {
             shared.record_cue(&mut guard, AvatarCueKind::Error);
-            if !guard.preferences.dnd {
+            if !guard.preferences.dnd && !guard.bubble_suppressed {
                 let seq = shared.next_bubble_id();
                 guard.push_bubble(PetBubble {
                     id: seq,

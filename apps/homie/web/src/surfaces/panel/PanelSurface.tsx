@@ -94,6 +94,12 @@ export function PanelSurface() {
   );
   const userToggledSidebarRef = useRef(false);
 
+  // Tell the desktop host whether Panel is currently displaying the primary `chat` view so Pet
+  // suppresses duplicate reply bubbles while keeping all live avatar animations active.
+  useEffect(() => {
+    void homieBridge.setPanelChatActive(activeTab === 'chat');
+  }, [activeTab]);
+
   // Redirect off an extension sub-page if that extension is disabled/uninstalled while open.
   useEffect(() => {
     if (!activeTab.startsWith('ext:')) return;

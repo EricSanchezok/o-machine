@@ -19,7 +19,10 @@ use crate::client::{
     parse_content_range_total, parse_profile_version_header, verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
-use crate::protocol::{HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, sanitize_header_filename};
+use crate::protocol::{
+    HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, percent_decode_utf8, percent_encode_utf8,
+    sanitize_header_filename,
+};
 
 /// Zero-cost borrowed sub-client for binary blob storage and GC (`/v1/blobs`, `blob.sweep`).
 #[derive(Debug, Clone, Copy)]
@@ -43,15 +46,16 @@ impl BlobsApi<'_> {
                 let name = name.clone();
                 let raw_bytes = raw_bytes.clone();
                 async move {
-                    let url = format!("{base}{PATH_BLOBS}");
-                    let mut req = http
+                    let url = match name.as_deref() {
+                        Some(filename) => {
+                            format!("{base}{PATH_BLOBS}?name={}", percent_encode_utf8(filename))
+                        }
+                        None => format!("{base}{PATH_BLOBS}"),
+                    };
+                    let resp = http
                         .post(url)
                         .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .header(CONTENT_TYPE, mime);
-                    if let Some(name) = name {
-                        req = req.header(HEADER_BLOB_NAME, name);
-                    }
-                    let resp = req
+                        .header(CONTENT_TYPE, mime)
                         .body(raw_bytes)
                         .send()
                         .await
@@ -124,7 +128,9 @@ impl BlobsApi<'_> {
                     let mime = header_str(resp.headers(), CONTENT_TYPE)
                         .unwrap_or("application/octet-stream")
                         .to_owned();
-                    let name = header_str(resp.headers(), HEADER_BLOB_NAME).map(str::to_owned);
+                    let name = header_str(resp.headers(), HEADER_BLOB_NAME)
+                        .map(percent_decode_utf8)
+                        .and_then(|decoded| sanitize_header_filename(&decoded));
                     let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
                     Ok((BlobData::new(mime, name, bytes), ver))
                 }
@@ -202,7 +208,9 @@ fn parse_blob_meta_headers(id: &BlobId, headers: &reqwest::header::HeaderMap) ->
     let mime = header_str(headers, CONTENT_TYPE)
         .unwrap_or("application/octet-stream")
         .to_owned();
-    let name = header_str(headers, HEADER_BLOB_NAME).map(str::to_owned);
+    let name = header_str(headers, HEADER_BLOB_NAME)
+        .map(percent_decode_utf8)
+        .and_then(|decoded| sanitize_header_filename(&decoded));
     let size_bytes = header_str(headers, CONTENT_LENGTH)
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);

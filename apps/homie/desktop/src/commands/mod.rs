@@ -74,6 +74,7 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         window::homie_window_open_panel,
         window::homie_window_hide_panel,
         window::homie_window_toggle_panel,
+        window::homie_window_set_panel_chat_active,
         window::homie_window_toggle_pet_dock,
         window::homie_window_pet_overlay_state,
         window::homie_window_set_pet_tray,

@@ -113,14 +113,27 @@ impl DesktopDragState {
     }
 }
 
-/// Pure generation-guarded state machine for Box 2 (`panel`) visibility, frontmost tracking,
-/// delayed blur checks, and macOS Dock unminimize settle windows.
-#[derive(Debug, Default)]
+/// Pure generation-guarded state machine for Box 2 (`panel`) visibility, active chat tab tracking,
+/// frontmost status, delayed blur checks, and macOS Dock unminimize settle windows.
+#[derive(Debug)]
 pub struct PanelWindowController {
     open: bool,
     frontmost: bool,
+    on_chat_tab: bool,
     generation: u64,
     unminimizing_until: Option<Instant>,
+}
+
+impl Default for PanelWindowController {
+    fn default() -> Self {
+        Self {
+            open: false,
+            frontmost: false,
+            on_chat_tab: true,
+            generation: 0,
+            unminimizing_until: None,
+        }
+    }
 }
 
 impl PanelWindowController {
@@ -236,6 +249,21 @@ impl PanelWindowController {
     #[must_use]
     pub const fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Updates whether Box 2 (`panel`) is currently displaying the primary `chat` view, returning
+    /// `true` when [`Self::is_viewing_chat`] transitioned.
+    pub fn set_on_chat_tab(&mut self, active: bool) -> bool {
+        let prev = self.is_viewing_chat();
+        self.on_chat_tab = active;
+        self.is_viewing_chat() != prev
+    }
+
+    /// Returns `true` strictly when Box 2 (`panel`) is open/frontmost AND displaying the `chat` tab.
+    #[inline]
+    #[must_use]
+    pub const fn is_viewing_chat(&self) -> bool {
+        self.open && self.on_chat_tab
     }
 }
 

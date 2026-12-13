@@ -41,6 +41,14 @@ pub(crate) fn homie_window_toggle_panel(app: AppHandle) -> PanelWindowState {
     windows::toggle_panel_visibility(&app)
 }
 
+/// Reports whether Box 2 (`panel`) is currently displaying the primary `chat` view so Pet
+/// suppresses duplicate bubbles while keeping all live avatar animations active.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_window_set_panel_chat_active(app: AppHandle, active: bool) {
+    windows::set_panel_chat_active(&app, active);
+}
+
 /// Toggles Box 1 (`pet`) half-peek edge docking against the nearest horizontal monitor edge.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]

@@ -105,6 +105,7 @@ export function PetTraySurface() {
 
   useEffect(() => {
     function handleKeyDown(ev: KeyboardEvent) {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         void setPetTray('closed');
       }
@@ -166,7 +167,7 @@ export function PetTraySurface() {
             isTauriRuntime() ? undefined : { width: PET_TRAY_WIDTH_PT, height: PET_TRAY_HEIGHT_PT }
           }
           className={cn(
-            'flex overflow-hidden bg-transparent select-none',
+            'flex overflow-hidden bg-transparent',
             placement === 'above' ? 'items-end pb-5' : 'items-start pt-4',
             alignClass,
             isTauriRuntime() ? 'h-full w-full' : 'm-auto',

@@ -351,6 +351,11 @@ export const homieBridge = {
     return invoke<PanelWindowState>(HOMIE_COMMANDS.WINDOW_TOGGLE_PANEL);
   },
 
+  async setPanelChatActive(active: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_SET_PANEL_CHAT_ACTIVE, { active });
+  },
+
   async togglePetDock(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>(HOMIE_COMMANDS.WINDOW_TOGGLE_PET_DOCK);

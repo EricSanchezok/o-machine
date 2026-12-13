@@ -43,6 +43,7 @@ export const HOMIE_COMMANDS = {
   WINDOW_OPEN_PANEL: 'homie_window_open_panel',
   WINDOW_HIDE_PANEL: 'homie_window_hide_panel',
   WINDOW_TOGGLE_PANEL: 'homie_window_toggle_panel',
+  WINDOW_SET_PANEL_CHAT_ACTIVE: 'homie_window_set_panel_chat_active',
   WINDOW_TOGGLE_PET_DOCK: 'homie_window_toggle_pet_dock',
   WINDOW_PET_OVERLAY_STATE: 'homie_window_pet_overlay_state',
   WINDOW_SET_PET_TRAY: 'homie_window_set_pet_tray',
