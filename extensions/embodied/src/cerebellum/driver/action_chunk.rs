@@ -185,6 +185,7 @@ impl CerebellumDriver for ActionChunkDriver {
                 mode: ActionMode::ActionChunk,
                 selected_option_id: None,
                 axis_choices: BTreeMap::new(),
+                axis_probabilities: BTreeMap::new(),
                 params: Map::new(),
                 action_chunk: Some(chunk),
                 stop_probability: parsed.stop_probability.map(|p| p.clamp(0.0, 1.0)),

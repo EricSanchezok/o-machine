@@ -358,12 +358,15 @@ impl EmbodiedHarness {
 // Real Loopback HTTP Mock Cerebellum Server (all 4 protocols!)
 // ---------------------------------------------------------------------------
 
+pub(crate) type MockAxisAnswers = BTreeMap<String, (String, BTreeMap<String, f32>)>;
+
 #[derive(Clone)]
 pub(crate) struct MockCerebellumConfig {
     pub(crate) delay_ms: Arc<AtomicU64>,
     pub(crate) fail_requests: Arc<AtomicBool>,
     pub(crate) selected_option: Arc<RwLock<String>>,
     pub(crate) probabilities: Arc<RwLock<BTreeMap<String, f32>>>,
+    pub(crate) axis_answers: Arc<RwLock<MockAxisAnswers>>,
     pub(crate) escalation_code: Arc<RwLock<Option<String>>>,
     pub(crate) stop_probability: Arc<RwLock<Option<f32>>>,
     pub(crate) step_requests: Arc<Mutex<Vec<Value>>>,
@@ -380,6 +383,7 @@ impl Default for MockCerebellumConfig {
                 ("opt_a".to_owned(), 0.90),
                 ("opt_b".to_owned(), 0.10),
             ]))),
+            axis_answers: Arc::new(RwLock::new(BTreeMap::new())),
             escalation_code: Arc::new(RwLock::new(None)),
             stop_probability: Arc::new(RwLock::new(None)),
             step_requests: Arc::new(Mutex::new(Vec::new())),
@@ -513,18 +517,35 @@ async fn handle_djev(
             "candidate_mass": 1.0,
         }),
     );
-    // Echo first choice for every dynamic Body-declared `axis:*` question!
+    // Echo configured axis choice or first choice for every dynamic Body-declared `axis:*` question!
+    let custom_axes = cfg
+        .axis_answers
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if let Some(questions) = payload.get("questions").and_then(Value::as_array) {
         for q in questions {
             if let Some(name) = q.get("name").and_then(Value::as_str)
-                && name.starts_with("axis:")
+                && let Some(axis_name) = name.strip_prefix("axis:")
                 && let Some(choices) = q.get("choices").and_then(Value::as_object)
-                && let Some((first_key, _)) = choices.iter().next()
             {
-                answers.insert(
-                    name.to_owned(),
-                    json!({ "choice": first_key, "confidence": 0.95 }),
-                );
+                if let Some((chosen, axis_probs)) = custom_axes.get(axis_name)
+                    && choices.contains_key(chosen)
+                {
+                    answers.insert(
+                        name.to_owned(),
+                        json!({
+                            "choice": chosen,
+                            "probabilities": axis_probs,
+                            "confidence": axis_probs.get(chosen).copied().unwrap_or(0.95),
+                        }),
+                    );
+                } else if let Some((first_key, _)) = choices.iter().next() {
+                    answers.insert(
+                        name.to_owned(),
+                        json!({ "choice": first_key, "confidence": 0.95 }),
+                    );
+                }
             }
         }
     }
@@ -1034,6 +1055,8 @@ pub(crate) fn make_handshake(
                 ("careful".to_owned(), "Careful".to_owned()),
                 ("fast".to_owned(), "Fast".to_owned()),
             ]),
+            min_hold_ms: None,
+            switch_margin: None,
         }],
         escalation_codes: vec!["goal_done".to_owned(), "blocked".to_owned()],
         domain_tools,

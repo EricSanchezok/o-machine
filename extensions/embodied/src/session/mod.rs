@@ -216,6 +216,9 @@ impl SessionCoordinator {
             if frame.control_revision < session.control_revision {
                 return;
             }
+            if frame.control_revision > session.control_revision {
+                session.axis_commits.clear();
+            }
             session.control_revision = frame.control_revision;
             session.last_perception_sequence = frame.sequence;
             session.last_perception_at_ms = Some(frame.timestamp_ms);
@@ -601,6 +604,7 @@ impl SessionCoordinator {
             session.directive = Some(directive);
             session.is_default_activity = false;
             session.hold_reason = None;
+            session.axis_commits.clear();
             session.escalation_gate.reset_for_new_directive();
             session.last_used_cerebellum_id = new_cid;
             if session.state != SessionState::BrainToolActive {
@@ -1117,6 +1121,7 @@ impl SessionCoordinator {
             .clamp(1, cfg_cap.max(1))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn prepare_control_tick(
         &self,
         body_id: &str,
@@ -1132,7 +1137,15 @@ impl SessionCoordinator {
             .clone();
 
         let now_ms = self.now_ms();
-        let (directive, session_override, remote_session_id, step_cancel, rtc_frozen_prefix) = {
+        let (
+            directive,
+            session_override,
+            remote_session_id,
+            step_cancel,
+            rtc_frozen_prefix,
+            recent_steps,
+            axis_commits,
+        ) = {
             let sessions = self
                 .sessions
                 .read()
@@ -1141,12 +1154,21 @@ impl SessionCoordinator {
             if session.state != SessionState::CerebellumActive || session.is_safety_locked() {
                 return None;
             }
+            let directive = session.directive.clone()?;
+            let recent_steps = session.recorder.recent_trajectory_runs(
+                directive.directive_revision,
+                now_ms,
+                15_000,
+                6,
+            );
             (
-                session.directive.clone()?,
+                directive,
                 session.session_cerebellum_override.clone(),
                 session.remote_session_id.clone(),
                 session.active_step_cancel.clone(),
                 session.compute_rtc_frozen_prefix(now_ms),
+                recent_steps,
+                session.axis_commits.clone(),
             )
         };
 
@@ -1230,6 +1252,8 @@ impl SessionCoordinator {
             remote_session_id,
             step_cancel,
             rtc_frozen_prefix,
+            recent_steps,
+            axis_commits,
         })
     }
 
@@ -1335,6 +1359,30 @@ impl SessionCoordinator {
         {
             return None;
         }
+        s.execute_sequence = s.execute_sequence.saturating_add(1);
+        Some(s.execute_sequence)
+    }
+
+    pub(crate) fn claim_execute_sequence_and_axes_if_active(
+        &self,
+        body_id: &str,
+        expected_directive_rev: u64,
+        expected_control_rev: u64,
+        next_axis_commits: BTreeMap<String, crate::session::hysteresis::CommittedAxisValue>,
+    ) -> Option<u64> {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = sessions.get_mut(body_id)?;
+        if s.state != SessionState::CerebellumActive
+            || s.is_safety_locked()
+            || s.directive_revision != expected_directive_rev
+            || s.control_revision != expected_control_rev
+        {
+            return None;
+        }
+        s.axis_commits = next_axis_commits;
         s.execute_sequence = s.execute_sequence.saturating_add(1);
         Some(s.execute_sequence)
     }

@@ -64,7 +64,7 @@ pub use contract::{
     CerebellumIdRequest, CerebellumListRequest, CerebellumListResponse, CerebellumMediaFrame,
     CerebellumPatchRequest, CerebellumPerceptionInput, CerebellumProtocol, CerebellumSpec,
     CerebellumStepRequest, CerebellumStepResponse, CerebellumSummary, CerebellumTestReport,
-    CerebellumUpsertRequest, CerebellumUsage, DEFAULT_EMBODIED_GROUP,
+    CerebellumTrajectoryRun, CerebellumUpsertRequest, CerebellumUsage, DEFAULT_EMBODIED_GROUP,
     DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES, DecisionAxisSpec, DetachToolArgs, Directive,
     DisconnectPolicy, DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EMBODIED_EXTENSION_ID,
     EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal, EmbodiedConfigTestReport,

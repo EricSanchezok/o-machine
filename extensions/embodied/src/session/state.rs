@@ -16,10 +16,10 @@ use tokio::task::JoinHandle;
 use crate::body::BodyConnectionHandle;
 use crate::cerebellum::ResolvedCerebellum;
 use crate::config::EmbodiedRuntimeConfig;
-use crate::contract::{BodyHandshake, Directive, SessionState};
+use crate::contract::{BodyHandshake, CerebellumTrajectoryRun, Directive, SessionState};
 use crate::session::control_loop::LatestPerceptionSlot;
 use crate::session::escalation::EscalationGate;
-use crate::session::hysteresis::HysteresisPolicy;
+use crate::session::hysteresis::{CommittedAxisValue, HysteresisPolicy};
 use crate::session::recorder::SessionRecorder;
 
 /// Snapshot passed to a single control-loop tick so zero locks are held across remote HTTP RTT.
@@ -34,6 +34,8 @@ pub(crate) struct ControlTickContext {
     pub(crate) remote_session_id: String,
     pub(crate) step_cancel: CancelToken,
     pub(crate) rtc_frozen_prefix: Vec<Vec<f32>>,
+    pub(crate) recent_steps: Vec<CerebellumTrajectoryRun>,
+    pub(crate) axis_commits: BTreeMap<String, CommittedAxisValue>,
 }
 
 pub(super) struct LastDispatchedChunk {
@@ -86,6 +88,7 @@ pub(super) struct BodySession {
     pub(super) active_mutating_tools: BTreeSet<u64>,
     pub(super) pre_tool_state: Option<SessionState>,
     pub(super) last_action_chunk: Option<LastDispatchedChunk>,
+    pub(super) axis_commits: BTreeMap<String, CommittedAxisValue>,
     pub(super) escalation_gate: EscalationGate,
     pub(super) recorder: SessionRecorder,
     pub(super) perception_slot: Arc<LatestPerceptionSlot>,
@@ -124,6 +127,7 @@ impl BodySession {
             active_mutating_tools: BTreeSet::new(),
             pre_tool_state: None,
             last_action_chunk: None,
+            axis_commits: BTreeMap::new(),
             escalation_gate: EscalationGate::default(),
             recorder: SessionRecorder::new(trace_capacity),
             perception_slot: Arc::new(LatestPerceptionSlot::new()),
@@ -195,6 +199,7 @@ impl BodySession {
         });
         self.is_default_activity = true;
         self.state = SessionState::CerebellumActive;
+        self.axis_commits.clear();
         self.escalation_gate.reset_for_new_directive();
         true
     }
@@ -226,6 +231,7 @@ impl BodySession {
         }
         self.directive_revision = self.directive_revision.saturating_add(1);
         self.state = next_state;
+        self.axis_commits.clear();
         self.human_takeover_realtime_session_id = None;
         self.human_takeover_floor_epoch = None;
         if hold_reason.is_some() {
@@ -245,6 +251,7 @@ impl BodySession {
         self.cancel_all_tools();
         self.directive = None;
         self.is_default_activity = false;
+        self.axis_commits.clear();
         self.directive_revision = self.directive_revision.saturating_add(1);
         if matches!(
             self.state,

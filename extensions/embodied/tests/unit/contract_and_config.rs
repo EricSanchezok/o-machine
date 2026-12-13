@@ -723,6 +723,8 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
                 ("slow".to_owned(), "Slow".to_owned()),
                 ("fast".to_owned(), "Fast".to_owned()),
             ]),
+            min_hold_ms: None,
+            switch_margin: None,
         }],
         escalation_codes: vec!["done".to_owned(), "blocked".to_owned()],
         domain_tools: Vec::new(),
@@ -873,8 +875,17 @@ fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResul
         name: "pace".to_owned(),
         instructions: "Duplicate".to_owned(),
         choices: BTreeMap::from([("a".to_owned(), "A".to_owned())]),
+        min_hold_ms: None,
+        switch_margin: None,
     });
     assert!(validate_body_handshake(&dup_axis, 32).is_err());
+
+    let mut bad_margin = hs.clone();
+    bad_margin.decision_axes[0].switch_margin = Some(1.5);
+    assert!(validate_body_handshake(&bad_margin, 32).is_err());
+    bad_margin.decision_axes[0].switch_margin = Some(0.25);
+    bad_margin.decision_axes[0].min_hold_ms = Some(2_000);
+    validate_body_handshake(&bad_margin, 32)?;
 
     let mut dup_stream = hs.clone();
     let stream = MediaStreamSpec {

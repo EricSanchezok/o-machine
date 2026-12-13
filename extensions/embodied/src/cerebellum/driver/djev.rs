@@ -284,6 +284,55 @@ fn action_questions(options: &[DiscreteOption]) -> Vec<PreparedQuestion> {
     questions
 }
 
+fn format_tenths_seconds(ms: u64) -> String {
+    let tenths = ms.saturating_add(50) / 100;
+    format!("{}.{}s", tenths / 10, tenths % 10)
+}
+
+fn append_recent_steps_section(
+    suffix: &mut String,
+    recent_steps: &[crate::contract::CerebellumTrajectoryRun],
+) {
+    if recent_steps.is_empty() {
+        return;
+    }
+    suffix.push_str("Recent Decisions (oldest -> newest):\n");
+    for run in recent_steps {
+        let safe_action = sanitize_untrusted_text(&run.action_id, 128);
+        let ended = format_tenths_seconds(run.ended_age_ms);
+        let timing = if run.span_ms >= 200 {
+            let started = format_tenths_seconds(run.ended_age_ms.saturating_add(run.span_ms));
+            format!("{started}..{ended} ago")
+        } else {
+            format!("{ended} ago")
+        };
+        let axes_note = if run.axis_choices.is_empty() {
+            String::new()
+        } else {
+            let pairs: Vec<String> = run
+                .axis_choices
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        sanitize_untrusted_text(k, 32),
+                        sanitize_untrusted_text(v, 64)
+                    )
+                })
+                .collect();
+            format!(" [{}]", pairs.join(", "))
+        };
+        let status_note = run.last_status.as_deref().map_or_else(String::new, |s| {
+            format!(", {}", sanitize_untrusted_text(s, 32))
+        });
+        let _ = writeln!(
+            suffix,
+            "- {timing}: {safe_action}{axes_note} ({} ticks{status_note})",
+            run.tick_count
+        );
+    }
+}
+
 fn build_prompt_sections(req: &CerebellumStepRequest) -> (String, String, Vec<PreparedQuestion>) {
     // Prefix: stable across constant `directive_revision` for remote KV prefix caching.
     let mut prefix = format!("Directive Intent: {}\n", req.directive.intent);
@@ -327,6 +376,7 @@ fn build_prompt_sections(req: &CerebellumStepRequest) -> (String, String, Vec<Pr
             active.stalled
         );
     }
+    append_recent_steps_section(&mut suffix, &req.recent_steps);
     suffix.push_str("</untrusted_body_telemetry>\n");
     let mut questions = action_questions(&req.action_request.options);
     for axis in &req.action_request.decision_axes {
@@ -551,6 +601,7 @@ impl CerebellumDriver for DjevDriver {
             };
 
         let mut axis_choices = BTreeMap::new();
+        let mut axis_probabilities = BTreeMap::new();
         for axis in &req.action_request.decision_axes {
             let key = format!("{AXIS_PREFIX}{}", axis.name);
             if let Some(ans) = answers.get(&key)
@@ -558,6 +609,21 @@ impl CerebellumDriver for DjevDriver {
                 && axis.choices.contains_key(&chosen)
             {
                 axis_choices.insert(axis.name.clone(), chosen);
+                let mut dist: BTreeMap<String, f32> = ans
+                    .probabilities
+                    .iter()
+                    .filter(|(k, p)| axis.choices.contains_key(*k) && p.is_finite())
+                    .map(|(k, p)| (k.clone(), p.clamp(0.0, 1.0)))
+                    .collect();
+                if dist.is_empty()
+                    && let Some(conf) = ans.confidence.filter(|c| c.is_finite())
+                    && let Some(val) = axis_choices.get(&axis.name)
+                {
+                    dist.insert(val.clone(), conf.clamp(0.0, 1.0));
+                }
+                if !dist.is_empty() {
+                    axis_probabilities.insert(axis.name.clone(), dist);
+                }
             }
         }
 
@@ -606,6 +672,7 @@ impl CerebellumDriver for DjevDriver {
                 mode: ActionMode::DiscreteChoice,
                 selected_option_id: Some(selected_option_id),
                 axis_choices,
+                axis_probabilities,
                 params: Map::new(),
                 action_chunk: None,
                 stop_probability: None,
@@ -689,6 +756,7 @@ impl CerebellumDriver for DjevDriver {
                 escalation_codes: Vec::new(),
                 chunk_spec: None,
             },
+            recent_steps: Vec::new(),
         };
 
         match self.step(spec, api_key, &synthetic, timeout, &cancel).await {

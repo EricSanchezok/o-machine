@@ -4167,6 +4167,8 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             name: "speed_mode".into(),
             instructions: "Choose a pace".into(),
             choices: [("walk".into(), "Walk".into()), ("run".into(), "Run".into())].into(),
+            min_hold_ms: None,
+            switch_margin: None,
         }],
         topics: [(
             "notice".into(),
@@ -5092,6 +5094,249 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
 
     body1.disconnect().await;
     body2.disconnect().await;
+    mock_cereb.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_16_temporal_cue_merge_trajectory_memory_and_axis_hysteresis() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let harness = EmbodiedHarness::start(dir.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let cereb_cfg = MockCerebellumConfig::default();
+    let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "s16_djev".to_owned(),
+            display_name: Some("S16 DJev".to_owned()),
+            protocol: CerebellumProtocol::DjevEvaluate,
+            endpoint: mock_cereb.base_url.clone(),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: serde_json::Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "s16_body".to_owned(),
+            display_name: Some("S16 Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("s16_djev".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok = harness.admin.embodied_body_token_create("s16_body").await?;
+    let mut hs = make_handshake(
+        "s16_body",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.decision_axes = vec![om_ext_embodied::DecisionAxisSpec {
+        name: "gaze".to_owned(),
+        instructions: "Choose gaze".to_owned(),
+        choices: BTreeMap::from([
+            ("natural".to_owned(), "Natural baseline gaze".to_owned()),
+            ("sight_a".to_owned(), "Look at sight A".to_owned()),
+        ]),
+        min_hold_ms: Some(10_000),
+        switch_margin: Some(0.25),
+    }];
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("s16_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "s16_attach",
+            encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH),
+            json!({ "body_id": "s16_body" }),
+        ),
+        CapabilityCall::new(
+            "s16_dir",
+            encode_remote_capability_name(
+                &harness.ext_source,
+                DEFAULT_EMBODIED_GROUP,
+                TOOL_SET_DIRECTIVE,
+            ),
+            json!({ "body_id": "s16_body", "intent": "Walk naturally" }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("s16-bot", "Test axis hysteresis and cues")
+                .with_parts(vec![Part::text("Attach s16_body and walk.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // Tick 1: commit gaze = "natural".
+    cereb_cfg
+        .axis_answers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "gaze".to_owned(),
+            (
+                "natural".to_owned(),
+                BTreeMap::from([("natural".to_owned(), 0.70), ("sight_a".to_owned(), 0.30)]),
+            ),
+        );
+    body.send_perception(simple_perception(1, "Walking along path", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await
+    );
+    {
+        let cmds = body.executes.lock().await;
+        let BodyExecutePayload::Discrete { axis_choices, .. } = &cmds[0].payload else {
+            panic!("expected discrete payload");
+        };
+        assert_eq!(
+            axis_choices.get("gaze").map(String::as_str),
+            Some("natural")
+        );
+    }
+
+    // Tick 2: weak coin-flip toward "sight_a" (0.55 vs 0.45 -> margin 0.10 < 0.25) inside 10s hold
+    // MUST hold "natural", AND second DJev prompt MUST contain compressed Recent Decisions!
+    // Also test cross-frame cue preservation by delaying tick 2 slightly while pushing seq 2 + seq 3.
+    cereb_cfg
+        .axis_answers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "gaze".to_owned(),
+            (
+                "sight_a".to_owned(),
+                BTreeMap::from([("natural".to_owned(), 0.45), ("sight_a".to_owned(), 0.55)]),
+            ),
+        );
+    let mut p2 = simple_perception(2, "Walking past oak", None);
+    p2.cues.push(om_ext_embodied::SensoryCue {
+        source: "minecraft_audio".to_owned(),
+        text: "creeper hiss 6m behind".to_owned(),
+        age_ms: 80,
+    });
+    let mut p3 = simple_perception(3, "Walking past river", None);
+    p3.cues.push(om_ext_embodied::SensoryCue {
+        source: "minecraft_world".to_owned(),
+        text: "river ahead".to_owned(),
+        age_ms: 40,
+    });
+    // Send p2 and p3 back-to-back while delaying mock cerebellum so p2's cue is merged if skipped.
+    cereb_cfg.delay_ms.store(150, Ordering::Relaxed);
+    body.send_perception(p2).await?;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    body.send_perception(p3).await?;
+    let mut p4 = simple_perception(4, "Still walking", None);
+    p4.cues.clear();
+    body.send_perception(p4).await?;
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() >= 2
+        })
+        .await
+    );
+    cereb_cfg.delay_ms.store(0, Ordering::Relaxed);
+    {
+        let cmds = body.executes.lock().await;
+        let BodyExecutePayload::Discrete { axis_choices, .. } = &cmds[1].payload else {
+            panic!("expected discrete payload");
+        };
+        assert_eq!(
+            axis_choices.get("gaze").map(String::as_str),
+            Some("natural"),
+            "weak coin-flip inside min_hold_ms must keep committed axis value"
+        );
+    }
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        assert!(reqs.len() >= 2);
+        let all_suffixes: String = reqs
+            .iter()
+            .filter_map(|r| r.get("suffix").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_suffixes.contains("Recent Decisions (oldest -> newest):"),
+            "expected compressed recent decisions in DJev prompt suffix, got: {all_suffixes}"
+        );
+        assert!(
+            all_suffixes.contains("creeper hiss 6m behind"),
+            "transient cue from skipped frame must be preserved across Latest-Wins overwrite: {all_suffixes}"
+        );
+    }
+
+    // Tick 3: strong confident switch to "sight_a" (0.85 vs 0.15 -> margin 0.70 >= 0.25) MUST switch immediately!
+    let prev_exec_count = body.executes.lock().await.len();
+    cereb_cfg
+        .axis_answers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "gaze".to_owned(),
+            (
+                "sight_a".to_owned(),
+                BTreeMap::from([("natural".to_owned(), 0.15), ("sight_a".to_owned(), 0.85)]),
+            ),
+        );
+    body.send_perception(simple_perception(5, "Clear landmark ahead", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() > prev_exec_count
+        })
+        .await
+    );
+    {
+        let cmds = body.executes.lock().await;
+        let last = cmds.last().ok_or("missing final execute command")?;
+        let BodyExecutePayload::Discrete { axis_choices, .. } = &last.payload else {
+            panic!("expected discrete payload");
+        };
+        assert_eq!(
+            axis_choices.get("gaze").map(String::as_str),
+            Some("sight_a"),
+            "high-margin axis switch must break min_hold_ms immediately"
+        );
+    }
+
+    body.disconnect().await;
     mock_cereb.shutdown().await;
     harness.shutdown().await;
     Ok(())

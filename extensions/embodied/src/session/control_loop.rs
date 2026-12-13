@@ -23,15 +23,31 @@ use crate::contract::{
     ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyPerceptionFrame,
     CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
     CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
-    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SessionState, SessionTraceEntry,
+    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SensoryCue, SessionState,
+    SessionTraceEntry,
 };
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
-use crate::session::hysteresis::evaluate_discrete_hysteresis;
+use crate::session::hysteresis::{evaluate_axis_hysteresis, evaluate_discrete_hysteresis};
 
-/// Latest-Wins perception slot feeding one Body's single-in-flight control loop.
+const MAX_CARRIED_CUES: usize = 16;
+const MAX_MERGED_CUES: usize = 12;
+const CARRIED_CUE_TTL_MS: i64 = 15_000;
+
+struct CarriedCue {
+    cue: SensoryCue,
+    observed_at_ms: i64,
+}
+
+struct LatestSlotState {
+    latest: Option<BodyPerceptionFrame>,
+    carried_cues: Vec<CarriedCue>,
+}
+
+/// Latest-Wins perception slot feeding one Body's single-in-flight control loop while preserving
+/// transient `cues` across skipped frames.
 pub(crate) struct LatestPerceptionSlot {
-    latest: StdMutex<Option<BodyPerceptionFrame>>,
+    state: StdMutex<LatestSlotState>,
     notify: Notify,
 }
 
@@ -39,43 +55,172 @@ impl LatestPerceptionSlot {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            latest: StdMutex::new(None),
+            state: StdMutex::new(LatestSlotState {
+                latest: None,
+                carried_cues: Vec::new(),
+            }),
             notify: Notify::new(),
         }
     }
 
-    /// Replaces any unconsumed frame with `frame` (Latest-Wins) and wakes the control loop.
+    /// Replaces any unconsumed frame with `frame` (Latest-Wins), preserving transient cues from
+    /// any overwritten frame, and wakes the control loop.
     pub(crate) fn push(&self, frame: BodyPerceptionFrame) {
         {
             let mut slot = self
-                .latest
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.as_ref().is_some_and(|existing| {
+            if slot.latest.as_ref().is_some_and(|existing| {
                 frame.sequence <= existing.sequence && existing.sequence > 0
             }) {
                 return;
             }
-            *slot = Some(frame);
+            if let Some(prev) = slot.latest.replace(frame) {
+                for cue in prev.cues {
+                    let observed_at_ms = prev
+                        .timestamp_ms
+                        .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+                    if let Some(existing) = slot
+                        .carried_cues
+                        .iter_mut()
+                        .find(|c| c.cue.source == cue.source && c.cue.text == cue.text)
+                    {
+                        if observed_at_ms > existing.observed_at_ms {
+                            existing.observed_at_ms = observed_at_ms;
+                            existing.cue = cue;
+                        }
+                    } else {
+                        slot.carried_cues.push(CarriedCue {
+                            cue,
+                            observed_at_ms,
+                        });
+                    }
+                }
+                let cutoff = prev.timestamp_ms.saturating_sub(CARRIED_CUE_TTL_MS);
+                slot.carried_cues.retain(|c| c.observed_at_ms >= cutoff);
+                if slot.carried_cues.len() > MAX_CARRIED_CUES {
+                    let overflow = slot.carried_cues.len() - MAX_CARRIED_CUES;
+                    slot.carried_cues.drain(0..overflow);
+                }
+            }
         }
         self.notify.notify_one();
     }
 
-    /// Takes the latest unconsumed frame if present.
+    /// Takes the latest unconsumed frame if present, merging any cues carried across skipped frames.
     pub(crate) fn take(&self) -> Option<BodyPerceptionFrame> {
-        self.latest
+        let mut slot = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frame = slot.latest.take()?;
+        let carried = std::mem::take(&mut slot.carried_cues);
+        if !carried.is_empty() {
+            let cutoff = frame.timestamp_ms.saturating_sub(CARRIED_CUE_TTL_MS);
+            let mut merged: Vec<(i64, SensoryCue)> = Vec::new();
+            for item in carried {
+                if item.observed_at_ms < cutoff {
+                    continue;
+                }
+                let age_ms = u64::try_from(
+                    frame
+                        .timestamp_ms
+                        .saturating_sub(item.observed_at_ms)
+                        .max(0),
+                )
+                .unwrap_or(0);
+                merged.push((
+                    item.observed_at_ms,
+                    SensoryCue {
+                        source: item.cue.source,
+                        text: item.cue.text,
+                        age_ms,
+                    },
+                ));
+            }
+            for cue in frame.cues {
+                let observed_at_ms = frame
+                    .timestamp_ms
+                    .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+                if let Some((prev_ts, prev_cue)) = merged
+                    .iter_mut()
+                    .find(|(_, c)| c.source == cue.source && c.text == cue.text)
+                {
+                    if observed_at_ms >= *prev_ts {
+                        *prev_ts = observed_at_ms;
+                        *prev_cue = cue;
+                    }
+                } else {
+                    merged.push((observed_at_ms, cue));
+                }
+            }
+            merged.sort_by_key(|(ts, _)| *ts);
+            let start = merged.len().saturating_sub(MAX_MERGED_CUES);
+            frame.cues = merged.into_iter().skip(start).map(|(_, cue)| cue).collect();
+        }
+        Some(frame)
     }
 
-    /// Discards any queued perception frame captured before a newly dispatched `ActionChunk` or
-    /// across transport reconnect / supersede.
+    /// If a newer perception arrived while pacing, returns the newer frame with any cues from
+    /// `earlier` preserved; otherwise returns `earlier` unchanged.
+    pub(crate) fn take_newer_merging(&self, earlier: BodyPerceptionFrame) -> BodyPerceptionFrame {
+        let Some(mut newer) = self.take() else {
+            return earlier;
+        };
+        if earlier.cues.is_empty() {
+            return newer;
+        }
+        let cutoff = newer.timestamp_ms.saturating_sub(CARRIED_CUE_TTL_MS);
+        let mut merged: Vec<(i64, SensoryCue)> = Vec::new();
+        for cue in earlier.cues {
+            let observed_at_ms = earlier
+                .timestamp_ms
+                .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+            if observed_at_ms < cutoff {
+                continue;
+            }
+            let age_ms = u64::try_from(newer.timestamp_ms.saturating_sub(observed_at_ms).max(0))
+                .unwrap_or(0);
+            merged.push((
+                observed_at_ms,
+                SensoryCue {
+                    source: cue.source,
+                    text: cue.text,
+                    age_ms,
+                },
+            ));
+        }
+        for cue in newer.cues {
+            let observed_at_ms = newer
+                .timestamp_ms
+                .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+            if let Some((prev_ts, prev_cue)) = merged
+                .iter_mut()
+                .find(|(_, c)| c.source == cue.source && c.text == cue.text)
+            {
+                if observed_at_ms >= *prev_ts {
+                    *prev_ts = observed_at_ms;
+                    *prev_cue = cue;
+                }
+            } else {
+                merged.push((observed_at_ms, cue));
+            }
+        }
+        merged.sort_by_key(|(ts, _)| *ts);
+        let start = merged.len().saturating_sub(MAX_MERGED_CUES);
+        newer.cues = merged.into_iter().skip(start).map(|(_, cue)| cue).collect();
+        newer
+    }
+
+    /// Discards any queued perception frame and carried cues across `ActionChunk` or reconnect.
     pub(crate) fn clear_stale(&self) {
-        *self
-            .latest
+        let mut slot = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.latest = None;
+        slot.carried_cues.clear();
     }
 
     /// Wakes the control loop (for example after `set_directive` or `unlock`).
@@ -145,12 +290,12 @@ pub(crate) fn spawn_body_control_loop(
                     {
                         break;
                     }
-                    // After pacing sleep, check if an even newer perception arrived (Latest-Wins).
-                    if let Some(newer) = slot.take() {
-                        last_tick_started = Some(Instant::now());
-                        process_single_tick(&coordinator, &body_id, &slot, newer).await;
-                        continue;
-                    }
+                    // After pacing sleep, check if an even newer perception arrived (Latest-Wins)
+                    // while preserving transient cues from the superseded frame.
+                    let chosen = slot.take_newer_merging(frame);
+                    last_tick_started = Some(Instant::now());
+                    process_single_tick(&coordinator, &body_id, &slot, chosen).await;
+                    continue;
                 }
             }
 
@@ -245,6 +390,7 @@ async fn process_single_tick(
             ),
             chunk_spec,
         },
+        recent_steps: ctx.recent_steps.clone(),
     };
 
     let response = match coordinator
@@ -422,6 +568,7 @@ async fn process_single_tick(
     let mut execute_sequence: Option<u64> = None;
     let mut execute_status = None;
     let mut trace_note: Option<String> = None;
+    let mut effective_axis_choices = response.decision.axis_choices.clone();
     let disposition = if halt_before_execute {
         HysteresisDecisionKind::HaltedByEscalation
     } else {
@@ -439,12 +586,25 @@ async fn process_single_tick(
                         disp,
                         HysteresisDecisionKind::Executed | HysteresisDecisionKind::Preempted
                     ) {
-                        if let Some(exec_seq) = coordinator.claim_execute_sequence_if_active(
-                            body_id,
-                            current_rev,
-                            frame.control_revision,
-                        ) {
-                            let valid_until_ms = coordinator.now_ms().saturating_add(
+                        let now_ms = coordinator.now_ms();
+                        let (filtered_axes, next_commits) = evaluate_axis_hysteresis(
+                            &step_req.action_request.decision_axes,
+                            &response.decision.axis_choices,
+                            &response.decision.axis_probabilities,
+                            &ctx.axis_commits,
+                            disp == HysteresisDecisionKind::Preempted,
+                            now_ms,
+                        );
+                        effective_axis_choices = filtered_axes;
+                        if let Some(exec_seq) = coordinator
+                            .claim_execute_sequence_and_axes_if_active(
+                                body_id,
+                                current_rev,
+                                frame.control_revision,
+                                next_commits,
+                            )
+                        {
+                            let valid_until_ms = now_ms.saturating_add(
                                 i64::try_from(budget_ms.saturating_mul(3).max(1_500))
                                     .unwrap_or(1_500),
                             );
@@ -456,7 +616,7 @@ async fn process_single_tick(
                                 valid_until_ms,
                                 payload: BodyExecutePayload::Discrete {
                                     option_id: option_id.clone(),
-                                    axis_choices: response.decision.axis_choices.clone(),
+                                    axis_choices: effective_axis_choices.clone(),
                                     params: response.decision.params.clone(),
                                 },
                             };
@@ -575,7 +735,7 @@ async fn process_single_tick(
         body_id,
         SessionTraceEntry {
             usage: response.usage.clone(),
-            axis_choices: response.decision.axis_choices.clone(),
+            axis_choices: effective_axis_choices,
             frame_age_ms: Some(
                 coordinator
                     .now_ms()

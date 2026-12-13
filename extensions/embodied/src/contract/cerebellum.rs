@@ -383,7 +383,7 @@ pub struct DiscreteOption {
 
 /// Dynamic Body-declared auxiliary decision axis evaluated in parallel by `djev_evaluate` or
 /// structured Cerebellum drivers (zero hardcoded domain enums).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionAxisSpec {
     /// Unique axis name (e.g. `"speed_mode"`, `"grip_force"`).
     pub name: String,
@@ -391,6 +391,31 @@ pub struct DecisionAxisSpec {
     pub instructions: String,
     /// Allowed choice key -> human-readable choice description.
     pub choices: BTreeMap<String, String>,
+    /// Optional minimum commitment window in milliseconds before switching this axis on weak margin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_hold_ms: Option<u64>,
+    /// Optional probability margin `(p_new - p_current)` required to switch during `min_hold_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_margin: Option<f32>,
+}
+
+/// Run-length compressed summary of recent Cerebellum decisions under the active `directive_revision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CerebellumTrajectoryRun {
+    /// Selected primary option identifier for this run.
+    pub action_id: String,
+    /// Committed auxiliary axis choices active during this run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_choices: BTreeMap<String, String>,
+    /// Number of consecutive ticks in this run.
+    pub tick_count: u32,
+    /// Wall-clock span from first to last tick in this run (milliseconds).
+    pub span_ms: u64,
+    /// Age of the last tick in this run relative to the current request (milliseconds).
+    pub ended_age_ms: u64,
+    /// Most recent execution acknowledgement status observed for this run, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
 }
 
 /// Perception slice passed inside [`CerebellumStepRequest`].
@@ -480,6 +505,9 @@ pub struct CerebellumStepRequest {
     pub perception: CerebellumPerceptionInput,
     /// Requested action structure.
     pub action_request: CerebellumActionRequest,
+    /// Compressed recent decision trajectory under the active directive (oldest -> newest).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_steps: Vec<CerebellumTrajectoryRun>,
 }
 
 /// Continuous action chunk returned by a VLA Cerebellum.
@@ -506,6 +534,9 @@ pub struct CerebellumDecision {
     /// Chosen values for any Body-declared `decision_axes`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axis_choices: BTreeMap<String, String>,
+    /// Optional per-axis probability distributions (`axis_name -> (choice -> probability)`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_probabilities: BTreeMap<String, BTreeMap<String, f32>>,
     /// Optional structured command parameters (`StructuredCommand`).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub params: Map<String, Value>,

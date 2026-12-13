@@ -258,6 +258,14 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
                 "body.handshake decision_axes require non-empty name and choices".to_owned(),
             ));
         }
+        if let Some(margin) = axis.switch_margin
+            && (!margin.is_finite() || !(0.0..=1.0).contains(&margin))
+        {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "body.handshake decision_axis '{}' switch_margin must be finite and within 0.0..=1.0",
+                axis.name
+            )));
+        }
         if !seen_axes.insert(axis.name.as_str()) {
             return Err(EmbodiedError::InvalidArgument(format!(
                 "body.handshake declares duplicate decision_axis '{}'",

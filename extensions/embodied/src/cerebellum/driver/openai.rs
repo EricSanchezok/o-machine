@@ -307,6 +307,7 @@ Rules:\n\
                 mode: req.action_request.mode,
                 selected_option_id,
                 axis_choices: valid_axes,
+                axis_probabilities: BTreeMap::new(),
                 params: output.params,
                 action_chunk: None,
                 stop_probability: output.stop_probability.map(|p| p.clamp(0.0, 1.0)),
@@ -379,6 +380,7 @@ Rules:\n\
                 escalation_codes: Vec::new(),
                 chunk_spec: None,
             },
+            recent_steps: Vec::new(),
         };
 
         match self.step(spec, api_key, &synthetic, timeout, &cancel).await {
