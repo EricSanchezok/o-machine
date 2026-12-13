@@ -124,14 +124,6 @@ function ProcessToolRow({ call }: { call: BotToolCall }) {
           hasDetail ? 'cursor-pointer hover:bg-wash' : 'cursor-default',
         )}
       >
-        {call.status === 'running' ? (
-          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-pill bg-accent" />
-        ) : call.status === 'staged' ? (
-          <span className="h-1.5 w-1.5 shrink-0 rounded-pill bg-warn" />
-        ) : call.status === 'error' ? (
-          <span className="h-1.5 w-1.5 shrink-0 rounded-pill bg-err" />
-        ) : null}
-
         <span title={call.name} className="shrink-0 font-mono text-xs font-medium text-primary">
           {displayName}
         </span>
@@ -143,7 +135,9 @@ function ProcessToolRow({ call }: { call: BotToolCall }) {
         )}
 
         <span className="flex shrink-0 items-center gap-1.5">
-          {call.status === 'error' ? (
+          {call.status === 'running' ? (
+            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-pill bg-accent" />
+          ) : call.status === 'error' ? (
             <span className="text-2xs font-medium text-err">失败</span>
           ) : call.status === 'staged' ? (
             <span className="text-2xs text-muted">待生效</span>
@@ -262,12 +256,7 @@ export function BotProcessBlockView({
     });
   };
 
-  const toolCalls = block.items.filter(
-    (item): item is Extract<BotProcessItem, { type: 'tool_call' }> => item.type === 'tool_call',
-  );
-  const toolCount = toolCalls.length;
-  const hasToolError = toolCalls.some((item) => item.call.status === 'error');
-  const hasError = hasToolError || Boolean(block.lastError);
+  const toolCount = block.items.filter((item) => item.type === 'tool_call').length;
 
   const singleReasoning =
     !live && !block.lastError && block.items.length === 1 && block.items[0]?.type === 'reasoning'
@@ -319,10 +308,6 @@ export function BotProcessBlockView({
         ) : null}
 
         <span className="truncate font-medium">{headerLabel}</span>
-
-        {!live && hasError ? (
-          <span className="shrink-0 text-2xs font-medium text-err">· 有异常</span>
-        ) : null}
 
         {canExpand ? (
           open ? (
