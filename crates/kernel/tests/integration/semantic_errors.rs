@@ -158,6 +158,7 @@ async fn args_parse_error_short_circuits_before_hooks_even_for_all_optional_tool
         CapabilityGroupMeta {
             name: "opt".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -218,6 +219,7 @@ async fn not_found_fuzzy_suggestions_respect_prefix_priority_and_caller_visibili
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -236,6 +238,7 @@ async fn not_found_fuzzy_suggestions_respect_prefix_priority_and_caller_visibili
         CapabilityGroupMeta {
             name: "ws".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Workspace shell".to_owned()),
             instructions: None,
         },
@@ -369,6 +372,7 @@ async fn exposure_and_policy_denials_provide_actionable_remediation_hints() -> T
         CapabilityGroupMeta {
             name: "ws".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Workspace".to_owned()),
             instructions: None,
         },
@@ -540,6 +544,7 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
         CapabilityGroupMeta {
             name: "custom".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -721,6 +726,7 @@ async fn uncompilable_third_party_schema_registers_gracefully_and_executes() -> 
         CapabilityGroupMeta {
             name: "thirdparty".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -763,6 +769,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
         CapabilityGroupMeta {
             name: "hk".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },

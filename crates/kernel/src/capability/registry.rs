@@ -149,6 +149,8 @@ pub struct CapabilityGroupMeta {
     pub name: String,
     /// Stage-1 exposure gate (`Foreground`, `Bot`, or `Both`).
     pub exposure: AgentExposure,
+    /// Optional portable [`proto::InterfaceContract`] advertised by this group.
+    pub interface: Option<proto::InterfaceContract>,
     /// Concise capability claim surfaced in Foreground's delegatable-groups section when
     /// `exposure.allows_bot()`.
     pub claim: Option<String>,
@@ -162,7 +164,7 @@ pub use proto::capability::{GroupClaim, GroupInstructions};
 /// Single-lock capability surface resolved once at the start of an actor turn.
 #[derive(Debug, Clone)]
 pub(crate) struct CapabilitySurface {
-    interfaces: BTreeMap<String, proto::InterfaceContract>,
+    interfaces: Arc<BTreeMap<String, proto::InterfaceContract>>,
     /// Exact encoded specs passed to `Oracle::infer` (`TurnDeps.capability_specs`).
     pub(crate) capabilities: Arc<[CapabilitySpec]>,
     /// Sorted instructions for every group with >= 1 mounted capability and non-empty instructions.
@@ -172,20 +174,28 @@ pub(crate) struct CapabilitySurface {
 }
 
 impl CapabilitySurface {
-    pub(crate) fn supports(&self, requirements: &[proto::skill::SkillRequirement]) -> bool {
-        requirements.iter().all(|required| {
-            self.interfaces.iter().any(|(group, provider)| {
+    pub(crate) fn supports(&self, requirements: &[proto::InterfaceRequirement]) -> bool {
+        surface_supports_requirements(&self.interfaces, &self.capabilities, requirements)
+    }
+}
+
+fn surface_supports_requirements(
+    interfaces: &BTreeMap<String, proto::InterfaceContract>,
+    sorted_capabilities: &[CapabilitySpec],
+    requirements: &[proto::InterfaceRequirement],
+) -> bool {
+    requirements.iter().all(|required| {
+        !required.operations.is_empty()
+            && interfaces.iter().any(|(group, provider)| {
                 provider.satisfies(&required.interface)
-                    && !required.operations.is_empty()
                     && required.operations.iter().all(|op| {
-                        let name = proto::capability::encode_capability_name(group, op);
-                        self.capabilities
+                        let name = encode_capability_name(group, op);
+                        sorted_capabilities
                             .binary_search_by(|spec| spec.name.cmp(&name))
                             .is_ok()
                     })
             })
-        })
-    }
+    })
 }
 
 /// Validated remote capability group plus its constructed [`Capability`] bridges.
@@ -224,6 +234,7 @@ struct RegisteredGroupRecord {
 struct RegistryState {
     groups: BTreeMap<String, RegisteredGroupRecord>,
     by_encoded_name: HashMap<String, (AgentExposure, ResolvedCapability)>,
+    group_interfaces: Arc<BTreeMap<String, proto::InterfaceContract>>,
     foreground_specs: Arc<[CapabilitySpec]>,
     foreground_instructions: Arc<[GroupInstructions]>,
     bot_specs: Arc<[CapabilitySpec]>,
@@ -238,6 +249,7 @@ impl Default for RegistryState {
         Self {
             groups: BTreeMap::new(),
             by_encoded_name: HashMap::new(),
+            group_interfaces: Arc::new(BTreeMap::new()),
             foreground_specs: Arc::from([]),
             foreground_instructions: Arc::from([]),
             bot_specs: Arc::from([]),
@@ -250,15 +262,9 @@ impl Default for RegistryState {
 }
 
 impl RegistryState {
-    fn interfaces(&self) -> BTreeMap<String, proto::InterfaceContract> {
-        self.groups
-            .iter()
-            .filter_map(|(name, group)| Some((name.clone(), group.interface.clone()?)))
-            .collect()
-    }
-
     fn rebuild_snapshots(&mut self) {
         self.by_encoded_name.clear();
+        let mut group_interfaces = BTreeMap::new();
         let mut foreground_specs = Vec::new();
         let mut foreground_instructions = Vec::new();
         let mut bot_specs = Vec::new();
@@ -268,6 +274,9 @@ impl RegistryState {
         let mut bot_instructions = Vec::new();
 
         for (group_name, group) in &self.groups {
+            if let Some(iface) = &group.interface {
+                group_interfaces.insert(group_name.clone(), iface.clone());
+            }
             let clean_claim = group
                 .claim
                 .as_deref()
@@ -342,6 +351,7 @@ impl RegistryState {
                 name: group_name.clone(),
                 owner: group.owner_node.as_ref().map(|(src, _)| src.clone()),
                 exposure: group.exposure,
+                interface: group.interface.clone(),
                 claim: clean_claim,
                 instructions: clean_instructions,
                 entries: group_entries,
@@ -352,6 +362,7 @@ impl RegistryState {
         bot_specs.sort_by(|a, b| a.name.cmp(&b.name));
         all_specs.sort_by(|a, b| a.name.cmp(&b.name));
 
+        self.group_interfaces = Arc::new(group_interfaces);
         self.foreground_specs = Arc::from(foreground_specs);
         self.foreground_instructions = Arc::from(foreground_instructions);
         self.bot_specs = Arc::from(bot_specs);
@@ -503,11 +514,71 @@ impl CapabilityRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CapabilitySurface {
-            interfaces: state.interfaces(),
+            interfaces: Arc::clone(&state.group_interfaces),
             capabilities: Arc::clone(&state.foreground_specs),
             group_instructions: Arc::clone(&state.foreground_instructions),
             bot_claims: Arc::clone(&state.bot_claims),
         }
+    }
+
+    /// Returns `true` when the unrestricted online Bot capability pool (`AgentExposure::allows_bot`)
+    /// satisfies every [`proto::InterfaceRequirement`] in `requirements`.
+    pub(crate) fn supports_requirements_unrestricted_bot(
+        &self,
+        requirements: &[proto::InterfaceRequirement],
+    ) -> bool {
+        if requirements.is_empty() {
+            return true;
+        }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        surface_supports_requirements(&state.group_interfaces, &state.bot_specs, requirements)
+    }
+
+    /// Returns the subset of `requirements` not satisfied by `policy`'s mounted `Bot | Both`
+    /// capabilities, evaluated directly under one read lock without cloning full capability specs.
+    pub(crate) fn missing_requirements_for_bot(
+        &self,
+        policy: &BotPolicy,
+        requirements: &[proto::InterfaceRequirement],
+    ) -> Vec<proto::InterfaceRequirement> {
+        if requirements.is_empty() {
+            return Vec::new();
+        }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unrestricted = policy.is_unrestricted_capabilities();
+        let mut missing = Vec::new();
+        for required in requirements {
+            let satisfied = !required.operations.is_empty()
+                && state.groups.iter().any(|(group_name, group)| {
+                    group
+                        .interface
+                        .as_ref()
+                        .is_some_and(|provider| provider.satisfies(&required.interface))
+                        && required.operations.iter().all(|op| {
+                            let encoded = encode_capability_name(group_name, op);
+                            group.entries.iter().any(|entry| {
+                                entry.encoded_spec.name == encoded
+                                    && entry.exposure.allows_bot()
+                                    && (unrestricted
+                                        || policy.allows_capability(
+                                            &entry.encoded_spec.name,
+                                            group_name,
+                                            entry.scope.as_ref(),
+                                        ))
+                            })
+                        })
+                });
+            if !satisfied {
+                missing.push(required.clone());
+            }
+        }
+        missing
     }
 
     /// Atomically snapshots a `Bot`'s policy-filtered capabilities and group instructions under a
@@ -519,7 +590,7 @@ impl CapabilityRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if policy.is_unrestricted_capabilities() {
             return CapabilitySurface {
-                interfaces: state.interfaces(),
+                interfaces: Arc::clone(&state.group_interfaces),
                 capabilities: Arc::clone(&state.bot_specs),
                 group_instructions: Arc::clone(&state.bot_instructions),
                 bot_claims: Arc::from([]),
@@ -559,7 +630,7 @@ impl CapabilityRegistry {
         }
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         CapabilitySurface {
-            interfaces: state.interfaces(),
+            interfaces: Arc::clone(&state.group_interfaces),
             capabilities: Arc::from(specs),
             group_instructions: Arc::from(group_instructions),
             bot_claims: Arc::from([]),
@@ -660,7 +731,7 @@ impl CapabilityRegistry {
         state.groups.insert(
             meta.name,
             RegisteredGroupRecord {
-                interface: None,
+                interface: meta.interface,
                 exposure: meta.exposure,
                 claim: linked.claim,
                 instructions: linked.instructions,

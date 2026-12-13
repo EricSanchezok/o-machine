@@ -16,7 +16,7 @@ Keep authorization in policy. Support partial mounts and replacement of remote g
 3. Declare versioned interface and operation requirements on remote skills.
 
 ## Decision Outcome
-Choose option 3. Each requirement must match one compatible group with all its operations mounted. Check the current caller surface for discovery and explicit reads. Conjunction can span multiple providers. Requirements confer no privileges. The extension resolves declared JSON attachments as bounded data.
+Choose option 3. Cloud (`SkillPutRequest`) and remote (`RemoteSkillSpec`) skills may declare `requires: Vec<InterfaceRequirement>` referencing portable `InterfaceContract` versions and unqualified operation names. Each requirement must match one compatible mounted `CapabilityGroup` (`interface: Option<InterfaceContract>`) with all listed operations available on the caller's surface (unrestricted Bot capability pool on Foreground's `# Delegatable Bot Skills`, policy-filtered surface on Bots for discovery and `read_skill`). Conjunction can span multiple providers. Requirements confer no privileges and are committed into `tree_sha256`. Separately in `extensions/embodied`, Bodies may declare `tool_blob_inputs` on `BodyHandshake` so verified host blobs travel out-of-band in `BodyInvokeToolCommand.blobs` without mutating schema-validated `args`.
 
 ## Pros and Cons of the Options
 1. Simple publication risks misleading the actor.

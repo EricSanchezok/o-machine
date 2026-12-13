@@ -134,6 +134,7 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
                 put_file("references/guide.md", &shared_ref, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     assert_eq!(rec_v1.files[0].path, "SKILL.md");
@@ -156,6 +157,7 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
                 put_file("references/guide.md", &shared_ref, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     let _ = recv_skills_changed_root(&mut obs).await?;
@@ -193,6 +195,7 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
                 put_file("references/guide.md", &shared_ref, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     assert_ne!(rec_v2.tree_sha256, rec_v1.tree_sha256);
@@ -245,6 +248,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
         CapabilityGroupMeta {
             name: "cal".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CAL_MANUAL".to_owned()),
         },
@@ -254,6 +258,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
         CapabilityGroupMeta {
             name: "repo_a".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Repo A tools".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
         },
@@ -267,6 +272,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
             description: "Generate PDF reports".to_owned(),
             files: Vec::new(),
             content: Some("# PDF Report\nInstructions".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     let _ = h
@@ -277,6 +283,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
             description: "Internal compliance checks".to_owned(),
             files: Vec::new(),
             content: Some("# Audit\nSecret steps".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     Ok(pdf)
@@ -454,6 +461,7 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
                 put_file("references/api.md", &api_md, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     let _ = h
@@ -464,6 +472,7 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
             description: "Restricted operations".to_owned(),
             files: Vec::new(),
             content: Some("# Secret Ops\nTop secret".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
 
@@ -717,6 +726,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
             description: "Durable cloud authority".to_owned(),
             files: Vec::new(),
             content: Some("# Cloud First\n".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     let _ = recv_skills_changed_root(&mut sub).await?;
@@ -1039,6 +1049,7 @@ async fn read_truncated_skill(policy: BotPolicy) -> Result<String, Box<dyn std::
             description: "Skill with 81 files".to_owned(),
             files,
             content: None,
+            requires: Vec::new(),
         })
         .await?;
 
@@ -1105,6 +1116,48 @@ async fn read_truncated_skill(policy: BotPolicy) -> Result<String, Box<dyn std::
     Ok(result_text)
 }
 
+async fn assert_foreground_advertises_bot_skill(
+    h: &TestHarness,
+    skill_name: &str,
+    group_name: &str,
+    expected_interface: &str,
+) -> TestResult {
+    h.kernel
+        .gateway()
+        .set_memory_token("op-surface", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    let fg_resp = h
+        .control(
+            "op-surface",
+            "timeline.surface",
+            json!({ "timeline": "foreground", "include_prompt": true }),
+        )
+        .await;
+    assert!(fg_resp.ok);
+    let fg_surface: proto::TimelineSurfaceSnapshot = serde_json::from_value(fg_resp.payload)?;
+    assert!(
+        fg_surface.skills.iter().any(|s| s.name == skill_name),
+        "expected Foreground delegatable skills to include Bot-only interface skill: {:?}",
+        fg_surface.skills
+    );
+    assert!(
+        fg_surface
+            .static_prompt
+            .as_deref()
+            .is_some_and(|p| p.contains(skill_name)),
+        "expected Foreground static prompt `# Delegatable Bot Skills` to advertise {skill_name}"
+    );
+    assert!(
+        h.kernel.capabilities().online_groups().iter().any(|g| {
+            g.name == group_name
+                && g.interface
+                    .as_ref()
+                    .is_some_and(|iface| iface.to_string() == expected_interface)
+        }),
+        "capability.list group summary must reflect mounted interface contract"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn skill_requirements_follow_the_callers_actual_tools() -> TestResult {
     use proto::policy::CapabilitySelector;
@@ -1123,7 +1176,7 @@ async fn skill_requirements_follow_the_callers_actual_tools() -> TestResult {
     let skill = RemoteSkillSpec {
         name: "combined-guide".into(),
         description: "Requires both operations".into(),
-        requires: vec![proto::skill::SkillRequirement {
+        requires: vec![proto::InterfaceRequirement {
             interface: proto::InterfaceContract::parse("work@1.1")?,
             operations: vec!["exec".into(), "proc".into()],
         }],
@@ -1137,6 +1190,12 @@ async fn skill_requirements_follow_the_callers_actual_tools() -> TestResult {
                 .with_skills(vec![skill]),
         )
         .await?;
+
+    // Foreground's `# Delegatable Bot Skills` must see Bot-capability-dependent skills
+    // whenever the online Bot capability pool satisfies `skill.requires`.
+    assert_foreground_advertises_bot_skill(&h, "combined-guide", "ext_portable_ws", "work@1.3")
+        .await?;
+
     for (name, restricted) in [("partial", true), ("complete", false)] {
         let mut policy = BotPolicy::default();
         if restricted {
@@ -1191,7 +1250,93 @@ async fn skill_requirements_follow_the_callers_actual_tools() -> TestResult {
         );
         let results = collect_bot_cap_results(&h, &bot.id).await?;
         assert_eq!(results[0].1, restricted);
+        if restricted {
+            assert!(
+                results[0]
+                    .2
+                    .contains("missing mounted interface capabilities (work@1.1(exec, proc))"),
+                "expected truthful missing-interface error, got: {}",
+                results[0].2
+            );
+        }
     }
     session.disconnect();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_skill_put_requires_and_local_group_interface_drive_visibility_and_tree_hash()
+-> TestResult {
+    let h = TestHarness::new();
+    let req_v1 = vec![proto::InterfaceRequirement {
+        interface: proto::InterfaceContract::parse("localtool@1.0")?,
+        operations: vec!["run".to_owned()],
+    }];
+    let first = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "cloud-conditional".to_owned(),
+            description: "Cloud skill gated on localtool".to_owned(),
+            files: Vec::new(),
+            content: Some("# Cloud Conditional".to_owned()),
+            requires: req_v1.clone(),
+        })
+        .await?;
+    assert_eq!(first.requires, req_v1);
+
+    // Updating only `requires` must change `tree_sha256` and `root_sha256` deterministically.
+    let updated = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "cloud-conditional".to_owned(),
+            description: "Cloud skill gated on localtool".to_owned(),
+            files: Vec::new(),
+            content: Some("# Cloud Conditional".to_owned()),
+            requires: vec![proto::InterfaceRequirement {
+                interface: proto::InterfaceContract::parse("localtool@1.1")?,
+                operations: vec!["run".to_owned()],
+            }],
+        })
+        .await?;
+    assert_ne!(first.tree_sha256, updated.tree_sha256);
+
+    // Before mounting a provider, Foreground's delegatable skills hide it.
+    h.kernel
+        .gateway()
+        .set_memory_token("op-cloud", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    let before_resp = h
+        .control(
+            "op-cloud",
+            "timeline.surface",
+            json!({ "timeline": "foreground" }),
+        )
+        .await;
+    assert!(before_resp.ok);
+    let before: proto::TimelineSurfaceSnapshot = serde_json::from_value(before_resp.payload)?;
+    assert!(!before.skills.iter().any(|s| s.name == "cloud-conditional"));
+
+    // Register a local Bot group advertising `localtool@1.2` -> satisfies `localtool@1.1`.
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "local_pack".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(proto::InterfaceContract::parse("localtool@1.2")?),
+            claim: Some("Local runner".to_owned()),
+            instructions: None,
+        },
+        vec![make_group_cap("run", "ok")],
+    )?;
+    let after_resp = h
+        .control(
+            "op-cloud",
+            "timeline.surface",
+            json!({ "timeline": "foreground" }),
+        )
+        .await;
+    assert!(after_resp.ok);
+    let after: proto::TimelineSurfaceSnapshot = serde_json::from_value(after_resp.payload)?;
+    assert!(after.skills.iter().any(|s| s.name == "cloud-conditional"));
     Ok(())
 }

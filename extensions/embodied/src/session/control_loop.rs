@@ -375,10 +375,15 @@ async fn process_single_tick(
         return;
     }
 
-    // A wide menu can have many equally good answers. Defer to explicit topics and stalls.
-    let ambiguous = crate::contract::CerebellumConfidence::default();
-    let confidence = if frame.projection.is_some() {
-        &ambiguous
+    // Bodies with wide equal-value menus may explicitly opt out of Gate-2 confidence escalation
+    // via `BodyProjection.suppress_confidence_escalation`, relying on `projection.topics` + stalls.
+    let suppressed_confidence = crate::contract::CerebellumConfidence::default();
+    let confidence = if frame
+        .projection
+        .as_ref()
+        .is_some_and(|p| p.suppress_confidence_escalation)
+    {
+        &suppressed_confidence
     } else {
         &response.confidence
     };
@@ -435,10 +440,11 @@ async fn process_single_tick(
                             warn!(body_id = %body_id, error = %err, "body.execute failed");
                         } else {
                             execute_sequence = Some(exec_seq);
+                            let ack_wait_ms = budget_ms.clamp(250, 1_500);
                             if let Some(Ok(Ok(ack))) = ctx
                                 .step_cancel
                                 .run_until_cancelled(tokio::time::timeout(
-                                    Duration::from_millis(1500),
+                                    Duration::from_millis(ack_wait_ms),
                                     ack_rx,
                                 ))
                                 .await

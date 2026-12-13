@@ -705,13 +705,15 @@ fn embodied_base_capability_effects_distinguish_pure_reads_from_physical_control
 
 fn sample_handshake(body_id: &str) -> BodyHandshake {
     BodyHandshake {
-        default_activity: None,
         protocol_version: BODY_PROTOCOL_VERSION.to_owned(),
         body_id: body_id.to_owned(),
         display_name: format!("Body {body_id}"),
         kind_label: Some("generic".to_owned()),
         description: Some("Test body".to_owned()),
+        domain_interface: None,
         supported_action_modes: vec![ActionMode::DiscreteChoice],
+        supports_projection_context: false,
+        default_activity: None,
         observation_schema: None,
         action_space_spec: None,
         directive_params_schema: None,
@@ -726,11 +728,12 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
         }],
         escalation_codes: vec!["done".to_owned(), "blocked".to_owned()],
         domain_tools: Vec::new(),
+        tool_blob_inputs: Vec::new(),
         skills: vec![BodySkillSpec {
-            requires: Vec::new(),
             name: "generic-manual".to_owned(),
             description: "Manual for generic test body".to_owned(),
             content: "# Generic Body\nFollow standard rules.".to_owned(),
+            requires: Vec::new(),
         }],
         disconnect_policy: om_ext_embodied::DisconnectPolicy::Stop,
         require_safety_unlock: false,
@@ -742,10 +745,86 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
 
 #[test]
 fn public_dialogue_retains_order_and_tail() -> Result<(), serde_json::Error> {
-    let packet = serde_json::json!({"event_kind":"dialogue","batch_id":"sample-1","pending":true,
+    let packet = serde_json::json!({"event_kind":"dialogue","batch_id":"sample_1","pending":true,
         "lines":[{"sequence":1,"received_at_ms":8,"speaker":"Kai","text":"Four","scene":{}},
         {"sequence":2,"received_at_ms":9,"speaker":"Kai","text":"Wait","scene":{"x":2}}]});
     let event: om_ext_embodied::BodyEvent = serde_json::from_value(packet.clone())?;
     assert_eq!(serde_json::to_value(event)?, packet);
+    Ok(())
+}
+
+#[test]
+fn handshake_validation_enforces_blob_inputs_schema_and_interface_requirements() {
+    use om_ext_embodied::{ToolBlobInputSpec, validate_body_handshake};
+    use proto::capability::{CapabilityEffect, CapabilitySpec, InterruptPolicy};
+
+    let mut hs = sample_handshake("robot_1");
+    hs.default_activity = Some("   ".to_owned());
+    assert!(validate_body_handshake(&hs, 32).is_err());
+
+    hs.default_activity = None;
+    hs.directive_params_schema = Some(serde_json::json!("not-an-object"));
+    assert!(validate_body_handshake(&hs, 32).is_err());
+
+    hs.directive_params_schema = Some(serde_json::json!({
+        "type": "object",
+        "properties": { "mode": { "type": "string" } },
+        "additionalProperties": false
+    }));
+    hs.domain_tools.push(CapabilitySpec {
+        name: "load_plan".to_owned(),
+        description: "Load a declarative plan".to_owned(),
+        params_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "plan_blob": { "type": "string" },
+                "count": { "type": "integer" }
+            },
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: CapabilityEffect::default(),
+    });
+    hs.tool_blob_inputs.push(ToolBlobInputSpec {
+        tool_name: "load_plan".to_owned(),
+        arg_name: "plan_blob".to_owned(),
+        max_bytes: Some(1024 * 1024),
+        allowed_mimes: vec!["application/json".to_owned()],
+    });
+    assert!(validate_body_handshake(&hs, 32).is_ok());
+
+    // Non-string target parameter must fail handshake validation.
+    hs.tool_blob_inputs[0].arg_name = "count".to_owned();
+    assert!(validate_body_handshake(&hs, 32).is_err());
+
+    // Unknown tool reference must fail handshake validation.
+    hs.tool_blob_inputs[0].tool_name = "missing_tool".to_owned();
+    hs.tool_blob_inputs[0].arg_name = "plan_blob".to_owned();
+    assert!(validate_body_handshake(&hs, 32).is_err());
+}
+
+#[test]
+fn projection_context_dto_omits_internal_directive_fields_and_preserves_created_at()
+-> Result<(), serde_json::Error> {
+    let directive = om_ext_embodied::Directive {
+        directive_revision: 4,
+        intent: "Survey the ridge".to_owned(),
+        rules: vec!["Stay dry".to_owned()],
+        params: serde_json::Map::from_iter([("radius".to_owned(), serde_json::json!(16))]),
+        cerebellum_override: Some("fast_jev".to_owned()),
+        ttl_secs: Some(60),
+        created_at_ms: 1_797_095_708_000,
+        expires_at_ms: Some(1_797_095_768_000),
+    };
+    let wire = serde_json::to_value(om_ext_embodied::BodyOutboundEnvelope::ProjectionContext(
+        om_ext_embodied::BodyProjectionContext::from(&directive),
+    ))?;
+    assert_eq!(wire["type"], "body.projection_context");
+    assert_eq!(wire["directive_revision"], 4);
+    assert_eq!(wire["created_at_ms"], 1_797_095_708_000_i64);
+    assert!(wire.get("cerebellum_override").is_none());
+    assert!(wire.get("ttl_secs").is_none());
     Ok(())
 }

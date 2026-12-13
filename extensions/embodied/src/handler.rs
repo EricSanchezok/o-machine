@@ -362,9 +362,9 @@ impl EmbodiedManager {
     #[allow(clippy::too_many_lines)]
     pub fn base_capability_group() -> CapabilityGroup {
         CapabilityGroup {
-            interface: None,
             name: DEFAULT_EMBODIED_GROUP.to_owned(),
             exposure: AgentExposure::Bot,
+            interface: proto::InterfaceContract::parse("embodied@1.0").ok(),
             claim: Some(
                 "Control an avatar or device, observe its surroundings, and set goals for ongoing activity."
                     .to_owned(),
@@ -398,7 +398,7 @@ impl EmbodiedManager {
                         "type": "object",
                         "properties": {
                             "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit only if a body is already assigned." },
-                            "cerebellum_id": { "type": "string", "description": "Omit this field for ordinary play and work. Only change the cerebellum policy ID deliberately. Selecting 'none' disables all independent activity and reactions between your actions." }
+                            "cerebellum_id": { "type": "string", "description": "Omit this field to use the body's default continuous control policy. Only change the cerebellum policy ID deliberately. Selecting 'none' disables all independent activity and reactions between your actions." }
                         },
                         "additionalProperties": false
                     }),

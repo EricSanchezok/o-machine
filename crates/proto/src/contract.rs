@@ -21,6 +21,12 @@ use crate::permissions::is_valid_control_interface;
 /// Maximum ASCII byte length of a [`SignalContract`] family name (e.g. `"realtime.session"`).
 pub const MAX_SIGNAL_CONTRACT_FAMILY_LEN: usize = 64;
 
+/// Maximum number of [`InterfaceRequirement`] entries permitted on a single consumer (e.g. a `Skill`).
+pub const MAX_INTERFACE_REQUIREMENTS: usize = 32;
+
+/// Maximum number of unqualified operation names listed in a single [`InterfaceRequirement`].
+pub const MAX_REQUIREMENT_OPERATIONS: usize = 64;
+
 /// Parsed `SemVer 2.0.0` version (`major.minor.patch[-pre][+build]`) with canonical precedence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SemVer {
@@ -397,6 +403,19 @@ impl<'de> Deserialize<'de> for InterfaceContract {
         let cow = Cow::<'de, str>::deserialize(deserializer)?;
         Self::parse(&cow).map_err(de::Error::custom)
     }
+}
+
+/// Consumer-side prerequisite matching a mounted capability group by compatible [`InterfaceContract`]
+/// and unqualified operation names.
+///
+/// Requirements narrow visibility only; matching operations never grant access beyond actor policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterfaceRequirement {
+    /// Required provider interface and minimum compatible `major.minor` version.
+    pub interface: InterfaceContract,
+    /// Unqualified capability operation names expected together from one compatible group.
+    pub operations: Vec<String>,
 }
 
 /// Returns `true` when `family` is a valid dot-separated [`SignalContract`] family identifier

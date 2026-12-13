@@ -101,3 +101,6 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0031 — Single-Source 4-Slot Model Routing (`ModelSlot`), Independent Per-Slot `ReasoningEffort`, and Compile-Time-Safe `InferenceTarget`](0031-four-slot-model-routing-and-explicit-inference-target.md)
 - [0032 — Flat Agent-Native Message Tool Arguments (`text` + `blobs`) with Kernel-Authoritative `BlobStore::head` Resolution](0032-flat-agent-native-message-tool-arguments.md)
 - [0033 — Flat Single-Entry Agent-Native Scheduler Tool Surface and Ops-Knob Convergence](0033-flat-agent-native-scheduler-tool-surface.md)
+- [0034 — Bind execution to the Body control revision](0034-body-control-revisions.md)
+- [0035 — Bind discrete choices to the effective assignment](0035-contextual-discrete-control.md)
+- [0036 — Match skill prerequisites against mounted operations](0036-conditional-skills.md)

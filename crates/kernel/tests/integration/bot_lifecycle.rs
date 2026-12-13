@@ -36,6 +36,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         CapabilityGroupMeta {
             name: "db".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("SQLite query engine".to_owned()),
             instructions: Some("Run read-only SQL.".to_owned()),
         },
@@ -91,10 +92,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         ScriptedStep::turn(call_turn(
             "t1",
             "talk",
-            json!({
-                "to": "foreground",
-                "text": "Active users = 42"
-            }),
+            json!({ "to": "foreground", "text": "Active users = 42" }),
         )),
     );
     h.oracle
@@ -106,10 +104,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         ScriptedStep::turn(call_turn(
             "s1",
             "send",
-            json!({
-                "target": "tg:chat1",
-                "text": "There are 42 active users."
-            }),
+            json!({ "target": "tg:chat1", "text": "There are 42 active users." }),
         )),
     );
     h.oracle
@@ -1227,6 +1222,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "repo_a".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Workspace repo A".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
         },
@@ -1236,6 +1232,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "cal".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CALENDAR_MANUAL".to_owned()),
         },
@@ -2343,6 +2340,7 @@ async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> 
         kernel::capability::CapabilityGroupMeta {
             name: "work".to_owned(),
             exposure: proto::AgentExposure::Bot,
+            interface: None,
             claim: Some("Work".to_owned()),
             instructions: None,
         },
@@ -2619,6 +2617,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
         kernel::capability::CapabilityGroupMeta {
             name: "probe".to_owned(),
             exposure: proto::AgentExposure::Bot,
+            interface: None,
             claim: Some("Probe".to_owned()),
             instructions: None,
         },

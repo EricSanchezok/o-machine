@@ -329,6 +329,7 @@ fn register_mail_group(h: &ConcurrentHarness, mail_calls: &Arc<AtomicUsize>) -> 
         CapabilityGroupMeta {
             name: "mail".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -351,6 +352,7 @@ fn register_doc_group(h: &ConcurrentHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "doc".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -876,6 +878,7 @@ async fn early_semantic_barrier_acquires_lease_flushes_staged_fifo_before_immedi
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -965,6 +968,7 @@ async fn partial_external_flush_failure_runs_leased_recovery_without_replaying_s
         CapabilityGroupMeta {
             name: "extops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -1387,6 +1391,7 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
         CapabilityGroupMeta {
             name: "gate".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },

@@ -46,6 +46,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "ui-prefs".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -58,6 +59,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "minecraft".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("3D voxel building and mining".to_owned()),
             instructions: Some("Always check inventory before mining.".to_owned()),
         },
@@ -519,6 +521,7 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -609,6 +612,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
         CapabilityGroupMeta {
             name: "batch".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -688,6 +692,7 @@ fn register_local_static_group(
         CapabilityGroupMeta {
             name: group_name.to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -815,6 +820,7 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
         CapabilityGroupMeta {
             name: "jsonapi".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -1385,6 +1391,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "sched-jobs".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: Some("Foreground-only scheduler".to_owned()),
             instructions: Some(
                 "Use `{{tool:create}}` in `{{group}}` and call `{{builtin:send}}` when firing."
@@ -1413,6 +1420,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "shared-mem".to_owned(),
             exposure: AgentExposure::Both,
+            interface: None,
             claim: Some("Shared memory for {{group}}".to_owned()),
             instructions: Some(
                 "Recall with `{{tool:recall}}`; keep foreign `{{user.name}}` intact.".to_owned(),
@@ -1427,6 +1435,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "empty-pack".to_owned(),
             exposure: AgentExposure::Both,
+            interface: None,
             claim: Some("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR".to_owned()),
             instructions: Some("EMPTY_PACK_INST_SHOULD_NOT_APPEAR".to_owned()),
         },
@@ -1444,6 +1453,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "large-mcp".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: Some("Large group manual for `{{group}}`.".to_owned()),
         },
@@ -1743,6 +1753,7 @@ async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_r
         CapabilityGroupMeta {
             name: "mem".to_owned(),
             exposure: AgentExposure::Both,
+            interface: None,
             claim: Some("Memory access".to_owned()),
             instructions: Some("Use {{tool:recall}} to search.".to_owned()),
         },
@@ -1950,6 +1961,7 @@ fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
             CapabilityGroupMeta {
                 name: "botonly".to_owned(),
                 exposure: AgentExposure::Bot,
+                interface: None,
                 claim: None,
                 instructions: None,
             },
@@ -1984,6 +1996,7 @@ async fn invalid_capability_effect_patterns_fail_local_and_remote_registration()
             CapabilityGroupMeta {
                 name: "effect_check".to_owned(),
                 exposure: AgentExposure::Both,
+                interface: None,
                 claim: None,
                 instructions: None,
             },

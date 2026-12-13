@@ -236,9 +236,9 @@ impl SchedulerManager {
 
         vec![
             CapabilityGroup {
-                interface: None,
                 name: SCHEDULER_JOBS_GROUP.to_owned(),
                 exposure: AgentExposure::Foreground,
+                interface: proto::InterfaceContract::parse("scheduler-jobs@1.0").ok(),
                 claim: Some(
                     "Persistent time & event scheduler: create, list, update, pause/resume, and cancel durable one-shot reminders, calendar cron jobs, intervals, idle triggers, signal watches, and Bot/ephemeral-Bot schedules."
                         .to_owned(),
@@ -321,9 +321,9 @@ impl SchedulerManager {
                 ],
             },
             CapabilityGroup {
-                interface: None,
                 name: SCHEDULER_WAKE_GROUP.to_owned(),
                 exposure: AgentExposure::Bot,
+                interface: proto::InterfaceContract::parse("scheduler-wake@1.0").ok(),
                 claim: Some(
                     "Bot self-wakeup scheduler: schedule durable one-shot timer or signal-race wakeups (`after_secs`, `at`, `until_signal`) so long-running Bots can pause at zero cost and resume automatically."
                         .to_owned(),

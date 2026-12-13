@@ -1568,6 +1568,7 @@ async fn seed_pre_seeded_skill(
                 },
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     Ok(kernel.skills().root_sha256())

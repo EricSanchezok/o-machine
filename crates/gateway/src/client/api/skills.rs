@@ -160,6 +160,7 @@ impl SkillsApi<'_> {
             description: clean_desc.to_owned(),
             files: put_files,
             content: None,
+            requires: Vec::new(),
         };
         let skill = cancel
             .run_until_cancelled(self.put(&req))

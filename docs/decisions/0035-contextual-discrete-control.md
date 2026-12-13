@@ -15,7 +15,7 @@ Keep a single motor owner, independent Body domains and a verifiable link from d
 2. Send the assignment to the Body before accepting a menu for it.
 
 ## Decision Outcome
-Use option 2 for Bodies that declare a default activity. The effective assignment travels on the control connection. Perception echoes its revision and supplies current decision axes and help topics. Keep [control provenance](0034-body-control-revisions.md) independent of ordinary sensor changes. A declared pure read leaves the motor loop active.
+Use option 2 for Bodies that explicitly set `supports_projection_context: true` in their handshake (decoupled from optional autonomous `default_activity`). The effective assignment travels on the control connection as `BodyProjectionContext` (`body.projection_context`). Perception echoes its revision in `BodyProjection` and supplies current decision axes, help topics, and optional `suppress_confidence_escalation`. Keep [control provenance](0034-body-control-revisions.md) independent of ordinary sensor changes. A declared pure read leaves the motor loop active.
 
 ## Pros and Cons of the Options
 1. No extra message, but a lost instance or forbidden effect is invisible at selection time.

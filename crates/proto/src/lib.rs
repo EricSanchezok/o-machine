@@ -37,10 +37,11 @@ pub use actor::Actor;
 pub use bytes::Bytes;
 #[cfg(feature = "cancel")]
 pub use cancel::{CancelGuard, CancelToken};
-pub use capability::{AgentExposure, CapabilityEffect};
+pub use capability::{AgentExposure, CapabilityEffect, validate_interface_requirements};
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,
+    InterfaceRequirement, MAX_INTERFACE_REQUIREMENTS, MAX_REQUIREMENT_OPERATIONS,
     MAX_SIGNAL_CONTRACT_FAMILY_LEN, SemVer, SignalContract, SignalContractFilter, compare_semver,
     is_valid_signal_contract_family,
 };

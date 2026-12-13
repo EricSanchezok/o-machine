@@ -227,6 +227,7 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
         CapabilityGroupMeta {
             name: "tools".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -353,6 +354,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -927,6 +929,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },

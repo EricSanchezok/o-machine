@@ -178,6 +178,14 @@ pub const CONFIG_KEY_FORCE_REQUIRE_SAFETY_UNLOCK: &str = "force_require_safety_u
 pub const STATE_PREFIX_CEREBELLUM: &str = "cerebellum:";
 /// `StateStore` relative key prefix for persisted Body registry records.
 pub const STATE_PREFIX_BODY: &str = "body:";
+/// `StateStore` relative key prefix for persisted interrupted-work records (`work:<body_id>`).
+pub const STATE_PREFIX_WORK: &str = "work:";
+/// Default maximum raw byte size for a Body domain-tool blob attachment (`2 MiB`).
+pub const DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard ceiling on per-tool declared blob attachment size (`8 MiB`).
+pub const MAX_TOOL_BLOB_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+/// Hard ceiling on serialized JSON Schema byte size inside `body.handshake` (`64 KiB`).
+pub const MAX_HANDSHAKE_SCHEMA_BYTES: usize = 64 * 1024;
 /// `StateStore` relative key prefix for mode-level default Cerebellum bindings.
 pub const STATE_PREFIX_MODE_DEFAULT: &str = "mode_default:";
 
@@ -810,9 +818,6 @@ pub struct CerebellumEscalation {
 /// Canonical remote Cerebellum inference response envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CerebellumStepResponse {
-    /// Measured usage when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<InferenceUsage>,
     /// Correlated request identifier.
     pub request_id: String,
     /// Identifier of the Cerebellum that produced this response.
@@ -831,6 +836,9 @@ pub struct CerebellumStepResponse {
     /// Optional escalation request.
     #[serde(default)]
     pub escalation: CerebellumEscalation,
+    /// Provider-reported token usage when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CerebellumUsage>,
 }
 
 // ---------------------------------------------------------------------------
@@ -961,15 +969,50 @@ pub struct MediaStreamSpec {
 /// `Skill` via `UpcallKind::Skill`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodySkillSpec {
-    /// All listed operations must be available together on a compatible provider.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub requires: Vec<proto::skill::SkillRequirement>,
     /// `agentskills.io`-valid lowercase skill name (`[a-z0-9-]`).
     pub name: String,
     /// Concise Tier-1 summary (`<= 1024` chars).
     pub description: String,
     /// Markdown body written as `SKILL.md`.
     pub content: String,
+    /// Optional mounted capability interface prerequisites governing actor visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<proto::InterfaceRequirement>,
+}
+
+/// Declarative binding indicating that a Body domain-tool string argument carries an O-Machine
+/// `BlobId` whose bytes should be downloaded by `oms-ext-embodied` and attached in
+/// [`BodyInvokeToolCommand::blobs`] without mutating `args`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBlobInputSpec {
+    /// Raw domain-tool name declared in `BodyHandshake::domain_tools`.
+    pub tool_name: String,
+    /// Top-level string property name inside that tool's `params_schema`.
+    pub arg_name: String,
+    /// Optional maximum raw blob size in bytes (defaults to [`DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES`],
+    /// capped at [`MAX_TOOL_BLOB_INPUT_BYTES`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Optional MIME allowlist (empty = any MIME type permitted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_mimes: Vec<String>,
+}
+
+/// Resolved O-Machine blob attachment delivered out-of-band inside [`BodyInvokeToolCommand::blobs`]
+/// while keeping [`BodyInvokeToolCommand::args`] strictly schema-faithful.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyBlobAttachment {
+    /// Content-addressed `BlobId` matching the string argument in `args`.
+    pub blob_id: String,
+    /// Verified MIME type stored in `BlobStore`.
+    pub mime: String,
+    /// Optional original filename stored in `BlobStore`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Exact raw byte length before base64 encoding.
+    pub size_bytes: u64,
+    /// Standard base64-encoded raw payload bytes.
+    pub data_base64: String,
 }
 
 /// What the Body may initiate while the controlling connection is down.
@@ -986,9 +1029,6 @@ pub enum DisconnectPolicy {
 /// Initial self-description sent by an external Body Adapter upon connecting (`body.handshake`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyHandshake {
-    /// Opt in to synchronized discrete projection and free activity on an unlocked lease.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_activity: Option<String>,
     /// Must equal [`BODY_PROTOCOL_VERSION`] (`"om-body/0-beta"`).
     pub protocol_version: String,
     /// Body identifier matching the registered `BodySpec::id` (and Bearer token).
@@ -1001,8 +1041,19 @@ pub struct BodyHandshake {
     /// One-sentence capability summary surfaced in `list_bodies` and Foreground claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional portable [`proto::InterfaceContract`] advertised by this Body's dynamic domain-tool
+    /// capability group (e.g. `"minecraft@1.0"`). Omitted by default so unrelated Bodies never collide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_interface: Option<proto::InterfaceContract>,
     /// Action modes supported by this Body.
     pub supported_action_modes: Vec<ActionMode>,
+    /// Whether this Body accepts `body.projection_context` frames and tags `body.perception.projection`
+    /// with `directive_revision` (decoupled from `default_activity`).
+    #[serde(default)]
+    pub supports_projection_context: bool,
+    /// Optional autonomous default activity started when an unlocked lease begins or a directive TTL expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_activity: Option<String>,
     /// Optional JSON Schema describing `perception.state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_schema: Option<Value>,
@@ -1024,6 +1075,9 @@ pub struct BodyHandshake {
     /// Low-frequency System-2 domain tools mounted dynamically as `ext_embodied_b_<slug>__*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_tools: Vec<CapabilitySpec>,
+    /// Optional declarative blob-attachment bindings for `domain_tools` arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_blob_inputs: Vec<ToolBlobInputSpec>,
     /// Optional operational manuals mounted via `UpcallKind::Skill`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<BodySkillSpec>,
@@ -1080,6 +1134,40 @@ pub struct MediaFrameRef {
     pub data_base64: Option<String>,
 }
 
+/// Wire projection assignment sent from `oms-ext-embodied` -> Body (`body.projection_context`),
+/// exposing strictly the active assignment without leaking internal extension fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BodyProjectionContext {
+    /// Strictly monotonic directive revision.
+    pub directive_revision: u64,
+    /// Natural-language core objective.
+    pub intent: String,
+    /// Natural-language behavioral constraints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// Structured directive parameters validated against `directive_params_schema`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub params: Map<String, Value>,
+    /// Assignment creation timestamp (Unix ms).
+    pub created_at_ms: i64,
+    /// Optional expiration timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+impl From<&Directive> for BodyProjectionContext {
+    fn from(directive: &Directive) -> Self {
+        Self {
+            directive_revision: directive.directive_revision,
+            intent: directive.intent.clone(),
+            rules: directive.rules.clone(),
+            params: directive.params.clone(),
+            created_at_ms: directive.created_at_ms,
+            expires_at_ms: directive.expires_at_ms,
+        }
+    }
+}
+
 /// Control metadata kept separate from model-visible state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyProjection {
@@ -1091,27 +1179,28 @@ pub struct BodyProjection {
     /// Stable topic identifier and evidence to send when selected.
     #[serde(default)]
     pub topics: BTreeMap<String, String>,
+    /// Explicit opt-out from low-confidence / high-entropy Gate-2 escalation when a Body emits
+    /// wide equal-value discrete menus and relies on explicit `topics` + stall detection.
+    #[serde(default)]
+    pub suppress_confidence_escalation: bool,
 }
 
-/// Provider measurements for the actual request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InferenceUsage {
-    /// Version returned by the endpoint.
+/// Provider token-usage measurements returned by a remote Cerebellum step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CerebellumUsage {
+    /// Model identifier returned by the endpoint.
     pub model: String,
-    /// Provider-reported total input consumption.
+    /// Provider-reported total input tokens consumed.
     pub input_tokens: u64,
 }
 
 /// Atomic same-tick perception frame pushed by Body (`body.perception`) or returned by `body.sense`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyPerceptionFrame {
-    /// Controls and decision topics available for this exact sample.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub projection: Option<BodyProjection>,
-    /// Authority under which this sample was captured.
-    pub control_revision: u64,
     /// Strictly monotonic per-connection sequence number.
     pub sequence: u64,
+    /// Authority under which this sample was captured.
+    pub control_revision: u64,
     /// Body-reported Unix timestamp in milliseconds.
     pub timestamp_ms: i64,
     /// Compact text summary of world/body state.
@@ -1134,6 +1223,9 @@ pub struct BodyPerceptionFrame {
     /// Physically valid discrete options captured on the exact same tick as `state`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<DiscreteOption>,
+    /// Controls and decision topics available for this exact sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<BodyProjection>,
 }
 
 /// Payload inside `body.execute`.
@@ -1256,8 +1348,11 @@ pub struct BodyInvokeToolCommand {
     pub call_id: String,
     /// Raw `CapabilitySpec::name` declared in `body.handshake.domain_tools`.
     pub tool_name: String,
-    /// Schema-validated JSON arguments.
+    /// Schema-validated JSON arguments (never mutated by blob resolution).
     pub args: Value,
+    /// Verified host blob attachments keyed by `BlobId` for arguments declared in `tool_blob_inputs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blobs: BTreeMap<String, BodyBlobAttachment>,
     /// Invocation timeout in milliseconds.
     pub timeout_ms: u64,
 }
@@ -1468,7 +1563,7 @@ pub enum BodyOutboundEnvelope {
     Execute(BodyExecuteCommand),
     /// Install the effective assignment before publishing a menu.
     #[serde(rename = "body.projection_context")]
-    ProjectionContext(Directive),
+    ProjectionContext(BodyProjectionContext),
     /// Stop Body execution.
     #[serde(rename = "body.control")]
     Control(BodyControlCommand),
@@ -1604,15 +1699,6 @@ impl fmt::Display for HysteresisDecisionKind {
 /// Single bounded black-box tick recorded by `SessionRecorder` (`embodied.session.trace`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTraceEntry {
-    /// Requested secondary choices, before local arbitration.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub axis_choices: BTreeMap<String, String>,
-    /// Observed sample age at disposition, including remote inference and admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_age_ms: Option<i64>,
-    /// Measured usage when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<InferenceUsage>,
     /// Wall-clock timestamp (Unix ms).
     pub timestamp_ms: i64,
     /// Body identifier.
@@ -1623,6 +1709,9 @@ pub struct SessionTraceEntry {
     pub step_sequence: u64,
     /// Correlated perception sequence number.
     pub perception_sequence: u64,
+    /// Observed sample age at disposition, including remote inference and admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_age_ms: Option<i64>,
     /// Cerebellum ID invoked.
     pub cerebellum_id: String,
     /// Measured remote latency in milliseconds.
@@ -1632,6 +1721,9 @@ pub struct SessionTraceEntry {
     /// Candidate selected by Cerebellum (if discrete/structured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_option_id: Option<String>,
+    /// Requested secondary choices, before local arbitration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_choices: BTreeMap<String, String>,
     /// Top-1 probability if provided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top1_probability: Option<f32>,
@@ -1652,6 +1744,9 @@ pub struct SessionTraceEntry {
     /// Optional error note (timeout / circuit failover / transport issue).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Provider token usage when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CerebellumUsage>,
 }
 
 /// Live snapshot of a Body session surfaced via `embodied.session.{list,inspect}` and `list_bodies`.
@@ -1976,6 +2071,16 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
             "body.handshake requires non-empty display_name".to_owned(),
         ));
     }
+    if let Some(ref default_activity) = handshake.default_activity
+        && default_activity.trim().is_empty()
+    {
+        return Err(EmbodiedError::InvalidArgument(
+            "body.handshake default_activity must not be blank when supplied".to_owned(),
+        ));
+    }
+    if let Some(ref schema) = handshake.directive_params_schema {
+        validate_directive_params_schema(schema)?;
+    }
     if handshake.supported_action_modes.is_empty() {
         return Err(EmbodiedError::InvalidArgument(
             "body.handshake must declare at least one supported_action_mode".to_owned(),
@@ -2027,6 +2132,7 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
             )));
         }
     }
+    validate_tool_blob_inputs(&handshake.domain_tools, &handshake.tool_blob_inputs)?;
     for skill in &handshake.skills {
         if !proto::skill::is_valid_skill_name(&skill.name) {
             return Err(EmbodiedError::InvalidArgument(format!(
@@ -2040,6 +2146,81 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
             return Err(EmbodiedError::InvalidArgument(format!(
                 "invalid Body skill '{}' description length",
                 skill.name
+            )));
+        }
+        proto::validate_interface_requirements(&skill.requires).map_err(|reason| {
+            EmbodiedError::InvalidArgument(format!(
+                "invalid Body skill '{}' requires: {reason}",
+                skill.name
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_directive_params_schema(schema: &Value) -> Result<()> {
+    if !schema.is_object() {
+        return Err(EmbodiedError::InvalidArgument(
+            "body.handshake directive_params_schema must be a JSON object".to_owned(),
+        ));
+    }
+    let encoded_len = serde_json::to_vec(schema).map_or(usize::MAX, |b| b.len());
+    if encoded_len > MAX_HANDSHAKE_SCHEMA_BYTES {
+        return Err(EmbodiedError::LimitExceeded(format!(
+            "body.handshake directive_params_schema exceeds {MAX_HANDSHAKE_SCHEMA_BYTES} bytes"
+        )));
+    }
+    #[cfg(feature = "host")]
+    if let Err(err) = jsonschema::options().build(schema) {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "body.handshake directive_params_schema is not a valid JSON Schema: {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tool_blob_inputs(
+    domain_tools: &[CapabilitySpec],
+    tool_blob_inputs: &[ToolBlobInputSpec],
+) -> Result<()> {
+    let mut seen_blob_inputs = std::collections::BTreeSet::new();
+    for spec in tool_blob_inputs {
+        let Some(tool) = domain_tools.iter().find(|tool| tool.name == spec.tool_name) else {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "tool_blob_inputs references unknown domain_tool '{}'",
+                spec.tool_name
+            )));
+        };
+        if spec.arg_name.trim().is_empty() {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "tool_blob_inputs for '{}' requires non-empty arg_name",
+                spec.tool_name
+            )));
+        }
+        if !seen_blob_inputs.insert((spec.tool_name.as_str(), spec.arg_name.as_str())) {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "duplicate tool_blob_inputs binding for '{}.{}'",
+                spec.tool_name, spec.arg_name
+            )));
+        }
+        let arg_type = tool
+            .params_schema
+            .get("properties")
+            .and_then(|props| props.get(&spec.arg_name))
+            .and_then(|prop| prop.get("type"))
+            .and_then(Value::as_str);
+        if arg_type != Some("string") {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "tool_blob_inputs '{}.{}' must match a string property in params_schema",
+                spec.tool_name, spec.arg_name
+            )));
+        }
+        if let Some(max_bytes) = spec.max_bytes
+            && (max_bytes == 0 || max_bytes > MAX_TOOL_BLOB_INPUT_BYTES)
+        {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "tool_blob_inputs '{}.{}' max_bytes must be within 1..={MAX_TOOL_BLOB_INPUT_BYTES}",
+                spec.tool_name, spec.arg_name
             )));
         }
     }

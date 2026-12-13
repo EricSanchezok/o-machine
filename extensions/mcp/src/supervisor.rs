@@ -1218,9 +1218,9 @@ impl ServerActor {
             let entries: Vec<CapabilitySpec> =
                 prepared.specs.iter().map(|(_, s)| s.clone()).collect();
             let group = CapabilityGroup {
-                interface: None,
                 name: self.name.clone(),
                 exposure: self.spec.exposure,
+                interface: None,
                 claim: effective_claim,
                 instructions: effective_instructions,
                 entries,

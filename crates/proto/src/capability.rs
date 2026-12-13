@@ -367,14 +367,14 @@ impl CapabilitySpec {
 /// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityGroup {
-    /// Optional portable interface provided by this group, independent of its routing name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface: Option<crate::InterfaceContract>,
     /// Group identifier (`^[a-zA-Z0-9_-]{1,30}$`, without consecutive `"__"`).
     pub name: String,
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`; defaults to `Bot`).
     #[serde(default = "AgentExposure::bot")]
     pub exposure: AgentExposure,
+    /// Optional portable [`crate::InterfaceContract`] provided by this group, independent of its routing name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<crate::InterfaceContract>,
     /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -417,6 +417,9 @@ pub struct CapabilityGroupSummary {
     pub owner: Option<SourceId>,
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
     pub exposure: AgentExposure,
+    /// Optional portable [`crate::InterfaceContract`] advertised by this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<crate::InterfaceContract>,
     /// Optional concise capability claim surfaced for Bot-delegatable groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -984,6 +987,46 @@ pub fn resources_overlap(left: &str, right: &str) -> bool {
 pub fn resource_sets_overlap(left: &[String], right: &[String]) -> bool {
     left.iter()
         .any(|l| right.iter().any(|r| resources_overlap(l, r)))
+}
+
+/// Validates a slice of [`crate::InterfaceRequirement`] entries against cardinality,
+/// non-empty operation sets, valid capability names, and duplicate operation constraints.
+pub fn validate_interface_requirements(
+    requirements: &[crate::InterfaceRequirement],
+) -> Result<(), String> {
+    if requirements.len() > crate::MAX_INTERFACE_REQUIREMENTS {
+        return Err(format!(
+            "exceeded maximum of {} interface requirements (got {})",
+            crate::MAX_INTERFACE_REQUIREMENTS,
+            requirements.len()
+        ));
+    }
+    for req in requirements {
+        if req.operations.is_empty() || req.operations.len() > crate::MAX_REQUIREMENT_OPERATIONS {
+            return Err(format!(
+                "interface requirement '{}' must list 1..={} operations (got {})",
+                req.interface,
+                crate::MAX_REQUIREMENT_OPERATIONS,
+                req.operations.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for op in &req.operations {
+            if !is_valid_capability_name(op) {
+                return Err(format!(
+                    "interface requirement '{}' contains invalid operation name '{op}'",
+                    req.interface
+                ));
+            }
+            if !seen.insert(op.as_str()) {
+                return Err(format!(
+                    "interface requirement '{}' lists duplicate operation '{op}'",
+                    req.interface
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn format_scalar_arg(val: &Value) -> Option<String> {

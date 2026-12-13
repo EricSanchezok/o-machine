@@ -4063,6 +4063,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             vec![ActionMode::DiscreteChoice],
             Vec::new(),
         );
+        hello.supports_projection_context = true;
         hello.default_activity = Some("Observe the world".into());
         hello
     })
@@ -4175,6 +4176,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             choices: [("walk".into(), "Walk".into()), ("run".into(), "Run".into())].into(),
         }],
         topics: [("notice".into(), "Ask about the route".into())].into(),
+        suppress_confidence_escalation: true,
     });
     let mut dense = fresh.clone();
     dense.sequence += 1;
@@ -4313,6 +4315,330 @@ async fn shared_body_manual_survives_duplicate_connections_and_disconnect() -> T
         };
         body.disconnect().await;
     }
+    harness.shutdown().await;
+    Ok(())
+}
+
+async fn count_bot_text_events(
+    harness: &EmbodiedHarness,
+    bot_id: &proto::BotId,
+    needle: &str,
+) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    let raw = harness
+        .admin
+        .control(
+            "event.list",
+            json!({ "timeline": format!("bot:{bot_id}"), "limit": 100 }),
+        )
+        .await?;
+    let events: Vec<proto::event::Event> = serde_json::from_value(raw.payload["events"].clone())?;
+    Ok(events
+        .iter()
+        .filter(|ev| match &ev.kind {
+            proto::event::EventKind::User { parts, .. } => parts
+                .iter()
+                .any(|p| p.as_text().is_some_and(|t| t.contains(needle))),
+            _ => false,
+        })
+        .count())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn generic_tool_blob_inputs_preserve_args_and_attach_verified_blobs() -> TestResult {
+    use base64::Engine as _;
+    use om_ext_embodied::{ToolBlobInputSpec, body_dynamic_group_name};
+    use proto::event::BlobData;
+
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "builder_1".to_owned(),
+            display_name: Some("Builder".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("builder_1")
+        .await?;
+    let mut hs = make_handshake(
+        "builder_1",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        vec![CapabilitySpec {
+            name: "design_blueprint".to_owned(),
+            description: "Save a declarative blueprint".to_owned(),
+            params_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "blueprint_blob": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+            exposure: None,
+            effect: proto::CapabilityEffect::default(),
+        }],
+    );
+    hs.domain_interface = Some(proto::InterfaceContract::parse("minecraft@1.0")?);
+    hs.tool_blob_inputs.push(ToolBlobInputSpec {
+        tool_name: "design_blueprint".to_owned(),
+        arg_name: "blueprint_blob".to_owned(),
+        max_bytes: Some(1024),
+        allowed_mimes: vec!["application/json".to_owned()],
+    });
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    let dyn_group = body_dynamic_group_name("builder_1");
+    let cap_design =
+        encode_remote_capability_name(&harness.ext_source, &dyn_group, "design_blueprint");
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .kernel
+                .capabilities()
+                .online_groups()
+                .iter()
+                .any(|g| {
+                    g.interface
+                        .as_ref()
+                        .is_some_and(|i| i.to_string() == "minecraft@1.0")
+                })
+        })
+        .await
+    );
+
+    let json_bytes = br#"{"shapes":[{"shape":"box"}]}"#;
+    let ok_blob = harness
+        .admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/json",
+            Some("plan.json".to_owned()),
+            proto::Bytes::from_static(json_bytes),
+        ))
+        .await?;
+    let wrong_mime_blob = harness
+        .admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain",
+            Some("note.txt".to_owned()),
+            proto::Bytes::from_static(b"plain text"),
+        ))
+        .await?;
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("b1", cap_attach, json!({ "body_id": "builder_1" })),
+        CapabilityCall::new(
+            "b2",
+            cap_design.clone(),
+            json!({ "name": "tower", "blueprint_blob": ok_blob.id.as_str() }),
+        ),
+        CapabilityCall::new(
+            "b3",
+            cap_design,
+            json!({ "name": "bad", "blueprint_blob": wrong_mime_blob.id.as_str() }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("builder-bot", "Design")
+                .with_parts(vec![Part::text("Attach and upload design.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    let calls = body.tool_calls.lock().await;
+    assert_eq!(
+        calls.len(),
+        1,
+        "wrong-MIME call must be rejected before wire"
+    );
+    assert_eq!(
+        calls[0].args["blueprint_blob"],
+        json!(ok_blob.id.as_str()),
+        "args must stay strictly schema-faithful"
+    );
+    let att = calls[0]
+        .blobs
+        .get(ok_blob.id.as_str())
+        .ok_or("missing resolved blob attachment")?;
+    assert_eq!(att.mime, "application/json");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD.decode(&att.data_base64)?,
+        json_bytes
+    );
+    drop(calls);
+
+    body.disconnect().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dialogue_formats_rfc3339_and_interrupted_work_notifies_once_across_reconnects()
+-> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "talker_1".to_owned(),
+            display_name: Some("Talker".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        })
+        .await?;
+    let tok = harness.admin.embodied_body_token_create("talker_1").await?;
+    let mut hs = make_handshake(
+        "talker_1",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.supports_projection_context = true;
+    let body1 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("talker_1")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("t1", cap_attach, json!({ "body_id": "talker_1" })),
+        CapabilityCall::new(
+            "t2",
+            cap_dir,
+            json!({ "body_id": "talker_1", "intent": "Escort teammate", "rules": ["Stay nearby"] }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("talk-bot", "Escort")
+                .with_parts(vec![Part::text("Attach and escort.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            !body1.projection_contexts.lock().await.is_empty()
+        })
+        .await
+    );
+    assert_eq!(
+        body1.projection_contexts.lock().await[0].intent,
+        "Escort teammate"
+    );
+
+    body1
+        .send_event(BodyEvent::Dialogue {
+            batch_id: "chat_batch_1".to_owned(),
+            pending: false,
+            lines: vec![om_ext_embodied::Utterance {
+                sequence: 1,
+                received_at_ms: 1_797_095_708_000,
+                speaker: "Kai".to_owned(),
+                text: "Wait by the bridge".to_owned(),
+                scene: json!({ "biome": "river" }),
+            }],
+        })
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "Kai: Wait by the bridge")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await
+    );
+    assert_eq!(
+        count_bot_text_events(&harness, &bot.id, "\"received_at_ms\"").await?,
+        0,
+        "dialogue must render RFC 3339 timestamps instead of raw JSON received_at_ms"
+    );
+    assert!(count_bot_text_events(&harness, &bot.id, "2026-12-12T17:15:08Z").await? >= 1);
+
+    // Disconnect and reconnect TWICE -> interrupted work must notify ONCE and then be deleted.
+    body1.disconnect().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("talker_1")
+                .await
+                .is_ok_and(|b| !b.online)
+        })
+        .await
+    );
+    let body2 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "Connection restored for talker_1")
+                .await
+                .unwrap_or(0)
+                == 1
+        })
+        .await,
+        "expected interrupted work notification on first reconnect"
+    );
+    body2.disconnect().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("talker_1")
+                .await
+                .is_ok_and(|b| !b.online)
+        })
+        .await
+    );
+    let body3 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        count_bot_text_events(&harness, &bot.id, "Connection restored for talker_1").await?,
+        1,
+        "second reconnect must never re-spam work notice"
+    );
+
+    body3.disconnect().await;
     harness.shutdown().await;
     Ok(())
 }

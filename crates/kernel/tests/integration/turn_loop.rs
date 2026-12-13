@@ -87,6 +87,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
         CapabilityGroupMeta {
             name: "diag".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -149,6 +150,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
         CapabilityGroupMeta {
             name: "slow".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -238,6 +240,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
         CapabilityGroupMeta {
             name: "fs".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -368,6 +371,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         CapabilityGroupMeta {
             name: "hb".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Long heartbeating jobs".to_owned()),
             instructions: None,
         },
@@ -696,6 +700,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
         CapabilityGroupMeta {
             name: "poll".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },

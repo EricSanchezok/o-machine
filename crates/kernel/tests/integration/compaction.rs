@@ -136,6 +136,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "work".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Indexing & UI snapshots".to_owned()),
             instructions: None,
         },
@@ -635,6 +636,7 @@ fn register_phase_hook_and_tool(
         CapabilityGroupMeta {
             name: group_name.to_owned(),
             exposure,
+            interface: None,
             claim: Some("Stateful phase tool".to_owned()),
             instructions: None,
         },

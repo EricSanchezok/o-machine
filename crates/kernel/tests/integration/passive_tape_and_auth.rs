@@ -389,6 +389,7 @@ fn register_barrier_capability(
         CapabilityGroupMeta {
             name: "barrier".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: Some("barrier test".to_owned()),
             instructions: None,
         },

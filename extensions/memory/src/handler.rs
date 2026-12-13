@@ -286,9 +286,9 @@ impl MemoryManager {
     #[must_use]
     pub fn capability_groups() -> Vec<CapabilityGroup> {
         vec![CapabilityGroup {
-            interface: None,
             name: MEMORY_CAPABILITY_GROUP.to_owned(),
             exposure: AgentExposure::Both,
+            interface: proto::InterfaceContract::parse("memory@1.0").ok(),
             claim: Some(
                 "Long-term cognitive memory: recall facts/decisions/preferences, drill down into original conversation transcripts, and record durable memories."
                     .to_owned(),

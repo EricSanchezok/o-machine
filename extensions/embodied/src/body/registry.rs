@@ -24,7 +24,7 @@ use proto::capability::{AgentExposure, CapabilityGroup, namespace_remote_group};
 use proto::event::Part;
 use proto::identity::FieldPatch;
 use proto::skill::{RemoteSkillSpec, SKILL_ENTRY_FILE, SkillPutFile};
-use proto::{CapabilityOutput, Value};
+use proto::{BlobId, CapabilityOutput, Value};
 use sdk::CancelToken;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
@@ -38,11 +38,12 @@ use crate::body::transport::{BodyConnectionHandle, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyControlCommand, BodyControlMode, BodyHandshake, BodyInvokeToolCommand, BodyPatchRequest,
-    BodyPerceptionFrame, BodySenseRequest, BodySpec, BodyToolCancelCommand, BodyToolPart,
-    BodyToolProgress, BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame,
-    EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal, EmbodiedError, EmbodiedRegistryAction,
-    EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, MediaFrameRef, Result,
+    BodyBlobAttachment, BodyControlCommand, BodyControlMode, BodyHandshake, BodyInvokeToolCommand,
+    BodyPatchRequest, BodyPerceptionFrame, BodySenseRequest, BodySpec, BodyToolCancelCommand,
+    BodyToolPart, BodyToolProgress, BodyToolResult, BodyTransportSpec, BodyUpsertRequest,
+    CerebellumMediaFrame, DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES, EmbodiedBodyOfflineSignal,
+    EmbodiedBodyOnlineSignal, EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal,
+    EmbodiedRegistryEntity, MAX_TOOL_BLOB_INPUT_BYTES, MediaFrameRef, Result,
     SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
     STATE_PREFIX_BODY, body_dynamic_group_name, sanitize_untrusted_text, validate_identifier,
     wrap_untrusted_body_telemetry,
@@ -1064,32 +1065,74 @@ impl BodyRegistry {
         }
     }
 
-    async fn resolve_tool_document(
+    async fn resolve_tool_blobs(
         &self,
         body_id: &str,
         tool_name: &str,
-        mut args: Value,
+        args: &Value,
         cancel: &CancelToken,
-    ) -> Result<Value> {
-        // Resolve only the field explicitly declared by the active tool. Never open paths or execute content.
-        if let Some(id) = args.get("json_blob").and_then(Value::as_str)
-            && self.handshake(body_id).is_some_and(|hs| {
-                hs.domain_tools.iter().any(|tool| {
-                    tool.name == tool_name
-                        && tool
-                            .params_schema
-                            .pointer("/properties/json_blob/type")
-                            .and_then(Value::as_str)
-                            == Some("string")
-                })
-            })
-        {
-            args["json_blob"] = cancel
-                .run_until_cancelled(self.host.read_json_blob(id))
+    ) -> Result<BTreeMap<String, BodyBlobAttachment>> {
+        let Some(handshake) = self.handshake(body_id) else {
+            return Ok(BTreeMap::new());
+        };
+        let specs: Vec<_> = handshake
+            .tool_blob_inputs
+            .iter()
+            .filter(|spec| spec.tool_name == tool_name)
+            .collect();
+        if specs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let mut blobs = BTreeMap::new();
+        for spec in specs {
+            let Some(raw_id) = args
+                .get(&spec.arg_name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let blob_id = BlobId::new(raw_id).map_err(|err| {
+                EmbodiedError::InvalidArgument(format!(
+                    "invalid blob ID '{raw_id}' in parameter '{}': {err}",
+                    spec.arg_name
+                ))
+            })?;
+            let max_bytes = spec
+                .max_bytes
+                .unwrap_or(DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES)
+                .min(MAX_TOOL_BLOB_INPUT_BYTES);
+            let downloaded = cancel
+                .run_until_cancelled(self.host.download_blob(&blob_id, max_bytes))
                 .await
                 .ok_or(EmbodiedError::Cancelled)??;
+            if !spec.allowed_mimes.is_empty()
+                && !spec
+                    .allowed_mimes
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&downloaded.mime))
+            {
+                return Err(EmbodiedError::InvalidArgument(format!(
+                    "blob '{blob_id}' in parameter '{}' has media type '{}'; expected one of: {}",
+                    spec.arg_name,
+                    downloaded.mime,
+                    spec.allowed_mimes.join(", ")
+                )));
+            }
+            blobs.insert(
+                blob_id.as_str().to_owned(),
+                BodyBlobAttachment {
+                    blob_id: downloaded.blob_id.as_str().to_owned(),
+                    mime: downloaded.mime,
+                    name: downloaded.name,
+                    size_bytes: downloaded.size_bytes,
+                    data_base64: BASE64_STANDARD.encode(&downloaded.bytes),
+                },
+            );
         }
-        Ok(args)
+        Ok(blobs)
     }
 
     /// Invokes a Body-declared System-2 domain tool via `body.invoke_tool`, relaying progress and
@@ -1109,8 +1152,8 @@ impl BodyRegistry {
             )));
         };
 
-        let args = self
-            .resolve_tool_document(body_id, tool_name, args, cancel)
+        let blobs = self
+            .resolve_tool_blobs(body_id, tool_name, &args, cancel)
             .await?;
         let call_id = next_req_id("btool");
         let (tx, rx) = oneshot::channel();
@@ -1125,6 +1168,7 @@ impl BodyRegistry {
                 call_id: call_id.clone(),
                 tool_name: tool_name.to_owned(),
                 args,
+                blobs,
                 timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
             })
             .await
@@ -1274,7 +1318,6 @@ impl BodyRegistry {
             {
                 Ok(blob_id) => {
                     uploaded.push(RemoteSkillSpec {
-                        requires: skill.requires.clone(),
                         name: skill.name.clone(),
                         description: skill.description.clone(),
                         files: vec![SkillPutFile {
@@ -1282,6 +1325,7 @@ impl BodyRegistry {
                             blob_id,
                             executable: false,
                         }],
+                        requires: skill.requires.clone(),
                     });
                 }
                 Err(err) => {
@@ -1378,9 +1422,9 @@ fn build_dynamic_body_group(
         "These actions affect '{body_id}' directly. Use them only while you control the body and it is unlocked. Ongoing activity may resume after a single action."
     );
     CapabilityGroup {
-        interface: proto::InterfaceContract::parse("body@1.0").ok(),
         name: raw_group_name.to_owned(),
         exposure: AgentExposure::Bot,
+        interface: handshake.domain_interface.clone(),
         claim: Some(claim),
         instructions: Some(instructions),
         entries: handshake.domain_tools.clone(),

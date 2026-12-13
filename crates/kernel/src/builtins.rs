@@ -1052,24 +1052,33 @@ fn ensure_bot_skill_allowed(
         return Ok(());
     };
     let record = skills.get(skill_name);
-    let mounted = record.as_ref().is_none_or(|skill| {
-        skill.requires.is_empty()
-            || capabilities
-                .upgrade()
-                .is_some_and(|host| host.bot_surface_for(policy).supports(&skill.requires))
-    });
-    if mounted
-        && policy.allows_skill(
-            skill_name,
-            record.as_ref().and_then(|skill| skill.source.as_ref()),
-        )
-    {
-        Ok(())
-    } else {
-        Err(KernelError::Unauthorized(format!(
+    if !policy.allows_skill(
+        skill_name,
+        record.as_ref().and_then(|skill| skill.source.as_ref()),
+    ) {
+        return Err(KernelError::Unauthorized(format!(
             "skill '{skill_name}' is not permitted by this bot's policy"
-        )))
+        )));
     }
+    if let Some(skill) = record.as_ref()
+        && !skill.requires.is_empty()
+    {
+        let missing = capabilities.upgrade().map_or_else(
+            || skill.requires.clone(),
+            |host| host.missing_requirements_for_bot(policy, &skill.requires),
+        );
+        if !missing.is_empty() {
+            let summary = missing
+                .iter()
+                .map(|req| format!("{}({})", req.interface, req.operations.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(KernelError::Unauthorized(format!(
+                "skill '{skill_name}' is unavailable to this bot: missing mounted interface capabilities ({summary})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn summarize_mounted_policy(policy: &BotPolicy) -> (Value, Value) {

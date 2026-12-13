@@ -28,7 +28,8 @@ use proto::event::Part;
 use proto::time::format_utc_rfc3339;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
-use tokio::sync::{Mutex, oneshot};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -37,14 +38,15 @@ use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
     ActionMode, BodyControlCommand, BodyControlMode, BodyEvent, BodyExecuteAck, BodyHandshake,
-    BodyPerceptionFrame, BodySenseRpcResponse, BodySpec, CerebellumConfidence,
-    CerebellumEscalation, CerebellumMediaFrame, CerebellumStepRequest, CerebellumStepResponse,
-    DEFAULT_EMBODIED_GROUP, Directive, EmbodiedEmergencySource, EmbodiedError,
-    EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame, EmbodiedSessionChangeKind,
-    EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal, EmbodiedSessionEscalatedSignal,
-    EscalationUrgency, HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES,
-    Result, SIGNAL_SUFFIX_SESSION_CHANGED, SIGNAL_SUFFIX_SESSION_EMERGENCY,
-    SIGNAL_SUFFIX_SESSION_ESCALATED, SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, SessionListRequest,
+    BodyOutboundEnvelope, BodyPerceptionFrame, BodyProjectionContext, BodySenseRpcResponse,
+    BodySpec, CerebellumConfidence, CerebellumEscalation, CerebellumMediaFrame,
+    CerebellumStepRequest, CerebellumStepResponse, DEFAULT_EMBODIED_GROUP, Directive,
+    EmbodiedEmergencySource, EmbodiedError, EmbodiedSafetyLockChangedSignal, EmbodiedSenseFrame,
+    EmbodiedSessionChangeKind, EmbodiedSessionChangedSignal, EmbodiedSessionEmergencySignal,
+    EmbodiedSessionEscalatedSignal, EscalationUrgency, HysteresisDecisionKind,
+    MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES, Result, SIGNAL_SUFFIX_SESSION_CHANGED,
+    SIGNAL_SUFFIX_SESSION_EMERGENCY, SIGNAL_SUFFIX_SESSION_ESCALATED,
+    SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, STATE_PREFIX_WORK, SessionListRequest,
     SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceResponse, SetDirectiveToolArgs,
     TOOL_ATTACH, sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
 };
@@ -84,6 +86,10 @@ struct BodySession {
     remote_session_id: String,
     directive_revision: u64,
     directive: Option<Directive>,
+    /// `true` when `directive` was synthesized from `BodyHandshake.default_activity` rather than
+    /// explicitly authored by a Brain `set_directive` call (default idle activity is never saved as
+    /// interrupted work across reconnects).
+    is_default_activity: bool,
     step_sequence: u64,
     execute_sequence: u64,
     control_revision: u64,
@@ -103,6 +109,8 @@ struct BodySession {
     active_step_cancel: CancelToken,
     next_tool_token_id: u64,
     active_tool_cancels: BTreeMap<u64, CancelToken>,
+    active_mutating_tools: BTreeSet<u64>,
+    pre_tool_state: Option<SessionState>,
     last_action_chunk: Option<LastDispatchedChunk>,
     escalation_gate: EscalationGate,
     recorder: SessionRecorder,
@@ -120,6 +128,7 @@ impl BodySession {
             last_used_cerebellum_id: None,
             directive_revision: 0,
             directive: None,
+            is_default_activity: false,
             step_sequence: 0,
             execute_sequence: 0,
             control_revision: 0,
@@ -135,6 +144,8 @@ impl BodySession {
             active_step_cancel: CancelToken::new(),
             next_tool_token_id: 1,
             active_tool_cancels: BTreeMap::new(),
+            active_mutating_tools: BTreeSet::new(),
+            pre_tool_state: None,
             last_action_chunk: None,
             escalation_gate: EscalationGate::default(),
             recorder: SessionRecorder::new(trace_capacity),
@@ -166,6 +177,8 @@ impl BodySession {
 
     fn cancel_all_tools(&mut self) {
         let cancels = std::mem::take(&mut self.active_tool_cancels);
+        self.active_mutating_tools.clear();
+        self.pre_tool_state = None;
         for (_, tok) in cancels {
             tok.cancel();
         }
@@ -188,6 +201,7 @@ impl BodySession {
             created_at_ms: now,
             expires_at_ms: None,
         });
+        self.is_default_activity = true;
         self.state = SessionState::CerebellumActive;
         self.escalation_gate.reset_for_new_directive();
     }
@@ -215,6 +229,7 @@ impl BodySession {
         }
         if clear_directive {
             self.directive = None;
+            self.is_default_activity = false;
         }
         self.directive_revision = self.directive_revision.saturating_add(1);
         self.state = next_state;
@@ -359,13 +374,36 @@ struct LoopTaskHandle {
     join: JoinHandle<()>,
 }
 
-/// RAII guard guaranteeing `active_tool_cancels` and `SessionState::BrainToolActive` are released
-/// on normal completion, error, or mid-flight future drop.
+const DIALOGUE_QUEUE_CAPACITY: usize = 32;
+const MAX_DIALOGUE_LINES_PER_BATCH: usize = 12;
+const MAX_DIALOGUE_LINE_BYTES: usize = 4_096;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWorkRecord {
+    owner: BotId,
+    directive: Directive,
+}
+
+struct DialogueDelivery {
+    bot_id: BotId,
+    body_id: String,
+    batch_id: String,
+    text: String,
+}
+
+struct DialogueWorkerHandle {
+    tx: mpsc::Sender<DialogueDelivery>,
+    cancel: CancelToken,
+    join: JoinHandle<()>,
+}
+
+/// RAII guard guaranteeing `active_tool_cancels`, `active_mutating_tools`, and
+/// `SessionState::BrainToolActive` are released on normal completion, error, or future drop.
 struct ToolLeaseGuard<'a> {
     sessions: &'a RwLock<BTreeMap<String, BodySession>>,
     body_id: String,
     tool_token_id: u64,
-    prev_state: SessionState,
+    is_mutating: bool,
 }
 
 impl Drop for ToolLeaseGuard<'_> {
@@ -379,19 +417,26 @@ impl Drop for ToolLeaseGuard<'_> {
             session
                 .active_tool_cancels
                 .retain(|_, tok| !tok.is_cancelled());
-            if session.state == SessionState::BrainToolActive
-                && session.active_tool_cancels.is_empty()
-            {
-                let resume_cerebellum = session.directive.is_some()
-                    && (self.prev_state == SessionState::CerebellumActive
-                        || session.last_used_cerebellum_id.is_some());
-                session.state = if resume_cerebellum {
-                    SessionState::CerebellumActive
-                } else {
-                    session.idle_or_locked_state()
-                };
-                if session.state == SessionState::CerebellumActive {
-                    session.perception_slot.wake();
+            if self.is_mutating {
+                session.active_mutating_tools.remove(&self.tool_token_id);
+                session
+                    .active_mutating_tools
+                    .retain(|id| session.active_tool_cancels.contains_key(id));
+                if session.state == SessionState::BrainToolActive
+                    && session.active_mutating_tools.is_empty()
+                {
+                    let prev = session.pre_tool_state.take();
+                    let resume_cerebellum = session.directive.is_some()
+                        && (prev == Some(SessionState::CerebellumActive)
+                            || session.last_used_cerebellum_id.is_some());
+                    session.state = if resume_cerebellum {
+                        SessionState::CerebellumActive
+                    } else {
+                        session.idle_or_locked_state()
+                    };
+                    if session.state == SessionState::CerebellumActive {
+                        session.perception_slot.wake();
+                    }
                 }
             }
         }
@@ -406,8 +451,8 @@ pub(crate) struct SessionCoordinator {
     cerebellums: Arc<CerebellumRegistry>,
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     sessions: RwLock<BTreeMap<String, BodySession>>,
-    work_updates: Mutex<()>,
     loop_tasks: Mutex<BTreeMap<String, LoopTaskHandle>>,
+    dialogue_workers: RwLock<BTreeMap<String, DialogueWorkerHandle>>,
     pending_execute_acks: Mutex<BTreeMap<(String, u64), oneshot::Sender<BodyExecuteAck>>>,
 }
 
@@ -438,8 +483,8 @@ impl SessionCoordinator {
             cerebellums,
             runtime_config,
             sessions: RwLock::new(BTreeMap::new()),
-            work_updates: Mutex::new(()),
             loop_tasks: Mutex::new(BTreeMap::new()),
+            dialogue_workers: RwLock::new(BTreeMap::new()),
             pending_execute_acks: Mutex::new(BTreeMap::new()),
         }
     }
@@ -548,88 +593,100 @@ impl SessionCoordinator {
     }
 
     // Only the former owner may be notified. A stored intent never restores an
-    // actuator lease, a target reference, a command or a previous permission.
-    async fn remember_work(&self, body_id: &str, active: bool) -> Result<()> {
-        let _write = self.work_updates.lock().await;
-        let key = format!("work:{body_id}");
-        let snap = self.snapshot_for_body(body_id);
-        let compatible = self
-            .bodies
-            .handshake(body_id)
-            .is_some_and(|hs| hs.default_activity.is_some());
-        if active
-            && compatible
-            && !snap.safety_locked
-            && matches!(
-                snap.state,
-                SessionState::CerebellumActive
-                    | SessionState::BrainToolActive
-                    | SessionState::ReadyIdle
-            )
-            && let (Some(owner), Some(directive)) = (snap.bound_bot_id, snap.directive)
-        {
-            self.host
-                .state_set(
-                    &key,
-                    serde_json::json!({"owner":owner,"directive":directive}),
-                )
-                .await
+    // actuator lease, a target reference, a command, or a previous permission.
+    async fn persist_active_work(&self, body_id: &str) -> Result<()> {
+        let key = format!("{STATE_PREFIX_WORK}{body_id}");
+        let record = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.get(body_id).and_then(|session| {
+                if session.safety_locked
+                    || session.is_default_activity
+                    || !matches!(
+                        session.state,
+                        SessionState::CerebellumActive
+                            | SessionState::BrainToolActive
+                            | SessionState::ReadyIdle
+                    )
+                {
+                    return None;
+                }
+                let owner = session.bound_bot_id.clone()?;
+                let directive = session.directive.clone()?;
+                Some(SavedWorkRecord { owner, directive })
+            })
+        };
+        if let Some(record) = record {
+            let payload = serde_json::to_value(&record).map_err(|err| {
+                EmbodiedError::Internal(format!("failed to serialize saved work record: {err}"))
+            })?;
+            self.host.state_set(&key, payload).await
         } else {
             self.host.state_delete(&key).await
         }
     }
 
+    async fn clear_saved_work(&self, body_id: &str) {
+        let key = format!("{STATE_PREFIX_WORK}{body_id}");
+        if let Err(error) = self.host.state_delete(&key).await {
+            warn!(%body_id, %error, "could not clear saved work record");
+        }
+    }
+
     pub(crate) async fn notify_interrupted_work(&self, body_id: &str) -> Result<()> {
-        if self
-            .bodies
-            .handshake(body_id)
-            .is_none_or(|hs| hs.default_activity.is_none())
+        let key = format!("{STATE_PREFIX_WORK}{body_id}");
+        let Some(raw) = self.host.state_get(&key).await? else {
+            return Ok(());
+        };
+        let Ok(record) = serde_json::from_value::<SavedWorkRecord>(raw) else {
+            warn!(%body_id, "deleting corrupt saved work record");
+            let _ = self.host.state_delete(&key).await;
+            return Ok(());
+        };
+        let now_ms = self.now_ms();
+        if record
+            .directive
+            .expires_at_ms
+            .is_some_and(|end| end <= now_ms)
         {
+            let _ = self.host.state_delete(&key).await;
             return Ok(());
         }
-        let key = format!("work:{body_id}");
-        let Some((_, record)) = self
-            .host
-            .state_scan(&key)
-            .await?
-            .into_iter()
-            .find(|(k, _)| *k == key)
-        else {
-            return Ok(());
-        };
-        let (Ok(owner), Ok(directive)) = (
-            serde_json::from_value::<BotId>(record["owner"].clone()),
-            serde_json::from_value::<Directive>(record["directive"].clone()),
-        ) else {
-            return Ok(());
-        };
         let snap = self.snapshot_for_body(body_id);
         if snap.safety_locked
             || !matches!(snap.state, SessionState::Detached | SessionState::ReadyIdle)
-            || snap.bound_bot_id.as_ref().is_some_and(|id| *id != owner)
-            || directive
-                .expires_at_ms
-                .is_some_and(|end| end <= self.now_ms())
+            || snap
+                .bound_bot_id
+                .as_ref()
+                .is_some_and(|id| *id != record.owner)
         {
             return Ok(());
         }
+        let rules_text = if record.directive.rules.is_empty() {
+            "none".to_owned()
+        } else {
+            sanitize_untrusted_text(&record.directive.rules.join(" / "), 960)
+        };
         let text = format!(
             "Connection restored for {body_id}. An earlier activity was interrupted. Check the current agreement, identity, surroundings and any effects before continuing. Rejoin only if still authorized. Respect later corrections and stops. Previous activity: {}. Constraints: {}.",
-            sanitize_untrusted_text(&directive.intent, 640),
-            sanitize_untrusted_text(&directive.rules.join(" / "), 960)
+            sanitize_untrusted_text(&record.directive.intent, 640),
+            rules_text,
         );
         self.host
             .bot_talk(
-                &owner,
+                &record.owner,
                 vec![Part::text(text)],
                 proto::event::Priority::Normal,
                 Some(format!(
-                    "work-{body_id}-{}-{}",
-                    directive.created_at_ms,
-                    self.now_ms()
+                    "embodied:interrupted_work:{body_id}:{}",
+                    record.directive.created_at_ms
                 )),
             )
             .await?;
+        // Consume the interrupted-work record once notified so subsequent reconnects never spam.
+        let _ = self.host.state_delete(&key).await;
         Ok(())
     }
 
@@ -658,21 +715,19 @@ impl SessionCoordinator {
         if self
             .bodies
             .handshake(body_id)
-            .is_none_or(|h| h.default_activity.is_none())
+            .is_none_or(|h| !h.supports_projection_context)
         {
             return Ok(());
         }
-        let directive = self
+        let context = self
             .sessions
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(body_id)
-            .and_then(|session| session.directive.clone());
-        if let (Some(handle), Some(context)) = (self.bodies.connection_handle(body_id), directive) {
+            .and_then(|session| session.directive.as_ref().map(BodyProjectionContext::from));
+        if let (Some(handle), Some(context)) = (self.bodies.connection_handle(body_id), context) {
             handle
-                .send(crate::contract::BodyOutboundEnvelope::ProjectionContext(
-                    context,
-                ))
+                .send(BodyOutboundEnvelope::ProjectionContext(context))
                 .await?;
         }
         Ok(())
@@ -747,7 +802,8 @@ impl SessionCoordinator {
     }
 
     /// Handles Body disconnect: cancels any in-flight step and resets remote stateful session,
-    /// pausing active Cerebellum execution cleanly while preserving lease for transient reconnect.
+    /// pausing active Cerebellum execution cleanly while preserving lease and any persisted
+    /// interrupted-work record for reconnect recovery (never replaying the old directive automatically).
     pub(crate) async fn on_body_disconnected(&self, body_id: &str) {
         let (existed, reset_info) = {
             let mut sessions = self
@@ -759,6 +815,9 @@ impl SessionCoordinator {
                 session.last_perception_sequence = 0;
                 session.cancel_in_flight_step();
                 session.cancel_all_tools();
+                session.directive = None;
+                session.is_default_activity = false;
+                session.directive_revision = session.directive_revision.saturating_add(1);
                 if matches!(
                     session.state,
                     SessionState::CerebellumActive | SessionState::BrainToolActive
@@ -775,7 +834,9 @@ impl SessionCoordinator {
             }
         };
         self.clear_execute_acks_for_body(body_id).await;
-        self.finalize_halt(body_id, None, reset_info).await;
+        if let Some((cid, sid)) = reset_info {
+            self.cerebellums.reset_session(&cid, &sid).await;
+        }
         if existed {
             self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Disconnected)
                 .await;
@@ -784,9 +845,8 @@ impl SessionCoordinator {
 
     /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`).
     pub(crate) async fn remove_body_session(&self, body_id: &str) {
-        if let Err(error) = self.remember_work(body_id, false).await {
-            warn!(%body_id,%error,"could not clear removed work");
-        }
+        self.clear_saved_work(body_id).await;
+        self.stop_dialogue_worker(body_id).await;
         self.clear_execute_acks_for_body(body_id).await;
         let prev_bot = {
             let mut sessions = self
@@ -1099,6 +1159,7 @@ impl SessionCoordinator {
             session.cancel_in_flight_step();
             session.directive_revision = next_rev;
             session.directive = Some(directive);
+            session.is_default_activity = false;
             session.hold_reason = None;
             session.escalation_gate.reset_for_new_directive();
             session.last_used_cerebellum_id = new_cid;
@@ -1112,6 +1173,9 @@ impl SessionCoordinator {
             (reset_old, Arc::clone(&session.perception_slot))
         };
 
+        if let Err(error) = self.persist_active_work(&body_id).await {
+            warn!(%body_id, %error, "could not persist active work record");
+        }
         self.publish_projection_context(&body_id).await?;
         if let Some((old_cid, old_sid)) = reset_old {
             self.cerebellums.reset_session(&old_cid, &old_sid).await;
@@ -1588,8 +1652,9 @@ impl SessionCoordinator {
                 .iter()
                 .any(|tool| tool.name == tool_name && tool.effect.is_read_only())
         });
+        let is_mutating = !read_only;
         let tool_cancel = caller_cancel.child();
-        let (tool_token_id, prev_state, control_revision) = {
+        let (tool_token_id, control_revision) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -1623,23 +1688,28 @@ impl SessionCoordinator {
                     session.state
                 )));
             }
-            let prev = session.state;
             let token_id = session.next_tool_token_id;
             session.next_tool_token_id = session.next_tool_token_id.saturating_add(1);
-            if !read_only {
+            if is_mutating {
+                if session.active_mutating_tools.is_empty()
+                    && session.state != SessionState::BrainToolActive
+                {
+                    session.pre_tool_state = Some(session.state);
+                }
                 session.state = SessionState::BrainToolActive;
+                session.active_mutating_tools.insert(token_id);
             }
             session
                 .active_tool_cancels
                 .insert(token_id, tool_cancel.clone());
-            (token_id, prev, session.control_revision)
+            (token_id, session.control_revision)
         };
 
         let _guard = ToolLeaseGuard {
             sessions: &self.sessions,
             body_id: body_id.to_owned(),
             tool_token_id,
-            prev_state,
+            is_mutating,
         };
 
         self.bodies
@@ -1654,81 +1724,47 @@ impl SessionCoordinator {
             .await
     }
 
-    /// Processes an asynchronous hard `BodyEvent` (Gate 3, `HumanTakeover`, `SafetyLockChanged`).
+    /// Processes an asynchronous hard `BodyEvent` (Gate 3, `Dialogue`, `HumanTakeover`, `SafetyLockChanged`).
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn on_body_event(&self, body_id: &str, event: BodyEvent) {
+    pub(crate) async fn on_body_event(self: &Arc<Self>, body_id: &str, event: BodyEvent) {
         match &event {
             BodyEvent::Dialogue {
                 batch_id,
                 lines,
                 pending,
             } => {
-                if batch_id.is_empty()
-                    || batch_id.len() > 64
-                    || !batch_id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || lines.is_empty()
-                    || lines.len() > 12
-                {
+                if let Err(err) = validate_identifier(batch_id, "dialogue batch") {
+                    warn!(%body_id, %batch_id, error = %err, "dropping dialogue batch with invalid batch_id");
                     return;
                 }
-                let Some(bot) = self
+                if lines.is_empty() || lines.len() > MAX_DIALOGUE_LINES_PER_BATCH {
+                    warn!(
+                        %body_id,
+                        %batch_id,
+                        line_count = lines.len(),
+                        "dropping dialogue batch with out-of-range line count"
+                    );
+                    return;
+                }
+                let Some(bot_id) = self
                     .sessions
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(body_id)
                     .and_then(|s| s.bound_bot_id.clone())
                 else {
+                    debug!(%body_id, %batch_id, "dropping dialogue batch for detached body");
                     return;
                 };
-                let mut message = String::from(
-                    "Public conversation in order. Each scene describes when the speaker spoke. ",
-                );
-                if *pending {
-                    message.push_str(
-                        "More lines are coming. Wait for them before changing anything. ",
-                    );
-                }
-                for line in lines {
-                    let Ok(raw) = serde_json::to_string(line) else {
-                        return;
-                    };
-                    if raw.len() > 4096 {
-                        return;
-                    }
-                    message.push('\n');
-                    message.push_str(&raw);
-                }
-                let text = wrap_untrusted_body_telemetry(body_id, &message, 65536);
-                let key = format!("embodied:dialogue:{body_id}:{batch_id}");
-                for attempt in 0..3 {
-                    if self
-                        .sessions
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(body_id)
-                        .and_then(|s| s.bound_bot_id.as_ref())
-                        != Some(&bot)
-                    {
-                        break;
-                    }
-                    if self
-                        .host
-                        .bot_talk(
-                            &bot,
-                            vec![Part::text(text.clone())],
-                            proto::event::Priority::High,
-                            Some(key.clone()),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
-                }
-                warn!(%body_id, %batch_id, "dialogue delivery incomplete");
+                let Some(text) = format_dialogue_batch(body_id, batch_id, lines, *pending) else {
+                    return;
+                };
+                self.enqueue_dialogue(DialogueDelivery {
+                    bot_id,
+                    body_id: body_id.to_owned(),
+                    batch_id: batch_id.clone(),
+                    text,
+                });
                 return;
             }
             BodyEvent::Emergency { code, summary, .. } => {
@@ -2277,7 +2313,7 @@ impl SessionCoordinator {
         })
     }
 
-    /// Stops all per-Body control loops cleanly on daemon shutdown.
+    /// Stops all per-Body control loops and dialogue workers cleanly on daemon shutdown.
     pub(crate) async fn shutdown_all(&self) {
         let tasks: Vec<LoopTaskHandle> = {
             let mut guard = self.loop_tasks.lock().await;
@@ -2286,6 +2322,68 @@ impl SessionCoordinator {
         for t in tasks {
             t.cancel.cancel();
             let _ = t.join.await;
+        }
+        let dialogue_handles: Vec<DialogueWorkerHandle> = {
+            let mut guard = self
+                .dialogue_workers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for h in dialogue_handles {
+            h.cancel.cancel();
+            drop(h.tx);
+            let _ = h.join.await;
+        }
+    }
+
+    fn enqueue_dialogue(self: &Arc<Self>, delivery: DialogueDelivery) {
+        let tx = {
+            let mut workers = self
+                .dialogue_workers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = workers.get(&delivery.body_id)
+                && !existing.tx.is_closed()
+            {
+                existing.tx.clone()
+            } else {
+                let (tx, rx) = mpsc::channel(DIALOGUE_QUEUE_CAPACITY);
+                let cancel = CancelToken::new();
+                let join = spawn_dialogue_worker(Arc::clone(self), rx, cancel.clone());
+                workers.insert(
+                    delivery.body_id.clone(),
+                    DialogueWorkerHandle {
+                        tx: tx.clone(),
+                        cancel,
+                        join,
+                    },
+                );
+                tx
+            }
+        };
+        if let Err(err) = tx.try_send(delivery) {
+            let dropped = err.into_inner();
+            warn!(
+                body_id = %dropped.body_id,
+                batch_id = %dropped.batch_id,
+                "dropping dialogue batch because per-body delivery queue is full or closed"
+            );
+        }
+    }
+
+    async fn stop_dialogue_worker(&self, body_id: &str) {
+        let handle = {
+            let mut workers = self
+                .dialogue_workers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            workers.remove(body_id)
+        };
+        if let Some(h) = handle {
+            h.cancel.cancel();
+            drop(h.tx);
+            let _ = h.join.await;
         }
     }
 
@@ -2352,7 +2450,7 @@ impl SessionCoordinator {
             return None;
         }
 
-        if handshake.default_activity.is_some() {
+        if handshake.supports_projection_context {
             frame
                 .projection
                 .as_ref()
@@ -2828,11 +2926,6 @@ impl SessionCoordinator {
     }
 
     async fn emit_session_changed(&self, body_id: &str, change: EmbodiedSessionChangeKind) {
-        if matches!(change, EmbodiedSessionChangeKind::DirectiveUpdated)
-            && let Err(error) = self.remember_work(body_id, true).await
-        {
-            warn!(%body_id,%error,"could not update saved work");
-        }
         let snap = self.snapshot_for_body(body_id);
         let event = EmbodiedSessionChangedSignal {
             body_id: snap.body_id,
@@ -2866,9 +2959,7 @@ impl SessionCoordinator {
         {
             let _ = handle.control(cmd).await;
         }
-        if let Err(error) = self.remember_work(body_id, false).await {
-            warn!(%body_id,%error,"could not clear stopped work");
-        }
+        self.clear_saved_work(body_id).await;
         if let Some((cid, sid)) = reset_pair {
             self.cerebellums.reset_session(&cid, &sid).await;
         }
@@ -2959,4 +3050,108 @@ impl SessionCoordinator {
             ))),
         }
     }
+}
+
+fn format_dialogue_batch(
+    body_id: &str,
+    batch_id: &str,
+    lines: &[crate::contract::Utterance],
+    pending: bool,
+) -> Option<String> {
+    let mut message = String::from(
+        "Public conversation in order. Each entry records the UTC time and scene when spoken.",
+    );
+    if pending {
+        message.push_str(" More lines are coming; wait for them before changing anything.");
+    }
+    for line in lines {
+        let Ok(raw) = serde_json::to_string(line) else {
+            warn!(%body_id, %batch_id, "dropping dialogue batch with unserializable utterance");
+            return None;
+        };
+        if raw.len() > MAX_DIALOGUE_LINE_BYTES {
+            warn!(
+                %body_id,
+                %batch_id,
+                bytes = raw.len(),
+                "dropping dialogue batch exceeding per-utterance byte limit"
+            );
+            return None;
+        }
+        let utc = format_utc_rfc3339(i64::try_from(line.received_at_ms).unwrap_or(0));
+        let speaker = sanitize_untrusted_text(&line.speaker, 128);
+        let utterance_text = sanitize_untrusted_text(&line.text, 2_048);
+        let _ = write!(
+            message,
+            "\n[{utc} #{}] {speaker}: {utterance_text}",
+            line.sequence
+        );
+        let has_scene = !line.scene.is_null()
+            && line
+                .scene
+                .as_object()
+                .is_none_or(|entries| !entries.is_empty());
+        if has_scene && let Ok(scene_json) = serde_json::to_string(&line.scene) {
+            let _ = write!(message, "\n  scene: {scene_json}");
+        }
+    }
+    Some(wrap_untrusted_body_telemetry(body_id, &message, 65_536))
+}
+
+fn spawn_dialogue_worker(
+    coordinator: Arc<SessionCoordinator>,
+    mut rx: mpsc::Receiver<DialogueDelivery>,
+    cancel: CancelToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(Some(delivery)) = cancel.run_until_cancelled(rx.recv()).await {
+            let key = format!(
+                "embodied:dialogue:{}:{}",
+                delivery.body_id, delivery.batch_id
+            );
+            let mut delivered = false;
+            for attempt in 0..3_u64 {
+                let still_bound = coordinator
+                    .sessions
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&delivery.body_id)
+                    .and_then(|s| s.bound_bot_id.as_ref())
+                    == Some(&delivery.bot_id);
+                if !still_bound {
+                    delivered = true;
+                    break;
+                }
+                if coordinator
+                    .host
+                    .bot_talk(
+                        &delivery.bot_id,
+                        vec![Part::text(delivery.text.clone())],
+                        proto::event::Priority::High,
+                        Some(key.clone()),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    delivered = true;
+                    break;
+                }
+                let backoff = std::time::Duration::from_millis(100 * (attempt + 1));
+                if cancel
+                    .run_until_cancelled(tokio::time::sleep(backoff))
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+            }
+            if !delivered {
+                warn!(
+                    body_id = %delivery.body_id,
+                    batch_id = %delivery.batch_id,
+                    "dialogue delivery incomplete after retries"
+                );
+            }
+        }
+    })
 }

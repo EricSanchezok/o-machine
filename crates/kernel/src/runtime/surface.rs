@@ -69,7 +69,9 @@ impl TurnSurface {
             skills: skills
                 .list_summaries()
                 .iter()
-                .filter(|skill| cap_surface.supports(&skill.requires))
+                .filter(|skill| {
+                    capabilities.supports_requirements_unrestricted_bot(&skill.requires)
+                })
                 .cloned()
                 .collect(),
             capabilities: cap_surface.capabilities,
