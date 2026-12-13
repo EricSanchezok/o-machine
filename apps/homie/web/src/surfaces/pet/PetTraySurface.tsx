@@ -1,3 +1,4 @@
+import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, MotionConfig } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
@@ -159,70 +160,74 @@ export function PetTraySurface() {
   return (
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
-        <section
-          aria-label="Homie 桌宠托盘"
-          data-tray-mode={trayMode}
-          data-tray-placement={placement}
-          style={
-            isTauriRuntime() ? undefined : { width: PET_TRAY_WIDTH_PT, height: PET_TRAY_HEIGHT_PT }
-          }
-          className={cn(
-            'flex overflow-hidden bg-transparent',
-            placement === 'above' ? 'items-end pb-5' : 'items-start pt-4',
-            alignClass,
-            isTauriRuntime() ? 'h-full w-full' : 'm-auto',
-          )}
-        >
-          <AnimatePresence
-            onExitComplete={() => {
-              if (useHomieStore.getState().petOverlay.tray === 'closed') {
-                void homieBridge.hidePetSatellite('tray');
-              }
-            }}
+        <Tooltip.Provider delay={80} closeDelay={40}>
+          <section
+            aria-label="Homie 桌宠托盘"
+            data-tray-mode={trayMode}
+            data-tray-placement={placement}
+            style={
+              isTauriRuntime()
+                ? undefined
+                : { width: PET_TRAY_WIDTH_PT, height: PET_TRAY_HEIGHT_PT }
+            }
+            className={cn(
+              'flex overflow-hidden bg-transparent',
+              placement === 'above' ? 'items-end pb-5' : 'items-start pt-4',
+              alignClass,
+              isTauriRuntime() ? 'h-full w-full' : 'm-auto',
+            )}
           >
-            {trayMode === 'actions' ? (
-              <PetActionBar
-                key="actions"
-                dnd={dnd}
-                docked={docked}
-                panelOpen={panelOpen}
-                align={align}
-                placement={placement}
-                stageWidthPx={PET_TRAY_WIDTH_PT}
-                avatarCenterXPt={anchorXPt}
-                onOpenComposer={() => void setPetTray('composer')}
-                onToggleDnd={() => {
-                  void patchSettings({ dnd: !dnd });
-                  void setPetTray('closed');
-                }}
-                onToggleDock={() => {
-                  void setPetTray('closed');
-                  void homieBridge.togglePetDock();
-                }}
-                onTogglePanel={handleTogglePanel}
-                onPointerActivity={scheduleActionBarIdleClose}
-              />
-            ) : trayMode === 'composer' ? (
-              <PetMiniComposer
-                key="composer"
-                connection={machineConnection}
-                dnd={dnd}
-                streaming={streaming}
-                placement={placement}
-                draft={draft}
-                attachments={petOverlay.stagedAttachments}
-                onDraftChange={setDraft}
-                onRemoveAttachment={(path) => void clearPetAttachments(path)}
-                onPickFiles={() => void handlePickFiles()}
-                onSubmit={handleComposerSubmit}
-                onCancelTurn={() => void cancelTurn()}
-                onOpenPanel={handleOpenPanel}
-                onTypingChange={(active) => void interactAvatar({ kind: 'typing', active })}
-                onClose={() => void setPetTray('closed')}
-              />
-            ) : null}
-          </AnimatePresence>
-        </section>
+            <AnimatePresence
+              onExitComplete={() => {
+                if (useHomieStore.getState().petOverlay.tray === 'closed') {
+                  void homieBridge.hidePetSatellite('tray');
+                }
+              }}
+            >
+              {trayMode === 'actions' ? (
+                <PetActionBar
+                  key="actions"
+                  dnd={dnd}
+                  docked={docked}
+                  panelOpen={panelOpen}
+                  align={align}
+                  placement={placement}
+                  stageWidthPx={PET_TRAY_WIDTH_PT}
+                  avatarCenterXPt={anchorXPt}
+                  onOpenComposer={() => void setPetTray('composer')}
+                  onToggleDnd={() => {
+                    void patchSettings({ dnd: !dnd });
+                    void setPetTray('closed');
+                  }}
+                  onToggleDock={() => {
+                    void setPetTray('closed');
+                    void homieBridge.togglePetDock();
+                  }}
+                  onTogglePanel={handleTogglePanel}
+                  onPointerActivity={scheduleActionBarIdleClose}
+                />
+              ) : trayMode === 'composer' ? (
+                <PetMiniComposer
+                  key="composer"
+                  connection={machineConnection}
+                  dnd={dnd}
+                  streaming={streaming}
+                  placement={placement}
+                  draft={draft}
+                  attachments={petOverlay.stagedAttachments}
+                  onDraftChange={setDraft}
+                  onRemoveAttachment={(path) => void clearPetAttachments(path)}
+                  onPickFiles={() => void handlePickFiles()}
+                  onSubmit={handleComposerSubmit}
+                  onCancelTurn={() => void cancelTurn()}
+                  onOpenPanel={handleOpenPanel}
+                  onTypingChange={(active) => void interactAvatar({ kind: 'typing', active })}
+                  onClose={() => void setPetTray('closed')}
+                />
+              ) : null}
+            </AnimatePresence>
+          </section>
+        </Tooltip.Provider>
       </IconContext.Provider>
     </MotionConfig>
   );

@@ -1,3 +1,4 @@
+import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, motion } from 'motion/react';
 import type { MouseEvent } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
@@ -69,8 +70,10 @@ export interface AttachmentFileCardProps {
   href?: string | null;
   /** Optional remove handler (composer staged mode). */
   onRemove?: () => void;
-  /** `default` 2-line compact card (Panel composers & User messages) vs `compact` pill (Pet bar). */
+  /** `default` 2-line compact card (Panel composers & User messages) vs `compact` icon tile (Pet bar). */
   variant?: 'default' | 'compact';
+  /** Preferred hover tooltip side for `compact` icon-only tiles. */
+  tooltipSide?: 'top' | 'bottom';
 }
 
 /** Unified file-type attachment card shared across all composers and User message streams. */
@@ -80,6 +83,7 @@ export function AttachmentFileCard({
   href,
   onRemove,
   variant = 'default',
+  tooltipSide = 'bottom',
 }: AttachmentFileCardProps) {
   const displayName = fileBasename(name);
   const meta = resolveFileMeta(displayName, mime);
@@ -87,23 +91,37 @@ export function AttachmentFileCard({
 
   if (variant === 'compact') {
     return (
-      <span
-        title={displayName}
-        className="homie-tactile inline-flex max-w-[126px] items-center gap-1 rounded-pill px-2 py-0.5 text-2xs text-secondary"
-      >
-        <Icon className={cn('h-3 w-3 shrink-0', meta.iconClass)} />
-        <span className="min-w-0 flex-1 truncate">{displayName}</span>
-        {onRemove ? (
-          <button
-            type="button"
-            aria-label="移除附件"
-            onClick={onRemove}
-            className="shrink-0 cursor-pointer text-muted transition-colors outline-none hover:text-primary"
+      <Tooltip.Root>
+        <Tooltip.Trigger
+          render={
+            <span className="group/file relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm homie-tactile transition-transform hover:scale-105">
+              <Icon className={cn('h-4 w-4', meta.iconClass)} />
+              {onRemove ? (
+                <button
+                  type="button"
+                  aria-label={`移除 ${displayName}`}
+                  onClick={onRemove}
+                  className="absolute -top-1 -right-1 flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-pill bg-floating text-muted opacity-0 shadow-float transition-opacity outline-none group-hover/file:opacity-100 hover:text-primary"
+                >
+                  <CloseIcon className="h-2.5 w-2.5" />
+                </button>
+              ) : null}
+            </span>
+          }
+        />
+        <Tooltip.Portal>
+          <Tooltip.Positioner
+            side={tooltipSide}
+            sideOffset={6}
+            collisionPadding={8}
+            className="z-70"
           >
-            <CloseIcon className="h-2.5 w-2.5" />
-          </button>
-        ) : null}
-      </span>
+            <Tooltip.Popup className="max-w-56 truncate rounded-pill bg-floating px-2.5 py-1 text-2xs font-medium text-primary shadow-float transition-[transform,opacity] duration-150 ease-out select-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
+              {displayName}
+            </Tooltip.Popup>
+          </Tooltip.Positioner>
+        </Tooltip.Portal>
+      </Tooltip.Root>
     );
   }
 
@@ -165,6 +183,7 @@ export interface ComposerAttachmentStripProps {
   onRemove: (filePath: string) => void;
   variant?: 'default' | 'compact';
   maxVisible?: number;
+  tooltipSide?: 'top' | 'bottom';
   className?: string;
 }
 
@@ -174,10 +193,12 @@ export function ComposerAttachmentStrip({
   onRemove,
   variant = 'default',
   maxVisible,
+  tooltipSide = 'bottom',
   className,
 }: ComposerAttachmentStripProps) {
   const visiblePaths = maxVisible !== undefined ? paths.slice(0, maxVisible) : paths;
-  const hiddenCount = maxVisible !== undefined ? Math.max(0, paths.length - maxVisible) : 0;
+  const hiddenPaths = maxVisible !== undefined ? paths.slice(maxVisible) : [];
+  const hiddenNames = hiddenPaths.map(fileBasename).join(' · ');
 
   return (
     <AnimatePresence initial={false}>
@@ -190,7 +211,7 @@ export function ComposerAttachmentStrip({
           transition={SPRING_FLUID}
           className={cn(
             variant === 'compact'
-              ? 'flex max-h-12 flex-wrap justify-center gap-1 overflow-hidden px-1'
+              ? 'flex flex-nowrap items-center justify-center gap-1.5 px-1 pt-1'
               : 'mb-2 flex flex-wrap gap-1.5 px-1',
             className,
           )}
@@ -200,13 +221,32 @@ export function ComposerAttachmentStrip({
               key={filePath}
               name={filePath}
               variant={variant}
+              tooltipSide={tooltipSide}
               onRemove={() => onRemove(filePath)}
             />
           ))}
-          {hiddenCount > 0 ? (
-            <span className="homie-tactile inline-flex items-center rounded-pill px-2 py-0.5 text-2xs text-muted">
-              +{hiddenCount}
-            </span>
+          {hiddenPaths.length > 0 ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <span className="homie-tactile inline-flex h-7 min-w-7 shrink-0 items-center justify-center rounded-sm px-1.5 text-2xs font-medium text-muted select-none">
+                    +{hiddenPaths.length}
+                  </span>
+                }
+              />
+              <Tooltip.Portal>
+                <Tooltip.Positioner
+                  side={tooltipSide}
+                  sideOffset={6}
+                  collisionPadding={8}
+                  className="z-70"
+                >
+                  <Tooltip.Popup className="max-w-56 truncate rounded-pill bg-floating px-2.5 py-1 text-2xs font-medium text-primary shadow-float transition-[transform,opacity] duration-150 ease-out select-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
+                    {hiddenNames}
+                  </Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
           ) : null}
         </motion.div>
       ) : null}

@@ -169,7 +169,8 @@ export function PetMiniComposer({
         paths={attachments}
         onRemove={onRemoveAttachment}
         variant="compact"
-        maxVisible={3}
+        maxVisible={6}
+        tooltipSide={placement === 'above' ? 'top' : 'bottom'}
       />
 
       <form
