@@ -2,9 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use o_machine_homie_core::contract::{BotSenderKind, BotToolStatus, ChatMessageRole, ChatPart};
+use o_machine_homie_core::contract::{
+    BotProcessBlock, BotProcessItem, BotSenderKind, BotThreadMessage, BotToolCall, BotToolStatus,
+    ChatMessageRole, ChatPart,
+};
 use o_machine_homie_core::runtime::{
-    parse_profile_json, project_bot_timeline, strip_bot_attribution,
+    merge_orphan_process_into_live, parse_profile_json, project_bot_timeline, strip_bot_attribution,
 };
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part, ReasoningBlock, Source};
@@ -31,6 +34,22 @@ fn bot_event(
     })
 }
 
+fn call(id: &str, name: &str, path: &str) -> CapabilityCall {
+    CapabilityCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        args: json!({ "path": path }),
+        args_parse_error: None,
+    }
+}
+
+fn reasoning(text: &str) -> ReasoningBlock {
+    ReasoningBlock {
+        text: Some(text.to_owned()),
+        signature: None,
+    }
+}
+
 #[test]
 fn strip_bot_attribution_removes_kernel_routing_headers_only() {
     let fg = vec![Part::text("[from: foreground]\n检查仓库状态")];
@@ -55,81 +74,172 @@ fn strip_bot_attribution_removes_kernel_routing_headers_only() {
     assert_eq!(strip_bot_attribution(&plain), plain);
 }
 
-#[test]
-fn project_bot_timeline_folds_multi_step_tools_and_reasoning() -> TestResult {
+fn cap_ok(id: u64, call_id: &str, text: &str, created_at: i64) -> TestResult<Event> {
+    bot_event(
+        id,
+        None,
+        EventKind::CapabilityResult {
+            call_id: call_id.to_owned(),
+            parts: vec![Part::text(text)],
+            is_error: false,
+        },
+        created_at,
+    )
+}
+
+fn build_interleaved_bot_events() -> TestResult<Vec<Event>> {
     let op_source = Source::new(SourceId::new("control:homie")?, "control");
-    let events = vec![
+    Ok(vec![
         bot_event(
             1,
             Some(op_source),
             EventKind::User {
                 parts: vec![Part::text(
-                    "[source: control:homie (control)]\n检查 Cargo.toml",
+                    "[source: control:homie (control)]\n排查并修复路由",
                 )],
             },
             1_000,
         )?,
+        // Step 1: reasoning₁ -> text₁ -> tool₁
         bot_event(
             2,
             None,
             EventKind::Assistant(AssistantTurn {
-                parts: vec![],
-                reasoning: vec![ReasoningBlock {
-                    text: Some("先读取配置文件".to_owned()),
-                    signature: None,
-                }],
-                calls: vec![CapabilityCall {
-                    call_id: "c1".to_owned(),
-                    name: "workspace_read".to_owned(),
-                    args: json!({ "path": "Cargo.toml" }),
-                    args_parse_error: None,
-                }],
+                reasoning: vec![reasoning("先读一下路由代码")],
+                parts: vec![Part::text("我先看下代码")],
+                calls: vec![call("c1", "ext_ws__read_file", "mod.rs")],
             }),
-            1_100,
+            3_100,
         )?,
-        bot_event(
-            3,
-            None,
-            EventKind::CapabilityResult {
-                call_id: "c1".to_owned(),
-                parts: vec![Part::text("[workspace]\nmembers = []")],
-                is_error: false,
-            },
-            1_150,
-        )?,
+        cap_ok(3, "c1", "fn is_workspace_group()", 3_140)?,
+        // Step 2: reasoning₂ -> tool₂, tool₃ (no visible text)
         bot_event(
             4,
             None,
             EventKind::Assistant(AssistantTurn {
-                parts: vec![Part::text("配置文件正常。")],
-                reasoning: vec![ReasoningBlock {
-                    text: Some("没有语法问题".to_owned()),
-                    signature: None,
-                }],
+                reasoning: vec![reasoning("定位到问题，跑个单测确认")],
+                parts: vec![],
+                calls: vec![
+                    call("c2", "ext_ws__grep", "is_workspace_group"),
+                    call("c3", "ext_ws__exec", "cargo test"),
+                ],
+            }),
+            7_000,
+        )?,
+        cap_ok(5, "c2", "2 hits", 7_020)?,
+        cap_ok(6, "c3", "1 failed", 8_400)?,
+        // Step 3: reasoning₃ -> text₂ -> tool₄, tool₅, tool₆
+        bot_event(
+            7,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![reasoning("单测复现成功，开始修改")],
+                parts: vec![Part::text("找到根因了，我来修改")],
+                calls: vec![
+                    call("c4", "ext_ws__edit", "mod.rs"),
+                    call("c5", "ext_ws__edit", "extension.rs"),
+                    call("c6", "ext_ws__exec", "cargo test"),
+                ],
+            }),
+            17_400,
+        )?,
+        cap_ok(8, "c4", "ok", 17_500)?,
+        cap_ok(9, "c5", "ok", 17_600)?,
+        cap_ok(10, "c6", "36 passed", 22_000)?,
+        // Step 4: reasoning₄ -> text₃
+        bot_event(
+            11,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![reasoning("全部测试全绿，可以汇报")],
+                parts: vec![Part::text("已经全部修好了")],
                 calls: vec![],
             }),
-            1_200,
+            26_000,
         )?,
-    ];
+    ])
+}
+
+#[test]
+fn project_bot_timeline_preserves_interleaved_text_and_chronological_process_blocks() -> TestResult
+{
+    let events = build_interleaved_bot_events()?;
 
     let msgs = project_bot_timeline(&events, |_| None);
-    assert_eq!(msgs.len(), 2);
+    // Expect: User + 3 uncollapsed assistant text beats (each carrying its preceding process block).
+    assert_eq!(msgs.len(), 4);
     assert_eq!(msgs[0].role, ChatMessageRole::User);
     assert_eq!(msgs[0].sender, BotSenderKind::Operator);
     assert_eq!(
         msgs[0].parts,
         vec![ChatPart::Text {
-            text: "检查 Cargo.toml".to_owned()
+            text: "排查并修复路由".to_owned()
         }]
     );
 
-    assert_eq!(msgs[1].role, ChatMessageRole::Assistant);
-    let trace = msgs[1].trace.as_ref().ok_or("expected folded trace")?;
-    assert_eq!(trace.thinking_text, "先读取配置文件\n\n没有语法问题");
-    assert_eq!(trace.steps.len(), 1);
-    assert_eq!(trace.steps[0].name, "workspace_read");
-    assert_eq!(trace.steps[0].args_summary, "Cargo.toml");
-    assert_eq!(trace.steps[0].status, BotToolStatus::Ok);
+    // Beat 1: pure single reasoning (2.1s) -> text₁
+    assert_eq!(
+        msgs[1].parts,
+        vec![ChatPart::Text {
+            text: "我先看下代码".to_owned()
+        }]
+    );
+    let b1 = msgs[1].process.as_ref().ok_or("expected block 1")?;
+    assert_eq!(b1.duration_ms, Some(2_100));
+    assert_eq!(b1.items.len(), 1);
+    assert!(matches!(
+        &b1.items[0],
+        BotProcessItem::Reasoning { text, duration_ms: Some(2_100), .. } if text == "先读一下路由代码"
+    ));
+
+    // Beat 2: [tool₁, reasoning₂, tool₂, tool₃, reasoning₃] (14.3s) -> text₂
+    assert_eq!(
+        msgs[2].parts,
+        vec![ChatPart::Text {
+            text: "找到根因了，我来修改".to_owned()
+        }]
+    );
+    let b2 = msgs[2].process.as_ref().ok_or("expected block 2")?;
+    assert_eq!(b2.duration_ms, Some(14_300));
+    assert_eq!(b2.items.len(), 5);
+    assert!(matches!(
+        &b2.items[0],
+        BotProcessItem::ToolCall { call } if call.call_id == "c1" && call.duration_ms == Some(40) && call.status == BotToolStatus::Ok
+    ));
+    assert!(matches!(
+        &b2.items[1],
+        BotProcessItem::Reasoning { text, duration_ms: Some(3_860), .. } if text == "定位到问题，跑个单测确认"
+    ));
+    assert!(matches!(
+        &b2.items[2],
+        BotProcessItem::ToolCall { call } if call.call_id == "c2" && call.duration_ms == Some(20)
+    ));
+    assert!(matches!(
+        &b2.items[3],
+        BotProcessItem::ToolCall { call } if call.call_id == "c3" && call.duration_ms == Some(1_400)
+    ));
+    assert!(matches!(
+        &b2.items[4],
+        BotProcessItem::Reasoning { text, duration_ms: Some(9_000), .. } if text == "单测复现成功，开始修改"
+    ));
+
+    // Beat 3: [tool₄, tool₅, tool₆, reasoning₄] (8.6s) -> text₃
+    assert_eq!(
+        msgs[3].parts,
+        vec![ChatPart::Text {
+            text: "已经全部修好了".to_owned()
+        }]
+    );
+    let b3 = msgs[3].process.as_ref().ok_or("expected block 3")?;
+    assert_eq!(b3.duration_ms, Some(8_600));
+    assert_eq!(b3.items.len(), 4);
+    assert!(matches!(&b3.items[0], BotProcessItem::ToolCall { call } if call.call_id == "c4"));
+    assert!(matches!(&b3.items[1], BotProcessItem::ToolCall { call } if call.call_id == "c5"));
+    assert!(matches!(&b3.items[2], BotProcessItem::ToolCall { call } if call.call_id == "c6"));
+    assert!(matches!(
+        &b3.items[3],
+        BotProcessItem::Reasoning { text, duration_ms: Some(4_000), .. } if text == "全部测试全绿，可以汇报"
+    ));
     Ok(())
 }
 
@@ -177,13 +287,123 @@ fn project_bot_timeline_flushes_foreground_delegated_tool_only_turns() -> TestRe
     assert_eq!(msgs[0].sender, BotSenderKind::Foreground);
     assert_eq!(msgs[1].role, ChatMessageRole::Assistant);
     assert!(msgs[1].parts.is_empty());
-    let trace = msgs[1]
-        .trace
+    let process = msgs[1]
+        .process
         .as_ref()
-        .ok_or("expected trailing orphan trace")?;
-    assert_eq!(trace.steps.len(), 1);
-    assert_eq!(trace.steps[0].name, "talk");
-    assert_eq!(trace.steps[0].status, BotToolStatus::Error);
+        .ok_or("expected trailing orphan process block")?;
+    assert_eq!(process.duration_ms, Some(20));
+    assert_eq!(process.items.len(), 1);
+    assert!(matches!(
+        &process.items[0],
+        BotProcessItem::ToolCall { call } if call.name == "talk" && call.status == BotToolStatus::Error && call.duration_ms == Some(20)
+    ));
+    Ok(())
+}
+
+#[test]
+fn merge_orphan_process_into_live_keeps_single_continuous_block_without_duplicates() -> TestResult {
+    let mut messages = vec![
+        BotThreadMessage {
+            id: "ev-1".to_owned(),
+            event_id: Some(1),
+            role: ChatMessageRole::User,
+            sender: BotSenderKind::Operator,
+            sender_label: None,
+            parts: vec![ChatPart::Text {
+                text: "检查项目".to_owned(),
+            }],
+            process: None,
+            timestamp_ms: 1_000,
+        },
+        BotThreadMessage {
+            id: "ev-process-2".to_owned(),
+            event_id: Some(2),
+            role: ChatMessageRole::Assistant,
+            sender: BotSenderKind::Operator,
+            sender_label: None,
+            parts: vec![],
+            process: Some(BotProcessBlock {
+                turn_id: None,
+                items: vec![BotProcessItem::ToolCall {
+                    call: BotToolCall {
+                        call_id: "c1".to_owned(),
+                        name: "ext_ws__read_file".to_owned(),
+                        args_summary: "Cargo.toml".to_owned(),
+                        args_json: "{}".to_owned(),
+                        status: BotToolStatus::Ok,
+                        output_summary: Some("ok".to_owned()),
+                        output_text: Some("ok".to_owned()),
+                        duration_ms: Some(35),
+                    },
+                }],
+                started_at_ms: Some(1_100),
+                duration_ms: Some(35),
+                active_capability: None,
+                last_error: None,
+            }),
+            timestamp_ms: 1_135,
+        },
+    ];
+
+    let live = Some(BotProcessBlock {
+        turn_id: Some(9),
+        items: vec![
+            // Duplicate call_id that already committed in orphan must be deduplicated cleanly.
+            BotProcessItem::ToolCall {
+                call: BotToolCall {
+                    call_id: "c1".to_owned(),
+                    name: "ext_ws__read_file".to_owned(),
+                    args_summary: "Cargo.toml".to_owned(),
+                    args_json: "{}".to_owned(),
+                    status: BotToolStatus::Running,
+                    output_summary: None,
+                    output_text: None,
+                    duration_ms: None,
+                },
+            },
+            BotProcessItem::Reasoning {
+                id: "live-r-1".to_owned(),
+                text: "继续跑单测".to_owned(),
+                duration_ms: None,
+            },
+            BotProcessItem::ToolCall {
+                call: BotToolCall {
+                    call_id: "c2".to_owned(),
+                    name: "ext_ws__exec".to_owned(),
+                    args_summary: "cargo test".to_owned(),
+                    args_json: "{}".to_owned(),
+                    status: BotToolStatus::Running,
+                    output_summary: None,
+                    output_text: None,
+                    duration_ms: None,
+                },
+            },
+        ],
+        started_at_ms: Some(2_000),
+        duration_ms: None,
+        active_capability: Some("ext_ws__exec".to_owned()),
+        last_error: None,
+    });
+
+    let merged =
+        merge_orphan_process_into_live(&mut messages, live).ok_or("expected merged block")?;
+    assert_eq!(messages.len(), 1, "trailing orphan must be popped cleanly");
+    assert_eq!(merged.started_at_ms, Some(1_100));
+    assert_eq!(merged.duration_ms, None);
+    assert_eq!(merged.active_capability.as_deref(), Some("ext_ws__exec"));
+    assert_eq!(merged.items.len(), 3);
+    assert!(matches!(
+        &merged.items[0],
+        BotProcessItem::ToolCall { call } if call.call_id == "c1" && call.status == BotToolStatus::Ok
+    ));
+    assert!(matches!(
+        &merged.items[1],
+        BotProcessItem::Reasoning { id, .. } if id == "live-r-1"
+    ));
+    assert!(matches!(
+        &merged.items[2],
+        BotProcessItem::ToolCall { call } if call.call_id == "c2" && call.status == BotToolStatus::Running
+    ));
     Ok(())
 }
 

@@ -8,7 +8,7 @@ import type {
 import { type WorkspaceProject, workspaceProjectKey } from '@/features/workspace/projects';
 
 export type BotWorkspaceMode = 'bot' | 'draft';
-export type BotSidebarFilter = 'active' | 'archived';
+export type BotSidebarView = 'active' | 'archived';
 
 export interface BotProjectGroup {
   project: WorkspaceProject;
@@ -66,7 +66,7 @@ interface BotWorkspaceStoreState {
   draftProject: BotProjectRef | null;
   draftModel: string | null;
   draftReasoningEffort: OracleReasoningEffort | null;
-  sidebarFilter: BotSidebarFilter;
+  sidebarView: BotSidebarView;
   searchQuery: string;
   configSheetOpen: boolean;
   projectDialogOpen: boolean;
@@ -79,7 +79,8 @@ interface BotWorkspaceStoreState {
   setDraftProject: (project: BotProjectRef | null) => void;
   setDraftModel: (model: string | null) => void;
   setDraftReasoningEffort: (effort: OracleReasoningEffort | null) => void;
-  setSidebarFilter: (filter: BotSidebarFilter) => void;
+  openArchivedView: (keepQuery?: boolean) => void;
+  closeArchivedView: () => void;
   setSearchQuery: (query: string) => void;
   setConfigSheetOpen: (open: boolean) => void;
   openProjectDialog: (editing?: WorkspaceProject | null) => void;
@@ -94,7 +95,7 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
   draftProject: null,
   draftModel: null,
   draftReasoningEffort: null,
-  sidebarFilter: 'active',
+  sidebarView: 'active',
   searchQuery: '',
   configSheetOpen: false,
   projectDialogOpen: false,
@@ -120,7 +121,16 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
   setDraftProject: (draftProject) => set({ draftProject }),
   setDraftModel: (draftModel) => set({ draftModel }),
   setDraftReasoningEffort: (draftReasoningEffort) => set({ draftReasoningEffort }),
-  setSidebarFilter: (sidebarFilter) => set({ sidebarFilter }),
+  openArchivedView: (keepQuery = false) =>
+    set((state) => ({
+      sidebarView: 'archived',
+      searchQuery: keepQuery ? state.searchQuery : '',
+    })),
+  closeArchivedView: () =>
+    set({
+      sidebarView: 'active',
+      searchQuery: '',
+    }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setConfigSheetOpen: (configSheetOpen) => set({ configSheetOpen }),
 
@@ -146,7 +156,7 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       draftProject: null,
       draftModel: null,
       draftReasoningEffort: null,
-      sidebarFilter: 'active',
+      sidebarView: 'active',
       searchQuery: '',
       configSheetOpen: false,
       projectDialogOpen: false,

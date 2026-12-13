@@ -5,6 +5,7 @@ import type { BotProjectRef, BotSummary } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
+  ArchiveIcon,
   ArrowLeftIcon,
   CaretDownIcon,
   CaretRightIcon,
@@ -116,11 +117,12 @@ export function BotSidebar() {
   const mode = useBotWorkspaceStore((s) => s.mode);
   const selectedBotId = useBotWorkspaceStore((s) => s.selectedBotId);
   const draftProject = useBotWorkspaceStore((s) => s.draftProject);
-  const sidebarFilter = useBotWorkspaceStore((s) => s.sidebarFilter);
+  const sidebarView = useBotWorkspaceStore((s) => s.sidebarView);
   const searchQuery = useBotWorkspaceStore((s) => s.searchQuery);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
   const startDraft = useBotWorkspaceStore((s) => s.startDraft);
-  const setSidebarFilter = useBotWorkspaceStore((s) => s.setSidebarFilter);
+  const openArchivedView = useBotWorkspaceStore((s) => s.openArchivedView);
+  const closeArchivedView = useBotWorkspaceStore((s) => s.closeArchivedView);
   const setSearchQuery = useBotWorkspaceStore((s) => s.setSearchQuery);
   const openProjectDialog = useBotWorkspaceStore((s) => s.openProjectDialog);
 
@@ -130,8 +132,9 @@ export function BotSidebar() {
   const [queryLoading, setQueryLoading] = useState(false);
   const queryReqRef = useRef(0);
 
+  const isArchivedView = sidebarView === 'archived';
   const trimmedQuery = searchQuery.trim();
-  const useRemoteQuery = sidebarFilter === 'archived' || trimmedQuery.length > 0;
+  const useRemoteQuery = isArchivedView || trimmedQuery.length > 0;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-query remote archived/search list when host or active roster count changes
   useEffect(() => {
@@ -145,7 +148,7 @@ export function BotSidebar() {
     const timer = window.setTimeout(() => {
       void homieBridge
         .queryBots({
-          archived: sidebarFilter === 'archived',
+          archived: isArchivedView,
           keyword: trimmedQuery.length > 0 ? trimmedQuery : null,
           limit: 80,
         })
@@ -165,7 +168,7 @@ export function BotSidebar() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [activeMachine, sidebarFilter, trimmedQuery, useRemoteQuery, activeBots.length]);
+  }, [activeMachine, isArchivedView, trimmedQuery, useRemoteQuery, activeBots.length]);
 
   const { projectGroups, generalBots } = useMemo(
     () => groupBotsByProject(activeBots, projects),
@@ -224,7 +227,7 @@ export function BotSidebar() {
               aria-label={`在 ${project.name} 新建分身`}
               title="在此项目新建分身"
               onClick={() => {
-                setSidebarFilter('active');
+                closeArchivedView();
                 setSearchQuery('');
                 startDraft(projectRef);
               }}
@@ -275,47 +278,60 @@ export function BotSidebar() {
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Drill-in back row + quick create actions */}
       <div className="flex shrink-0 items-center justify-between gap-1 px-2.5 pb-2">
-        <button
-          type="button"
-          onClick={exitBotsWorkspace}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-xs font-medium text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
-        >
-          <ArrowLeftIcon className="h-3.5 w-3.5" />
-          <span>返回</span>
-        </button>
-
-        <div className="flex items-center gap-0.5">
-          {nodes.length > 0 ? (
-            <IconButton
-              label="添加项目"
-              tooltipSide="bottom"
-              onClick={() => openProjectDialog(null)}
-              className="h-7 w-7"
-            >
-              <FolderOpenIcon className="h-3.5 w-3.5" />
-            </IconButton>
-          ) : null}
-          <IconButton
-            label="新建分身"
-            tooltipSide="bottom"
-            onClick={handleQuickNewBot}
-            className="h-7 w-7"
+        {isArchivedView ? (
+          <button
+            type="button"
+            onClick={closeArchivedView}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-xs font-medium text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
           >
-            <PlusIcon className="h-3.5 w-3.5" />
-          </IconButton>
-        </div>
+            <ArrowLeftIcon className="h-3.5 w-3.5" />
+            <span>活跃分身</span>
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={exitBotsWorkspace}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-xs font-medium text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+            >
+              <ArrowLeftIcon className="h-3.5 w-3.5" />
+              <span>返回</span>
+            </button>
+
+            <div className="flex items-center gap-0.5">
+              {nodes.length > 0 ? (
+                <IconButton
+                  label="添加项目"
+                  tooltipSide="bottom"
+                  onClick={() => openProjectDialog(null)}
+                  className="h-7 w-7"
+                >
+                  <FolderOpenIcon className="h-3.5 w-3.5" />
+                </IconButton>
+              ) : null}
+              <IconButton
+                label="新建分身"
+                tooltipSide="bottom"
+                onClick={handleQuickNewBot}
+                className="h-7 w-7"
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+              </IconButton>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Compact search + active/archived toggle */}
-      <div className="shrink-0 space-y-2 px-2.5 pb-2.5">
+      {/* Compact search */}
+      <div className="shrink-0 px-2.5 pb-2.5">
         <div className="relative">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
           <input
             type="text"
             value={searchQuery}
             onChange={(ev) => setSearchQuery(ev.target.value)}
-            placeholder="搜索分身…"
-            aria-label="搜索分身"
+            placeholder={isArchivedView ? '搜索已归档分身…' : '搜索分身…'}
+            aria-label={isArchivedView ? '搜索已归档分身' : '搜索分身'}
             className="h-7.5 w-full rounded-sm bg-wash pr-7 pl-8 text-xs text-primary placeholder:text-muted outline-none transition-colors focus:bg-floating select-text"
           />
           {searchQuery ? (
@@ -329,44 +345,28 @@ export function BotSidebar() {
             </button>
           ) : null}
         </div>
-
-        <div className="grid grid-cols-2 rounded-sm bg-wash p-0.5 text-2xs font-medium">
-          <button
-            type="button"
-            onClick={() => setSidebarFilter('active')}
-            className={cn(
-              'cursor-pointer rounded-xs py-1 transition-colors outline-none',
-              sidebarFilter === 'active'
-                ? 'bg-floating text-primary shadow-float'
-                : 'text-muted hover:text-secondary',
-            )}
-          >
-            活跃
-          </button>
-          <button
-            type="button"
-            onClick={() => setSidebarFilter('archived')}
-            className={cn(
-              'cursor-pointer rounded-xs py-1 transition-colors outline-none',
-              sidebarFilter === 'archived'
-                ? 'bg-floating text-primary shadow-float'
-                : 'text-muted hover:text-secondary',
-            )}
-          >
-            已归档
-          </button>
-        </div>
       </div>
 
       {/* Scrollable project tree or search/archive list */}
-      <nav className="homie-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2 pb-3">
+      <nav className="homie-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2 pb-2">
         {useRemoteQuery ? (
           queryLoading ? (
             <p className="px-2.5 py-6 text-center text-2xs text-muted">加载中…</p>
           ) : queryItems.length === 0 ? (
-            <p className="px-2.5 py-6 text-center text-2xs text-muted">
-              {sidebarFilter === 'archived' ? '暂无已归档分身' : '无匹配分身'}
-            </p>
+            <div className="space-y-2 px-2.5 py-6 text-center">
+              <p className="text-2xs text-muted">
+                {isArchivedView ? '暂无已归档分身' : '无匹配分身'}
+              </p>
+              {!isArchivedView ? (
+                <button
+                  type="button"
+                  onClick={() => openArchivedView(true)}
+                  className="cursor-pointer text-2xs text-accent transition-opacity outline-none hover:opacity-80"
+                >
+                  在已归档中查找
+                </button>
+              ) : null}
+            </div>
           ) : (
             <div className="space-y-0.5">
               {queryItems.map((bot) => (
@@ -416,6 +416,20 @@ export function BotSidebar() {
           </>
         )}
       </nav>
+
+      {/* Quiet footer entry for archived Bots */}
+      {!isArchivedView ? (
+        <div className="shrink-0 px-2 pb-1.5">
+          <button
+            type="button"
+            onClick={() => openArchivedView(false)}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-muted transition-colors outline-none hover:bg-wash hover:text-primary"
+          >
+            <ArchiveIcon className="h-3.5 w-3.5 shrink-0" />
+            <span>已归档</span>
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

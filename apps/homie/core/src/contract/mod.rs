@@ -31,10 +31,10 @@ pub use avatar::{
     PetDockState,
 };
 pub use bot::{
-    BotCapabilityGroupItem, BotDetail, BotExecutionTrace, BotHistoryInput, BotPatchInput,
-    BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSenderKind, BotSpawnInput,
-    BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus,
-    BotUsageSummary, BotsSnapshot,
+    BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProcessBlock,
+    BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSenderKind,
+    BotSpawnInput, BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall,
+    BotToolStatus, BotUsageSummary, BotsSnapshot,
 };
 pub use chat::{
     ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart,
@@ -295,7 +295,8 @@ fn push_bot_contracts(out: &mut String, cfg: &Config) {
     push_decl::<BotRunState>(out, cfg);
     push_decl::<BotToolStatus>(out, cfg);
     push_decl::<BotToolCall>(out, cfg);
-    push_decl::<BotExecutionTrace>(out, cfg);
+    push_decl::<BotProcessItem>(out, cfg);
+    push_decl::<BotProcessBlock>(out, cfg);
     push_decl::<BotProjectRef>(out, cfg);
     push_decl::<BotSenderKind>(out, cfg);
     push_decl::<BotUsageSummary>(out, cfg);

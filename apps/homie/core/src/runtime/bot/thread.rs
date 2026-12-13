@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure deterministic `Timeline::Bot(id)` event folding, sender attribution stripping,
-//! live `Signal::Stream` trace reconciliation, and bounded tool argument/output formatters.
+//! Pure deterministic `Timeline::Bot(id)` chronological process-block projection, sender
+//! attribution stripping, live `Signal::Stream` reconciliation with seamless orphan merging,
+//! and bounded tool argument/output formatters.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -13,8 +14,8 @@ use proto::Value;
 use proto::event::{Event, EventKind, Part, Source, StreamFrame};
 
 use crate::contract::{
-    BotDetail, BotExecutionTrace, BotSenderKind, BotThreadMessage, BotThreadSnapshot, BotToolCall,
-    BotToolStatus, ChatMessageRole, ChatPart,
+    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotSenderKind, BotThreadMessage,
+    BotThreadSnapshot, BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
 };
 use crate::runtime::chat::now_epoch_ms;
 
@@ -45,22 +46,30 @@ pub(crate) struct BotThreadState {
     presign_cache: HashMap<String, CachedPresign>,
     optimistic_user: Option<BotThreadMessage>,
     live_turn_id: Option<u64>,
-    live_trace: Option<BotExecutionTrace>,
+    live_turn_started_at_ms: Option<i64>,
+    live_process: Option<BotProcessBlock>,
     live_step_started: HashMap<String, Instant>,
+    live_reasoning_started: Option<Instant>,
+    live_reasoning_seq: u64,
     live_text: String,
     has_more_history: bool,
 }
 
 impl BotThreadState {
     pub(crate) fn new(detail: BotDetail) -> Self {
+        let initial_started =
+            (detail.status == BotRunState::Running).then_some(detail.updated_at_ms);
         Self {
             detail,
             committed: BTreeMap::new(),
             presign_cache: HashMap::new(),
             optimistic_user: None,
             live_turn_id: None,
-            live_trace: None,
+            live_turn_started_at_ms: initial_started,
+            live_process: None,
             live_step_started: HashMap::new(),
+            live_reasoning_started: None,
+            live_reasoning_seq: 0,
             live_text: String::new(),
             has_more_history: false,
         }
@@ -72,10 +81,13 @@ impl BotThreadState {
     }
 
     pub(crate) fn replace_detail(&mut self, detail: BotDetail) {
-        let now_inactive = !matches!(detail.status, crate::contract::BotRunState::Running);
+        let now_running = detail.status == BotRunState::Running;
+        if now_running && self.live_turn_started_at_ms.is_none() {
+            self.live_turn_started_at_ms = Some(now_epoch_ms());
+        }
         self.detail = detail;
-        if now_inactive {
-            self.clear_stale_running_steps();
+        if !now_running {
+            self.clear_stale_live_state();
         }
     }
 
@@ -83,7 +95,7 @@ impl BotThreadState {
         &mut self,
         name: Option<&str>,
         role: Option<&str>,
-        status: crate::contract::BotRunState,
+        status: BotRunState,
         status_note: Option<&str>,
         updated_at_ms: i64,
     ) {
@@ -98,12 +110,18 @@ impl BotThreadState {
             self.detail.status_note = Some(note.to_owned());
         }
         self.detail.updated_at_ms = self.detail.updated_at_ms.max(updated_at_ms);
-        if status != crate::contract::BotRunState::Running {
-            self.clear_stale_running_steps();
+        if status == BotRunState::Running {
+            if self.live_turn_started_at_ms.is_none() {
+                self.live_turn_started_at_ms = Some(now_epoch_ms());
+            }
+        } else {
+            self.clear_stale_live_state();
         }
     }
 
     pub(crate) fn record_optimistic_user(&mut self, id: String, parts: Vec<ChatPart>) {
+        let ts = now_epoch_ms();
+        self.live_turn_started_at_ms = Some(ts);
         self.optimistic_user = Some(BotThreadMessage {
             id,
             event_id: None,
@@ -111,8 +129,8 @@ impl BotThreadState {
             sender: BotSenderKind::Operator,
             sender_label: None,
             parts,
-            trace: None,
-            timestamp_ms: now_epoch_ms(),
+            process: None,
+            timestamp_ms: ts,
         });
     }
 
@@ -138,18 +156,23 @@ impl BotThreadState {
         has_more: Option<bool>,
     ) -> Vec<BlobId> {
         let mut saw_user = false;
+        let mut saw_assistant = false;
         let mut committed_call_ids = HashSet::new();
-        let mut saw_visible_assistant = false;
+        let mut latest_visible_assistant_ts: Option<i64> = None;
 
         for ev in events {
             match &ev.kind {
                 EventKind::User { .. } => saw_user = true,
                 EventKind::Assistant(turn) => {
+                    saw_assistant = true;
                     for call in &turn.calls {
                         committed_call_ids.insert(call.call_id.clone());
                     }
                     if turn.parts.iter().any(is_visible_part) {
-                        saw_visible_assistant = true;
+                        latest_visible_assistant_ts = Some(
+                            latest_visible_assistant_ts
+                                .map_or(ev.created_at, |prev| prev.max(ev.created_at)),
+                        );
                     }
                 }
                 EventKind::CapabilityResult { call_id, .. } => {
@@ -165,27 +188,18 @@ impl BotThreadState {
         if saw_user {
             self.optimistic_user = None;
         }
-        if !committed_call_ids.is_empty()
-            && let Some(ref mut trace) = self.live_trace
-        {
-            trace
-                .steps
-                .retain(|step| !committed_call_ids.contains(&step.call_id));
-            trace.active_capability = trace
-                .steps
-                .iter()
-                .rev()
-                .find(|s| s.status == BotToolStatus::Running)
-                .map(|s| s.name.clone());
-            if trace.steps.is_empty()
-                && trace.thinking_text.is_empty()
-                && trace.last_error.is_none()
-            {
-                self.live_trace = None;
-            }
+        if saw_assistant || !committed_call_ids.is_empty() {
+            self.prune_committed_live_items(saw_assistant, &committed_call_ids);
         }
-        if saw_visible_assistant {
+        if let Some(ts) = latest_visible_assistant_ts {
             self.live_text.clear();
+            self.live_reasoning_started = None;
+            // Advance the live clock anchor to the just-committed narrative text beat so the
+            // next work block counts cleanly from 0s instead of reusing the prior beat's start.
+            self.live_turn_started_at_ms = Some(ts);
+            if let Some(ref mut block) = self.live_process {
+                block.started_at_ms = Some(ts);
+            }
         }
 
         self.collect_uncached_blobs(events)
@@ -194,12 +208,17 @@ impl BotThreadState {
     /// Applies one live `Signal::Stream` frame for this Bot and returns `true` when visible state changed.
     pub(crate) fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) -> bool {
         if turn_id > 0 && self.live_turn_id != Some(turn_id) {
+            let now_ms = now_epoch_ms();
             self.live_turn_id = Some(turn_id);
-            self.live_trace = Some(BotExecutionTrace {
+            let started_at_ms = self.live_turn_started_at_ms.unwrap_or(now_ms);
+            self.live_turn_started_at_ms = Some(started_at_ms);
+            self.live_process = Some(BotProcessBlock {
                 turn_id: Some(turn_id),
-                ..BotExecutionTrace::default()
+                started_at_ms: Some(started_at_ms),
+                ..BotProcessBlock::default()
             });
             self.live_step_started.clear();
+            self.live_reasoning_started = None;
             self.live_text.clear();
         }
 
@@ -208,14 +227,14 @@ impl BotThreadState {
                 if text.is_empty() {
                     return false;
                 }
-                let trace = self.ensure_live_trace(turn_id);
-                append_bounded(&mut trace.thinking_text, text, MAX_THINKING_CHARS);
+                self.append_live_reasoning(turn_id, text);
                 true
             }
             StreamFrame::Text { text } => {
                 if text.is_empty() {
                     return false;
                 }
+                self.finalize_live_reasoning_duration();
                 append_bounded(&mut self.live_text, text, MAX_LIVE_TEXT_CHARS);
                 true
             }
@@ -224,6 +243,7 @@ impl BotThreadState {
                 name,
                 args,
             } => {
+                self.finalize_live_reasoning_duration();
                 self.record_live_capability_call(turn_id, call_id, name, args);
                 true
             }
@@ -238,15 +258,18 @@ impl BotThreadState {
                 true
             }
             StreamFrame::Error { message, .. } => {
-                let trace = self.ensure_live_trace(turn_id);
-                trace.last_error = Some(message.clone());
+                self.finalize_live_reasoning_duration();
+                let block = self.ensure_live_process(turn_id);
+                block.last_error = Some(message.clone());
                 true
             }
             StreamFrame::End { .. } => {
-                let had_live = self.live_trace.is_some() || !self.live_text.is_empty();
+                let had_live = self.live_process.is_some() || !self.live_text.is_empty();
                 self.live_turn_id = None;
-                self.live_trace = None;
+                self.live_turn_started_at_ms = None;
+                self.live_process = None;
                 self.live_step_started.clear();
+                self.live_reasoning_started = None;
                 self.live_text.clear();
                 had_live
             }
@@ -268,10 +291,33 @@ impl BotThreadState {
         if let Some(ref pending) = self.optimistic_user {
             messages.push(pending.clone());
         }
+
+        let is_active = self.detail.status == BotRunState::Running
+            || self.live_process.is_some()
+            || !self.live_text.is_empty();
+        let mut live_process = if is_active {
+            merge_orphan_process_into_live(&mut messages, self.live_process.clone())
+        } else {
+            None
+        };
+
+        if self.detail.status == BotRunState::Running
+            && live_process.is_none()
+            && self.live_text.is_empty()
+        {
+            live_process = Some(BotProcessBlock {
+                turn_id: self.live_turn_id,
+                started_at_ms: self
+                    .live_turn_started_at_ms
+                    .or(Some(self.detail.updated_at_ms)),
+                ..BotProcessBlock::default()
+            });
+        }
+
         BotThreadSnapshot {
             detail: self.detail.clone(),
             messages,
-            live_trace: self.live_trace.clone(),
+            live_process,
             live_text: self.live_text.clone(),
             has_more_history: self.has_more_history,
             oldest_event_id: self.committed.keys().next().copied(),
@@ -282,11 +328,59 @@ impl BotThreadState {
         self.committed.values().cloned().collect()
     }
 
-    fn ensure_live_trace(&mut self, turn_id: u64) -> &mut BotExecutionTrace {
-        self.live_trace.get_or_insert_with(|| BotExecutionTrace {
+    fn ensure_live_process(&mut self, turn_id: u64) -> &mut BotProcessBlock {
+        let fallback_start = self.live_turn_started_at_ms.unwrap_or_else(now_epoch_ms);
+        self.live_process.get_or_insert_with(|| BotProcessBlock {
             turn_id: (turn_id > 0).then_some(turn_id),
-            ..BotExecutionTrace::default()
+            started_at_ms: Some(fallback_start),
+            ..BotProcessBlock::default()
         })
+    }
+
+    fn append_live_reasoning(&mut self, turn_id: u64, delta: &str) {
+        let should_append = matches!(
+            self.live_process
+                .as_ref()
+                .and_then(|block| block.items.last()),
+            Some(BotProcessItem::Reasoning { .. })
+        );
+        if should_append {
+            if let Some(BotProcessItem::Reasoning { text, .. }) = self
+                .live_process
+                .as_mut()
+                .and_then(|block| block.items.last_mut())
+            {
+                append_bounded(text, delta, MAX_THINKING_CHARS);
+            }
+            return;
+        }
+
+        self.live_reasoning_seq = self.live_reasoning_seq.saturating_add(1);
+        let id = format!("live-r-{}", self.live_reasoning_seq);
+        self.live_reasoning_started = Some(Instant::now());
+        let block = self.ensure_live_process(turn_id);
+        let mut buf = String::new();
+        append_bounded(&mut buf, delta, MAX_THINKING_CHARS);
+        block.items.push(BotProcessItem::Reasoning {
+            id,
+            text: buf,
+            duration_ms: None,
+        });
+    }
+
+    fn finalize_live_reasoning_duration(&mut self) {
+        let Some(started) = self.live_reasoning_started.take() else {
+            return;
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(BotProcessItem::Reasoning { duration_ms, .. }) = self
+            .live_process
+            .as_mut()
+            .and_then(|block| block.items.last_mut())
+            && duration_ms.is_none()
+        {
+            *duration_ms = Some(elapsed_ms);
+        }
     }
 
     fn record_live_capability_call(
@@ -298,9 +392,9 @@ impl BotThreadState {
     ) {
         self.live_step_started
             .insert(call_id.to_owned(), Instant::now());
-        let trace = self.ensure_live_trace(turn_id);
-        trace.active_capability = Some(name.to_owned());
-        let step = BotToolCall {
+        let block = self.ensure_live_process(turn_id);
+        block.active_capability = Some(name.to_owned());
+        let call = BotToolCall {
             call_id: call_id.to_owned(),
             name: name.to_owned(),
             args_summary: summarize_tool_args(args),
@@ -310,10 +404,10 @@ impl BotThreadState {
             output_text: None,
             duration_ms: None,
         };
-        if let Some(existing) = trace.steps.iter_mut().find(|s| s.call_id == call_id) {
-            *existing = step;
+        if let Some(existing) = find_tool_call_mut(&mut block.items, call_id) {
+            *existing = call;
         } else {
-            trace.steps.push(step);
+            block.items.push(BotProcessItem::ToolCall { call });
         }
     }
 
@@ -329,7 +423,7 @@ impl BotThreadState {
             .live_step_started
             .remove(call_id)
             .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
-        let trace = self.ensure_live_trace(turn_id);
+        let block = self.ensure_live_process(turn_id);
         let (output_summary, output_text) = format_tool_output(parts);
         let status = if is_error {
             BotToolStatus::Error
@@ -338,28 +432,43 @@ impl BotThreadState {
         } else {
             BotToolStatus::Ok
         };
-        if let Some(step) = trace.steps.iter_mut().find(|s| s.call_id == call_id) {
-            step.status = status;
-            step.output_summary = output_summary;
-            step.output_text = output_text;
-            step.duration_ms = duration_ms;
+        if let Some(call) = find_tool_call_mut(&mut block.items, call_id) {
+            call.status = status;
+            call.output_summary = output_summary;
+            call.output_text = output_text;
+            call.duration_ms = duration_ms;
         }
-        trace.active_capability = trace
-            .steps
-            .iter()
-            .rev()
-            .find(|s| s.status == BotToolStatus::Running)
-            .map(|s| s.name.clone());
+        block.active_capability = active_running_tool_name(&block.items);
     }
 
-    fn clear_stale_running_steps(&mut self) {
+    fn prune_committed_live_items(
+        &mut self,
+        saw_assistant: bool,
+        committed_call_ids: &HashSet<String>,
+    ) {
+        let Some(ref mut block) = self.live_process else {
+            return;
+        };
+        block.items.retain(|item| match item {
+            BotProcessItem::Reasoning { .. } => !saw_assistant,
+            BotProcessItem::ToolCall { call } => !committed_call_ids.contains(&call.call_id),
+        });
+        block.active_capability = active_running_tool_name(&block.items);
+        if block.items.is_empty() && block.last_error.is_none() {
+            self.live_process = None;
+        }
+    }
+
+    fn clear_stale_live_state(&mut self) {
         self.live_turn_id = None;
+        self.live_turn_started_at_ms = None;
         self.live_step_started.clear();
-        if let Some(ref mut trace) = self.live_trace {
-            if trace.last_error.is_none() {
-                self.live_trace = None;
+        self.live_reasoning_started = None;
+        if let Some(ref mut block) = self.live_process {
+            if block.last_error.is_none() {
+                self.live_process = None;
             } else {
-                trace.active_capability = None;
+                block.active_capability = None;
             }
         }
         self.live_text.clear();
@@ -391,52 +500,208 @@ impl BotThreadState {
     }
 }
 
-#[derive(Default)]
-struct PendingAssistantRun {
-    first_event_id: Option<u64>,
-    last_timestamp_ms: i64,
-    thinking_chunks: Vec<String>,
-    steps: Vec<BotToolCall>,
-}
-
-impl PendingAssistantRun {
-    fn is_empty(&self) -> bool {
-        self.thinking_chunks.is_empty() && self.steps.is_empty()
+/// Pops a trailing committed process-only orphan message (from earlier steps in the same active
+/// tool loop) and prepends it cleanly onto the active `live_process` block so the UI renders
+/// strictly one continuous live work block with an unbroken elapsed clock and zero duplicate calls.
+pub fn merge_orphan_process_into_live(
+    messages: &mut Vec<BotThreadMessage>,
+    live_process: Option<BotProcessBlock>,
+) -> Option<BotProcessBlock> {
+    let has_trailing_orphan = messages.last().is_some_and(|msg| {
+        msg.role == ChatMessageRole::Assistant && msg.parts.is_empty() && msg.process.is_some()
+    });
+    if !has_trailing_orphan {
+        return live_process;
     }
 
-    fn take_trace(&mut self) -> Option<BotExecutionTrace> {
+    let orphan = messages.pop().and_then(|msg| msg.process)?;
+    let Some(mut live) = live_process else {
+        let active_capability = active_running_tool_name(&orphan.items);
+        return Some(BotProcessBlock {
+            turn_id: None,
+            items: orphan.items,
+            started_at_ms: orphan.started_at_ms,
+            duration_ms: None,
+            active_capability,
+            last_error: orphan.last_error,
+        });
+    };
+
+    let mut seen_calls: HashSet<String> = orphan
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            BotProcessItem::ToolCall { call } => Some(call.call_id.clone()),
+            BotProcessItem::Reasoning { .. } => None,
+        })
+        .collect();
+
+    let mut merged_items = orphan.items;
+    for item in live.items.drain(..) {
+        match &item {
+            BotProcessItem::ToolCall { call } => {
+                if seen_calls.insert(call.call_id.clone()) {
+                    merged_items.push(item);
+                }
+            }
+            BotProcessItem::Reasoning { .. } => merged_items.push(item),
+        }
+    }
+
+    let started_at_ms = match (orphan.started_at_ms, live.started_at_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let active_capability = live
+        .active_capability
+        .or_else(|| active_running_tool_name(&merged_items));
+
+    Some(BotProcessBlock {
+        turn_id: live.turn_id,
+        items: merged_items,
+        started_at_ms,
+        duration_ms: None,
+        active_capability,
+        last_error: live.last_error.or(orphan.last_error),
+    })
+}
+
+#[derive(Default)]
+struct PendingProcessBlock {
+    first_event_id: Option<u64>,
+    started_at_ms: Option<i64>,
+    last_timestamp_ms: i64,
+    items: Vec<BotProcessItem>,
+    call_started_at: HashMap<String, i64>,
+}
+
+impl PendingProcessBlock {
+    const fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn ensure_started(&mut self, event_id: u64, anchor_ts_ms: Option<i64>, fallback_ts_ms: i64) {
+        if self.first_event_id.is_none() {
+            self.first_event_id = Some(event_id);
+        }
+        if self.started_at_ms.is_none() {
+            self.started_at_ms = anchor_ts_ms.or(Some(fallback_ts_ms));
+        }
+        self.last_timestamp_ms = fallback_ts_ms;
+    }
+
+    fn push_reasoning(
+        &mut self,
+        event_id: u64,
+        blocks: &[proto::event::ReasoningBlock],
+        anchor_ts_ms: Option<i64>,
+        event_ts_ms: i64,
+    ) {
+        let non_empty: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| b.text.as_deref().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return;
+        }
+        self.ensure_started(event_id, anchor_ts_ms, event_ts_ms);
+        let duration_ms = (non_empty.len() == 1)
+            .then(|| positive_diff_ms(anchor_ts_ms, event_ts_ms))
+            .flatten();
+        for (idx, text) in non_empty.into_iter().enumerate() {
+            self.items.push(BotProcessItem::Reasoning {
+                id: format!("r-{event_id}-{idx}"),
+                text: truncate_chars(text, MAX_THINKING_CHARS),
+                duration_ms,
+            });
+        }
+    }
+
+    fn push_calls(
+        &mut self,
+        event_id: u64,
+        calls: &[proto::capability::CapabilityCall],
+        event_ts_ms: i64,
+    ) {
+        if calls.is_empty() {
+            return;
+        }
+        self.ensure_started(event_id, Some(event_ts_ms), event_ts_ms);
+        for call in calls {
+            self.call_started_at
+                .insert(call.call_id.clone(), event_ts_ms);
+            self.items.push(BotProcessItem::ToolCall {
+                call: BotToolCall {
+                    call_id: call.call_id.clone(),
+                    name: call.name.clone(),
+                    args_summary: summarize_tool_args(&call.args),
+                    args_json: format_tool_args_json(&call.args),
+                    status: BotToolStatus::Running,
+                    output_summary: None,
+                    output_text: None,
+                    duration_ms: None,
+                },
+            });
+        }
+    }
+
+    fn apply_result(&mut self, call_id: &str, parts: &[Part], is_error: bool, event_ts_ms: i64) {
+        let (output_summary, output_text) = format_tool_output(parts);
+        let status = if is_error {
+            BotToolStatus::Error
+        } else {
+            BotToolStatus::Ok
+        };
+        let duration_ms = self
+            .call_started_at
+            .remove(call_id)
+            .and_then(|start| positive_diff_ms(Some(start), event_ts_ms));
+        if let Some(call) = find_tool_call_mut(&mut self.items, call_id) {
+            call.status = status;
+            call.output_summary = output_summary;
+            call.output_text = output_text;
+            call.duration_ms = duration_ms;
+            self.last_timestamp_ms = event_ts_ms;
+        }
+    }
+
+    fn take_block(&mut self, end_ts_ms: i64) -> Option<BotProcessBlock> {
         if self.is_empty() {
             return None;
         }
-        let thinking_text = self.thinking_chunks.join("\n\n");
-        let steps = std::mem::take(&mut self.steps);
-        self.thinking_chunks.clear();
+        let started_at_ms = self.started_at_ms.take();
+        let duration_ms = positive_diff_ms(started_at_ms, end_ts_ms);
+        let items = std::mem::take(&mut self.items);
         self.first_event_id = None;
-        Some(BotExecutionTrace {
+        self.call_started_at.clear();
+        Some(BotProcessBlock {
             turn_id: None,
-            thinking_text,
-            steps,
+            items,
+            started_at_ms,
+            duration_ms,
             active_capability: None,
             last_error: None,
         })
     }
 
-    fn flush_orphan_trace(&mut self, out: &mut Vec<BotThreadMessage>) {
+    fn flush_orphan(&mut self, out: &mut Vec<BotThreadMessage>) {
         if self.is_empty() {
             return;
         }
         let event_id = self.first_event_id;
         let ts = self.last_timestamp_ms;
-        let trace = self.take_trace();
-        if trace.is_some() {
+        if let Some(process) = self.take_block(ts) {
             out.push(BotThreadMessage {
-                id: format!("ev-trace-{}", event_id.unwrap_or(0)),
+                id: format!("ev-process-{}", event_id.unwrap_or(0)),
                 event_id,
                 role: ChatMessageRole::Assistant,
                 sender: BotSenderKind::Operator,
                 sender_label: None,
                 parts: Vec::new(),
-                trace,
+                process: Some(process),
                 timestamp_ms: ts,
             });
         }
@@ -444,21 +709,24 @@ impl PendingAssistantRun {
 }
 
 /// Pure chronological projection folding raw `Timeline::Bot(id)` events (`User`, `Assistant`,
-/// `CapabilityResult`) into UI-ready messages with clean attribution and grouped tool traces.
+/// `CapabilityResult`) into uncollapsed narrative text beats separated by unified chronological
+/// [`BotProcessBlock`]s (`reasoning` + `tool_call` in strict causal order with wall-clock durations).
 pub fn project_bot_timeline(
     events: &[Event],
     presign_lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<BotThreadMessage> {
     let mut out = Vec::with_capacity(events.len());
-    let mut pending = PendingAssistantRun::default();
+    let mut pending = PendingProcessBlock::default();
+    let mut prev_event_ts_ms: Option<i64> = None;
 
     for ev in events {
         match &ev.kind {
             EventKind::User { parts } => {
-                pending.flush_orphan_trace(&mut out);
+                pending.flush_orphan(&mut out);
                 let (sender, sender_label) = classify_bot_sender(ev.source.as_ref(), parts);
                 let cleaned_parts = strip_bot_attribution(parts);
                 let ui_parts = project_parts(&cleaned_parts, &presign_lookup);
+                prev_event_ts_ms = Some(ev.created_at);
                 if ui_parts.is_empty() {
                     continue;
                 }
@@ -469,29 +737,17 @@ pub fn project_bot_timeline(
                     sender,
                     sender_label,
                     parts: ui_parts,
-                    trace: None,
+                    process: None,
                     timestamp_ms: ev.created_at,
                 });
             }
             EventKind::Assistant(turn) => {
-                if pending.first_event_id.is_none() {
-                    pending.first_event_id = Some(ev.id);
-                }
-                pending.last_timestamp_ms = ev.created_at;
-
-                for block in &turn.reasoning {
-                    if let Some(text) = block.text.as_deref().map(str::trim)
-                        && !text.is_empty()
-                    {
-                        pending.thinking_chunks.push(text.to_owned());
-                    }
-                }
+                // Within one AssistantTurn, causal order is strictly: reasoning -> visible parts -> calls.
+                pending.push_reasoning(ev.id, &turn.reasoning, prev_event_ts_ms, ev.created_at);
 
                 let ui_parts = project_parts(&turn.parts, &presign_lookup);
-                if !ui_parts.is_empty() && !turn.calls.is_empty() {
-                    // Interleaved narration emitted before tool execution: emit narration cleanly,
-                    // then record this step's calls so they fold chronologically below it.
-                    let trace = pending.take_trace();
+                if !ui_parts.is_empty() {
+                    let process = pending.take_block(ev.created_at);
                     out.push(BotThreadMessage {
                         id: format!("ev-{}", ev.id),
                         event_id: Some(ev.id),
@@ -499,71 +755,52 @@ pub fn project_bot_timeline(
                         sender: BotSenderKind::Operator,
                         sender_label: None,
                         parts: ui_parts,
-                        trace,
+                        process,
                         timestamp_ms: ev.created_at,
                     });
-                    pending.first_event_id = Some(ev.id);
-                    pending.last_timestamp_ms = ev.created_at;
-                    push_calls(&mut pending.steps, &turn.calls);
-                } else {
-                    push_calls(&mut pending.steps, &turn.calls);
-                    if !ui_parts.is_empty() {
-                        let trace = pending.take_trace();
-                        out.push(BotThreadMessage {
-                            id: format!("ev-{}", ev.id),
-                            event_id: Some(ev.id),
-                            role: ChatMessageRole::Assistant,
-                            sender: BotSenderKind::Operator,
-                            sender_label: None,
-                            parts: ui_parts,
-                            trace,
-                            timestamp_ms: ev.created_at,
-                        });
-                    }
                 }
+
+                pending.push_calls(ev.id, &turn.calls, ev.created_at);
+                prev_event_ts_ms = Some(ev.created_at);
             }
             EventKind::CapabilityResult {
                 call_id,
                 parts,
                 is_error,
             } => {
-                let (output_summary, output_text) = format_tool_output(parts);
-                let status = if *is_error {
-                    BotToolStatus::Error
-                } else {
-                    BotToolStatus::Ok
-                };
-                if let Some(step) = pending
-                    .steps
-                    .iter_mut()
-                    .rev()
-                    .find(|s| s.call_id == *call_id)
-                {
-                    step.status = status;
-                    step.output_summary = output_summary;
-                    step.output_text = output_text;
-                }
+                pending.apply_result(call_id, parts, *is_error, ev.created_at);
+                prev_event_ts_ms = Some(ev.created_at);
             }
         }
     }
 
-    pending.flush_orphan_trace(&mut out);
+    pending.flush_orphan(&mut out);
     out
 }
 
-fn push_calls(steps: &mut Vec<BotToolCall>, calls: &[proto::capability::CapabilityCall]) {
-    for call in calls {
-        steps.push(BotToolCall {
-            call_id: call.call_id.clone(),
-            name: call.name.clone(),
-            args_summary: summarize_tool_args(&call.args),
-            args_json: format_tool_args_json(&call.args),
-            status: BotToolStatus::Running,
-            output_summary: None,
-            output_text: None,
-            duration_ms: None,
-        });
-    }
+fn find_tool_call_mut<'a>(
+    items: &'a mut [BotProcessItem],
+    call_id: &str,
+) -> Option<&'a mut BotToolCall> {
+    items.iter_mut().rev().find_map(|item| match item {
+        BotProcessItem::ToolCall { call } if call.call_id == call_id => Some(call),
+        _ => None,
+    })
+}
+
+fn active_running_tool_name(items: &[BotProcessItem]) -> Option<String> {
+    items.iter().rev().find_map(|item| match item {
+        BotProcessItem::ToolCall { call } if call.status == BotToolStatus::Running => {
+            Some(call.name.clone())
+        }
+        _ => None,
+    })
+}
+
+fn positive_diff_ms(start_ms: Option<i64>, end_ms: i64) -> Option<u64> {
+    let start = start_ms?;
+    let diff = end_ms.checked_sub(start)?;
+    (diff > 0).then(|| u64::try_from(diff).ok()).flatten()
 }
 
 fn is_visible_part(part: &Part) -> bool {
@@ -698,7 +935,7 @@ pub fn summarize_tool_args(args: &Value) -> String {
     truncate_chars(&args.to_string(), MAX_ARGS_SUMMARY_CHARS)
 }
 
-/// Formats bounded pretty-printed JSON arguments for expandable Bot tool-trace inspection.
+/// Formats bounded pretty-printed JSON arguments for expandable Bot tool-step inspection.
 pub fn format_tool_args_json(args: &Value) -> String {
     let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
     truncate_chars(&pretty, MAX_ARGS_JSON_CHARS)

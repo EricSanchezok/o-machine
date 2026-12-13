@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Background specialist `Bot` roster, project coordinate, timeline thread, execution trace,
-//! capability group discovery, and lifecycle control contracts mirrored from `bot.*` and
-//! `WS /v1/signal`.
+//! Background specialist `Bot` roster, project coordinate, timeline thread, chronological
+//! process blocks, capability group discovery, and lifecycle control contracts mirrored from
+//! `bot.*` and `WS /v1/signal`.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -65,19 +65,47 @@ pub struct BotToolCall {
     pub duration_ms: Option<u64>,
 }
 
-/// Live or completed transparent execution trace for one specialist `Bot` turn (thinking + tools).
+/// One chronological step inside a specialist `Bot` process block (`reasoning` or `tool_call`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BotProcessItem {
+    /// One contiguous reasoning/thinking segment captured in true chronological position.
+    #[serde(rename_all = "camelCase")]
+    Reasoning {
+        /// Stable UI key (`"r-<event_id>-<idx>"` or `"live-r-<seq>"`).
+        id: String,
+        /// Bounded human-readable reasoning text.
+        text: String,
+        /// Elapsed duration in milliseconds when measurable (`None` when unavailable).
+        #[ts(type = "number | null")]
+        duration_ms: Option<u64>,
+    },
+    /// One capability/tool invocation paired with its status and bounded args/output.
+    #[serde(rename_all = "camelCase")]
+    ToolCall {
+        /// Tool invocation details.
+        call: BotToolCall,
+    },
+}
+
+/// One unified chronological non-text execution segment between visible narrative text beats
+/// (e.g., `[reasoning₁]` or `[tool₁, reasoning₂, tool₂, tool₃, reasoning₃]`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct BotExecutionTrace {
-    /// Active or completed Bot turn sequence ID.
+pub struct BotProcessBlock {
+    /// Active Bot turn sequence ID while streaming (`None` once settled on tape).
     #[ts(type = "number | null")]
     pub turn_id: Option<u64>,
-    /// Bounded reasoning/monologue text captured during the turn.
-    pub thinking_text: String,
-    /// Ordered tool invocations executed during this turn.
+    /// Strict chronological sequence of reasoning segments and tool calls in this work block.
     #[serde(default)]
-    pub steps: Vec<BotToolCall>,
-    /// Currently running capability name, if any.
+    pub items: Vec<BotProcessItem>,
+    /// Unix epoch ms when this work block started (drives the smooth live elapsed clock).
+    #[ts(type = "number | null")]
+    pub started_at_ms: Option<i64>,
+    /// Wall-clock elapsed duration in milliseconds once settled (`None` when unmeasurable).
+    #[ts(type = "number | null")]
+    pub duration_ms: Option<u64>,
+    /// Currently running capability name while streaming, if any.
     pub active_capability: Option<String>,
     /// Last turn-level error emitted before termination, if any.
     pub last_error: Option<String>,
@@ -213,8 +241,8 @@ pub struct BotThreadMessage {
     pub sender_label: Option<String>,
     /// Ordered visible content parts (text & presigned media/file attachments).
     pub parts: Vec<ChatPart>,
-    /// Optional folded thinking + tool execution trace belonging to this assistant block.
-    pub trace: Option<BotExecutionTrace>,
+    /// Optional chronological non-text process block preceding this assistant message beat.
+    pub process: Option<BotProcessBlock>,
     /// Unix epoch timestamp in milliseconds.
     #[ts(type = "number")]
     pub timestamp_ms: i64,
@@ -226,10 +254,10 @@ pub struct BotThreadMessage {
 pub struct BotThreadSnapshot {
     /// Authoritative detail of the opened Bot.
     pub detail: BotDetail,
-    /// Chronological projected messages and folded tool traces from `Timeline::Bot(id)`.
+    /// Chronological projected messages and folded process blocks from `Timeline::Bot(id)`.
     pub messages: Vec<BotThreadMessage>,
-    /// Active in-flight thinking and tool trace streamed over `WS /v1/signal` (`None` when idle).
-    pub live_trace: Option<BotExecutionTrace>,
+    /// Active in-flight chronological process block streamed over `WS /v1/signal` (`None` when idle).
+    pub live_process: Option<BotProcessBlock>,
     /// Active in-flight streamed assistant Markdown text (`""` when idle).
     pub live_text: String,
     /// Whether older historical events exist before `oldest_event_id`.

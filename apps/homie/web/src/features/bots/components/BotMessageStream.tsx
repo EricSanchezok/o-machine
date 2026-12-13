@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { Fragment, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type {
-  BotExecutionTrace,
+  BotProcessBlock,
   BotThreadMessage,
   BotThreadSnapshot,
   ChatPart,
@@ -17,7 +17,7 @@ import {
 } from '@/design/MessageAttachments';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
-import { BotTurnStream } from '@/features/bots/components/BotTurnStream';
+import { BotProcessBlockView } from '@/features/bots/components/BotProcessBlockView';
 
 function extractText(parts: readonly ChatPart[]): string {
   return parts
@@ -60,7 +60,13 @@ function CopyTextButton({ text }: { text: string }) {
   );
 }
 
-function BotMessageItem({ message }: { message: BotThreadMessage }) {
+function BotMessageItem({
+  message,
+  defaultProcessOpen = false,
+}: {
+  message: BotThreadMessage;
+  defaultProcessOpen?: boolean;
+}) {
   const copyableText = extractText(message.parts);
 
   if (message.role === 'user') {
@@ -123,11 +129,8 @@ function BotMessageItem({ message }: { message: BotThreadMessage }) {
     );
   }
 
-  const hasTrace = Boolean(
-    message.trace &&
-      (message.trace.steps.length > 0 ||
-        message.trace.thinkingText.trim().length > 0 ||
-        message.trace.lastError),
+  const hasProcess = Boolean(
+    message.process && (message.process.items.length > 0 || message.process.lastError),
   );
 
   return (
@@ -138,8 +141,10 @@ function BotMessageItem({ message }: { message: BotThreadMessage }) {
       transition={SPRING_FLUID}
       className="group flex flex-col items-start"
     >
-      <div className="w-full max-w-[94%] space-y-1.5 py-0.5">
-        {hasTrace && message.trace ? <BotTurnStream trace={message.trace} /> : null}
+      <div className="w-full max-w-[94%] space-y-2 py-0.5">
+        {hasProcess && message.process ? (
+          <BotProcessBlockView block={message.process} defaultOpen={defaultProcessOpen} />
+        ) : null}
 
         {message.parts.length > 0 ? (
           <div className="space-y-2">
@@ -170,8 +175,8 @@ export interface BotMessageStreamProps {
 
 /**
  * Full-width transparent Codex/Claude-Code style execution stream for a specialist `Bot`:
- * renders chronological `Timeline::Bot` turns with collapsible thinking + two-level `BotToolTrace`
- * plus live streaming reasoning, tool invocations, and Markdown output.
+ * renders uncollapsed narrative text beats separated by unified chronological `BotProcessBlockView`
+ * accordions plus live streaming progress.
  */
 export function BotMessageStream({ thread }: BotMessageStreamProps) {
   const loadBotHistory = useHomieStore((s) => s.loadBotHistory);
@@ -181,6 +186,9 @@ export function BotMessageStream({ thread }: BotMessageStreamProps) {
   const loadingOlderRef = useRef(false);
   const pendingPrependHeightRef = useRef<number | null>(null);
   const prevBotIdRef = useRef(thread.detail.id);
+  const liveOpenRef = useRef(false);
+  const carryOpenToMsgIdRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef(thread.messages.length);
   const [showJumpDown, setShowJumpDown] = useState(false);
 
   const scrollToBottom = useCallback((smooth = false) => {
@@ -199,25 +207,30 @@ export function BotMessageStream({ thread }: BotMessageStreamProps) {
     prevBotIdRef.current = thread.detail.id;
     nearBottomRef.current = true;
     pendingPrependHeightRef.current = null;
+    liveOpenRef.current = false;
+    carryOpenToMsgIdRef.current = null;
+    prevMsgCountRef.current = thread.messages.length;
   }
 
-  const isRunning = thread.detail.status === 'running';
-  const effectiveLiveTrace: BotExecutionTrace | null =
-    thread.liveTrace ??
-    (isRunning && !thread.liveText
-      ? {
-          turnId: null,
-          thinkingText: '',
-          steps: [],
-          activeCapability: null,
-          lastError: null,
-        }
-      : null);
+  // If the user explicitly opened the live process pill before this beat settled, keep the
+  // freshly committed process block open so their view never snaps shut mid-inspection.
+  if (thread.messages.length > prevMsgCountRef.current) {
+    const newest = thread.messages.at(-1);
+    if (liveOpenRef.current && newest?.role === 'assistant' && newest.process) {
+      carryOpenToMsgIdRef.current = newest.id;
+      liveOpenRef.current = false;
+    }
+  }
+  prevMsgCountRef.current = thread.messages.length;
 
+  const isRunning = thread.detail.status === 'running';
+  const liveProcess: BotProcessBlock | null = thread.liveProcess;
   const firstMsgId = thread.messages[0]?.id;
   const latestMsgId = thread.messages.at(-1)?.id;
-  const liveStepCount = effectiveLiveTrace?.steps.length ?? 0;
-  const liveThinkingLen = effectiveLiveTrace?.thinkingText.length ?? 0;
+  const liveItemCount = liveProcess?.items.length ?? 0;
+  const liveLastItem = liveProcess?.items.at(-1);
+  const liveLastItemLen =
+    liveLastItem?.type === 'reasoning' ? liveLastItem.text.length : liveItemCount;
   const liveTextLen = thread.liveText.length;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-paint scroll anchoring on prepend, bot switch, and live stream growth
@@ -235,8 +248,8 @@ export function BotMessageStream({ thread }: BotMessageStreamProps) {
     thread.detail.id,
     firstMsgId,
     latestMsgId,
-    liveStepCount,
-    liveThinkingLen,
+    liveItemCount,
+    liveLastItemLen,
     liveTextLen,
     isRunning,
     scrollToBottom,
@@ -304,14 +317,25 @@ export function BotMessageStream({ thread }: BotMessageStreamProps) {
                   </span>
                 </div>
               ) : null}
-              <BotMessageItem message={msg} />
+              <BotMessageItem
+                message={msg}
+                defaultProcessOpen={carryOpenToMsgIdRef.current === msg.id}
+              />
             </Fragment>
           );
         })}
 
-        {effectiveLiveTrace || thread.liveText ? (
+        {liveProcess || thread.liveText ? (
           <div className="w-full max-w-[94%] space-y-2 py-0.5">
-            {effectiveLiveTrace ? <BotTurnStream trace={effectiveLiveTrace} live /> : null}
+            {liveProcess ? (
+              <BotProcessBlockView
+                block={liveProcess}
+                live
+                onOpenChange={(open) => {
+                  liveOpenRef.current = open;
+                }}
+              />
+            ) : null}
             {thread.liveText ? <Markdown>{thread.liveText}</Markdown> : null}
           </div>
         ) : null}

@@ -39,8 +39,8 @@ use crate::runtime::session::refresh_bots_roster;
 pub use naming::parse_profile_json;
 pub(crate) use stream::ActiveBotStream;
 pub use thread::{
-    format_tool_args_json, format_tool_output, project_bot_timeline, strip_bot_attribution,
-    summarize_tool_args,
+    format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
+    project_bot_timeline, strip_bot_attribution, summarize_tool_args,
 };
 
 use naming::{

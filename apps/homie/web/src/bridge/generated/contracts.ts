@@ -312,21 +312,43 @@ outputText: string | null,
  */
 durationMs: number | null, };
 
-export type BotExecutionTrace = {
+export type BotProcessItem = { "type": "reasoning",
 /**
- * Active or completed Bot turn sequence ID.
+ * Stable UI key (`"r-<event_id>-<idx>"` or `"live-r-<seq>"`).
+ */
+id: string,
+/**
+ * Bounded human-readable reasoning text.
+ */
+text: string,
+/**
+ * Elapsed duration in milliseconds when measurable (`None` when unavailable).
+ */
+durationMs: number | null, } | { "type": "tool_call",
+/**
+ * Tool invocation details.
+ */
+call: BotToolCall, };
+
+export type BotProcessBlock = {
+/**
+ * Active Bot turn sequence ID while streaming (`None` once settled on tape).
  */
 turnId: number | null,
 /**
- * Bounded reasoning/monologue text captured during the turn.
+ * Strict chronological sequence of reasoning segments and tool calls in this work block.
  */
-thinkingText: string,
+items: Array<BotProcessItem>,
 /**
- * Ordered tool invocations executed during this turn.
+ * Unix epoch ms when this work block started (drives the smooth live elapsed clock).
  */
-steps: Array<BotToolCall>,
+startedAtMs: number | null,
 /**
- * Currently running capability name, if any.
+ * Wall-clock elapsed duration in milliseconds once settled (`None` when unmeasurable).
+ */
+durationMs: number | null,
+/**
+ * Currently running capability name while streaming, if any.
  */
 activeCapability: string | null,
 /**
@@ -499,9 +521,9 @@ senderLabel: string | null,
  */
 parts: Array<ChatPart>,
 /**
- * Optional folded thinking + tool execution trace belonging to this assistant block.
+ * Optional chronological non-text process block preceding this assistant message beat.
  */
-trace: BotExecutionTrace | null,
+process: BotProcessBlock | null,
 /**
  * Unix epoch timestamp in milliseconds.
  */
@@ -513,13 +535,13 @@ export type BotThreadSnapshot = {
  */
 detail: BotDetail,
 /**
- * Chronological projected messages and folded tool traces from `Timeline::Bot(id)`.
+ * Chronological projected messages and folded process blocks from `Timeline::Bot(id)`.
  */
 messages: Array<BotThreadMessage>,
 /**
- * Active in-flight thinking and tool trace streamed over `WS /v1/signal` (`None` when idle).
+ * Active in-flight chronological process block streamed over `WS /v1/signal` (`None` when idle).
  */
-liveTrace: BotExecutionTrace | null,
+liveProcess: BotProcessBlock | null,
 /**
  * Active in-flight streamed assistant Markdown text (`""` when idle).
  */

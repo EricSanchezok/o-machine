@@ -6,17 +6,17 @@ use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotCapabilityGroupItem,
-    BotDetail, BotExecutionTrace, BotPatchInput, BotProjectRef, BotQueryInput, BotQueryPage,
-    BotRunState, BotSenderKind, BotSpawnInput, BotTalkInput, BotThreadMessage, BotThreadSnapshot,
-    BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot, ChatActivity, ChatDeliveryState,
-    ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot, DirectConnectInput,
-    ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot,
-    OAuthLoopbackCallback, OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput,
-    OracleEffortOverridePatch, OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput,
-    OracleProviderPutInput, OracleReasoningEffort, OracleSnapshot, OracleWireProtocol,
-    PairMachineInput, PanelWindowState, PetDockSide, PetDragFeedback, PetOverlayAlign,
-    PetOverlayState, PetSatelliteKind, PetTrayMode, PetTrayPlacement, RenameMachineInput,
-    SettingsSnapshot, TelemetryOverview,
+    BotDetail, BotPatchInput, BotProcessBlock, BotProcessItem, BotProjectRef, BotQueryInput,
+    BotQueryPage, BotRunState, BotSenderKind, BotSpawnInput, BotTalkInput, BotThreadMessage,
+    BotThreadSnapshot, BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot, ChatActivity,
+    ChatDeliveryState, ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot,
+    DirectConnectInput, ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState,
+    MachineSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart, OracleAvailableModel,
+    OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
+    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
+    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetDockSide,
+    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
+    PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
 };
 
 use crate::TestResult;
@@ -219,26 +219,36 @@ fn default_snapshots_round_trip_json() -> TestResult {
 }
 
 #[test]
-fn bot_trace_and_thread_contracts_round_trip_json() -> TestResult {
-    let bot_trace = BotExecutionTrace {
+fn bot_process_and_thread_contracts_round_trip_json() -> TestResult {
+    let process_block = BotProcessBlock {
         turn_id: Some(7),
-        thinking_text: "checking repo".to_owned(),
-        steps: vec![BotToolCall {
-            call_id: "c1".to_owned(),
-            name: "workspace_exec".to_owned(),
-            args_summary: "git status".to_owned(),
-            args_json: r#"{"command":"git status"}"#.to_owned(),
-            status: BotToolStatus::Staged,
-            output_summary: Some("clean".to_owned()),
-            output_text: Some("clean".to_owned()),
-            duration_ms: Some(12),
-        }],
+        items: vec![
+            BotProcessItem::Reasoning {
+                id: "r-1-0".to_owned(),
+                text: "checking repo".to_owned(),
+                duration_ms: Some(420),
+            },
+            BotProcessItem::ToolCall {
+                call: BotToolCall {
+                    call_id: "c1".to_owned(),
+                    name: "workspace_exec".to_owned(),
+                    args_summary: "git status".to_owned(),
+                    args_json: r#"{"command":"git status"}"#.to_owned(),
+                    status: BotToolStatus::Staged,
+                    output_summary: Some("clean".to_owned()),
+                    output_text: Some("clean".to_owned()),
+                    duration_ms: Some(12),
+                },
+            },
+        ],
+        started_at_ms: Some(1_000),
+        duration_ms: Some(450),
         active_capability: None,
         last_error: None,
     };
-    let decoded_trace: BotExecutionTrace =
-        serde_json::from_str(&serde_json::to_string(&bot_trace)?)?;
-    assert_eq!(decoded_trace, bot_trace);
+    let decoded_block: BotProcessBlock =
+        serde_json::from_str(&serde_json::to_string(&process_block)?)?;
+    assert_eq!(decoded_block, process_block);
 
     let project = BotProjectRef {
         node: "ws-homie-mac".to_owned(),
@@ -280,10 +290,10 @@ fn bot_trace_and_thread_contracts_round_trip_json() -> TestResult {
             parts: vec![ChatPart::Text {
                 text: "检查上传".to_owned(),
             }],
-            trace: None,
+            process: None,
             timestamp_ms: 100,
         }],
-        live_trace: None,
+        live_process: None,
         live_text: String::new(),
         has_more_history: false,
         oldest_event_id: Some(1),
