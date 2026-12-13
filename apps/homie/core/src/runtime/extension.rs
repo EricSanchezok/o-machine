@@ -6,7 +6,7 @@
 //! `Signal::Custom` ring buffer supporting `memory@1.0`, `scheduler@1.0`, `todo@1.0`, and any
 //! future third-party extension with zero compile-time coupling.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use proto::control::ControlServiceSummary;
 use proto::extension::{
@@ -89,6 +89,32 @@ impl ExtensionState {
         event
     }
 
+    /// Returns `true` once `ext.list` or `control.list` has populated at least one entry.
+    pub(crate) const fn has_catalog(&self) -> bool {
+        !self.extensions.is_empty() || !self.control_services.is_empty()
+    }
+
+    /// Returns the set of extension owner `SourceId` strings (`"ext:<id>"`) declaring a
+    /// `workspace@*` interface contract.
+    pub(crate) fn workspace_owner_ids(&self) -> HashSet<String> {
+        let mut owners = HashSet::new();
+        for ext in &self.extensions {
+            if ext.provides.iter().any(|p| is_workspace_interface_str(p)) {
+                owners.insert(format!("ext:{}", ext.id));
+            }
+        }
+        for svc in &self.control_services {
+            if svc
+                .interface
+                .as_deref()
+                .is_some_and(is_workspace_interface_str)
+            {
+                owners.insert(format!("ext:{}", svc.namespace));
+            }
+        }
+        owners
+    }
+
     /// Builds an immutable UI-facing [`ExtensionsSnapshot`].
     pub fn snapshot(&self) -> ExtensionsSnapshot {
         ExtensionsSnapshot {
@@ -98,6 +124,10 @@ impl ExtensionState {
             recent_signals: self.recent_signals.iter().cloned().collect(),
         }
     }
+}
+
+pub(crate) fn is_workspace_interface_str(raw: &str) -> bool {
+    raw == "workspace" || raw.starts_with("workspace@")
 }
 
 fn map_extension_summary(summary: &ExtensionSummary) -> ExtensionItem {

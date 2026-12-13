@@ -1,0 +1,570 @@
+import { AnimatePresence, motion } from 'motion/react';
+import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import { formatBridgeError, homieBridge } from '@/bridge/client';
+import type { BotDetail, BotProjectRef, OracleReasoningEffort } from '@/bridge/generated';
+import { useHomieStore } from '@/bridge/store';
+import { cn } from '@/design/cn';
+import { fileBasename } from '@/design/format';
+import {
+  ArrowUpIcon,
+  CaretDownIcon,
+  CheckIcon,
+  CloseIcon,
+  FileIcon,
+  FolderIcon,
+  PlusIcon,
+  StopIcon,
+  UrgentIcon,
+} from '@/design/icons';
+import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+import { IconButton, Popover } from '@/design/primitives';
+import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
+import {
+  type EffortSelectValue,
+  REASONING_EFFORT_OPTIONS,
+  resolveBotModelState,
+} from '@/features/models/modelState';
+import type { WorkspaceNodeInfo, WorkspaceProject } from '@/features/workspace/projects';
+
+export interface BotComposerProps {
+  /** `true` when composing the initial message of a new unsaved Bot draft. */
+  isDraft: boolean;
+  /** Active Bot detail when chatting in an existing thread; `null` for draft or while loading. */
+  detail: BotDetail | null;
+  nodes: readonly WorkspaceNodeInfo[];
+  projects: readonly WorkspaceProject[];
+}
+
+function compactModelLabel(model: string | null, fallbackLabel: string): string {
+  if (!model) return fallbackLabel;
+  const slash = model.indexOf('/');
+  return slash >= 0 ? model.slice(slash + 1) : model;
+}
+
+/**
+ * IME-safe multimodal composer for specialist Bots (instant draft spawn & live thread talk)
+ * with Codex-style inline Project (draft), Model, and Reasoning Effort pills.
+ */
+export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerProps) {
+  const connection = useHomieStore((s) => s.machine.connection);
+  const oracle = useHomieStore((s) => s.oracle);
+  const spawnBot = useHomieStore((s) => s.spawnBot);
+  const talkBot = useHomieStore((s) => s.talkBot);
+  const patchBot = useHomieStore((s) => s.patchBot);
+  const stopBot = useHomieStore((s) => s.stopBot);
+
+  const draftProject = useBotWorkspaceStore((s) => s.draftProject);
+  const draftModel = useBotWorkspaceStore((s) => s.draftModel);
+  const draftReasoningEffort = useBotWorkspaceStore((s) => s.draftReasoningEffort);
+  const setDraftProject = useBotWorkspaceStore((s) => s.setDraftProject);
+  const setDraftModel = useBotWorkspaceStore((s) => s.setDraftModel);
+  const setDraftReasoningEffort = useBotWorkspaceStore((s) => s.setDraftReasoningEffort);
+  const selectBot = useBotWorkspaceStore((s) => s.selectBot);
+
+  const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [urgent, setUrgent] = useState(false);
+  const [dragHover, setDragHover] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [effortOpen, setEffortOpen] = useState(false);
+  const [projectOpen, setProjectOpen] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
+
+  const isArchived = !isDraft && detail?.status === 'closed';
+  const running = !isDraft && detail?.status === 'running';
+  const loadingThread = !isDraft && detail === null;
+
+  const currentModel = isDraft ? draftModel : (detail?.model ?? null);
+  const currentEffort = isDraft ? draftReasoningEffort : (detail?.reasoningEffort ?? null);
+  const resolvedModel = useMemo(
+    () => resolveBotModelState(currentModel, oracle),
+    [currentModel, oracle],
+  );
+  const showEffort = resolvedModel.supportsReasoning !== false;
+
+  const modelChoices = useMemo(() => {
+    const enabledProviders = new Set(oracle.providers.filter((p) => p.enabled).map((p) => p.id));
+    const activeRoutes = oracle.routes.filter((r) => r.enabled).map((r) => r.alias);
+    const qualifiedModels = oracle.models
+      .filter((m) => enabledProviders.size === 0 || enabledProviders.has(m.provider))
+      .map((m) => `${m.provider}/${m.model}`);
+    return { activeRoutes, qualifiedModels };
+  }, [oracle.models, oracle.providers, oracle.routes]);
+
+  // Clear staged attachments and urgent flag cleanly when switching between Bot threads.
+  const scopeId = isDraft ? '__draft__' : (detail?.id ?? '__loading__');
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset when switching Bot target
+  useEffect(() => {
+    setAttachments([]);
+    setUrgent(false);
+  }, [scopeId]);
+
+  useEffect(() => {
+    if (isArchived) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void homieBridge
+      .onFileDrop(
+        (paths) => {
+          setAttachments((prev) => Array.from(new Set([...prev, ...paths])));
+        },
+        (hovering) => setDragHover(hovering),
+      )
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        cleanup = unlisten;
+      });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [isArchived]);
+
+  const adjustHeight = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  };
+
+  async function handlePickFiles() {
+    try {
+      const picked = await homieBridge.pickFiles();
+      if (picked.length > 0) {
+        setAttachments((prev) => Array.from(new Set([...prev, ...picked])));
+      }
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  async function handleSelectModel(nextModel: string | null) {
+    setModelOpen(false);
+    const nextResolved = resolveBotModelState(nextModel, oracle);
+    const clearUnsupportedEffort =
+      nextResolved.supportsReasoning === false && currentEffort !== null;
+
+    if (isDraft) {
+      setDraftModel(nextModel);
+      if (clearUnsupportedEffort) setDraftReasoningEffort(null);
+      return;
+    }
+    if (!detail) return;
+
+    try {
+      await patchBot({
+        botId: detail.id,
+        name: null,
+        role: null,
+        instructions: null,
+        clearInstructions: false,
+        project: null,
+        clearProject: false,
+        capabilityGroups: null,
+        clearCapabilityRestriction: false,
+        model: nextModel ? { action: 'set', value: nextModel } : { action: 'clear' },
+        reasoningEffort: clearUnsupportedEffort ? { action: 'clear' } : { action: 'unchanged' },
+      });
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  async function handleSelectEffort(nextVal: EffortSelectValue) {
+    setEffortOpen(false);
+    const nextEffort: OracleReasoningEffort | null = nextVal === 'auto' ? null : nextVal;
+    if (isDraft) {
+      setDraftReasoningEffort(nextEffort);
+      return;
+    }
+    if (!detail) return;
+    try {
+      await patchBot({
+        botId: detail.id,
+        name: null,
+        role: null,
+        instructions: null,
+        clearInstructions: false,
+        project: null,
+        clearProject: false,
+        capabilityGroups: null,
+        clearCapabilityRestriction: false,
+        model: { action: 'unchanged' },
+        reasoningEffort: nextEffort ? { action: 'set', value: nextEffort } : { action: 'clear' },
+      });
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  async function submitDraft() {
+    const text = draft.trim();
+    if ((!text && attachments.length === 0) || sending || isArchived || loadingThread) return;
+    setSending(true);
+    try {
+      if (isDraft) {
+        const created = await spawnBot({
+          name: null,
+          role: null,
+          instructions: null,
+          project: draftProject,
+          capabilityGroups: null,
+          model: draftModel,
+          reasoningEffort: showEffort ? draftReasoningEffort : null,
+          text: draft,
+          attachmentPaths: attachments,
+          autoTitle: true,
+        });
+        selectBot(created.detail.id);
+      } else if (detail) {
+        await talkBot({
+          botId: detail.id,
+          text: draft,
+          attachmentPaths: attachments,
+          urgent: running && urgent,
+        });
+      }
+      setDraft('');
+      setAttachments([]);
+      setUrgent(false);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      });
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function handleFormSubmit(ev: FormEvent) {
+    ev.preventDefault();
+    if (running && !draft.trim() && attachments.length === 0 && detail) {
+      void stopBot(detail.id).catch((err) => toast.error(formatBridgeError(err)));
+      return;
+    }
+    void submitDraft();
+  }
+
+  function handleKeyDown(ev: KeyboardEvent<HTMLTextAreaElement>) {
+    const imeActive =
+      composingRef.current ||
+      ev.nativeEvent.isComposing ||
+      ev.keyCode === 229 ||
+      performance.now() - compositionEndedAtRef.current < 30;
+    if (imeActive) return;
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      void submitDraft();
+    }
+  }
+
+  if (isArchived) {
+    return (
+      <div className="shrink-0 border-t border-hairline px-6 py-3 text-center text-xs text-muted select-none">
+        已归档 · 只读记录
+      </div>
+    );
+  }
+
+  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const showStop = Boolean(running && !hasContent);
+  const disabled = connection === 'unpaired' || loadingThread;
+  const effortLabel =
+    REASONING_EFFORT_OPTIONS.find((opt) => opt.value === (currentEffort ?? 'auto'))?.label ??
+    '自动';
+  const draftProjectObj = draftProject
+    ? projects.find(
+        (p) => p.node === draftProject.node && p.workspaceId === draftProject.workspaceId,
+      )
+    : null;
+  const draftProjectLabel = draftProjectObj
+    ? nodes.length > 1
+      ? `${draftProjectObj.nodeLabel} · ${draftProjectObj.name}`
+      : draftProjectObj.name
+    : draftProject
+      ? draftProject.workspaceId
+      : '通用';
+
+  return (
+    <div className="shrink-0 px-5 pt-1 pb-5">
+      <AnimatePresence initial={false}>
+        {attachments.length > 0 ? (
+          <motion.div
+            key="bot-attachments"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={SPRING_FLUID}
+            className="mb-2 flex flex-wrap gap-1.5 px-1"
+          >
+            {attachments.map((filePath) => (
+              <span
+                key={filePath}
+                className="inline-flex items-center gap-1.5 rounded-pill bg-wash px-2.5 py-1 text-xs text-secondary"
+              >
+                <FileIcon className="h-3 w-3 shrink-0 text-muted" />
+                <span className="max-w-36 truncate">{fileBasename(filePath)}</span>
+                <button
+                  type="button"
+                  aria-label="移除附件"
+                  onClick={() => setAttachments((prev) => prev.filter((p) => p !== filePath))}
+                  className="cursor-pointer text-muted transition-colors hover:text-primary"
+                >
+                  <CloseIcon className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      <form
+        onSubmit={handleFormSubmit}
+        className={cn(
+          'homie-tactile rounded-lg px-3 pt-2 pb-2 transition-shadow',
+          (running || dragHover) && 'homie-tactile-glow',
+        )}
+      >
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={draft}
+          disabled={disabled}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+            compositionEndedAtRef.current = performance.now();
+          }}
+          onChange={(ev) => {
+            setDraft(ev.target.value);
+            adjustHeight();
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            dragHover
+              ? '松开添加附件…'
+              : isDraft
+                ? '描述你要完成的任务…'
+                : running
+                  ? '追加指示，或点右侧停止…'
+                  : '继续给分身下达任务…'
+          }
+          aria-label="分身任务输入"
+          className="homie-scroll max-h-32 w-full resize-none bg-transparent py-1 text-base leading-snug text-primary placeholder:text-muted outline-none select-text disabled:opacity-45"
+        />
+
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <IconButton
+              label="添加文件"
+              tooltipSide="top"
+              disabled={disabled}
+              onClick={() => void handlePickFiles()}
+              className="h-7 w-7"
+            >
+              <PlusIcon className="h-3.5 w-3.5" />
+            </IconButton>
+
+            {isDraft && projects.length > 0 ? (
+              <Popover
+                open={projectOpen}
+                onOpenChange={setProjectOpen}
+                align="start"
+                side="top"
+                sideOffset={6}
+                className="w-56 p-1"
+                trigger={
+                  <button
+                    type="button"
+                    className="inline-flex h-7 max-w-40 cursor-pointer items-center gap-1 rounded-pill bg-wash px-2.5 text-2xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
+                  >
+                    <FolderIcon className="h-3 w-3 shrink-0 text-muted" />
+                    <span className="truncate">{draftProjectLabel}</span>
+                    <CaretDownIcon className="h-2.5 w-2.5 shrink-0 text-muted" />
+                  </button>
+                }
+              >
+                <div className="homie-scroll max-h-52 space-y-0.5 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftProject(null);
+                      setProjectOpen(false);
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+                  >
+                    <span>通用（不绑目录）</span>
+                    {draftProject === null ? <CheckIcon className="h-3 w-3 text-accent" /> : null}
+                  </button>
+                  {projects.map((p) => {
+                    const ref: BotProjectRef = { node: p.node, workspaceId: p.workspaceId };
+                    const selected =
+                      draftProject?.node === p.node && draftProject?.workspaceId === p.workspaceId;
+                    return (
+                      <button
+                        key={`${p.node}-${p.workspaceId}`}
+                        type="button"
+                        onClick={() => {
+                          setDraftProject(ref);
+                          setProjectOpen(false);
+                        }}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+                      >
+                        <span className="min-w-0 truncate">
+                          {nodes.length > 1 ? `${p.nodeLabel} · ${p.name}` : p.name}
+                        </span>
+                        {selected ? <CheckIcon className="h-3 w-3 shrink-0 text-accent" /> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Popover>
+            ) : null}
+
+            <Popover
+              open={modelOpen}
+              onOpenChange={setModelOpen}
+              align="start"
+              side="top"
+              sideOffset={6}
+              className="w-60 p-1"
+              trigger={
+                <button
+                  type="button"
+                  disabled={disabled}
+                  className="inline-flex h-7 max-w-44 cursor-pointer items-center gap-1 rounded-pill bg-wash px-2.5 font-mono text-2xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary disabled:opacity-45"
+                >
+                  <span className="truncate">{compactModelLabel(currentModel, '默认模型')}</span>
+                  <CaretDownIcon className="h-2.5 w-2.5 shrink-0 text-muted" />
+                </button>
+              }
+            >
+              <div className="homie-scroll max-h-56 space-y-0.5 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => void handleSelectModel(null)}
+                  className="flex w-full cursor-pointer items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+                >
+                  <span>同分身默认</span>
+                  {currentModel === null ? <CheckIcon className="h-3 w-3 text-accent" /> : null}
+                </button>
+                {modelChoices.activeRoutes.map((alias) => (
+                  <button
+                    key={alias}
+                    type="button"
+                    onClick={() => void handleSelectModel(alias)}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left font-mono text-xs text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+                  >
+                    <span className="truncate">{alias}</span>
+                    {currentModel === alias ? (
+                      <CheckIcon className="h-3 w-3 shrink-0 text-accent" />
+                    ) : null}
+                  </button>
+                ))}
+                {modelChoices.qualifiedModels.map((qualified) => (
+                  <button
+                    key={qualified}
+                    type="button"
+                    onClick={() => void handleSelectModel(qualified)}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left font-mono text-xs text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+                  >
+                    <span className="truncate">{qualified}</span>
+                    {currentModel === qualified ? (
+                      <CheckIcon className="h-3 w-3 shrink-0 text-accent" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </Popover>
+
+            {showEffort ? (
+              <Popover
+                open={effortOpen}
+                onOpenChange={setEffortOpen}
+                align="start"
+                side="top"
+                sideOffset={6}
+                className="w-32 p-1"
+                trigger={
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-pill bg-wash px-2.5 text-2xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary disabled:opacity-45"
+                  >
+                    <span>推理 · {effortLabel}</span>
+                    <CaretDownIcon className="h-2.5 w-2.5 shrink-0 text-muted" />
+                  </button>
+                }
+              >
+                <div className="space-y-0.5">
+                  {REASONING_EFFORT_OPTIONS.map((opt) => {
+                    const active = (currentEffort ?? 'auto') === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => void handleSelectEffort(opt.value)}
+                        className="flex w-full cursor-pointer items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash hover:text-primary"
+                      >
+                        <span>{opt.label}</span>
+                        {active ? <CheckIcon className="h-3 w-3 text-accent" /> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Popover>
+            ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {running && hasContent ? (
+              <IconButton
+                label={urgent ? '已开启紧急插话' : '紧急插话'}
+                tooltipSide="top"
+                active={urgent}
+                onClick={() => setUrgent((u) => !u)}
+                className={cn('h-7 w-7', urgent && 'bg-accent-wash text-accent')}
+              >
+                <UrgentIcon className="h-3.5 w-3.5" />
+              </IconButton>
+            ) : null}
+
+            <motion.button
+              type="submit"
+              disabled={disabled || (!showStop && (!hasContent || sending))}
+              whileTap={{ scale: 0.9 }}
+              transition={SPRING_SNAPPY}
+              title={showStop ? '停止' : '发送'}
+              aria-label={showStop ? '停止' : '发送'}
+              className={cn(
+                'flex h-7.5 w-7.5 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
+                showStop
+                  ? 'bg-err text-accent-fg shadow-float'
+                  : !disabled && hasContent && !sending
+                    ? 'homie-tactile-accent text-accent-fg'
+                    : 'bg-wash-hover text-muted',
+              )}
+            >
+              {showStop ? (
+                <StopIcon className="h-3.5 w-3.5" />
+              ) : (
+                <ArrowUpIcon className="h-4 w-4" />
+              )}
+            </motion.button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}

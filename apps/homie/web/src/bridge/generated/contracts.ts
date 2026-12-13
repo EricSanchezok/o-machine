@@ -334,19 +334,43 @@ activeCapability: string | null,
  */
 lastError: string | null, };
 
-export type BotWorkspaceBinding = {
+export type BotProjectRef = {
 /**
- * Primary project root directory path bound to this Bot.
+ * Owning workspace extension/node namespace (e.g. `"ws-homie-..."` or `"workspace"`).
  */
-rootDir: string,
+node: string,
 /**
- * Optional additional subdirectories mounted alongside `root_dir`.
+ * Logical workspace identifier on that node (e.g. `"default"`, `"o-machine"`).
  */
-subDirs: Array<string>,
+workspaceId: string, };
+
+export type BotSenderKind = "operator" | "foreground" | "bot" | "system";
+
+export type BotUsageSummary = {
 /**
- * Optional owning workspace extension ID (e.g. `ws-homie-...` or `workspace`).
+ * Total inference calls completed across all runs.
  */
-workspaceExtensionId: string | null, };
+calls: number,
+/**
+ * Cumulative input tokens.
+ */
+inputTokens: number,
+/**
+ * Cumulative prompt-cache read tokens.
+ */
+cachedReadTokens: number,
+/**
+ * Cumulative visible output tokens.
+ */
+outputTokens: number,
+/**
+ * Cumulative reasoning/thinking tokens.
+ */
+reasoningTokens: number,
+/**
+ * Cumulative estimated USD spend.
+ */
+costUsd: number, };
 
 export type BotSummary = {
 /**
@@ -354,25 +378,160 @@ export type BotSummary = {
  */
 id: string,
 /**
- * Human-readable Bot handle.
+ * Optional owning extension `SourceId` when spawned by an extension token.
+ */
+owner: string | null,
+/**
+ * Human-readable Bot handle/title.
  */
 name: string,
 /**
- * Optional brief responsibility summary.
+ * Optional concise responsibility summary.
  */
 role: string | null,
+/**
+ * Optional per-Bot model route/ID override (`None` inherits `bot_model`).
+ */
+model: string | null,
+/**
+ * Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
+ */
+reasoningEffort: OracleReasoningEffort | null,
+/**
+ * Optional bound `workspace@1.0` project coordinate (`workspace.node` + `workspace.id`).
+ */
+project: BotProjectRef | null,
 /**
  * Current lifecycle state.
  */
 status: BotRunState,
 /**
- * Optional concise progress note from `BotRecord.status_note`.
+ * Optional concise progress note distilled automatically by kernel `utility_model`.
  */
 statusNote: string | null,
 /**
  * Last update timestamp in Unix epoch milliseconds.
  */
 updatedAtMs: number, };
+
+export type BotDetail = {
+/**
+ * Persistent Bot identifier.
+ */
+id: string,
+/**
+ * Optional owning extension `SourceId` when spawned by an extension token.
+ */
+owner: string | null,
+/**
+ * Human-readable Bot handle/title.
+ */
+name: string,
+/**
+ * Concise responsibility summary.
+ */
+role: string,
+/**
+ * Optional operator-authored custom instructions (`Zone B0`, empty by default).
+ */
+instructions: string | null,
+/**
+ * Optional per-Bot model route/ID override (`None` inherits `bot_model`).
+ */
+model: string | null,
+/**
+ * Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
+ */
+reasoningEffort: OracleReasoningEffort | null,
+/**
+ * Optional bound `workspace@1.0` project coordinate.
+ */
+project: BotProjectRef | null,
+/**
+ * Explicit mounted capability group names from the canonical `"mount"` policy layer
+ * (`None` when the Bot inherits all `Bot`-delegatable groups unrestricted).
+ */
+mountedGroups: Array<string> | null,
+/**
+ * Current lifecycle state.
+ */
+status: BotRunState,
+/**
+ * Optional concise progress note from the latest turn.
+ */
+statusNote: string | null,
+/**
+ * Cumulative token and USD usage across runs.
+ */
+totalUsage: BotUsageSummary,
+/**
+ * Creation timestamp in Unix epoch milliseconds.
+ */
+createdAtMs: number,
+/**
+ * Last update timestamp in Unix epoch milliseconds.
+ */
+updatedAtMs: number, };
+
+export type BotThreadMessage = {
+/**
+ * Stable UI key (`"ev-<id>"` for committed tape items, `"pending-<key>"` while optimistic).
+ */
+id: string,
+/**
+ * Server-assigned monotonic `Event::id` once committed.
+ */
+eventId: number | null,
+/**
+ * Semantic role (`user` for incoming directives, `assistant` for Bot responses/traces).
+ */
+role: ChatMessageRole,
+/**
+ * Origin attribution for incoming `user` directives.
+ */
+sender: BotSenderKind,
+/**
+ * Optional human-readable origin label (e.g. sibling Bot name or extension ID).
+ */
+senderLabel: string | null,
+/**
+ * Ordered visible content parts (text & presigned media/file attachments).
+ */
+parts: Array<ChatPart>,
+/**
+ * Optional folded thinking + tool execution trace belonging to this assistant block.
+ */
+trace: BotExecutionTrace | null,
+/**
+ * Unix epoch timestamp in milliseconds.
+ */
+timestampMs: number, };
+
+export type BotThreadSnapshot = {
+/**
+ * Authoritative detail of the opened Bot.
+ */
+detail: BotDetail,
+/**
+ * Chronological projected messages and folded tool traces from `Timeline::Bot(id)`.
+ */
+messages: Array<BotThreadMessage>,
+/**
+ * Active in-flight thinking and tool trace streamed over `WS /v1/signal` (`None` when idle).
+ */
+liveTrace: BotExecutionTrace | null,
+/**
+ * Active in-flight streamed assistant Markdown text (`""` when idle).
+ */
+liveText: string,
+/**
+ * Whether older historical events exist before `oldest_event_id`.
+ */
+hasMoreHistory: boolean,
+/**
+ * Cursor `Event::id` for loading older Bot timeline history.
+ */
+oldestEventId: number | null, };
 
 export type BotsSnapshot = {
 /**
@@ -384,19 +543,177 @@ bots: Array<BotSummary>,
  */
 runningCount: number, };
 
+export type BotCapabilityGroupItem = {
+/**
+ * Exact wire capability group name (e.g. `"ext_ws-homie-abc_ws"`, `"ext_memory_memory"`).
+ */
+name: string,
+/**
+ * Owning extension `SourceId` (e.g. `"ext:ws-homie-abc"`, `"ext:memory"`), if remote.
+ */
+owner: string | null,
+/**
+ * Optional versioned interface contract (e.g. `"workspace@1.0"`, `"memory@1.0"`).
+ */
+interface: string | null,
+/**
+ * Optional concise capability claim advertised by the group.
+ */
+claim: string | null,
+/**
+ * Number of callable tools exposed in this group.
+ */
+toolCount: number,
+/**
+ * `true` when this group belongs to a `workspace@1.0` execution node.
+ */
+isWorkspace: boolean, };
+
+export type BotQueryInput = {
+/**
+ * When `true`, filters strictly to `Closed` (archived) Bots; otherwise returns non-closed Bots.
+ */
+archived: boolean,
+/**
+ * Optional case-insensitive substring matched against `name`, `role`, and `status_note`.
+ */
+keyword: string | null,
+/**
+ * Optional page size (defaults to `50`).
+ */
+limit: number | null, };
+
+export type BotQueryPage = {
+/**
+ * Matching Bot summaries ordered newest-first.
+ */
+items: Array<BotSummary>,
+/**
+ * Whether additional pages exist on the server.
+ */
+hasMore: boolean, };
+
+export type BotHistoryInput = {
+/**
+ * Target specialist Bot identifier.
+ */
+botId: string,
+/**
+ * Fetch events strictly older than this `Event::id`.
+ */
+beforeId: number | null,
+/**
+ * Optional page size (defaults to `60`).
+ */
+limit: number | null, };
+
+export type BotSpawnInput = {
+/**
+ * Optional explicit Bot handle; when omitted, derives a placeholder and runs background Utility naming.
+ */
+name: string | null,
+/**
+ * Optional explicit responsibility summary; falls back to concise workspace/general default.
+ */
+role: string | null,
+/**
+ * Optional explicit operator instructions (`None` by default to keep `Zone B0` clean).
+ */
+instructions: string | null,
+/**
+ * Optional bound `workspace@1.0` project coordinate (`workspace.node` + `workspace.id`).
+ */
+project: BotProjectRef | null,
+/**
+ * Optional explicit non-workspace capability groups to mount alongside the project workspace group.
+ */
+capabilityGroups: Array<string> | null,
+/**
+ * Optional per-Bot model route/ID override.
+ */
+model: string | null,
+/**
+ * Optional per-Bot reasoning effort override.
+ */
+reasoningEffort: OracleReasoningEffort | null,
+/**
+ * Initial UTF-8 message body delivered atomically with `bot.spawn`.
+ */
+text: string,
+/**
+ * Optional local file paths uploaded via `BlobsApi::upload` before spawning.
+ */
+attachmentPaths: Array<string>,
+/**
+ * When `true` and `name` is omitted, asynchronously invokes `inference.generate(ModelSlot::Utility)`
+ * to generate and lock a crisp `name + role` once without blocking execution.
+ */
+autoTitle: boolean, };
+
 export type BotTalkInput = {
 /**
  * Target specialist Bot identifier.
  */
 botId: string,
 /**
- * UTF-8 message body.
+ * UTF-8 message body (may be empty if `attachment_paths` is non-empty).
  */
 text: string,
+/**
+ * Optional local file paths uploaded via `BlobsApi::upload` before delivery.
+ */
+attachmentPaths: Array<string>,
 /**
  * Send with `Priority::Urgent` preemption instead of default `Priority::Normal`.
  */
 urgent: boolean, };
+
+export type BotPatchInput = {
+/**
+ * Target specialist Bot identifier.
+ */
+botId: string,
+/**
+ * Optional replacement title.
+ */
+name: string | null,
+/**
+ * Optional replacement one-sentence role.
+ */
+role: string | null,
+/**
+ * Optional replacement instructions (`Some` sets, `clear_instructions: true` clears).
+ */
+instructions: string | null,
+/**
+ * Explicitly clear `instructions` back to `None`.
+ */
+clearInstructions: boolean,
+/**
+ * Bind or move this Bot to a `workspace@1.0` project (automatically resolves its node capability group).
+ */
+project: BotProjectRef | null,
+/**
+ * Unbind this Bot from any workspace project (`workspace.node` / `workspace.id` labels removed).
+ */
+clearProject: boolean,
+/**
+ * Replace mounted capability groups on the `"mount"` policy layer (when bound to a project, the
+ * project's node workspace group is automatically included and other workspace nodes excluded).
+ */
+capabilityGroups: Array<string> | null,
+/**
+ * Remove the `"mount"` capability restriction so an unbound Bot inherits all delegatable groups.
+ */
+clearCapabilityRestriction: boolean,
+/**
+ * Tri-state model override patch (`unchanged` / `clear` / `set`).
+ */
+model: OracleModelOverridePatch,
+/**
+ * Tri-state reasoning effort override patch (`unchanged` / `clear` / `set`).
+ */
+reasoningEffort: OracleEffortOverridePatch, };
 
 export type ExtensionHealth = "running" | "needs_config" | "needs_dependencies" | "stopped" | "failed";
 

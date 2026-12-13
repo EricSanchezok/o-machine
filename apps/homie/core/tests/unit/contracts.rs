@@ -5,23 +5,26 @@
 use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotExecutionTrace,
-    BotToolCall, BotToolStatus, BotWorkspaceBinding, BotsSnapshot, ChatActivity, ChatDeliveryState,
-    ChatPresenceKind, ChatSnapshot, DirectConnectInput, ExtensionConfigPatchInput,
-    ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot, OAuthLoopbackCallback,
-    OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
-    OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
-    OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
-    PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
-    PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotCapabilityGroupItem,
+    BotDetail, BotExecutionTrace, BotPatchInput, BotProjectRef, BotQueryInput, BotQueryPage,
+    BotRunState, BotSenderKind, BotSpawnInput, BotTalkInput, BotThreadMessage, BotThreadSnapshot,
+    BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot, ChatActivity, ChatDeliveryState,
+    ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot, DirectConnectInput,
+    ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot,
+    OAuthLoopbackCallback, OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput,
+    OracleEffortOverridePatch, OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput,
+    OracleProviderPutInput, OracleReasoningEffort, OracleSnapshot, OracleWireProtocol,
+    PairMachineInput, PanelWindowState, PetDockSide, PetDragFeedback, PetOverlayAlign,
+    PetOverlayState, PetSatelliteKind, PetTrayMode, PetTrayPlacement, RenameMachineInput,
+    SettingsSnapshot, TelemetryOverview,
 };
 
 use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 64);
-    assert_eq!(ALL_IPC_EVENTS.len(), 12);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 71);
+    assert_eq!(ALL_IPC_EVENTS.len(), 13);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -216,7 +219,7 @@ fn default_snapshots_round_trip_json() -> TestResult {
 }
 
 #[test]
-fn bot_trace_and_oracle_routing_contracts_round_trip_json() -> TestResult {
+fn bot_trace_and_thread_contracts_round_trip_json() -> TestResult {
     let bot_trace = BotExecutionTrace {
         turn_id: Some(7),
         thinking_text: "checking repo".to_owned(),
@@ -237,15 +240,123 @@ fn bot_trace_and_oracle_routing_contracts_round_trip_json() -> TestResult {
         serde_json::from_str(&serde_json::to_string(&bot_trace)?)?;
     assert_eq!(decoded_trace, bot_trace);
 
-    let binding = BotWorkspaceBinding {
-        root_dir: "/workspace/project".to_owned(),
-        sub_dirs: vec!["crates/kernel".to_owned()],
-        workspace_extension_id: Some("ws-homie-mac".to_owned()),
+    let project = BotProjectRef {
+        node: "ws-homie-mac".to_owned(),
+        workspace_id: "o-machine".to_owned(),
     };
-    let decoded_binding: BotWorkspaceBinding =
-        serde_json::from_str(&serde_json::to_string(&binding)?)?;
-    assert_eq!(decoded_binding, binding);
+    let decoded_project: BotProjectRef = serde_json::from_str(&serde_json::to_string(&project)?)?;
+    assert_eq!(decoded_project, project);
 
+    let thread = BotThreadSnapshot {
+        detail: BotDetail {
+            id: "bot_1".to_owned(),
+            owner: None,
+            name: "排查上传问题".to_owned(),
+            role: "检查中文文件名编码".to_owned(),
+            instructions: None,
+            model: Some("deepseek/deepseek-v4-pro".to_owned()),
+            reasoning_effort: Some(OracleReasoningEffort::Medium),
+            project: Some(project.clone()),
+            mounted_groups: Some(vec!["ext_ws-homie-mac_ws".to_owned()]),
+            status: BotRunState::Idle,
+            status_note: Some("已修复".to_owned()),
+            total_usage: BotUsageSummary {
+                calls: 2,
+                input_tokens: 1_200,
+                cached_read_tokens: 400,
+                output_tokens: 320,
+                reasoning_tokens: 150,
+                cost_usd: 0.01,
+            },
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        },
+        messages: vec![BotThreadMessage {
+            id: "ev-1".to_owned(),
+            event_id: Some(1),
+            role: ChatMessageRole::User,
+            sender: BotSenderKind::Foreground,
+            sender_label: None,
+            parts: vec![ChatPart::Text {
+                text: "检查上传".to_owned(),
+            }],
+            trace: None,
+            timestamp_ms: 100,
+        }],
+        live_trace: None,
+        live_text: String::new(),
+        has_more_history: false,
+        oldest_event_id: Some(1),
+    };
+    let decoded_thread: BotThreadSnapshot = serde_json::from_str(&serde_json::to_string(&thread)?)?;
+    assert_eq!(decoded_thread, thread);
+    Ok(())
+}
+
+#[test]
+fn bot_mutation_and_query_contracts_round_trip_json() -> TestResult {
+    let project = BotProjectRef {
+        node: "ws-homie-mac".to_owned(),
+        workspace_id: "o-machine".to_owned(),
+    };
+    let spawn = BotSpawnInput {
+        name: None,
+        role: None,
+        instructions: None,
+        project: Some(project.clone()),
+        capability_groups: None,
+        model: None,
+        reasoning_effort: None,
+        text: "看一下测试失败原因".to_owned(),
+        attachment_paths: vec![],
+        auto_title: true,
+    };
+    let decoded_spawn: BotSpawnInput = serde_json::from_str(&serde_json::to_string(&spawn)?)?;
+    assert_eq!(decoded_spawn, spawn);
+
+    let talk = BotTalkInput {
+        bot_id: "bot_1".to_owned(),
+        text: "继续".to_owned(),
+        attachment_paths: vec!["/tmp/log.txt".to_owned()],
+        urgent: true,
+    };
+    let decoded_talk: BotTalkInput = serde_json::from_str(&serde_json::to_string(&talk)?)?;
+    assert_eq!(decoded_talk, talk);
+
+    let patch = BotPatchInput {
+        bot_id: "bot_1".to_owned(),
+        project: Some(project),
+        model: OracleModelOverridePatch::Clear,
+        reasoning_effort: OracleEffortOverridePatch::Clear,
+        ..BotPatchInput::default()
+    };
+    let decoded_bot_patch: BotPatchInput = serde_json::from_str(&serde_json::to_string(&patch)?)?;
+    assert_eq!(decoded_bot_patch, patch);
+
+    let query_page = BotQueryPage {
+        items: vec![],
+        has_more: false,
+    };
+    let decoded_query_page: BotQueryPage =
+        serde_json::from_str(&serde_json::to_string(&query_page)?)?;
+    assert_eq!(decoded_query_page, query_page);
+    let _ = BotQueryInput::default();
+    let cap_item = BotCapabilityGroupItem {
+        name: "ext_ws-homie-mac_ws".to_owned(),
+        owner: Some("ext:ws-homie-mac".to_owned()),
+        interface: Some("workspace@1.0".to_owned()),
+        claim: Some("Local Mac workspace".to_owned()),
+        tool_count: 6,
+        is_workspace: true,
+    };
+    let decoded_cap: BotCapabilityGroupItem =
+        serde_json::from_str(&serde_json::to_string(&cap_item)?)?;
+    assert_eq!(decoded_cap, cap_item);
+    Ok(())
+}
+
+#[test]
+fn oracle_routing_contracts_round_trip_json() -> TestResult {
     let defaults_patch = OracleDefaultsPatchInput {
         default_model: Some("deepseek/deepseek-chat".to_owned()),
         default_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Medium),

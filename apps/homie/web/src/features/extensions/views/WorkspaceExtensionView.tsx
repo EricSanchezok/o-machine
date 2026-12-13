@@ -2,11 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
-import { FolderIcon, FolderOpenIcon, RpcIcon, ServerIcon } from '@/design/icons';
+import {
+  EditIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  PlusIcon,
+  RpcIcon,
+  ServerIcon,
+} from '@/design/icons';
 import {
   Badge,
   Button,
   EmptyState,
+  IconButton,
   SectionGroup,
   SettingRow,
   StatusDot,
@@ -19,13 +27,8 @@ import {
 } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
 import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
-
-interface MountedWorkspaceRow {
-  node: string;
-  workspaceId: string;
-  name: string;
-  root: string;
-}
+import { ProjectDialog } from '@/features/workspace/ProjectDialog';
+import { useWorkspaceProjects, type WorkspaceProject } from '@/features/workspace/projects';
 
 interface WorkspaceProcRow {
   node: string;
@@ -88,17 +91,25 @@ const PROC_COLUMNS: HomieColumnDef<WorkspaceProcRow>[] = [
 
 /**
  * First-party L1 view for O-Machine's `workspace@1.0` contract:
- * unifies Homie's local opt-in workspace sidecar controls with live mounted workspaces and
- * running background processes queried cleanly over Control Plane RPCs.
+ * unifies Homie's local opt-in workspace sidecar controls with shared `useWorkspaceProjects()`
+ * project management and cross-node background process monitoring.
  */
 export default function WorkspaceExtensionView({ extension, services }: ExtensionViewProps) {
   const workspace = useHomieStore((s) => s.workspace);
   const configureWorkspace = useHomieStore((s) => s.configureWorkspace);
   const refreshExtensions = useHomieStore((s) => s.refreshExtensions);
 
-  const [workspaces, setWorkspaces] = useState<MountedWorkspaceRow[]>([]);
+  const {
+    nodes,
+    projects,
+    loading: projectsLoading,
+    refresh: refreshProjects,
+  } = useWorkspaceProjects();
+
   const [procs, setProcs] = useState<WorkspaceProcRow[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [procsLoading, setProcsLoading] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<WorkspaceProject | null>(null);
 
   const reqIdRef = useRef(0);
   const refreshTimerRef = useRef<number | null>(null);
@@ -123,42 +134,18 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     return Array.from(prefixes);
   }, [services, workspace.extensionId]);
 
-  const loadWorkspaceData = useCallback(async () => {
+  const loadProcs = useCallback(async () => {
     const reqId = ++reqIdRef.current;
     if (services.length === 0) {
-      setWorkspaces([]);
       setProcs([]);
-      setLoading(false);
+      setProcsLoading(false);
       return;
     }
-    setLoading(true);
+    setProcsLoading(true);
     try {
-      const nextWorkspaces: MountedWorkspaceRow[] = [];
       const nextProcs: WorkspaceProcRow[] = [];
-
       await Promise.all(
         services.map(async (svc) => {
-          try {
-            const parsed = await callExtensionJson<{
-              workspaces?: Array<{
-                workspace_id?: string;
-                id?: string;
-                name?: string;
-                root?: string;
-              }>;
-            }>(svc.namespace, 'workspace.list');
-            for (const item of parsed.workspaces ?? []) {
-              nextWorkspaces.push({
-                node: svc.namespace,
-                workspaceId: item.workspace_id ?? item.id ?? 'default',
-                name: item.name ?? item.workspace_id ?? 'default',
-                root: item.root ?? '',
-              });
-            }
-          } catch {
-            // Non-fatal if a specific node lacks `workspace.list`.
-          }
-
           try {
             const parsed = await callExtensionJson<{
               procs?: Array<{
@@ -182,31 +169,33 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
           }
         }),
       );
-
       if (reqId !== reqIdRef.current) return;
-      setWorkspaces(nextWorkspaces);
       setProcs(nextProcs);
     } finally {
       if (reqId === reqIdRef.current) {
-        setLoading(false);
+        setProcsLoading(false);
       }
     }
   }, [services]);
 
   useEffect(() => {
-    void loadWorkspaceData();
-  }, [loadWorkspaceData]);
+    void loadProcs();
+  }, [loadProcs]);
 
   useExtensionSignalRefresh(signalPrefixes, () => {
-    void loadWorkspaceData();
+    void loadProcs();
   });
+
+  async function handleRefreshAll() {
+    await Promise.all([refreshProjects(), loadProcs()]);
+  }
 
   async function handlePickDir() {
     try {
       const dir = await homieBridge.pickDirectory();
       if (!dir) return;
       await configureWorkspace({ enabled: workspace.enabled, rootDir: dir });
-      toast.success('已更新本机工作区目录');
+      toast.success('已更新本机默认目录');
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
@@ -229,94 +218,135 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
   const runningProcCount = procs.filter((p) => p.state === 'running').length;
 
   return (
-    <ExtensionPageShell
-      extension={extension}
-      toolbarLeft={
-        <MetricStrip
-          className="py-1.5"
-          items={[
-            { value: services.length, label: '在线节点' },
-            { value: workspaces.length, label: '挂载目录' },
-            { value: runningProcCount, label: '运行进程' },
-          ]}
-        />
-      }
-      onRefresh={() => void loadWorkspaceData()}
-      refreshing={loading}
-      configDialogDescription="镜像源、沙箱策略与进程配额"
-    >
-      <SectionGroup title="本机工作区">
-        <SettingRow
-          icon={<FolderIcon className="h-4 w-4 text-accent" />}
-          label="启用本机工作区"
-          description={workspace.rootDir ?? '尚未选择目录'}
-        >
-          <div className="flex items-center gap-2">
-            <Button size="sm" variant="soft" onClick={() => void handlePickDir()}>
-              <FolderOpenIcon className="h-3.5 w-3.5" />
-              <span>选择目录</span>
-            </Button>
-            <Switch
-              label="启用本机工作区"
-              checked={workspace.enabled}
-              onCheckedChange={handleToggleLocal}
-            />
-          </div>
-        </SettingRow>
-      </SectionGroup>
-
-      {workspace.status === 'error' && workspace.lastError ? (
-        <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">{workspace.lastError}</p>
-      ) : null}
-
-      <SectionGroup title="在线挂载目录">
-        {workspaces.length === 0 ? (
-          <EmptyState
-            icon={<ServerIcon className="h-6 w-6" />}
-            label="暂无在线工作区目录"
-            className="py-8"
+    <>
+      <ExtensionPageShell
+        extension={extension}
+        toolbarLeft={
+          <MetricStrip
+            className="py-1.5"
+            items={[
+              { value: nodes.length, label: '在线节点' },
+              { value: projects.length, label: '挂载项目' },
+              { value: runningProcCount, label: '运行进程' },
+            ]}
           />
-        ) : (
-          workspaces.map((ws) => {
-            const isLocalNode =
-              (workspace.extensionId && ws.node === workspace.extensionId) ||
-              ws.node.startsWith('ws-homie-');
-            return (
+        }
+        toolbarActions={
+          nodes.length > 0 ? (
+            <Button
+              size="sm"
+              variant="soft"
+              onClick={() => {
+                setEditingProject(null);
+                setDialogOpen(true);
+              }}
+            >
+              <PlusIcon className="h-3.5 w-3.5" />
+              <span>添加项目</span>
+            </Button>
+          ) : undefined
+        }
+        onRefresh={() => void handleRefreshAll()}
+        refreshing={projectsLoading || procsLoading}
+        configDialogDescription="镜像源、沙箱策略与进程配额"
+      >
+        <SectionGroup title="本机工作区">
+          <SettingRow
+            icon={<FolderIcon className="h-4 w-4 text-accent" />}
+            label="启用本机工作区"
+            description={workspace.rootDir ?? '尚未选择目录'}
+          >
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="soft" onClick={() => void handlePickDir()}>
+                <FolderOpenIcon className="h-3.5 w-3.5" />
+                <span>选择目录</span>
+              </Button>
+              <Switch
+                label="启用本机工作区"
+                checked={workspace.enabled}
+                onCheckedChange={handleToggleLocal}
+              />
+            </div>
+          </SettingRow>
+        </SectionGroup>
+
+        {workspace.status === 'error' && workspace.lastError ? (
+          <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">
+            {workspace.lastError}
+          </p>
+        ) : null}
+
+        <SectionGroup title="在线挂载项目">
+          {projects.length === 0 ? (
+            <EmptyState
+              icon={<ServerIcon className="h-6 w-6" />}
+              label="暂无在线工作区项目"
+              className="py-8"
+            />
+          ) : (
+            projects.map((proj) => (
               <div
-                key={`${ws.node}-${ws.workspaceId}`}
+                key={`${proj.node}-${proj.workspaceId}`}
                 className="flex items-center justify-between gap-3 px-4 py-3"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-sm font-medium text-primary">{ws.name}</span>
-                    <Badge tone={isLocalNode ? 'accent' : 'neutral'}>
-                      {isLocalNode ? '本机' : '云端'}
-                    </Badge>
+                    <span className="truncate text-sm font-medium text-primary">{proj.name}</span>
+                    <Badge tone={proj.isLocal ? 'accent' : 'neutral'}>{proj.nodeLabel}</Badge>
+                    {proj.extraDirs.length > 0 ? (
+                      <Badge tone="neutral">+{proj.extraDirs.length} 目录</Badge>
+                    ) : null}
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-2xs text-muted">{ws.root}</p>
+                  <p className="mt-0.5 truncate font-mono text-2xs text-muted">{proj.root}</p>
                 </div>
-                <StatusDot tone="ok" />
+                <div className="flex shrink-0 items-center gap-2">
+                  <StatusDot
+                    tone={proj.healthy ? 'ok' : 'err'}
+                    tooltip={proj.healthReason ?? undefined}
+                  />
+                  <IconButton
+                    label="编辑项目"
+                    tooltipSide="left"
+                    onClick={() => {
+                      setEditingProject(proj);
+                      setDialogOpen(true);
+                    }}
+                    className="h-7 w-7"
+                  >
+                    <EditIcon className="h-3.5 w-3.5" />
+                  </IconButton>
+                </div>
               </div>
-            );
-          })
-        )}
-      </SectionGroup>
+            ))
+          )}
+        </SectionGroup>
 
-      <div className="space-y-2">
-        <h2 className="px-1 text-xs font-semibold text-secondary">后台进程</h2>
-        <DataTable
-          data={procs}
-          columns={PROC_COLUMNS}
-          searchPlaceholder="按进程 ID、目录或命令筛选…"
-          filterRow={(row, q) =>
-            row.procId.toLowerCase().includes(q) ||
-            row.command.toLowerCase().includes(q) ||
-            row.workspaceId.toLowerCase().includes(q)
-          }
-          emptyIcon={<RpcIcon className="h-6 w-6" />}
-          emptyLabel="当前没有运行或近期退出的进程"
-        />
-      </div>
-    </ExtensionPageShell>
+        <div className="space-y-2">
+          <h2 className="px-1 text-xs font-semibold text-secondary">后台进程</h2>
+          <DataTable
+            data={procs}
+            columns={PROC_COLUMNS}
+            searchPlaceholder="按进程 ID、目录或命令筛选…"
+            filterRow={(row, q) =>
+              row.procId.toLowerCase().includes(q) ||
+              row.command.toLowerCase().includes(q) ||
+              row.workspaceId.toLowerCase().includes(q)
+            }
+            emptyIcon={<RpcIcon className="h-6 w-6" />}
+            emptyLabel="当前没有运行或近期退出的进程"
+          />
+        </div>
+      </ExtensionPageShell>
+
+      <ProjectDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        nodes={nodes}
+        existingProjects={projects}
+        editing={editingProject}
+        onSaved={() => void refreshProjects()}
+        onRemoved={() => void refreshProjects()}
+      />
+    </>
   );
 }

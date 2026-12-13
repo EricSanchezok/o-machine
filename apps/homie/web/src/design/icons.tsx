@@ -9,6 +9,7 @@
  */
 
 import {
+  ArrowLeft as PhosphorArrowLeft,
   ArrowSquareOut as PhosphorArrowSquareOut,
   Check as PhosphorCheck,
   ClockCounterClockwise as PhosphorClockCounterClockwise,
@@ -37,6 +38,7 @@ function withStrokeWeight(Icon: PhosphorIcon, defaultWeight: PhosphorIconProps['
   };
 }
 
+export const ArrowLeftIcon = withStrokeWeight(PhosphorArrowLeft, 'bold');
 export const CheckIcon = withStrokeWeight(PhosphorCheck, 'bold');
 export const CommandKeyIcon = withStrokeWeight(PhosphorCommand, 'bold');
 export const PlusIcon = withStrokeWeight(PhosphorPlus, 'bold');

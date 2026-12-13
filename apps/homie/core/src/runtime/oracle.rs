@@ -54,7 +54,7 @@ const fn from_proto_origin(origin: ProviderOrigin) -> OracleOrigin {
     }
 }
 
-const fn to_proto_reasoning_effort(effort: OracleReasoningEffort) -> ReasoningEffort {
+pub(crate) const fn to_proto_reasoning_effort(effort: OracleReasoningEffort) -> ReasoningEffort {
     match effort {
         OracleReasoningEffort::Off => ReasoningEffort::Off,
         OracleReasoningEffort::Low => ReasoningEffort::Low,
@@ -64,7 +64,7 @@ const fn to_proto_reasoning_effort(effort: OracleReasoningEffort) -> ReasoningEf
     }
 }
 
-const fn from_proto_reasoning_effort(effort: ReasoningEffort) -> OracleReasoningEffort {
+pub(crate) const fn from_proto_reasoning_effort(effort: ReasoningEffort) -> OracleReasoningEffort {
     match effort {
         ReasoningEffort::Off => OracleReasoningEffort::Off,
         ReasoningEffort::Low => OracleReasoningEffort::Low,

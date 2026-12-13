@@ -11,9 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-use proto::control::{BlobDisposition, EventSearchRequest};
-use proto::event::{BlobData, Event, EventKind, Part, Priority, StreamFrame};
+use proto::control::EventSearchRequest;
+use proto::event::{Event, EventKind, Part, Priority, StreamFrame};
 use proto::wire::DataClientFrame;
 use proto::{BlobId, Map};
 use rand::RngExt as _;
@@ -25,6 +24,7 @@ use crate::contract::{
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
+use crate::runtime::blob::upload_attachment_parts;
 use crate::runtime::reducer::ForegroundActivity;
 use crate::runtime::session::spawn_blob_hydration;
 
@@ -1121,13 +1121,9 @@ impl HomieRuntime {
             });
         }
 
-        self.upload_attachments(
-            &session,
-            &input.attachment_paths,
-            &mut proto_parts,
-            &mut ui_parts,
-        )
-        .await?;
+        let uploaded = upload_attachment_parts(&session.client, &input.attachment_paths).await?;
+        proto_parts.extend(uploaded.proto_parts);
+        ui_parts.extend(uploaded.ui_parts);
 
         let idempotency_key = generate_idempotency_key();
         let (optimistic_snap, avatar_snap) = {
@@ -1136,6 +1132,11 @@ impl HomieRuntime {
                 || guard.connection != ConnectionState::Connected
             {
                 return Err(HomieError::NotConnected);
+            }
+            for (blob_id, url, expires_at_ms) in &uploaded.presigned {
+                guard
+                    .chat
+                    .record_presigned_url(blob_id, url, *expires_at_ms);
             }
             guard
                 .chat
@@ -1177,64 +1178,6 @@ impl HomieRuntime {
         }
 
         Ok(optimistic_snap)
-    }
-
-    async fn upload_attachments(
-        &self,
-        session: &crate::runtime::session::ActiveSession,
-        attachment_paths: &[String],
-        proto_parts: &mut Vec<Part>,
-        ui_parts: &mut Vec<ChatPart>,
-    ) -> Result<()> {
-        for raw_path in attachment_paths {
-            let path = Path::new(raw_path);
-            let raw_bytes = tokio::fs::read(path).await?;
-            let mime = detect_attachment_mime(path, &raw_bytes);
-            let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
-            let receipt = session
-                .client
-                .blobs()
-                .upload(BlobData::new(mime, name, Bytes::from(raw_bytes)))
-                .await?;
-            let presigned_url = match session
-                .client
-                .blobs()
-                .presign(
-                    &receipt.id,
-                    Some(DEFAULT_PRESIGN_TTL_SECS),
-                    BlobDisposition::Inline,
-                )
-                .await
-            {
-                Ok(ticket) => {
-                    let full =
-                        resolve_presigned_url(&session.client.active_endpoint(), &ticket.url_path);
-                    let mut guard = self.shared.write_state();
-                    if !self.shared.is_current_session(session.generation) {
-                        return Err(HomieError::NotConnected);
-                    }
-                    guard.chat.record_presigned_url(
-                        receipt.id.as_str(),
-                        &full,
-                        ticket.expires_at_ms,
-                    );
-                    Some(full)
-                }
-                Err(_) => None,
-            };
-            proto_parts.push(Part::Blob {
-                id: receipt.id.clone(),
-                mime: receipt.mime.clone(),
-                name: receipt.name.clone(),
-            });
-            ui_parts.push(ChatPart::Attachment {
-                blob_id: receipt.id.as_str().to_owned(),
-                mime: receipt.mime,
-                name: receipt.name,
-                presigned_url,
-            });
-        }
-        Ok(())
     }
 
     /// Cancels one specific active Foreground trajectory (`Some(turn_id)`) or cancels all active

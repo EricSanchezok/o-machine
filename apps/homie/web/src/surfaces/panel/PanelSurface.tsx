@@ -9,6 +9,7 @@ import { VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/design/primitives';
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
+import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { ChatView } from '@/features/chat/ChatView';
 import { ExtensionViewHost } from '@/features/extensions/views/ExtensionViewHost';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
@@ -98,7 +99,22 @@ export function PanelSurface() {
   // suppresses duplicate reply bubbles while keeping all live avatar animations active.
   useEffect(() => {
     void homieBridge.setPanelChatActive(activeTab === 'chat');
+    if (activeTab !== 'bots') {
+      void useHomieStore
+        .getState()
+        .openBot(null)
+        .catch(() => {});
+    }
   }, [activeTab]);
+
+  // Reset Bot workspace UI selection cleanly whenever switching paired O-Machine servers.
+  const prevMachineRef = useRef(activeMachine);
+  useEffect(() => {
+    if (prevMachineRef.current !== activeMachine) {
+      prevMachineRef.current = activeMachine;
+      useBotWorkspaceStore.getState().resetForMachineSwitch();
+    }
+  }, [activeMachine]);
 
   // Redirect off an extension sub-page if that extension is disabled/uninstalled while open.
   useEffect(() => {
@@ -223,6 +239,7 @@ export function PanelSurface() {
   );
 
   const isRemoteBackedTab =
+    activeTab === 'bots' ||
     activeTab === 'overview' ||
     activeTab === 'models' ||
     activeTab === 'extensions' ||

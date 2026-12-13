@@ -15,8 +15,15 @@ import {
 import {
   type AvatarIntent,
   type AvatarInteraction,
+  type BotCapabilityGroupItem,
+  type BotHistoryInput,
+  type BotPatchInput,
+  type BotQueryInput,
+  type BotQueryPage,
+  type BotSpawnInput,
   type BotsSnapshot,
   type BotTalkInput,
+  type BotThreadSnapshot,
   type ChatHistoryInput,
   type ChatSearchInput,
   type ChatSearchResult,
@@ -156,9 +163,47 @@ export const homieBridge = {
     return invoke<BotsSnapshot>(HOMIE_COMMANDS.BOT_SNAPSHOT);
   },
 
+  async queryBots(input: BotQueryInput): Promise<BotQueryPage> {
+    if (!isTauriRuntime()) return { items: [], hasMore: false };
+    return invoke<BotQueryPage>(HOMIE_COMMANDS.BOT_QUERY, { input });
+  },
+
+  async openBot(botId: string | null): Promise<BotThreadSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<BotThreadSnapshot | null>(HOMIE_COMMANDS.BOT_OPEN, { botId });
+  },
+
+  async loadBotHistory(input: BotHistoryInput): Promise<BotThreadSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请先在桌面端配对 O-Machine 主机');
+    }
+    return invoke<BotThreadSnapshot>(HOMIE_COMMANDS.BOT_LOAD_HISTORY, { input });
+  },
+
+  async spawnBot(input: BotSpawnInput): Promise<BotThreadSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请先在桌面端配对 O-Machine 主机');
+    }
+    return invoke<BotThreadSnapshot>(HOMIE_COMMANDS.BOT_SPAWN, { input });
+  },
+
   async talkBot(input: BotTalkInput): Promise<BotsSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_BOTS;
     return invoke<BotsSnapshot>(HOMIE_COMMANDS.BOT_TALK, { input });
+  },
+
+  async patchBot(input: BotPatchInput): Promise<BotThreadSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请先在桌面端配对 O-Machine 主机');
+    }
+    return invoke<BotThreadSnapshot>(HOMIE_COMMANDS.BOT_PATCH, { input });
+  },
+
+  async summarizeBotProfile(botId: string): Promise<BotThreadSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error('请先在桌面端配对 O-Machine 主机');
+    }
+    return invoke<BotThreadSnapshot>(HOMIE_COMMANDS.BOT_SUMMARIZE_PROFILE, { botId });
   },
 
   async stopBot(botId: string): Promise<BotsSnapshot> {
@@ -169,6 +214,11 @@ export const homieBridge = {
   async closeBot(botId: string): Promise<BotsSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_BOTS;
     return invoke<BotsSnapshot>(HOMIE_COMMANDS.BOT_CLOSE, { botId });
+  },
+
+  async listBotCapabilityGroups(): Promise<BotCapabilityGroupItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<BotCapabilityGroupItem[]>(HOMIE_COMMANDS.BOT_CAPABILITY_GROUPS);
   },
 
   // Domain 4: extension

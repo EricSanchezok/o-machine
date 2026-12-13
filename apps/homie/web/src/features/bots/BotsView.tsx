@@ -1,226 +1,183 @@
-import { AnimatePresence, motion } from 'motion/react';
-import { type FormEvent, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { toast } from 'sonner';
-import { formatBridgeError } from '@/bridge/client';
-import type { BotSummary } from '@/bridge/generated';
+import { formatBridgeError, homieBridge } from '@/bridge/client';
+import type { BotProjectRef } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
-import { cn } from '@/design/cn';
-import { ArchiveIcon, ArrowUpIcon, BotsIcon, SendBotIcon, StopIcon } from '@/design/icons';
-import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
-import {
-  ConfirmDialog,
-  EmptyState,
-  IconButton,
-  Input,
-  ScrollArea,
-  StatusDot,
-  SurfaceRow,
-} from '@/design/primitives';
+import { BotsIcon, FolderIcon } from '@/design/icons';
+import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
+import { BotComposer } from '@/features/bots/components/BotComposer';
+import { BotConfigSheet } from '@/features/bots/components/BotConfigSheet';
+import { BotMessageStream } from '@/features/bots/components/BotMessageStream';
+import { ProjectDialog } from '@/features/workspace/ProjectDialog';
+import { useWorkspaceProjects } from '@/features/workspace/projects';
 
-interface BotConfirmAction {
-  kind: 'stop' | 'close';
-  bot: BotSummary;
-}
-
-function BotRow({
-  bot,
-  onRequestConfirm,
-}: {
-  bot: BotSummary;
-  onRequestConfirm: (action: BotConfirmAction) => void;
-}) {
-  const talkBot = useHomieStore((s) => s.talkBot);
-
-  const [talkOpen, setTalkOpen] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  const running = bot.status === 'running';
-  const failed = bot.status === 'failed';
-  const dotTone = running ? 'ok' : failed ? 'err' : 'idle';
-
-  async function handleTalk(ev: FormEvent) {
-    ev.preventDefault();
-    const text = draft.trim();
-    if (!text || busy) return;
-    setBusy(true);
-    try {
-      await talkBot({ botId: bot.id, text, urgent: false });
-      setDraft('');
-      setTalkOpen(false);
-      toast.success(`已投递至 ${bot.name}`);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <motion.div
-      layout="position"
-      variants={ITEM_VARIANTS}
-      initial="initial"
-      animate="animate"
-      exit="exit"
-      transition={SPRING_FLUID}
-    >
-      <SurfaceRow className="space-y-2.5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <StatusDot tone={dotTone} pulse={running} />
-            <div className="min-w-0">
-              <p className="truncate text-sm font-medium text-primary">{bot.name}</p>
-              {bot.statusNote || bot.role ? (
-                <p className="truncate text-xs text-muted">{bot.statusNote ?? bot.role}</p>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-0.5">
-            <IconButton
-              label="发消息"
-              tooltipSide="top"
-              active={talkOpen}
-              disabled={busy}
-              onClick={() => setTalkOpen((v) => !v)}
-              className={cn(talkOpen && 'bg-accent-wash text-accent')}
-            >
-              <SendBotIcon className="h-3.5 w-3.5" />
-            </IconButton>
-
-            {running ? (
-              <IconButton
-                label="停止"
-                tooltipSide="top"
-                disabled={busy}
-                onClick={() => onRequestConfirm({ kind: 'stop', bot })}
-                className="text-err hover:bg-err-wash hover:text-err"
-              >
-                <StopIcon className="h-3.5 w-3.5" />
-              </IconButton>
-            ) : null}
-
-            <IconButton
-              label="归档"
-              tooltipSide="top"
-              disabled={busy}
-              onClick={() => onRequestConfirm({ kind: 'close', bot })}
-            >
-              <ArchiveIcon className="h-3.5 w-3.5" />
-            </IconButton>
-          </div>
-        </div>
-
-        <AnimatePresence initial={false}>
-          {talkOpen ? (
-            <motion.form
-              key="bot-talk-form"
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              transition={SPRING_FLUID}
-              onSubmit={handleTalk}
-              className="flex items-center gap-1.5 overflow-hidden pt-0.5"
-            >
-              <Input
-                autoFocus
-                value={draft}
-                onChange={(ev) => setDraft(ev.target.value)}
-                placeholder={`给 ${bot.name} 留句话…`}
-                disabled={busy}
-                className="h-8 rounded-pill bg-floating text-xs"
-              />
-              <motion.button
-                type="submit"
-                disabled={busy || !draft.trim()}
-                whileTap={{ scale: 0.9 }}
-                transition={SPRING_SNAPPY}
-                aria-label="发送"
-                className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill bg-accent text-accent-fg disabled:opacity-40"
-              >
-                <ArrowUpIcon className="h-3.5 w-3.5" />
-              </motion.button>
-            </motion.form>
-          ) : null}
-        </AnimatePresence>
-      </SurfaceRow>
-    </motion.div>
-  );
-}
-
+/**
+ * Full-width Codex/Claude-Code style specialist Bot workspace paired with Plan A's single
+ * drill-in `BotSidebar` inside `PanelSidebar`.
+ */
 export function BotsView() {
+  const connection = useHomieStore((s) => s.machine.connection);
   const bots = useHomieStore((s) => s.bots.bots);
-  const stopBot = useHomieStore((s) => s.stopBot);
-  const closeBot = useHomieStore((s) => s.closeBot);
-  const [confirmAction, setConfirmAction] = useState<BotConfirmAction | null>(null);
-  const [confirmBusy, setConfirmBusy] = useState(false);
+  const botThread = useHomieStore((s) => s.botThread);
+  const openBot = useHomieStore((s) => s.openBot);
+  const refreshOracle = useHomieStore((s) => s.refreshOracle);
 
-  async function handleConfirm() {
-    if (!confirmAction || confirmBusy) return;
-    setConfirmBusy(true);
-    try {
-      if (confirmAction.kind === 'stop') {
-        await stopBot(confirmAction.bot.id);
-        toast.success(`已停止 ${confirmAction.bot.name}`);
-      } else {
-        await closeBot(confirmAction.bot.id);
-        toast.success(`已归档 ${confirmAction.bot.name}`);
-      }
-      setConfirmAction(null);
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    } finally {
-      setConfirmBusy(false);
+  const mode = useBotWorkspaceStore((s) => s.mode);
+  const selectedBotId = useBotWorkspaceStore((s) => s.selectedBotId);
+  const draftProject = useBotWorkspaceStore((s) => s.draftProject);
+  const configSheetOpen = useBotWorkspaceStore((s) => s.configSheetOpen);
+  const projectDialogOpen = useBotWorkspaceStore((s) => s.projectDialogOpen);
+  const editingProject = useBotWorkspaceStore((s) => s.editingProject);
+  const capabilityGroups = useBotWorkspaceStore((s) => s.capabilityGroups);
+  const selectBot = useBotWorkspaceStore((s) => s.selectBot);
+  const startDraft = useBotWorkspaceStore((s) => s.startDraft);
+  const setDraftProject = useBotWorkspaceStore((s) => s.setDraftProject);
+  const setConfigSheetOpen = useBotWorkspaceStore((s) => s.setConfigSheetOpen);
+  const closeProjectDialog = useBotWorkspaceStore((s) => s.closeProjectDialog);
+  const setCapabilityGroups = useBotWorkspaceStore((s) => s.setCapabilityGroups);
+
+  const { nodes, projects, refresh: refreshProjects } = useWorkspaceProjects();
+  const initializedRef = useRef(false);
+
+  // Hydrate Oracle model metadata & Bot-delegatable capability groups when connected.
+  useEffect(() => {
+    if (connection !== 'connected') return;
+    void refreshOracle().catch(() => {});
+    void homieBridge
+      .listBotCapabilityGroups()
+      .then((groups) => setCapabilityGroups(groups))
+      .catch(() => {});
+  }, [connection, refreshOracle, setCapabilityGroups]);
+
+  // Auto-land on the top active Bot (or instant blank draft when no active Bots exist).
+  useEffect(() => {
+    if (mode === 'draft') {
+      initializedRef.current = true;
+      return;
     }
-  }
+    if (selectedBotId !== null) {
+      initializedRef.current = true;
+      return;
+    }
+    if (bots.length > 0 && bots[0]) {
+      initializedRef.current = true;
+      selectBot(bots[0].id);
+      return;
+    }
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      const defaultProj: BotProjectRef | null = projects[0]
+        ? { node: projects[0].node, workspaceId: projects[0].workspaceId }
+        : null;
+      startDraft(defaultProj);
+    }
+  }, [bots, mode, projects, selectBot, selectedBotId, startDraft]);
 
-  if (bots.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center px-6">
-        <EmptyState icon={<BotsIcon className="h-7 w-7" />} label="暂无分身" />
-      </div>
-    );
-  }
+  // Keep surgical per-Bot Signal Bus subscription synced with the selected Bot ID.
+  useEffect(() => {
+    if (mode !== 'bot' || !selectedBotId) {
+      void openBot(null).catch(() => {});
+      return;
+    }
+    if (connection !== 'connected') return;
+    let cancelled = false;
+    void openBot(selectedBotId).catch((err) => {
+      if (!cancelled) {
+        toast.error(formatBridgeError(err));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [connection, mode, openBot, selectedBotId]);
+
+  const activeThread =
+    mode === 'bot' && botThread && botThread.detail.id === selectedBotId ? botThread : null;
+
+  const draftProjectMeta = draftProject
+    ? projects.find(
+        (p) => p.node === draftProject.node && p.workspaceId === draftProject.workspaceId,
+      )
+    : null;
 
   return (
-    <>
-      <ScrollArea feathered className="h-full" viewportClassName="px-6 py-5">
-        <div className="mx-auto max-w-4xl space-y-2.5 pb-4">
-          <AnimatePresence initial={false}>
-            {bots.map((bot) => (
-              <BotRow key={bot.id} bot={bot} onRequestConfirm={setConfirmAction} />
-            ))}
-          </AnimatePresence>
-        </div>
-      </ScrollArea>
-
-      <ConfirmDialog
-        open={confirmAction !== null}
-        onOpenChange={(next) => {
-          if (!next) setConfirmAction(null);
-        }}
-        title={confirmAction?.kind === 'stop' ? '停止分身' : '归档分身'}
-        confirmLabel={confirmAction?.kind === 'stop' ? '确认停止' : '确认归档'}
-        busy={confirmBusy}
-        onConfirm={handleConfirm}
-      >
-        {confirmAction ? (
-          <p className="text-xs leading-relaxed text-secondary">
-            {confirmAction.kind === 'stop' ? (
-              <>
-                确定中断 <span className="font-medium text-primary">{confirmAction.bot.name}</span>{' '}
-                当前正在执行的任务？
-              </>
+    <div className="flex h-full flex-col overflow-hidden">
+      {mode === 'draft' ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center select-none">
+          <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-wash text-accent">
+            {draftProjectMeta ? (
+              <FolderIcon className="h-5 w-5" />
             ) : (
-              <>
-                确定归档 <span className="font-medium text-primary">{confirmAction.bot.name}</span>
-                ？归档后该分身将关闭并从活跃列表移除。
-              </>
+              <BotsIcon className="h-5 w-5" />
             )}
+          </div>
+          <p className="mt-3 text-sm font-medium text-primary">
+            {draftProjectMeta ? draftProjectMeta.name : '新分身'}
           </p>
-        ) : null}
-      </ConfirmDialog>
-    </>
+          {draftProjectMeta ? (
+            <p className="mt-1 max-w-md truncate font-mono text-2xs text-muted">
+              {draftProjectMeta.root}
+            </p>
+          ) : null}
+        </div>
+      ) : activeThread ? (
+        <BotMessageStream thread={activeThread} />
+      ) : (
+        <div className="flex min-h-0 flex-1 items-center justify-center text-xs text-muted select-none">
+          加载中…
+        </div>
+      )}
+
+      <BotComposer
+        isDraft={mode === 'draft'}
+        detail={mode === 'draft' ? null : (activeThread?.detail ?? null)}
+        nodes={nodes}
+        projects={projects}
+      />
+
+      <BotConfigSheet
+        open={configSheetOpen}
+        onOpenChange={setConfigSheetOpen}
+        detail={activeThread?.detail ?? null}
+        nodes={nodes}
+        projects={projects}
+        capabilityGroups={capabilityGroups}
+        onArchived={(archivedId) => {
+          const nextBot = bots.find((b) => b.id !== archivedId);
+          if (nextBot) {
+            selectBot(nextBot.id);
+          } else {
+            startDraft(
+              projects[0] ? { node: projects[0].node, workspaceId: projects[0].workspaceId } : null,
+            );
+          }
+        }}
+      />
+
+      <ProjectDialog
+        open={projectDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) closeProjectDialog();
+        }}
+        nodes={nodes}
+        existingProjects={projects}
+        editing={editingProject}
+        onSaved={(saved) => {
+          void refreshProjects();
+          if (mode === 'draft') {
+            setDraftProject({ node: saved.node, workspaceId: saved.workspaceId });
+          }
+        }}
+        onRemoved={(removed) => {
+          void refreshProjects();
+          if (
+            draftProject?.node === removed.node &&
+            draftProject?.workspaceId === removed.workspaceId
+          ) {
+            setDraftProject(null);
+          }
+        }}
+      />
+    </div>
   );
 }

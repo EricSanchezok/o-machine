@@ -7,6 +7,7 @@
 //! reactive [`HomieEvent`] broadcast streams.
 
 mod avatar;
+mod blob;
 pub mod bot;
 pub mod chat;
 pub mod extension;
@@ -34,7 +35,10 @@ use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
-pub use bot::{format_tool_args_json, format_tool_output, summarize_tool_args};
+pub use bot::{
+    LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json, format_tool_output,
+    parse_profile_json, project_bot_timeline, strip_bot_attribution, summarize_tool_args,
+};
 pub use chat::{
     ChatState, detect_attachment_mime, extract_bubble_preview, generate_idempotency_key,
     resolve_presigned_url,
@@ -45,7 +49,7 @@ pub use workspace::{
     resolve_workspace_binary,
 };
 
-use bot::BotState;
+use bot::{ActiveBotStream, BotState};
 use extension::ExtensionState;
 use session::{ActiveSession, prepare_session, start_session_tasks};
 use workspace::WorkspaceSupervisor;
@@ -145,6 +149,7 @@ pub(crate) struct SharedRuntime {
     pub(crate) store: HomieStore,
     pub(crate) state: RwLock<RuntimeState>,
     pub(crate) session: RwLock<Option<ActiveSession>>,
+    pub(crate) active_bot_stream: std::sync::Mutex<Option<ActiveBotStream>>,
     pub(crate) workspace: tokio::sync::Mutex<WorkspaceSupervisor>,
     pub(crate) events_tx: broadcast::Sender<HomieEvent>,
     pub(crate) workspace_bin_override: Option<PathBuf>,
@@ -183,6 +188,23 @@ impl SharedRuntime {
 
     pub(crate) fn is_current_session(&self, generation: u64) -> bool {
         self.session_gen.load(Ordering::Acquire) == generation
+    }
+
+    pub(crate) fn replace_active_bot_stream(&self, next: Option<ActiveBotStream>) {
+        let prev = {
+            let mut guard = self
+                .active_bot_stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(old) = prev {
+            old.cancel();
+        }
+    }
+
+    pub(crate) fn stop_active_bot_stream(&self) {
+        self.replace_active_bot_stream(None);
     }
 
     pub(crate) fn reload_machine_summaries_and_emit(&self) {
@@ -262,6 +284,7 @@ impl HomieRuntime {
                 bubble_suppressed: false,
             }),
             session: RwLock::new(None),
+            active_bot_stream: std::sync::Mutex::new(None),
             workspace: tokio::sync::Mutex::new(WorkspaceSupervisor::default()),
             events_tx,
             workspace_bin_override,
@@ -302,6 +325,7 @@ impl HomieRuntime {
     /// `oms-ext-workspace` sidecar process.
     pub async fn shutdown(&self) {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.stop_active_bot_stream();
         let old = self
             .shared
             .session
@@ -381,6 +405,7 @@ impl HomieRuntime {
 
     pub(crate) async fn stop_active_session_and_workspace(&self) {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.stop_active_bot_stream();
         let old = self
             .shared
             .session
@@ -416,6 +441,7 @@ impl HomieRuntime {
         };
         self.shared.emit(HomieEvent::ChatChanged(chat_snap));
         self.shared.emit(HomieEvent::BotChanged(bots_snap));
+        self.shared.emit(HomieEvent::BotThreadChanged(None));
         self.shared.emit(HomieEvent::ExtensionChanged(ext_snap));
 
         if let Err(err) = self.launch_session(loaded, 0) {

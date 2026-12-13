@@ -4,6 +4,7 @@ import { useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { CommandKeyIcon, SidebarToggleIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives';
+import { BotTopBarControls, BotTopBarTitle } from '@/features/bots/components/BotTopBarActions';
 import { resolveExtensionSlotMeta } from '@/features/extensions/views/registry';
 import { MachineSwitcher } from '@/features/machines/MachineSwitcher';
 import {
@@ -74,20 +75,27 @@ export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarPr
             </span>
           </>
         ) : null}
-        <h1 className="truncate text-sm font-semibold text-primary">{title}</h1>
+        {activeTab === 'bots' ? (
+          <BotTopBarTitle />
+        ) : (
+          <h1 className="truncate text-sm font-semibold text-primary">{title}</h1>
+        )}
       </div>
 
       {/* Calm open drag grip */}
       <div className="h-full flex-1" />
 
-      <button
-        type="button"
-        onClick={() => setCommandOpen(true)}
-        className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-pill bg-wash px-2.5 text-2xs font-medium text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
-      >
-        <CommandKeyIcon className="h-3 w-3" />
-        <span>K</span>
-      </button>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {activeTab === 'bots' ? <BotTopBarControls /> : null}
+        <button
+          type="button"
+          onClick={() => setCommandOpen(true)}
+          className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-pill bg-wash px-2.5 text-2xs font-medium text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
+        >
+          <CommandKeyIcon className="h-3 w-3" />
+          <span>K</span>
+        </button>
+      </div>
     </motion.header>
   );
 }

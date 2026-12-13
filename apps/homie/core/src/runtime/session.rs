@@ -550,9 +550,9 @@ fn handle_live_signal(
             status,
             status_note,
         } => {
-            let (bots_snap, avatar_snap) = {
+            let (bots_snap, thread_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
-                let prev = guard.bots.apply_status_changed(
+                let (prev, open_snap) = guard.bots.apply_status_changed(
                     bot_id.as_str(),
                     &name,
                     status,
@@ -563,18 +563,24 @@ fn handle_live_signal(
                 } else if status == BotStatus::Failed {
                     shared.record_cue(&mut guard, AvatarCueKind::Error);
                 }
-                (guard.bots.snapshot(), guard.avatar_intent())
+                (guard.bots.snapshot(), open_snap, guard.avatar_intent())
             };
             shared.emit(HomieEvent::BotChanged(bots_snap));
+            if let Some(thread) = thread_snap {
+                shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(thread))));
+            }
             shared.emit(HomieEvent::AvatarChanged(avatar_snap));
         }
         Signal::BotUpdated { bot } => {
-            let (bots_snap, avatar_snap) = {
+            let (bots_snap, thread_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
-                guard.bots.apply_updated(&bot);
-                (guard.bots.snapshot(), guard.avatar_intent())
+                let open_snap = guard.bots.apply_updated(&bot);
+                (guard.bots.snapshot(), open_snap, guard.avatar_intent())
             };
             shared.emit(HomieEvent::BotChanged(bots_snap));
+            if let Some(thread) = thread_snap {
+                shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(thread))));
+            }
             shared.emit(HomieEvent::AvatarChanged(avatar_snap));
         }
         Signal::TurnFinished { actor, .. } => {

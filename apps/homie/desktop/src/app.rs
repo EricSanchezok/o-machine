@@ -451,6 +451,7 @@ fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
         HomieEvent::MachineChanged(payload) => app.emit(channel, payload),
         HomieEvent::ChatChanged(payload) => app.emit(channel, payload),
         HomieEvent::BotChanged(payload) => app.emit(channel, payload),
+        HomieEvent::BotThreadChanged(payload) => app.emit(channel, payload.as_deref()),
         HomieEvent::ExtensionChanged(payload) => app.emit(channel, payload),
         HomieEvent::ExtensionSignal(payload) => app.emit(channel, payload),
         HomieEvent::WorkspaceChanged(payload) => app.emit(channel, payload),

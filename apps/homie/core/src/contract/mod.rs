@@ -31,8 +31,10 @@ pub use avatar::{
     PetDockState,
 };
 pub use bot::{
-    BotExecutionTrace, BotRunState, BotSummary, BotTalkInput, BotToolCall, BotToolStatus,
-    BotWorkspaceBinding, BotsSnapshot,
+    BotCapabilityGroupItem, BotDetail, BotExecutionTrace, BotHistoryInput, BotPatchInput,
+    BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSenderKind, BotSpawnInput,
+    BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus,
+    BotUsageSummary, BotsSnapshot,
 };
 pub use chat::{
     ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart,
@@ -46,27 +48,29 @@ pub use extension::{
 };
 pub use ipc::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, CMD_AVATAR_DISMISS_BUBBLE, CMD_AVATAR_INTERACT,
-    CMD_AVATAR_SNAPSHOT, CMD_BOT_CLOSE, CMD_BOT_SNAPSHOT, CMD_BOT_STOP, CMD_BOT_TALK,
-    CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY, CMD_CHAT_SEARCH, CMD_CHAT_SEND, CMD_CHAT_SNAPSHOT,
-    CMD_EXTENSION_CONFIG_GET, CMD_EXTENSION_CONFIG_PATCH, CMD_EXTENSION_CONFIG_TEST,
-    CMD_EXTENSION_CONTROL_CALL, CMD_EXTENSION_GET, CMD_EXTENSION_OAUTH_CANCEL_LOOPBACK,
-    CMD_EXTENSION_OAUTH_START_LOOPBACK, CMD_EXTENSION_OAUTH_WAIT_LOOPBACK, CMD_EXTENSION_REFRESH,
-    CMD_EXTENSION_RELOAD, CMD_EXTENSION_REMOVE, CMD_EXTENSION_SNAPSHOT, CMD_EXTENSION_TOGGLE,
-    CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT, CMD_MACHINE_REMOVE,
-    CMD_MACHINE_RENAME, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_ORACLE_CATALOG,
-    CMD_ORACLE_DELETE_PROVIDER, CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS,
-    CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER, CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER,
-    CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT, CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT,
-    CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL,
-    CMD_WINDOW_HIDE_PET_SATELLITE, CMD_WINDOW_OPEN_EXTERNAL_URL, CMD_WINDOW_OPEN_PANEL,
-    CMD_WINDOW_OPEN_PET_COMPOSER, CMD_WINDOW_PANEL_STATE, CMD_WINDOW_PET_OVERLAY_STATE,
-    CMD_WINDOW_PICK_PET_FILES, CMD_WINDOW_SET_PET_BUBBLE_FOLDED, CMD_WINDOW_SET_PET_TRAY,
-    CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL,
-    CMD_WINDOW_TOGGLE_PET_DOCK, CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE,
-    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_CHAT_CHANGED,
-    EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED,
-    EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
-    EVENT_WINDOW_PET_OVERLAY, EVENT_WORKSPACE_CHANGED,
+    CMD_AVATAR_SNAPSHOT, CMD_BOT_CAPABILITY_GROUPS, CMD_BOT_CLOSE, CMD_BOT_LOAD_HISTORY,
+    CMD_BOT_OPEN, CMD_BOT_PATCH, CMD_BOT_QUERY, CMD_BOT_SNAPSHOT, CMD_BOT_SPAWN, CMD_BOT_STOP,
+    CMD_BOT_SUMMARIZE_PROFILE, CMD_BOT_TALK, CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY,
+    CMD_CHAT_SEARCH, CMD_CHAT_SEND, CMD_CHAT_SNAPSHOT, CMD_EXTENSION_CONFIG_GET,
+    CMD_EXTENSION_CONFIG_PATCH, CMD_EXTENSION_CONFIG_TEST, CMD_EXTENSION_CONTROL_CALL,
+    CMD_EXTENSION_GET, CMD_EXTENSION_OAUTH_CANCEL_LOOPBACK, CMD_EXTENSION_OAUTH_START_LOOPBACK,
+    CMD_EXTENSION_OAUTH_WAIT_LOOPBACK, CMD_EXTENSION_REFRESH, CMD_EXTENSION_RELOAD,
+    CMD_EXTENSION_REMOVE, CMD_EXTENSION_SNAPSHOT, CMD_EXTENSION_TOGGLE, CMD_MACHINE_CONNECT_DIRECT,
+    CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT, CMD_MACHINE_REMOVE, CMD_MACHINE_RENAME,
+    CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_ORACLE_CATALOG, CMD_ORACLE_DELETE_PROVIDER,
+    CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS, CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER,
+    CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER, CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT,
+    CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT, CMD_TELEMETRY_OVERVIEW,
+    CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_HIDE_PET_SATELLITE,
+    CMD_WINDOW_OPEN_EXTERNAL_URL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_OPEN_PET_COMPOSER,
+    CMD_WINDOW_PANEL_STATE, CMD_WINDOW_PET_OVERLAY_STATE, CMD_WINDOW_PICK_PET_FILES,
+    CMD_WINDOW_SET_PET_BUBBLE_FOLDED, CMD_WINDOW_SET_PET_TRAY, CMD_WINDOW_SHOW_PET_MENU,
+    CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET_DOCK,
+    CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED,
+    EVENT_BOT_CHANGED, EVENT_BOT_THREAD_CHANGED, EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED,
+    EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED, EVENT_SETTINGS_CHANGED,
+    EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG, EVENT_WINDOW_PET_OVERLAY,
+    EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
@@ -108,6 +112,8 @@ pub enum HomieEvent {
     ChatChanged(ChatSnapshot),
     /// Specialist Bot roster or status changed.
     BotChanged(BotsSnapshot),
+    /// Currently opened specialist Bot thread history, live stream, or detail changed.
+    BotThreadChanged(Option<Box<BotThreadSnapshot>>),
     /// Remote extension catalog, control services, or signal catalog changed.
     ExtensionChanged(ExtensionsSnapshot),
     /// Live custom signal received from an extension (e.g. `memory.*`, `scheduler.*`, `todo.*`).
@@ -130,6 +136,7 @@ impl HomieEvent {
             Self::MachineChanged(_) => EVENT_MACHINE_CHANGED,
             Self::ChatChanged(_) => EVENT_CHAT_CHANGED,
             Self::BotChanged(_) => EVENT_BOT_CHANGED,
+            Self::BotThreadChanged(_) => EVENT_BOT_THREAD_CHANGED,
             Self::ExtensionChanged(_) => EVENT_EXTENSION_CHANGED,
             Self::ExtensionSignal(_) => EVENT_EXTENSION_SIGNAL,
             Self::WorkspaceChanged(_) => EVENT_WORKSPACE_CHANGED,
@@ -216,14 +223,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<ChatSearchResult>(&mut out, cfg);
 
     // Domain 3: bot
-    push_decl::<BotRunState>(&mut out, cfg);
-    push_decl::<BotToolStatus>(&mut out, cfg);
-    push_decl::<BotToolCall>(&mut out, cfg);
-    push_decl::<BotExecutionTrace>(&mut out, cfg);
-    push_decl::<BotWorkspaceBinding>(&mut out, cfg);
-    push_decl::<BotSummary>(&mut out, cfg);
-    push_decl::<BotsSnapshot>(&mut out, cfg);
-    push_decl::<BotTalkInput>(&mut out, cfg);
+    push_bot_contracts(&mut out, cfg);
 
     // Domain 4: extension
     push_decl::<ExtensionHealth>(&mut out, cfg);
@@ -286,26 +286,52 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<TelemetryOverview>(&mut out, cfg);
 
     // Domain 10: oracle
-    push_decl::<OracleWireProtocol>(&mut out, cfg);
-    push_decl::<OracleOrigin>(&mut out, cfg);
-    push_decl::<OracleReasoningEffort>(&mut out, cfg);
-    push_decl::<OracleModelDefaults>(&mut out, cfg);
-    push_decl::<OracleAvailableModel>(&mut out, cfg);
-    push_decl::<OracleProviderItem>(&mut out, cfg);
-    push_decl::<OracleRouteTarget>(&mut out, cfg);
-    push_decl::<OracleRouteItem>(&mut out, cfg);
-    push_decl::<OracleSnapshot>(&mut out, cfg);
-    push_decl::<OracleModelOverridePatch>(&mut out, cfg);
-    push_decl::<OracleEffortOverridePatch>(&mut out, cfg);
-    push_decl::<OracleDefaultsPatchInput>(&mut out, cfg);
-    push_decl::<OracleProviderPutInput>(&mut out, cfg);
-    push_decl::<OracleRoutePutInput>(&mut out, cfg);
-    push_decl::<OracleCatalogQueryInput>(&mut out, cfg);
-    push_decl::<OracleCatalogProvider>(&mut out, cfg);
-    push_decl::<OracleCatalogModel>(&mut out, cfg);
-    push_decl::<OracleCatalogSnapshot>(&mut out, cfg);
-    push_decl::<OracleProbeInput>(&mut out, cfg);
-    push_decl::<OracleProbeReport>(&mut out, cfg);
+    push_oracle_contracts(&mut out, cfg);
 
     out
+}
+
+fn push_bot_contracts(out: &mut String, cfg: &Config) {
+    push_decl::<BotRunState>(out, cfg);
+    push_decl::<BotToolStatus>(out, cfg);
+    push_decl::<BotToolCall>(out, cfg);
+    push_decl::<BotExecutionTrace>(out, cfg);
+    push_decl::<BotProjectRef>(out, cfg);
+    push_decl::<BotSenderKind>(out, cfg);
+    push_decl::<BotUsageSummary>(out, cfg);
+    push_decl::<BotSummary>(out, cfg);
+    push_decl::<BotDetail>(out, cfg);
+    push_decl::<BotThreadMessage>(out, cfg);
+    push_decl::<BotThreadSnapshot>(out, cfg);
+    push_decl::<BotsSnapshot>(out, cfg);
+    push_decl::<BotCapabilityGroupItem>(out, cfg);
+    push_decl::<BotQueryInput>(out, cfg);
+    push_decl::<BotQueryPage>(out, cfg);
+    push_decl::<BotHistoryInput>(out, cfg);
+    push_decl::<BotSpawnInput>(out, cfg);
+    push_decl::<BotTalkInput>(out, cfg);
+    push_decl::<BotPatchInput>(out, cfg);
+}
+
+fn push_oracle_contracts(out: &mut String, cfg: &Config) {
+    push_decl::<OracleWireProtocol>(out, cfg);
+    push_decl::<OracleOrigin>(out, cfg);
+    push_decl::<OracleReasoningEffort>(out, cfg);
+    push_decl::<OracleModelDefaults>(out, cfg);
+    push_decl::<OracleAvailableModel>(out, cfg);
+    push_decl::<OracleProviderItem>(out, cfg);
+    push_decl::<OracleRouteTarget>(out, cfg);
+    push_decl::<OracleRouteItem>(out, cfg);
+    push_decl::<OracleSnapshot>(out, cfg);
+    push_decl::<OracleModelOverridePatch>(out, cfg);
+    push_decl::<OracleEffortOverridePatch>(out, cfg);
+    push_decl::<OracleDefaultsPatchInput>(out, cfg);
+    push_decl::<OracleProviderPutInput>(out, cfg);
+    push_decl::<OracleRoutePutInput>(out, cfg);
+    push_decl::<OracleCatalogQueryInput>(out, cfg);
+    push_decl::<OracleCatalogProvider>(out, cfg);
+    push_decl::<OracleCatalogModel>(out, cfg);
+    push_decl::<OracleCatalogSnapshot>(out, cfg);
+    push_decl::<OracleProbeInput>(out, cfg);
+    push_decl::<OracleProbeReport>(out, cfg);
 }

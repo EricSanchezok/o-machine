@@ -42,9 +42,16 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         chat::homie_chat_search,
         // Domain 3: bot
         bot::homie_bot_snapshot,
+        bot::homie_bot_query,
+        bot::homie_bot_open,
+        bot::homie_bot_load_history,
+        bot::homie_bot_spawn,
         bot::homie_bot_talk,
+        bot::homie_bot_patch,
+        bot::homie_bot_summarize_profile,
         bot::homie_bot_stop,
         bot::homie_bot_close,
+        bot::homie_bot_capability_groups,
         // Domain 4: extension
         extension::homie_extension_snapshot,
         extension::homie_extension_refresh,

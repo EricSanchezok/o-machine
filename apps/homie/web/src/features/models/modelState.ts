@@ -263,6 +263,28 @@ function resolveSlotReference(
 }
 
 /**
+ * Resolves a single specialist Bot's optional `model` override against the server's `OracleSnapshot`
+ * (`bot.model ?? defaults.botModel ?? defaults.defaultModel`), returning exact status dot tone,
+ * tooltip, and reasoning support identical to `ModelsView`.
+ */
+export function resolveBotModelState(
+  explicitModel: string | null,
+  snapshot: OracleSnapshot,
+): ResolvedSlotState {
+  const providersById = new Map(snapshot.providers.map((p) => [p.id, p]));
+  const routesByAlias = new Map(snapshot.routes.map((r) => [r.alias, r]));
+  const fallback = snapshot.defaults.botModel?.trim() || snapshot.defaults.defaultModel;
+  return resolveSlotReference(
+    explicitModel,
+    fallback,
+    '同分身默认',
+    providersById,
+    routesByAlias,
+    snapshot.models,
+  );
+}
+
+/**
  * Computes reverse-reference usage and semantic dot states across all 4 kernel slots
  * (`default`, `bot`, `utility`, `arbiter`), configured providers, and failover routes.
  */

@@ -7,7 +7,11 @@ use std::collections::BTreeSet;
 use gateway::{
     BotSpawnRequest, ControlActionSpec, ControlServiceSpec, CreateTokenRequest, SignalSpec,
 };
-use o_machine_homie_core::contract::{BotTalkInput, ExtensionControlCallInput, HomieEvent};
+use o_machine_homie_core::contract::{
+    BotPatchInput, BotProjectRef, BotQueryInput, BotRunState, BotSpawnInput, BotTalkInput,
+    ExtensionControlCallInput, HomieEvent, OracleEffortOverridePatch, OracleModelOverridePatch,
+    OracleReasoningEffort,
+};
 use proto::ExtensionId;
 use proto::contract::{ContractVersion, InterfaceContract, SignalContract};
 use proto::event::Source;
@@ -47,6 +51,7 @@ async fn bot_roster_receives_live_signals_and_supports_talk_stop_close() -> Test
         .talk_bot(&BotTalkInput {
             bot_id: spawned.id.as_str().to_owned(),
             text: "summarize latest notes".to_owned(),
+            attachment_paths: vec![],
             urgent: false,
         })
         .await?;
@@ -66,6 +71,137 @@ async fn bot_roster_receives_live_signals_and_supports_talk_stop_close() -> Test
     assert_eq!(server_record.status, BotStatus::Closed);
 
     runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_read_only()
+-> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("bot-workbench-mac").await?;
+    let admin = rig.admin_client()?;
+
+    // Prepare a real UTF-8 named attachment file to verify shared blob upload on Bot spawn.
+    let note_path = dir.path().join("中文日志.txt");
+    std::fs::write(&note_path, b"error: timeout on line 42")?;
+
+    // Script two Oracle steps:
+    // 1) Bot's own initial reply turn (streaming reasoning + text)
+    // 2) Background Utility auto-title JSON call (order may interleave; push both valid turns,
+    //    using a clean JSON-safe test via explicit re-summarize after spawn settles).
+    rig.oracle.push(ScriptedStep::streaming(
+        vec!["checking log file"],
+        vec!["已定位超时日志"],
+        text_turn("已定位超时日志"),
+    ));
+
+    let project = BotProjectRef {
+        node: "ws-homie-test".to_owned(),
+        workspace_id: "o-machine".to_owned(),
+    };
+    let initial = runtime
+        .spawn_bot(&BotSpawnInput {
+            name: Some("初始标题".to_owned()),
+            role: None,
+            instructions: None,
+            project: Some(project.clone()),
+            capability_groups: None,
+            model: None,
+            reasoning_effort: None,
+            text: "帮我看下中文日志里的报错".to_owned(),
+            attachment_paths: vec![note_path.display().to_string()],
+            auto_title: false,
+        })
+        .await?;
+    let bot_id = initial.detail.id.clone();
+    assert_eq!(initial.detail.name, "初始标题");
+    assert_eq!(initial.detail.project.as_ref(), Some(&project));
+
+    wait_for_bot_reply(&mut rx, &bot_id, "已定位超时日志").await?;
+
+    rig.oracle.push(ScriptedStep::turn(text_turn(
+        r#"{"name": "排查中文日志报错", "role": "分析日志超时问题并定位根因"}"#,
+    )));
+    let summarized = runtime.summarize_bot_profile(&bot_id).await?;
+    assert_eq!(summarized.detail.name, "排查中文日志报错");
+    assert_eq!(summarized.detail.role, "分析日志超时问题并定位根因");
+
+    let patched = runtime
+        .patch_bot(&BotPatchInput {
+            bot_id: bot_id.clone(),
+            instructions: Some("每次修改后必须运行测试".to_owned()),
+            clear_project: true,
+            clear_capability_restriction: true,
+            model: OracleModelOverridePatch::Set("test-vendor/foreground".to_owned()),
+            reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Low),
+            ..BotPatchInput::default()
+        })
+        .await?;
+    assert_eq!(
+        patched.detail.instructions.as_deref(),
+        Some("每次修改后必须运行测试")
+    );
+    assert!(patched.detail.project.is_none());
+    assert_eq!(
+        patched.detail.model.as_deref(),
+        Some("test-vendor/foreground")
+    );
+    assert_eq!(
+        patched.detail.reasoning_effort,
+        Some(OracleReasoningEffort::Low)
+    );
+
+    let _ = runtime.close_bot(&bot_id).await?;
+    let archived_page = runtime
+        .query_bots(&BotQueryInput {
+            archived: true,
+            keyword: Some("排查中文日志".to_owned()),
+            limit: Some(20),
+        })
+        .await?;
+    assert!(archived_page.items.iter().any(|b| b.id == bot_id));
+
+    let reopened = runtime
+        .open_bot(Some(&bot_id))
+        .await?
+        .ok_or("expected archived bot thread")?;
+    assert_eq!(reopened.detail.status, BotRunState::Closed);
+    assert!(reopened.messages.len() >= 2);
+    assert!(runtime.open_bot(None).await?.is_none());
+    assert!(runtime.bot_thread_snapshot().is_none());
+
+    let server_rec = admin
+        .bots()
+        .get(&proto::BotId::new(&bot_id)?)
+        .await?
+        .ok_or("expected server bot record")?;
+    assert_eq!(server_rec.name, "排查中文日志报错");
+    assert_eq!(server_rec.status, BotStatus::Closed);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+async fn wait_for_bot_reply(
+    rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+    bot_id: &str,
+    expected_substr: &str,
+) -> TestResult {
+    wait_for_event(rx, "BotThreadChanged with assistant reply", |ev| {
+        matches!(
+            ev,
+            HomieEvent::BotThreadChanged(Some(snap))
+                if snap.detail.id == bot_id
+                    && snap.messages.iter().any(|m| {
+                        m.parts.iter().any(|p| matches!(
+                            p,
+                            o_machine_homie_core::contract::ChatPart::Text { text }
+                                if text.contains(expected_substr)
+                        ))
+                    })
+        )
+    })
+    .await?;
     Ok(())
 }
 

@@ -38,16 +38,30 @@ pub const CMD_CHAT_LOAD_HISTORY: &str = "homie_chat_load_history";
 pub const CMD_CHAT_SEARCH: &str = "homie_chat_search";
 
 // ---------------------------------------------------------------------------
-// Domain 3: bot (specialist Bot roster, talk, stop, close)
+// Domain 3: bot (specialist Bot roster, threads, spawn, talk, patch, stop, close)
 // ---------------------------------------------------------------------------
 /// Fetch the current [`super::BotsSnapshot`].
 pub const CMD_BOT_SNAPSHOT: &str = "homie_bot_snapshot";
-/// Deliver an asynchronous message to a specialist Bot (`bot.talk`).
+/// Query active or archived specialist Bots with optional keyword filtering (`bot.query`).
+pub const CMD_BOT_QUERY: &str = "homie_bot_query";
+/// Open a specialist Bot thread (`Some(bot_id)`) with live signal streaming, or detach (`None`).
+pub const CMD_BOT_OPEN: &str = "homie_bot_open";
+/// Paginate older persisted `Timeline::Bot(id)` history strictly before a cursor event ID.
+pub const CMD_BOT_LOAD_HISTORY: &str = "homie_bot_load_history";
+/// Spawn a specialist Bot with optional project binding, attachments, and background Utility auto-title.
+pub const CMD_BOT_SPAWN: &str = "homie_bot_spawn";
+/// Deliver an asynchronous multimodal message to a specialist Bot (`bot.talk`).
 pub const CMD_BOT_TALK: &str = "homie_bot_talk";
+/// Hot-patch a specialist Bot's profile, project binding, capability mounts, or model override (`bot.patch`).
+pub const CMD_BOT_PATCH: &str = "homie_bot_patch";
+/// Explicitly re-summarize a specialist Bot's `name` and `role` from recent conversation via `ModelSlot::Utility`.
+pub const CMD_BOT_SUMMARIZE_PROFILE: &str = "homie_bot_summarize_profile";
 /// Stop an actively running specialist Bot (`bot.stop`).
 pub const CMD_BOT_STOP: &str = "homie_bot_stop";
 /// Permanently close/archive a specialist Bot (`bot.close`).
 pub const CMD_BOT_CLOSE: &str = "homie_bot_close";
+/// List online Bot-delegatable capability groups from `capability.list`.
+pub const CMD_BOT_CAPABILITY_GROUPS: &str = "homie_bot_capability_groups";
 
 // ---------------------------------------------------------------------------
 // Domain 4: extension (universal discovery, declarative config, RPC & signals)
@@ -185,6 +199,8 @@ pub const EVENT_MACHINE_CHANGED: &str = "homie://machine/changed";
 pub const EVENT_CHAT_CHANGED: &str = "homie://chat/changed";
 /// Pushed whenever [`super::BotsSnapshot`] changes.
 pub const EVENT_BOT_CHANGED: &str = "homie://bot/changed";
+/// Pushed whenever the currently opened [`super::BotThreadSnapshot`] changes (history, stream, or detail).
+pub const EVENT_BOT_THREAD_CHANGED: &str = "homie://bot/thread_changed";
 /// Pushed whenever [`super::ExtensionsSnapshot`] changes.
 pub const EVENT_EXTENSION_CHANGED: &str = "homie://extension/changed";
 /// Pushed live whenever any extension emits a `Signal::Custom` on `WS /v1/signal`.
@@ -219,9 +235,16 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("CHAT_LOAD_HISTORY", CMD_CHAT_LOAD_HISTORY),
     ("CHAT_SEARCH", CMD_CHAT_SEARCH),
     ("BOT_SNAPSHOT", CMD_BOT_SNAPSHOT),
+    ("BOT_QUERY", CMD_BOT_QUERY),
+    ("BOT_OPEN", CMD_BOT_OPEN),
+    ("BOT_LOAD_HISTORY", CMD_BOT_LOAD_HISTORY),
+    ("BOT_SPAWN", CMD_BOT_SPAWN),
     ("BOT_TALK", CMD_BOT_TALK),
+    ("BOT_PATCH", CMD_BOT_PATCH),
+    ("BOT_SUMMARIZE_PROFILE", CMD_BOT_SUMMARIZE_PROFILE),
     ("BOT_STOP", CMD_BOT_STOP),
     ("BOT_CLOSE", CMD_BOT_CLOSE),
+    ("BOT_CAPABILITY_GROUPS", CMD_BOT_CAPABILITY_GROUPS),
     ("EXTENSION_SNAPSHOT", CMD_EXTENSION_SNAPSHOT),
     ("EXTENSION_REFRESH", CMD_EXTENSION_REFRESH),
     ("EXTENSION_GET", CMD_EXTENSION_GET),
@@ -295,6 +318,7 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("MACHINE_CHANGED", EVENT_MACHINE_CHANGED),
     ("CHAT_CHANGED", EVENT_CHAT_CHANGED),
     ("BOT_CHANGED", EVENT_BOT_CHANGED),
+    ("BOT_THREAD_CHANGED", EVENT_BOT_THREAD_CHANGED),
     ("EXTENSION_CHANGED", EVENT_EXTENSION_CHANGED),
     ("EXTENSION_SIGNAL", EVENT_EXTENSION_SIGNAL),
     ("WORKSPACE_CHANGED", EVENT_WORKSPACE_CHANGED),

@@ -7,6 +7,7 @@ import {
   DEFAULT_CHAT,
   DEFAULT_EXTENSIONS,
   DEFAULT_MACHINE,
+  DEFAULT_ORACLE,
   DEFAULT_PET_OVERLAY,
   DEFAULT_SETTINGS,
   DEFAULT_WORKSPACE,
@@ -14,8 +15,12 @@ import {
 import type {
   AvatarIntent,
   AvatarInteraction,
+  BotHistoryInput,
+  BotPatchInput,
+  BotSpawnInput,
   BotsSnapshot,
   BotTalkInput,
+  BotThreadSnapshot,
   ChatHistoryInput,
   ChatSnapshot,
   DirectConnectInput,
@@ -24,6 +29,7 @@ import type {
   ExtensionToggleInput,
   LocalWorkspaceState,
   MachineSnapshot,
+  OracleSnapshot,
   PairMachineInput,
   PanelWindowState,
   PetOverlayState,
@@ -52,17 +58,21 @@ interface HomieStoreState {
   panelOpen: boolean;
   petOverlay: PetOverlayState;
   activeTab: PanelTabId;
+  previousTab: PanelTabId;
   commandOpen: boolean;
   hasUnreadSignal: boolean;
   machine: MachineSnapshot;
   avatar: AvatarIntent;
   chat: ChatSnapshot;
   bots: BotsSnapshot;
+  botThread: BotThreadSnapshot | null;
+  oracle: OracleSnapshot;
   extensions: ExtensionsSnapshot;
   workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
 
   setActiveTab: (tab: PanelTabId) => void;
+  exitBotsWorkspace: () => void;
   setCommandOpen: (open: boolean) => void;
   hydrate: () => Promise<void>;
   subscribe: (options?: { notifications?: boolean }) => Promise<() => void>;
@@ -78,9 +88,16 @@ interface HomieStoreState {
   cancelTurn: (turnId?: number | null) => Promise<void>;
   loadHistory: (input: ChatHistoryInput) => Promise<ChatSnapshot>;
 
+  openBot: (botId: string | null) => Promise<BotThreadSnapshot | null>;
+  loadBotHistory: (input: BotHistoryInput) => Promise<BotThreadSnapshot>;
+  spawnBot: (input: BotSpawnInput) => Promise<BotThreadSnapshot>;
   talkBot: (input: BotTalkInput) => Promise<BotsSnapshot>;
+  patchBot: (input: BotPatchInput) => Promise<BotThreadSnapshot>;
+  summarizeBotProfile: (botId: string) => Promise<BotThreadSnapshot>;
   stopBot: (botId: string) => Promise<BotsSnapshot>;
   closeBot: (botId: string) => Promise<BotsSnapshot>;
+
+  refreshOracle: () => Promise<OracleSnapshot>;
 
   refreshExtensions: () => Promise<ExtensionsSnapshot>;
   toggleExtension: (input: ExtensionToggleInput) => Promise<ExtensionsSnapshot>;
@@ -136,8 +153,13 @@ function applyMachineUpdate(
 ): Partial<HomieStoreState> {
   const switchedHost =
     prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
-  if (switchedHost && prev.activeTab.startsWith('ext:')) {
-    return { machine, activeTab: 'chat' };
+  if (switchedHost) {
+    return {
+      machine,
+      botThread: null,
+      oracle: DEFAULT_ORACLE,
+      activeTab: prev.activeTab.startsWith('ext:') ? 'chat' : prev.activeTab,
+    };
   }
   return { machine };
 }
@@ -226,12 +248,15 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   panelOpen: false,
   petOverlay: DEFAULT_PET_OVERLAY,
   activeTab: 'chat',
+  previousTab: 'chat',
   commandOpen: false,
   hasUnreadSignal: false,
   machine: DEFAULT_MACHINE,
   avatar: DEFAULT_AVATAR,
   chat: DEFAULT_CHAT,
   bots: DEFAULT_BOTS,
+  botThread: null,
+  oracle: DEFAULT_ORACLE,
   extensions: DEFAULT_EXTENSIONS,
   workspace: DEFAULT_WORKSPACE,
   settings: DEFAULT_SETTINGS,
@@ -239,8 +264,15 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   setActiveTab: (activeTab) =>
     set((prev) => ({
       activeTab,
+      previousTab:
+        activeTab === 'bots' && prev.activeTab !== 'bots' ? prev.activeTab : prev.previousTab,
       hasUnreadSignal:
         activeTab === 'extensions' || activeTab.startsWith('ext:') ? false : prev.hasUnreadSignal,
+    })),
+
+  exitBotsWorkspace: () =>
+    set((prev) => ({
+      activeTab: prev.previousTab === 'bots' ? 'chat' : prev.previousTab,
     })),
 
   setCommandOpen: (commandOpen) => set({ commandOpen }),
@@ -307,6 +339,15 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
           );
         }
         set({ bots });
+      }),
+      homieBridge.onEvent<BotThreadSnapshot | null>(
+        HOMIE_EVENTS.BOT_THREAD_CHANGED,
+        (botThread) => {
+          set({ botThread });
+        },
+      ),
+      homieBridge.onEvent<OracleSnapshot>(HOMIE_EVENTS.ORACLE_CHANGED, (oracle) => {
+        set({ oracle });
       }),
       homieBridge.onEvent<ExtensionsSnapshot>(HOMIE_EVENTS.EXTENSION_CHANGED, (extensions) => {
         set({ extensions });
@@ -395,10 +436,40 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return chat;
   },
 
+  openBot: async (botId) => {
+    const botThread = await homieBridge.openBot(botId);
+    set({ botThread });
+    return botThread;
+  },
+
+  loadBotHistory: async (input) => {
+    const botThread = await homieBridge.loadBotHistory(input);
+    set({ botThread });
+    return botThread;
+  },
+
+  spawnBot: async (input) => {
+    const botThread = await homieBridge.spawnBot(input);
+    set({ botThread });
+    return botThread;
+  },
+
   talkBot: async (input) => {
     const bots = await homieBridge.talkBot(input);
     set({ bots });
     return bots;
+  },
+
+  patchBot: async (input) => {
+    const botThread = await homieBridge.patchBot(input);
+    set({ botThread });
+    return botThread;
+  },
+
+  summarizeBotProfile: async (botId) => {
+    const botThread = await homieBridge.summarizeBotProfile(botId);
+    set({ botThread });
+    return botThread;
   },
 
   stopBot: async (botId) => {
@@ -411,6 +482,12 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     const bots = await homieBridge.closeBot(botId);
     set({ bots });
     return bots;
+  },
+
+  refreshOracle: async () => {
+    const oracle = await homieBridge.getOracleSnapshot();
+    set({ oracle });
+    return oracle;
   },
 
   refreshExtensions: async () => {
