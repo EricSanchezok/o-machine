@@ -18,6 +18,7 @@ export {
   type InlineConfirmProps,
 } from '@/design/primitives/ConfirmDialog';
 export { Dialog, type DialogProps } from '@/design/primitives/Dialog';
+export { DirectoryField, type DirectoryFieldProps } from '@/design/primitives/DirectoryField';
 export {
   type FilterChipOption,
   FilterChips,

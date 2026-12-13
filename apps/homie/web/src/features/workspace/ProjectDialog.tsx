@@ -1,8 +1,16 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
-import { CloseIcon, FolderIcon, FolderOpenIcon, PlusIcon, TrashIcon } from '@/design/icons';
-import { Button, ConfirmDialog, Dialog, Input, Select, Switch } from '@/design/primitives';
+import { CloseIcon, FolderIcon, PlusIcon, TrashIcon } from '@/design/icons';
+import {
+  Button,
+  ConfirmDialog,
+  Dialog,
+  DirectoryField,
+  Input,
+  Select,
+  Switch,
+} from '@/design/primitives';
 import {
   deriveWorkspaceId,
   removeWorkspaceProject,
@@ -17,13 +25,16 @@ export interface ProjectDialogProps {
   nodes: readonly WorkspaceNodeInfo[];
   existingProjects: readonly WorkspaceProject[];
   editing: WorkspaceProject | null;
+  /** When creating a new project from `添加云端目录…`, scope choices strictly to remote nodes. */
+  remoteOnly?: boolean;
   onSaved: (saved: { node: string; workspaceId: string }) => void;
   onRemoved?: (removed: { node: string; workspaceId: string }) => void;
 }
 
 /**
- * Shared modal for creating, editing, or removing a `workspace@1.0` logical project
- * (`root` + `extra_dirs`), consumed identically by `BotSidebar` and `WorkspaceExtensionView`.
+ * Shared modal for editing an existing `workspace@1.0` logical project (`root` + `extra_dirs`)
+ * or adding a remote/cloud workspace directory. Local directories always use the native OS
+ * folder picker (`DirectoryField` / `homieBridge.pickDirectory`).
  */
 export function ProjectDialog({
   open,
@@ -31,6 +42,7 @@ export function ProjectDialog({
   nodes,
   existingProjects,
   editing,
+  remoteOnly = false,
   onSaved,
   onRemoved,
 }: ProjectDialogProps) {
@@ -44,6 +56,11 @@ export function ProjectDialog({
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
 
+  const selectableNodes = useMemo(
+    () => (remoteOnly && !editing ? nodes.filter((n) => !n.isLocal) : nodes),
+    [editing, nodes, remoteOnly],
+  );
+
   useEffect(() => {
     if (!open) return;
     if (editing) {
@@ -54,7 +71,7 @@ export function ProjectDialog({
       setExtraDraft('');
       setCreateIfMissing(false);
     } else {
-      setSelectedNode(nodes[0]?.namespace ?? '');
+      setSelectedNode(selectableNodes[0]?.namespace ?? '');
       setName('');
       setRoot('');
       setExtraDirs([]);
@@ -62,32 +79,29 @@ export function ProjectDialog({
       setCreateIfMissing(false);
     }
     setConfirmRemove(false);
-  }, [editing, nodes, open]);
+  }, [editing, open, selectableNodes]);
 
   const activeNode = useMemo(
-    () => nodes.find((n) => n.namespace === selectedNode) ?? null,
-    [nodes, selectedNode],
+    () => selectableNodes.find((n) => n.namespace === selectedNode) ?? null,
+    [selectableNodes, selectedNode],
   );
   const isLocalNode = editing ? editing.isLocal : Boolean(activeNode?.isLocal);
   const isDefaultWorkspace = Boolean(editing?.isDefault);
 
-  async function handlePickRoot() {
-    try {
-      const picked = await homieBridge.pickDirectory();
-      if (!picked) return;
-      setRoot(picked);
-      if (!name.trim()) {
-        const base = picked.split(/[\\/]/).filter(Boolean).at(-1);
-        if (base) setName(base);
-      }
-    } catch (err) {
-      toast.error(formatBridgeError(err));
+  function handleLocalRootPicked(picked: string) {
+    setRoot(picked);
+    if (!name.trim()) {
+      const base = picked.split(/[\\/]/).filter(Boolean).at(-1);
+      if (base) setName(base);
     }
   }
 
   async function handlePickExtraDir() {
     try {
-      const picked = await homieBridge.pickDirectory();
+      const picked = await homieBridge.pickDirectory({
+        title: '选择附加目录',
+        defaultPath: root.trim() || undefined,
+      });
       if (!picked) return;
       if (picked === root.trim() || extraDirs.includes(picked)) return;
       setExtraDirs((prev) => [...prev, picked]);
@@ -159,11 +173,11 @@ export function ProjectDialog({
 
   const nodeOptions = useMemo(
     () =>
-      nodes.map((n) => ({
+      selectableNodes.map((n) => ({
         value: n.namespace,
         label: n.isLocal ? `本机 (${n.namespace})` : `${n.label} (${n.namespace})`,
       })),
-    [nodes],
+    [selectableNodes],
   );
 
   return (
@@ -171,7 +185,7 @@ export function ProjectDialog({
       <Dialog
         open={open}
         onOpenChange={onOpenChange}
-        title={editing ? '编辑项目' : '添加项目'}
+        title={editing ? '编辑项目' : remoteOnly ? '添加云端目录' : '添加项目'}
         footer={
           <div className="flex w-full items-center justify-between gap-2">
             <div>
@@ -213,7 +227,7 @@ export function ProjectDialog({
         }
       >
         <form id="homie-project-form" onSubmit={handleSubmit} className="space-y-4">
-          {!editing && nodes.length > 1 ? (
+          {!editing && selectableNodes.length > 1 ? (
             <div className="space-y-1.5">
               <label htmlFor="project-node" className="block text-xs font-medium text-secondary">
                 节点
@@ -247,28 +261,25 @@ export function ProjectDialog({
             <label htmlFor="project-root" className="block text-xs font-medium text-secondary">
               主目录
             </label>
-            <div className="flex items-center gap-2">
+            {isLocalNode ? (
+              <DirectoryField
+                id="project-root"
+                value={root}
+                disabled={isDefaultWorkspace}
+                dialogTitle="选择项目主目录"
+                placeholder="选择本机文件夹…"
+                onChange={handleLocalRootPicked}
+              />
+            ) : (
               <Input
                 id="project-root"
                 value={root}
                 disabled={isDefaultWorkspace}
                 onChange={(ev) => setRoot(ev.target.value)}
-                placeholder={isLocalNode ? '点击右侧选择文件夹…' : '/workspace/my-project'}
-                className="min-w-0 flex-1 font-mono text-xs"
+                placeholder="/workspace/my-project"
+                className="font-mono text-xs"
               />
-              {isLocalNode && !isDefaultWorkspace ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="soft"
-                  className="shrink-0 whitespace-nowrap"
-                  onClick={() => void handlePickRoot()}
-                >
-                  <FolderOpenIcon className="h-3.5 w-3.5 shrink-0" />
-                  <span>选择</span>
-                </Button>
-              ) : null}
-            </div>
+            )}
           </div>
 
           <div className="space-y-2">

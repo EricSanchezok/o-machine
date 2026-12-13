@@ -578,10 +578,15 @@ export const homieBridge = {
     return Array.isArray(selected) ? selected : [selected];
   },
 
-  async pickDirectory(): Promise<string | null> {
+  async pickDirectory(options?: { title?: string; defaultPath?: string }): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({ multiple: false, directory: true });
+    const selected = await open({
+      multiple: false,
+      directory: true,
+      title: options?.title,
+      defaultPath: options?.defaultPath,
+    });
     if (!selected || Array.isArray(selected)) return null;
     return selected;
   },

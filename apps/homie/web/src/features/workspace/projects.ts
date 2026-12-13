@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo } from 'react';
 import { create } from 'zustand';
+import { homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { fileBasename } from '@/design/format';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
@@ -117,6 +118,70 @@ export async function removeWorkspaceProject(
     workspace_id: workspaceId,
     force,
   });
+}
+
+export interface LocalProjectPickResult {
+  node: string;
+  workspaceId: string;
+  name: string;
+  created: boolean;
+}
+
+function normalizePathForMatch(raw: string): string {
+  const trimmed = raw.trim().replace(/[\\/]+$/, '');
+  return trimmed.length > 0 ? trimmed : raw.trim();
+}
+
+/**
+ * One-step native OS folder picker flow for local `workspace@1.0` nodes:
+ * opens the OS directory chooser immediately, deduplicates against already-mounted local roots,
+ * and upserts the logical project using the folder basename with zero intermediate form steps.
+ */
+export async function pickAndCreateLocalProject(
+  localNode: WorkspaceNodeInfo,
+  existingProjects: readonly WorkspaceProject[],
+  defaultPath?: string,
+): Promise<LocalProjectPickResult | null> {
+  const picked = await homieBridge.pickDirectory({
+    title: '选择项目文件夹',
+    defaultPath: defaultPath?.trim() || undefined,
+  });
+  if (!picked) return null;
+
+  const normalizedPicked = normalizePathForMatch(picked);
+  const existing = existingProjects.find(
+    (p) => p.node === localNode.namespace && normalizePathForMatch(p.root) === normalizedPicked,
+  );
+  if (existing) {
+    return {
+      node: existing.node,
+      workspaceId: existing.workspaceId,
+      name: existing.name,
+      created: false,
+    };
+  }
+
+  const existingIds = new Set(
+    existingProjects.filter((p) => p.node === localNode.namespace).map((p) => p.workspaceId),
+  );
+  const folderName = fileBasename(normalizedPicked) || 'project';
+  const workspaceId = deriveWorkspaceId(folderName, normalizedPicked, existingIds);
+
+  await upsertWorkspaceProject({
+    node: localNode.namespace,
+    workspaceId,
+    name: folderName,
+    root: normalizedPicked,
+    extraDirs: [],
+    createIfMissing: false,
+  });
+
+  return {
+    node: localNode.namespace,
+    workspaceId,
+    name: folderName,
+    created: true,
+  };
 }
 
 interface WorkspaceProjectsCacheState {

@@ -100,12 +100,13 @@ export function PanelSurface() {
   useEffect(() => {
     void homieBridge.setPanelChatActive(activeTab === 'chat');
     if (activeTab !== 'bots') {
+      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine);
       void useHomieStore
         .getState()
         .openBot(null)
         .catch(() => {});
     }
-  }, [activeTab]);
+  }, [activeMachine, activeTab]);
 
   // Reset Bot workspace UI selection cleanly whenever switching paired O-Machine servers.
   const prevMachineRef = useRef(activeMachine);

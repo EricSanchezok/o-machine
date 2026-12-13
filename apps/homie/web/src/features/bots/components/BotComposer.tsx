@@ -1,5 +1,13 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { BotDetail, BotProjectRef, OracleReasoningEffort } from '@/bridge/generated';
@@ -19,7 +27,11 @@ import {
 } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, Popover } from '@/design/primitives';
-import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
+import {
+  botDraftKey,
+  newBotDraftKey,
+  useBotWorkspaceStore,
+} from '@/features/bots/botWorkspaceStore';
 import {
   type EffortSelectValue,
   REASONING_EFFORT_OPTIONS,
@@ -42,28 +54,43 @@ function compactModelLabel(model: string | null, fallbackLabel: string): string 
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
+const EMPTY_ATTACHMENTS: string[] = [];
+
 /**
  * IME-safe multimodal composer for specialist Bots (instant draft spawn & live thread talk)
- * with Codex-style inline Project (draft), Model, and Reasoning Effort pills.
+ * with Codex-style inline Project (draft), Model, and Reasoning Effort pills and persisted drafts.
  */
 export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerProps) {
   const connection = useHomieStore((s) => s.machine.connection);
+  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const oracle = useHomieStore((s) => s.oracle);
   const spawnBot = useHomieStore((s) => s.spawnBot);
   const talkBot = useHomieStore((s) => s.talkBot);
   const patchBot = useHomieStore((s) => s.patchBot);
   const stopBot = useHomieStore((s) => s.stopBot);
 
+  const draftKey = isDraft
+    ? newBotDraftKey(activeMachine)
+    : detail
+      ? botDraftKey(activeMachine, detail.id)
+      : '__loading__';
+
   const draftProject = useBotWorkspaceStore((s) => s.draftProject);
   const draftModel = useBotWorkspaceStore((s) => s.draftModel);
   const draftReasoningEffort = useBotWorkspaceStore((s) => s.draftReasoningEffort);
+  const draftFocusSeq = useBotWorkspaceStore((s) => s.draftFocusSeq);
+  const draft = useBotWorkspaceStore((s) => s.draftTexts[draftKey] ?? '');
+  const attachments = useBotWorkspaceStore(
+    (s) => s.draftAttachments[draftKey] ?? EMPTY_ATTACHMENTS,
+  );
   const setDraftProject = useBotWorkspaceStore((s) => s.setDraftProject);
   const setDraftModel = useBotWorkspaceStore((s) => s.setDraftModel);
   const setDraftReasoningEffort = useBotWorkspaceStore((s) => s.setDraftReasoningEffort);
+  const setDraftText = useBotWorkspaceStore((s) => s.setDraftText);
+  const setDraftAttachments = useBotWorkspaceStore((s) => s.setDraftAttachments);
+  const clearDraft = useBotWorkspaceStore((s) => s.clearDraft);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
 
-  const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<string[]>([]);
   const [urgent, setUrgent] = useState(false);
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
@@ -96,22 +123,36 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     return { activeRoutes, qualifiedModels };
   }, [oracle.models, oracle.providers, oracle.routes]);
 
-  // Clear staged attachments and urgent flag cleanly when switching between Bot threads.
-  const scopeId = isDraft ? '__draft__' : (detail?.id ?? '__loading__');
+  // Reset transient urgent flag when switching Bot scopes while preserving persisted drafts.
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset when switching Bot target
   useEffect(() => {
-    setAttachments([]);
     setUrgent(false);
-  }, [scopeId]);
+  }, [draftKey]);
+
+  // Keep textarea height synced smoothly when restoring persisted multi-line drafts.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: draftKey + draft determine intrinsic textarea height
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [draftKey, draft]);
+
+  // Focus composer smoothly whenever clicking global '+' or a project '+' to start a new Bot.
+  useEffect(() => {
+    if (!isDraft || draftFocusSeq === 0) return;
+    textareaRef.current?.focus();
+  }, [isDraft, draftFocusSeq]);
 
   useEffect(() => {
-    if (isArchived) return;
+    if (isArchived || loadingThread) return;
     let disposed = false;
     let cleanup: (() => void) | undefined;
     void homieBridge
       .onFileDrop(
         (paths) => {
-          setAttachments((prev) => Array.from(new Set([...prev, ...paths])));
+          const prev = useBotWorkspaceStore.getState().draftAttachments[draftKey] ?? [];
+          setDraftAttachments(draftKey, Array.from(new Set([...prev, ...paths])));
         },
         (hovering) => setDragHover(hovering),
       )
@@ -126,20 +167,14 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
       disposed = true;
       cleanup?.();
     };
-  }, [isArchived]);
-
-  const adjustHeight = () => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
-  };
+  }, [draftKey, isArchived, loadingThread, setDraftAttachments]);
 
   async function handlePickFiles() {
+    if (loadingThread) return;
     try {
       const picked = await homieBridge.pickFiles();
       if (picked.length > 0) {
-        setAttachments((prev) => Array.from(new Set([...prev, ...picked])));
+        setDraftAttachments(draftKey, Array.from(new Set([...attachments, ...picked])));
       }
     } catch (err) {
       toast.error(formatBridgeError(err));
@@ -232,8 +267,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
           urgent: running && urgent,
         });
       }
-      setDraft('');
-      setAttachments([]);
+      clearDraft(draftKey);
       setUrgent(false);
       requestAnimationFrame(() => {
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -316,7 +350,12 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
                 <button
                   type="button"
                   aria-label="移除附件"
-                  onClick={() => setAttachments((prev) => prev.filter((p) => p !== filePath))}
+                  onClick={() =>
+                    setDraftAttachments(
+                      draftKey,
+                      attachments.filter((p) => p !== filePath),
+                    )
+                  }
                   className="cursor-pointer text-muted transition-colors hover:text-primary"
                 >
                   <CloseIcon className="h-3 w-3" />
@@ -347,8 +386,9 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
             compositionEndedAtRef.current = performance.now();
           }}
           onChange={(ev) => {
-            setDraft(ev.target.value);
-            adjustHeight();
+            if (!loadingThread) {
+              setDraftText(draftKey, ev.target.value);
+            }
           }}
           onKeyDown={handleKeyDown}
           placeholder={

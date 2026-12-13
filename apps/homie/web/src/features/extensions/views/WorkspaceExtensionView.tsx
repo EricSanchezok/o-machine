@@ -2,14 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
-import {
-  EditIcon,
-  FolderIcon,
-  FolderOpenIcon,
-  PlusIcon,
-  RpcIcon,
-  ServerIcon,
-} from '@/design/icons';
+import { EditIcon, FolderIcon, FolderOpenIcon, RpcIcon, ServerIcon } from '@/design/icons';
 import {
   Badge,
   Button,
@@ -27,6 +20,7 @@ import {
 } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
 import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import { AddProjectTrigger } from '@/features/workspace/AddProjectTrigger';
 import { ProjectDialog } from '@/features/workspace/ProjectDialog';
 import { useWorkspaceProjects, type WorkspaceProject } from '@/features/workspace/projects';
 
@@ -109,6 +103,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
   const [procs, setProcs] = useState<WorkspaceProcRow[]>([]);
   const [procsLoading, setProcsLoading] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogRemoteOnly, setDialogRemoteOnly] = useState(false);
   const [editingProject, setEditingProject] = useState<WorkspaceProject | null>(null);
 
   const reqIdRef = useRef(0);
@@ -192,7 +187,10 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
 
   async function handlePickDir() {
     try {
-      const dir = await homieBridge.pickDirectory();
+      const dir = await homieBridge.pickDirectory({
+        title: '选择本机默认工作目录',
+        defaultPath: workspace.rootDir ?? undefined,
+      });
       if (!dir) return;
       await configureWorkspace({ enabled: workspace.enabled, rootDir: dir });
       toast.success('已更新本机默认目录');
@@ -232,19 +230,17 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
           />
         }
         toolbarActions={
-          nodes.length > 0 ? (
-            <Button
-              size="sm"
-              variant="soft"
-              onClick={() => {
-                setEditingProject(null);
-                setDialogOpen(true);
-              }}
-            >
-              <PlusIcon className="h-3.5 w-3.5" />
-              <span>添加项目</span>
-            </Button>
-          ) : undefined
+          <AddProjectTrigger
+            variant="button"
+            nodes={nodes}
+            existingProjects={projects}
+            onLocalPicked={() => void refreshProjects()}
+            onOpenRemoteDialog={() => {
+              setEditingProject(null);
+              setDialogRemoteOnly(true);
+              setDialogOpen(true);
+            }}
+          />
         }
         onRefresh={() => void handleRefreshAll()}
         refreshing={projectsLoading || procsLoading}
@@ -309,6 +305,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
                     tooltipSide="left"
                     onClick={() => {
                       setEditingProject(proj);
+                      setDialogRemoteOnly(false);
                       setDialogOpen(true);
                     }}
                     className="h-7 w-7"
@@ -344,6 +341,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
         nodes={nodes}
         existingProjects={projects}
         editing={editingProject}
+        remoteOnly={dialogRemoteOnly}
         onSaved={() => void refreshProjects()}
         onRemoved={() => void refreshProjects()}
       />

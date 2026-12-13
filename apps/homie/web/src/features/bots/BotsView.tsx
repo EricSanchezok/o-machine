@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
-import type { BotProjectRef } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { BotsIcon, FolderIcon } from '@/design/icons';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
@@ -24,9 +23,11 @@ export function BotsView() {
 
   const mode = useBotWorkspaceStore((s) => s.mode);
   const selectedBotId = useBotWorkspaceStore((s) => s.selectedBotId);
+  const lastSelectedBotId = useBotWorkspaceStore((s) => s.lastSelectedBotId);
   const draftProject = useBotWorkspaceStore((s) => s.draftProject);
   const configSheetOpen = useBotWorkspaceStore((s) => s.configSheetOpen);
   const projectDialogOpen = useBotWorkspaceStore((s) => s.projectDialogOpen);
+  const projectDialogRemoteOnly = useBotWorkspaceStore((s) => s.projectDialogRemoteOnly);
   const editingProject = useBotWorkspaceStore((s) => s.editingProject);
   const capabilityGroups = useBotWorkspaceStore((s) => s.capabilityGroups);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
@@ -49,7 +50,7 @@ export function BotsView() {
       .catch(() => {});
   }, [connection, refreshOracle, setCapabilityGroups]);
 
-  // Auto-land on the top active Bot (or instant blank draft when no active Bots exist).
+  // Auto-land on the last viewed active Bot, top active Bot, or clean unbound blank draft.
   useEffect(() => {
     if (mode === 'draft') {
       initializedRef.current = true;
@@ -59,19 +60,20 @@ export function BotsView() {
       initializedRef.current = true;
       return;
     }
-    if (bots.length > 0 && bots[0]) {
+    if (bots.length > 0) {
       initializedRef.current = true;
-      selectBot(bots[0].id);
+      const preferred =
+        (lastSelectedBotId && bots.find((b) => b.id === lastSelectedBotId)) || bots[0];
+      if (preferred) {
+        selectBot(preferred.id);
+      }
       return;
     }
     if (!initializedRef.current) {
       initializedRef.current = true;
-      const defaultProj: BotProjectRef | null = projects[0]
-        ? { node: projects[0].node, workspaceId: projects[0].workspaceId }
-        : null;
-      startDraft(defaultProj);
+      startDraft(null);
     }
-  }, [bots, mode, projects, selectBot, selectedBotId, startDraft]);
+  }, [bots, lastSelectedBotId, mode, selectBot, selectedBotId, startDraft]);
 
   // Keep surgical per-Bot Signal Bus subscription synced with the selected Bot ID.
   useEffect(() => {
@@ -115,9 +117,16 @@ export function BotsView() {
             {draftProjectMeta ? draftProjectMeta.name : '新分身'}
           </p>
           {draftProjectMeta ? (
-            <p className="mt-1 max-w-md truncate font-mono text-2xs text-muted">
-              {draftProjectMeta.root}
-            </p>
+            <>
+              <p className="mt-1 max-w-md truncate font-mono text-2xs text-muted">
+                {draftProjectMeta.root}
+              </p>
+              {draftProjectMeta.extraDirs.length > 0 ? (
+                <p className="mt-0.5 text-2xs text-muted">
+                  +{draftProjectMeta.extraDirs.length} 个附加目录
+                </p>
+              ) : null}
+            </>
           ) : null}
         </div>
       ) : activeThread ? (
@@ -147,9 +156,7 @@ export function BotsView() {
           if (nextBot) {
             selectBot(nextBot.id);
           } else {
-            startDraft(
-              projects[0] ? { node: projects[0].node, workspaceId: projects[0].workspaceId } : null,
-            );
+            startDraft(null);
           }
         }}
       />
@@ -162,6 +169,7 @@ export function BotsView() {
         nodes={nodes}
         existingProjects={projects}
         editing={editingProject}
+        remoteOnly={projectDialogRemoteOnly}
         onSaved={(saved) => {
           void refreshProjects();
           if (mode === 'draft') {

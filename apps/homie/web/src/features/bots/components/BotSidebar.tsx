@@ -12,13 +12,13 @@ import {
   CloseIcon,
   EditIcon,
   FolderIcon,
-  FolderOpenIcon,
   PlusIcon,
   SearchIcon,
 } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, StatusDot } from '@/design/primitives';
 import { groupBotsByProject, useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
+import { AddProjectTrigger } from '@/features/workspace/AddProjectTrigger';
 import {
   useWorkspaceProjects,
   type WorkspaceProject,
@@ -29,12 +29,6 @@ function botStatusTone(status: BotSummary['status']): 'ok' | 'err' | 'idle' {
   if (status === 'running') return 'ok';
   if (status === 'failed') return 'err';
   return 'idle';
-}
-
-function sameProjectRef(a: BotProjectRef | null, b: BotProjectRef | null): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return a.node === b.node && a.workspaceId === b.workspaceId;
 }
 
 function BotListRow({
@@ -86,28 +80,10 @@ function BotListRow({
   );
 }
 
-function DraftPlaceholderRow({ indented = false }: { indented?: boolean }) {
-  return (
-    <div
-      className={cn(
-        'relative flex w-full items-center gap-2 rounded-sm py-1.5 pr-2 text-xs font-medium text-primary',
-        indented ? 'pl-5' : 'pl-2.5',
-      )}
-    >
-      <motion.span
-        layoutId="homie-bot-sidebar-active"
-        transition={SPRING_SNAPPY}
-        className="homie-row-luminous pointer-events-none absolute inset-0 rounded-sm"
-      />
-      <span className="relative z-10 h-1.5 w-1.5 shrink-0 rounded-pill bg-accent" />
-      <span className="relative z-10 truncate">新分身</span>
-    </div>
-  );
-}
-
 /**
  * Plan A single drill-in sidebar rendered inside the existing `212px` `PanelSidebar` whenever
- * `activeTab === 'bots'`. Zero double-sidebar nesting.
+ * `activeTab === 'bots'`. Displays strictly persisted Bots — ephemeral un-sent drafts never
+ * insert phantom entries into the sidebar.
  */
 export function BotSidebar() {
   const exitBotsWorkspace = useHomieStore((s) => s.exitBotsWorkspace);
@@ -126,7 +102,7 @@ export function BotSidebar() {
   const setSearchQuery = useBotWorkspaceStore((s) => s.setSearchQuery);
   const openProjectDialog = useBotWorkspaceStore((s) => s.openProjectDialog);
 
-  const { nodes, projects } = useWorkspaceProjects();
+  const { nodes, projects, refresh: refreshProjects } = useWorkspaceProjects();
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [queryItems, setQueryItems] = useState<BotSummary[]>([]);
   const [queryLoading, setQueryLoading] = useState(false);
@@ -184,13 +160,18 @@ export function BotSidebar() {
     });
   }
 
-  function handleQuickNewBot() {
-    if (mode === 'draft') return;
-    const currentBot = activeBots.find((b) => b.id === selectedBotId);
-    const fallbackProject: BotProjectRef | null =
-      currentBot?.project ??
-      (projects[0] ? { node: projects[0].node, workspaceId: projects[0].workspaceId } : null);
-    startDraft(fallbackProject);
+  function expandProject(key: string) {
+    setCollapsedKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }
+
+  function handleGlobalNewBot() {
+    closeArchivedView();
+    startDraft(null);
   }
 
   const showNodeLabel = nodes.length > 1;
@@ -199,15 +180,14 @@ export function BotSidebar() {
     const key = workspaceProjectKey(project.node, project.workspaceId);
     const collapsed = collapsedKeys.has(key);
     const projectRef: BotProjectRef = { node: project.node, workspaceId: project.workspaceId };
-    const hasDraftHere = mode === 'draft' && sameProjectRef(draftProject, projectRef);
 
     return (
       <div key={key} className="space-y-0.5">
-        <div className="group flex items-center justify-between gap-1 rounded-sm px-1.5 py-1 transition-colors hover:bg-wash">
+        <div className="group flex items-center justify-between gap-1 rounded-sm px-1.5 py-1 hover:bg-wash/70">
           <button
             type="button"
             onClick={() => toggleProjectCollapsed(key)}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-xs font-medium text-secondary outline-none hover:text-primary"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none"
           >
             {collapsed ? (
               <CaretRightIcon className="h-3 w-3 shrink-0 text-muted" />
@@ -215,9 +195,11 @@ export function BotSidebar() {
               <CaretDownIcon className="h-3 w-3 shrink-0 text-muted" />
             )}
             <FolderIcon className="h-3.5 w-3.5 shrink-0 text-muted" />
-            <span className="truncate">{project.name}</span>
+            <span className="truncate text-xs font-medium text-secondary group-hover:text-primary">
+              {project.name}
+            </span>
             {showNodeLabel ? (
-              <span className="shrink-0 text-2xs font-normal text-muted">{project.nodeLabel}</span>
+              <span className="shrink-0 text-2xs text-muted">{project.nodeLabel}</span>
             ) : null}
           </button>
 
@@ -228,7 +210,7 @@ export function BotSidebar() {
               title="在此项目新建分身"
               onClick={() => {
                 closeArchivedView();
-                setSearchQuery('');
+                expandProject(key);
                 startDraft(projectRef);
               }}
               className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-sm text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
@@ -248,7 +230,7 @@ export function BotSidebar() {
         </div>
 
         <AnimatePresence initial={false}>
-          {!collapsed ? (
+          {!collapsed && bots.length > 0 ? (
             <motion.div
               key={`${key}-items`}
               initial={{ opacity: 0, height: 0 }}
@@ -257,7 +239,6 @@ export function BotSidebar() {
               transition={SPRING_FLUID}
               className="space-y-0.5 overflow-hidden"
             >
-              {hasDraftHere ? <DraftPlaceholderRow indented /> : null}
               {bots.map((bot) => (
                 <BotListRow
                   key={bot.id}
@@ -276,7 +257,7 @@ export function BotSidebar() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Drill-in back row + quick create actions */}
+      {/* Drill-in back row + global project & unbound Bot creation */}
       <div className="flex shrink-0 items-center justify-between gap-1 px-2.5 pb-2">
         {isArchivedView ? (
           <button
@@ -299,20 +280,21 @@ export function BotSidebar() {
             </button>
 
             <div className="flex items-center gap-0.5">
-              {nodes.length > 0 ? (
-                <IconButton
-                  label="添加项目"
-                  tooltipSide="bottom"
-                  onClick={() => openProjectDialog(null)}
-                  className="h-7 w-7"
-                >
-                  <FolderOpenIcon className="h-3.5 w-3.5" />
-                </IconButton>
-              ) : null}
+              <AddProjectTrigger
+                variant="icon"
+                nodes={nodes}
+                existingProjects={projects}
+                onLocalPicked={(res) => {
+                  expandProject(workspaceProjectKey(res.node, res.workspaceId));
+                  void refreshProjects();
+                }}
+                onOpenRemoteDialog={() => openProjectDialog(null, { remoteOnly: true })}
+              />
               <IconButton
                 label="新建分身"
                 tooltipSide="bottom"
-                onClick={handleQuickNewBot}
+                active={mode === 'draft' && draftProject === null}
+                onClick={handleGlobalNewBot}
                 className="h-7 w-7"
               >
                 <PlusIcon className="h-3.5 w-3.5" />
@@ -384,35 +366,24 @@ export function BotSidebar() {
           <>
             {projectGroups.map(({ project, bots }) => renderProjectSection(project, bots))}
 
-            <div className="space-y-0.5">
-              <div className="group flex items-center justify-between px-2 py-1">
-                <span className="text-2xs font-medium text-muted">通用</span>
-                <button
-                  type="button"
-                  aria-label="新建通用分身"
-                  title="新建通用分身"
-                  onClick={() => startDraft(null)}
-                  className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-sm text-muted opacity-0 transition-all outline-none group-hover:opacity-100 hover:bg-wash-hover hover:text-primary"
-                >
-                  <PlusIcon className="h-3 w-3" />
-                </button>
+            {generalBots.length > 0 ? (
+              <div className="space-y-0.5">
+                <div className="px-2 py-1">
+                  <span className="text-2xs font-medium text-muted">通用</span>
+                </div>
+                {generalBots.map(({ bot, offlineProject }) => (
+                  <BotListRow
+                    key={bot.id}
+                    bot={bot}
+                    active={mode === 'bot' && selectedBotId === bot.id}
+                    badgeText={offlineProject ? '离线' : null}
+                    onSelect={() => selectBot(bot.id)}
+                  />
+                ))}
               </div>
-              {mode === 'draft' && draftProject === null ? <DraftPlaceholderRow /> : null}
-              {generalBots.map(({ bot, offlineProject }) => (
-                <BotListRow
-                  key={bot.id}
-                  bot={bot}
-                  active={mode === 'bot' && selectedBotId === bot.id}
-                  badgeText={offlineProject ? '离线' : null}
-                  onSelect={() => selectBot(bot.id)}
-                />
-              ))}
-              {projectGroups.length === 0 &&
-              generalBots.length === 0 &&
-              !(mode === 'draft' && draftProject === null) ? (
-                <p className="px-2 py-4 text-center text-2xs text-muted">暂无活跃分身</p>
-              ) : null}
-            </div>
+            ) : projectGroups.length === 0 ? (
+              <p className="px-2 py-6 text-center text-2xs text-muted">暂无活跃分身</p>
+            ) : null}
           </>
         )}
       </nav>
