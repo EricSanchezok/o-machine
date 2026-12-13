@@ -19,7 +19,9 @@ use sdk::CancelToken;
 use serde::Deserialize;
 use serde_json::{Map, json};
 
-use crate::cerebellum::driver::{CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded};
+use crate::cerebellum::driver::{
+    CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded, truncate_diag,
+};
 use crate::contract::{
     ActionChunkPayload, ActionMode, CerebellumConfidence, CerebellumDecision, CerebellumEscalation,
     CerebellumProtocol, CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse,
@@ -183,6 +185,7 @@ impl CerebellumDriver for ActionChunkDriver {
                 mode: ActionMode::ActionChunk,
                 selected_option_id: None,
                 axis_choices: BTreeMap::new(),
+                axis_probabilities: BTreeMap::new(),
                 params: Map::new(),
                 action_chunk: Some(chunk),
                 stop_probability: parsed.stop_probability.map(|p| p.clamp(0.0, 1.0)),
@@ -226,22 +229,26 @@ impl CerebellumDriver for ActionChunkDriver {
         spec: &CerebellumSpec,
         api_key: Option<&str>,
         timeout: Duration,
+        cancel: &CancelToken,
     ) -> Result<CerebellumTestReport> {
         let started = Instant::now();
         let url = Self::health_url(&spec.endpoint);
-        let cancel = CancelToken::new();
         let builder = apply_auth_header(self.http.get(&url), spec, api_key);
-        match run_bounded(builder.send(), timeout, &cancel, "action_chunk health").await {
+        match run_bounded(builder.send(), timeout, cancel, "action_chunk health").await {
             Ok(resp) if resp.status().is_success() => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::ActionChunk,
+                resolved_endpoint: url,
+                resolved_model: spec.model.clone(),
                 ok: true,
                 latency_ms: elapsed_ms(started),
                 message: format!("action_chunk health probe OK (HTTP {})", resp.status()),
             }),
             Ok(resp) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::ActionChunk,
+                resolved_endpoint: url,
+                resolved_model: spec.model.clone(),
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: format!(
@@ -250,25 +257,14 @@ impl CerebellumDriver for ActionChunkDriver {
                 ),
             }),
             Err(err) => Ok(CerebellumTestReport {
-                cerebellum_id: spec.id.clone(),
+                cerebellum_id: (!spec.id.is_empty()).then(|| spec.id.clone()),
                 protocol: CerebellumProtocol::ActionChunk,
+                resolved_endpoint: url,
+                resolved_model: spec.model.clone(),
                 ok: false,
                 latency_ms: elapsed_ms(started),
                 message: err.to_string(),
             }),
         }
-    }
-}
-
-fn truncate_diag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= 240 {
-        trimmed.to_owned()
-    } else {
-        let mut end = 240;
-        while !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &trimmed[..end])
     }
 }

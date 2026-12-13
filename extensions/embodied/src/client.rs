@@ -27,15 +27,18 @@ use crate::contract::{
     BodyTokenCreateResponse, BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET,
     CONTROL_BODY_LIST, CONTROL_BODY_LOCK, CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE,
     CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK,
-    CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH,
+    CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_CATALOG, CONTROL_CEREBELLUM_DISCOVER_MODELS,
+    CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH,
     CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT,
     CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT,
     CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    CerebellumIdRequest, CerebellumListRequest, CerebellumListResponse, CerebellumPatchRequest,
-    CerebellumSummary, CerebellumTestReport, CerebellumUpsertRequest, EMBODIED_CONTROL_NAMESPACE,
-    EmbodiedConfigTestReport, EmbodiedStatusReport, RemoveResponse, SessionDetachRequest,
-    SessionEmergencyStopRequest, SessionEmergencyStopResponse, SessionListRequest,
-    SessionListResponse, SessionSnapshot, SessionTraceRequest, SessionTraceResponse,
+    CerebellumCatalogResponse, CerebellumDiscoverModelsRequest, CerebellumDiscoverModelsResponse,
+    CerebellumDraftSpec, CerebellumIdRequest, CerebellumListRequest, CerebellumListResponse,
+    CerebellumPatchRequest, CerebellumSummary, CerebellumTestReport, CerebellumTestRequest,
+    CerebellumUpsertRequest, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport,
+    EmbodiedStatusReport, RemoveResponse, SessionDetachRequest, SessionEmergencyStopRequest,
+    SessionEmergencyStopResponse, SessionListRequest, SessionListResponse, SessionSnapshot,
+    SessionTraceRequest, SessionTraceResponse,
 };
 
 mod sealed {
@@ -153,6 +156,20 @@ impl<'a, T: EmbodiedControlTransport> EmbodiedControlHandle<'a, T> {
         self.call_empty(CONTROL_TEST_CONFIG).await
     }
 
+    /// Returns built-in Cerebellum protocol descriptors and recommended models (`"<ns>.cerebellum.catalog"`).
+    pub async fn cerebellum_catalog(&self) -> sdk::Result<CerebellumCatalogResponse> {
+        self.call_empty(CONTROL_CEREBELLUM_CATALOG).await
+    }
+
+    /// Discovers live decision models from a supported multi-model gateway (`"<ns>.cerebellum.discover_models"`).
+    pub async fn cerebellum_discover_models(
+        &self,
+        req: &CerebellumDiscoverModelsRequest,
+    ) -> sdk::Result<CerebellumDiscoverModelsResponse> {
+        self.call_typed(CONTROL_CEREBELLUM_DISCOVER_MODELS, req)
+            .await
+    }
+
     /// Lists registered remote Cerebellums and mode defaults (`"<ns>.cerebellum.list"`).
     pub async fn cerebellum_list(
         &self,
@@ -195,12 +212,22 @@ impl<'a, T: EmbodiedControlTransport> EmbodiedControlHandle<'a, T> {
         .await
     }
 
-    /// Probes connectivity and latency of a remote Cerebellum (`"<ns>.cerebellum.test"`),
+    /// Probes connectivity and latency of a saved remote Cerebellum (`"<ns>.cerebellum.test"`),
     /// resetting any open circuit breaker when the probe succeeds.
     pub async fn cerebellum_test(&self, id: &str) -> sdk::Result<CerebellumTestReport> {
+        self.call_typed(CONTROL_CEREBELLUM_TEST, &CerebellumTestRequest::by_id(id))
+            .await
+    }
+
+    /// Probes connectivity and latency of an unsaved draft Cerebellum config (`"<ns>.cerebellum.test"`)
+    /// without persisting to `StateStore` or `EmbodiedVault`.
+    pub async fn cerebellum_test_draft(
+        &self,
+        draft: &CerebellumDraftSpec,
+    ) -> sdk::Result<CerebellumTestReport> {
         self.call_typed(
             CONTROL_CEREBELLUM_TEST,
-            &CerebellumIdRequest { id: id.to_owned() },
+            &CerebellumTestRequest::by_draft(draft.clone()),
         )
         .await
     }
@@ -333,6 +360,13 @@ pub trait EmbodiedControlClient: EmbodiedControlTransport {
     async fn embodied_status(&self) -> sdk::Result<EmbodiedStatusReport>;
     /// Validates current declarative configuration (`"embodied.test_config"`).
     async fn embodied_test_config(&self) -> sdk::Result<EmbodiedConfigTestReport>;
+    /// Returns built-in Cerebellum protocol descriptors and curated presets (`"embodied.cerebellum.catalog"`).
+    async fn embodied_cerebellum_catalog(&self) -> sdk::Result<CerebellumCatalogResponse>;
+    /// Discovers live decision models from a supported multi-model gateway (`"embodied.cerebellum.discover_models"`).
+    async fn embodied_cerebellum_discover_models(
+        &self,
+        req: &CerebellumDiscoverModelsRequest,
+    ) -> sdk::Result<CerebellumDiscoverModelsResponse>;
     /// Lists registered remote Cerebellums (`"embodied.cerebellum.list"`).
     async fn embodied_cerebellum_list(
         &self,
@@ -352,9 +386,14 @@ pub trait EmbodiedControlClient: EmbodiedControlTransport {
     ) -> sdk::Result<CerebellumSummary>;
     /// Removes a remote Cerebellum (`"embodied.cerebellum.remove"`).
     async fn embodied_cerebellum_remove(&self, id: &str) -> sdk::Result<RemoveResponse>;
-    /// Probes connectivity and latency of a remote Cerebellum (`"embodied.cerebellum.test"`),
+    /// Probes connectivity and latency of a saved remote Cerebellum (`"embodied.cerebellum.test"`),
     /// resetting any open circuit breaker when the probe succeeds.
     async fn embodied_cerebellum_test(&self, id: &str) -> sdk::Result<CerebellumTestReport>;
+    /// Probes connectivity and latency of an unsaved draft Cerebellum config (`"embodied.cerebellum.test"`).
+    async fn embodied_cerebellum_test_draft(
+        &self,
+        draft: &CerebellumDraftSpec,
+    ) -> sdk::Result<CerebellumTestReport>;
     /// Lists registered Bodies (`"embodied.body.list"`).
     async fn embodied_body_list(&self, req: &BodyListRequest) -> sdk::Result<BodyListResponse>;
     /// Inspects one Body (`"embodied.body.get"`).
@@ -427,6 +466,21 @@ impl<T: EmbodiedControlTransport + Sized> EmbodiedControlClient for T {
             .await
     }
 
+    async fn embodied_cerebellum_catalog(&self) -> sdk::Result<CerebellumCatalogResponse> {
+        EmbodiedControlHandle::default_namespace(self)
+            .cerebellum_catalog()
+            .await
+    }
+
+    async fn embodied_cerebellum_discover_models(
+        &self,
+        req: &CerebellumDiscoverModelsRequest,
+    ) -> sdk::Result<CerebellumDiscoverModelsResponse> {
+        EmbodiedControlHandle::default_namespace(self)
+            .cerebellum_discover_models(req)
+            .await
+    }
+
     async fn embodied_cerebellum_list(
         &self,
         req: &CerebellumListRequest,
@@ -469,6 +523,15 @@ impl<T: EmbodiedControlTransport + Sized> EmbodiedControlClient for T {
     async fn embodied_cerebellum_test(&self, id: &str) -> sdk::Result<CerebellumTestReport> {
         EmbodiedControlHandle::default_namespace(self)
             .cerebellum_test(id)
+            .await
+    }
+
+    async fn embodied_cerebellum_test_draft(
+        &self,
+        draft: &CerebellumDraftSpec,
+    ) -> sdk::Result<CerebellumTestReport> {
+        EmbodiedControlHandle::default_namespace(self)
+            .cerebellum_test_draft(draft)
             .await
     }
 

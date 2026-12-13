@@ -5,9 +5,9 @@
 //! Internal `CerebellumDriver` trait and shared HTTP/math helpers for remote System-1 policies.
 
 pub(crate) mod action_chunk;
-pub(crate) mod custom;
-pub(crate) mod djev;
-pub(crate) mod openai;
+pub(crate) mod decision;
+pub(crate) mod http_custom;
+pub(crate) mod openai_chat;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,6 +40,7 @@ pub(crate) trait CerebellumDriver: Send + Sync {
         spec: &CerebellumSpec,
         api_key: Option<&str>,
         timeout: Duration,
+        cancel: &CancelToken,
     ) -> Result<CerebellumTestReport>;
 
     /// Resets optional server-side temporal state for `session_id` when `spec.stateful_session == true`.
@@ -61,14 +62,34 @@ pub(crate) fn build_driver(
     http: reqwest::Client,
 ) -> Arc<dyn CerebellumDriver> {
     match protocol {
-        CerebellumProtocol::DjevEvaluate => Arc::new(djev::DjevDriver::new(http)),
-        CerebellumProtocol::OpenAiChat => Arc::new(openai::OpenAiChatDriver::new(http)),
+        CerebellumProtocol::OpenRouterDecisions => Arc::new(decision::DecisionDriver::new(
+            http,
+            decision::openrouter::OpenRouterDecisionsWire,
+        )),
+        CerebellumProtocol::TypeSafeSystemOne => Arc::new(decision::DecisionDriver::new(
+            http,
+            decision::typesafe::TypeSafeSystemOneWire,
+        )),
+        CerebellumProtocol::GeminiDecisions => Arc::new(decision::DecisionDriver::new(
+            http,
+            decision::gemini::GeminiDecisionsWire,
+        )),
+        CerebellumProtocol::OpenAiDecisions => Arc::new(decision::DecisionDriver::new(
+            http,
+            decision::openai::OpenAiDecisionsWire,
+        )),
+        CerebellumProtocol::DecisionEvaluate => Arc::new(decision::DecisionDriver::new(
+            http,
+            decision::evaluate::DecisionEvaluateWire,
+        )),
+        CerebellumProtocol::OpenAiChat => Arc::new(openai_chat::OpenAiChatDriver::new(http)),
         CerebellumProtocol::ActionChunk => Arc::new(action_chunk::ActionChunkDriver::new(http)),
-        CerebellumProtocol::HttpCustom => Arc::new(custom::CustomHttpDriver::new(http)),
+        CerebellumProtocol::HttpCustom => Arc::new(http_custom::HttpCustomDriver::new(http)),
     }
 }
 
-/// Attaches the configured authentication header (default `Authorization: Bearer <key>`).
+/// Attaches the configured authentication header (`spec.auth_header_name` -> protocol default
+/// header such as `x-goog-api-key` -> `Authorization: Bearer <key>`).
 pub(crate) fn apply_auth_header(
     builder: RequestBuilder,
     spec: &CerebellumSpec,
@@ -77,13 +98,14 @@ pub(crate) fn apply_auth_header(
     let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
         return builder;
     };
-    if let Some(custom_header) = spec
+    let custom_header = spec
         .auth_header_name
         .as_deref()
         .map(str::trim)
         .filter(|h| !h.is_empty())
-    {
-        builder.header(custom_header, key)
+        .or_else(|| spec.protocol.default_auth_header());
+    if let Some(header_name) = custom_header {
+        builder.header(header_name, key)
     } else {
         builder.bearer_auth(key)
     }
@@ -139,22 +161,35 @@ where
         Ok(Ok(val)) => Ok(val),
         Ok(Err(err)) => {
             if err.is_timeout() {
-                Err(EmbodiedError::Timeout(format!(
-                    "{context} timed out: {err}"
-                )))
+                Err(EmbodiedError::Timeout(format!("{context}: {err}")))
             } else {
-                Err(EmbodiedError::Transport(format!("{context} failed: {err}")))
+                Err(EmbodiedError::Transport(format!("{context}: {err}")))
             }
         }
         Err(_) => Err(EmbodiedError::Timeout(format!(
-            "{context} exceeded {}ms budget",
+            "{context} exceeded {}ms",
             timeout.as_millis()
         ))),
     }
 }
 
-/// Converts an [`Instant`] elapsed duration into saturated `u64` milliseconds.
+/// Returns elapsed milliseconds saturating cleanly to `u64`.
+#[inline]
 #[must_use]
 pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Truncates a remote HTTP error response body safely on a UTF-8 char boundary for diagnostics.
+#[must_use]
+pub(crate) fn truncate_diag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 240 {
+        return trimmed.to_owned();
+    }
+    let mut end = 240;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
 }

@@ -26,7 +26,8 @@ use crate::client::EmbodiedControlHandle;
 use crate::contract::{
     ActionMode, BodyBindCerebellumRequest, BodyListRequest, BodyPatchRequest,
     BodySafetyLockRequest, BodySenseRpcRequest, BodyTransportSpec, BodyUpsertRequest,
-    CerebellumListRequest, CerebellumPatchRequest, CerebellumProtocol, CerebellumUpsertRequest,
+    CerebellumDiscoverModelsRequest, CerebellumDraftSpec, CerebellumListRequest,
+    CerebellumPatchRequest, CerebellumProtocol, CerebellumUpsertRequest,
     EMBODIED_CONTROL_NAMESPACE, EmbodiedError, Result, SessionDetachRequest,
     SessionEmergencyStopRequest, SessionListRequest, SessionListResponse, SessionState,
     SessionTraceRequest,
@@ -112,6 +113,10 @@ pub struct WatchArgs {
 /// Subcommands under `om embodied cerebellum`.
 #[derive(Debug, Subcommand)]
 pub enum CerebellumCommand {
+    /// Show built-in Cerebellum protocols, canonical defaults, and curated models.
+    Catalog,
+    /// Discover live decision models from a supported multi-model gateway (e.g. `OpenRouter`).
+    Models(CerebellumModelsArgs),
     /// List registered remote Cerebellum endpoints.
     List(CerebellumListArgs),
     /// Inspect one registered remote Cerebellum.
@@ -128,11 +133,120 @@ pub enum CerebellumCommand {
         /// Cerebellum ID.
         id: String,
     },
-    /// Probe connectivity and inference latency of a registered remote Cerebellum.
-    Test {
-        /// Cerebellum ID.
-        id: String,
-    },
+    /// Probe connectivity and inference latency of a saved Cerebellum or an unsaved `--draft`.
+    Test(Box<CerebellumTestArgs>),
+}
+
+/// Filter arguments for `om embodied cerebellum models`.
+#[derive(Debug, Args)]
+pub struct CerebellumModelsArgs {
+    /// Target protocol supporting live model discovery (default `openrouter-decisions`).
+    #[arg(long, value_enum, default_value_t = CliProtocol::OpenrouterDecisions)]
+    pub protocol: CliProtocol,
+    /// Optional custom gateway base URL override.
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Optional case-insensitive substring filter over model ID and display name.
+    #[arg(long)]
+    pub query: Option<String>,
+    /// Only show models accepting image frames.
+    #[arg(long)]
+    pub vision: bool,
+    /// Only show free-tier (`$0`) models.
+    #[arg(long)]
+    pub free: bool,
+    /// Bypass the 5-minute server cache and fetch freshly from upstream.
+    #[arg(long)]
+    pub refresh: bool,
+}
+
+/// Arguments for `om embodied cerebellum test` (manual redacted `Debug`).
+#[derive(Args)]
+pub struct CerebellumTestArgs {
+    /// Existing Cerebellum ID to probe (omit when using `--draft`).
+    #[arg(conflicts_with = "draft")]
+    pub id: Option<String>,
+    /// Probe an unsaved draft Cerebellum configuration without persisting it.
+    #[arg(long, conflicts_with = "id")]
+    pub draft: bool,
+    /// Draft wire protocol driver (required with `--draft`).
+    #[arg(long, value_enum, requires = "draft")]
+    pub protocol: Option<CliProtocol>,
+    /// Optional draft HTTP(S) endpoint URL (defaults from protocol when available).
+    #[arg(long, requires = "draft")]
+    pub url: Option<String>,
+    /// Optional draft model identifier (required for `openrouter-decisions` and `openai-chat`).
+    #[arg(long, requires = "draft")]
+    pub model: Option<String>,
+    /// Optional draft supported action modes (repeatable; defaults from protocol when omitted).
+    #[arg(long = "mode", value_enum, requires = "draft")]
+    pub modes: Vec<CliActionMode>,
+    /// Draft endpoint accepts image/media frames.
+    #[arg(long, requires = "draft")]
+    pub vision: bool,
+    /// Optional draft continuous action space ID.
+    #[arg(long, requires = "draft")]
+    pub action_space_id: Option<String>,
+    /// Draft endpoint tracks stateful `session_id` + `/reset`.
+    #[arg(long, requires = "draft")]
+    pub stateful: bool,
+    /// Optional draft per-request HTTP timeout (ms).
+    #[arg(long, requires = "draft")]
+    pub timeout_ms: Option<u64>,
+    /// Optional draft `max_tokens` for `openai-chat`.
+    #[arg(long, requires = "draft")]
+    pub max_tokens: Option<u32>,
+    /// Optional draft normalized `reasoning_effort` hint.
+    #[arg(long, value_enum, requires = "draft")]
+    pub reasoning_effort: Option<CliReasoningEffort>,
+    /// Optional ephemeral API key for draft probe (never persisted).
+    #[arg(
+        long,
+        hide_env_values = true,
+        requires = "draft",
+        conflicts_with = "api_key_env",
+        conflicts_with = "reuse_secret_from"
+    )]
+    pub api_key: Option<String>,
+    /// Read ephemeral draft API key from an environment variable.
+    #[arg(
+        long,
+        requires = "draft",
+        conflicts_with = "api_key",
+        conflicts_with = "reuse_secret_from"
+    )]
+    pub api_key_env: Option<String>,
+    /// Reuse the stored vault secret from an existing saved Cerebellum ID for this draft probe.
+    #[arg(
+        long,
+        requires = "draft",
+        conflicts_with = "api_key",
+        conflicts_with = "api_key_env"
+    )]
+    pub reuse_secret_from: Option<String>,
+    /// Optional custom auth header name override for draft probe.
+    #[arg(long, requires = "draft")]
+    pub auth_header: Option<String>,
+    /// Repeatable extra driver JSON parameters (`KEY=JSON_VALUE`).
+    #[arg(long = "extra", requires = "draft")]
+    pub extra: Vec<String>,
+}
+
+impl fmt::Debug for CerebellumTestArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CerebellumTestArgs")
+            .field("id", &self.id)
+            .field("draft", &self.draft)
+            .field("protocol", &self.protocol)
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field(
+                "has_api_key",
+                &(self.api_key.is_some() || self.api_key_env.is_some()),
+            )
+            .field("reuse_secret_from", &self.reuse_secret_from)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Filter arguments for `om embodied cerebellum list`.
@@ -302,8 +416,16 @@ pub struct SessionTraceArgs {
 /// Wire protocol choice for CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliProtocol {
-    /// `TypeSafe` AI `SystemOne` (`/v1/systemone`), `OpenRouter` Decisions, or `DJev-serve`/`NanoJev` (`/api/evaluate`).
-    DjevEvaluate,
+    /// `OpenRouter` Decisions API (`https://openrouter.ai/api/alpha/decisions`, multi-model gateway).
+    OpenrouterDecisions,
+    /// `TypeSafe` AI `SystemOne` direct API (`https://api.typesafe.ai/v1/systemone`).
+    TypesafeSystemone,
+    /// Google Gemini Decisions direct API (`https://generativelanguage.googleapis.com/v1beta/decisions`).
+    GeminiDecisions,
+    /// `OpenAI` Decisions direct API (`https://api.openai.com/v1/decisions`).
+    OpenaiDecisions,
+    /// Local / self-hosted DJev-serve / `NanoJev` evaluate API (`/api/evaluate`).
+    DecisionEvaluate,
     /// OpenAI-compatible `/chat/completions` structured JSON.
     OpenaiChat,
     /// Remote VLA continuous action-chunk endpoint.
@@ -315,7 +437,11 @@ pub enum CliProtocol {
 impl From<CliProtocol> for CerebellumProtocol {
     fn from(value: CliProtocol) -> Self {
         match value {
-            CliProtocol::DjevEvaluate => Self::DjevEvaluate,
+            CliProtocol::OpenrouterDecisions => Self::OpenRouterDecisions,
+            CliProtocol::TypesafeSystemone => Self::TypeSafeSystemOne,
+            CliProtocol::GeminiDecisions => Self::GeminiDecisions,
+            CliProtocol::OpenaiDecisions => Self::OpenAiDecisions,
+            CliProtocol::DecisionEvaluate => Self::DecisionEvaluate,
             CliProtocol::OpenaiChat => Self::OpenAiChat,
             CliProtocol::ActionChunk => Self::ActionChunk,
             CliProtocol::HttpCustom => Self::HttpCustom,
@@ -412,13 +538,13 @@ pub struct CerebellumAddArgs {
     /// Remote wire protocol driver.
     #[arg(long, value_enum)]
     pub protocol: CliProtocol,
-    /// Remote HTTP(S) endpoint URL.
+    /// Optional remote HTTP(S) endpoint URL (uses canonical protocol default when omitted).
     #[arg(long)]
-    pub url: String,
+    pub url: Option<String>,
     /// Optional human display name.
     #[arg(long)]
     pub name: Option<String>,
-    /// Optional model identifier (required for `openai-chat`; optional for `djev-evaluate` e.g. `jev-latest`).
+    /// Optional model identifier (required for `openrouter-decisions` and `openai-chat`).
     #[arg(long)]
     pub model: Option<String>,
     /// Supported action modes (repeatable; defaults from protocol when omitted).
@@ -430,9 +556,6 @@ pub struct CerebellumAddArgs {
     /// Optional continuous action space ID.
     #[arg(long)]
     pub action_space_id: Option<String>,
-    /// Optional continuous observation space ID.
-    #[arg(long)]
-    pub observation_space_id: Option<String>,
     /// Endpoint tracks stateful `session_id` + `/reset`.
     #[arg(long)]
     pub stateful: bool,
@@ -486,6 +609,9 @@ impl fmt::Debug for CerebellumAddArgs {
 pub struct CerebellumPatchArgs {
     /// Existing Cerebellum identifier to patch.
     pub id: String,
+    /// Switch remote wire protocol driver.
+    #[arg(long, value_enum)]
+    pub protocol: Option<CliProtocol>,
     /// Replace display name.
     #[arg(long, conflicts_with = "clear_name")]
     pub name: Option<String>,
@@ -513,12 +639,6 @@ pub struct CerebellumPatchArgs {
     /// Clear action space ID.
     #[arg(long)]
     pub clear_action_space_id: bool,
-    /// Replace observation space ID.
-    #[arg(long, conflicts_with = "clear_observation_space_id")]
-    pub observation_space_id: Option<String>,
-    /// Clear observation space ID.
-    #[arg(long)]
-    pub clear_observation_space_id: bool,
     /// Toggle stateful session tracking (`true`/`false`).
     #[arg(long)]
     pub stateful: Option<bool>,
@@ -573,14 +693,18 @@ pub struct CerebellumPatchArgs {
     #[arg(long = "clear-extra")]
     pub clear_extra: Vec<String>,
     /// Promote this Cerebellum as global default for the specified `ActionMode`.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "clear_default_for_mode")]
     pub default_for_mode: Option<CliActionMode>,
+    /// Clear this Cerebellum as global default for the specified `ActionMode`.
+    #[arg(long, value_enum, conflicts_with = "default_for_mode")]
+    pub clear_default_for_mode: Option<CliActionMode>,
 }
 
 impl fmt::Debug for CerebellumPatchArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CerebellumPatchArgs")
             .field("id", &self.id)
+            .field("protocol", &self.protocol)
             .field("url", &self.url)
             .field("model", &self.model)
             .field(
@@ -907,6 +1031,28 @@ async fn dispatch_cerebellum(
     color: ColorMode,
 ) -> Result<()> {
     match action {
+        CerebellumCommand::Catalog => {
+            let catalog = handle.cerebellum_catalog().await.map_err(map_gw)?;
+            print_or_render(&catalog, json_mode, || {
+                ui::render_cerebellum_catalog(&catalog, color)
+            })
+        }
+        CerebellumCommand::Models(args) => {
+            let resp = handle
+                .cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+                    protocol: args.protocol.into(),
+                    endpoint: args.url,
+                    query: args.query,
+                    vision_only: args.vision,
+                    free_only: args.free,
+                    refresh: args.refresh,
+                })
+                .await
+                .map_err(map_gw)?;
+            print_or_render(&resp, json_mode, || {
+                ui::render_discovered_models(&resp, color)
+            })
+        }
         CerebellumCommand::List(args) => {
             let list = handle
                 .cerebellum_list(&CerebellumListRequest {
@@ -926,16 +1072,9 @@ async fn dispatch_cerebellum(
             })
         }
         CerebellumCommand::Add(args) => {
-            let resolved_api_key = if let Some(var_name) = args.api_key_env.as_deref() {
-                Some(read_env_secret(var_name)?)
-            } else {
-                args.api_key
-            };
-            let mut extra = serde_json::Map::new();
-            for entry in &args.extra {
-                let (k, v) = parse_extra_kv(entry)?;
-                extra.insert(k, v);
-            }
+            let resolved_api_key =
+                resolve_optional_api_key(args.api_key, args.api_key_env.as_deref())?;
+            let extra = parse_extra_map(&args.extra)?;
             let req = CerebellumUpsertRequest {
                 id: args.id,
                 display_name: args.name,
@@ -945,7 +1084,6 @@ async fn dispatch_cerebellum(
                 supported_action_modes: args.modes.into_iter().map(Into::into).collect(),
                 supports_vision: args.vision,
                 action_space_id: args.action_space_id,
-                observation_space_id: args.observation_space_id,
                 stateful_session: args.stateful,
                 timeout_ms: args.timeout_ms,
                 max_tokens: args.max_tokens,
@@ -963,11 +1101,8 @@ async fn dispatch_cerebellum(
             })
         }
         CerebellumCommand::Patch(args) => {
-            let resolved_api_key = if let Some(var_name) = args.api_key_env.as_deref() {
-                Some(read_env_secret(var_name)?)
-            } else {
-                args.api_key
-            };
+            let resolved_api_key =
+                resolve_optional_api_key(args.api_key, args.api_key_env.as_deref())?;
             let mut extra = BTreeMap::new();
             for entry in &args.extra {
                 let (k, v) = parse_extra_kv(entry)?;
@@ -987,16 +1122,13 @@ async fn dispatch_cerebellum(
                 (!modes.is_empty()).then(|| modes.into_iter().map(Into::into).collect());
             let req = CerebellumPatchRequest {
                 id: args.id,
+                protocol: args.protocol.map(Into::into),
                 display_name: field_patch_opt(args.name, args.clear_name),
                 endpoint: args.url,
                 model: field_patch_opt(args.model, args.clear_model),
                 supported_action_modes,
                 supports_vision: args.vision,
                 action_space_id: field_patch_opt(args.action_space_id, args.clear_action_space_id),
-                observation_space_id: field_patch_opt(
-                    args.observation_space_id,
-                    args.clear_observation_space_id,
-                ),
                 stateful_session: args.stateful,
                 timeout_ms: field_patch_opt(args.timeout_ms, args.clear_timeout_ms),
                 max_tokens: field_patch_opt(args.max_tokens, args.clear_max_tokens),
@@ -1010,6 +1142,7 @@ async fn dispatch_cerebellum(
                 auth_header_name: field_patch_opt(args.auth_header, args.clear_auth_header),
                 extra,
                 set_default_for_mode: args.default_for_mode.map(Into::into),
+                clear_default_for_mode: args.clear_default_for_mode.map(Into::into),
             };
             let item = handle.cerebellum_patch(&req).await.map_err(map_gw)?;
             print_or_render(&item, json_mode, || {
@@ -1026,13 +1159,66 @@ async fn dispatch_cerebellum(
                 }
             })
         }
-        CerebellumCommand::Test { id } => {
-            let report = handle.cerebellum_test(&id).await.map_err(map_gw)?;
+        CerebellumCommand::Test(args) => {
+            let report = if args.draft {
+                let protocol = args.protocol.ok_or_else(|| {
+                    EmbodiedError::InvalidArgument(
+                        "--protocol is required when probing with --draft".to_owned(),
+                    )
+                })?;
+                let resolved_api_key =
+                    resolve_optional_api_key(args.api_key, args.api_key_env.as_deref())?;
+                let extra = parse_extra_map(&args.extra)?;
+                let draft = CerebellumDraftSpec {
+                    protocol: protocol.into(),
+                    endpoint: args.url,
+                    model: args.model,
+                    supported_action_modes: args.modes.into_iter().map(Into::into).collect(),
+                    supports_vision: args.vision,
+                    action_space_id: args.action_space_id,
+                    stateful_session: args.stateful,
+                    timeout_ms: args.timeout_ms,
+                    max_tokens: args.max_tokens,
+                    reasoning_effort: args.reasoning_effort.map(Into::into),
+                    api_key: resolved_api_key,
+                    reuse_secret_from_id: args.reuse_secret_from,
+                    auth_header_name: args.auth_header,
+                    extra,
+                };
+                handle.cerebellum_test_draft(&draft).await.map_err(map_gw)?
+            } else {
+                let id = args.id.ok_or_else(|| {
+                    EmbodiedError::InvalidArgument(
+                        "specify <id> or pass --draft --protocol <protocol>".to_owned(),
+                    )
+                })?;
+                handle.cerebellum_test(&id).await.map_err(map_gw)?
+            };
             print_or_render(&report, json_mode, || {
                 ui::render_cerebellum_test(&report, color)
             })
         }
     }
+}
+
+fn resolve_optional_api_key(
+    api_key: Option<String>,
+    api_key_env: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(var_name) = api_key_env {
+        Ok(Some(read_env_secret(var_name)?))
+    } else {
+        Ok(api_key)
+    }
+}
+
+fn parse_extra_map(entries: &[String]) -> Result<serde_json::Map<String, Value>> {
+    let mut extra = serde_json::Map::new();
+    for entry in entries {
+        let (k, v) = parse_extra_kv(entry)?;
+        extra.insert(k, v);
+    }
+    Ok(extra)
 }
 
 #[allow(clippy::too_many_lines)]

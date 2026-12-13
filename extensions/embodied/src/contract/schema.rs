@@ -12,14 +12,16 @@ use serde_json::json;
 use super::{
     CONTROL_BODY_BIND_CEREBELLUM, CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK,
     CONTROL_BODY_PATCH, CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE,
-    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET,
+    CONTROL_BODY_TOKEN_REVOKE, CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT,
+    CONTROL_CEREBELLUM_CATALOG, CONTROL_CEREBELLUM_DISCOVER_MODELS, CONTROL_CEREBELLUM_GET,
     CONTROL_CEREBELLUM_LIST, CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE,
     CONTROL_CEREBELLUM_TEST, CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH,
     CONTROL_SESSION_EMERGENCY_STOP, CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST,
-    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, EMBODIED_CONTROL_NAMESPACE,
-    MAX_IDENTIFIER_LEN, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE,
-    SIGNAL_SUFFIX_REGISTRY_CHANGED, SIGNAL_SUFFIX_SESSION_CHANGED, SIGNAL_SUFFIX_SESSION_EMERGENCY,
-    SIGNAL_SUFFIX_SESSION_ESCALATED, SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, signal_name,
+    CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG, CerebellumProtocol,
+    EMBODIED_CONTROL_NAMESPACE, MAX_IDENTIFIER_LEN, SIGNAL_SUFFIX_BODY_OFFLINE,
+    SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED, SIGNAL_SUFFIX_SESSION_CHANGED,
+    SIGNAL_SUFFIX_SESSION_EMERGENCY, SIGNAL_SUFFIX_SESSION_ESCALATED,
+    SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED, signal_name,
 };
 
 fn empty_object_schema() -> Value {
@@ -47,12 +49,12 @@ fn nullable_string_prop(desc: &str) -> Value {
 }
 
 fn protocol_enum() -> Value {
-    json!([
-        "djev_evaluate",
-        "open_ai_chat",
-        "action_chunk",
-        "http_custom"
-    ])
+    Value::Array(
+        CerebellumProtocol::ALL
+            .iter()
+            .map(|p| Value::String(p.as_str().to_owned()))
+            .collect(),
+    )
 }
 
 fn action_mode_enum() -> Value {
@@ -150,7 +152,7 @@ fn list_filter_schema() -> Value {
     })
 }
 
-/// Builds the complete self-described [`ControlServiceSpec`] (24 actions, `interface = "embodied@1.0"`)
+/// Builds the complete self-described [`ControlServiceSpec`] (26 actions, `interface = "embodied@1.0"`)
 /// for the given Control Plane `namespace`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -170,6 +172,28 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                 "Validate declarative runtime configuration, Reverse-WS listener bind, vault readiness, and registry diagnostics (backs ext.config.test and om embodied doctor)",
             )
             .with_input_schema(empty_object_schema()),
+            ControlActionSpec::new(
+                CONTROL_CEREBELLUM_CATALOG,
+                "Return built-in Cerebellum protocol descriptors, default endpoints/headers/env vars, and curated recommended decision models",
+            )
+            .with_input_schema(empty_object_schema()),
+            ControlActionSpec::new(
+                CONTROL_CEREBELLUM_DISCOVER_MODELS,
+                "Fetch live decision models (pricing, modalities, context window) from a supported multi-model gateway such as OpenRouter Decisions",
+            )
+            .with_input_schema(json!({
+                "type": "object",
+                "required": ["protocol"],
+                "properties": {
+                    "protocol": { "type": "string", "enum": protocol_enum(), "description": "Target protocol supporting live discovery (e.g. 'openrouter_decisions')." },
+                    "endpoint": { "type": "string", "minLength": 1, "description": "Optional custom gateway URL (operator Control actor only)." },
+                    "query": { "type": "string", "description": "Optional case-insensitive substring filter over model ID or name." },
+                    "vision_only": { "type": "boolean", "default": false, "description": "Only return models supporting image inputs." },
+                    "free_only": { "type": "boolean", "default": false, "description": "Only return free-tier ($0) models." },
+                    "refresh": { "type": "boolean", "default": false, "description": "Bypass the in-memory TTL cache and fetch freshly." }
+                },
+                "additionalProperties": false
+            })),
             ControlActionSpec::new(
                 CONTROL_CEREBELLUM_LIST,
                 "List registered remote Cerebellum endpoints and mode defaults with optional protocol/action_mode filters",
@@ -193,17 +217,16 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             )
             .with_input_schema(json!({
                 "type": "object",
-                "required": ["id", "protocol", "endpoint"],
+                "required": ["id", "protocol"],
                 "properties": {
                     "id": id_prop("Unique Cerebellum identifier."),
                     "display_name": { "type": "string", "description": "Optional human-friendly display name." },
                     "protocol": { "type": "string", "enum": protocol_enum(), "description": "Remote wire protocol driver." },
-                    "endpoint": { "type": "string", "minLength": 1, "description": "Remote HTTP(S) endpoint URL." },
-                    "model": { "type": "string", "description": "Optional model identifier (required for open_ai_chat; optional for djev_evaluate e.g. 'jev-latest')." },
+                    "endpoint": { "type": "string", "minLength": 1, "description": "Optional HTTP(S) endpoint URL (defaults to canonical vendor URL when available)." },
+                    "model": { "type": "string", "description": "Model identifier (required for openrouter_decisions and open_ai_chat; optional for direct vendor decision protocols)." },
                     "supported_action_modes": { "type": "array", "items": { "type": "string", "enum": action_mode_enum(), "description": "Supported ActionMode." }, "description": "Supported action modes (defaults from protocol when empty)." },
                     "supports_vision": { "type": "boolean", "default": false, "description": "Whether this endpoint accepts visual/media frames." },
                     "action_space_id": { "type": "string", "description": "Optional continuous action space identifier." },
-                    "observation_space_id": { "type": "string", "description": "Optional continuous observation space identifier." },
                     "stateful_session": { "type": "boolean", "default": false, "description": "Whether the endpoint maintains stateful session_id + /reset." },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "description": "Optional per-request HTTP timeout override in milliseconds (50..=60000)." },
                     "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional max_tokens cap for open_ai_chat." },
@@ -211,8 +234,8 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "fallback_id": id_prop("Optional registered fallback Cerebellum ID."),
                     "api_key": { "type": "string", "description": "Write-only API key stored encrypted in EmbodiedVault (never echoed)." },
                     "clear_api_key": { "type": "boolean", "default": false, "description": "Delete any stored API key from EmbodiedVault." },
-                    "auth_header_name": { "type": "string", "description": "Optional custom auth header name (defaults to Authorization: Bearer)." },
-                    "extra": { "type": "object", "description": "Optional non-secret driver options (e.g. deep-merged into open_ai_chat request body protecting model/messages/stream, or djev_evaluate 'dialect': 'typesafe_systemone' | 'openrouter_decisions' | 'local_evaluate')." },
+                    "auth_header_name": { "type": "string", "description": "Optional custom auth header name (overrides protocol default header)." },
+                    "extra": { "type": "object", "description": "Optional non-secret protocol options (e.g. OpenRouter 'provider' routing preferences, Gemini image 'resolution', or open_ai_chat body fields)." },
                     "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to bind this Cerebellum as global default for." }
                 },
                 "additionalProperties": false
@@ -226,13 +249,13 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                 "required": ["id"],
                 "properties": {
                     "id": id_prop("Existing Cerebellum identifier."),
+                    "protocol": { "type": "string", "enum": protocol_enum(), "description": "Optional replacement wire protocol driver." },
                     "display_name": nullable_string_prop("Replace or clear (null) display_name."),
                     "endpoint": { "type": "string", "minLength": 1, "description": "Replacement HTTP(S) endpoint URL." },
                     "model": nullable_string_prop("Replace or clear (null) model identifier."),
                     "supported_action_modes": { "type": "array", "items": { "type": "string", "enum": action_mode_enum(), "description": "Supported ActionMode." }, "description": "Replacement supported action modes." },
                     "supports_vision": { "type": "boolean", "description": "Update vision capability flag." },
                     "action_space_id": nullable_string_prop("Replace or clear (null) action_space_id."),
-                    "observation_space_id": nullable_string_prop("Replace or clear (null) observation_space_id."),
                     "stateful_session": { "type": "boolean", "description": "Update stateful_session toggle." },
                     "timeout_ms": { "type": ["integer", "null"], "minimum": 50, "maximum": 60000, "description": "Replace or clear (null) per-request timeout_ms (50..=60000)." },
                     "max_tokens": { "type": ["integer", "null"], "minimum": 1, "description": "Replace or clear (null) max_tokens cap." },
@@ -241,8 +264,9 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "api_key": { "type": "string", "description": "Write-only replacement API key stored in EmbodiedVault." },
                     "clear_api_key": { "type": "boolean", "default": false, "description": "Clear any stored API key from EmbodiedVault." },
                     "auth_header_name": nullable_string_prop("Replace or clear (null) custom auth header name."),
-                    "extra": { "type": "object", "description": "Partial extra key updates (non-null upserts key, null deletes key; top-level model/messages/stream are protected)." },
-                    "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to promote this Cerebellum as global default for." }
+                    "extra": { "type": "object", "description": "Partial extra key updates (non-null upserts key, null deletes key)." },
+                    "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to promote this Cerebellum as global default for." },
+                    "clear_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode whose global default binding should be cleared." }
                 },
                 "additionalProperties": false
             })),
@@ -253,9 +277,37 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             .with_input_schema(cerebellum_id_schema("Target Cerebellum identifier.")),
             ControlActionSpec::new(
                 CONTROL_CEREBELLUM_TEST,
-                "Probe live connectivity and inference latency of a registered remote Cerebellum, resetting its circuit breaker if healthy",
+                "Probe live connectivity and latency of either a saved Cerebellum (id, resetting its circuit breaker on pass) or an unsaved draft config (draft)",
             )
-            .with_input_schema(cerebellum_id_schema("Target Cerebellum identifier.")),
+            .with_input_schema(json!({
+                "type": "object",
+                "properties": {
+                    "id": id_prop("Saved Cerebellum identifier to probe (mutually exclusive with draft)."),
+                    "draft": {
+                        "type": "object",
+                        "required": ["protocol"],
+                        "properties": {
+                            "protocol": { "type": "string", "enum": protocol_enum(), "description": "Wire protocol driver to test." },
+                            "endpoint": { "type": "string", "minLength": 1, "description": "Optional HTTP(S) endpoint URL (defaults from protocol when available)." },
+                            "model": { "type": "string", "description": "Model identifier (required for openrouter_decisions and open_ai_chat)." },
+                            "supported_action_modes": { "type": "array", "items": { "type": "string", "enum": action_mode_enum(), "description": "Supported ActionMode." }, "description": "Optional supported action modes." },
+                            "supports_vision": { "type": "boolean", "default": false, "description": "Whether the draft endpoint accepts visual frames." },
+                            "action_space_id": { "type": "string", "description": "Optional continuous action space identifier." },
+                            "stateful_session": { "type": "boolean", "default": false, "description": "Optional stateful session toggle." },
+                            "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "description": "Optional probe timeout in milliseconds." },
+                            "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional max_tokens cap for open_ai_chat." },
+                            "reasoning_effort": { "type": "string", "enum": reasoning_effort_enum(), "description": "Optional reasoning_effort hint." },
+                            "api_key": { "type": "string", "description": "Ephemeral plaintext API key for this probe (never persisted)." },
+                            "reuse_secret_from_id": id_prop("Optional saved Cerebellum ID whose encrypted vault key is reused for this probe."),
+                            "auth_header_name": { "type": "string", "description": "Optional custom auth header name." },
+                            "extra": { "type": "object", "description": "Optional non-secret protocol options." }
+                        },
+                        "additionalProperties": false,
+                        "description": "Unsaved draft Cerebellum configuration to probe before saving."
+                    }
+                },
+                "additionalProperties": false
+            })),
             ControlActionSpec::new(
                 CONTROL_BODY_LIST,
                 "List registered Bodies with live connectivity, handshake metadata, and session state (with optional filters)",
@@ -339,7 +391,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             .with_input_schema(safety_lock_schema()),
             ControlActionSpec::new(
                 CONTROL_BODY_LOCK,
-                "Explicitly engage a Body's safety lock and send SoftPause (callable by operator Control or authorized safety extensions)",
+                "Explicitly engage a Body's safety lock and send SafetyLock (callable by operator Control or authorized safety extensions)",
             )
             .with_input_schema(safety_lock_schema()),
             ControlActionSpec::new(

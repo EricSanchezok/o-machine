@@ -156,7 +156,10 @@ async fn run_once(
     info!(body_id = %body_id, connection_id, url = %url, "Body connected via ForwardWsTransport");
 
     let mut last_seq: u64 = 0;
-    let mut ping_interval = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(500)));
+    let heartbeat_period_ms = heartbeat_ms.max(500);
+    let liveness_timeout = Duration::from_millis(heartbeat_period_ms.saturating_mul(3));
+    let mut last_alive_at = tokio::time::Instant::now();
+    let mut ping_interval = tokio::time::interval(Duration::from_millis(heartbeat_period_ms));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = ping_interval.tick().await;
 
@@ -167,6 +170,10 @@ async fn run_once(
                 break "closed by host".to_owned();
             }
             _ = ping_interval.tick() => {
+                if last_alive_at.elapsed() > liveness_timeout {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    break "heartbeat pong timeout".to_owned();
+                }
                 let ping = BodyOutboundEnvelope::Ping { timestamp_ms: unix_now_ms() };
                 if send_ws_json(&mut ws_sink, &ping).await.is_err() {
                     break "heartbeat write failed".to_owned();
@@ -183,9 +190,10 @@ async fn run_once(
             maybe_in = ws_stream.next() => {
                 match maybe_in {
                     Some(Ok(Message::Text(text))) => {
+                        last_alive_at = tokio::time::Instant::now();
                         match serde_json::from_str::<BodyInboundEnvelope>(text.as_str()) {
                             Ok(env) => {
-                                if !dispatch_inbound_envelope(body_id, env, &mut last_seq, event_tx).await {
+                                if !dispatch_inbound_envelope(body_id, connection_id, env, &mut last_seq, event_tx).await {
                                     break "event receiver dropped".to_owned();
                                 }
                             }
@@ -195,9 +203,11 @@ async fn run_once(
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        last_alive_at = tokio::time::Instant::now();
                         if let Ok(decoded) = MediaFrameCodec::decode(&bin)
                             && event_tx.send(BodyTransportEvent::MediaFrame {
                                 body_id: body_id.to_owned(),
+                                connection_id,
                                 frame: decoded,
                             }).await.is_err()
                         {
@@ -205,9 +215,13 @@ async fn run_once(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
+                        last_alive_at = tokio::time::Instant::now();
                         let _ = ws_sink.send(Message::Pong(p)).await;
                     }
-                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        last_alive_at = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | None => break "peer closed connection".to_owned(),
                     Some(Err(err)) => break format!("websocket error: {err}"),
                 }

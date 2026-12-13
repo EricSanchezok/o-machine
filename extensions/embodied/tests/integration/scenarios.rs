@@ -106,19 +106,18 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
     let cereb_cfg = MockCerebellumConfig::default();
     let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
 
-    // Register DJev cerebellum + body + mint Bearer token.
+    // Register local DecisionEvaluate cerebellum + body + mint Bearer token.
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "djev_fast".to_owned(),
             display_name: Some("Mock DJev".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: mock_cereb.base_url.clone(),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(mock_cereb.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(2_000),
             max_tokens: None,
@@ -932,6 +931,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         code: "thermal_overheat".to_owned(),
         summary: "Actuator temperature exceeded safe threshold".to_owned(),
         frame_id: Some("frm_emerg_1".to_owned()),
+        frame: None,
     })
     .await?;
 
@@ -1047,14 +1047,14 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
 }
 
 /// Scenario 6:
-/// - Multi-Cerebellum routing across `OpenAI`, `ActionChunk` (stateful `/reset` + `stop_probability`),
-///   and `CustomHttp` drivers
+/// - Multi-Cerebellum routing across `OpenAiChat`, `ActionChunk` (stateful `/reset` + `stop_probability`),
+///   and `HttpCustom` drivers
 /// - Incompatible `action_space_id` rejection at bind time
 /// - Circuit-breaker automatic failover to `fallback_id`
-/// - `cerebellum_override = "none"` Brain-only mode
+/// - Operator live hot-rebind (`body.bind_cerebellum` -> `vla_arm` -> Brain-only `None` + `/reset`)
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> TestResult {
+async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_live_hot_rebind() -> TestResult {
     let tmp = tempdir()?;
     let cfg = EmbodiedRuntimeConfig {
         circuit_breaker_threshold: 2,
@@ -1083,12 +1083,11 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "openai_fb".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::OpenAiChat,
-            endpoint: format!("{}/v1/chat/completions", fallback_srv.base_url),
+            endpoint: Some(format!("{}/v1/chat/completions", fallback_srv.base_url)),
             model: Some("mock-fast-llm".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice, ActionMode::StructuredCommand],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(1_000),
             max_tokens: Some(96),
@@ -1108,12 +1107,11 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "custom_primary".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::HttpCustom,
-            endpoint: format!("{}/custom", primary_srv.base_url),
+            endpoint: Some(format!("{}/custom", primary_srv.base_url)),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(1_000),
             max_tokens: None,
@@ -1134,12 +1132,11 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "vla_arm".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: vla_srv.base_url.clone(),
+            endpoint: Some(vla_srv.base_url.clone()),
             model: Some("smolvla-mock".to_owned()),
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
             action_space_id: Some("arm_7dof_v1".to_owned()),
-            observation_space_id: None,
             stateful_session: true,
             timeout_ms: Some(1_000),
             max_tokens: None,
@@ -1159,12 +1156,11 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
             id: "vla_wrong_space".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: vla_srv.base_url.clone(),
+            endpoint: Some(vla_srv.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
             action_space_id: Some("different_space".to_owned()),
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(1_000),
             max_tokens: None,
@@ -1339,23 +1335,17 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         "recovered custom_primary must resume executing opt_a after passing cerebellum.test"
     );
 
-    // Switch per-directive to stateful `vla_arm` (`ActionChunk`), verify chunk execution + `/reset` on detach!
-    harness.oracle.push_turn(vec![CapabilityCall::new(
-        "c3",
-        cap_dir.clone(),
-        json!({ "intent": "Reach target", "cerebellum_override": "vla_arm" }),
-    )]);
+    // Operator live hot-rebind to stateful `vla_arm` (`ActionChunk`) while Bot stays attached!
     harness
         .admin
-        .bots()
-        .talk(&proto::control::BotTalkRequest {
-            bot_id: bot.id.clone(),
-            parts: vec![Part::text("Switch to vla_arm.")],
-            priority: proto::event::Priority::Normal,
-            idempotency_key: None,
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "hybrid_bot".to_owned(),
+            cerebellum_id: Some("vla_arm".to_owned()),
         })
         .await?;
-    let _ = harness.wait_bot_call_idle(&bot.id, "c3").await?;
+    let snap_vla = harness.admin.embodied_session_inspect("hybrid_bot").await?;
+    assert_eq!(snap_vla.active_cerebellum_id.as_deref(), Some("vla_arm"));
+    assert_eq!(snap_vla.state, SessionState::CerebellumActive);
 
     body.send_perception(simple_perception(4, "vla tick", None))
         .await?;
@@ -1368,32 +1358,24 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
                 .any(|e| matches!(&e.payload, BodyExecutePayload::ActionChunk { steps, .. } if steps.len() == 2))
         })
         .await,
-        "vla_arm must dispatch ActionChunk payload"
+        "vla_arm must dispatch ActionChunk payload after operator live hot-rebind"
     );
 
-    // Switch to `cerebellum_override = "none"` (Brain-only) -> triggers stateful `/reset` on `vla_arm`!
-    harness.oracle.push_turn(vec![CapabilityCall::new(
-        "c4",
-        cap_dir,
-        json!({ "intent": "Manual Brain-only inspection", "cerebellum_override": "none" }),
-    )]);
+    // Operator live hot-rebind to Brain-only (`None`) -> triggers stateful `/reset` on `vla_arm`
+    // and pauses the session (`CerebellumActive -> ReadyIdle`) without dropping the Bot lease!
     harness
         .admin
-        .bots()
-        .talk(&proto::control::BotTalkRequest {
-            bot_id: bot.id.clone(),
-            parts: vec![Part::text("Switch to Brain-only.")],
-            priority: proto::event::Priority::Normal,
-            idempotency_key: None,
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "hybrid_bot".to_owned(),
+            cerebellum_id: None,
         })
         .await?;
-    let _ = harness.wait_bot_call_idle(&bot.id, "c4").await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
             !vla_cfg.reset_calls.lock().await.is_empty()
         })
         .await,
-        "switching away from stateful VLA must call POST /reset"
+        "switching away from stateful VLA via live hot-rebind must call POST /reset"
     );
     let snap_none = harness.admin.embodied_session_inspect("hybrid_bot").await?;
     assert_eq!(snap_none.state, SessionState::ReadyIdle);
@@ -1403,6 +1385,7 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
     harness
         .oracle
         .push_turn(vec![CapabilityCall::new("c5", cap_detach, json!({}))]);
+    let _ = &cap_dir;
     harness
         .admin
         .bots()
@@ -1872,13 +1855,12 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "djev_tool_resume".to_owned(),
             display_name: None,
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: djev_server.base_url.clone(),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(djev_server.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(2_000),
             max_tokens: None,
@@ -1898,12 +1880,11 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
             id: "vla_rtc".to_owned(),
             display_name: None,
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: chunk_server.base_url.clone(),
+            endpoint: Some(chunk_server.base_url.clone()),
             model: None,
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
             action_space_id: Some("arm_2dof".to_owned()),
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(2_000),
             max_tokens: None,
@@ -2231,12 +2212,11 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
             id: "vla_lockstep".to_owned(),
             display_name: Some("Lockstep VLA".to_owned()),
             protocol: CerebellumProtocol::ActionChunk,
-            endpoint: chunk_server.base_url.clone(),
+            endpoint: Some(chunk_server.base_url.clone()),
             model: Some("smolvla-test".to_owned()),
             supported_action_modes: vec![ActionMode::ActionChunk],
             supports_vision: false,
             action_space_id: Some("arm_2dof".to_owned()),
-            observation_space_id: None,
             stateful_session: true,
             timeout_ms: Some(1_500),
             max_tokens: None,
@@ -2366,6 +2346,7 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
         halt_cerebellum: true,
         summary: "Task 1 finished".to_owned(),
         frame_id: None,
+        frame: None,
     })
     .await?;
 
@@ -2415,6 +2396,7 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
         halt_cerebellum: true,
         summary: "Task 2 finished".to_owned(),
         frame_id: None,
+        frame: None,
     })
     .await?;
 
@@ -3220,6 +3202,7 @@ async fn scenario_12_live_realtime_and_embodied_floor_control_linkage() -> TestR
         code: "collision_detected".to_owned(),
         summary: "joint torque limit".to_owned(),
         frame_id: None,
+        frame: None,
     })
     .await?;
     assert!(
@@ -3323,7 +3306,7 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
         embodied_svc.interface,
         Some(expected_embodied_iface.clone())
     );
-    assert_eq!(embodied_svc.actions.len(), 24);
+    assert_eq!(embodied_svc.actions.len(), 26);
     for act in &embodied_svc.actions {
         assert!(
             act.input_schema.is_some(),
@@ -3404,12 +3387,11 @@ async fn scenario_13_client_solid_api_sense_patch_signals_acl_and_multi_instance
             id: "oai_s1".to_owned(),
             display_name: Some("Initial OAI".to_owned()),
             protocol: CerebellumProtocol::OpenAiChat,
-            endpoint: format!("{}/v1/chat/completions", cereb_server.base_url),
+            endpoint: Some(format!("{}/v1/chat/completions", cereb_server.base_url)),
             model: Some("fast-vlm".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(2_000),
             max_tokens: Some(128),
@@ -3960,25 +3942,19 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
     let cereb_cfg = MockCerebellumConfig::default();
     let cereb_server = MockCerebellumServer::start(cereb_cfg.clone()).await?;
 
-    // 1. Register TypeSafe SystemOne dialect using `/v1` base prefix + explicit `extra.dialect`
+    // 1. Register first-class TypeSafe SystemOne using `/v1` base prefix
     //    (verifies no `/v1/v1/systemone` double-path regression) and verify live `cerebellum.test`.
-    let mut ts_extra = Map::new();
-    ts_extra.insert(
-        "dialect".to_owned(),
-        serde_json::Value::String("typesafe_systemone".to_owned()),
-    );
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "typesafe_jev".to_owned(),
             display_name: Some("TypeSafe Jev".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: format!("{}/v1", cereb_server.base_url),
+            protocol: CerebellumProtocol::TypeSafeSystemOne,
+            endpoint: Some(format!("{}/v1", cereb_server.base_url)),
             model: Some("jev-latest".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(2_000),
             max_tokens: None,
@@ -3987,7 +3963,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             api_key: Some("apikey_mock_typesafe".to_owned()),
             clear_api_key: false,
             auth_header_name: None,
-            extra: ts_extra,
+            extra: Map::new(),
             set_default_for_mode: None,
         })
         .await?;
@@ -3998,25 +3974,19 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         .await?;
     assert!(probe.ok, "TypeSafe SystemOne probe failed: {probe:?}");
 
-    // Also verify OpenRouter Decisions dialect using `/api/alpha` base prefix + explicit `extra.dialect`
+    // Also verify first-class OpenRouter Decisions using `/api/alpha` base prefix
     // (verifies no `/api/alpha/api/alpha/decisions` double-path regression and `choices` parsing).
-    let mut or_extra = Map::new();
-    or_extra.insert(
-        "dialect".to_owned(),
-        serde_json::Value::String("openrouter_decisions".to_owned()),
-    );
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
             id: "openrouter_jev".to_owned(),
             display_name: Some("OpenRouter Decisions".to_owned()),
-            protocol: CerebellumProtocol::DjevEvaluate,
-            endpoint: format!("{}/api/alpha", cereb_server.base_url),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha", cereb_server.base_url)),
             model: Some("~typesafe/jev-latest".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
-            observation_space_id: None,
             stateful_session: false,
             timeout_ms: Some(2_000),
             max_tokens: None,
@@ -4025,7 +3995,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             api_key: None,
             clear_api_key: false,
             auth_header_name: None,
-            extra: or_extra,
+            extra: Map::new(),
             set_default_for_mode: None,
         })
         .await?;
@@ -4174,8 +4144,18 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
             name: "speed_mode".into(),
             instructions: "Choose a pace".into(),
             choices: [("walk".into(), "Walk".into()), ("run".into(), "Run".into())].into(),
+            min_hold_ms: None,
+            switch_margin: None,
         }],
-        topics: [("notice".into(), "Ask about the route".into())].into(),
+        topics: [(
+            "notice".into(),
+            om_ext_embodied::contract::BodyProjectionTopic::new(
+                "Ask about the route",
+                om_ext_embodied::EscalationUrgency::Normal,
+                false,
+            ),
+        )]
+        .into(),
         suppress_confidence_escalation: true,
     });
     let mut dense = fresh.clone();
@@ -4267,7 +4247,14 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
 #[tokio::test]
 async fn shared_body_manual_survives_duplicate_connections_and_disconnect() -> TestResult {
     let tmp = tempdir()?;
-    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    let harness = EmbodiedHarness::start(
+        tmp.path(),
+        EmbodiedRuntimeConfig {
+            disconnect_grace_secs: 1,
+            ..EmbodiedRuntimeConfig::default()
+        },
+    )
+    .await?;
     let mut bodies = Vec::new();
     for name in ["island", "forest"] {
         harness
@@ -4574,8 +4561,11 @@ async fn dialogue_formats_rfc3339_and_interrupted_work_notifies_once_across_reco
             lines: vec![om_ext_embodied::Utterance {
                 sequence: 1,
                 received_at_ms: 1_797_095_708_000,
+                channel: om_ext_embodied::DialogueChannel::Public,
+                peer: None,
                 speaker: "Kai".to_owned(),
                 text: "Wait by the bridge".to_owned(),
+                relevant: true,
                 scene: json!({ "biome": "river" }),
             }],
         })
@@ -4639,6 +4629,2152 @@ async fn dialogue_formats_rfc3339_and_interrupted_work_notifies_once_across_reco
     );
 
     body3.disconnect().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 15:
+/// - Superseding reconnect resets per-connection perception sequence & slot immediately (no deafness).
+/// - Operator safety lock cannot be cleared by `BodyEvent::SafetyLockChanged(false)`.
+/// - `EmergencyHold` cannot be cleared by `BodyEvent::HumanTakeover(false)` and rejects `set_directive`.
+/// - `observe` omits S1 `options[]` and truncates oversized `state` into valid JSON.
+/// - `BodyProjectionTopic` drives urgency + `halt_cerebellum` -> `HaltedByEscalation` + operator safety lock.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_observe() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = EmbodiedRuntimeConfig {
+        default_max_rate_hz: 20,
+        default_switch_margin: 0.0,
+        default_min_commit_ms: 0,
+        escalation_confirm_ticks: 1,
+        ..EmbodiedRuntimeConfig::default()
+    };
+    let harness = EmbodiedHarness::start(tmp.path(), cfg).await?;
+    let cereb_cfg = MockCerebellumConfig::default();
+    let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "djev_s15".to_owned(),
+            display_name: Some("S15 DJev".to_owned()),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("s15-secret".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: Some(ActionMode::DiscreteChoice),
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "hard_bot".to_owned(),
+            display_name: Some("Hardening Bot".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("djev_s15".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: true,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok = harness.admin.embodied_body_token_create("hard_bot").await?;
+    let mut hs = make_handshake(
+        "hard_bot",
+        true,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.supports_projection_context = true;
+    let body1 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("hard_bot")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    // Attach first (starts SafetyLocked because require_safety_unlock=true),
+    // then operator unlocks, then Bot sets directive.
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    let cap_observe =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_OBSERVE);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s15_a",
+        cap_attach,
+        json!({ "body_id": "hard_bot" }),
+    )]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("s15-bot", "Hardening test bot")
+                .with_parts(vec![Part::text("Attach hard_bot.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    harness
+        .admin
+        .embodied_body_unlock(&BodySafetyLockRequest {
+            body_id: "hard_bot".to_owned(),
+            reason: Some("start test".to_owned()),
+        })
+        .await?;
+
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s15_d",
+        cap_dir.clone(),
+        json!({ "body_id": "hard_bot", "intent": "Patrol perimeter" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Start patrolling.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 1. Send seq=10 on conn1 -> executes.
+    let mut p10 = simple_perception(10, "conn1 frame 10", None);
+    let rev1 = harness
+        .admin
+        .embodied_session_inspect("hard_bot")
+        .await?
+        .directive_revision;
+    p10.projection = Some(om_ext_embodied::contract::BodyProjection {
+        directive_revision: rev1,
+        decision_axes: Vec::new(),
+        topics: BTreeMap::new(),
+        suppress_confidence_escalation: true,
+    });
+    body1.send_perception(p10).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body1.executes.lock().await.is_empty()
+        })
+        .await,
+        "conn1 seq=10 should execute"
+    );
+
+    // 2. Superseding reconnect WITHOUT closing body1 first:
+    //    resets connection state (CerebellumActive -> ReadyIdle, last_perception_sequence -> 0)
+    //    so a fresh directive + seq=1 perception on conn2 executes immediately (no deafness!).
+    let body2 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("hard_bot")
+                .await
+                .is_ok_and(|s| {
+                    s.state == SessionState::ReadyIdle && s.last_perception_sequence == 0
+                })
+        })
+        .await,
+        "superseding reconnect must reset state to ReadyIdle and last_perception_sequence to 0"
+    );
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s15_d2",
+        cap_dir.clone(),
+        json!({ "body_id": "hard_bot", "intent": "Resume patrol on conn2" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Resume patrol on conn2.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let rev2 = harness
+        .admin
+        .embodied_session_inspect("hard_bot")
+        .await?
+        .directive_revision;
+    let mut p1 = simple_perception(1, "conn2 fresh frame 1", None);
+    p1.state = json!({ "huge": "z".repeat(12_000), "seq": 1 });
+    p1.projection = Some(om_ext_embodied::contract::BodyProjection {
+        directive_revision: rev2,
+        decision_axes: Vec::new(),
+        topics: BTreeMap::new(),
+        suppress_confidence_escalation: true,
+    });
+    body2.send_perception(p1).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body2.executes.lock().await.is_empty()
+        })
+        .await,
+        "superseding conn2 seq=1 must NOT be dropped by conn1's last_perception_sequence=10"
+    );
+
+    // 3. `observe` must omit S1 `options[]` and cleanly truncate oversized state into valid JSON.
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s15_obs",
+        cap_observe,
+        json!({ "body_id": "hard_bot" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Observe now")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let raw_events = harness
+        .admin
+        .control(
+            "event.list",
+            json!({ "timeline": format!("bot:{}", bot.id), "limit": 50 }),
+        )
+        .await?;
+    let events: Vec<proto::event::Event> =
+        serde_json::from_value(raw_events.payload["events"].clone())?;
+    let obs_text = events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult { call_id, parts, .. } if call_id == "s15_obs" => {
+                parts.iter().find_map(|p| p.as_text())
+            }
+            _ => None,
+        })
+        .ok_or("missing s15_obs capability result")?;
+    assert!(
+        obs_text.starts_with("<untrusted_body_telemetry body=\"hard_bot\">\n"),
+        "observe output must be wrapped in untrusted_body_telemetry: {obs_text}"
+    );
+    assert!(
+        obs_text.contains("state: {\"observed\":true}"),
+        "observe output must contain compact valid state JSON: {obs_text}"
+    );
+    assert!(
+        !obs_text.contains("\noptions:") && !obs_text.contains("\"opt_a\""),
+        "observe must omit S1 discrete options[] from Brain context: {obs_text}"
+    );
+
+    // 4. Operator safety lock MUST NOT be bypassed by BodyEvent::SafetyLockChanged(false).
+    harness
+        .admin
+        .embodied_body_lock(&BodySafetyLockRequest {
+            body_id: "hard_bot".to_owned(),
+            reason: Some("operator lock".to_owned()),
+        })
+        .await?;
+    body2
+        .send_event(BodyEvent::SafetyLockChanged {
+            locked: false,
+            reason: "body claims unlocked".to_owned(),
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let locked_snap = harness.admin.embodied_session_inspect("hard_bot").await?;
+    assert!(locked_snap.safety_locked);
+    assert!(locked_snap.operator_safety_locked);
+    assert!(!locked_snap.body_safety_locked);
+
+    // 5. Operator emergency_stop MUST NOT be bypassed by BodyEvent::HumanTakeover(false);
+    //    and EmergencyHold (from BodyEvent::Emergency) MUST reject set_directive.
+    harness
+        .admin
+        .embodied_session_emergency_stop(&SessionEmergencyStopRequest {
+            body_id: Some("hard_bot".to_owned()),
+            reason: Some("e-stop".to_owned()),
+        })
+        .await?;
+    body2
+        .send_event(BodyEvent::HumanTakeover {
+            active: false,
+            holder: None,
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let paused_snap = harness.admin.embodied_session_inspect("hard_bot").await?;
+    assert_eq!(paused_snap.state, SessionState::PausedByHuman);
+
+    // BodyEvent::Emergency transitions to EmergencyHold and rejects set_directive.
+    body2
+        .send_event(BodyEvent::Emergency {
+            code: "thermal_fault".to_owned(),
+            summary: "Motor overheated".to_owned(),
+            frame_id: None,
+            frame: None,
+        })
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("hard_bot")
+                .await
+                .is_ok_and(|s| s.state == SessionState::EmergencyHold)
+        })
+        .await,
+        "expected EmergencyHold after BodyEvent::Emergency"
+    );
+
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s15_dir_reject",
+        cap_dir,
+        json!({ "body_id": "hard_bot", "intent": "Try to bypass emergency hold" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Try directive during emergency hold")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let raw_events2 = harness
+        .admin
+        .control(
+            "event.list",
+            json!({ "timeline": format!("bot:{}", bot.id), "limit": 50 }),
+        )
+        .await?;
+    let events2: Vec<proto::event::Event> =
+        serde_json::from_value(raw_events2.payload["events"].clone())?;
+    let reject_err = events2.iter().find_map(|ev| match &ev.kind {
+        EventKind::CapabilityResult {
+            call_id, is_error, ..
+        } if call_id == "s15_dir_reject" => Some(*is_error),
+        _ => None,
+    });
+    assert_eq!(
+        reject_err,
+        Some(true),
+        "set_directive must be rejected while in EmergencyHold"
+    );
+
+    // 6. Structured BodyProjectionTopic { urgency: Urgent, halt_cerebellum: true }
+    //    records HaltedByEscalation and engages operator_safety_locked on require_safety_unlock.
+    harness
+        .admin
+        .embodied_body_unlock(&BodySafetyLockRequest {
+            body_id: "hard_bot".to_owned(),
+            reason: Some("resume for topic test".to_owned()),
+        })
+        .await?;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s15_dir_resume",
+        encode_remote_capability_name(
+            &harness.ext_source,
+            DEFAULT_EMBODIED_GROUP,
+            TOOL_SET_DIRECTIVE,
+        ),
+        json!({ "body_id": "hard_bot", "intent": "Check reactor" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Resume")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let rev_resume = harness
+        .admin
+        .embodied_session_inspect("hard_bot")
+        .await?
+        .directive_revision;
+    *cereb_cfg
+        .escalation_code
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some("reactor_overheat".to_owned());
+    let mut p_esc = simple_perception(2, "reactor alert", None);
+    p_esc.projection = Some(om_ext_embodied::contract::BodyProjection {
+        directive_revision: rev_resume,
+        decision_axes: Vec::new(),
+        topics: [(
+            "reactor_overheat".to_owned(),
+            om_ext_embodied::contract::BodyProjectionTopic::new(
+                "Core temperature exceeded threshold",
+                om_ext_embodied::EscalationUrgency::Urgent,
+                true,
+            ),
+        )]
+        .into(),
+        suppress_confidence_escalation: true,
+    });
+    body2.send_perception(p_esc).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("hard_bot")
+                .await
+                .is_ok_and(|s| s.state == SessionState::EmergencyHold && s.operator_safety_locked)
+        })
+        .await,
+        "Urgent BodyProjectionTopic with halt_cerebellum must enter EmergencyHold and engage operator_safety_locked"
+    );
+    let trace = harness
+        .admin
+        .embodied_session_trace(&SessionTraceRequest {
+            body_id: "hard_bot".to_owned(),
+            limit: Some(20),
+            after_step_sequence: None,
+        })
+        .await?;
+    assert!(
+        trace
+            .entries
+            .iter()
+            .any(|e| e.disposition == HysteresisDecisionKind::HaltedByEscalation),
+        "expected HaltedByEscalation trace entry, got {:?}",
+        trace.entries
+    );
+
+    body1.disconnect().await;
+    body2.disconnect().await;
+    mock_cereb.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_16_temporal_cue_merge_trajectory_memory_and_axis_hysteresis() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let harness = EmbodiedHarness::start(dir.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let cereb_cfg = MockCerebellumConfig::default();
+    let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "s16_djev".to_owned(),
+            display_name: Some("S16 DJev".to_owned()),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: serde_json::Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "s16_body".to_owned(),
+            display_name: Some("S16 Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("s16_djev".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok = harness.admin.embodied_body_token_create("s16_body").await?;
+    let mut hs = make_handshake(
+        "s16_body",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.decision_axes = vec![om_ext_embodied::DecisionAxisSpec {
+        name: "gaze".to_owned(),
+        instructions: "Choose gaze".to_owned(),
+        choices: BTreeMap::from([
+            ("natural".to_owned(), "Natural baseline gaze".to_owned()),
+            ("sight_a".to_owned(), "Look at sight A".to_owned()),
+        ]),
+        min_hold_ms: Some(10_000),
+        switch_margin: Some(0.25),
+    }];
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("s16_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "s16_attach",
+            encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH),
+            json!({ "body_id": "s16_body" }),
+        ),
+        CapabilityCall::new(
+            "s16_dir",
+            encode_remote_capability_name(
+                &harness.ext_source,
+                DEFAULT_EMBODIED_GROUP,
+                TOOL_SET_DIRECTIVE,
+            ),
+            json!({ "body_id": "s16_body", "intent": "Walk naturally" }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("s16-bot", "Test axis hysteresis and cues")
+                .with_parts(vec![Part::text("Attach s16_body and walk.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // Tick 1: commit gaze = "natural".
+    cereb_cfg
+        .axis_answers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "gaze".to_owned(),
+            (
+                "natural".to_owned(),
+                BTreeMap::from([("natural".to_owned(), 0.70), ("sight_a".to_owned(), 0.30)]),
+            ),
+        );
+    body.send_perception(simple_perception(1, "Walking along path", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await
+    );
+    {
+        let cmds = body.executes.lock().await;
+        let BodyExecutePayload::Discrete { axis_choices, .. } = &cmds[0].payload else {
+            panic!("expected discrete payload");
+        };
+        assert_eq!(
+            axis_choices.get("gaze").map(String::as_str),
+            Some("natural")
+        );
+    }
+
+    // Tick 2: weak coin-flip toward "sight_a" (0.55 vs 0.45 -> margin 0.10 < 0.25) inside 10s hold
+    // MUST hold "natural", AND second DJev prompt MUST contain compressed Recent Decisions!
+    // Also test cross-frame cue preservation by delaying tick 2 slightly while pushing seq 2 + seq 3.
+    cereb_cfg
+        .axis_answers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "gaze".to_owned(),
+            (
+                "sight_a".to_owned(),
+                BTreeMap::from([("natural".to_owned(), 0.45), ("sight_a".to_owned(), 0.55)]),
+            ),
+        );
+    let mut p2 = simple_perception(2, "Walking past oak", None);
+    p2.cues.push(om_ext_embodied::SensoryCue {
+        source: "minecraft_audio".to_owned(),
+        text: "creeper hiss 6m behind".to_owned(),
+        age_ms: 80,
+    });
+    let mut p3 = simple_perception(3, "Walking past river", None);
+    p3.cues.push(om_ext_embodied::SensoryCue {
+        source: "minecraft_world".to_owned(),
+        text: "river ahead".to_owned(),
+        age_ms: 40,
+    });
+    // Send p2 and p3 back-to-back while delaying mock cerebellum so p2's cue is merged if skipped.
+    cereb_cfg.delay_ms.store(150, Ordering::Relaxed);
+    body.send_perception(p2).await?;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    body.send_perception(p3).await?;
+    let mut p4 = simple_perception(4, "Still walking", None);
+    p4.cues.clear();
+    body.send_perception(p4).await?;
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() >= 2
+        })
+        .await
+    );
+    cereb_cfg.delay_ms.store(0, Ordering::Relaxed);
+    {
+        let cmds = body.executes.lock().await;
+        let BodyExecutePayload::Discrete { axis_choices, .. } = &cmds[1].payload else {
+            panic!("expected discrete payload");
+        };
+        assert_eq!(
+            axis_choices.get("gaze").map(String::as_str),
+            Some("natural"),
+            "weak coin-flip inside min_hold_ms must keep committed axis value"
+        );
+    }
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        assert!(reqs.len() >= 2);
+        let all_suffixes: String = reqs
+            .iter()
+            .filter_map(|r| r.get("suffix").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_suffixes.contains("Recent Decisions (oldest -> newest):"),
+            "expected compressed recent decisions in DJev prompt suffix, got: {all_suffixes}"
+        );
+        assert!(
+            all_suffixes.contains("creeper hiss 6m behind"),
+            "transient cue from skipped frame must be preserved across Latest-Wins overwrite: {all_suffixes}"
+        );
+    }
+
+    // Tick 3: strong confident switch to "sight_a" (0.85 vs 0.15 -> margin 0.70 >= 0.25) MUST switch immediately!
+    let prev_exec_count = body.executes.lock().await.len();
+    cereb_cfg
+        .axis_answers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "gaze".to_owned(),
+            (
+                "sight_a".to_owned(),
+                BTreeMap::from([("natural".to_owned(), 0.15), ("sight_a".to_owned(), 0.85)]),
+            ),
+        );
+    body.send_perception(simple_perception(5, "Clear landmark ahead", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() > prev_exec_count
+        })
+        .await
+    );
+    {
+        let cmds = body.executes.lock().await;
+        let last = cmds.last().ok_or("missing final execute command")?;
+        let BodyExecutePayload::Discrete { axis_choices, .. } = &last.payload else {
+            panic!("expected discrete payload");
+        };
+        assert_eq!(
+            axis_choices.get("gaze").map(String::as_str),
+            Some("sight_a"),
+            "high-margin axis switch must break min_hold_ms immediately"
+        );
+    }
+
+    body.disconnect().await;
+    mock_cereb.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 17:
+/// - `<ns>.cerebellum.catalog` returns all 8 first-class protocols, canonical defaults, and curated models.
+/// - `<ns>.cerebellum.discover_models` supports live `OpenRouter` discovery, 5-min TTL caching,
+///   `vision_only` / `free_only` / `query` / `refresh` filtering, and rejects custom `endpoint`
+///   from non-Control actors fail-closed.
+/// - `<ns>.cerebellum.test` probes unsaved drafts (ephemeral `api_key` AND `reuse_secret_from_id`)
+///   without persisting anything to the registry or vault.
+/// - `<ns>.cerebellum.patch` supports switching `protocol` and `clear_default_for_mode`.
+/// - Live multimodal ticks across `openrouter_decisions`, `typesafe_systemone`, `gemini_decisions`
+///   (both wrapped `answers` and flat top-level responses), and `open_ai_decisions` verify every
+///   wire format, multimodal payload, auth header (`x-goog-api-key`, `TypeSafe-Danger-Zone-Images`,
+///   `Authorization`), and `extra` pass-through.
+/// - Bot surface (`list_bodies` / `attach` / `set_directive`) exposes `autonomous_control: bool`,
+///   omits `active_cerebellum_id`, and rejects removed `cerebellum_id` / `cerebellum_override`.
+async fn send_visual_tick(body: &MockWsBody, seq: u64, frame_id: &str) -> TestResult {
+    let fid = frame_id.to_owned();
+    let hdr = MediaFrameHeader {
+        stream_id: "primary_rgb".to_owned(),
+        frame_id: fid.clone(),
+        sequence: seq,
+        mime: "image/jpeg".to_owned(),
+        width: Some(64),
+        height: Some(64),
+        timestamp_ms: 1_796_738_000_000 + i64::try_from(seq).unwrap_or(0) * 100,
+    };
+    body.send_media_frame(&hdr, TINY_JPEG).await?;
+    let mut perc = simple_perception(seq, &format!("visual tick {seq}"), None);
+    perc.frames.push(om_ext_embodied::MediaFrameRef {
+        stream_id: "primary_rgb".to_owned(),
+        frame_id: fid,
+        mime: "image/jpeg".to_owned(),
+        width: Some(64),
+        height: Some(64),
+        data_base64: None,
+    });
+    body.send_perception(perc).await
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_17_first_class_decision_protocols_catalog_discovery_draft_probe_and_bot_surface()
+-> TestResult {
+    use om_ext_embodied::{
+        CerebellumDiscoverModelsRequest, CerebellumDraftSpec, CerebellumPatchRequest,
+    };
+    use sdk::{ClientConfig, OMachineClient};
+
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    let cereb_cfg = MockCerebellumConfig::default();
+    let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+
+    // 1. `<ns>.cerebellum.catalog` returns all 8 protocols with accurate defaults & curated models.
+    let catalog = harness.admin.embodied_cerebellum_catalog().await?;
+    assert_eq!(catalog.protocols.len(), 8);
+    let or_desc = catalog
+        .protocols
+        .iter()
+        .find(|p| p.protocol == CerebellumProtocol::OpenRouterDecisions)
+        .ok_or("missing openrouter_decisions in catalog")?;
+    assert!(or_desc.requires_model);
+    assert!(or_desc.supports_live_model_discovery);
+    assert!(or_desc.supports_vision_by_default);
+    assert!(!or_desc.recommended_models.is_empty());
+    let gem_desc = catalog
+        .protocols
+        .iter()
+        .find(|p| p.protocol == CerebellumProtocol::GeminiDecisions)
+        .ok_or("missing gemini_decisions in catalog")?;
+    assert_eq!(
+        gem_desc.default_auth_header.as_deref(),
+        Some("x-goog-api-key")
+    );
+    assert_eq!(gem_desc.default_model.as_deref(), Some("gemini-decision-1"));
+
+    // 2. `<ns>.cerebellum.discover_models`: live fetch -> TTL cache hit -> filters -> refresh + SSRF guard.
+    let disc_live = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: false,
+            free_only: false,
+            refresh: false,
+        })
+        .await?;
+    assert!(!disc_live.cached);
+    assert_eq!(disc_live.models.len(), 3);
+    assert_eq!(cereb_cfg.models_fetch_count.load(Ordering::Relaxed), 1);
+
+    let disc_vision = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: true,
+            free_only: false,
+            refresh: false,
+        })
+        .await?;
+    assert!(disc_vision.cached);
+    assert_eq!(disc_vision.models.len(), 2);
+    assert_eq!(cereb_cfg.models_fetch_count.load(Ordering::Relaxed), 1);
+
+    let disc_free = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: false,
+            free_only: true,
+            refresh: false,
+        })
+        .await?;
+    assert!(disc_free.cached);
+    assert_eq!(disc_free.models.len(), 1);
+    assert_eq!(disc_free.models[0].id, "openrouter/free-text-decision");
+
+    let disc_query = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: Some("liquid".to_owned()),
+            vision_only: false,
+            free_only: false,
+            refresh: false,
+        })
+        .await?;
+    assert_eq!(disc_query.models.len(), 1);
+    assert_eq!(disc_query.models[0].id, "liquid/d1.3-ultra");
+
+    let disc_refresh = harness
+        .admin
+        .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(mock_cereb.base_url.clone()),
+            query: None,
+            vision_only: false,
+            free_only: false,
+            refresh: true,
+        })
+        .await?;
+    assert!(!disc_refresh.cached);
+    assert_eq!(cereb_cfg.models_fetch_count.load(Ordering::Relaxed), 2);
+
+    // Non-Control actor passing a custom endpoint must be rejected fail-closed (SSRF boundary).
+    let ext_as_caller =
+        OMachineClient::new(ClientConfig::new(&harness.endpoint, &harness.ext_token))?;
+    assert!(
+        ext_as_caller
+            .embodied_cerebellum_discover_models(&CerebellumDiscoverModelsRequest {
+                protocol: CerebellumProtocol::OpenRouterDecisions,
+                endpoint: Some(mock_cereb.base_url.clone()),
+                query: None,
+                vision_only: false,
+                free_only: false,
+                refresh: false,
+            })
+            .await
+            .is_err(),
+        "non-Control caller must not override discover_models upstream endpoint"
+    );
+
+    // 3. Draft probe with ephemeral `api_key` leaves zero persisted records.
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    let draft_or = harness
+        .admin
+        .embodied_cerebellum_test_draft(&CerebellumDraftSpec {
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", mock_cereb.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: Vec::new(),
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            api_key: Some("sk-or-ephemeral-probe".to_owned()),
+            reuse_secret_from_id: None,
+            auth_header_name: None,
+            extra: Map::new(),
+        })
+        .await?;
+    assert!(draft_or.ok, "draft OpenRouter probe failed: {draft_or:?}");
+    assert_eq!(draft_or.cerebellum_id, None);
+    assert_eq!(
+        draft_or.resolved_model.as_deref(),
+        Some("liquid/d1.3-ultra")
+    );
+    assert_eq!(
+        cereb_cfg
+            .step_headers
+            .lock()
+            .await
+            .last()
+            .and_then(|h| h.get("authorization"))
+            .map(String::as_str),
+        Some("Bearer sk-or-ephemeral-probe")
+    );
+    let list_after_draft = harness
+        .admin
+        .embodied_cerebellum_list(&om_ext_embodied::CerebellumListRequest::default())
+        .await?;
+    assert!(
+        list_after_draft.cerebellums.is_empty(),
+        "draft probe must not persist cerebellum records"
+    );
+
+    // 4. Register all 4 cloud decision protocols + test `reuse_secret_from_id` + `patch(protocol, clear_default_for_mode)`.
+    let mut or_extra = Map::new();
+    or_extra.insert("provider".to_owned(), json!({ "sort": "latency" }));
+    // Reserved key `model` in extra must NEVER clobber the explicit spec.model!
+    or_extra.insert("model".to_owned(), json!("evil/override"));
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_openrouter".to_owned(),
+            display_name: Some("OpenRouter Liquid".to_owned()),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", mock_cereb.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("sk-or-saved".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: or_extra,
+            set_default_for_mode: Some(ActionMode::DiscreteChoice),
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_typesafe".to_owned(),
+            display_name: Some("TypeSafe SystemOne".to_owned()),
+            protocol: CerebellumProtocol::TypeSafeSystemOne,
+            endpoint: Some(format!("{}/v1/systemone", mock_cereb.base_url)),
+            model: None, // defaults to jev-latest
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("ts-key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_gemini".to_owned(),
+            display_name: Some("Gemini Decisions".to_owned()),
+            protocol: CerebellumProtocol::GeminiDecisions,
+            endpoint: Some(format!("{}/v1beta/decisions", mock_cereb.base_url)),
+            model: None, // defaults to gemini-decision-1
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("gem-vault-secret".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    // Draft probe reusing Gemini vault secret without transmitting plaintext api_key!
+    cereb_cfg.step_headers.lock().await.clear();
+    let draft_gem = harness
+        .admin
+        .embodied_cerebellum_test_draft(&CerebellumDraftSpec {
+            protocol: CerebellumProtocol::GeminiDecisions,
+            endpoint: Some(format!("{}/v1beta/decisions", mock_cereb.base_url)),
+            model: None,
+            supported_action_modes: Vec::new(),
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            api_key: None,
+            reuse_secret_from_id: Some("c_gemini".to_owned()),
+            auth_header_name: None,
+            extra: Map::new(),
+        })
+        .await?;
+    assert!(
+        draft_gem.ok,
+        "draft Gemini reuse_secret probe failed: {draft_gem:?}"
+    );
+    assert_eq!(
+        draft_gem.resolved_model.as_deref(),
+        Some("gemini-decision-1")
+    );
+    assert_eq!(
+        cereb_cfg
+            .step_headers
+            .lock()
+            .await
+            .last()
+            .and_then(|h| h.get("x-goog-api-key"))
+            .map(String::as_str),
+        Some("gem-vault-secret")
+    );
+
+    // Register OpenAI Decisions via `patch` switching a placeholder from `decision_evaluate` -> `open_ai_decisions`
+    // AND verify `clear_default_for_mode` clears `c_openrouter` as global default.
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "c_openai".to_owned(),
+            display_name: Some("OpenAI Decisions".to_owned()),
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(format!("{}/api/evaluate", mock_cereb.base_url)),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: true,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("oai-dec-key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+    let patched_oai = harness
+        .admin
+        .embodied_cerebellum_patch(&CerebellumPatchRequest {
+            id: "c_openai".to_owned(),
+            protocol: Some(CerebellumProtocol::OpenAiDecisions),
+            endpoint: Some(format!("{}/v1/decisions", mock_cereb.base_url)),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(
+        patched_oai.spec.protocol,
+        CerebellumProtocol::OpenAiDecisions
+    );
+
+    let cleared_default = harness
+        .admin
+        .embodied_cerebellum_patch(&CerebellumPatchRequest {
+            id: "c_openrouter".to_owned(),
+            clear_default_for_mode: Some(ActionMode::DiscreteChoice),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(cleared_default.spec.id, "c_openrouter");
+    let listed = harness
+        .admin
+        .embodied_cerebellum_list(&om_ext_embodied::CerebellumListRequest::default())
+        .await?;
+    assert!(
+        !listed
+            .mode_defaults
+            .contains_key(&ActionMode::DiscreteChoice)
+    );
+
+    // 5. Connect Body, attach Bot, verify zero-cognitive-load Bot receipts & rejected legacy args.
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "proto_body".to_owned(),
+            display_name: Some("Protocol Test Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("c_openrouter".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("proto_body")
+        .await?;
+    let body = MockWsBody::connect(
+        harness.ws_addr,
+        &tok.bearer_token,
+        make_handshake(
+            "proto_body",
+            false,
+            vec![ActionMode::DiscreteChoice],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("proto_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_list = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_LIST_BODIES,
+    );
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("s17_list", cap_list, json!({})),
+        CapabilityCall::new(
+            "s17_bad_attach",
+            cap_attach.clone(),
+            json!({ "body_id": "proto_body", "cerebellum_id": "c_gemini" }),
+        ),
+        CapabilityCall::new("s17_attach", cap_attach, json!({ "body_id": "proto_body" })),
+        CapabilityCall::new(
+            "s17_bad_dir",
+            cap_dir.clone(),
+            json!({ "intent": "Move", "cerebellum_override": "c_gemini" }),
+        ),
+        CapabilityCall::new("s17_dir", cap_dir, json!({ "intent": "Explore visually" })),
+    ]);
+
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("proto-bot", "Verify multimodal decision protocols")
+                .with_parts(vec![Part::text("List, attach, and start exploring.")]),
+        )
+        .await?;
+    let bot_events = harness.wait_bot_call_idle(&bot.id, "s17_dir").await?;
+
+    let mut saw_list_ok = false;
+    let mut saw_attach_ok = false;
+    let mut saw_bad_attach_err = false;
+    let mut saw_bad_dir_err = false;
+    for ev in &bot_events {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+            ..
+        } = &ev.kind
+        {
+            let text: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            match call_id.as_str() {
+                "s17_list" => {
+                    assert!(!is_error, "list_bodies failed: {text}");
+                    assert!(
+                        text.contains("\"autonomous_control\":true")
+                            || text.contains("\"autonomous_control\": true")
+                    );
+                    assert!(!text.contains("active_cerebellum_id"));
+                    assert!(!text.contains("c_openrouter"));
+                    saw_list_ok = true;
+                }
+                "s17_attach" => {
+                    assert!(!is_error, "attach failed: {text}");
+                    assert!(
+                        text.contains("\"autonomous_control\":true")
+                            || text.contains("\"autonomous_control\": true")
+                    );
+                    assert!(!text.contains("active_cerebellum_id"));
+                    assert!(!text.contains("c_openrouter"));
+                    saw_attach_ok = true;
+                }
+                "s17_bad_attach" => saw_bad_attach_err = *is_error,
+                "s17_bad_dir" => saw_bad_dir_err = *is_error,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_list_ok && saw_attach_ok,
+        "expected clean list_bodies & attach receipts"
+    );
+    assert!(
+        saw_bad_attach_err,
+        "attach with removed cerebellum_id must error"
+    );
+    assert!(
+        saw_bad_dir_err,
+        "set_directive with removed cerebellum_override must error"
+    );
+
+    // 6. Drive live multimodal ticks across OpenRouter -> TypeSafe -> Gemini (wrapped & flat) -> OpenAI!
+    // 6a. OpenRouter Decisions multimodal tick.
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    send_visual_tick(&body, 1, "frm_or").await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing OpenRouter request")?;
+        assert_eq!(last["model"], "liquid/d1.3-ultra");
+        assert_eq!(last["provider"], json!({ "sort": "latency" }));
+        assert!(
+            last["state"].is_array(),
+            "multimodal OpenRouter state must be array: {last}"
+        );
+        assert!(
+            last["state"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|p| p["type"] == "image_url")),
+            "OpenRouter state must include image_url part"
+        );
+        assert!(
+            last.pointer("/questions/action/options").is_none(),
+            "OpenRouter question must not send redundant options alongside criteria"
+        );
+    }
+
+    // 6b. Live hot-rebind -> TypeSafe SystemOne multimodal tick.
+    harness
+        .admin
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "proto_body".to_owned(),
+            cerebellum_id: Some("c_typesafe".to_owned()),
+        })
+        .await?;
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    send_visual_tick(&body, 2, "frm_ts").await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() >= 2
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing TypeSafe request")?;
+        assert_eq!(last["model"], "jev-latest");
+        assert!(last["images"].is_array());
+        let hdrs = cereb_cfg.step_headers.lock().await;
+        assert_eq!(
+            hdrs.last()
+                .and_then(|h| h.get("typesafe-danger-zone-images"))
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    // 6c. Live hot-rebind -> Gemini Decisions (wrapped `answers` AND flat top-level response).
+    harness
+        .admin
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "proto_body".to_owned(),
+            cerebellum_id: Some("c_gemini".to_owned()),
+        })
+        .await?;
+    for (seq, fid, flat) in [
+        (3_u64, "frm_gem_wrapped", false),
+        (4_u64, "frm_gem_flat", true),
+    ] {
+        cereb_cfg
+            .gemini_flat_response
+            .store(flat, Ordering::Relaxed);
+        cereb_cfg.step_requests.lock().await.clear();
+        cereb_cfg.step_headers.lock().await.clear();
+        let before = body.executes.lock().await.len();
+        send_visual_tick(&body, seq, fid).await?;
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                body.executes.lock().await.len() > before
+            })
+            .await,
+            "Gemini tick (flat={flat}) must execute cleanly"
+        );
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing Gemini request")?;
+        assert_eq!(last["model"], "gemini-decision-1");
+        assert!(
+            last["input"].as_array().is_some_and(|arr| arr
+                .iter()
+                .any(|p| p["type"] == "image" && p["mime_type"] == "image/jpeg")),
+            "Gemini input must contain typed raw-base64 image part: {last}"
+        );
+        let hdrs = cereb_cfg.step_headers.lock().await;
+        assert_eq!(
+            hdrs.last()
+                .and_then(|h| h.get("x-goog-api-key"))
+                .map(String::as_str),
+            Some("gem-vault-secret")
+        );
+    }
+
+    // 6d. Live hot-rebind -> OpenAI Decisions multimodal tick.
+    harness
+        .admin
+        .embodied_body_bind_cerebellum(&BodyBindCerebellumRequest {
+            body_id: "proto_body".to_owned(),
+            cerebellum_id: Some("c_openai".to_owned()),
+        })
+        .await?;
+    cereb_cfg.step_requests.lock().await.clear();
+    cereb_cfg.step_headers.lock().await.clear();
+    let before_oai = body.executes.lock().await.len();
+    send_visual_tick(&body, 5, "frm_oai").await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() > before_oai
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last = reqs.last().ok_or("missing OpenAI Decisions request")?;
+        assert_eq!(last["model"], "gpt-6-luna");
+        assert!(last["questions"].is_array());
+        assert!(
+            last["input"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|msg| msg["content"].as_array())
+                .is_some_and(|c| c.iter().any(|p| p["type"] == "input_image")),
+            "OpenAI Decisions multimodal input must contain input_image part: {last}"
+        );
+        let hdrs = cereb_cfg.step_headers.lock().await;
+        assert_eq!(
+            hdrs.last()
+                .and_then(|h| h.get("authorization"))
+                .map(String::as_str),
+            Some("Bearer oai-dec-key")
+        );
+    }
+
+    body.disconnect().await;
+    mock_cereb.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 18:
+/// - Private `whisper` batches render explicit `PRIVATE WHISPER` framing without leaking into
+///   public conversation framing.
+/// - Pre-commit `set_directive` gate intercepts when newer `relevant: true` dialogue arrives
+///   mid-inference (while `Oracle::infer` is running and before `PriorityInbox` drains), ignores
+///   `relevant: false` distant chatter, holds on `pending: true` until `pending: false`, and
+///   succeeds immediately on the next step once watermark advances (zero infinite loop).
+/// - `body.invoke_tool` propagates exact `dialogue_watermark` to Body, honors Body-returned
+///   `dialogue_watermark` on the following step, and resets cleanly on reconnect.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_18_whisper_isolation_and_precommit_dialogue_watermark_guard() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let mut hs = make_handshake(
+        "guard_body",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.supports_projection_context = true;
+    hs.domain_tools.push(CapabilitySpec {
+        name: "pick_object".to_owned(),
+        description: "Pick an object in the world.".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": { "object": { "type": "string" } },
+            "required": ["object"],
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
+    });
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "guard_body".to_owned(),
+            display_name: Some("Guard Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("guard_body")
+        .await?;
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("guard_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    let cap_pick =
+        encode_remote_capability_name(&harness.ext_source, "b_guard_body", "pick_object");
+
+    // Step 0: Spawn Bot & attach cleanly.
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_attach",
+        cap_attach,
+        json!({ "body_id": "guard_body" }),
+    )]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("guard-bot", "Guard dialogue test")
+                .with_parts(vec![Part::text("Attach to guard_body.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 1. Mid-inference private whisper (#1):
+    //    Pause Oracle::infer -> send whisper #1 -> release Oracle to emit `set_directive` (old plan).
+    //    `set_directive` MUST be intercepted pre-commit with `[dialogue_interrupted]` + PRIVATE WHISPER;
+    //    Step 2 retries with revised intent and MUST succeed cleanly (zero loop)!
+    let release_step1 = harness.oracle.arm_infer_gate().await;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_dir_stale",
+        cap_dir.clone(),
+        json!({ "body_id": "guard_body", "intent": "Mine oak wall" }),
+    )]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_dir_revised",
+        cap_dir.clone(),
+        json!({ "body_id": "guard_body", "intent": "Guard secret stash" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Start mining the oak wall.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    body.send_event(BodyEvent::Dialogue {
+        batch_id: "whisper_1".to_owned(),
+        pending: false,
+        lines: vec![om_ext_embodied::Utterance {
+            sequence: 1,
+            received_at_ms: 1_797_095_708_000,
+            channel: om_ext_embodied::DialogueChannel::Whisper,
+            peer: Some("Eric".to_owned()),
+            speaker: "Eric".to_owned(),
+            text: "Secret stash at x=12, stop mining".to_owned(),
+            relevant: true,
+            scene: json!({}),
+        }],
+    })
+    .await?;
+    // Allow WS frame to arrive at oms-ext-embodied & enqueue into PriorityInbox (still undrained
+    // on Timeline::Bot while Oracle::infer is paused!), then release Oracle::infer.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = release_step1.send(());
+    let events = harness.wait_bot_idle(&bot.id).await?;
+
+    assert!(
+        count_bot_text_events(&harness, &bot.id, "PRIVATE WHISPER from Eric").await? >= 1,
+        "whisper batch must render PRIVATE WHISPER framing"
+    );
+
+    assert!(
+        count_bot_text_events(
+            &harness,
+            &bot.id,
+            "Private whisper received on body 'guard_body'"
+        )
+        .await?
+            >= 1
+    );
+    let mut saw_interrupted = false;
+    let mut saw_applied = false;
+    for ev in &events {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+            ..
+        } = &ev.kind
+        {
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if call_id == "t_dir_stale" {
+                assert!(
+                    *is_error
+                        && joined.contains("[dialogue_interrupted]")
+                        && joined.contains("PRIVATE WHISPER from Eric")
+                        && joined.contains("Secret stash at x=12, stop mining"),
+                    "stale set_directive must be intercepted with whisper telemetry: {joined}"
+                );
+                saw_interrupted = true;
+            }
+            if call_id == "t_dir_revised" {
+                assert!(!*is_error, "revised set_directive must succeed: {joined}");
+                saw_applied = true;
+            }
+        }
+    }
+    assert!(saw_interrupted && saw_applied);
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("guard_body")
+            .await?
+            .directive
+            .as_ref()
+            .map(|d| d.intent.as_str()),
+        Some("Guard secret stash")
+    );
+
+    // 2. Distant irrelevant public chatter (#2, relevant=false) arriving mid-inference must NOT
+    //    intercept `set_directive`!
+    let release_irrel = harness.oracle.arm_infer_gate().await;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_dir_irrel",
+        cap_dir.clone(),
+        json!({ "body_id": "guard_body", "intent": "Continue building" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Keep building.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    body.send_event(BodyEvent::Dialogue {
+        batch_id: "distant_2".to_owned(),
+        pending: false,
+        lines: vec![om_ext_embodied::Utterance {
+            sequence: 2,
+            received_at_ms: 1_797_095_709_000,
+            channel: om_ext_embodied::DialogueChannel::Public,
+            peer: None,
+            speaker: "Stranger".to_owned(),
+            text: "Nice sunset over here".to_owned(),
+            relevant: false,
+            scene: json!({}),
+        }],
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = release_irrel.send(());
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("guard_body")
+            .await?
+            .directive
+            .as_ref()
+            .map(|d| d.intent.as_str()),
+        Some("Continue building"),
+        "irrelevant distant chatter must not block set_directive"
+    );
+
+    // 3. Pending tail (`pending: true`) holds `set_directive` until `pending: false` clears it.
+    body.send_event(BodyEvent::Dialogue {
+        batch_id: "split_3".to_owned(),
+        pending: true,
+        lines: vec![om_ext_embodied::Utterance {
+            sequence: 3,
+            received_at_ms: 1_797_095_710_000,
+            channel: om_ext_embodied::DialogueChannel::Public,
+            peer: None,
+            speaker: "Eric".to_owned(),
+            text: "Take the iron from the chest".to_owned(),
+            relevant: true,
+            scene: json!({}),
+        }],
+    })
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "Take the iron from the chest")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_dir_pending",
+        cap_dir.clone(),
+        json!({ "body_id": "guard_body", "intent": "Empty iron chest" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Proceed before tail.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("guard_body")
+            .await?
+            .directive
+            .as_ref()
+            .map(|d| d.intent.as_str()),
+        Some("Continue building"),
+        "pending=true must block premature directive update"
+    );
+    body.send_event(BodyEvent::Dialogue {
+        batch_id: "split_4".to_owned(),
+        pending: false,
+        lines: vec![om_ext_embodied::Utterance {
+            sequence: 4,
+            received_at_ms: 1_797_095_711_000,
+            channel: om_ext_embodied::DialogueChannel::Public,
+            peer: None,
+            speaker: "Eric".to_owned(),
+            text: "Only take 5 ingots".to_owned(),
+            relevant: true,
+            scene: json!({}),
+        }],
+    })
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "Only take 5 ingots")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_dir_after_tail",
+        cap_dir,
+        json!({ "body_id": "guard_body", "intent": "Take 5 iron ingots" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Apply after tail.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("guard_body")
+            .await?
+            .directive
+            .as_ref()
+            .map(|d| d.intent.as_str()),
+        Some("Take 5 iron ingots")
+    );
+
+    // 4. `body.invoke_tool` propagates `dialogue_watermark` (=4) and honors Body's returned
+    //    `dialogue_watermark` (=5) so the next tool call carries watermark=5!
+    *body.next_tool_override.lock().await = Some((
+        true,
+        "[dialogue_interrupted] Stop mining!".to_owned(),
+        Some(5),
+    ));
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_pick_1",
+        cap_pick.clone(),
+        json!({ "object": "wall_plank" }),
+    )]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_pick_2",
+        cap_pick.clone(),
+        json!({ "object": "cobblestone" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Pick object.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    {
+        let calls = body.tool_calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].dialogue_watermark, Some(4));
+        assert_eq!(
+            calls[1].dialogue_watermark,
+            Some(5),
+            "Body-returned dialogue_watermark must advance the next invocation's watermark"
+        );
+    }
+
+    // 5. Reconnect resets watermark cleanly back to 0.
+    body.disconnect().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("guard_body")
+                .await
+                .is_ok_and(|b| !b.online)
+        })
+        .await
+    );
+    let body2 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("guard_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "t_pick_3",
+        cap_pick,
+        json!({ "object": "torch" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Pick torch after reconnect.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(body2.tool_calls.lock().await[0].dialogue_watermark, Some(0));
+
+    body2.disconnect().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 19: Agent-Native Embodied Surface & Static Body Context Projection.
+/// Verifies:
+/// 1. Unlabeled Bot calling `attach({})` with zero `body_id` automatically attaches the sole online Body.
+/// 2. `list_bodies` omits internal `supported_action_modes` and exposes `media_streams`.
+/// 3. `attach` returns declared `media_streams` AND preserves nested `directive_params_schema` (`until.*`, `allowed[]`).
+/// 4. Dynamic per-Body capability group static `instructions` surface `media_streams` and `directive_params` keys.
+/// 5. Invalid `set_directive` params emit actionable field-path + valid-keys diagnostics (never leaking `ext:embodied:body`).
+/// 6. Multiple online Bodies with `attach({})` list available IDs cleanly without internal label jargon.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_19_agent_native_surface_auto_attach_and_static_body_context() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let _ = harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "solo_mc".to_owned(),
+            display_name: Some("Solo Minecraft Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        })
+        .await?;
+    let tok1 = harness.admin.embodied_body_token_create("solo_mc").await?;
+
+    let mut hs1 = make_handshake(
+        "solo_mc",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        vec![CapabilitySpec {
+            name: "ping".to_owned(),
+            description: "Ping body.".to_owned(),
+            params_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+            exposure: None,
+            effect: proto::capability::CapabilityEffect::read_only(vec!["body:ping".to_owned()]),
+        }],
+    );
+    hs1.media_streams = vec![
+        om_ext_embodied::MediaStreamSpec {
+            stream_id: "pov_first_person".to_owned(),
+            media_kind: "image".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            width: Some(960),
+            height: Some(540),
+            max_rate_hz: 2,
+        },
+        om_ext_embodied::MediaStreamSpec {
+            stream_id: "pov_overview".to_owned(),
+            media_kind: "image".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            width: Some(960),
+            height: Some(540),
+            max_rate_hz: 2,
+        },
+    ];
+    hs1.directive_params_schema = Some(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "allowed": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["hold", "follow", "place", "mine"] },
+                "description": "Optional action restriction list."
+            },
+            "until": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "built": { "const": true, "description": "Stop when blueprint is complete." },
+                    "inventory": {
+                        "type": "object",
+                        "additionalProperties": { "type": "integer", "minimum": 1 },
+                        "description": "Minimum carried counts."
+                    }
+                },
+                "description": "Stopping criteria."
+            },
+            "build_revision": { "type": "integer", "minimum": 1, "description": "Saved blueprint revision." }
+        }
+    }));
+
+    let body1 = MockWsBody::connect(harness.ws_addr, &tok1.bearer_token, hs1.clone()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("solo_mc")
+                .await
+                .is_ok_and(|b| b.online && b.dynamic_group_name.is_some())
+        })
+        .await
+    );
+
+    let cap_list = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_LIST_BODIES,
+    );
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_directive = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+
+    // Inspect dynamic per-Body capability group instructions mounted on kernel.
+    let dyn_group_name = proto::capability::namespace_remote_group(
+        &harness.ext_source,
+        &om_ext_embodied::body_dynamic_group_name("solo_mc"),
+    );
+    let caps = harness.admin.runtime().capabilities().await?;
+    let dyn_group = caps
+        .groups
+        .iter()
+        .find(|g| g.name == dyn_group_name)
+        .ok_or("dynamic body group missing")?;
+    let dyn_inst = dyn_group.instructions.as_deref().unwrap_or_default();
+    assert!(
+        dyn_inst.contains("pov_first_person") && dyn_inst.contains("pov_overview"),
+        "dynamic instructions must list media_streams: {dyn_inst}"
+    );
+    assert!(
+        dyn_inst.contains("build_revision") && dyn_inst.contains("until"),
+        "dynamic instructions must summarize directive_params keys: {dyn_inst}"
+    );
+
+    // 1. Unlabeled Bot calls list_bodies + zero-arg attach({}) + invalid directive params!
+    harness
+        .oracle
+        .push_turn(vec![CapabilityCall::new("s19_list", cap_list, json!({}))]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s19_attach",
+        cap_attach.clone(),
+        json!({}),
+    )]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s19_bad_dir",
+        cap_directive,
+        json!({
+            "intent": "Build a tower",
+            "params": { "bogus_flag": true }
+        }),
+    )]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("agent-native-bot", "Test agent-native embodied UX")
+                .with_parts(vec![Part::text("List, auto-attach, and test params.")]),
+        )
+        .await?;
+    let events = harness.wait_bot_idle(&bot.id).await?;
+
+    // Check list_bodies omits `supported_action_modes` and includes `media_streams`.
+    let list_text = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+                ..
+            } if call_id == "s19_list" => parts.iter().find_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .ok_or("s19_list result missing")?;
+    let list_json: serde_json::Value = serde_json::from_str(&list_text)?;
+    assert!(
+        list_json["bodies"][0]
+            .get("supported_action_modes")
+            .is_none(),
+        "list_bodies must not leak supported_action_modes: {list_text}"
+    );
+    assert_eq!(
+        list_json["bodies"][0]["media_streams"],
+        json!(["pov_first_person", "pov_overview"])
+    );
+
+    // Check zero-arg attach({}) succeeded on sole online body and returned nested schema + media_streams!
+    let attach_text = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+                ..
+            } if call_id == "s19_attach" => parts.iter().find_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .ok_or("s19_attach result missing")?;
+    let attach_json: serde_json::Value = serde_json::from_str(&attach_text)?;
+    assert_eq!(attach_json["body_id"], "solo_mc");
+    assert_eq!(
+        attach_json["media_streams"][0]["stream_id"],
+        "pov_first_person"
+    );
+    assert_eq!(
+        attach_json["directive_params_schema"]["properties"]["until"]["properties"]["built"]["const"],
+        json!(true)
+    );
+    assert_eq!(
+        attach_json["directive_params_schema"]["properties"]["allowed"]["items"]["enum"],
+        json!(["hold", "follow", "place", "mine"])
+    );
+
+    // Check set_directive validation error names valid top-level params keys clearly.
+    let bad_dir_text = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+                ..
+            } if call_id == "s19_bad_dir" => parts.iter().find_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .ok_or("s19_bad_dir error result missing")?;
+    assert!(
+        bad_dir_text.contains("Valid top-level params keys:")
+            && bad_dir_text.contains("build_revision"),
+        "expected actionable params key hint, got: {bad_dir_text}"
+    );
+
+    // 2. Connect a second body & detach first -> unlabeled bot calling attach({}) gets clean
+    //    multi-body list error with zero internal `ext:embodied:body` jargon!
+    let _ = harness
+        .admin
+        .embodied_session_detach(&om_ext_embodied::SessionDetachRequest {
+            body_id: "solo_mc".to_owned(),
+            reason: None,
+        })
+        .await?;
+    let _ = harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "second_mc".to_owned(),
+            display_name: Some("Second Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        })
+        .await?;
+    let tok2 = harness
+        .admin
+        .embodied_body_token_create("second_mc")
+        .await?;
+    let hs2 = make_handshake(
+        "second_mc",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    let body2 = MockWsBody::connect(harness.ws_addr, &tok2.bearer_token, hs2).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("second_mc")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s19_ambiguous_attach",
+        cap_attach,
+        json!({}),
+    )]);
+    let bot2 = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("multi-body-bot", "Test ambiguous attach error")
+                .with_parts(vec![Part::text("Try attaching without body_id.")]),
+        )
+        .await?;
+    let events2 = harness.wait_bot_idle(&bot2.id).await?;
+    let ambig_text = events2
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+                ..
+            } if call_id == "s19_ambiguous_attach" => parts.iter().find_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .ok_or("s19_ambiguous_attach error missing")?;
+    assert!(
+        ambig_text.contains("solo_mc") && ambig_text.contains("second_mc"),
+        "ambiguous attach must list online body IDs: {ambig_text}"
+    );
+    assert!(
+        !ambig_text.contains("ext:embodied:body"),
+        "ambiguous attach must never leak internal label key: {ambig_text}"
+    );
+
+    body1.disconnect().await;
+    body2.disconnect().await;
     harness.shutdown().await;
     Ok(())
 }

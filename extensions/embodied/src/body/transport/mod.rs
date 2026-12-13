@@ -18,10 +18,10 @@ use tokio::sync::mpsc;
 
 use crate::body::transport::frame::DecodedMediaFrame;
 use crate::contract::{
-    BODY_PROTOCOL_VERSION, BodyControlCommand, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
-    BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand, BodyOutboundEnvelope,
-    BodyPerceptionFrame, BodySenseRequest, BodyToolCancelCommand, BodyToolProgress, BodyToolResult,
-    EmbodiedError, Result, validate_body_handshake,
+    BODY_PROTOCOL_VERSION, BodyControlCommand, BodyControlMode, BodyEvent, BodyExecuteAck,
+    BodyExecuteCommand, BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand,
+    BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyToolCancelCommand,
+    BodyToolProgress, BodyToolResult, EmbodiedError, Result, validate_body_handshake,
 };
 
 /// Monotonic connection ID generator preventing stale disconnect races across rapid reconnects.
@@ -63,6 +63,13 @@ impl BodyConnectionHandle {
             tx,
             cancel,
         }
+    }
+
+    /// Returns the monotonic transport connection ID owned by this handle.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn connection_id(&self) -> u64 {
+        self.connection_id
     }
 
     /// Sends an arbitrary [`BodyOutboundEnvelope`] to the connected Body.
@@ -107,6 +114,9 @@ impl BodyConnectionHandle {
 }
 
 /// Inbound events emitted by all Body transports (`ReverseWs`, `ForwardWs`, `Stdio`).
+///
+/// Every variant carries its authenticated `(body_id, connection_id)` so stale connections and
+/// cross-Body messages can never spoof RPC replies or pollute active session state.
 #[derive(Debug)]
 pub(crate) enum BodyTransportEvent {
     /// Body authenticated and completed `body.handshake`.
@@ -119,36 +129,55 @@ pub(crate) enum BodyTransportEvent {
     /// Monotonic atomic same-tick perception frame pushed by Body.
     Perception {
         body_id: String,
+        connection_id: u64,
         frame: Box<BodyPerceptionFrame>,
     },
     /// Zero-Base64 binary `OMBF` media frame cached for correlation by `frame_id`.
     MediaFrame {
         body_id: String,
+        connection_id: u64,
         frame: DecodedMediaFrame,
     },
     /// Response to an on-demand `body.sense` request.
     SenseResult {
+        body_id: String,
+        connection_id: u64,
         request_id: String,
         perception: Box<BodyPerceptionFrame>,
     },
     /// Authority after applying control.
     ControlAck {
         body_id: String,
+        connection_id: u64,
         directive_revision: u64,
         control_revision: u64,
+        mode: BodyControlMode,
         held: bool,
     },
     /// Execution ack returned by Body's local S0 layer.
     ExecuteAck {
         body_id: String,
+        connection_id: u64,
         ack: BodyExecuteAck,
     },
     /// Liveness progress heartbeat for an in-flight `body.invoke_tool`.
-    ToolProgress { progress: BodyToolProgress },
+    ToolProgress {
+        body_id: String,
+        connection_id: u64,
+        progress: BodyToolProgress,
+    },
     /// Completion of `body.invoke_tool`.
-    ToolResult { result: BodyToolResult },
-    /// Asynchronous hard event (`Emergency`, `Alert`, `HumanTakeover`, `SafetyLockChanged`, `ExecutionStuck`).
-    Event { body_id: String, event: BodyEvent },
+    ToolResult {
+        body_id: String,
+        connection_id: u64,
+        result: BodyToolResult,
+    },
+    /// Asynchronous hard event (`Dialogue`, `Emergency`, `Alert`, `HumanTakeover`, `SafetyLockChanged`, `ExecutionStuck`).
+    Event {
+        body_id: String,
+        connection_id: u64,
+        event: BodyEvent,
+    },
     /// Transport disconnected cleanly or on error.
     Disconnected {
         body_id: String,

@@ -51,6 +51,7 @@ pub(crate) fn compose_bot_system(record: &BotRecord, surface: &TurnSurface) -> V
                 "Use `{KERNEL_CAPABILITY_READ_SKILL}` to read a skill or one of its files when needed."
             )),
             &surface.skills,
+            None,
         )
     {
         system.push(skills_part);

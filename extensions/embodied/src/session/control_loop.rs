@@ -6,32 +6,48 @@
 //! - Consumes the newest atomic `BodyPerceptionFrame` (zero backlog accumulation).
 //! - Enforces negotiated `max_rate_hz` cadence ceiling.
 //! - Computes stable `prefix_cache_key` per `(body_id, directive_revision)`.
-//! - Drops late remote responses whenever `response.directive_revision < current_revision` or
-//!   session state moved out of `CerebellumActive`.
+//! - Atomically verifies `(directive_revision, control_revision, state == CerebellumActive)` right
+//!   before dispatching `body.execute` to prevent TOCTOU stale command execution.
 //! - Applies configurable `HysteresisEvaluator` and 3-gate `EscalationGate`.
 //! - Records every evaluated tick in `SessionRecorder`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::contract::{
-    ActionMode, BodyControlCommand, BodyControlMode, BodyExecuteCommand, BodyExecutePayload,
-    BodyPerceptionFrame, CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
+    ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyPerceptionFrame,
+    CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
     CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
-    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SessionState, SessionTraceEntry,
+    EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SensoryCue, SessionState,
+    SessionTraceEntry,
 };
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
-use crate::session::hysteresis::evaluate_discrete_hysteresis;
+use crate::session::hysteresis::{evaluate_axis_hysteresis, evaluate_discrete_hysteresis};
 
-/// Latest-Wins perception slot feeding one Body's single-in-flight control loop.
+const MAX_CARRIED_CUES: usize = 16;
+const MAX_MERGED_CUES: usize = 12;
+const CARRIED_CUE_TTL_MS: i64 = 15_000;
+
+struct CarriedCue {
+    cue: SensoryCue,
+    observed_at_ms: i64,
+}
+
+struct LatestSlotState {
+    latest: Option<BodyPerceptionFrame>,
+    carried_cues: Vec<CarriedCue>,
+}
+
+/// Latest-Wins perception slot feeding one Body's single-in-flight control loop while preserving
+/// transient `cues` across skipped frames.
 pub(crate) struct LatestPerceptionSlot {
-    latest: Mutex<Option<BodyPerceptionFrame>>,
+    state: StdMutex<LatestSlotState>,
     notify: Notify,
 }
 
@@ -39,34 +55,172 @@ impl LatestPerceptionSlot {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            latest: Mutex::new(None),
+            state: StdMutex::new(LatestSlotState {
+                latest: None,
+                carried_cues: Vec::new(),
+            }),
             notify: Notify::new(),
         }
     }
 
-    /// Replaces any unconsumed frame with `frame` (Latest-Wins) and wakes the control loop.
-    pub(crate) async fn push(&self, frame: BodyPerceptionFrame) {
-        let mut slot = self.latest.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|existing| frame.sequence <= existing.sequence && existing.sequence > 0)
+    /// Replaces any unconsumed frame with `frame` (Latest-Wins), preserving transient cues from
+    /// any overwritten frame, and wakes the control loop.
+    pub(crate) fn push(&self, frame: BodyPerceptionFrame) {
         {
-            return;
+            let mut slot = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.latest.as_ref().is_some_and(|existing| {
+                frame.sequence <= existing.sequence && existing.sequence > 0
+            }) {
+                return;
+            }
+            if let Some(prev) = slot.latest.replace(frame) {
+                for cue in prev.cues {
+                    let observed_at_ms = prev
+                        .timestamp_ms
+                        .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+                    if let Some(existing) = slot
+                        .carried_cues
+                        .iter_mut()
+                        .find(|c| c.cue.source == cue.source && c.cue.text == cue.text)
+                    {
+                        if observed_at_ms > existing.observed_at_ms {
+                            existing.observed_at_ms = observed_at_ms;
+                            existing.cue = cue;
+                        }
+                    } else {
+                        slot.carried_cues.push(CarriedCue {
+                            cue,
+                            observed_at_ms,
+                        });
+                    }
+                }
+                let cutoff = prev.timestamp_ms.saturating_sub(CARRIED_CUE_TTL_MS);
+                slot.carried_cues.retain(|c| c.observed_at_ms >= cutoff);
+                if slot.carried_cues.len() > MAX_CARRIED_CUES {
+                    let overflow = slot.carried_cues.len() - MAX_CARRIED_CUES;
+                    slot.carried_cues.drain(0..overflow);
+                }
+            }
         }
-        *slot = Some(frame);
-        drop(slot);
         self.notify.notify_one();
     }
 
-    /// Takes the latest unconsumed frame if present.
-    pub(crate) async fn take(&self) -> Option<BodyPerceptionFrame> {
-        self.latest.lock().await.take()
+    /// Takes the latest unconsumed frame if present, merging any cues carried across skipped frames.
+    pub(crate) fn take(&self) -> Option<BodyPerceptionFrame> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frame = slot.latest.take()?;
+        let carried = std::mem::take(&mut slot.carried_cues);
+        if !carried.is_empty() {
+            let cutoff = frame.timestamp_ms.saturating_sub(CARRIED_CUE_TTL_MS);
+            let mut merged: Vec<(i64, SensoryCue)> = Vec::new();
+            for item in carried {
+                if item.observed_at_ms < cutoff {
+                    continue;
+                }
+                let age_ms = u64::try_from(
+                    frame
+                        .timestamp_ms
+                        .saturating_sub(item.observed_at_ms)
+                        .max(0),
+                )
+                .unwrap_or(0);
+                merged.push((
+                    item.observed_at_ms,
+                    SensoryCue {
+                        source: item.cue.source,
+                        text: item.cue.text,
+                        age_ms,
+                    },
+                ));
+            }
+            for cue in frame.cues {
+                let observed_at_ms = frame
+                    .timestamp_ms
+                    .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+                if let Some((prev_ts, prev_cue)) = merged
+                    .iter_mut()
+                    .find(|(_, c)| c.source == cue.source && c.text == cue.text)
+                {
+                    if observed_at_ms >= *prev_ts {
+                        *prev_ts = observed_at_ms;
+                        *prev_cue = cue;
+                    }
+                } else {
+                    merged.push((observed_at_ms, cue));
+                }
+            }
+            merged.sort_by_key(|(ts, _)| *ts);
+            let start = merged.len().saturating_sub(MAX_MERGED_CUES);
+            frame.cues = merged.into_iter().skip(start).map(|(_, cue)| cue).collect();
+        }
+        Some(frame)
     }
 
-    /// Discards any queued perception frame captured before a newly dispatched `ActionChunk`
-    /// begins executing on the Body, preventing stale double-driven open-loop chunks.
-    pub(crate) async fn clear_stale(&self) {
-        *self.latest.lock().await = None;
+    /// If a newer perception arrived while pacing, returns the newer frame with any cues from
+    /// `earlier` preserved; otherwise returns `earlier` unchanged.
+    pub(crate) fn take_newer_merging(&self, earlier: BodyPerceptionFrame) -> BodyPerceptionFrame {
+        let Some(mut newer) = self.take() else {
+            return earlier;
+        };
+        if earlier.cues.is_empty() {
+            return newer;
+        }
+        let cutoff = newer.timestamp_ms.saturating_sub(CARRIED_CUE_TTL_MS);
+        let mut merged: Vec<(i64, SensoryCue)> = Vec::new();
+        for cue in earlier.cues {
+            let observed_at_ms = earlier
+                .timestamp_ms
+                .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+            if observed_at_ms < cutoff {
+                continue;
+            }
+            let age_ms = u64::try_from(newer.timestamp_ms.saturating_sub(observed_at_ms).max(0))
+                .unwrap_or(0);
+            merged.push((
+                observed_at_ms,
+                SensoryCue {
+                    source: cue.source,
+                    text: cue.text,
+                    age_ms,
+                },
+            ));
+        }
+        for cue in newer.cues {
+            let observed_at_ms = newer
+                .timestamp_ms
+                .saturating_sub(i64::try_from(cue.age_ms).unwrap_or(i64::MAX));
+            if let Some((prev_ts, prev_cue)) = merged
+                .iter_mut()
+                .find(|(_, c)| c.source == cue.source && c.text == cue.text)
+            {
+                if observed_at_ms >= *prev_ts {
+                    *prev_ts = observed_at_ms;
+                    *prev_cue = cue;
+                }
+            } else {
+                merged.push((observed_at_ms, cue));
+            }
+        }
+        merged.sort_by_key(|(ts, _)| *ts);
+        let start = merged.len().saturating_sub(MAX_MERGED_CUES);
+        newer.cues = merged.into_iter().skip(start).map(|(_, cue)| cue).collect();
+        newer
+    }
+
+    /// Discards any queued perception frame and carried cues across `ActionChunk` or reconnect.
+    pub(crate) fn clear_stale(&self) {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.latest = None;
+        slot.carried_cues.clear();
     }
 
     /// Wakes the control loop (for example after `set_directive` or `unlock`).
@@ -110,7 +264,7 @@ pub(crate) fn spawn_body_control_loop(
                 continue;
             }
 
-            let maybe_frame = slot.take().await;
+            let maybe_frame = slot.take();
             let Some(frame) = maybe_frame else {
                 if shutdown
                     .run_until_cancelled(slot.notified())
@@ -136,12 +290,12 @@ pub(crate) fn spawn_body_control_loop(
                     {
                         break;
                     }
-                    // After pacing sleep, check if an even newer perception arrived (Latest-Wins).
-                    if let Some(newer) = slot.take().await {
-                        last_tick_started = Some(Instant::now());
-                        process_single_tick(&coordinator, &body_id, &slot, newer).await;
-                        continue;
-                    }
+                    // After pacing sleep, check if an even newer perception arrived (Latest-Wins)
+                    // while preserving transient cues from the superseded frame.
+                    let chosen = slot.take_newer_merging(frame);
+                    last_tick_started = Some(Instant::now());
+                    process_single_tick(&coordinator, &body_id, &slot, chosen).await;
+                    continue;
                 }
             }
 
@@ -236,6 +390,7 @@ async fn process_single_tick(
             ),
             chunk_spec,
         },
+        recent_steps: ctx.recent_steps.clone(),
     };
 
     let response = match coordinator
@@ -274,10 +429,22 @@ async fn process_single_tick(
     };
 
     // Optimistic version check & S1/S2 arbitration AFTER remote RTT completes.
-    let (current_rev, current_state) = coordinator.current_revision_and_state(body_id);
+    let (current_rev, current_state, current_control_rev) =
+        coordinator.current_revisions_and_state(body_id);
     if response.directive_revision != current_rev
-        || coordinator.control_revision(body_id) != Some(frame.control_revision)
+        || current_control_rev != Some(frame.control_revision)
     {
+        let reason_note = if response.directive_revision == current_rev {
+            format!(
+                "dropped stale control_revision {} != current {:?}",
+                frame.control_revision, current_control_rev
+            )
+        } else {
+            format!(
+                "dropped stale directive_revision {} != current {}",
+                response.directive_revision, current_rev
+            )
+        };
         coordinator.record_stale_drop(
             body_id,
             SessionTraceEntry {
@@ -304,10 +471,7 @@ async fn process_single_tick(
                 execute_status: None,
                 execute_sequence: None,
                 escalation_code: response.escalation.code.clone(),
-                note: Some(format!(
-                    "dropped stale directive_revision {} < current {}",
-                    response.directive_revision, current_rev
-                )),
+                note: Some(reason_note),
             },
         );
         return;
@@ -331,6 +495,7 @@ async fn process_single_tick(
                 .clone()
                 .unwrap_or_else(|| "urgent cerebellum escalation during Brain tool".to_owned()),
             frame_id: None,
+            frame: None,
         });
 
         coordinator.record_trace(
@@ -399,11 +564,13 @@ async fn process_single_tick(
         .as_ref()
         .is_some_and(|e| e.halt_cerebellum);
 
-    // Evaluate hysteresis and optionally dispatch `body.execute`.
+    // Evaluate hysteresis and optionally dispatch `body.execute` after an atomic pre-execute check.
     let mut execute_sequence: Option<u64> = None;
     let mut execute_status = None;
+    let mut trace_note: Option<String> = None;
+    let mut effective_axis_choices = response.decision.axis_choices.clone();
     let disposition = if halt_before_execute {
-        HysteresisDecisionKind::Executed
+        HysteresisDecisionKind::HaltedByEscalation
     } else {
         match response.decision.mode {
             ActionMode::DiscreteChoice | ActionMode::StructuredCommand => {
@@ -419,7 +586,84 @@ async fn process_single_tick(
                         disp,
                         HysteresisDecisionKind::Executed | HysteresisDecisionKind::Preempted
                     ) {
-                        let exec_seq = coordinator.next_execute_sequence(body_id);
+                        let now_ms = coordinator.now_ms();
+                        let (filtered_axes, next_commits) = evaluate_axis_hysteresis(
+                            &step_req.action_request.decision_axes,
+                            &response.decision.axis_choices,
+                            &response.decision.axis_probabilities,
+                            &ctx.axis_commits,
+                            disp == HysteresisDecisionKind::Preempted,
+                            now_ms,
+                        );
+                        effective_axis_choices = filtered_axes;
+                        if let Some(exec_seq) = coordinator
+                            .claim_execute_sequence_and_axes_if_active(
+                                body_id,
+                                current_rev,
+                                frame.control_revision,
+                                next_commits,
+                            )
+                        {
+                            let valid_until_ms = now_ms.saturating_add(
+                                i64::try_from(budget_ms.saturating_mul(3).max(1_500))
+                                    .unwrap_or(1_500),
+                            );
+                            let cmd = BodyExecuteCommand {
+                                control_revision: frame.control_revision,
+                                source_perception_sequence: frame.sequence,
+                                directive_revision: current_rev,
+                                sequence: exec_seq,
+                                valid_until_ms,
+                                payload: BodyExecutePayload::Discrete {
+                                    option_id: option_id.clone(),
+                                    axis_choices: effective_axis_choices.clone(),
+                                    params: response.decision.params.clone(),
+                                },
+                            };
+                            let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
+                            if let Err(err) = ctx.handle.execute(cmd).await {
+                                warn!(body_id = %body_id, error = %err, "body.execute failed");
+                            } else {
+                                execute_sequence = Some(exec_seq);
+                                let ack_wait_ms = budget_ms.clamp(250, 1_500);
+                                if let Some(Ok(Ok(ack))) = ctx
+                                    .step_cancel
+                                    .run_until_cancelled(tokio::time::timeout(
+                                        Duration::from_millis(ack_wait_ms),
+                                        ack_rx,
+                                    ))
+                                    .await
+                                {
+                                    execute_status = Some(ack.status);
+                                }
+                            }
+                            if execute_status.is_none() {
+                                coordinator
+                                    .cancel_pending_execute_ack(body_id, exec_seq)
+                                    .await;
+                            }
+                            disp
+                        } else {
+                            trace_note = Some(
+                                "dropped before dispatch: session state or revision changed"
+                                    .to_owned(),
+                            );
+                            HysteresisDecisionKind::DroppedStaleRevision
+                        }
+                    } else {
+                        disp
+                    }
+                } else {
+                    HysteresisDecisionKind::Executed
+                }
+            }
+            ActionMode::ActionChunk => {
+                if let Some(ref chunk) = response.decision.action_chunk {
+                    if let Some(exec_seq) = coordinator.claim_execute_sequence_if_active(
+                        body_id,
+                        current_rev,
+                        frame.control_revision,
+                    ) {
                         let valid_until_ms = coordinator.now_ms().saturating_add(
                             i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
                         );
@@ -429,98 +673,60 @@ async fn process_single_tick(
                             directive_revision: current_rev,
                             sequence: exec_seq,
                             valid_until_ms,
-                            payload: BodyExecutePayload::Discrete {
-                                option_id: option_id.clone(),
-                                axis_choices: response.decision.axis_choices.clone(),
-                                params: response.decision.params.clone(),
+                            payload: BodyExecutePayload::ActionChunk {
+                                chunk_id: chunk.chunk_id.clone(),
+                                dt_ms: chunk.dt_ms,
+                                action_space_id: chunk.action_space_id.clone(),
+                                steps: chunk.steps.clone(),
                             },
                         };
+                        // Discard any pre-execution keepalive/periodic perception captured while
+                        // the remote VLA call was in flight, then wait lock-step for `execute_ack`.
+                        slot.clear_stale();
                         let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
                         if let Err(err) = ctx.handle.execute(cmd).await {
-                            warn!(body_id = %body_id, error = %err, "body.execute failed");
-                        } else {
-                            execute_sequence = Some(exec_seq);
-                            let ack_wait_ms = budget_ms.clamp(250, 1_500);
-                            if let Some(Ok(Ok(ack))) = ctx
-                                .step_cancel
-                                .run_until_cancelled(tokio::time::timeout(
-                                    Duration::from_millis(ack_wait_ms),
-                                    ack_rx,
-                                ))
-                                .await
-                            {
-                                execute_status = Some(ack.status);
-                            }
-                        }
-                        if execute_status.is_none() {
                             coordinator
                                 .cancel_pending_execute_ack(body_id, exec_seq)
                                 .await;
+                            warn!(body_id = %body_id, error = %err, "body.execute action_chunk failed");
+                        } else {
+                            execute_sequence = Some(exec_seq);
+                            let chunk_span_ms =
+                                u64::from(chunk.dt_ms).saturating_mul(chunk.steps.len() as u64);
+                            let ack_timeout = Duration::from_millis(
+                                chunk_span_ms.saturating_add(2_000).clamp(500, 15_000),
+                            );
+                            let ack_wait = ctx
+                                .step_cancel
+                                .run_until_cancelled(tokio::time::timeout(ack_timeout, ack_rx))
+                                .await;
+                            if let Some(Ok(Ok(ack))) = ack_wait {
+                                execute_status = Some(ack.status);
+                                if ack.status == crate::contract::BodyExecuteStatus::Accepted {
+                                    coordinator.record_action_chunk_dispatch(
+                                        body_id,
+                                        chunk.dt_ms,
+                                        chunk.steps.clone(),
+                                        response.latency_ms,
+                                    );
+                                }
+                            } else {
+                                coordinator
+                                    .cancel_pending_execute_ack(body_id, exec_seq)
+                                    .await;
+                            }
                         }
+                        HysteresisDecisionKind::Executed
+                    } else {
+                        trace_note = Some(
+                            "dropped action_chunk before dispatch: session state or revision changed"
+                                .to_owned(),
+                        );
+                        HysteresisDecisionKind::DroppedStaleRevision
                     }
-                    disp
                 } else {
                     HysteresisDecisionKind::Executed
                 }
-            }
-            ActionMode::ActionChunk => {
-                if let Some(ref chunk) = response.decision.action_chunk {
-                    let exec_seq = coordinator.next_execute_sequence(body_id);
-                    let valid_until_ms = coordinator.now_ms().saturating_add(
-                        i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
-                    );
-                    let cmd = BodyExecuteCommand {
-                        control_revision: frame.control_revision,
-                        source_perception_sequence: frame.sequence,
-                        directive_revision: current_rev,
-                        sequence: exec_seq,
-                        valid_until_ms,
-                        payload: BodyExecutePayload::ActionChunk {
-                            chunk_id: chunk.chunk_id.clone(),
-                            dt_ms: chunk.dt_ms,
-                            action_space_id: chunk.action_space_id.clone(),
-                            steps: chunk.steps.clone(),
-                        },
-                    };
-                    // Discard any pre-execution keepalive/periodic perception captured while the
-                    // remote VLA call was in flight, then wait lock-step for `body.execute_ack`
-                    // so the next VLA chunk observes post-execution state without double-driving.
-                    slot.clear_stale().await;
-                    let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
-                    if let Err(err) = ctx.handle.execute(cmd).await {
-                        coordinator
-                            .cancel_pending_execute_ack(body_id, exec_seq)
-                            .await;
-                        warn!(body_id = %body_id, error = %err, "body.execute action_chunk failed");
-                    } else {
-                        execute_sequence = Some(exec_seq);
-                        let chunk_span_ms =
-                            u64::from(chunk.dt_ms).saturating_mul(chunk.steps.len() as u64);
-                        let ack_timeout = Duration::from_millis(
-                            chunk_span_ms.saturating_add(2_000).clamp(500, 15_000),
-                        );
-                        let ack_wait = ctx
-                            .step_cancel
-                            .run_until_cancelled(tokio::time::timeout(ack_timeout, ack_rx))
-                            .await;
-                        if let Some(Ok(Ok(ack))) = ack_wait {
-                            execute_status = Some(ack.status);
-                            if ack.status == crate::contract::BodyExecuteStatus::Accepted {
-                                coordinator.record_action_chunk_dispatch(
-                                    body_id,
-                                    chunk.dt_ms,
-                                    chunk.steps.clone(),
-                                    response.latency_ms,
-                                );
-                            }
-                        } else {
-                            coordinator
-                                .cancel_pending_execute_ack(body_id, exec_seq)
-                                .await;
-                        }
-                    }
-                }
-                HysteresisDecisionKind::Executed
             }
         }
     };
@@ -529,7 +735,7 @@ async fn process_single_tick(
         body_id,
         SessionTraceEntry {
             usage: response.usage.clone(),
-            axis_choices: response.decision.axis_choices.clone(),
+            axis_choices: effective_axis_choices,
             frame_age_ms: Some(
                 coordinator
                     .now_ms()
@@ -551,26 +757,11 @@ async fn process_single_tick(
             execute_status,
             execute_sequence,
             escalation_code: escalation_decision.as_ref().map(|e| e.code.clone()),
-            note: None,
+            note: trace_note,
         },
     );
 
     if let Some(decision) = escalation_decision {
-        if decision.halt_cerebellum {
-            let stop_mode = if decision.urgency == EscalationUrgency::Urgent {
-                BodyControlMode::EmergencyHold
-            } else {
-                BodyControlMode::SoftPause
-            };
-            let _ = ctx
-                .handle
-                .control(BodyControlCommand {
-                    mode: stop_mode,
-                    directive_revision: current_rev,
-                    reason: format!("escalation: {}", decision.code),
-                })
-                .await;
-        }
         coordinator
             .dispatch_escalation(body_id, decision, EmbodiedEmergencySource::Escalation)
             .await;

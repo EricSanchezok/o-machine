@@ -5,6 +5,7 @@
 //! Single-snapshot static [`TurnSurface`] resolved once at the start of every Foreground or `Bot`
 //! turn to drive both `Context.system` composition and `TurnDeps.capability_specs`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proto::capability::{CapabilitySpec, GroupClaim, GroupInstructions, decode_capability_name};
@@ -33,6 +34,9 @@ pub(crate) struct TurnSurface {
     pub(crate) bot_claims: Arc<[GroupClaim]>,
     /// Sorted skill summaries visible to this actor.
     pub(crate) skills: Vec<SkillSummary>,
+    /// Foreground-only: sorted capability group names satisfying each conditional skill's
+    /// `requires` list so Foreground can pass them in `spawn` / `patch_bot` `groups`.
+    pub(crate) skill_required_groups: BTreeMap<String, Vec<String>>,
     /// Foreground-only: configured failover model route aliases and primary specs (empty for Bots).
     pub(crate) model_routes: Vec<(String, Option<ModelSpec>)>,
     /// Exposure- and policy-filtered static prompt slots for this actor.
@@ -65,15 +69,24 @@ impl TurnSurface {
             .filter(|slot| slot.exposure.allows_foreground())
             .cloned()
             .collect();
+        let visible_skills: Vec<SkillSummary> = skills
+            .list_summaries()
+            .iter()
+            .filter(|skill| cap_surface.supports_bot_requirements(&skill.requires))
+            .cloned()
+            .collect();
+        let mut skill_required_groups = BTreeMap::new();
+        for skill in &visible_skills {
+            if !skill.requires.is_empty() {
+                let groups = cap_surface.bot_groups_for_requirements(&skill.requires);
+                if !groups.is_empty() {
+                    skill_required_groups.insert(skill.name.clone(), groups);
+                }
+            }
+        }
         Self {
-            skills: skills
-                .list_summaries()
-                .iter()
-                .filter(|skill| {
-                    capabilities.supports_requirements_unrestricted_bot(&skill.requires)
-                })
-                .cloned()
-                .collect(),
+            skills: visible_skills,
+            skill_required_groups,
             capabilities: cap_surface.capabilities,
             group_instructions: cap_surface.group_instructions,
             bot_claims: cap_surface.bot_claims,
@@ -108,6 +121,7 @@ impl TurnSurface {
                 .into_iter()
                 .filter(|skill| cap_surface.supports(&skill.requires))
                 .collect(),
+            skill_required_groups: BTreeMap::new(),
             capabilities: cap_surface.capabilities,
             group_instructions: cap_surface.group_instructions,
             bot_claims: cap_surface.bot_claims,

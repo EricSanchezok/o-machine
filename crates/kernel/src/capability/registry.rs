@@ -167,6 +167,8 @@ pub(crate) struct CapabilitySurface {
     interfaces: Arc<BTreeMap<String, proto::InterfaceContract>>,
     /// Exact encoded specs passed to `Oracle::infer` (`TurnDeps.capability_specs`).
     pub(crate) capabilities: Arc<[CapabilitySpec]>,
+    /// Foreground-only: unrestricted online Bot capability pool for atomic skill filtering.
+    bot_capabilities: Arc<[CapabilitySpec]>,
     /// Sorted instructions for every group with >= 1 mounted capability and non-empty instructions.
     pub(crate) group_instructions: Arc<[GroupInstructions]>,
     /// Foreground-only: Bot-delegatable capability group claims (empty for Bots).
@@ -176,6 +178,38 @@ pub(crate) struct CapabilitySurface {
 impl CapabilitySurface {
     pub(crate) fn supports(&self, requirements: &[proto::InterfaceRequirement]) -> bool {
         surface_supports_requirements(&self.interfaces, &self.capabilities, requirements)
+    }
+
+    pub(crate) fn supports_bot_requirements(
+        &self,
+        requirements: &[proto::InterfaceRequirement],
+    ) -> bool {
+        surface_supports_requirements(&self.interfaces, &self.bot_capabilities, requirements)
+    }
+
+    /// Returns the sorted group names from the online Bot capability pool that satisfy
+    /// `requirements` (empty when `requirements` is empty).
+    #[must_use]
+    pub(crate) fn bot_groups_for_requirements(
+        &self,
+        requirements: &[proto::InterfaceRequirement],
+    ) -> Vec<String> {
+        let mut groups = std::collections::BTreeSet::new();
+        for required in requirements {
+            for (group, provider) in self.interfaces.iter() {
+                if provider.satisfies(&required.interface)
+                    && required.operations.iter().all(|op| {
+                        let name = encode_capability_name(group, op);
+                        self.bot_capabilities
+                            .binary_search_by(|spec| spec.name.cmp(&name))
+                            .is_ok()
+                    })
+                {
+                    groups.insert(group.clone());
+                }
+            }
+        }
+        groups.into_iter().collect()
     }
 }
 
@@ -516,25 +550,10 @@ impl CapabilityRegistry {
         CapabilitySurface {
             interfaces: Arc::clone(&state.group_interfaces),
             capabilities: Arc::clone(&state.foreground_specs),
+            bot_capabilities: Arc::clone(&state.bot_specs),
             group_instructions: Arc::clone(&state.foreground_instructions),
             bot_claims: Arc::clone(&state.bot_claims),
         }
-    }
-
-    /// Returns `true` when the unrestricted online Bot capability pool (`AgentExposure::allows_bot`)
-    /// satisfies every [`proto::InterfaceRequirement`] in `requirements`.
-    pub(crate) fn supports_requirements_unrestricted_bot(
-        &self,
-        requirements: &[proto::InterfaceRequirement],
-    ) -> bool {
-        if requirements.is_empty() {
-            return true;
-        }
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        surface_supports_requirements(&state.group_interfaces, &state.bot_specs, requirements)
     }
 
     /// Returns the subset of `requirements` not satisfied by `policy`'s mounted `Bot | Both`
@@ -592,6 +611,7 @@ impl CapabilityRegistry {
             return CapabilitySurface {
                 interfaces: Arc::clone(&state.group_interfaces),
                 capabilities: Arc::clone(&state.bot_specs),
+                bot_capabilities: Arc::from([]),
                 group_instructions: Arc::clone(&state.bot_instructions),
                 bot_claims: Arc::from([]),
             };
@@ -632,6 +652,7 @@ impl CapabilityRegistry {
         CapabilitySurface {
             interfaces: Arc::clone(&state.group_interfaces),
             capabilities: Arc::from(specs),
+            bot_capabilities: Arc::from([]),
             group_instructions: Arc::from(group_instructions),
             bot_claims: Arc::from([]),
         }

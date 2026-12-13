@@ -279,7 +279,10 @@ async fn handle_incoming_socket(
     info!(body_id = %body_id, connection_id, peer = %peer, "Body connected via ReverseWsTransport");
 
     let mut last_perception_seq: u64 = 0;
-    let mut ping_interval = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(500)));
+    let heartbeat_period_ms = heartbeat_ms.max(500);
+    let liveness_timeout = Duration::from_millis(heartbeat_period_ms.saturating_mul(3));
+    let mut last_alive_at = tokio::time::Instant::now();
+    let mut ping_interval = tokio::time::interval(Duration::from_millis(heartbeat_period_ms));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick.
     let _ = ping_interval.tick().await;
@@ -291,6 +294,10 @@ async fn handle_incoming_socket(
                 break "closed by host".to_owned();
             }
             _ = ping_interval.tick() => {
+                if last_alive_at.elapsed() > liveness_timeout {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    break "heartbeat pong timeout".to_owned();
+                }
                 let ping = BodyOutboundEnvelope::Ping { timestamp_ms: unix_now_ms() };
                 if send_ws_json(&mut ws_sink, &ping).await.is_err() {
                     break "heartbeat write failed".to_owned();
@@ -307,10 +314,12 @@ async fn handle_incoming_socket(
             maybe_in = ws_stream.next() => {
                 match maybe_in {
                     Some(Ok(Message::Text(text))) => {
+                        last_alive_at = tokio::time::Instant::now();
                         match serde_json::from_str::<BodyInboundEnvelope>(text.as_str()) {
                             Ok(env) => {
                                 if !dispatch_inbound_envelope(
                                     &body_id,
+                                    connection_id,
                                     env,
                                     &mut last_perception_seq,
                                     &event_tx,
@@ -324,10 +333,12 @@ async fn handle_incoming_socket(
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        last_alive_at = tokio::time::Instant::now();
                         match MediaFrameCodec::decode(&bin) {
                             Ok(decoded) => {
                                 if event_tx.send(BodyTransportEvent::MediaFrame {
                                     body_id: body_id.clone(),
+                                    connection_id,
                                     frame: decoded,
                                 }).await.is_err() {
                                     break "event receiver dropped".to_owned();
@@ -339,9 +350,13 @@ async fn handle_incoming_socket(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        last_alive_at = tokio::time::Instant::now();
                         let _ = ws_sink.send(Message::Pong(payload)).await;
                     }
-                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        last_alive_at = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | None => {
                         break "peer closed connection".to_owned();
                     }
@@ -364,6 +379,7 @@ async fn handle_incoming_socket(
 
 pub(crate) async fn dispatch_inbound_envelope(
     body_id: &str,
+    connection_id: u64,
     env: BodyInboundEnvelope,
     last_perception_seq: &mut u64,
     event_tx: &mpsc::Sender<BodyTransportEvent>,
@@ -377,6 +393,7 @@ pub(crate) async fn dispatch_inbound_envelope(
             *last_perception_seq = frame.sequence;
             BodyTransportEvent::Perception {
                 body_id: body_id.to_owned(),
+                connection_id,
                 frame,
             }
         }
@@ -384,30 +401,42 @@ pub(crate) async fn dispatch_inbound_envelope(
             request_id,
             perception,
         } => BodyTransportEvent::SenseResult {
+            body_id: body_id.to_owned(),
+            connection_id,
             request_id,
             perception,
         },
         BodyInboundEnvelope::ControlAck {
             directive_revision,
             control_revision,
+            mode,
             held,
-            ..
         } => BodyTransportEvent::ControlAck {
             body_id: body_id.to_owned(),
+            connection_id,
             directive_revision,
             control_revision,
+            mode,
             held,
         },
         BodyInboundEnvelope::ExecuteAck(ack) => BodyTransportEvent::ExecuteAck {
             body_id: body_id.to_owned(),
+            connection_id,
             ack,
         },
-        BodyInboundEnvelope::ToolProgress(progress) => {
-            BodyTransportEvent::ToolProgress { progress }
-        }
-        BodyInboundEnvelope::ToolResult(result) => BodyTransportEvent::ToolResult { result },
+        BodyInboundEnvelope::ToolProgress(progress) => BodyTransportEvent::ToolProgress {
+            body_id: body_id.to_owned(),
+            connection_id,
+            progress,
+        },
+        BodyInboundEnvelope::ToolResult(result) => BodyTransportEvent::ToolResult {
+            body_id: body_id.to_owned(),
+            connection_id,
+            result,
+        },
         BodyInboundEnvelope::Event(event) => BodyTransportEvent::Event {
             body_id: body_id.to_owned(),
+            connection_id,
             event,
         },
     };

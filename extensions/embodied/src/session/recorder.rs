@@ -7,7 +7,9 @@
 
 use std::collections::VecDeque;
 
-use crate::contract::SessionTraceEntry;
+use crate::contract::{
+    BodyExecuteStatus, CerebellumTrajectoryRun, HysteresisDecisionKind, SessionTraceEntry,
+};
 
 /// Bounded per-Body ring buffer recording recent Cerebellum ticks and arbitration outcomes.
 #[derive(Debug)]
@@ -77,5 +79,79 @@ impl SessionRecorder {
         while self.entries.len() > self.capacity {
             self.entries.pop_front();
         }
+    }
+
+    /// Compresses recent executed/held ticks under `directive_revision` within `window_ms` into
+    /// chronological run-length summaries (`oldest -> newest`, capped at `max_runs`).
+    #[must_use]
+    pub(crate) fn recent_trajectory_runs(
+        &self,
+        directive_revision: u64,
+        now_ms: i64,
+        window_ms: i64,
+        max_runs: usize,
+    ) -> Vec<CerebellumTrajectoryRun> {
+        if max_runs == 0 {
+            return Vec::new();
+        }
+        let cutoff = now_ms.saturating_sub(window_ms.max(0));
+        let mut runs: Vec<(i64, i64, CerebellumTrajectoryRun)> = Vec::new();
+
+        for entry in &self.entries {
+            if entry.directive_revision != directive_revision || entry.timestamp_ms < cutoff {
+                continue;
+            }
+            if matches!(
+                entry.disposition,
+                HysteresisDecisionKind::DroppedStaleRevision
+                    | HysteresisDecisionKind::StepFailed
+                    | HysteresisDecisionKind::SuppressedByBrainTool
+            ) {
+                continue;
+            }
+            let Some(ref action_id) = entry.selected_option_id else {
+                continue;
+            };
+            let status_label = entry.execute_status.map(|status| match status {
+                BodyExecuteStatus::Accepted => "accepted".to_owned(),
+                BodyExecuteStatus::Deferred => "deferred".to_owned(),
+                BodyExecuteStatus::StaleDropped => "stale_dropped".to_owned(),
+                BodyExecuteStatus::SafetyRejected => "safety_rejected".to_owned(),
+            });
+
+            if let Some((_, last_ts, last_run)) = runs.last_mut()
+                && last_run.action_id == *action_id
+                && last_run.axis_choices == entry.axis_choices
+            {
+                *last_ts = entry.timestamp_ms;
+                last_run.tick_count = last_run.tick_count.saturating_add(1);
+                if status_label.is_some() {
+                    last_run.last_status = status_label;
+                }
+            } else {
+                runs.push((
+                    entry.timestamp_ms,
+                    entry.timestamp_ms,
+                    CerebellumTrajectoryRun {
+                        action_id: action_id.clone(),
+                        axis_choices: entry.axis_choices.clone(),
+                        tick_count: 1,
+                        span_ms: 0,
+                        ended_age_ms: 0,
+                        last_status: status_label,
+                    },
+                ));
+            }
+        }
+
+        let start = runs.len().saturating_sub(max_runs);
+        runs.into_iter()
+            .skip(start)
+            .map(|(first_ts, last_ts, mut run)| {
+                run.span_ms = u64::try_from(last_ts.saturating_sub(first_ts)).unwrap_or(0);
+                run.ended_age_ms = u64::try_from(now_ms.saturating_sub(last_ts)).unwrap_or(0);
+                run
+            })
+            .collect()
     }
 }

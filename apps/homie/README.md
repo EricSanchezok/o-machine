@@ -1,6 +1,6 @@
 # Homie (`apps/homie`)
 
-**Homie** is O-Machine's first-party cross-platform desktop companion app — a pure, zero-kernel client surface paired directly against `oms` via `crates/sdk` (see [ADR 0037](../../docs/decisions/0037-homie-desktop-companion-architecture.md) and [Spec 0036](../../docs/specs/0036-homie-desktop-companion-scaffold.md)).
+**Homie** is O-Machine's first-party cross-platform desktop companion app — a pure, zero-kernel client surface paired directly against `oms` via `crates/sdk` (see [ADR 0040](../../docs/decisions/0040-homie-desktop-companion-architecture.md) and [Spec 0038](../../docs/specs/0038-homie-desktop-companion-scaffold.md)).
 
 Homie follows a **Pet-First (95% Pet / 5% Panel)** interaction model: everyday quick chat, Drop-to-Ask file queries, live streaming speech bubbles, tactile pickup dragging with pre-release magnetic edge preview, and `Alt+Space` inline summon stay directly on Box 1 (`pet`), while Box 2 (`panel`) remains quietly tucked away until explicitly opened for configuration, extensions, Bot management, or full history review.
 

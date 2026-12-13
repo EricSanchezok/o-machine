@@ -6,31 +6,22 @@
 //! - Persists [`BodySpec`] entries in `oms` scoped `StateStore` (`body:<id>`).
 //! - Manages Reverse-WS Bearer token hashes in `EmbodiedVault`.
 //! - Supervises `StdioTransport` and `ForwardWsTransport` child connectors.
-//! - Buffers recent zero-Base64 `OMBF` binary media frames per Body for `frame_id` resolution.
 //! - Dynamically registers and maintains Option-A per-Body [`CapabilityGroup`]s (`b_<slug>` ->
-//!   `ext_embodied_b_<slug>__*`) with a configurable disconnect grace window (`300s` default)
-//!   that preserves Bot Prompt KV-Caches during brief disconnects.
-//! - Mounts Body-declared operational manual [`RemoteSkillSpec`]s via `UpcallKind::Skill`.
+//!   `ext_embodied_b_<slug>__*`) and remote `Skill`s with a unified disconnect grace window.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use bytes::Bytes;
-use proto::capability::{AgentExposure, CapabilityGroup, namespace_remote_group};
-use proto::event::Part;
+use proto::capability::{CapabilityGroup, namespace_remote_group};
 use proto::identity::FieldPatch;
-use proto::skill::{RemoteSkillSpec, SKILL_ENTRY_FILE, SkillPutFile};
-use proto::{BlobId, CapabilityOutput, Value};
+use proto::skill::RemoteSkillSpec;
 use sdk::CancelToken;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::blob_bridge::UploadedBlob;
+use crate::body::rpc::{PendingSenseCall, PendingToolCall};
+use crate::body::skills_sync::{build_dynamic_body_group, validate_transport_spec};
 use crate::body::transport::frame::DecodedMediaFrame;
 use crate::body::transport::stdio::{StdioLaunchSpec, StdioTransport};
 use crate::body::transport::ws_client::ForwardWsTransport;
@@ -38,46 +29,46 @@ use crate::body::transport::{BodyConnectionHandle, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyBlobAttachment, BodyControlCommand, BodyControlMode, BodyHandshake, BodyInvokeToolCommand,
-    BodyPatchRequest, BodyPerceptionFrame, BodySenseRequest, BodySpec, BodyToolCancelCommand,
-    BodyToolPart, BodyToolProgress, BodyToolResult, BodyTransportSpec, BodyUpsertRequest,
-    CerebellumMediaFrame, DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES, EmbodiedBodyOfflineSignal,
-    EmbodiedBodyOnlineSignal, EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal,
-    EmbodiedRegistryEntity, MAX_TOOL_BLOB_INPUT_BYTES, MediaFrameRef, Result,
-    SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
-    STATE_PREFIX_BODY, body_dynamic_group_name, sanitize_untrusted_text, validate_identifier,
-    wrap_untrusted_body_telemetry,
+    BodyControlCommand, BodyControlMode, BodyHandshake, BodyPatchRequest, BodySpec,
+    BodyTransportSpec, BodyUpsertRequest, EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal,
+    EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity,
+    Result, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
+    STATE_PREFIX_BODY, body_dynamic_group_name, validate_identifier,
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
 
-const MAX_CACHED_MEDIA_FRAMES_PER_BODY: usize = 32;
-const DEFAULT_SENSE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
-
-static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_req_id(prefix: &str) -> String {
-    let n = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{n}")
-}
-
-/// Callback invoked for `body.tool_progress` notifications during an active `body.invoke_tool`.
-pub(crate) type ToolProgressSender = mpsc::UnboundedSender<Option<String>>;
-
 #[derive(Debug)]
-struct LiveBodySlot {
-    connection_id: u64,
-    handle: BodyConnectionHandle,
-    handshake: BodyHandshake,
+pub(super) struct LiveBodySlot {
+    pub(super) connection_id: u64,
+    pub(super) handle: BodyConnectionHandle,
+    pub(super) handshake: BodyHandshake,
 }
 
 #[derive(Debug, Clone)]
-struct MountedGroupEntry {
-    raw_group_name: String,
-    group: CapabilityGroup,
-    handshake: BodyHandshake,
-    grace_expires_at_ms: Option<i64>,
+pub(super) struct MountedGroupEntry {
+    pub(super) raw_group_name: String,
+    pub(super) group: CapabilityGroup,
+    pub(super) handshake: BodyHandshake,
+    pub(super) grace_expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedBodySkills {
+    pub(super) skills: Vec<RemoteSkillSpec>,
+    pub(super) grace_expires_at_ms: Option<i64>,
+}
+
+/// Outcome returned by [`BodyRegistry::on_connected`] so the coordinator can clean up any
+/// superseded connection and sync dynamic capabilities/skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectedSyncOutcome {
+    /// Connection ID of the previous live connection that was replaced, if any.
+    pub(crate) superseded_connection_id: Option<u64>,
+    /// Whether dynamic capability groups changed and require `CapabilitiesSync`.
+    pub(crate) caps_changed: bool,
+    /// Whether mounted Body remote skills changed and require `SkillsSync`.
+    pub(crate) skills_changed: bool,
 }
 
 enum SupervisedConnector {
@@ -94,28 +85,23 @@ impl SupervisedConnector {
     }
 }
 
-struct PendingToolCall {
-    tx: oneshot::Sender<BodyToolResult>,
-    progress_tx: Option<ToolProgressSender>,
-}
-
 /// Registry and dynamic capability manager for external Body Adapters.
 pub(crate) struct BodyRegistry {
-    host: Arc<dyn EmbodiedHostPort>,
+    pub(super) host: Arc<dyn EmbodiedHostPort>,
     vault: Arc<EmbodiedVault>,
     cerebellums: Arc<CerebellumRegistry>,
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     transport_event_tx: mpsc::Sender<BodyTransportEvent>,
     lifecycle_cancel: CancelToken,
     specs: RwLock<BTreeMap<String, BodySpec>>,
-    live: RwLock<BTreeMap<String, LiveBodySlot>>,
-    mounted_groups: RwLock<BTreeMap<String, MountedGroupEntry>>,
+    pub(super) live: RwLock<BTreeMap<String, LiveBodySlot>>,
+    pub(super) mounted_groups: RwLock<BTreeMap<String, MountedGroupEntry>>,
     group_to_body: RwLock<BTreeMap<String, String>>,
-    media_frames: RwLock<BTreeMap<String, VecDeque<DecodedMediaFrame>>>,
-    pending_senses: Mutex<BTreeMap<String, oneshot::Sender<BodyPerceptionFrame>>>,
-    pending_tools: Mutex<BTreeMap<String, PendingToolCall>>,
+    pub(super) media_frames: RwLock<BTreeMap<String, VecDeque<DecodedMediaFrame>>>,
+    pub(super) pending_senses: Mutex<BTreeMap<String, PendingSenseCall>>,
+    pub(super) pending_tools: Mutex<BTreeMap<String, PendingToolCall>>,
     connectors: Mutex<BTreeMap<String, SupervisedConnector>>,
-    cached_skills: Mutex<BTreeMap<String, Vec<RemoteSkillSpec>>>,
+    pub(super) cached_skills: Mutex<BTreeMap<String, CachedBodySkills>>,
 }
 
 impl std::fmt::Debug for BodyRegistry {
@@ -250,6 +236,16 @@ impl BodyRegistry {
             .contains_key(body_id)
     }
 
+    /// Returns `true` when `(body_id, connection_id)` matches the currently active live slot.
+    #[must_use]
+    pub(crate) fn is_current_connection(&self, body_id: &str, connection_id: u64) -> bool {
+        self.live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .is_some_and(|slot| slot.connection_id == connection_id)
+    }
+
     /// Returns the live [`BodyConnectionHandle`] for `body_id`, if connected.
     #[must_use]
     pub(crate) fn connection_handle(&self, body_id: &str) -> Option<BodyConnectionHandle> {
@@ -321,27 +317,28 @@ impl BodyRegistry {
             .collect()
     }
 
-    /// Returns all currently cached [`RemoteSkillSpec`] trees across connected Bodies.
-    pub(crate) async fn all_remote_skills(&self) -> Vec<RemoteSkillSpec> {
-        // Skill names are unique across the extension. Multiple instances of
-        // one Body share a manual. Never publish an ambiguous manual.
-        let cache = self.cached_skills.lock().await;
-        let mut manuals = BTreeMap::new();
-        for skill in cache.values().flatten() {
-            let entry = manuals.entry(&skill.name).or_insert(Some(skill));
-            if entry.is_some_and(|previous| previous != skill) {
-                warn!(skill = %skill.name, "conflicting Body manuals omitted");
-                *entry = None;
-            }
-        }
-        manuals.into_values().flatten().cloned().collect()
-    }
-
     /// Upserts a validated Body registry entry into `StateStore` and reconciles any managed
     /// `Stdio` / `ForwardWs` connector.
     pub(crate) async fn upsert(&self, req: BodyUpsertRequest) -> Result<BodySpec> {
         validate_identifier(&req.body_id, "body")?;
         validate_transport_spec(&req.transport)?;
+
+        // Guard against dynamic capability group name collisions with another registered Body.
+        let desired_group = body_dynamic_group_name(&req.body_id);
+        {
+            let specs = self
+                .specs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(other_id) = specs.keys().find(|other| {
+                *other != &req.body_id && body_dynamic_group_name(other) == desired_group
+            }) {
+                return Err(EmbodiedError::Conflict(format!(
+                    "body '{}' collides with existing body '{}' on dynamic capability group '{desired_group}'",
+                    req.body_id, other_id
+                )));
+            }
+        }
 
         if let Some(ref cereb_id) = req.default_cerebellum_id {
             validate_identifier(cereb_id, "cerebellum")?;
@@ -590,8 +587,9 @@ impl BodyRegistry {
         Ok(spec)
     }
 
-    /// Removes a Body completely: stops supervised connector, closes live socket, revokes token,
-    /// unregisters its dynamic `CapabilityGroup` & remote `Skill`s, and deletes `StateStore` row.
+    /// Removes a Body completely: stops supervised connector, closes live socket, fails pending
+    /// RPCs, revokes token, unregisters its dynamic `CapabilityGroup` & remote `Skill`s, and
+    /// deletes `StateStore` row.
     pub(crate) async fn remove(&self, body_id: &str) -> Result<(bool, bool)> {
         validate_identifier(body_id, "body")?;
         let existed = self
@@ -618,12 +616,13 @@ impl BodyRegistry {
                 .await;
             slot.handle.close();
         }
+        self.fail_pending_for_body(body_id).await;
         let _ = self.vault.revoke_body_token(body_id);
         self.media_frames
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(body_id);
-        self.cached_skills.lock().await.remove(body_id);
+        self.clear_body_skills(body_id).await;
         let group_removed = self.unmount_dynamic_group(body_id);
 
         if existed {
@@ -704,18 +703,15 @@ impl BodyRegistry {
         Ok(revoked)
     }
 
-    /// Handles a new authenticated Body connection, updating live state, mounting Option-A
-    /// dynamic `CapabilityGroup` and remote `Skill`s, and returning whether capability/skill sync
-    /// is needed.
-    pub(crate) async fn on_connected(
+    /// Synchronously installs a newly connected Body into `live`, closing any superseded handle
+    /// and returning its `connection_id` so subsequent fast-path perceptions match immediately.
+    pub(crate) fn install_live_connection(
         &self,
         body_id: &str,
         connection_id: u64,
         handshake: BodyHandshake,
         handle: BodyConnectionHandle,
-    ) -> (bool, bool) {
-        let now_ms = self.host.now_ms();
-        // Replace any superseded live connection cleanly.
+    ) -> Option<u64> {
         let prev = self
             .live
             .write()
@@ -725,42 +721,81 @@ impl BodyRegistry {
                 LiveBodySlot {
                     connection_id,
                     handle,
-                    handshake: handshake.clone(),
+                    handshake,
                 },
             );
         if let Some(old) = prev
             && old.connection_id != connection_id
         {
             old.handle.close();
+            Some(old.connection_id)
+        } else {
+            None
+        }
+    }
+
+    /// Runs the async I/O tail of a Body connection (failing superseded RPCs, mounting dynamic
+    /// capabilities & remote skills, and emitting `body.online`) off the global `event_rx` loop.
+    pub(crate) async fn finish_connected_io(
+        &self,
+        body_id: &str,
+        superseded_connection_id: Option<u64>,
+        handshake: BodyHandshake,
+    ) -> ConnectedSyncOutcome {
+        let now_ms = self.host.now_ms();
+        if let Some(old_id) = superseded_connection_id {
+            self.fail_pending_for_connection(body_id, old_id).await;
         }
 
-        // Update or mount dynamic per-Body CapabilityGroup (Option A).
+        // Update or mount dynamic per-Body CapabilityGroup (Option A), guarding against collisions.
         let caps_changed = if handshake.domain_tools.is_empty() {
             self.unmount_dynamic_group(body_id)
         } else {
             let raw_group_name = body_dynamic_group_name(body_id);
-            let group = build_dynamic_body_group(body_id, &raw_group_name, &handshake);
-            let mut groups = self
-                .mounted_groups
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = groups
-                .get(body_id)
-                .is_none_or(|prev_m| prev_m.group != group);
-            groups.insert(
-                body_id.to_owned(),
-                MountedGroupEntry {
-                    raw_group_name: raw_group_name.clone(),
-                    group,
-                    handshake: handshake.clone(),
-                    grace_expires_at_ms: None,
-                },
-            );
-            self.group_to_body
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(raw_group_name, body_id.to_owned());
-            changed
+            let collision = {
+                let map = self
+                    .group_to_body
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.get(&raw_group_name)
+                    .is_some_and(|existing| existing != body_id)
+            };
+            if collision {
+                warn!(
+                    body_id = %body_id,
+                    group = %raw_group_name,
+                    "refusing to mount colliding dynamic capability group owned by another Body"
+                );
+                false
+            } else {
+                let group = build_dynamic_body_group(
+                    self.host.source_id(),
+                    body_id,
+                    &raw_group_name,
+                    &handshake,
+                );
+                let mut groups = self
+                    .mounted_groups
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let changed = groups
+                    .get(body_id)
+                    .is_none_or(|prev_m| prev_m.group != group);
+                groups.insert(
+                    body_id.to_owned(),
+                    MountedGroupEntry {
+                        raw_group_name: raw_group_name.clone(),
+                        group,
+                        handshake: handshake.clone(),
+                        grace_expires_at_ms: None,
+                    },
+                );
+                self.group_to_body
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(raw_group_name, body_id.to_owned());
+                changed
+            }
         };
 
         // Upload and mount Body-declared remote skills via UpcallKind::Skill.
@@ -786,33 +821,44 @@ impl BodyRegistry {
         )
         .await;
 
-        (caps_changed, skills_changed)
+        ConnectedSyncOutcome {
+            superseded_connection_id,
+            caps_changed,
+            skills_changed,
+        }
     }
 
-    /// Handles Body disconnection. Returns `(is_current_connection, caps_changed, skills_changed)`.
-    pub(crate) async fn on_disconnected(
+    /// Synchronously removes `connection_id` from `live` if it is still the active connection.
+    pub(crate) fn remove_live_connection(&self, body_id: &str, connection_id: u64) -> bool {
+        let mut live = self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if live
+            .get(body_id)
+            .is_some_and(|slot| slot.connection_id == connection_id)
+        {
+            live.remove(body_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Runs the async I/O tail of a Body disconnect (failing pending RPCs, starting grace timers
+    /// or unmounting groups/skills, and emitting `body.offline`). Returns `(caps_changed, skills_changed)`.
+    pub(crate) async fn finish_disconnected_io(
         &self,
         body_id: &str,
         connection_id: u64,
+        was_current: bool,
         reason: &str,
-    ) -> (bool, bool, bool) {
-        let removed_current = {
-            let mut live = self
-                .live
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if live
-                .get(body_id)
-                .is_some_and(|slot| slot.connection_id == connection_id)
-            {
-                live.remove(body_id);
-                true
-            } else {
-                false
-            }
-        };
-        if !removed_current {
-            return (false, false, false);
+    ) -> (bool, bool) {
+        // Always fail-fast any RPCs bound to the disconnected connection_id.
+        self.fail_pending_for_connection(body_id, connection_id)
+            .await;
+        if !was_current {
+            return (false, false);
         }
 
         let grace_secs = self
@@ -822,23 +868,26 @@ impl BodyRegistry {
             .disconnect_grace_secs;
         let now_ms = self.host.now_ms();
 
-        let caps_changed = if grace_secs == 0 {
-            self.unmount_dynamic_group(body_id)
+        let (caps_changed, skills_changed) = if grace_secs == 0 {
+            let caps = self.unmount_dynamic_group(body_id);
+            let skills = self.clear_body_skills(body_id).await;
+            (caps, skills)
         } else {
-            let mut groups = self
-                .mounted_groups
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = groups.get_mut(body_id) {
-                let deadline = now_ms.saturating_add(
-                    i64::try_from(grace_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
-                );
-                entry.grace_expires_at_ms = Some(deadline);
+            let deadline = now_ms.saturating_add(
+                i64::try_from(grace_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
+            );
+            {
+                let mut groups = self
+                    .mounted_groups
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = groups.get_mut(body_id) {
+                    entry.grace_expires_at_ms = Some(deadline);
+                }
             }
-            false
+            self.mark_body_skills_grace(body_id, deadline).await;
+            (false, false)
         };
-
-        let skills_changed = self.cached_skills.lock().await.remove(body_id).is_some();
 
         info!(
             body_id = %body_id,
@@ -859,14 +908,14 @@ impl BodyRegistry {
         )
         .await;
 
-        (true, caps_changed, skills_changed)
+        (caps_changed, skills_changed)
     }
 
-    /// Sweeps any offline dynamic `CapabilityGroup`s whose disconnect grace window has expired.
-    /// Returns `true` if any group was unregistered (requiring `CapabilitiesSync`).
-    pub(crate) fn sweep_expired_grace(&self) -> bool {
+    /// Sweeps any offline dynamic `CapabilityGroup`s and cached remote skills whose disconnect
+    /// grace window has expired. Returns `(caps_changed, skills_changed)`.
+    pub(crate) async fn sweep_expired_grace(&self) -> (bool, bool) {
         let now_ms = self.host.now_ms();
-        let expired: Vec<String> = {
+        let expired_groups: Vec<String> = {
             let groups = self
                 .mounted_groups
                 .read()
@@ -881,390 +930,19 @@ impl BodyRegistry {
                 })
                 .collect()
         };
-        let mut changed = false;
-        for body_id in expired {
+        let mut caps_changed = false;
+        for body_id in expired_groups {
             if self.unmount_dynamic_group(&body_id) {
                 info!(body_id = %body_id, "disconnect grace window expired; unmounted dynamic CapabilityGroup");
-                changed = true;
+                caps_changed = true;
             }
         }
-        changed
+        let skills_changed = self.sweep_expired_skill_grace(now_ms).await;
+        (caps_changed, skills_changed)
     }
 
-    /// Records a decoded zero-Base64 `OMBF` binary frame in the Body's bounded media cache.
-    pub(crate) fn store_media_frame(&self, body_id: &str, frame: DecodedMediaFrame) {
-        let mut map = self
-            .media_frames
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ring = map.entry(body_id.to_owned()).or_default();
-        if ring.len() >= MAX_CACHED_MEDIA_FRAMES_PER_BODY {
-            ring.pop_front();
-        }
-        ring.push_back(frame);
-    }
-
-    /// Looks up a cached binary `OMBF` frame by `(body_id, frame_id)`.
-    #[must_use]
-    pub(crate) fn take_or_get_media_frame(
-        &self,
-        body_id: &str,
-        frame_id: &str,
-    ) -> Option<DecodedMediaFrame> {
-        let map = self
-            .media_frames
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(body_id)?
-            .iter()
-            .rev()
-            .find(|f| f.header.frame_id == frame_id)
-            .cloned()
-    }
-
-    /// Resolves `MediaFrameRef` entries into base64-encoded [`CerebellumMediaFrame`]s for remote
-    /// vision-capable Cerebellums.
-    #[must_use]
-    pub(crate) fn resolve_cerebellum_frames(
-        &self,
-        body_id: &str,
-        refs: &[MediaFrameRef],
-    ) -> Vec<CerebellumMediaFrame> {
-        let mut out = Vec::new();
-        for fref in refs {
-            if let Some(ref b64) = fref.data_base64 {
-                out.push(CerebellumMediaFrame {
-                    stream_id: fref.stream_id.clone(),
-                    mime: fref.mime.clone(),
-                    width: fref.width,
-                    height: fref.height,
-                    data_base64: b64.clone(),
-                });
-            } else if let Some(decoded) = self.take_or_get_media_frame(body_id, &fref.frame_id) {
-                out.push(CerebellumMediaFrame {
-                    stream_id: fref.stream_id.clone(),
-                    mime: decoded.header.mime,
-                    width: decoded.header.width.or(fref.width),
-                    height: decoded.header.height.or(fref.height),
-                    data_base64: BASE64_STANDARD.encode(&decoded.payload),
-                });
-            }
-        }
-        out
-    }
-
-    /// Uploads a referenced `MediaFrameRef` (binary `OMBF` cache or inline base64) to `/v1/blobs`
-    /// and returns `(UploadedBlob, width, height)` for shared use by Bot `observe` and client `body.sense`.
-    pub(crate) async fn upload_media_ref_to_blob(
-        &self,
-        body_id: &str,
-        fref: &MediaFrameRef,
-        cancel: &CancelToken,
-    ) -> Result<(UploadedBlob, Option<u32>, Option<u32>)> {
-        let (bytes, mime, width, height) =
-            if let Some(decoded) = self.take_or_get_media_frame(body_id, &fref.frame_id) {
-                (
-                    decoded.payload,
-                    decoded.header.mime,
-                    decoded.header.width.or(fref.width),
-                    decoded.header.height.or(fref.height),
-                )
-            } else if let Some(ref b64) = fref.data_base64 {
-                let raw = BASE64_STANDARD.decode(b64).map_err(|err| {
-                    EmbodiedError::InvalidArgument(format!(
-                        "invalid inline base64 media frame '{}': {err}",
-                        fref.frame_id
-                    ))
-                })?;
-                (Bytes::from(raw), fref.mime.clone(), fref.width, fref.height)
-            } else {
-                return Err(EmbodiedError::NotFound(format!(
-                    "media frame '{}' not found in Body '{}' binary buffer",
-                    fref.frame_id, body_id
-                )));
-            };
-
-        let ext = mime_extension(&mime);
-        let name = Some(format!("{}_{}.{ext}", fref.stream_id, fref.frame_id));
-        let uploaded = self.host.upload_blob(bytes, mime, name, cancel).await?;
-        Ok((uploaded, width, height))
-    }
-
-    /// Uploads a raw `frame_id` (e.g. attached to a `BodyEvent::Emergency`) to `/v1/blobs` if present.
-    pub(crate) async fn upload_frame_id_if_cached(
-        &self,
-        body_id: &str,
-        frame_id: &str,
-        cancel: &CancelToken,
-    ) -> Option<Part> {
-        let decoded = self.take_or_get_media_frame(body_id, frame_id)?;
-        let ext = mime_extension(&decoded.header.mime);
-        let name = Some(format!("{}_{}.{ext}", decoded.header.stream_id, frame_id));
-        self.host
-            .upload_blob(decoded.payload, decoded.header.mime, name, cancel)
-            .await
-            .ok()
-            .map(|u| u.part)
-    }
-
-    /// Sends an on-demand `body.sense` request and awaits the correlated `body.sense_result`.
-    pub(crate) async fn sense(
-        &self,
-        body_id: &str,
-        include_media: bool,
-        stream_ids: Vec<String>,
-        cancel: &CancelToken,
-    ) -> Result<BodyPerceptionFrame> {
-        let handle = self.connection_handle(body_id).ok_or_else(|| {
-            EmbodiedError::TemporarilyUnavailable(format!(
-                "body '{body_id}' is offline, waiting for reconnect"
-            ))
-        })?;
-        let request_id = next_req_id("sense");
-        let (tx, rx) = oneshot::channel();
-        self.pending_senses
-            .lock()
-            .await
-            .insert(request_id.clone(), tx);
-
-        if let Err(err) = handle
-            .sense(BodySenseRequest {
-                request_id: request_id.clone(),
-                include_media,
-                stream_ids,
-            })
-            .await
-        {
-            self.pending_senses.lock().await.remove(&request_id);
-            return Err(err);
-        }
-
-        let timed = tokio::time::timeout(DEFAULT_SENSE_TIMEOUT, rx);
-        match cancel.run_until_cancelled(timed).await {
-            None => {
-                self.pending_senses.lock().await.remove(&request_id);
-                Err(EmbodiedError::Cancelled)
-            }
-            Some(Err(_)) => {
-                self.pending_senses.lock().await.remove(&request_id);
-                Err(EmbodiedError::Timeout(format!(
-                    "body.sense on '{body_id}' timed out"
-                )))
-            }
-            Some(Ok(Err(_))) => Err(EmbodiedError::TemporarilyUnavailable(format!(
-                "body '{body_id}' disconnected during body.sense"
-            ))),
-            Some(Ok(Ok(frame))) => Ok(frame),
-        }
-    }
-
-    /// Completes a pending `body.sense` correlation slot.
-    pub(crate) async fn complete_sense(&self, request_id: &str, frame: BodyPerceptionFrame) {
-        if let Some(tx) = self.pending_senses.lock().await.remove(request_id) {
-            let _ = tx.send(frame);
-        }
-    }
-
-    async fn resolve_tool_blobs(
-        &self,
-        body_id: &str,
-        tool_name: &str,
-        args: &Value,
-        cancel: &CancelToken,
-    ) -> Result<BTreeMap<String, BodyBlobAttachment>> {
-        let Some(handshake) = self.handshake(body_id) else {
-            return Ok(BTreeMap::new());
-        };
-        let specs: Vec<_> = handshake
-            .tool_blob_inputs
-            .iter()
-            .filter(|spec| spec.tool_name == tool_name)
-            .collect();
-        if specs.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-
-        let mut blobs = BTreeMap::new();
-        for spec in specs {
-            let Some(raw_id) = args
-                .get(&spec.arg_name)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let blob_id = BlobId::new(raw_id).map_err(|err| {
-                EmbodiedError::InvalidArgument(format!(
-                    "invalid blob ID '{raw_id}' in parameter '{}': {err}",
-                    spec.arg_name
-                ))
-            })?;
-            let max_bytes = spec
-                .max_bytes
-                .unwrap_or(DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES)
-                .min(MAX_TOOL_BLOB_INPUT_BYTES);
-            let downloaded = cancel
-                .run_until_cancelled(self.host.download_blob(&blob_id, max_bytes))
-                .await
-                .ok_or(EmbodiedError::Cancelled)??;
-            if !spec.allowed_mimes.is_empty()
-                && !spec
-                    .allowed_mimes
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(&downloaded.mime))
-            {
-                return Err(EmbodiedError::InvalidArgument(format!(
-                    "blob '{blob_id}' in parameter '{}' has media type '{}'; expected one of: {}",
-                    spec.arg_name,
-                    downloaded.mime,
-                    spec.allowed_mimes.join(", ")
-                )));
-            }
-            blobs.insert(
-                blob_id.as_str().to_owned(),
-                BodyBlobAttachment {
-                    blob_id: downloaded.blob_id.as_str().to_owned(),
-                    mime: downloaded.mime,
-                    name: downloaded.name,
-                    size_bytes: downloaded.size_bytes,
-                    data_base64: BASE64_STANDARD.encode(&downloaded.bytes),
-                },
-            );
-        }
-        Ok(blobs)
-    }
-
-    /// Invokes a Body-declared System-2 domain tool via `body.invoke_tool`, relaying progress and
-    /// cooperative `body.tool_cancel` on `cancel`, and converting media parts via `/v1/blobs`.
-    pub(crate) async fn invoke_domain_tool(
-        &self,
-        body_id: &str,
-        tool_name: &str,
-        control_revision: u64,
-        args: Value,
-        progress_tx: Option<ToolProgressSender>,
-        cancel: &CancelToken,
-    ) -> Result<CapabilityOutput> {
-        let Some(handle) = self.connection_handle(body_id) else {
-            return Err(EmbodiedError::TemporarilyUnavailable(format!(
-                "body '{body_id}' is offline, waiting for reconnect"
-            )));
-        };
-
-        let blobs = self
-            .resolve_tool_blobs(body_id, tool_name, &args, cancel)
-            .await?;
-        let call_id = next_req_id("btool");
-        let (tx, rx) = oneshot::channel();
-        self.pending_tools
-            .lock()
-            .await
-            .insert(call_id.clone(), PendingToolCall { tx, progress_tx });
-
-        if let Err(err) = handle
-            .invoke_tool(BodyInvokeToolCommand {
-                control_revision,
-                call_id: call_id.clone(),
-                tool_name: tool_name.to_owned(),
-                args,
-                blobs,
-                timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
-            })
-            .await
-        {
-            self.pending_tools.lock().await.remove(&call_id);
-            return Err(err);
-        }
-
-        let timed = tokio::time::timeout(Duration::from_millis(DEFAULT_TOOL_TIMEOUT_MS), rx);
-        let raw_result = match cancel.run_until_cancelled(timed).await {
-            None => {
-                self.pending_tools.lock().await.remove(&call_id);
-                let _ = handle
-                    .cancel_tool(BodyToolCancelCommand {
-                        call_id,
-                        reason: "cancelled by brain or emergency preemption".to_owned(),
-                    })
-                    .await;
-                return Err(EmbodiedError::Cancelled);
-            }
-            Some(Err(_)) => {
-                self.pending_tools.lock().await.remove(&call_id);
-                let _ = handle
-                    .cancel_tool(BodyToolCancelCommand {
-                        call_id,
-                        reason: "tool invocation timeout".to_owned(),
-                    })
-                    .await;
-                return Err(EmbodiedError::Timeout(format!(
-                    "body domain tool '{body_id}.{tool_name}' timed out"
-                )));
-            }
-            Some(Ok(Err(_))) => {
-                return Err(EmbodiedError::TemporarilyUnavailable(format!(
-                    "body '{body_id}' disconnected while executing tool '{tool_name}'"
-                )));
-            }
-            Some(Ok(Ok(res))) => res,
-        };
-
-        let mut parts = Vec::with_capacity(raw_result.parts.len());
-        for part in raw_result.parts {
-            match part {
-                BodyToolPart::Text { text } => {
-                    parts.push(Part::text(wrap_untrusted_body_telemetry(
-                        body_id, &text, 8_192,
-                    )));
-                }
-                BodyToolPart::Json { value } => {
-                    let rendered = serde_json::to_string(&value).unwrap_or_default();
-                    parts.push(Part::text(wrap_untrusted_body_telemetry(
-                        body_id, &rendered, 8_192,
-                    )));
-                }
-                BodyToolPart::Media { frame } => {
-                    match self.upload_media_ref_to_blob(body_id, &frame, cancel).await {
-                        Ok((uploaded, _, _)) => parts.push(uploaded.part),
-                        Err(err) => {
-                            parts.push(Part::text(format!(
-                                "[media frame '{}' unavailable: {err}]",
-                                frame.frame_id
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        if parts.is_empty() {
-            parts.push(Part::text("ok"));
-        }
-
-        if raw_result.is_error {
-            Ok(CapabilityOutput::error(parts))
-        } else {
-            Ok(CapabilityOutput::ok(parts))
-        }
-    }
-
-    /// Relays a `body.tool_progress` heartbeat to the active caller.
-    pub(crate) async fn handle_tool_progress(&self, progress: BodyToolProgress) {
-        let guard = self.pending_tools.lock().await;
-        if let Some(pending) = guard.get(&progress.call_id)
-            && let Some(ref tx) = pending.progress_tx
-        {
-            let _ = tx.send(progress.message);
-        }
-    }
-
-    /// Completes a pending `body.invoke_tool` call.
-    pub(crate) async fn complete_tool_result(&self, result: BodyToolResult) {
-        if let Some(pending) = self.pending_tools.lock().await.remove(&result.call_id) {
-            let _ = pending.tx.send(result);
-        }
-    }
-
-    /// Shuts down all managed `Stdio` / `ForwardWs` connectors and live connections cleanly.
+    /// Shuts down all managed `Stdio` / `ForwardWs` connectors, fails pending RPCs, and closes
+    /// live connections cleanly.
     pub(crate) async fn shutdown_all(&self) {
         let connectors: Vec<SupervisedConnector> = {
             let mut guard = self.connectors.lock().await;
@@ -1286,6 +964,7 @@ impl BodyRegistry {
         for handle in handles {
             handle.close();
         }
+        self.fail_all_pending().await;
     }
 
     fn unmount_dynamic_group(&self, body_id: &str) -> bool {
@@ -1295,57 +974,20 @@ impl BodyRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(body_id);
         if let Some(entry) = removed {
-            self.group_to_body
+            let mut map = self
+                .group_to_body
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&entry.raw_group_name);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&entry.raw_group_name)
+                .is_some_and(|id| id == body_id)
+            {
+                map.remove(&entry.raw_group_name);
+            }
             true
         } else {
             false
         }
-    }
-
-    async fn refresh_body_skills(&self, body_id: &str, handshake: &BodyHandshake) -> bool {
-        if handshake.skills.is_empty() {
-            return self.cached_skills.lock().await.remove(body_id).is_some();
-        }
-        let mut uploaded = Vec::with_capacity(handshake.skills.len());
-        for skill in &handshake.skills {
-            match self
-                .host
-                .upload_skill_blob(&skill.content, SKILL_ENTRY_FILE)
-                .await
-            {
-                Ok(blob_id) => {
-                    uploaded.push(RemoteSkillSpec {
-                        name: skill.name.clone(),
-                        description: skill.description.clone(),
-                        files: vec![SkillPutFile {
-                            path: SKILL_ENTRY_FILE.to_owned(),
-                            blob_id,
-                            executable: false,
-                        }],
-                        requires: skill.requires.clone(),
-                    });
-                }
-                Err(err) => {
-                    warn!(
-                        body_id = %body_id,
-                        skill = %skill.name,
-                        error = %err,
-                        "failed to upload Body remote skill blob"
-                    );
-                }
-            }
-        }
-        let mut cache = self.cached_skills.lock().await;
-        let changed = cache.get(body_id) != Some(&uploaded);
-        if uploaded.is_empty() {
-            cache.remove(body_id);
-        } else {
-            cache.insert(body_id.to_owned(), uploaded);
-        }
-        changed
     }
 
     async fn reconcile_connector(&self, spec: &BodySpec) {
@@ -1396,72 +1038,5 @@ impl BodyRegistry {
         if let Some(c) = prev {
             c.shutdown().await;
         }
-    }
-}
-
-fn build_dynamic_body_group(
-    body_id: &str,
-    raw_group_name: &str,
-    handshake: &BodyHandshake,
-) -> CapabilityGroup {
-    let safe_display = sanitize_untrusted_text(&handshake.display_name, 120);
-    let safe_desc = handshake
-        .description
-        .as_deref()
-        .map(|d| sanitize_untrusted_text(d, 240));
-    let claim = match safe_desc {
-        Some(desc) if !desc.is_empty() => {
-            format!("Actions for body '{body_id}' ({safe_display}): {desc}")
-        }
-        _ => format!(
-            "Actions for body '{body_id}' ({safe_display}; {} tools)",
-            handshake.domain_tools.len()
-        ),
-    };
-    let instructions = format!(
-        "These actions affect '{body_id}' directly. Use them only while you control the body and it is unlocked. Ongoing activity may resume after a single action."
-    );
-    CapabilityGroup {
-        name: raw_group_name.to_owned(),
-        exposure: AgentExposure::Bot,
-        interface: handshake.domain_interface.clone(),
-        claim: Some(claim),
-        instructions: Some(instructions),
-        entries: handshake.domain_tools.clone(),
-    }
-}
-
-fn validate_transport_spec(transport: &BodyTransportSpec) -> Result<()> {
-    match transport {
-        BodyTransportSpec::ReverseWs => Ok(()),
-        BodyTransportSpec::Stdio { command, .. } => {
-            if command.trim().is_empty() {
-                return Err(EmbodiedError::InvalidArgument(
-                    "stdio transport requires non-empty command".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-        BodyTransportSpec::ForwardWs { url } => {
-            let trimmed = url.trim();
-            if !(trimmed.starts_with("ws://") || trimmed.starts_with("wss://")) {
-                return Err(EmbodiedError::InvalidArgument(format!(
-                    "forward_ws transport url '{url}' must start with ws:// or wss://"
-                )));
-            }
-            Ok(())
-        }
-    }
-}
-
-fn mime_extension(mime: &str) -> &'static str {
-    match mime.trim().to_ascii_lowercase().as_str() {
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "audio/wav" => "wav",
-        "audio/ogg" => "ogg",
-        "application/json" => "json",
-        _ => "bin",
     }
 }

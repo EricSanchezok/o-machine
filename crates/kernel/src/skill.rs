@@ -902,14 +902,22 @@ pub fn compute_skill_tree_sha256(
         hasher.update([u8::from(file.executable)]);
     }
     if !requires.is_empty() {
+        let mut canonical: Vec<(String, Vec<&str>)> = requires
+            .iter()
+            .map(|requirement| {
+                let mut ops: Vec<&str> =
+                    requirement.operations.iter().map(String::as_str).collect();
+                ops.sort_unstable();
+                (requirement.interface.to_string(), ops)
+            })
+            .collect();
+        canonical.sort_unstable();
         hasher.update(b"requires\0");
-        hasher.update((u64::try_from(requires.len()).unwrap_or(u64::MAX)).to_be_bytes());
-        for requirement in requires {
-            hash_len_str(&mut hasher, &requirement.interface.to_string());
-            hasher.update(
-                (u64::try_from(requirement.operations.len()).unwrap_or(u64::MAX)).to_be_bytes(),
-            );
-            for op in &requirement.operations {
+        hasher.update((u64::try_from(canonical.len()).unwrap_or(u64::MAX)).to_be_bytes());
+        for (interface, ops) in canonical {
+            hash_len_str(&mut hasher, &interface);
+            hasher.update((u64::try_from(ops.len()).unwrap_or(u64::MAX)).to_be_bytes());
+            for op in ops {
                 hash_len_str(&mut hasher, op);
             }
         }

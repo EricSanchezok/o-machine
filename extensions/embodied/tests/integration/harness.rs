@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -56,6 +56,7 @@ pub(crate) const TINY_JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF_MOCK_FRAME\xf
 pub(crate) struct RecordingOracle {
     turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
     seen_contexts: RwLock<Vec<(String, String, Vec<String>)>>,
+    infer_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl RecordingOracle {
@@ -63,7 +64,14 @@ impl RecordingOracle {
         Self {
             turns: RwLock::new(VecDeque::new()),
             seen_contexts: RwLock::new(Vec::new()),
+            infer_gate: Mutex::new(None),
         }
+    }
+
+    pub(crate) async fn arm_infer_gate(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.infer_gate.lock().await = Some(rx);
+        tx
     }
 
     pub(crate) fn push_turn(&self, calls: Vec<CapabilityCall>) {
@@ -124,6 +132,10 @@ impl Oracle for RecordingOracle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((sys, user, caps));
 
+        let gate = self.infer_gate.lock().await.take();
+        if let Some(rx) = gate {
+            let _ = rx.await;
+        }
         let next = self
             .turns
             .write()
@@ -355,18 +367,24 @@ impl EmbodiedHarness {
 }
 
 // ---------------------------------------------------------------------------
-// Real Loopback HTTP Mock Cerebellum Server (all 4 protocols!)
+// Real Loopback HTTP Mock Cerebellum Server (all 8 protocols + model discovery!)
 // ---------------------------------------------------------------------------
+
+pub(crate) type MockAxisAnswers = BTreeMap<String, (String, BTreeMap<String, f32>)>;
 
 #[derive(Clone)]
 pub(crate) struct MockCerebellumConfig {
     pub(crate) delay_ms: Arc<AtomicU64>,
     pub(crate) fail_requests: Arc<AtomicBool>,
+    pub(crate) gemini_flat_response: Arc<AtomicBool>,
+    pub(crate) models_fetch_count: Arc<AtomicU64>,
     pub(crate) selected_option: Arc<RwLock<String>>,
     pub(crate) probabilities: Arc<RwLock<BTreeMap<String, f32>>>,
+    pub(crate) axis_answers: Arc<RwLock<MockAxisAnswers>>,
     pub(crate) escalation_code: Arc<RwLock<Option<String>>>,
     pub(crate) stop_probability: Arc<RwLock<Option<f32>>>,
     pub(crate) step_requests: Arc<Mutex<Vec<Value>>>,
+    pub(crate) step_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
     pub(crate) reset_calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -375,14 +393,18 @@ impl Default for MockCerebellumConfig {
         Self {
             delay_ms: Arc::new(AtomicU64::new(0)),
             fail_requests: Arc::new(AtomicBool::new(false)),
+            gemini_flat_response: Arc::new(AtomicBool::new(false)),
+            models_fetch_count: Arc::new(AtomicU64::new(0)),
             selected_option: Arc::new(RwLock::new("opt_a".to_owned())),
             probabilities: Arc::new(RwLock::new(BTreeMap::from([
                 ("opt_a".to_owned(), 0.90),
                 ("opt_b".to_owned(), 0.10),
             ]))),
+            axis_answers: Arc::new(RwLock::new(BTreeMap::new())),
             escalation_code: Arc::new(RwLock::new(None)),
             stop_probability: Arc::new(RwLock::new(None)),
             step_requests: Arc::new(Mutex::new(Vec::new())),
+            step_headers: Arc::new(Mutex::new(Vec::new())),
             reset_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -404,6 +426,9 @@ impl MockCerebellumServer {
             .route("/api/evaluate", post(handle_djev))
             .route("/v1/systemone", post(handle_typesafe_systemone))
             .route("/api/alpha/decisions", post(handle_openrouter_decisions))
+            .route("/api/v1/models", get(handle_openrouter_models))
+            .route("/v1beta/decisions", post(handle_gemini_decisions))
+            .route("/v1/decisions", post(handle_openai_decisions))
             .route("/v1/chat/completions", post(handle_openai))
             .route("/step", post(handle_action_chunk))
             .route("/reset", post(handle_reset))
@@ -513,18 +538,35 @@ async fn handle_djev(
             "candidate_mass": 1.0,
         }),
     );
-    // Echo first choice for every dynamic Body-declared `axis:*` question!
+    // Echo configured axis choice or first choice for every dynamic Body-declared `axis:*` question!
+    let custom_axes = cfg
+        .axis_answers
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if let Some(questions) = payload.get("questions").and_then(Value::as_array) {
         for q in questions {
             if let Some(name) = q.get("name").and_then(Value::as_str)
-                && name.starts_with("axis:")
+                && let Some(axis_name) = name.strip_prefix("axis:")
                 && let Some(choices) = q.get("choices").and_then(Value::as_object)
-                && let Some((first_key, _)) = choices.iter().next()
             {
-                answers.insert(
-                    name.to_owned(),
-                    json!({ "choice": first_key, "confidence": 0.95 }),
-                );
+                if let Some((chosen, axis_probs)) = custom_axes.get(axis_name)
+                    && choices.contains_key(chosen)
+                {
+                    answers.insert(
+                        name.to_owned(),
+                        json!({
+                            "choice": chosen,
+                            "probabilities": axis_probs,
+                            "confidence": axis_probs.get(chosen).copied().unwrap_or(0.95),
+                        }),
+                    );
+                } else if let Some((first_key, _)) = choices.iter().next() {
+                    answers.insert(
+                        name.to_owned(),
+                        json!({ "choice": first_key, "confidence": 0.95 }),
+                    );
+                }
             }
         }
     }
@@ -535,10 +577,23 @@ async fn handle_djev(
     (StatusCode::OK, Json(json!({ "answers": answers })))
 }
 
+fn record_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_ascii_lowercase(), val.to_owned()))
+        })
+        .collect()
+}
+
 async fn handle_typesafe_systemone(
     State(cfg): State<MockCerebellumConfig>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    cfg.step_headers.lock().await.push(record_headers(&headers));
     cfg.step_requests.lock().await.push(payload.clone());
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
@@ -610,19 +665,183 @@ async fn handle_typesafe_systemone(
         Json(json!({
             "model": payload.get("model").and_then(Value::as_str).unwrap_or("jev-1.14.0"),
             "answers": answers,
+            "usage": { "input_tokens": 120, "cached_tokens": 64 }
         })),
     )
 }
 
 async fn handle_openrouter_decisions(
     State(cfg): State<MockCerebellumConfig>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let (status, Json(mut body)) = handle_typesafe_systemone(State(cfg), Json(payload)).await;
+    let (status, Json(mut body)) =
+        handle_typesafe_systemone(State(cfg), headers, Json(payload)).await;
     if let Some(answers) = body.as_object_mut().and_then(|o| o.remove("answers")) {
         body["choices"] = answers;
     }
     (status, Json(body))
+}
+
+async fn handle_gemini_decisions(
+    State(cfg): State<MockCerebellumConfig>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let flat = cfg.gemini_flat_response.load(Ordering::Relaxed);
+    let (status, Json(mut body)) =
+        handle_typesafe_systemone(State(cfg), headers, Json(payload)).await;
+    if status != StatusCode::OK {
+        return (status, Json(body));
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "usage".to_owned(),
+            json!({ "total_input_tokens": 150, "cached_tokens": 40 }),
+        );
+        if flat && let Some(Value::Object(ans)) = obj.remove("answers") {
+            for (k, v) in ans {
+                obj.insert(k, v);
+            }
+        }
+    }
+    (status, Json(body))
+}
+
+async fn handle_openai_decisions(
+    State(cfg): State<MockCerebellumConfig>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_headers.lock().await.push(record_headers(&headers));
+    cfg.step_requests.lock().await.push(payload.clone());
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let configured_choice = cfg
+        .selected_option
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let probs = cfg
+        .probabilities
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let esc = cfg
+        .escalation_code
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    let mut answers = Vec::new();
+    if let Some(questions) = payload.get("questions").and_then(Value::as_array) {
+        for q in questions {
+            let name = q.get("name").and_then(Value::as_str).unwrap_or("");
+            let choice_values: Vec<String> = q
+                .get("choices")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("value").and_then(Value::as_str).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if name == "action" {
+                let picked = if choice_values.contains(&configured_choice) {
+                    configured_choice.clone()
+                } else {
+                    choice_values
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| configured_choice.clone())
+                };
+                let prob_arr: Vec<Value> = if probs.contains_key(&picked) {
+                    probs
+                        .iter()
+                        .map(|(k, v)| json!({ "value": k, "probability": v }))
+                        .collect()
+                } else {
+                    vec![json!({ "value": picked, "probability": 0.94 })]
+                };
+                answers.push(json!({
+                    "name": name,
+                    "choice": picked,
+                    "confidence": 0.94,
+                    "probabilities": prob_arr,
+                }));
+            } else if name == "escalation" {
+                answers.push(json!({
+                    "name": name,
+                    "choice": esc.clone().unwrap_or_else(|| "none".to_owned()),
+                    "confidence": 0.99,
+                }));
+            } else if let Some(first) = choice_values.first() {
+                answers.push(json!({
+                    "name": name,
+                    "choice": first,
+                    "confidence": 0.95,
+                }));
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": payload.get("model").and_then(Value::as_str).unwrap_or("gpt-6-luna"),
+            "answers": answers,
+            "usage": { "input_tokens": 110, "cached_tokens": 30 }
+        })),
+    )
+}
+
+async fn handle_openrouter_models(
+    State(cfg): State<MockCerebellumConfig>,
+) -> (StatusCode, Json<Value>) {
+    cfg.models_fetch_count.fetch_add(1, Ordering::Relaxed);
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "data": [
+                {
+                    "id": "liquid/d1.3-ultra",
+                    "name": "LiquidAI: D1.3 Ultra",
+                    "context_length": 128_000,
+                    "created": 1_796_700_000,
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["decisions"]
+                    },
+                    "pricing": { "prompt": "0.000000042", "completion": "0" }
+                },
+                {
+                    "id": "openrouter/free-text-decision",
+                    "name": "OpenRouter: Free Text Decision",
+                    "context_length": 64_000,
+                    "created": 1_796_600_000,
+                    "architecture": {
+                        "input_modalities": ["text"],
+                        "output_modalities": ["decisions"]
+                    },
+                    "pricing": { "prompt": "0", "completion": "0" }
+                },
+                {
+                    "id": "google/gemini-decision-1",
+                    "name": "Google: Gemini Decision 1",
+                    "context_length": 1_048_576,
+                    "created": 1_796_500_000,
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["decisions"]
+                    },
+                    "pricing": { "prompt": "0.0000002", "completion": "0" }
+                }
+            ]
+        })),
+    )
 }
 
 async fn handle_openai(
@@ -760,6 +979,8 @@ async fn handle_reset(
 // Real Loopback WebSocket Mock Body Client (`om-body/0-beta` + `OMBF`)
 // ---------------------------------------------------------------------------
 
+pub(crate) type MockToolOverride = (bool, String, Option<u64>);
+
 pub(crate) struct MockWsBody {
     pub(crate) ack: BodyHandshakeAck,
     out_tx: mpsc::Sender<Message>,
@@ -769,6 +990,7 @@ pub(crate) struct MockWsBody {
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
+    pub(crate) next_tool_override: Arc<Mutex<Option<MockToolOverride>>>,
     pub(crate) sense_with_media: Arc<AtomicBool>,
     cancel: CancelToken,
     task: tokio::task::JoinHandle<()>,
@@ -811,6 +1033,7 @@ impl MockWsBody {
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
+        let next_tool_override: Arc<Mutex<Option<MockToolOverride>>> = Arc::new(Mutex::new(None));
         let sense_with_media = Arc::new(AtomicBool::new(false));
         let cancel = CancelToken::new();
 
@@ -820,6 +1043,7 @@ impl MockWsBody {
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
         let delay_bg = Arc::clone(&tool_delay_ms);
+        let override_bg = Arc::clone(&next_tool_override);
         let sense_media_bg = Arc::clone(&sense_with_media);
         let tx_bg = out_tx.clone();
         let cancel_bg = cancel.clone();
@@ -915,6 +1139,7 @@ impl MockWsBody {
                                     tool_calls_bg.lock().await.push(cmd);
                                     let tx_tool = tx_bg.clone();
                                     let d_ms = delay_bg.load(Ordering::Relaxed);
+                                    let override_val = override_bg.lock().await.take();
                                     tokio::spawn(async move {
                                         if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::ToolProgress(BodyToolProgress {
                                             call_id: call_id.clone(),
@@ -925,12 +1150,19 @@ impl MockWsBody {
                                         if d_ms > 0 {
                                             tokio::time::sleep(Duration::from_millis(d_ms)).await;
                                         }
+                                        let (is_error, text, dialogue_watermark) =
+                                            override_val.unwrap_or_else(|| {
+                                                (
+                                                    false,
+                                                    format!("tool {tool_name} completed with args {args}"),
+                                                    None,
+                                                )
+                                            });
                                         let res = BodyInboundEnvelope::ToolResult(BodyToolResult {
                                             call_id,
-                                            parts: vec![BodyToolPart::Text {
-                                                text: format!("tool {tool_name} completed with args {args}"),
-                                            }],
-                                            is_error: false,
+                                            parts: vec![BodyToolPart::Text { text }],
+                                            is_error,
+                                            dialogue_watermark,
                                         });
                                         if let Ok(s) = serde_json::to_string(&res) {
                                             let _ = tx_tool.send(Message::Text(s.into())).await;
@@ -965,6 +1197,7 @@ impl MockWsBody {
             tool_calls,
             tool_cancels,
             tool_delay_ms,
+            next_tool_override,
             sense_with_media,
             cancel,
             task,
@@ -1034,6 +1267,8 @@ pub(crate) fn make_handshake(
                 ("careful".to_owned(), "Careful".to_owned()),
                 ("fast".to_owned(), "Fast".to_owned()),
             ]),
+            min_hold_ms: None,
+            switch_margin: None,
         }],
         escalation_codes: vec!["goal_done".to_owned(), "blocked".to_owned()],
         domain_tools,

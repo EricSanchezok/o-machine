@@ -37,8 +37,11 @@ pub(crate) fn compose_foreground_system(surface: &TurnSurface) -> Vec<Part> {
         || surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT))
         && let Some(skills_part) = render_skills_section(
             "# Delegatable Bot Skills",
-            Some("Use these exact names in `skills` when granting access."),
+            Some(
+                "Use these exact names in `skills` when granting access (and include any listed required capability groups in `groups`).",
+            ),
             &surface.skills,
+            Some(&surface.skill_required_groups),
         )
     {
         system.push(skills_part);

@@ -14,9 +14,10 @@ use proto::{BlobId, BotId, ReasoningEffort, Value};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ActionMode, ActiveExecution, BodyHandshake, BodySpec, BodyTransportSpec, CerebellumProtocol,
-    CerebellumSummary, DiscreteOption, EscalationUrgency, HysteresisHint, NamedTensor, SensoryCue,
-    SessionSnapshot, SessionState, SessionTraceEntry, default_body_transport,
+    ActionMode, ActiveExecution, BodyHandshake, BodySpec, BodyTransportSpec, CerebellumDraftSpec,
+    CerebellumProtocol, CerebellumSummary, DiscreteOption, EscalationUrgency, HysteresisHint,
+    NamedTensor, SensoryCue, SessionSnapshot, SessionState, SessionTraceEntry,
+    default_body_transport,
 };
 
 // ---------------------------------------------------------------------------
@@ -118,12 +119,54 @@ pub struct CerebellumListResponse {
     pub mode_defaults: BTreeMap<ActionMode, String>,
 }
 
-/// Request for `<ns>.cerebellum.get` / `remove` / `test`.
+/// Request for `<ns>.cerebellum.get` / `remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CerebellumIdRequest {
     /// Target Cerebellum identifier.
     pub id: String,
+}
+
+/// Request for `<ns>.cerebellum.test`: probes either a registered Cerebellum (`id`) or an unsaved
+/// draft configuration (`draft`), mutually exclusive (manual redacted `Debug`).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CerebellumTestRequest {
+    /// Probe an existing registered Cerebellum by ID (mutually exclusive with `draft`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Probe an unsaved draft configuration before saving (mutually exclusive with `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<CerebellumDraftSpec>,
+}
+
+impl CerebellumTestRequest {
+    /// Creates a probe request targeting a saved Cerebellum `id`.
+    #[must_use]
+    pub fn by_id(id: impl Into<String>) -> Self {
+        Self {
+            id: Some(id.into()),
+            draft: None,
+        }
+    }
+
+    /// Creates a probe request targeting an unsaved draft configuration.
+    #[must_use]
+    pub const fn by_draft(draft: CerebellumDraftSpec) -> Self {
+        Self {
+            id: None,
+            draft: Some(draft),
+        }
+    }
+}
+
+impl fmt::Debug for CerebellumTestRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CerebellumTestRequest")
+            .field("id", &self.id)
+            .field("draft", &self.draft)
+            .finish()
+    }
 }
 
 /// Partial update request for `<ns>.cerebellum.patch` (manual redacted `Debug` for `api_key`).
@@ -132,6 +175,9 @@ pub struct CerebellumIdRequest {
 pub struct CerebellumPatchRequest {
     /// Existing Cerebellum identifier to patch.
     pub id: String,
+    /// Optional replacement wire protocol driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<CerebellumProtocol>,
     /// Optional replacement or removal (`null`) of `display_name`.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub display_name: FieldPatch<String>,
@@ -150,9 +196,6 @@ pub struct CerebellumPatchRequest {
     /// Optional replacement or removal (`null`) of `action_space_id`.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub action_space_id: FieldPatch<String>,
-    /// Optional replacement or removal (`null`) of `observation_space_id`.
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub observation_space_id: FieldPatch<String>,
     /// Optional stateful session toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stateful_session: Option<bool>,
@@ -183,12 +226,16 @@ pub struct CerebellumPatchRequest {
     /// Optional `ActionMode` to promote this Cerebellum as global mode default for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_default_for_mode: Option<ActionMode>,
+    /// Optional `ActionMode` whose global default binding should be cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_default_for_mode: Option<ActionMode>,
 }
 
 impl fmt::Debug for CerebellumPatchRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CerebellumPatchRequest")
             .field("id", &self.id)
+            .field("protocol", &self.protocol)
             .field("endpoint", &self.endpoint)
             .field("has_api_key", &self.api_key.is_some())
             .field("clear_api_key", &self.clear_api_key)
