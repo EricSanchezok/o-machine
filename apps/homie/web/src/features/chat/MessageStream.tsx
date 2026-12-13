@@ -30,6 +30,7 @@ import {
 } from '@/design/MessageAttachments';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
+import { formatMessageOrigin, UserMessageContent } from '@/design/UserMessageContent';
 
 const MAX_QUOTE_PREVIEW_CHARS = 72;
 
@@ -245,6 +246,7 @@ function MessageItem({
   const showQuote = message.replyTo !== null && message.replyTo !== prevEventId;
 
   if (message.role === 'user') {
+    const originLabel = formatMessageOrigin(message.origin);
     return (
       <motion.div
         data-event-id={message.eventId ?? undefined}
@@ -257,6 +259,10 @@ function MessageItem({
           highlighted && 'bg-accent-wash px-2 py-1.5',
         )}
       >
+        {originLabel ? (
+          <span className="pr-0.5 text-2xs leading-none text-muted select-none">{originLabel}</span>
+        ) : null}
+
         {showQuote && message.replyTo !== null ? (
           <ReplyQuoteStrip
             replyTo={message.replyTo}
@@ -273,18 +279,11 @@ function MessageItem({
             onReply={onReply}
             onCancelTurn={onCancelTurn}
           />
-          <div className="max-w-[80%] space-y-2 rounded-lg rounded-br-sm bg-wash px-4 py-2.5 text-base leading-relaxed text-primary">
-            {message.parts.map((part, idx) =>
-              part.type === 'text' ? (
-                // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-                <p key={`${message.id}-p-${idx}`} className="whitespace-pre-wrap break-words">
-                  {part.text}
-                </p>
-              ) : (
-                renderAttachmentPart(message.id, part)
-              ),
-            )}
-          </div>
+          <UserMessageContent
+            msgId={message.id}
+            parts={message.parts}
+            forceExpanded={highlighted}
+          />
         </div>
 
         {message.delivery.state === 'failed' ? (

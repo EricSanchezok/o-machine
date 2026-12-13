@@ -1,10 +1,10 @@
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { formatBridgeError } from '@/bridge/client';
 import type { ConnectionState, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
-import { fileBasename } from '@/design/format';
-import { ArrowUpIcon, CloseIcon, FileIcon, PlusIcon, StopIcon } from '@/design/icons';
+import { ArrowUpIcon, PlusIcon, StopIcon } from '@/design/icons';
+import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { useTypingSignal } from '@/design/useTypingSignal';
 
@@ -165,41 +165,12 @@ export function PetMiniComposer({
       transition={SPRING_FLUID}
       className="w-[276px] space-y-1.5"
     >
-      <AnimatePresence initial={false}>
-        {attachments.length > 0 ? (
-          <motion.div
-            key="pet-attachments"
-            initial={{ opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 4 }}
-            transition={SPRING_FLUID}
-            className="flex max-h-12 flex-wrap justify-center gap-1 overflow-hidden px-1"
-          >
-            {attachments.slice(0, 3).map((filePath) => (
-              <span
-                key={filePath}
-                className="homie-tactile inline-flex max-w-[126px] items-center gap-1 rounded-pill px-2.5 py-0.5 text-2xs text-secondary"
-              >
-                <FileIcon className="h-2.5 w-2.5 shrink-0 text-accent" />
-                <span className="min-w-0 flex-1 truncate">{fileBasename(filePath)}</span>
-                <button
-                  type="button"
-                  aria-label="移除附件"
-                  onClick={() => onRemoveAttachment(filePath)}
-                  className="shrink-0 cursor-pointer text-muted transition-colors hover:text-primary"
-                >
-                  <CloseIcon className="h-2.5 w-2.5" />
-                </button>
-              </span>
-            ))}
-            {attachments.length > 3 ? (
-              <span className="homie-tactile inline-flex items-center rounded-pill px-2 py-0.5 text-2xs text-muted">
-                +{attachments.length - 3}
-              </span>
-            ) : null}
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
+      <ComposerAttachmentStrip
+        paths={attachments}
+        onRemove={onRemoveAttachment}
+        variant="compact"
+        maxVisible={3}
+      />
 
       <form
         onSubmit={(ev) => void handleFormSubmit(ev)}

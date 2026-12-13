@@ -17,6 +17,7 @@ import {
 } from '@/design/MessageAttachments';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
+import { formatMessageOrigin, UserMessageContent } from '@/design/UserMessageContent';
 import { BotProcessBlockView } from '@/features/bots/components/BotProcessBlockView';
 
 function extractText(parts: readonly ChatPart[]): string {
@@ -25,19 +26,6 @@ function extractText(parts: readonly ChatPart[]): string {
     .map((p) => p.text)
     .join('\n\n')
     .trim();
-}
-
-function senderBadgeLabel(msg: BotThreadMessage): string | null {
-  switch (msg.sender) {
-    case 'operator':
-      return null;
-    case 'foreground':
-      return '主脑派发';
-    case 'bot':
-      return msg.senderLabel ? `分身 · ${msg.senderLabel}` : '分身协作';
-    case 'system':
-      return msg.senderLabel ? `系统 · ${msg.senderLabel}` : '系统触发';
-  }
 }
 
 function CopyTextButton({ text }: { text: string }) {
@@ -70,60 +58,21 @@ function BotMessageItem({
   const copyableText = extractText(message.parts);
 
   if (message.role === 'user') {
-    const badge = senderBadgeLabel(message);
-    if (message.sender === 'operator') {
-      return (
-        <motion.div
-          variants={ITEM_VARIANTS}
-          initial={false}
-          animate="animate"
-          transition={SPRING_FLUID}
-          className="group flex items-end justify-end gap-1.5"
-        >
-          <CopyTextButton text={copyableText} />
-          <div className="max-w-[80%] space-y-2 rounded-lg rounded-br-sm bg-wash px-4 py-2.5 text-base leading-relaxed text-primary">
-            {message.parts.map((part, idx) =>
-              part.type === 'text' ? (
-                // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-                <p key={`${message.id}-p-${idx}`} className="whitespace-pre-wrap break-words">
-                  {part.text}
-                </p>
-              ) : (
-                renderAttachmentPart(message.id, part)
-              ),
-            )}
-          </div>
-        </motion.div>
-      );
-    }
-
+    const originLabel = formatMessageOrigin(message.origin);
     return (
       <motion.div
         variants={ITEM_VARIANTS}
         initial={false}
         animate="animate"
         transition={SPRING_FLUID}
-        className="group flex flex-col items-start gap-1"
+        className="group flex flex-col items-end gap-1"
       >
-        {badge ? (
-          <span className="rounded-pill bg-wash px-2 py-0.5 text-2xs font-medium text-muted">
-            {badge}
-          </span>
+        {originLabel ? (
+          <span className="pr-0.5 text-2xs leading-none text-muted select-none">{originLabel}</span>
         ) : null}
-        <div className="flex max-w-[88%] items-end gap-1.5">
-          <div className="space-y-2 rounded-lg rounded-tl-sm bg-wash/70 px-3.5 py-2.5 text-sm leading-relaxed text-secondary">
-            {message.parts.map((part, idx) =>
-              part.type === 'text' ? (
-                // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-                <p key={`${message.id}-p-${idx}`} className="whitespace-pre-wrap break-words">
-                  {part.text}
-                </p>
-              ) : (
-                renderAttachmentPart(message.id, part)
-              ),
-            )}
-          </div>
+        <div className="flex max-w-full items-end justify-end gap-1.5">
           <CopyTextButton text={copyableText} />
+          <UserMessageContent msgId={message.id} parts={message.parts} />
         </div>
       </motion.div>
     );

@@ -12,15 +12,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use proto::control::EventSearchRequest;
-use proto::event::{Event, EventKind, Part, Priority, StreamFrame};
+use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::wire::DataClientFrame;
-use proto::{BlobId, Map};
+use proto::{BlobId, Map, Value};
 use rand::RngExt as _;
 
 use crate::contract::{
     AvatarCueKind, ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole,
     ChatPart, ChatPresenceKind, ChatSearchInput, ChatSearchResult, ChatSnapshot, ConnectionState,
-    HomieEvent, SendMessageInput,
+    HomieEvent, MessageOrigin, MessageOriginKind, SendMessageInput,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -95,6 +95,7 @@ impl ActiveTurnState {
 /// supporting ADR 0030 concurrent multi-trajectory tracking and Spec 0029 `reply_to` quotes.
 #[derive(Debug, Default)]
 pub struct ChatState {
+    self_source_id: Option<String>,
     committed: BTreeMap<u64, ChatMessage>,
     pending: Vec<PendingSend>,
     active_turns: BTreeMap<u64, ActiveTurnState>,
@@ -110,8 +111,15 @@ pub struct ChatState {
 }
 
 impl ChatState {
+    /// Records the authenticated Homie session's `SourceId` so messages from this client stay
+    /// visually silent while external/scheduler/bot origins render feather-light attribution.
+    pub fn set_self_source_id(&mut self, source_id: Option<String>) {
+        self.self_source_id = source_id;
+    }
+
     /// Clears all channel messages and concurrent trajectory state (e.g. when switching machines).
     pub fn reset(&mut self) {
+        self.self_source_id = None;
         self.committed.clear();
         self.pending.clear();
         self.active_turns.clear();
@@ -160,6 +168,7 @@ impl ChatState {
             event_id: None,
             reply_to,
             role: ChatMessageRole::User,
+            origin: None,
             parts,
             timestamp_ms: now_epoch_ms(),
             pending: true,
@@ -678,11 +687,22 @@ impl ChatState {
             }
         }
 
+        let origin = matches!(role, ChatMessageRole::User)
+            .then(|| {
+                classify_message_origin(
+                    self.self_source_id.as_deref(),
+                    event.source.as_ref(),
+                    raw_parts,
+                )
+            })
+            .flatten();
+
         let msg = ChatMessage {
             id: format!("ev_{}", event.id),
             event_id: Some(event.id),
             reply_to: event.reply_to,
             role,
+            origin,
             parts,
             timestamp_ms: event.created_at,
             pending: false,
@@ -894,6 +914,148 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
 fn single_line_preview(raw: &str, max_chars: usize) -> String {
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&compact, max_chars)
+}
+
+/// Classifies the origin of an incoming `EventKind::User` message across both Channel and Bot
+/// timelines, returning `None` when the message came from the current Homie session itself.
+pub fn classify_message_origin(
+    self_source_id: Option<&str>,
+    source: Option<&Source>,
+    parts: &[Part],
+) -> Option<MessageOrigin> {
+    if let Some(src) = source {
+        let src_id = src.id.as_str();
+        if self_source_id.is_some_and(|me| me == src_id) {
+            return None;
+        }
+        return match src.kind.as_str() {
+            "foreground" => Some(MessageOrigin {
+                kind: MessageOriginKind::Foreground,
+                label: None,
+            }),
+            "bot" => {
+                let label = extract_meta_str(&src.meta, &["bot_name", "name", "label"])
+                    .or_else(|| parse_bot_name_from_header(parts))
+                    .or_else(|| strip_prefix_non_empty(src_id, "bot:"));
+                Some(MessageOrigin {
+                    kind: MessageOriginKind::Bot,
+                    label,
+                })
+            }
+            "cron" => Some(MessageOrigin {
+                kind: MessageOriginKind::Scheduler,
+                label: extract_meta_str(&src.meta, &["job_name", "title", "label"]),
+            }),
+            "extension" => {
+                if is_scheduler_source_id(src_id) {
+                    Some(MessageOrigin {
+                        kind: MessageOriginKind::Scheduler,
+                        label: extract_meta_str(&src.meta, &["job_name", "title", "label"]),
+                    })
+                } else {
+                    Some(MessageOrigin {
+                        kind: MessageOriginKind::Extension,
+                        label: extract_meta_str(&src.meta, &["label", "name"])
+                            .or_else(|| strip_prefix_non_empty(src_id, "ext:")),
+                    })
+                }
+            }
+            "kernel" | "system" => Some(MessageOrigin {
+                kind: MessageOriginKind::System,
+                label: extract_meta_str(&src.meta, &["label", "name"]),
+            }),
+            "cli" => Some(MessageOrigin {
+                kind: MessageOriginKind::Cli,
+                label: extract_meta_str(&src.meta, &["label", "device_label", "name"])
+                    .or_else(|| strip_prefix_non_empty(src_id, "cli:")),
+            }),
+            _ => {
+                if src_id.starts_with("cli:") {
+                    return Some(MessageOrigin {
+                        kind: MessageOriginKind::Cli,
+                        label: extract_meta_str(&src.meta, &["label", "device_label", "name"])
+                            .or_else(|| strip_prefix_non_empty(src_id, "cli:")),
+                    });
+                }
+                if self_source_id.is_some() {
+                    let label = extract_meta_str(&src.meta, &["label", "device_label", "name"])
+                        .or_else(|| {
+                            src_id
+                                .strip_prefix("control:")
+                                .or_else(|| src_id.strip_prefix("channel:"))
+                                .or(Some(src_id))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        });
+                    return Some(MessageOrigin {
+                        kind: MessageOriginKind::ExternalClient,
+                        label,
+                    });
+                }
+                None
+            }
+        };
+    }
+
+    if let Some(Part::Text { text }) = parts.first() {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("[from: foreground]") {
+            return Some(MessageOrigin {
+                kind: MessageOriginKind::Foreground,
+                label: None,
+            });
+        }
+        if let Some(label) = parse_bot_name_from_header(parts) {
+            return Some(MessageOrigin {
+                kind: MessageOriginKind::Bot,
+                label: Some(label),
+            });
+        }
+        if trimmed.starts_with("[from: bot:") {
+            return Some(MessageOrigin {
+                kind: MessageOriginKind::Bot,
+                label: None,
+            });
+        }
+    }
+    None
+}
+
+fn extract_meta_str(meta: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        meta.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn strip_prefix_non_empty(raw: &str, prefix: &str) -> Option<String> {
+    let stripped = raw.strip_prefix(prefix).unwrap_or(raw).trim();
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+fn is_scheduler_source_id(src_id: &str) -> bool {
+    src_id == "ext:scheduler" || src_id == "scheduler" || src_id.ends_with(":scheduler")
+}
+
+fn parse_bot_name_from_header(parts: &[Part]) -> Option<String> {
+    let Part::Text { text } = parts.first()? else {
+        return None;
+    };
+    let rest = text.trim_start().strip_prefix("[from: bot:")?;
+    let inside = rest.split(']').next()?;
+    inside
+        .split_once('(')
+        .map(|(_, right)| right.trim_end_matches(')').trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = inside.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .map(ToOwned::to_owned)
 }
 
 /// Extracts a clean multi-paragraph Markdown preview snippet and truncation flag from an assistant

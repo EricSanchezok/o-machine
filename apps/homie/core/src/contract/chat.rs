@@ -11,12 +11,43 @@ use ts_rs::TS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatMessageRole {
-    /// Message submitted by the local user.
+    /// Incoming message directed at Foreground or a specialist Bot.
     User,
-    /// Explicit response delivered by Foreground via `send`.
+    /// Explicit response delivered by Foreground (`send`) or a specialist Bot.
     Assistant,
     /// Local system notice (connection / status boundary).
     System,
+}
+
+/// Semantic origin category for incoming non-self `User` messages across Chat and Bot timelines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOriginKind {
+    /// Delegated by Foreground (`主脑`).
+    Foreground,
+    /// Sent by a sibling specialist Bot (`分身`).
+    Bot,
+    /// Triggered by scheduler / cron (`定时任务`).
+    Scheduler,
+    /// Sent from an external CLI session (`CLI`).
+    Cli,
+    /// Sent from another paired control/channel client (`终端`).
+    ExternalClient,
+    /// Emitted by another host extension (`扩展`).
+    Extension,
+    /// Emitted by the kernel or runtime system (`系统`).
+    System,
+}
+
+/// Feather-light origin attribution attached to non-self incoming `User` messages (`None` for the
+/// current Homie client's own messages and all assistant/system entries).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageOrigin {
+    /// Semantic sender category formatted into concise UI copy on the frontend.
+    pub kind: MessageOriginKind,
+    /// Optional concise disambiguating name (e.g. device label, sibling Bot name, extension ID).
+    pub label: Option<String>,
 }
 
 /// Renderable content segment inside a [`ChatMessage`].
@@ -118,6 +149,9 @@ pub struct ChatMessage {
     pub reply_to: Option<u64>,
     /// Message author role.
     pub role: ChatMessageRole,
+    /// Optional non-self origin attribution (`None` for this Homie client and assistant replies).
+    #[serde(default)]
+    pub origin: Option<MessageOrigin>,
     /// Ordered content parts.
     pub parts: Vec<ChatPart>,
     /// Unix epoch timestamp in milliseconds.

@@ -3,11 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    BotProcessBlock, BotProcessItem, BotSenderKind, BotThreadMessage, BotToolCall, BotToolStatus,
-    ChatMessageRole, ChatPart,
+    BotProcessBlock, BotProcessItem, BotThreadMessage, BotToolCall, BotToolStatus, ChatMessageRole,
+    ChatPart, MessageOrigin, MessageOriginKind,
 };
 use o_machine_homie_core::runtime::{
-    merge_orphan_process_into_live, parse_profile_json, project_bot_timeline, strip_bot_attribution,
+    classify_message_origin, merge_orphan_process_into_live, parse_profile_json,
+    project_bot_timeline, strip_bot_attribution,
 };
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part, ReasoningBlock, Source};
@@ -165,11 +166,11 @@ fn project_bot_timeline_preserves_interleaved_text_and_chronological_process_blo
 {
     let events = build_interleaved_bot_events()?;
 
-    let msgs = project_bot_timeline(&events, |_| None);
+    let msgs = project_bot_timeline(&events, Some("control:homie"), |_| None);
     // Expect: User + 3 uncollapsed assistant text beats (each carrying its preceding process block).
     assert_eq!(msgs.len(), 4);
     assert_eq!(msgs[0].role, ChatMessageRole::User);
-    assert_eq!(msgs[0].sender, BotSenderKind::Operator);
+    assert_eq!(msgs[0].origin, None);
     assert_eq!(
         msgs[0].parts,
         vec![ChatPart::Text {
@@ -282,9 +283,15 @@ fn project_bot_timeline_flushes_foreground_delegated_tool_only_turns() -> TestRe
         )?,
     ];
 
-    let msgs = project_bot_timeline(&events, |_| None);
+    let msgs = project_bot_timeline(&events, Some("control:homie"), |_| None);
     assert_eq!(msgs.len(), 2);
-    assert_eq!(msgs[0].sender, BotSenderKind::Foreground);
+    assert_eq!(
+        msgs[0].origin,
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Foreground,
+            label: None,
+        })
+    );
     assert_eq!(msgs[1].role, ChatMessageRole::Assistant);
     assert!(msgs[1].parts.is_empty());
     let process = msgs[1]
@@ -307,8 +314,7 @@ fn merge_orphan_process_into_live_keeps_single_continuous_block_without_duplicat
             id: "ev-1".to_owned(),
             event_id: Some(1),
             role: ChatMessageRole::User,
-            sender: BotSenderKind::Operator,
-            sender_label: None,
+            origin: None,
             parts: vec![ChatPart::Text {
                 text: "检查项目".to_owned(),
             }],
@@ -319,8 +325,7 @@ fn merge_orphan_process_into_live_keeps_single_continuous_block_without_duplicat
             id: "ev-process-2".to_owned(),
             event_id: Some(2),
             role: ChatMessageRole::Assistant,
-            sender: BotSenderKind::Operator,
-            sender_label: None,
+            origin: None,
             parts: vec![],
             process: Some(BotProcessBlock {
                 turn_id: None,
@@ -427,5 +432,93 @@ fn parse_profile_json_handles_fences_quotes_and_utf8_cjk_bounds() -> TestResult 
 
     assert!(parse_profile_json("not json at all").is_none());
     assert!(parse_profile_json(r#"{"name": "", "role": "ok"}"#).is_none());
+    Ok(())
+}
+
+#[test]
+fn classify_message_origin_distinguishes_self_cli_clients_bots_and_scheduler() -> TestResult {
+    let self_id = Some("control:homie-mac");
+
+    // Current Homie client stays silent (`None`).
+    let self_src = Source::new(SourceId::new("control:homie-mac")?, "control");
+    assert_eq!(classify_message_origin(self_id, Some(&self_src), &[]), None);
+
+    // External CLI client (`cli:*` with `kind: "control"` and `meta["label"]`).
+    let mut cli_src = Source::new(SourceId::new("cli:eric-macbook-pro-des")?, "control");
+    cli_src
+        .meta
+        .insert("label".to_owned(), json!("Eric-MacBook-Pro-DES"));
+    assert_eq!(
+        classify_message_origin(self_id, Some(&cli_src), &[]),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Cli,
+            label: Some("Eric-MacBook-Pro-DES".to_owned()),
+        })
+    );
+
+    // Another paired control client (non-CLI).
+    let mut other_ctrl = Source::new(SourceId::new("control:homie-ipad")?, "control");
+    other_ctrl
+        .meta
+        .insert("label".to_owned(), json!("Eric 的 iPad"));
+    assert_eq!(
+        classify_message_origin(self_id, Some(&other_ctrl), &[]),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::ExternalClient,
+            label: Some("Eric 的 iPad".to_owned()),
+        })
+    );
+
+    // Sibling Bot with name parsed from kernel routing header when `meta` omits `bot_name`.
+    let bot_src = Source::new(SourceId::new("bot:bot_2")?, "bot");
+    let bot_parts = vec![Part::text("[from: bot:bot_2 (mac-scout)]\n日志汇总")];
+    assert_eq!(
+        classify_message_origin(self_id, Some(&bot_src), &bot_parts),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Bot,
+            label: Some("mac-scout".to_owned()),
+        })
+    );
+
+    // Scheduler extension (`ext:scheduler`) and cron trigger.
+    let sched_src = Source::new(SourceId::new("ext:scheduler")?, "extension");
+    assert_eq!(
+        classify_message_origin(self_id, Some(&sched_src), &[]),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Scheduler,
+            label: None,
+        })
+    );
+    let mut cron_src = Source::new(SourceId::new("cron:daily")?, "cron");
+    cron_src
+        .meta
+        .insert("job_name".to_owned(), json!("每日巡检"));
+    assert_eq!(
+        classify_message_origin(self_id, Some(&cron_src), &[]),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Scheduler,
+            label: Some("每日巡检".to_owned()),
+        })
+    );
+
+    // Non-scheduler extension strips `ext:` prefix cleanly.
+    let ext_src = Source::new(SourceId::new("ext:memory")?, "extension");
+    assert_eq!(
+        classify_message_origin(self_id, Some(&ext_src), &[]),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Extension,
+            label: Some("memory".to_owned()),
+        })
+    );
+
+    // Kernel/system trigger.
+    let sys_src = Source::new(SourceId::new("kernel")?, "kernel");
+    assert_eq!(
+        classify_message_origin(self_id, Some(&sys_src), &[]),
+        Some(MessageOrigin {
+            kind: MessageOriginKind::System,
+            label: None,
+        })
+    );
     Ok(())
 }

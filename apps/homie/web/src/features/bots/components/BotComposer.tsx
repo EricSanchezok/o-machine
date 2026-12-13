@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import {
   type FormEvent,
   type KeyboardEvent,
@@ -13,19 +13,17 @@ import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { BotDetail, BotProjectRef, OracleReasoningEffort } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
-import { fileBasename } from '@/design/format';
 import {
   ArrowUpIcon,
   CaretDownIcon,
   CheckIcon,
-  CloseIcon,
-  FileIcon,
   FolderIcon,
   PlusIcon,
   StopIcon,
   UrgentIcon,
 } from '@/design/icons';
-import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
+import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, Popover } from '@/design/primitives';
 import {
   botDraftKey,
@@ -330,41 +328,15 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
 
   return (
     <div className="shrink-0 px-5 pt-1 pb-5">
-      <AnimatePresence initial={false}>
-        {attachments.length > 0 ? (
-          <motion.div
-            key="bot-attachments"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 6 }}
-            transition={SPRING_FLUID}
-            className="mb-2 flex flex-wrap gap-1.5 px-1"
-          >
-            {attachments.map((filePath) => (
-              <span
-                key={filePath}
-                className="inline-flex items-center gap-1.5 rounded-pill bg-wash px-2.5 py-1 text-xs text-secondary"
-              >
-                <FileIcon className="h-3 w-3 shrink-0 text-muted" />
-                <span className="max-w-36 truncate">{fileBasename(filePath)}</span>
-                <button
-                  type="button"
-                  aria-label="移除附件"
-                  onClick={() =>
-                    setDraftAttachments(
-                      draftKey,
-                      attachments.filter((p) => p !== filePath),
-                    )
-                  }
-                  className="cursor-pointer text-muted transition-colors hover:text-primary"
-                >
-                  <CloseIcon className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
+      <ComposerAttachmentStrip
+        paths={attachments}
+        onRemove={(filePath) =>
+          setDraftAttachments(
+            draftKey,
+            attachments.filter((p) => p !== filePath),
+          )
+        }
+      />
 
       <form
         onSubmit={handleFormSubmit}

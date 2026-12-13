@@ -508,7 +508,7 @@ impl HomieRuntime {
 
         let (snap, uncached) = {
             let mut guard = self.shared.write_state();
-            let mut thread = BotThreadState::new(detail);
+            let mut thread = BotThreadState::new(detail, session.source_id.clone());
             let uncached = thread.ingest_events(&page.events, Some(page.has_more));
             let snap = thread.snapshot();
             guard.bots.set_open_thread(Some(thread));
@@ -711,7 +711,7 @@ impl HomieRuntime {
         let optimistic_id = format!("pending-{}", generate_idempotency_key());
         let initial_snap = {
             let mut guard = self.shared.write_state();
-            let mut thread = BotThreadState::new(detail);
+            let mut thread = BotThreadState::new(detail, session.source_id.clone());
             for (blob_id, url, expires_at_ms) in presigned {
                 thread.record_presigned_url(blob_id, url, *expires_at_ms);
             }
@@ -865,7 +865,7 @@ impl HomieRuntime {
                 thread.replace_detail(detail.clone());
                 thread.snapshot()
             } else {
-                BotThreadState::new(detail).snapshot()
+                BotThreadState::new(detail, session.source_id.clone()).snapshot()
             }
         };
         self.shared
@@ -993,7 +993,7 @@ impl HomieRuntime {
                 thread.replace_detail(detail.clone());
                 thread.snapshot()
             } else {
-                BotThreadState::new(detail).snapshot()
+                BotThreadState::new(detail, session.source_id.clone()).snapshot()
             }
         };
         self.shared

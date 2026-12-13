@@ -11,13 +11,13 @@ use std::time::Instant;
 
 use proto::BlobId;
 use proto::Value;
-use proto::event::{Event, EventKind, Part, Source, StreamFrame};
+use proto::event::{Event, EventKind, Part, StreamFrame};
 
 use crate::contract::{
-    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotSenderKind, BotThreadMessage,
-    BotThreadSnapshot, BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
+    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotThreadMessage, BotThreadSnapshot,
+    BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
 };
-use crate::runtime::chat::now_epoch_ms;
+use crate::runtime::chat::{classify_message_origin, now_epoch_ms};
 
 const PRESIGN_REFRESH_MARGIN_MS: i64 = 30_000;
 const MAX_ARGS_SUMMARY_CHARS: usize = 72;
@@ -42,6 +42,7 @@ struct CachedPresign {
 #[derive(Debug)]
 pub(crate) struct BotThreadState {
     detail: BotDetail,
+    self_source_id: String,
     committed: BTreeMap<u64, Event>,
     presign_cache: HashMap<String, CachedPresign>,
     optimistic_user: Option<BotThreadMessage>,
@@ -56,11 +57,12 @@ pub(crate) struct BotThreadState {
 }
 
 impl BotThreadState {
-    pub(crate) fn new(detail: BotDetail) -> Self {
+    pub(crate) fn new(detail: BotDetail, self_source_id: String) -> Self {
         let initial_started =
             (detail.status == BotRunState::Running).then_some(detail.updated_at_ms);
         Self {
             detail,
+            self_source_id,
             committed: BTreeMap::new(),
             presign_cache: HashMap::new(),
             optimistic_user: None,
@@ -126,8 +128,7 @@ impl BotThreadState {
             id,
             event_id: None,
             role: ChatMessageRole::User,
-            sender: BotSenderKind::Operator,
-            sender_label: None,
+            origin: None,
             parts,
             process: None,
             timestamp_ms: ts,
@@ -282,12 +283,13 @@ impl BotThreadState {
     pub(crate) fn snapshot(&self) -> BotThreadSnapshot {
         let now_ms = now_epoch_ms();
         let events: Vec<Event> = self.committed.values().cloned().collect();
-        let mut messages = project_bot_timeline(&events, |blob_id| {
-            self.presign_cache
-                .get(blob_id)
-                .filter(|c| c.expires_at_ms > now_ms)
-                .map(|c| c.url.clone())
-        });
+        let mut messages =
+            project_bot_timeline(&events, Some(self.self_source_id.as_str()), |blob_id| {
+                self.presign_cache
+                    .get(blob_id)
+                    .filter(|c| c.expires_at_ms > now_ms)
+                    .map(|c| c.url.clone())
+            });
         if let Some(ref pending) = self.optimistic_user {
             messages.push(pending.clone());
         }
@@ -698,8 +700,7 @@ impl PendingProcessBlock {
                 id: format!("ev-process-{}", event_id.unwrap_or(0)),
                 event_id,
                 role: ChatMessageRole::Assistant,
-                sender: BotSenderKind::Operator,
-                sender_label: None,
+                origin: None,
                 parts: Vec::new(),
                 process: Some(process),
                 timestamp_ms: ts,
@@ -713,6 +714,7 @@ impl PendingProcessBlock {
 /// [`BotProcessBlock`]s (`reasoning` + `tool_call` in strict causal order with wall-clock durations).
 pub fn project_bot_timeline(
     events: &[Event],
+    self_source_id: Option<&str>,
     presign_lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<BotThreadMessage> {
     let mut out = Vec::with_capacity(events.len());
@@ -723,7 +725,7 @@ pub fn project_bot_timeline(
         match &ev.kind {
             EventKind::User { parts } => {
                 pending.flush_orphan(&mut out);
-                let (sender, sender_label) = classify_bot_sender(ev.source.as_ref(), parts);
+                let origin = classify_message_origin(self_source_id, ev.source.as_ref(), parts);
                 let cleaned_parts = strip_bot_attribution(parts);
                 let ui_parts = project_parts(&cleaned_parts, &presign_lookup);
                 prev_event_ts_ms = Some(ev.created_at);
@@ -734,8 +736,7 @@ pub fn project_bot_timeline(
                     id: format!("ev-{}", ev.id),
                     event_id: Some(ev.id),
                     role: ChatMessageRole::User,
-                    sender,
-                    sender_label,
+                    origin,
                     parts: ui_parts,
                     process: None,
                     timestamp_ms: ev.created_at,
@@ -752,8 +753,7 @@ pub fn project_bot_timeline(
                         id: format!("ev-{}", ev.id),
                         event_id: Some(ev.id),
                         role: ChatMessageRole::Assistant,
-                        sender: BotSenderKind::Operator,
-                        sender_label: None,
+                        origin: None,
                         parts: ui_parts,
                         process,
                         timestamp_ms: ev.created_at,
@@ -835,44 +835,6 @@ fn project_parts(
         }
     }
     out
-}
-
-fn classify_bot_sender(source: Option<&Source>, parts: &[Part]) -> (BotSenderKind, Option<String>) {
-    if let Some(src) = source {
-        match src.kind.as_str() {
-            "foreground" => return (BotSenderKind::Foreground, None),
-            "bot" => {
-                let name = src
-                    .meta
-                    .get("bot_name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| Some(src.id.as_str().to_owned()));
-                return (BotSenderKind::Bot, name);
-            }
-            "extension" | "cron" | "kernel" => {
-                return (BotSenderKind::System, Some(src.id.as_str().to_owned()));
-            }
-            _ => return (BotSenderKind::Operator, None),
-        }
-    }
-    if let Some(Part::Text { text }) = parts.first() {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with("[from: foreground]") {
-            return (BotSenderKind::Foreground, None);
-        }
-        if let Some(rest) = trimmed.strip_prefix("[from: bot:") {
-            let label = rest.split(']').next().and_then(|inside| {
-                inside
-                    .split_once('(')
-                    .map(|(_, right)| right.trim_end_matches(')').trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some(inside.trim().to_owned()))
-            });
-            return (BotSenderKind::Bot, label);
-        }
-    }
-    (BotSenderKind::Operator, None)
 }
 
 /// Strips kernel-prepended `[from: ...]` / `[source: ...]` routing attribution headers from

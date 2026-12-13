@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::chat::{ChatMessageRole, ChatPart};
+use super::chat::{ChatMessageRole, ChatPart, MessageOrigin};
 use super::oracle::{OracleEffortOverridePatch, OracleModelOverridePatch, OracleReasoningEffort};
 
 /// Lifecycle state mirroring `proto::store::BotStatus`.
@@ -122,21 +122,6 @@ pub struct BotProjectRef {
     pub workspace_id: String,
 }
 
-/// Origin classification of one incoming message on `Timeline::Bot(id)`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum BotSenderKind {
-    /// Direct human operator input (via Homie, CLI, or control token).
-    #[default]
-    Operator,
-    /// Task delegated autonomously by Foreground (`[from: foreground]`).
-    Foreground,
-    /// Message sent by a sibling specialist Bot (`[from: bot:<id>]`).
-    Bot,
-    /// Triggered by a host extension (e.g., scheduler) or system mechanism.
-    System,
-}
-
 /// Cumulative token and USD spend recorded on a specialist `BotRecord`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -235,10 +220,9 @@ pub struct BotThreadMessage {
     pub event_id: Option<u64>,
     /// Semantic role (`user` for incoming directives, `assistant` for Bot responses/traces).
     pub role: ChatMessageRole,
-    /// Origin attribution for incoming `user` directives.
-    pub sender: BotSenderKind,
-    /// Optional human-readable origin label (e.g. sibling Bot name or extension ID).
-    pub sender_label: Option<String>,
+    /// Optional non-self origin attribution (`None` for this Homie client and assistant entries).
+    #[serde(default)]
+    pub origin: Option<MessageOrigin>,
     /// Ordered visible content parts (text & presigned media/file attachments).
     pub parts: Vec<ChatPart>,
     /// Optional chronological non-text process block preceding this assistant message beat.

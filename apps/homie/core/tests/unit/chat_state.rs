@@ -4,13 +4,16 @@
 
 use std::path::Path;
 
-use o_machine_homie_core::contract::{ChatDeliveryState, ChatPart, ChatPresenceKind};
+use o_machine_homie_core::contract::{
+    ChatDeliveryState, ChatPart, ChatPresenceKind, MessageOrigin, MessageOriginKind,
+};
 use o_machine_homie_core::runtime::{
     ChatState, ForegroundActivity, detect_attachment_mime, extract_bubble_preview,
     format_tool_args_json, format_tool_output, summarize_tool_args,
 };
+use proto::SourceId;
 use proto::event::{
-    AssistantTurn, Event, EventKind, EventStream, Part, StreamFrame, TrajectoryTrigger,
+    AssistantTurn, Event, EventKind, EventStream, Part, Source, StreamFrame, TrajectoryTrigger,
 };
 use serde_json::json;
 
@@ -380,4 +383,30 @@ fn detect_attachment_mime_refines_ooxml_zip_and_video_formats() {
         detect_attachment_mime(Path::new("icon.svg"), b"<?xml version=\"1.0\"?><svg/>"),
         "image/svg+xml"
     );
+}
+
+#[test]
+fn chat_state_attributes_non_self_user_events_and_keeps_self_silent() -> TestResult {
+    let mut chat = ChatState::default();
+    chat.set_self_source_id(Some("homie-mac".to_owned()));
+
+    let mut self_ev = sample_user_event(1, "你好", None, None);
+    self_ev.source = Some(Source::new(SourceId::new("homie-mac")?, "channel"));
+    let _ = chat.ingest_event(&self_ev);
+
+    let mut sched_ev = sample_user_event(2, "每日回顾", None, None);
+    sched_ev.source = Some(Source::new(SourceId::new("ext:scheduler")?, "extension"));
+    let _ = chat.ingest_event(&sched_ev);
+
+    let snap = chat.snapshot();
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].origin, None);
+    assert_eq!(
+        snap.messages[1].origin,
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Scheduler,
+            label: None,
+        })
+    );
+    Ok(())
 }

@@ -32,13 +32,14 @@ pub use avatar::{
 };
 pub use bot::{
     BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProcessBlock,
-    BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSenderKind,
-    BotSpawnInput, BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall,
-    BotToolStatus, BotUsageSummary, BotsSnapshot,
+    BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput,
+    BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus,
+    BotUsageSummary, BotsSnapshot,
 };
 pub use chat::{
     ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart,
-    ChatPresenceKind, ChatSearchInput, ChatSearchResult, ChatSnapshot, SendMessageInput,
+    ChatPresenceKind, ChatSearchInput, ChatSearchResult, ChatSnapshot, MessageOrigin,
+    MessageOriginKind, SendMessageInput,
 };
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
@@ -211,6 +212,8 @@ fn render_contracts_ts(cfg: &Config) -> String {
 
     // Domain 2: chat
     push_decl::<ChatMessageRole>(&mut out, cfg);
+    push_decl::<MessageOriginKind>(&mut out, cfg);
+    push_decl::<MessageOrigin>(&mut out, cfg);
     push_decl::<ChatPart>(&mut out, cfg);
     push_decl::<ChatDeliveryState>(&mut out, cfg);
     push_decl::<ChatPresenceKind>(&mut out, cfg);
@@ -298,7 +301,6 @@ fn push_bot_contracts(out: &mut String, cfg: &Config) {
     push_decl::<BotProcessItem>(out, cfg);
     push_decl::<BotProcessBlock>(out, cfg);
     push_decl::<BotProjectRef>(out, cfg);
-    push_decl::<BotSenderKind>(out, cfg);
     push_decl::<BotUsageSummary>(out, cfg);
     push_decl::<BotSummary>(out, cfg);
     push_decl::<BotDetail>(out, cfg);

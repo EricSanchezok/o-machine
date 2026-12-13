@@ -598,3 +598,14 @@ svg:focus,
     transparent 100%
   );
 }
+
+/* Soft bottom fade mask for collapsed long User messages (seamless on any translucent surface) */
+.user-text-collapse-mask {
+  mask-image: linear-gradient(to bottom, black 0%, black calc(100% - 26px), transparent 100%);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    black 0%,
+    black calc(100% - 26px),
+    transparent 100%
+  );
+}

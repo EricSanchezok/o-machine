@@ -118,6 +118,18 @@ label: string | null, };
 
 export type ChatMessageRole = "user" | "assistant" | "system";
 
+export type MessageOriginKind = "foreground" | "bot" | "scheduler" | "cli" | "external_client" | "extension" | "system";
+
+export type MessageOrigin = {
+/**
+ * Semantic sender category formatted into concise UI copy on the frontend.
+ */
+kind: MessageOriginKind,
+/**
+ * Optional concise disambiguating name (e.g. device label, sibling Bot name, extension ID).
+ */
+label: string | null, };
+
 export type ChatPart = { "type": "text",
 /**
  * UTF-8 Markdown content.
@@ -183,6 +195,10 @@ replyTo: number | null,
  * Message author role.
  */
 role: ChatMessageRole,
+/**
+ * Optional non-self origin attribution (`None` for this Homie client and assistant replies).
+ */
+origin: MessageOrigin | null,
 /**
  * Ordered content parts.
  */
@@ -366,8 +382,6 @@ node: string,
  */
 workspaceId: string, };
 
-export type BotSenderKind = "operator" | "foreground" | "bot" | "system";
-
 export type BotUsageSummary = {
 /**
  * Total inference calls completed across all runs.
@@ -509,13 +523,9 @@ eventId: number | null,
  */
 role: ChatMessageRole,
 /**
- * Origin attribution for incoming `user` directives.
+ * Optional non-self origin attribution (`None` for this Homie client and assistant entries).
  */
-sender: BotSenderKind,
-/**
- * Optional human-readable origin label (e.g. sibling Bot name or extension ID).
- */
-senderLabel: string | null,
+origin: MessageOrigin | null,
 /**
  * Ordered visible content parts (text & presigned media/file attachments).
  */

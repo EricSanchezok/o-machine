@@ -41,8 +41,8 @@ pub use bot::{
     strip_bot_attribution, summarize_tool_args,
 };
 pub use chat::{
-    ChatState, detect_attachment_mime, extract_bubble_preview, generate_idempotency_key,
-    resolve_presigned_url,
+    ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
+    generate_idempotency_key, resolve_presigned_url,
 };
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
@@ -393,6 +393,9 @@ impl HomieRuntime {
             guard.machines = machines;
             guard.connection = ConnectionState::Reconnecting;
             guard.last_machine_error = None;
+            guard
+                .chat
+                .set_self_source_id(Some(new_session.source_id.clone()));
             (guard.machine_snapshot(), guard.avatar_intent())
         };
         self.shared.emit(HomieEvent::MachineChanged(machine_snap));
