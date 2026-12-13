@@ -141,6 +141,7 @@ impl ExtensionHandler for FullDemoExtension {
 fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
     ExtensionRegistration::new(Source::new(ext_source_id, "extension"))
         .with_capability_groups(vec![CapabilityGroup {
+            interface: None,
             name: "search".to_owned(),
             exposure: AgentExposure::Both,
             claim: Some("Demo search".to_owned()),
@@ -152,6 +153,7 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             }],
         }])
         .with_hooks(vec![
@@ -337,10 +339,10 @@ async fn verify_all_five_syscalls(rig: &SdkTestRig, ext_omachine: &OMachineClien
         .push(ScriptedStep::turn(text_turn("utility-summary")));
     let infer = ext_omachine
         .inference()
-        .generate(&InferenceGenerateRequest {
-            parts: vec![Part::text("summarize")],
-            ..InferenceGenerateRequest::default()
-        })
+        .generate(&InferenceGenerateRequest::for_slot(
+            sdk::ModelSlot::Utility,
+            vec![Part::text("summarize")],
+        ))
         .await?;
     assert_eq!(infer.text, "utility-summary");
 
@@ -353,6 +355,7 @@ async fn verify_all_five_syscalls(rig: &SdkTestRig, ext_omachine: &OMachineClien
             source_kind: Some("scheduler".to_owned()),
             source_id: None,
             idempotency_key: Some("cron-1".to_owned()),
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;
@@ -1507,8 +1510,10 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     };
     let group = CapabilityGroup {
+        interface: None,
         name: "diag".to_owned(),
         exposure: AgentExposure::Foreground,
         claim: None,
@@ -1725,6 +1730,7 @@ async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hoo
     });
     let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
         .with_capability_groups(vec![CapabilityGroup {
+            interface: None,
             name: "ops".to_owned(),
             exposure: AgentExposure::Bot,
             claim: Some("Label probe".to_owned()),
@@ -1736,6 +1742,7 @@ async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hoo
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             }],
         }])
         .with_hooks(vec![

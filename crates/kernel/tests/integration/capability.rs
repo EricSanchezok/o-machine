@@ -37,6 +37,7 @@ fn simple_spec(name: &str) -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -45,6 +46,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "ui-prefs".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -57,6 +59,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "minecraft".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("3D voxel building and mining".to_owned()),
             instructions: Some("Always check inventory before mining.".to_owned()),
         },
@@ -127,7 +130,7 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
             json!({
                 "name": "mc-bot",
                 "role": "Minecraft builder",
-                "parts": [{ "type": "text", "text": "mine 1 block" }]
+                "text": "mine 1 block"
             }),
         )),
     );
@@ -215,6 +218,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
         .set_memory_token("tok-node", kernel::gateway::TokenPolicy::extension(perms))?;
 
     let group = CapabilityGroup {
+        interface: None,
         name: "shell".to_owned(),
         exposure: AgentExposure::Both,
         claim: Some("Remote lab shell".to_owned()),
@@ -403,6 +407,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let mut detach_spec = simple_spec("deploy");
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
     let group = CapabilityGroup {
+        interface: None,
         name: "build".to_owned(),
         exposure: AgentExposure::Foreground,
         claim: None,
@@ -516,6 +521,7 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -606,6 +612,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
         CapabilityGroupMeta {
             name: "batch".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -685,6 +692,7 @@ fn register_local_static_group(
         CapabilityGroupMeta {
             name: group_name.to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -712,6 +720,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
         .set_memory_token("tok-b", kernel::gateway::TokenPolicy::extension(perms_b))?;
 
     let shell_group = CapabilityGroup {
+        interface: None,
         name: "shell".to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some("Shell".to_owned()),
@@ -811,6 +820,7 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
         CapabilityGroupMeta {
             name: "jsonapi".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -968,6 +978,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     let mut locked_spec = simple_spec("build");
     locked_spec.locks = vec!["cargo_target".to_owned()];
     let group = CapabilityGroup {
+        interface: None,
         name: "ci".to_owned(),
         exposure: AgentExposure::Both,
         claim: None,
@@ -1214,6 +1225,7 @@ async fn cold_cache_pruning_stays_monotonic_and_restores_via_read_blob() -> Test
                     Part::blob(img_id.clone(), "image/png", Some("hero.png".to_owned())),
                 ],
                 priority: Priority::Normal,
+                reply_to: None,
                 meta: proto::Map::default(),
             },
         )
@@ -1325,6 +1337,7 @@ async fn context_overflow_triggers_stage0_media_pruning_before_compaction() -> T
                     Part::blob(img_id.clone(), "image/png", Some("heavy.png".to_owned())),
                 ],
                 priority: Priority::Normal,
+                reply_to: None,
                 meta: proto::Map::default(),
             },
         )
@@ -1378,6 +1391,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "sched-jobs".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: Some("Foreground-only scheduler".to_owned()),
             instructions: Some(
                 "Use `{{tool:create}}` in `{{group}}` and call `{{builtin:send}}` when firing."
@@ -1397,6 +1411,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             output: "created".to_owned(),
         })],
@@ -1405,6 +1420,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "shared-mem".to_owned(),
             exposure: AgentExposure::Both,
+            interface: None,
             claim: Some("Shared memory for {{group}}".to_owned()),
             instructions: Some(
                 "Recall with `{{tool:recall}}`; keep foreign `{{user.name}}` intact.".to_owned(),
@@ -1419,6 +1435,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "empty-pack".to_owned(),
             exposure: AgentExposure::Both,
+            interface: None,
             claim: Some("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR".to_owned()),
             instructions: Some("EMPTY_PACK_INST_SHOULD_NOT_APPEAR".to_owned()),
         },
@@ -1436,6 +1453,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "large-mcp".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: Some("Large group manual for `{{group}}`.".to_owned()),
         },
@@ -1514,8 +1532,9 @@ async fn foreground_receives_linked_group_instructions_and_empty_groups_are_supp
     Ok(())
 }
 
-fn sample_remote_ws_group() -> CapabilityGroup {
+pub(super) fn sample_remote_ws_group() -> CapabilityGroup {
     CapabilityGroup {
+        interface: None,
         name: "ws".to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some("Workspace {{group}}".to_owned()),
@@ -1536,6 +1555,7 @@ fn sample_remote_ws_group() -> CapabilityGroup {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             simple_spec("proc"),
         ],
@@ -1606,8 +1626,6 @@ fn spawn_single_reply_remote_worker(
 #[tokio::test]
 async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves_raw_wire_names()
 -> TestResult {
-    use std::collections::BTreeMap;
-
     use kernel::bot::BotSender;
     use proto::policy::{BotPolicy, BotPolicyLayer, CapabilitySelector, PolicyRule};
 
@@ -1622,12 +1640,13 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
         "from-mac",
     );
 
-    let mut layers = BTreeMap::new();
-    layers.insert(
+    let mut policy = BotPolicy::default();
+    policy.layers.insert(
         "restrict".to_owned(),
         BotPolicyLayer {
             capabilities: Some(PolicyRule::All {
                 deny: vec![
+                    CapabilitySelector::Tool("talk".to_owned()),
                     CapabilitySelector::Tool("query_bots".to_owned()),
                     CapabilitySelector::Tool("read_skill".to_owned()),
                     CapabilitySelector::Tool("ext_ws-mac_ws__proc".to_owned()),
@@ -1636,10 +1655,6 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
             ..BotPolicyLayer::default()
         },
     );
-    let policy = BotPolicy {
-        layers,
-        ..BotPolicy::default()
-    };
 
     h.oracle.push_step(
         "bot",
@@ -1671,9 +1686,15 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
     let bot_sys = concat_parts_text(&bot_req.system);
     assert!(!bot_req.capability_names.iter().any(|n| n == "query_bots"));
     assert!(!bot_req.capability_names.iter().any(|n| n == "read_skill"));
+    assert!(!bot_sys.contains("`talk`"));
+    assert!(!bot_sys.contains("OMACHINE_SKILLS_DIR"));
     assert!(!bot_sys.contains("query_bots"));
     assert!(!bot_sys.contains("read_skill"));
     assert!(!bot_sys.contains("Timeline::Bot"));
+    assert!(bot_sys.contains("# Bot Profile\n"));
+    assert!(bot_sys.contains("[source: <id> (control...)]"));
+    assert!(bot_sys.contains("`read_blob`"));
+    assert!(!bot_sys.contains("via `blobs`"));
     assert!(bot_sys.contains(
         "## Group: ext_ws-cloud_ws (capabilities: ext_ws-cloud_ws__exec, ext_ws-cloud_ws__proc)"
     ));
@@ -1732,6 +1753,7 @@ async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_r
         CapabilityGroupMeta {
             name: "mem".to_owned(),
             exposure: AgentExposure::Both,
+            interface: None,
             claim: Some("Memory access".to_owned()),
             instructions: Some("Use {{tool:recall}} to search.".to_owned()),
         },
@@ -1939,6 +1961,7 @@ fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
             CapabilityGroupMeta {
                 name: "botonly".to_owned(),
                 exposure: AgentExposure::Bot,
+                interface: None,
                 claim: None,
                 instructions: None,
             },
@@ -1947,5 +1970,262 @@ fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
         .err()
         .ok_or("disjoint group/entry exposure must fail registration")?;
     assert!(matches!(err, KernelError::InvalidArgument(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_capability_effect_patterns_fail_local_and_remote_registration() -> TestResult {
+    let h = TestHarness::new();
+
+    // Local registration rejects interior `*` and malformed `{field}` resource patterns.
+    let bad_local = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new(
+            "bad_read",
+            "Invalid read pattern",
+            json!({"type": "object"}),
+        )
+        .with_effect(proto::capability::CapabilityEffect::read_only(vec![
+            "bot:*:extra".to_owned(),
+        ])),
+        output: "never".to_owned(),
+    });
+    let local_err = h
+        .kernel
+        .capabilities()
+        .register_group(
+            CapabilityGroupMeta {
+                name: "effect_check".to_owned(),
+                exposure: AgentExposure::Both,
+                interface: None,
+                claim: None,
+                instructions: None,
+            },
+            vec![bad_local],
+        )
+        .err()
+        .ok_or("invalid local effect pattern must fail registration")?;
+    assert!(matches!(local_err, KernelError::InvalidArgument(_)));
+
+    // Remote extension registration rejects malformed write patterns fail-fast.
+    let ext_id = proto::ExtensionId::new("bad-effect-ext")?;
+    let src_id = ext_id.source_id();
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel.gateway().set_memory_token(
+        "bad-eff-tok",
+        kernel::gateway::TokenPolicy::extension(perms),
+    )?;
+    let remote_err =
+        h.kernel
+            .gateway()
+            .connect_extension(
+                "bad-eff-tok",
+                ExtensionRegistration::new(Source::new(src_id, "extension"))
+                    .with_capability_groups(vec![CapabilityGroup {
+                        interface: None,
+                        name: "jobs".to_owned(),
+                        exposure: AgentExposure::Foreground,
+                        claim: None,
+                        instructions: None,
+                        entries: vec![
+                            CapabilitySpec::new("create", "Create job", json!({"type": "object"}))
+                                .with_effect(proto::capability::CapabilityEffect::deferrable(
+                                    Vec::new(),
+                                    vec!["job:{unclosed".to_owned()],
+                                )),
+                        ],
+                    }]),
+            )
+            .await
+            .err()
+            .ok_or("invalid remote effect pattern must fail registration")?;
+    assert!(matches!(remote_err, KernelError::InvalidArgument(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> TestResult {
+    use kernel::capability::{ResourceAccess, resolve_scoped_access};
+    use proto::capability::{
+        CapabilityEffect, KERNEL_CAPABILITY_CLOSE, KERNEL_CAPABILITY_PATCH_BOT,
+        KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_READ_SKILL,
+        KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_STOP,
+        KERNEL_CAPABILITY_TALK,
+    };
+
+    let h = TestHarness::new();
+    let mut specs = std::collections::BTreeMap::new();
+    for spec in h.kernel.capabilities().online_capabilities().iter() {
+        specs.insert(spec.name.clone(), spec.clone());
+    }
+
+    let expected = [
+        (
+            KERNEL_CAPABILITY_QUERY_BOTS,
+            CapabilityEffect::read_only(vec!["bot:{bot_id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_READ_BLOB,
+            CapabilityEffect::read_only(vec!["blob:{id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_READ_SKILL,
+            CapabilityEffect::read_only(vec!["skill:{name}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_SEND,
+            CapabilityEffect::deferrable(Vec::new(), Vec::new()),
+        ),
+        (
+            KERNEL_CAPABILITY_TALK,
+            CapabilityEffect::deferrable(Vec::new(), vec!["bot:{to}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_PATCH_BOT,
+            CapabilityEffect::deferrable(
+                vec!["bot:{bot_id}".to_owned()],
+                vec!["bot:{bot_id}".to_owned()],
+            ),
+        ),
+        (
+            KERNEL_CAPABILITY_STOP,
+            CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_CLOSE,
+            CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
+        ),
+        (
+            KERNEL_CAPABILITY_SPAWN,
+            CapabilityEffect::immediate(Vec::new(), vec!["bot:*".to_owned()]),
+        ),
+    ];
+
+    for (name, effect) in expected {
+        let spec = specs
+            .get(name)
+            .ok_or_else(|| format!("missing built-in capability '{name}'"))?;
+        assert_eq!(
+            spec.effect, effect,
+            "unexpected CapabilityEffect on built-in '{name}'"
+        );
+    }
+
+    let cases = [
+        (
+            KERNEL_CAPABILITY_QUERY_BOTS,
+            json!({}),
+            vec!["kernel:bot:*"],
+            vec![],
+        ),
+        (
+            KERNEL_CAPABILITY_SEND,
+            json!({"target": "cli:mac"}),
+            vec![],
+            vec![],
+        ),
+        (
+            KERNEL_CAPABILITY_PATCH_BOT,
+            json!({"bot_id": "bot_1"}),
+            vec!["kernel:bot:bot_1"],
+            vec!["kernel:bot:bot_1"],
+        ),
+        (
+            KERNEL_CAPABILITY_SPAWN,
+            json!({"name": "w", "role": "r"}),
+            vec![],
+            vec!["kernel:bot:*"],
+        ),
+    ];
+    for (name, args, reads, writes) in cases {
+        assert_eq!(
+            resolve_scoped_access(None, &specs[name].effect, &args),
+            ResourceAccess {
+                reads: reads.into_iter().map(str::to_owned).collect(),
+                writes: writes.into_iter().map(str::to_owned).collect(),
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> TestResult {
+    use proto::capability::{
+        KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
+        KERNEL_CAPABILITY_TALK,
+    };
+
+    let h = TestHarness::new();
+    let specs: std::collections::BTreeMap<_, _> = h
+        .kernel
+        .capabilities()
+        .online_capabilities()
+        .iter()
+        .map(|spec| (spec.name.clone(), spec.clone()))
+        .collect();
+
+    // Flat Agent-Native message tool schemas: zero `parts` / `oneOf` on `send`, `talk`, `spawn`.
+    for tool_name in [
+        KERNEL_CAPABILITY_SEND,
+        KERNEL_CAPABILITY_TALK,
+        KERNEL_CAPABILITY_SPAWN,
+    ] {
+        let schema = &specs[tool_name].params_schema;
+        let props = schema["properties"]
+            .as_object()
+            .ok_or_else(|| format!("missing properties on '{tool_name}'"))?;
+        assert!(props.contains_key("text"), "{tool_name} must expose 'text'");
+        assert!(
+            props.contains_key("blobs"),
+            "{tool_name} must expose 'blobs'"
+        );
+        assert!(
+            !props.contains_key("parts"),
+            "{tool_name} must not expose legacy 'parts'"
+        );
+        let schema_str = schema.to_string();
+        assert!(
+            !schema_str.contains("oneOf") && !schema_str.contains("anyOf"),
+            "{tool_name} schema must stay flat without oneOf/anyOf: {schema_str}"
+        );
+    }
+
+    // Decoupled `render_blob_rule`: denying `read_blob` still teaches blob forwarding in `talk`.
+    let mut no_read_blob_policy = proto::policy::BotPolicy::default();
+    no_read_blob_policy.layers.insert(
+        "deny-read-blob".to_owned(),
+        proto::policy::BotPolicyLayer {
+            capabilities: Some(proto::policy::PolicyRule::All {
+                deny: vec![proto::policy::CapabilitySelector::Tool(
+                    KERNEL_CAPABILITY_READ_BLOB.to_owned(),
+                )],
+            }),
+            ..proto::policy::BotPolicyLayer::default()
+        },
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("ok")));
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("blob-fwd", "Forwards media")
+                .with_parts(vec![Part::text("hello")])
+                .with_policy(no_read_blob_policy),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let bot_reqs = h.oracle.recorded_requests();
+    let bot_sys = concat_parts_text(
+        &bot_reqs
+            .iter()
+            .find(|r| r.model == "bot")
+            .ok_or("missing bot req")?
+            .system,
+    );
+    assert!(bot_sys.contains("Forward media or file blobs in `talk` via `blobs`"));
+    assert!(!bot_sys.contains("read_blob"));
     Ok(())
 }

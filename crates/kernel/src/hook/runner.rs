@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::event::{Event, EventKind, Part};
+use proto::event::Part;
 use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
     BeforeCapabilityVerdict, BeforeInferPayload, BeforeInputPayload, BeforeInputVerdict,
@@ -198,7 +198,7 @@ pub(crate) struct BeforeInferParams<'a> {
     pub(crate) policy: Option<&'a BotPolicy>,
     pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) model_id: &'a str,
-    pub(crate) initial_events: &'a [Event],
+    pub(crate) trigger_parts: Vec<Part>,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) now_ms: i64,
     pub(crate) cancel: &'a CancelToken,
@@ -228,16 +228,6 @@ pub(crate) async fn run_before_infer(
         return Vec::new();
     }
 
-    let trigger_parts: Vec<Part> = params
-        .initial_events
-        .iter()
-        .filter_map(|ev| match &ev.kind {
-            EventKind::User { parts } => Some(parts.iter().cloned()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-
     let mut out = Vec::new();
     let mut used_bytes = 0_usize;
 
@@ -249,7 +239,7 @@ pub(crate) async fn run_before_infer(
         let payload = BeforeInferPayload {
             actor: params.actor.clone(),
             model_id: params.model_id.to_owned(),
-            trigger_parts: trigger_parts.clone(),
+            trigger_parts: params.trigger_parts.clone(),
             now_ms: params.now_ms,
             remaining_bytes: remaining,
         };

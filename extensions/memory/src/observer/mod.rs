@@ -760,7 +760,7 @@ impl ObserverWorker {
             mode,
             &allowed_banks,
             &known_entities,
-            self.config.model.as_deref(),
+            &self.config.inference_target,
         );
         // Transient LLM / guardrail failure returns Err BEFORE advancing `stream_cursors`.
         let raw_response = race_observer_cancel(&self.cancel, self.generator.generate(req)).await?;

@@ -45,7 +45,7 @@ export function PetSurface() {
       }),
     ),
   );
-  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
+  const streaming = useHomieStore((s) => s.chat.activity.activeCount > 0);
   const bubbleFolded = useHomieStore((s) => s.petOverlay.bubbleFolded);
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);

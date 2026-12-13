@@ -79,6 +79,7 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }];
     let blobs = InMemoryBlobStore::new();
     let cancel = CancelToken::new();

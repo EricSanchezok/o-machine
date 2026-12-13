@@ -112,23 +112,57 @@ export default function ModelsView() {
 
   async function handleSelectSlotModel(role: SlotRole, next: string | null) {
     setPatchingSlot(role);
+    const modelPatch = (target: SlotRole) =>
+      role === target
+        ? next
+          ? ({ action: 'set', value: next } as const)
+          : ({ action: 'clear' } as const)
+        : ({ action: 'unchanged' } as const);
+
+    // If switching a slot onto a model that explicitly does not support reasoning while a
+    // non-`off` reasoning effort is stored on that slot, clear the effort atomically so `oms`
+    // accepts the config patch cleanly.
+    let shouldClearEffort = false;
+    if (snapshot) {
+      const nextDefaults = {
+        ...snapshot.defaults,
+        defaultModel: role === 'default' && next ? next : snapshot.defaults.defaultModel,
+        botModel: role === 'bot' ? next : snapshot.defaults.botModel,
+        utilityModel: role === 'utility' ? next : snapshot.defaults.utilityModel,
+        arbiterModel: role === 'arbiter' ? next : snapshot.defaults.arbiterModel,
+      };
+      const projected = computeOracleUsage({ ...snapshot, defaults: nextDefaults });
+      const currentEffort =
+        role === 'default'
+          ? snapshot.defaults.defaultReasoningEffort
+          : role === 'bot'
+            ? snapshot.defaults.botReasoningEffort
+            : role === 'utility'
+              ? snapshot.defaults.utilityReasoningEffort
+              : snapshot.defaults.arbiterReasoningEffort;
+      if (
+        projected.slots[role].supportsReasoning === false &&
+        currentEffort !== null &&
+        currentEffort !== 'off'
+      ) {
+        shouldClearEffort = true;
+      }
+    }
+    const effortPatch = (target: SlotRole) =>
+      role === target && shouldClearEffort
+        ? ({ action: 'clear' } as const)
+        : ({ action: 'unchanged' } as const);
+
     try {
       const updated = await homieBridge.patchOracleDefaults({
         defaultModel: role === 'default' && next ? next : null,
-        defaultReasoningEffort: { action: 'unchanged' },
-        botModel:
-          role === 'bot'
-            ? next
-              ? { action: 'set', value: next }
-              : { action: 'clear' }
-            : { action: 'unchanged' },
-        botReasoningEffort: { action: 'unchanged' },
-        utilityModel:
-          role === 'utility'
-            ? next
-              ? { action: 'set', value: next }
-              : { action: 'clear' }
-            : { action: 'unchanged' },
+        defaultReasoningEffort: effortPatch('default'),
+        botModel: modelPatch('bot'),
+        botReasoningEffort: effortPatch('bot'),
+        utilityModel: modelPatch('utility'),
+        utilityReasoningEffort: effortPatch('utility'),
+        arbiterModel: modelPatch('arbiter'),
+        arbiterReasoningEffort: effortPatch('arbiter'),
       });
       setSnapshot(updated);
     } catch (err) {
@@ -138,17 +172,22 @@ export default function ModelsView() {
     }
   }
 
-  async function handleSelectEffort(role: 'default' | 'bot', value: EffortSelectValue) {
+  async function handleSelectEffort(role: SlotRole, value: EffortSelectValue) {
     setPatchingSlot(role);
     const patch =
       value === 'auto' ? ({ action: 'clear' } as const) : ({ action: 'set', value } as const);
+    const effortPatch = (target: SlotRole) =>
+      role === target ? patch : ({ action: 'unchanged' } as const);
     try {
       const updated = await homieBridge.patchOracleDefaults({
         defaultModel: null,
-        defaultReasoningEffort: role === 'default' ? patch : { action: 'unchanged' },
+        defaultReasoningEffort: effortPatch('default'),
         botModel: { action: 'unchanged' },
-        botReasoningEffort: role === 'bot' ? patch : { action: 'unchanged' },
+        botReasoningEffort: effortPatch('bot'),
         utilityModel: { action: 'unchanged' },
+        utilityReasoningEffort: effortPatch('utility'),
+        arbiterModel: { action: 'unchanged' },
+        arbiterReasoningEffort: effortPatch('arbiter'),
       });
       setSnapshot(updated);
     } catch (err) {
@@ -236,22 +275,30 @@ export default function ModelsView() {
               <Skeleton className="h-9" />
               <Skeleton className="h-9" />
               <Skeleton className="h-9" />
+              <Skeleton className="h-9" />
             </div>
           ) : defaults && usage ? (
-            (['default', 'bot', 'utility'] as const).map((role) => {
+            (['default', 'bot', 'utility', 'arbiter'] as const).map((role) => {
               const slot = usage.slots[role];
               const explicitValue =
                 role === 'default'
                   ? defaults.defaultModel || null
                   : role === 'bot'
                     ? defaults.botModel
-                    : defaults.utilityModel;
-              const showEffort =
-                (role === 'default' || role === 'bot') && slot.supportsReasoning !== false;
+                    : role === 'utility'
+                      ? defaults.utilityModel
+                      : defaults.arbiterModel;
+              const showEffort = slot.supportsReasoning !== false;
               const effortValue: EffortSelectValue =
                 role === 'default'
                   ? (defaults.defaultReasoningEffort ?? 'auto')
-                  : (defaults.botReasoningEffort ?? 'auto');
+                  : role === 'bot'
+                    ? (defaults.botReasoningEffort ?? 'auto')
+                    : role === 'utility'
+                      ? (defaults.utilityReasoningEffort ?? 'auto')
+                      : (defaults.arbiterReasoningEffort ?? 'auto');
+              const inheritLabel =
+                role === 'arbiter' && defaults.utilityModel?.trim() ? '同辅助' : '同主脑';
               const canProbe = Boolean(explicitValue) && slot.tone !== 'err';
               const probeKey = `slot:${role}`;
 
@@ -281,6 +328,7 @@ export default function ModelsView() {
                       tone={slot.tone}
                       tooltip={slot.tooltip}
                       allowInherit={role !== 'default'}
+                      inheritLabel={inheritLabel}
                       disabled={patchingSlot !== null}
                       providers={providers}
                       routes={routes}

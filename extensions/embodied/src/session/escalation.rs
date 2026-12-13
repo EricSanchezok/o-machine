@@ -263,7 +263,9 @@ impl EscalationGate {
                     frame_id: None,
                 })
             }
-            BodyEvent::HumanTakeover { .. } | BodyEvent::SafetyLockChanged { .. } => None,
+            BodyEvent::Dialogue { .. }
+            | BodyEvent::HumanTakeover { .. }
+            | BodyEvent::SafetyLockChanged { .. } => None,
         }
     }
 

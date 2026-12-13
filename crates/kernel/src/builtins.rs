@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
+    AgentExposure, CapabilityEffect, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
     KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB,
     KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
     KERNEL_CAPABILITY_STOP, KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, is_valid_group_name,
@@ -27,18 +27,20 @@ use proto::policy::{
 };
 use proto::skill::is_valid_skill_name;
 use proto::time::format_utc_rfc3339;
-use proto::{CapabilityOutput, ReasoningEffort, SourceId, Value};
+use proto::{BlobId, CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
-use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
+use crate::capability::{
+    Caller, Capability, CapabilityRegistry, InvokeContext, ReadBlobCapability,
+};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_empty_parts};
+use crate::runtime::{Envelope, PriorityInbox, prepend_attribution};
 use crate::skill::SkillRegistry;
 use crate::store::{
-    BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore, NewEvent,
-    pin_event_blobs,
+    BlobStore, BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore,
+    NewEvent, pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Assembles all 9 `"kernel"` built-in `(AgentExposure, Arc<dyn Capability>)` pairs.
@@ -51,6 +53,7 @@ pub(crate) fn build_kernel_builtins(
     skills: &Arc<SkillRegistry>,
     foreground_inbox: &Arc<PriorityInbox>,
     events: &Arc<dyn EventStore>,
+    capabilities: &Arc<CapabilityRegistry>,
     gateway: &Arc<Gateway>,
     max_inline_bytes: Arc<AtomicUsize>,
 ) -> Vec<(AgentExposure, Arc<dyn Capability>)> {
@@ -81,6 +84,7 @@ pub(crate) fn build_kernel_builtins(
         (
             AgentExposure::Bot,
             Arc::new(ReadSkillCapability::new(
+                Arc::downgrade(capabilities),
                 Arc::downgrade(skills),
                 Arc::clone(&max_inline_bytes),
             )),
@@ -125,27 +129,27 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SPAWN.to_owned(),
-                description: "Create a persistent specialist Bot and asynchronously enqueue optional initial task parts (returns immediately without waiting for completion). New Bots run in isolated contexts and cannot see your conversation history—include self-contained goals, facts, and needed blobs, and pass minimal `groups`/`skills` (plus optional `model`, `reasoning_effort`, and `labels`).".to_owned(),
+                description: "Create a reusable Bot for a distinct responsibility when no existing Bot fits. An optional first message starts work asynchronously.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
                     "properties": {
                         "name": { "type": "string", "description": "Short handle (e.g. 'code-reviewer')" },
-                        "role": { "type": "string", "description": "One-sentence responsibility summary" },
-                        "instructions": { "type": "string", "description": "Detailed domain or workflow system prompt for this Bot" },
+                        "role": { "type": "string", "description": "Briefly describe what this Bot handles over time." },
+                        "instructions": { "type": "string", "description": "Standing domain knowledge, principles and constraints. Put one-time requests in the first message." },
                         "groups": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional exact group names from `# Delegatable Bot Capability Groups` to mount (built-in tools are included automatically; omit to allow all Bot groups, or scope tightly to avoid tool clutter)"
+                            "description": "Exact capability group names to grant. Omit to allow all otherwise permitted groups."
                         },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional exact skill names from `# Delegatable Bot Skills` to mount (omit to allow all Skills)"
+                            "description": "Exact skill names to grant. Omit to allow all otherwise permitted skills."
                         },
                         "model": {
                             "type": "string",
-                            "description": "Optional model route alias from `# Available Bot Model Routes` or explicit `provider/model` ID (omit to inherit the default Bot model)"
+                            "description": "Model alias or provider/model ID. Omit to inherit the default Bot model."
                         },
                         "reasoning_effort": {
                             "type": "string",
@@ -157,13 +161,15 @@ impl SpawnCapability {
                             "additionalProperties": { "type": "string" },
                             "description": "Optional key-value tags for organizing and filtering Bots (up to 32 entries; lowercase ASCII keys; keys starting with 'kernel:' are reserved)"
                         },
-                        "parts": multimodal_parts_schema("Optional self-contained initial task parts delivered immediately")
+                        "text": message_text_schema("Optional first message text to send to the new Bot."),
+                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the first message (metadata is resolved automatically).")
                     },
                     "additionalProperties": false
                 }),
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::immediate(Vec::new(), vec!["bot:*".to_owned()]),
             },
             bots,
         }
@@ -200,7 +206,7 @@ impl Capability for SpawnCapability {
                 })?,
             ),
         };
-        let initial_parts = parse_optional_parts(&args)?;
+        let initial_parts = resolve_optional_message_parts(&args, ctx.blobs.as_ref()).await?;
         let labels = parse_optional_labels_map(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
@@ -270,31 +276,31 @@ impl PatchBotCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_PATCH_BOT.to_owned(),
-                description: "Partially update an existing Bot's name, role, instructions, model, reasoning_effort, labels, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
+                description: "Change a Bot's lasting configuration. Changes persist immediately and apply on its next run. Send one-time requests as messages.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
                     "properties": {
                         "bot_id": { "type": "string", "description": "Target persistent Bot ID" },
                         "name": { "type": "string", "description": "Replacement short handle" },
-                        "role": { "type": "string", "description": "Replacement one-sentence responsibility summary" },
+                        "role": { "type": "string", "description": "Replacement ongoing responsibility." },
                         "instructions": {
                             "type": ["string", "null"],
-                            "description": "Replacement domain system prompt, or null to clear"
+                            "description": "Replacement standing guidance, or null to clear it."
                         },
                         "groups": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement exact capability group names from `# Delegatable Bot Capability Groups` (built-in tools are included automatically), or null to clear the capability mount restriction"
+                            "description": "Replacement group names, or null to clear this restriction."
                         },
                         "skills": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement exact skill names from `# Delegatable Bot Skills`, or null to clear the skill mount restriction"
+                            "description": "Replacement skill names, or null to clear this restriction."
                         },
                         "model": {
                             "type": ["string", "null"],
-                            "description": "Replacement model route alias from `# Available Bot Model Routes` or explicit `provider/model` ID, or null to revert to the default Bot model"
+                            "description": "Replacement model alias or provider/model ID, or null to use the default."
                         },
                         "reasoning_effort": {
                             "type": ["string", "null"],
@@ -312,6 +318,10 @@ impl PatchBotCapability {
                 exposure: None,
                 locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::deferrable(
+                    vec!["bot:{bot_id}".to_owned()],
+                    vec!["bot:{bot_id}".to_owned()],
+                ),
             },
             bots,
         }
@@ -409,9 +419,8 @@ impl StopCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_STOP.to_owned(),
-                description:
-                    "Interrupt a Bot's currently active run while preserving its identity and conversation history (use `close` to permanently retire a Bot instead)"
-                        .to_owned(),
+                description: "Interrupt a Bot's active work. Keep its role and history available."
+                    .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
@@ -423,6 +432,7 @@ impl StopCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
             },
             bots,
         }
@@ -458,7 +468,7 @@ impl CloseCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_CLOSE.to_owned(),
                 description:
-                    "Irreversibly retire a finished Bot: stops any active run, removes it from the live roster, blocks future `talk` calls, and triggers cleanup of its background processes, wakeups, and browser tabs"
+                    "Permanently retire a Bot and stop its work. It will leave the roster, stop receiving messages and lose its background processes, wakeups and browser tabs."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -471,6 +481,7 @@ impl CloseCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
             },
             bots,
         }
@@ -504,23 +515,34 @@ impl SendCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SEND.to_owned(),
                 description:
-                    "Send a message to an external user channel (persisted durably even when no client session is currently online)"
+                    "Send a message to an external user channel (persisted durably even when no client session is currently online). Omit 'reply_to' for ordinary messages; pass 'reply_to' only when explicitly replying to a specific #<id> message from the same target channel."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
-                    "required": ["target", "parts"],
+                    "required": ["target"],
                     "properties": {
                         "target": {
                             "type": "string",
-                            "description": "Destination channel ID from `active_sources` (e.g. 'tg:chat1', 'cli:local')"
+                            "description": "Destination channel ID from `active_sources` or an incoming `[source: <id> ...]` header (e.g. 'tg:chat1', 'cli:local')"
                         },
-                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver")
+                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
+                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
+                        "reply_to": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Optional `#<id>` of a specific message from the same `target` channel to explicitly reply to; omit for ordinary standalone messages"
+                        }
                     },
                     "additionalProperties": false
                 }),
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                // Channels are append-only output streams; leaving Tier-1 writes empty avoids
+                // false-positive write-write rebases between independent concurrent replies on
+                // the same channel while still staging `send` in `B_u` and routing intervening
+                // commits through strict Tier-2 semantic validation (`D_val`).
+                effect: CapabilityEffect::deferrable(Vec::new(), Vec::new()),
             },
             events,
             gateway,
@@ -554,7 +576,17 @@ impl Capability for SendCapability {
         let target_str = required_str(&args, "target")?;
         let target = Self::resolve_target(&gateway, target_str)?;
 
-        let parts = parse_required_parts(&args)?;
+        let parts = resolve_message_parts(&args, ctx.blobs.as_ref()).await?;
+        let raw_reply_to = match args.get("reply_to") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                KernelError::InvalidArgument(
+                    "invalid 'reply_to': expected positive integer event ID (>= 1)".to_owned(),
+                )
+            })?),
+        };
+        let reply_to =
+            validate_channel_reply_to(self.events.as_ref(), &target.id, raw_reply_to).await?;
 
         let kind = EventKind::Assistant(AssistantTurn {
             parts,
@@ -565,25 +597,23 @@ impl Capability for SendCapability {
 
         let event = self
             .events
-            .append(NewEvent::channel(
-                target.id.clone(),
-                Some(target.clone()),
-                kind,
-                None,
-            ))
+            .append(
+                NewEvent::channel(target.id.clone(), Some(target.clone()), kind, None)
+                    .with_reply_to(reply_to),
+            )
             .await?
             .into_event();
         let online_sessions = gateway.push_channel_event(&event);
 
-        Ok(CapabilityOutput::text(
-            json!({
-                "status": "sent",
-                "event_id": event.id,
-                "target": target.id,
-                "online_sessions": online_sessions,
-            })
-            .to_string(),
-        ))
+        let mut receipt = serde_json::Map::new();
+        receipt.insert("status".to_owned(), json!("sent"));
+        receipt.insert("event_id".to_owned(), json!(event.id));
+        receipt.insert("target".to_owned(), json!(target.id));
+        if let Some(ref_id) = event.reply_to {
+            receipt.insert("reply_to".to_owned(), json!(ref_id));
+        }
+        receipt.insert("online_sessions".to_owned(), json!(online_sessions));
+        Ok(CapabilityOutput::text(Value::Object(receipt).to_string()))
     }
 }
 
@@ -599,14 +629,18 @@ impl TalkCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_TALK.to_owned(),
                 description:
-                    "Enqueue an asynchronous non-blocking message to a Bot ('<bot_id>') or, when called by a Bot, to 'foreground' (returns immediately without waiting for a reply)"
+                    "Send a message when the recipient needs to act or is waiting for a result. This can wake an idle recipient and returns without waiting for a reply."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
-                    "required": ["to", "parts"],
+                    "required": ["to"],
                     "properties": {
-                        "to": { "type": "string", "description": "Target '<bot_id>' (or 'foreground' when called by a Bot to report back to the coordinator)" },
-                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver"),
+                        "to": {
+                            "type": "string",
+                            "description": "Target Bot ID (`bot_...`), or 'foreground' when replying from a Bot to Foreground."
+                        },
+                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
+                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
                         "priority": {
                             "type": "string",
                             "enum": ["low", "normal", "high", "urgent"],
@@ -618,6 +652,7 @@ impl TalkCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{to}".to_owned()]),
             },
             bots,
             foreground_inbox,
@@ -633,7 +668,7 @@ impl Capability for TalkCapability {
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let to = required_str(&args, "to")?;
-        let parts = parse_required_parts(&args)?;
+        let parts = resolve_message_parts(&args, ctx.blobs.as_ref()).await?;
         let priority = match args.get("priority") {
             Some(Value::Null) | None => Priority::Normal,
             Some(v) => serde_json::from_value(v.clone())
@@ -685,7 +720,7 @@ impl QueryBotsCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_QUERY_BOTS.to_owned(),
                 description:
-                    "Inspect one Bot's summary and mounted groups/skills by `bot_id`, or search/paginate Bots by status, in_roster, labels, and keyword (do not poll in a loop waiting for a running Bot; Bots report back via `talk`)"
+                    "Look up a Bot's existing summary, access and skills by ID, or search for suitable Bots. This is read-only and does not wake anyone. Reports can be stale. Avoid polling."
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -716,6 +751,7 @@ impl QueryBotsCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::read_only(vec!["bot:{bot_id}".to_owned()]),
             },
             bots,
         }
@@ -860,19 +896,24 @@ impl Capability for QueryBotsCapability {
 }
 
 struct ReadSkillCapability {
+    capabilities: Weak<CapabilityRegistry>,
     spec: CapabilitySpec,
     skills: Weak<SkillRegistry>,
     max_inline_bytes: Arc<AtomicUsize>,
 }
 
 impl ReadSkillCapability {
-    fn new(skills: Weak<SkillRegistry>, max_inline_bytes: Arc<AtomicUsize>) -> Self {
+    fn new(
+        capabilities: Weak<CapabilityRegistry>,
+        skills: Weak<SkillRegistry>,
+        max_inline_bytes: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
+            capabilities,
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_READ_SKILL.to_owned(),
-                description: format!(
-                    "Read SKILL.md (default, including its file manifest) or a nested relative UTF-8 file from a mounted Skill. If output is truncated, call `{KERNEL_CAPABILITY_READ_BLOB}` with the returned `blob_id` and `offset` to read the rest."
-                ),
+                description: "Read a skill's SKILL.md and file list, or one of its UTF-8 files."
+                    .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name"],
@@ -885,6 +926,7 @@ impl ReadSkillCapability {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: CapabilityEffect::read_only(vec!["skill:{name}".to_owned()]),
             },
             skills,
             max_inline_bytes,
@@ -912,7 +954,7 @@ impl Capability for ReadSkillCapability {
         };
 
         let skills = upgrade_skills(&self.skills)?;
-        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
+        ensure_bot_skill_allowed(&ctx, &skills, clean_name, &self.capabilities)?;
 
         let max_inline = self.max_inline_bytes.load(Ordering::Acquire).max(256);
         let requested_path = path.map(str::trim).filter(|p| !p.is_empty());
@@ -944,7 +986,11 @@ impl Capability for ReadSkillCapability {
         }
         out.push_str("\n\n");
         out.push_str(&loaded.content);
-        if loaded.truncated {
+        if loaded.truncated
+            && ctx.bot_policy.as_ref().is_none_or(|policy| {
+                policy.allows_capability(KERNEL_CAPABILITY_READ_BLOB, KERNEL_GROUP_NAME, None)
+            })
+        {
             let _ = write!(
                 out,
                 "\n[truncated at {} of {} bytes; call {KERNEL_CAPABILITY_READ_BLOB}(id=\"{}\", offset={}) to inspect the remainder]",
@@ -1000,18 +1046,39 @@ fn ensure_bot_skill_allowed(
     ctx: &InvokeContext,
     skills: &SkillRegistry,
     skill_name: &str,
+    capabilities: &Weak<CapabilityRegistry>,
 ) -> Result<()> {
     let Some(policy) = ctx.bot_policy.as_deref() else {
         return Ok(());
     };
-    let source = skills.get(skill_name).and_then(|rec| rec.source);
-    if policy.allows_skill(skill_name, source.as_ref()) {
-        Ok(())
-    } else {
-        Err(KernelError::Unauthorized(format!(
+    let record = skills.get(skill_name);
+    if !policy.allows_skill(
+        skill_name,
+        record.as_ref().and_then(|skill| skill.source.as_ref()),
+    ) {
+        return Err(KernelError::Unauthorized(format!(
             "skill '{skill_name}' is not permitted by this bot's policy"
-        )))
+        )));
     }
+    if let Some(skill) = record.as_ref()
+        && !skill.requires.is_empty()
+    {
+        let missing = capabilities.upgrade().map_or_else(
+            || skill.requires.clone(),
+            |host| host.missing_requirements_for_bot(policy, &skill.requires),
+        );
+        if !missing.is_empty() {
+            let summary = missing
+                .iter()
+                .map(|req| format!("{}({})", req.interface, req.operations.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(KernelError::Unauthorized(format!(
+                "skill '{skill_name}' is unavailable to this bot: missing mounted interface capabilities ({summary})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn summarize_mounted_policy(policy: &BotPolicy) -> (Value, Value) {
@@ -1062,72 +1129,84 @@ fn summarize_mounted_policy(policy: &BotPolicy) -> (Value, Value) {
     (groups, skills)
 }
 
-fn multimodal_parts_schema(description: &str) -> Value {
+fn message_text_schema(description: &str) -> Value {
     json!({
-        "type": "array",
-        "minItems": 1,
-        "description": description,
-        "items": {
-            "oneOf": [
-                {
-                    "type": "object",
-                    "description": "Plain text or Markdown content (use for normal messages)",
-                    "required": ["type", "text"],
-                    "properties": {
-                        "type": { "const": "text" },
-                        "text": { "type": "string", "description": "UTF-8 message text" }
-                    },
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "description": "Reference to an existing stored file or media blob",
-                    "required": ["type", "id", "mime"],
-                    "properties": {
-                        "type": { "const": "blob" },
-                        "id": { "type": "string", "description": "Existing blob ID" },
-                        "mime": { "type": "string", "description": "MIME type (e.g. 'image/png', 'application/pdf')" },
-                        "name": { "type": "string", "description": "Optional display filename" }
-                    },
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "description": "Structured JSON payload for specialized channel/extension data (prefer 'text' for normal messages)",
-                    "required": ["type", "kind", "payload"],
-                    "properties": {
-                        "type": { "const": "data" },
-                        "kind": { "type": "string", "description": "Semantic data type tag" },
-                        "payload": { "description": "Arbitrary JSON payload" }
-                    },
-                    "additionalProperties": false
-                }
-            ]
-        }
+        "type": "string",
+        "description": description
     })
 }
 
-fn parse_required_parts(args: &Value) -> Result<Vec<Part>> {
-    let parts_val = args
-        .get("parts")
-        .cloned()
-        .ok_or_else(|| KernelError::InvalidArgument("missing field 'parts'".to_owned()))?;
-    let parts: Vec<Part> = serde_json::from_value(parts_val)
-        .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
-    validate_non_empty_parts(&parts)?;
+fn message_blobs_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "description": description
+    })
+}
+
+async fn resolve_message_parts(args: &Value, blobs: &dyn BlobStore) -> Result<Vec<Part>> {
+    let mut parts = Vec::new();
+    if let Some(raw_text) = args.get("text") {
+        match raw_text {
+            Value::String(s) if !s.trim().is_empty() => parts.push(Part::text(s.clone())),
+            Value::Null | Value::String(_) => {}
+            _ => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'text': expected string".to_owned(),
+                ));
+            }
+        }
+    }
+    if let Some(raw_blobs) = args.get("blobs") {
+        match raw_blobs {
+            Value::Null => {}
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let raw_id = item.as_str().ok_or_else(|| {
+                        KernelError::InvalidArgument(format!(
+                            "invalid 'blobs[{idx}]': expected non-empty blob ID string"
+                        ))
+                    })?;
+                    let id = BlobId::new(raw_id.trim())?;
+                    let meta = blobs.head(&id).await?;
+                    parts.push(Part::blob(meta.id, meta.mime, meta.name));
+                }
+            }
+            _ => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'blobs': expected array of blob ID strings".to_owned(),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "message must include non-empty 'text' or at least one blob ID in 'blobs'".to_owned(),
+        ));
+    }
     Ok(parts)
 }
 
-fn parse_optional_parts(args: &Value) -> Result<Option<Vec<Part>>> {
-    match args.get("parts") {
-        Some(Value::Null) | None => Ok(None),
-        Some(v) => {
-            let parts: Vec<Part> = serde_json::from_value(v.clone())
-                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
-            validate_non_empty_parts(&parts)?;
-            Ok(Some(parts))
-        }
+async fn resolve_optional_message_parts(
+    args: &Value,
+    blobs: &dyn BlobStore,
+) -> Result<Option<Vec<Part>>> {
+    let has_text = !matches!(args.get("text"), None | Some(Value::Null));
+    let has_blobs = !matches!(args.get("blobs"), None | Some(Value::Null));
+    if !has_text && !has_blobs {
+        return Ok(None);
     }
+    resolve_message_parts(args, blobs)
+        .await
+        .map(Some)
+        .map_err(|err| match err {
+            KernelError::InvalidArgument(msg) if msg.starts_with("message must include") => {
+                KernelError::InvalidArgument(format!(
+                    "{msg}; omit both 'text' and 'blobs' to spawn without an initial message"
+                ))
+            }
+            other => other,
+        })
 }
 
 enum MountFieldPatch {

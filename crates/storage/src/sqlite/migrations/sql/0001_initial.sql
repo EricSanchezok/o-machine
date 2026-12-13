@@ -13,6 +13,7 @@ CREATE TABLE events (
     kind_json       TEXT    NOT NULL,
     interrupted     INTEGER NOT NULL DEFAULT 0,
     idempotency_key TEXT,
+    reply_to        INTEGER,
     created_at      INTEGER NOT NULL
 ) STRICT;
 
@@ -23,6 +24,15 @@ CREATE UNIQUE INDEX idx_events_stream_idem
     ON events (stream_kind, stream_key, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
+CREATE TABLE foreground_commits (
+    version        INTEGER PRIMARY KEY,
+    turn_id        INTEGER,
+    first_event_id INTEGER NOT NULL,
+    last_event_id  INTEGER NOT NULL,
+    footprint_json TEXT    NOT NULL,
+    committed_at   INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE bots (
     id                      TEXT    PRIMARY KEY,
     owner                   TEXT,
@@ -30,6 +40,9 @@ CREATE TABLE bots (
     role                    TEXT    NOT NULL,
     instructions            TEXT,
     policy_json             TEXT    NOT NULL DEFAULT '{}',
+    model                   TEXT,
+    reasoning_effort        TEXT,
+    labels_json             TEXT    NOT NULL DEFAULT '{}',
     in_roster               INTEGER NOT NULL DEFAULT 1,
     status                  TEXT    NOT NULL,
     status_note             TEXT,
@@ -47,6 +60,16 @@ CREATE TABLE bots (
     created_at              INTEGER NOT NULL,
     updated_at              INTEGER NOT NULL
 ) STRICT;
+
+CREATE TABLE bot_labels (
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    key    TEXT NOT NULL,
+    value  TEXT NOT NULL,
+    PRIMARY KEY (bot_id, key)
+) STRICT;
+
+CREATE INDEX idx_bot_labels_kv
+    ON bot_labels (key, value, bot_id);
 
 CREATE INDEX idx_bots_updated_id
     ON bots (updated_at DESC, id DESC);

@@ -116,8 +116,17 @@ export function PetBubble({
   onDismissOne,
   onExitComplete,
 }: PetBubbleProps) {
-  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
-  const activeCapability = useHomieStore((s) => s.chat.stream.activeCapability);
+  const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
+  const presenceKind = useHomieStore((s) => s.chat.activity.kind);
+  const streaming = activeCount > 0;
+  const presenceLabel =
+    activeCount > 1
+      ? `处理 ${activeCount} 项中`
+      : presenceKind === 'working'
+        ? '查阅中'
+        : presenceKind === 'replying'
+          ? '回复中'
+          : '思考中';
 
   const [hovered, setHovered] = useState(false);
   const [fanned, setFanned] = useState(false);
@@ -211,13 +220,7 @@ export function PetBubble({
                       style={{ animationDelay: '320ms' }}
                     />
                   </span>
-                  <span className="max-w-[180px] truncate font-medium">
-                    {activeCapability === 'send'
-                      ? '回复中'
-                      : activeCapability
-                        ? activeCapability
-                        : '思考中'}
-                  </span>
+                  <span className="max-w-[180px] truncate font-medium">{presenceLabel}</span>
                   <motion.button
                     type="button"
                     title="停止"
@@ -256,6 +259,11 @@ export function PetBubble({
                             onOpenPanel={onOpenPanel}
                             onDismiss={() => onDismissOne(card.id)}
                           />
+                          {card.replyPreview ? (
+                            <p className="mb-1 truncate border-l-2 border-accent/45 pl-2 text-2xs text-muted">
+                              {card.replyPreview}
+                            </p>
+                          ) : null}
                           <PetMarkdown text={card.text} streaming={false} />
                           {card.truncated ? (
                             <button
@@ -335,6 +343,11 @@ export function PetBubble({
                         isOverflowing && 'pet-bubble-scroll',
                       )}
                     >
+                      {frontCard.replyPreview ? (
+                        <p className="mb-1 truncate border-l-2 border-accent/45 pl-2 text-2xs text-muted">
+                          {frontCard.replyPreview}
+                        </p>
+                      ) : null}
                       <PetMarkdown text={frontCard.text} streaming={false} />
                       {frontCard.truncated ? (
                         <button

@@ -78,52 +78,22 @@ fn align_context_items_strips_sliced_prefixes_and_pairs_tool_batches() {
 
 #[test]
 fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> TestResult {
+    let mk = |id, stream, kind| Event {
+        id,
+        stream,
+        source: None,
+        kind,
+        interrupted: false,
+        idempotency_key: None,
+        reply_to: None,
+        created_at: 0,
+    };
     let fg_events = vec![
-        Event {
-            id: 1,
-            stream: EventStream::Foreground,
-            source: None,
-            kind: user_item("u1"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 2,
-            stream: EventStream::Foreground,
-            source: None,
-            kind: assistant_text("a1"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 3,
-            stream: EventStream::Foreground,
-            source: None,
-            kind: user_item("u2"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 4,
-            stream: EventStream::Foreground,
-            source: None,
-            kind: assistant_text("a2"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 5,
-            stream: EventStream::Foreground,
-            source: None,
-            kind: user_item("u3"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
+        mk(1, EventStream::Foreground, user_item("u1")),
+        mk(2, EventStream::Foreground, assistant_text("a1")),
+        mk(3, EventStream::Foreground, user_item("u2")),
+        mk(4, EventStream::Foreground, assistant_text("a2")),
+        mk(5, EventStream::Foreground, user_item("u3")),
     ];
     // Keeping 2 recent User groups retains [u2, a2, u3] and cuts at id=2 (slice [0..2]).
     assert_eq!(select_foreground_cut(&fg_events, 2), Some((2, 2)));
@@ -131,52 +101,17 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
 
     // Single-User Bot run with 3 atomic (Assistant(calls), CapabilityResult) step units:
     let bid = BotId::new("bot_1")?;
+    let bot_stream = EventStream::Bot(bid);
     let bot_events = vec![
-        Event {
-            id: 10,
-            stream: EventStream::Bot(bid.clone()),
-            source: None,
-            kind: user_item("[from: foreground]\nbuild index"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 11,
-            stream: EventStream::Bot(bid.clone()),
-            source: None,
-            kind: assistant_calls(&["s1"]),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 12,
-            stream: EventStream::Bot(bid.clone()),
-            source: None,
-            kind: cap_result("s1", "ok1"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 13,
-            stream: EventStream::Bot(bid.clone()),
-            source: None,
-            kind: assistant_calls(&["s2"]),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
-        Event {
-            id: 14,
-            stream: EventStream::Bot(bid),
-            source: None,
-            kind: cap_result("s2", "ok2"),
-            interrupted: false,
-            idempotency_key: None,
-            created_at: 0,
-        },
+        mk(
+            10,
+            bot_stream.clone(),
+            user_item("[from: foreground]\nbuild index"),
+        ),
+        mk(11, bot_stream.clone(), assistant_calls(&["s1"])),
+        mk(12, bot_stream.clone(), cap_result("s1", "ok1")),
+        mk(13, bot_stream.clone(), assistant_calls(&["s2"])),
+        mk(14, bot_stream, cap_result("s2", "ok2")),
     ];
     // Units: [0..1] (User), [1..3] (Step 1), [3..5] (Step 2). Keeping 1 unit cuts at id=12 (idx 3),
     // never splitting id=11 from id=12!

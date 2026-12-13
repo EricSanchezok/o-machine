@@ -76,6 +76,9 @@ WORKDIR /workspace
 VOLUME ["/workspace"]
 STOPSIGNAL SIGTERM
 
+# Build-time ABI & non-root smoke check across amd64/arm64 (inherited by `runtime`).
+RUN /usr/local/bin/oms-ext-workspace --version
+
 ENTRYPOINT ["/usr/local/bin/oms-ext-workspace"]
 CMD ["serve"]
 

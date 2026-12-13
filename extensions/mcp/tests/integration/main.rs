@@ -513,6 +513,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     let put_res = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert!(put_res.created);
@@ -852,6 +853,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     let added = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert_eq!(added.server.state, McpServerState::NeedsAuth);
@@ -1298,6 +1300,7 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Strict,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
 
     let put_res = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
@@ -1539,6 +1542,7 @@ async fn mcp_tool_is_error_preserves_multimodal_parts_and_maps_invalid_params() 
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Off,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     let put = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert_eq!(put.server.state, McpServerState::Ready);
@@ -1864,6 +1868,7 @@ async fn client_control_plane_status_patch_export_signals_logs_and_skill_delete_
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     let mut secrets = McpSecretUpdate::default();
     secrets.secret_headers = Some(BTreeMap::from([

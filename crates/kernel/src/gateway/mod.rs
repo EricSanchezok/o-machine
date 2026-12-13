@@ -13,7 +13,7 @@ mod identity;
 mod pairing;
 mod signal;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -136,12 +136,11 @@ pub struct Gateway {
     inference_limiter: ExtensionInferenceLimiter,
     signal_causal: SignalCausalTracker,
     signal_emit_limiter: SignalEmitLimiter,
-    active_foreground_abort: Arc<Mutex<Option<ActiveForegroundTurn>>>,
+    active_foreground_turns: Arc<Mutex<BTreeMap<u64, ActiveForegroundTurn>>>,
     session_stream_capacity: usize,
     max_sync_batch: usize,
     live_config: Arc<LiveConfig>,
     next_session_id: AtomicU64,
-    next_foreground_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -199,12 +198,11 @@ impl Gateway {
             inference_limiter: ExtensionInferenceLimiter::default(),
             signal_causal: SignalCausalTracker::default(),
             signal_emit_limiter: SignalEmitLimiter::default(),
-            active_foreground_abort: Arc::new(Mutex::new(None)),
+            active_foreground_turns: Arc::new(Mutex::new(BTreeMap::new())),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
             live_config: init.live_config,
             next_session_id: AtomicU64::new(1),
-            next_foreground_seq: AtomicU64::new(1),
         }
     }
 
@@ -239,23 +237,30 @@ impl Gateway {
         patch: RuntimeConfigPatch,
     ) -> Result<RuntimeConfigView> {
         let _guard = self.config_op_lock.lock().await;
+        let before = self.live_config.snapshot();
         let preview = self.live_config.validate_patch(&patch)?;
-        if patch.default_model.is_some() || !patch.default_reasoning_effort.is_unchanged() {
-            crate::oracle::validate_model_and_effort(
-                self.oracle.as_ref(),
-                &preview.default_model,
-                preview.default_reasoning_effort,
-            )?;
-        }
-        if !patch.bot_model.is_unchanged() || !patch.bot_reasoning_effort.is_unchanged() {
-            crate::oracle::validate_model_and_effort(
-                self.oracle.as_ref(),
-                preview.resolved_bot_model(),
-                preview.bot_reasoning_effort,
-            )?;
-        }
-        if let proto::identity::FieldPatch::Set(ref u) = patch.utility_model {
-            crate::oracle::validate_model_and_effort(self.oracle.as_ref(), u, None)?;
+        for &slot in proto::ModelSlot::ALL {
+            let prev = before.resolve_slot(slot);
+            let next = preview.resolve_slot(slot);
+            let explicitly_patched = match slot {
+                proto::ModelSlot::Default => {
+                    patch.default_model.is_some() || !patch.default_reasoning_effort.is_unchanged()
+                }
+                proto::ModelSlot::Bot => {
+                    !patch.bot_model.is_unchanged() || !patch.bot_reasoning_effort.is_unchanged()
+                }
+                proto::ModelSlot::Utility => {
+                    !patch.utility_model.is_unchanged()
+                        || !patch.utility_reasoning_effort.is_unchanged()
+                }
+                proto::ModelSlot::Arbiter => {
+                    !patch.arbiter_model.is_unchanged()
+                        || !patch.arbiter_reasoning_effort.is_unchanged()
+                }
+            };
+            if explicitly_patched || prev != next {
+                crate::oracle::validate_model_and_effort(self.oracle.as_ref(), next.0, next.1)?;
+            }
         }
         let roster_changed = patch.bot_roster_size.is_some();
         let slots_changed = patch.static_slots.is_some();
@@ -747,6 +752,7 @@ impl Gateway {
             Some(cfg.default_model.as_str()),
             cfg.bot_model.as_deref(),
             cfg.utility_model.as_deref(),
+            cfg.arbiter_model.as_deref(),
         ]
         .into_iter()
         .flatten()

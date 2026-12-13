@@ -113,9 +113,17 @@ async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let reply_to = match payload.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            KernelError::InvalidArgument(
+                "invalid 'reply_to': expected positive integer event ID (>= 1)".to_owned(),
+            )
+        })?),
+    };
 
     let outcome = gw
-        .submit_trigger(priority, source, parts, idempotency_key)
+        .submit_trigger(priority, source, parts, reply_to, idempotency_key)
         .await?;
     let (created, event) = match outcome {
         AppendOutcome::Created(ev) => (true, ev),
@@ -130,10 +138,22 @@ async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
 
 async fn handle_cancel(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let source_id = resolve_authoritative_source_id(policy, payload)?;
+    let turn_id = optional_u64(payload, "turn_id")?;
+    if turn_id == Some(0) {
+        return Err(KernelError::InvalidArgument(
+            "'turn_id' must be >= 1".to_owned(),
+        ));
+    }
     let abort_foreground_only_if_owned = policy.extension.is_some();
-    gw.cancel_source_and_abort_foreground(&source_id, abort_foreground_only_if_owned)
+    gw.cancel_source_and_abort_foreground(&source_id, turn_id, abort_foreground_only_if_owned)
         .await;
-    Ok(json!({ "source_id": source_id, "cancelled": true }))
+    let mut receipt = json!({ "source_id": source_id, "cancelled": true });
+    if let Some(tid) = turn_id
+        && let Some(obj) = receipt.as_object_mut()
+    {
+        obj.insert("turn_id".to_owned(), json!(tid));
+    }
+    Ok(receipt)
 }
 
 fn foreground_inspect_deps(gw: &Gateway) -> ForegroundInspectDeps<'_> {

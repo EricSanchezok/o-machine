@@ -15,16 +15,19 @@ const QA_DEMO_BUBBLES: PetBubbleData[] = [
     id: 'qa-bubble-1',
     text: '现在真能跑了 ✅\n\n| 项 | 值 |\n|---|---|\n| 芯片/系统 | Apple Silicon arm64 / macOS |\n| 工作区节点 | `ws-homie-om1-6ga…` (Seatbelt) |\n| 工具链 | `rust 1.98` · `node 22` · `python 3.13` |',
     truncated: false,
+    replyPreview: null,
   },
   {
     id: 'qa-bubble-2',
     text: '**mac-scout 只读体检完成**\n\n磁盘剩余 184 GB，Homebrew / Docker / Git 均正常，全程只读零改动。',
     truncated: false,
+    replyPreview: '帮我查一下本机环境和磁盘',
   },
   {
     id: 'qa-bubble-3',
     text: '**21:00 定时提醒**\n\n该写今天的三行总结啦，要不要顺手存入长期记忆库？',
     truncated: false,
+    replyPreview: null,
   },
 ];
 

@@ -12,17 +12,33 @@ import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { fileBasename } from '@/design/format';
-import { ArrowUpIcon, CloseIcon, FileIcon, PlusIcon, StopIcon, UrgentIcon } from '@/design/icons';
+import {
+  ArrowUpIcon,
+  CloseIcon,
+  FileIcon,
+  PlusIcon,
+  ReplyIcon,
+  StopIcon,
+  UrgentIcon,
+} from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { useTypingSignal } from '@/design/useTypingSignal';
+import type { ChatReplyTarget } from '@/features/chat/MessageStream';
 
-export function ChatComposer() {
+export interface ChatComposerProps {
+  replyTarget: ChatReplyTarget | null;
+  onClearReplyTarget: () => void;
+}
+
+export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerProps) {
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
-  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
+  const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
   const connection = useHomieStore((s) => s.machine.connection);
+
+  const streaming = activeCount > 0;
 
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -38,6 +54,13 @@ export function ChatComposer() {
     [interactAvatar],
   );
   const setTypingSignal = useTypingSignal(handleTypingChange);
+
+  // Focus input smoothly whenever the user picks a message to reply to.
+  useEffect(() => {
+    if (replyTarget) {
+      textareaRef.current?.focus();
+    }
+  }, [replyTarget]);
 
   // Subscribe to native Tauri file drag-and-drop events via bridge.
   useEffect(() => {
@@ -92,10 +115,12 @@ export function ChatComposer() {
         text: draft,
         attachmentPaths: attachments,
         urgent: streaming && urgent,
+        replyTo: replyTarget?.eventId ?? null,
       });
       setDraft('');
       setAttachments([]);
       setUrgent(false);
+      onClearReplyTarget();
       requestAnimationFrame(() => {
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
       });
@@ -116,6 +141,12 @@ export function ChatComposer() {
   }
 
   function handleKeyDown(ev: KeyboardEvent<HTMLTextAreaElement>) {
+    if (ev.key === 'Escape' && replyTarget) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClearReplyTarget();
+      return;
+    }
     if (ev.key === 'Enter' && !ev.shiftKey && !ev.nativeEvent.isComposing) {
       ev.preventDefault();
       void submitDraft();
@@ -125,10 +156,35 @@ export function ChatComposer() {
   const hasContent = draft.trim().length > 0 || attachments.length > 0;
   const showStop = streaming && !hasContent;
   const disabled = connection === 'unpaired';
+  const stopLabel = activeCount > 1 ? '停止全部' : '停止';
 
   return (
     <div className="shrink-0 px-5 pt-1 pb-5">
       <AnimatePresence initial={false}>
+        {replyTarget ? (
+          <motion.div
+            key="chat-reply-bar"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={SPRING_FLUID}
+            className="mb-2 flex items-center justify-between gap-2 rounded-md bg-wash px-3 py-1.5 text-xs"
+          >
+            <span className="flex min-w-0 items-center gap-1.5 text-secondary">
+              <ReplyIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
+              <span className="truncate">{replyTarget.preview}</span>
+            </span>
+            <button
+              type="button"
+              aria-label="取消引用"
+              onClick={onClearReplyTarget}
+              className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
+            >
+              <CloseIcon className="h-3 w-3" />
+            </button>
+          </motion.div>
+        ) : null}
+
         {attachments.length > 0 ? (
           <motion.div
             key="chat-attachments"
@@ -189,7 +245,7 @@ export function ChatComposer() {
           }}
           onBlur={() => setTypingSignal(false)}
           onKeyDown={handleKeyDown}
-          placeholder={dragHover ? '松开添加附件…' : streaming ? '随时插话…' : '说点什么…'}
+          placeholder={dragHover ? '松开添加附件…' : streaming ? '随时发下一条…' : '说点什么…'}
           aria-label="消息输入"
           className="homie-scroll max-h-32 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-snug text-primary placeholder:text-muted outline-none disabled:opacity-45"
         />
@@ -211,7 +267,8 @@ export function ChatComposer() {
           disabled={disabled || (!showStop && (!hasContent || sending))}
           whileTap={{ scale: 0.9 }}
           transition={SPRING_SNAPPY}
-          aria-label={showStop ? '停止' : '发送'}
+          title={showStop ? stopLabel : '发送'}
+          aria-label={showStop ? stopLabel : '发送'}
           className={cn(
             'flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
             showStop

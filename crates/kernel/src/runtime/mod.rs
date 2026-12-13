@@ -22,7 +22,10 @@ pub use media_prune::{
     advance_cold_media_watermark, prune_event_media, prune_historical_media_for_overflow,
 };
 pub use proto::identity::FieldPatch;
-pub use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView, StaticSlot};
+pub use proto::runtime::{
+    ForegroundConcurrencyConfig, ForegroundConcurrencyPatch, RuntimeConfigPatch, RuntimeConfigView,
+    StaticSlot,
+};
 
 pub(crate) use align::{
     archive_transcript_budget, archived_summary_event, compute_usage_pct, estimate_context_tokens,
@@ -31,11 +34,13 @@ pub(crate) use align::{
 };
 pub(crate) use config::{LiveConfig, LiveConfigSnapshot};
 pub(crate) use prompt::{
-    append_static_slots, has_rendered_static_slots, render_capability_group_instructions,
-    render_delegatable_capability_groups, render_model_routes_section, render_skills_section,
+    append_static_slots, has_rendered_static_slots, render_blob_rule,
+    render_capability_group_instructions, render_delegatable_capability_groups,
+    render_model_routes_section, render_skills_section,
 };
 pub(crate) use surface::TurnSurface;
 pub(crate) use turn::{
-    TurnDeps, TurnHost, TurnOutcome, format_recorded_source_header, format_source_header,
-    prepend_attribution, run_turn, validate_non_empty_parts,
+    BarrierDecision, TurnDeps, TurnHost, TurnOutcome, format_channel_source_header,
+    format_recorded_source_header, format_source_header, prepend_attribution, run_turn,
+    validate_non_empty_parts,
 };

@@ -28,6 +28,8 @@ pub use sdk::cli::CLI_ENV_SPECS;
 #[cfg(feature = "host")]
 pub use sdk::daemon::{DAEMON_ENV_SPECS, ExtensionRuntimeEnv};
 
+use proto::{InferenceTarget, ModelSlot, ReasoningEffort};
+
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{EmbedderMode, MemoryError, MemoryMode, RerankerMode, Result};
 
@@ -46,8 +48,12 @@ pub const OMACHINE_MEMORY_SOURCE_ID: &str = "OMACHINE_MEMORY_SOURCE_ID";
 pub const OMACHINE_MEMORY_DATA_DIR: &str = "OMACHINE_MEMORY_DATA_DIR";
 /// Fallback ingestion mode (`auto`, `sleep_only`, `explicit_only`).
 pub const OMACHINE_MEMORY_MODE: &str = "OMACHINE_MEMORY_MODE";
-/// Fallback optional Oracle model override for background extraction/consolidation.
+/// Fallback kernel model slot (`utility|default|bot|arbiter|custom`; default `utility`).
+pub const OMACHINE_MEMORY_MODEL_SLOT: &str = "OMACHINE_MEMORY_MODEL_SLOT";
+/// Fallback explicit Oracle model override for background extraction/consolidation (`custom` mode).
 pub const OMACHINE_MEMORY_MODEL: &str = "OMACHINE_MEMORY_MODEL";
+/// Fallback optional reasoning effort for explicit `OMACHINE_MEMORY_MODEL` (`off|low|medium|high|max`).
+pub const OMACHINE_MEMORY_REASONING_EFFORT: &str = "OMACHINE_MEMORY_REASONING_EFFORT";
 /// Fallback embedding provider mode (`local_onnx`, `disabled`).
 pub const OMACHINE_MEMORY_EMBEDDER: &str = "OMACHINE_MEMORY_EMBEDDER";
 /// Fallback cross-encoder reranker mode (`local_onnx`, `disabled`).
@@ -119,11 +125,25 @@ pub const MEMORY_ENV_SPECS: &[EnvVarSpec] = &[
         description: "Fallback ingestion mode when host declarative config is unavailable",
     },
     EnvVarSpec {
+        name: OMACHINE_MEMORY_MODEL_SLOT,
+        scope: "memory.fallback",
+        default_hint: "utility",
+        sensitive: false,
+        description: "Fallback kernel model slot (utility|default|bot|arbiter|custom) when host config is unavailable",
+    },
+    EnvVarSpec {
         name: OMACHINE_MEMORY_MODEL,
         scope: "memory.fallback",
-        default_hint: "<kernel utility_model>",
+        default_hint: "<unset; required when model_slot=custom>",
         sensitive: false,
-        description: "Fallback Oracle model override when host declarative config is unavailable",
+        description: "Fallback explicit Oracle model override when host config is unavailable",
+    },
+    EnvVarSpec {
+        name: OMACHINE_MEMORY_REASONING_EFFORT,
+        scope: "memory.fallback",
+        default_hint: "<provider default>",
+        sensitive: false,
+        description: "Fallback reasoning effort for explicit OMACHINE_MEMORY_MODEL (forbidden with slot mode)",
     },
     EnvVarSpec {
         name: OMACHINE_MEMORY_EMBEDDER,
@@ -291,9 +311,36 @@ where
     if let Some(raw) = non_empty(&mut lookup, OMACHINE_MEMORY_MODE) {
         cfg.mode = MemoryMode::parse(&raw)?;
     }
-    if let Some(raw) = non_empty(&mut lookup, OMACHINE_MEMORY_MODEL) {
-        cfg.model = Some(raw);
-    }
+    let raw_slot = non_empty(&mut lookup, OMACHINE_MEMORY_MODEL_SLOT);
+    let raw_model = non_empty(&mut lookup, OMACHINE_MEMORY_MODEL);
+    let raw_effort = non_empty(&mut lookup, OMACHINE_MEMORY_REASONING_EFFORT);
+    let parsed_effort = match raw_effort {
+        Some(ref raw) if !raw.eq_ignore_ascii_case("provider_default") => Some(
+            raw.parse::<ReasoningEffort>()
+                .map_err(MemoryError::InvalidArgument)?,
+        ),
+        _ => None,
+    };
+    cfg.inference_target = match raw_slot.as_deref() {
+        None if raw_model.is_none() && parsed_effort.is_none() => {
+            InferenceTarget::Slot(ModelSlot::Utility)
+        }
+        Some(s) if s.eq_ignore_ascii_case("custom") => {
+            InferenceTarget::from_wire_fields(None, raw_model, parsed_effort)
+                .map_err(MemoryError::InvalidArgument)?
+        }
+        Some(s) => {
+            let slot = s.parse::<ModelSlot>().map_err(|_| {
+                MemoryError::InvalidArgument(format!(
+                    "invalid {OMACHINE_MEMORY_MODEL_SLOT} '{s}' (expected one of: default, bot, utility, arbiter, custom)"
+                ))
+            })?;
+            InferenceTarget::from_wire_fields(Some(slot), raw_model, parsed_effort)
+                .map_err(MemoryError::InvalidArgument)?
+        }
+        None => InferenceTarget::from_wire_fields(None, raw_model, parsed_effort)
+            .map_err(MemoryError::InvalidArgument)?,
+    };
     if let Some(raw) = non_empty(&mut lookup, OMACHINE_MEMORY_EMBEDDER) {
         cfg.embedder = EmbedderMode::parse(&raw)?;
     }

@@ -18,8 +18,7 @@ use host::fs::write_secret_0600_atomic;
 use host::theme::{
     ColorMode, error_badge, is_interactive_tty, muted, render_header, running_badge, warning_badge,
 };
-use proto::event::{Part, Priority, StreamFrame};
-use proto::wire::DataServerFrame;
+use proto::event::{Part, Priority};
 use rand::RngExt as _;
 use rustyline::{DefaultEditor, ExternalPrinter};
 use sdk::{DataEvent, ResilientDataConnection};
@@ -28,7 +27,9 @@ use tokio::sync::mpsc;
 
 use crate::cli::attach::upload_attachment;
 use crate::cli::chat::commands::{SlashCommand, parse_slash_command, slash_help_text};
-use crate::cli::chat::stream::{StreamOutput, StreamRenderer, write_stream_outputs};
+use crate::cli::chat::stream::{
+    StreamOutput, StreamRenderer, TrajectoryTracker, write_stream_outputs,
+};
 use crate::cli::ui::{
     format_bytes, render_bots_table_string, render_status_string, render_usage_summary_string,
 };
@@ -130,6 +131,7 @@ struct ChatSession {
     conn: ResilientDataConnection,
     initial_history: u32,
     renderer: StreamRenderer,
+    tracker: TrajectoryTracker,
     phase: TurnPhase,
     prompt_started: bool,
     idle_token_buf: String,
@@ -197,17 +199,13 @@ impl ChatSession {
                 true
             }
             Some(DataEvent::Frame(frame)) => {
-                let ended = matches!(
-                    frame,
-                    DataServerFrame::Stream {
-                        frame: StreamFrame::End { .. },
-                        ..
-                    }
-                );
+                self.tracker.observe(&frame);
+                let ended = self.phase.is_streaming() && self.tracker.is_settled();
                 let outputs = self.renderer.handle_frame(frame);
                 if self.phase.is_streaming() {
                     write_stream_outputs(&mut stdout().lock(), &outputs);
                     if ended {
+                        self.tracker.reset_submission();
                         self.phase = TurnPhase::Idle;
                         self.io.request_next_prompt().await;
                     }
@@ -225,6 +223,7 @@ impl ChatSession {
                 if self.phase.is_streaming() {
                     write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
                     println!("{}", warning_badge(&msg, self.mode));
+                    self.tracker.reset_submission();
                     self.phase = TurnPhase::Idle;
                     self.io.request_next_prompt().await;
                 } else {
@@ -235,6 +234,7 @@ impl ChatSession {
             Some(DataEvent::Closed) | None => {
                 if self.phase.is_streaming() {
                     write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
+                    self.tracker.reset_submission();
                     self.phase = TurnPhase::Idle;
                 }
                 false
@@ -251,7 +251,7 @@ impl ChatSession {
         if let Some(cmd) = parse_slash_command(trimmed) {
             return self.handle_slash_command(cmd).await;
         }
-        self.send_parts(vec![Part::text(trimmed)], Priority::High)
+        self.send_parts(vec![Part::text(trimmed)], Priority::High, None)
             .await;
         true
     }
@@ -260,12 +260,7 @@ impl ChatSession {
         match cmd {
             SlashCommand::Exit => return false,
             SlashCommand::Help => println!("{}", slash_help_text()),
-            SlashCommand::Cancel => {
-                println!("{}", muted("Cancelling active turn...", self.mode));
-                if let Err(err) = self.conn.cancel().await {
-                    println!("{}", error_badge(&err.to_string(), self.mode));
-                }
-            }
+            SlashCommand::Cancel(turn_id) => self.handle_cancel_slash(turn_id).await,
             SlashCommand::Think(explicit) => {
                 let next = explicit.unwrap_or(!self.renderer.show_thinking());
                 write_stream_outputs(&mut stdout().lock(), &self.renderer.set_show_thinking(next));
@@ -279,10 +274,21 @@ impl ChatSession {
                 if msg.is_empty() {
                     println!("{}", warning_badge("Usage: /urgent <message>", self.mode));
                 } else {
-                    self.send_parts(vec![Part::text(msg)], Priority::Urgent)
+                    self.send_parts(vec![Part::text(msg)], Priority::Urgent, None)
                         .await;
                     return true;
                 }
+            }
+            SlashCommand::Reply { event_id, message } => {
+                if let (Some(reply_id), false) = (event_id, message.is_empty()) {
+                    self.send_parts(vec![Part::text(message)], Priority::High, Some(reply_id))
+                        .await;
+                    return true;
+                }
+                println!(
+                    "{}",
+                    warning_badge("Usage: /reply <event_id> <message>", self.mode)
+                );
             }
             SlashCommand::Attach { path, caption } => {
                 if self.handle_attach_slash(&path, caption).await {
@@ -332,6 +338,26 @@ impl ChatSession {
         true
     }
 
+    async fn handle_cancel_slash(&self, turn_id: Option<u64>) {
+        match turn_id {
+            None => {
+                println!("{}", muted("Cancelling active turn...", self.mode));
+                if let Err(err) = self.conn.cancel().await {
+                    println!("{}", error_badge(&err.to_string(), self.mode));
+                }
+            }
+            Some(tid) => {
+                println!(
+                    "{}",
+                    muted(&format!("Cancelling turn #{tid}..."), self.mode)
+                );
+                if let Err(err) = self.target.client.timeline().cancel(None, Some(tid)).await {
+                    println!("{}", error_badge(&err.to_string(), self.mode));
+                }
+            }
+        }
+    }
+
     async fn handle_attach_slash(
         &mut self,
         path: &std::path::Path,
@@ -362,7 +388,7 @@ impl ChatSession {
                 if let Some(text) = caption {
                     parts.push(Part::text(text));
                 }
-                self.send_parts(parts, Priority::High).await;
+                self.send_parts(parts, Priority::High, None).await;
                 true
             }
             Err(err) => {
@@ -420,9 +446,15 @@ impl ChatSession {
         }
     }
 
-    async fn send_parts(&mut self, parts: Vec<Part>, priority: Priority) {
+    async fn send_parts(&mut self, parts: Vec<Part>, priority: Priority, reply_to: Option<u64>) {
         let key = next_idempotency_key();
-        if let Err(err) = self.conn.send(key, parts, priority).await {
+        self.tracker.track_submission(key.clone());
+        let res = match reply_to {
+            Some(reply_id) => self.conn.send_reply(key, parts, priority, reply_id).await,
+            None => self.conn.send(key, parts, priority).await,
+        };
+        if let Err(err) = res {
+            self.tracker.reset_submission();
             println!("{}", error_badge(&err.to_string(), self.mode));
             self.io.request_next_prompt().await;
         } else {
@@ -448,6 +480,7 @@ impl ChatSession {
                 cancel_requested: true,
             } => {
                 write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
+                self.tracker.reset_submission();
                 self.phase = TurnPhase::Idle;
                 self.io.request_next_prompt().await;
             }
@@ -505,6 +538,7 @@ pub async fn run_chat(target_opts: &TargetOptions, args: &ChatArgs) -> Result<()
         conn,
         initial_history: args.history,
         renderer: StreamRenderer::new(mode, !args.hide_thinking),
+        tracker: TrajectoryTracker::new(),
         phase: TurnPhase::Idle,
         prompt_started: false,
         idle_token_buf: String::new(),

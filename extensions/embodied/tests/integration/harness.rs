@@ -29,10 +29,10 @@ use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_embodied::{
-    ActionMode, BODY_PROTOCOL_VERSION, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
-    BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope, BodyInvokeToolCommand,
-    BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyStopCommand,
-    BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
+    ActionMode, BODY_PROTOCOL_VERSION, BodyControlCommand, BodyEvent, BodyExecuteAck,
+    BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope,
+    BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame, BodyProjectionContext,
+    BodySenseRequest, BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
     EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager, EmbodiedRuntimeConfig,
     MediaFrameCodec, MediaFrameHeader, MediaKindByte,
 };
@@ -400,19 +400,15 @@ impl MockCerebellumServer {
         cfg: MockCerebellumConfig,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let app = Router::new()
-            .route(
-                "/health",
-                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
-            )
+            .route("/health", get(handle_health))
             .route("/api/evaluate", post(handle_djev))
+            .route("/v1/systemone", post(handle_typesafe_systemone))
+            .route("/api/alpha/decisions", post(handle_openrouter_decisions))
             .route("/v1/chat/completions", post(handle_openai))
             .route("/step", post(handle_action_chunk))
             .route("/reset", post(handle_reset))
             .route("/custom", post(handle_custom))
-            .route(
-                "/custom/health",
-                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
-            )
+            .route("/custom/health", get(handle_health))
             .route("/custom/reset", post(handle_reset))
             .with_state(cfg.clone());
 
@@ -455,6 +451,13 @@ async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode,
         ));
     }
     None
+}
+
+async fn handle_health(State(cfg): State<MockCerebellumConfig>) -> (StatusCode, Json<Value>) {
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
 async fn handle_djev(
@@ -530,6 +533,96 @@ async fn handle_djev(
         json!({ "choice": esc.unwrap_or_else(|| "none".to_owned()), "confidence": 0.95 }),
     );
     (StatusCode::OK, Json(json!({ "answers": answers })))
+}
+
+async fn handle_typesafe_systemone(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_requests.lock().await.push(payload.clone());
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let configured_choice = cfg
+        .selected_option
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let probs = cfg
+        .probabilities
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let esc = cfg
+        .escalation_code
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    let (choice, effective_probs) = if let Some(criteria) = payload
+        .pointer("/questions/action/criteria")
+        .and_then(Value::as_object)
+        && !criteria.contains_key(&configured_choice)
+    {
+        let first = criteria.keys().next().cloned().unwrap_or(configured_choice);
+        let mut p = BTreeMap::new();
+        p.insert(first.clone(), 0.96_f32);
+        (first, p)
+    } else {
+        (configured_choice, probs)
+    };
+
+    let mut answers = serde_json::Map::new();
+    answers.insert(
+        "action".to_owned(),
+        json!({
+            "type": "choice",
+            "choice": choice,
+            "confidence": 0.96,
+            "probabilities": effective_probs,
+        }),
+    );
+    if let Some(questions) = payload.get("questions").and_then(Value::as_object) {
+        for (name, q) in questions {
+            if (name.starts_with("axis:") || name.starts_with("group"))
+                && let Some(criteria) = q.get("criteria").and_then(Value::as_object)
+                && let Some((first_key, _)) = criteria.iter().next()
+            {
+                answers.insert(
+                    name.clone(),
+                    json!({ "type": "choice", "choice": first_key, "confidence": 0.95 }),
+                );
+            }
+        }
+        if questions.contains_key("escalation") {
+            answers.insert(
+                "escalation".to_owned(),
+                json!({
+                    "type": "choice",
+                    "choice": esc.unwrap_or_else(|| "none".to_owned()),
+                    "confidence": 0.99,
+                }),
+            );
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": payload.get("model").and_then(Value::as_str).unwrap_or("jev-1.14.0"),
+            "answers": answers,
+        })),
+    )
+}
+
+async fn handle_openrouter_decisions(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let (status, Json(mut body)) = handle_typesafe_systemone(State(cfg), Json(payload)).await;
+    if let Some(answers) = body.as_object_mut().and_then(|o| o.remove("answers")) {
+        body["choices"] = answers;
+    }
+    (status, Json(body))
 }
 
 async fn handle_openai(
@@ -664,14 +757,15 @@ async fn handle_reset(
 }
 
 // ---------------------------------------------------------------------------
-// Real Loopback WebSocket Mock Body Client (`om-body/0-alpha` + `OMBF`)
+// Real Loopback WebSocket Mock Body Client (`om-body/0-beta` + `OMBF`)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct MockWsBody {
     pub(crate) ack: BodyHandshakeAck,
     out_tx: mpsc::Sender<Message>,
     pub(crate) executes: Arc<Mutex<Vec<BodyExecuteCommand>>>,
-    pub(crate) stops: Arc<Mutex<Vec<BodyStopCommand>>>,
+    pub(crate) controls: Arc<Mutex<Vec<BodyControlCommand>>>,
+    pub(crate) projection_contexts: Arc<Mutex<Vec<BodyProjectionContext>>>,
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
@@ -712,7 +806,8 @@ impl MockWsBody {
 
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(128);
         let executes = Arc::new(Mutex::new(Vec::new()));
-        let stops = Arc::new(Mutex::new(Vec::new()));
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let projection_contexts = Arc::new(Mutex::new(Vec::new()));
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
@@ -720,7 +815,8 @@ impl MockWsBody {
         let cancel = CancelToken::new();
 
         let executes_bg = Arc::clone(&executes);
-        let stops_bg = Arc::clone(&stops);
+        let projection_contexts_bg = Arc::clone(&projection_contexts);
+        let controls_bg = Arc::clone(&controls);
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
         let delay_bg = Arc::clone(&tool_delay_ms);
@@ -757,8 +853,15 @@ impl MockWsBody {
                                         let _ = tx_bg.send(Message::Text(s.into())).await;
                                     }
                                 }
-                                BodyOutboundEnvelope::Stop(cmd) => {
-                                    stops_bg.lock().await.push(cmd);
+                                BodyOutboundEnvelope::Control(cmd) => {
+                                    let ack = BodyInboundEnvelope::ControlAck {
+                                        mode: cmd.mode, directive_revision: cmd.directive_revision, control_revision: 0,
+                                        held: matches!(cmd.mode, om_ext_embodied::BodyControlMode::SafetyLock | om_ext_embodied::BodyControlMode::EmergencyHold | om_ext_embodied::BodyControlMode::Manual),
+                                    };
+                                    controls_bg.lock().await.push(cmd);
+                                    if let Ok(s) = serde_json::to_string(&ack) {
+                                        let _ = tx_bg.send(Message::Text(s.into())).await;
+                                    }
                                 }
                                 BodyOutboundEnvelope::Sense(BodySenseRequest { request_id, include_media, .. }) => {
                                     let mut frames = Vec::new();
@@ -788,6 +891,8 @@ impl MockWsBody {
                                     let res = BodyInboundEnvelope::SenseResult {
                                         request_id,
                                         perception: Box::new(BodyPerceptionFrame {
+                                            projection: None,
+                                            control_revision: 0,
                                             sequence: 900,
                                             timestamp_ms: 1_796_738_000_000,
                                             summary_text: "fresh sense snapshot".to_owned(),
@@ -835,6 +940,9 @@ impl MockWsBody {
                                 BodyOutboundEnvelope::ToolCancel(cmd) => {
                                     tool_cancels_bg.lock().await.push(cmd);
                                 }
+                                BodyOutboundEnvelope::ProjectionContext(ctx) => {
+                                    projection_contexts_bg.lock().await.push(ctx);
+                                }
                                 BodyOutboundEnvelope::Ping { timestamp_ms } => {
                                     if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::Pong { timestamp_ms }) {
                                         let _ = tx_bg.send(Message::Text(s.into())).await;
@@ -852,7 +960,8 @@ impl MockWsBody {
             ack,
             out_tx,
             executes,
-            stops,
+            controls,
+            projection_contexts,
             tool_calls,
             tool_cancels,
             tool_delay_ms,
@@ -903,7 +1012,10 @@ pub(crate) fn make_handshake(
         display_name: format!("Mock Body {body_id}"),
         kind_label: Some("synthetic".to_owned()),
         description: Some("Synthetic test body".to_owned()),
+        domain_interface: None,
         supported_action_modes: modes,
+        supports_projection_context: false,
+        default_activity: None,
         observation_schema: None,
         action_space_spec: None,
         directive_params_schema: None,
@@ -925,7 +1037,9 @@ pub(crate) fn make_handshake(
         }],
         escalation_codes: vec!["goal_done".to_owned(), "blocked".to_owned()],
         domain_tools,
+        tool_blob_inputs: Vec::new(),
         skills: Vec::new(),
+        disconnect_policy: om_ext_embodied::DisconnectPolicy::Stop,
         require_safety_unlock,
         watchdog_ms: Some(3_000),
         hysteresis_hint: None,

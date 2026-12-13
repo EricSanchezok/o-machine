@@ -72,6 +72,25 @@ impl DataConnection {
             idempotency_key: idempotency_key.into(),
             parts,
             priority,
+            reply_to: None,
+            meta: Map::new(),
+        })
+        .await
+    }
+
+    /// Sends an idempotent user input frame explicitly replying to same-channel `reply_to`.
+    pub async fn send_reply(
+        &self,
+        idempotency_key: impl Into<String>,
+        parts: Vec<Part>,
+        priority: Priority,
+        reply_to: u64,
+    ) -> Result<()> {
+        self.send_frame(&DataClientFrame::Send {
+            idempotency_key: idempotency_key.into(),
+            parts,
+            priority,
+            reply_to: Some(reply_to),
             meta: Map::new(),
         })
         .await
@@ -174,6 +193,25 @@ impl ResilientDataConnection {
             idempotency_key: idempotency_key.into(),
             parts,
             priority,
+            reply_to: None,
+            meta: Map::new(),
+        })
+        .await
+    }
+
+    /// Queues an idempotent `DataClientFrame::Send` explicitly replying to same-channel `reply_to`.
+    pub async fn send_reply(
+        &self,
+        idempotency_key: impl Into<String>,
+        parts: Vec<Part>,
+        priority: Priority,
+        reply_to: u64,
+    ) -> Result<()> {
+        self.send_frame(DataClientFrame::Send {
+            idempotency_key: idempotency_key.into(),
+            parts,
+            priority,
+            reply_to: Some(reply_to),
             meta: Map::new(),
         })
         .await

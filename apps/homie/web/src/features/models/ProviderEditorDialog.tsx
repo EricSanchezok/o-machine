@@ -161,6 +161,9 @@ export function ProviderEditorDialog({
             botModel: { action: 'unchanged' },
             botReasoningEffort: { action: 'unchanged' },
             utilityModel: { action: 'unchanged' },
+            utilityReasoningEffort: { action: 'unchanged' },
+            arbiterModel: { action: 'unchanged' },
+            arbiterReasoningEffort: { action: 'unchanged' },
           });
         } catch (err) {
           toast.error(formatBridgeError(err));

@@ -36,13 +36,9 @@ export const DEFAULT_AVATAR: AvatarIntent = {
 
 export const DEFAULT_CHAT: ChatSnapshot = {
   messages: [],
-  stream: {
-    active: false,
-    silent: false,
-    turnId: null,
-    thinkingText: '',
-    steps: [],
-    activeCapability: null,
+  activity: {
+    activeCount: 0,
+    kind: 'idle',
     lastError: null,
   },
   hasMoreHistory: false,
@@ -102,6 +98,9 @@ export const DEFAULT_ORACLE: OracleSnapshot = {
     botModel: null,
     botReasoningEffort: null,
     utilityModel: null,
+    utilityReasoningEffort: null,
+    arbiterModel: null,
+    arbiterReasoningEffort: null,
   },
   providers: [],
   routes: [],

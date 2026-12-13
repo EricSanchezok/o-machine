@@ -109,6 +109,7 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
             text: "hello homie".to_owned(),
             attachment_paths: Vec::new(),
             urgent: false,
+            reply_to: None,
         })
         .await;
     assert!(matches!(send_err, Err(HomieError::NotConnected)));

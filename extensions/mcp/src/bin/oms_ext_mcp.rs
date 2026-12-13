@@ -7,6 +7,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use clap::Parser;
 use om_ext_mcp::env::{init_daemon_tracing, load_extension_runtime_env};
 use om_ext_mcp::{GatewayMcpHostPort, McpError, McpManager, McpManagerConfig};
 use proto::wire::ExtensionRegistration;
@@ -14,8 +15,17 @@ use sdk::ExtensionClient;
 use sdk::daemon::run_extension_daemon;
 use tracing::{error, info};
 
+#[derive(Parser)]
+#[command(
+    name = "oms-ext-mcp",
+    version,
+    about = "O-Machine MCP 2025-11-25/2026 adapter extension daemon"
+)]
+struct DaemonCli {}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _cli = DaemonCli::parse();
     init_daemon_tracing();
     if let Err(err) = run().await {
         error!(error = %err, "oms-ext-mcp exited with error");

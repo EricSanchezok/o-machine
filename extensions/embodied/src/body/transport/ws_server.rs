@@ -387,6 +387,17 @@ pub(crate) async fn dispatch_inbound_envelope(
             request_id,
             perception,
         },
+        BodyInboundEnvelope::ControlAck {
+            directive_revision,
+            control_revision,
+            held,
+            ..
+        } => BodyTransportEvent::ControlAck {
+            body_id: body_id.to_owned(),
+            directive_revision,
+            control_revision,
+            held,
+        },
         BodyInboundEnvelope::ExecuteAck(ack) => BodyTransportEvent::ExecuteAck {
             body_id: body_id.to_owned(),
             ack,

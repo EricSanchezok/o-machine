@@ -270,3 +270,70 @@ async fn registry_client_blocks_remote_file_urls_and_http_downgrade_redirects()
     let _ = server.await;
     Ok(())
 }
+
+#[tokio::test]
+async fn registry_client_allows_presigned_https_query_urls_and_loopback_query_redirects()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sdk::RegistryClient;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let body = serde_json::json!({
+        "schema_version": 2,
+        "sequence": 1,
+        "extensions": [{
+            "package": "omachine/todo",
+            "version": "0.1.0",
+            "protocol": "om-ext/1",
+            "api_level": 1,
+            "permissions": {},
+            "bundles": {
+                "linux-x86_64": {
+                    "url": "https://release-assets.githubusercontent.com/asset?sp=r&sv=2018-11-09&sig=abc&jwt=eyJ0",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size_bytes": 100,
+                    "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            }
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req = [0_u8; 1024];
+            let n = sock.read(&mut req).await.unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req[..n]);
+            if req_str.starts_with("GET /latest ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/registry.json?sig=presigned&jwt=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let client = RegistryClient::new();
+    let index = client.fetch_index(&format!("http://{addr}/latest")).await?;
+    assert_eq!(index.extensions.len(), 1);
+    assert!(
+        index.extensions[0].bundles["linux-x86_64"]
+            .url
+            .contains("?sp=r&sv=2018-11-09"),
+        "presigned HTTPS query artifact URL must be preserved"
+    );
+    let _ = server.await;
+    Ok(())
+}

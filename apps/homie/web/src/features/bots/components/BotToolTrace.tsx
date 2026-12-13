@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useState } from 'react';
-import type { ChatToolCall } from '@/bridge/generated';
+import type { BotToolCall, BotToolStatus } from '@/bridge/generated';
 import { useCopyFeedback } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CaretRightIcon, CheckIcon, CloseIcon, CopyIcon } from '@/design/icons';
@@ -12,7 +12,7 @@ function formatDuration(ms: number | null): string | null {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function summarizeStepNames(steps: readonly ChatToolCall[]): string {
+function summarizeStepNames(steps: readonly BotToolCall[]): string {
   const unique: string[] = [];
   for (const step of steps) {
     if (!unique.includes(step.name)) {
@@ -23,7 +23,7 @@ function summarizeStepNames(steps: readonly ChatToolCall[]): string {
   return unique.length > 3 ? `${head} +${unique.length - 3}` : head;
 }
 
-function StepStatusGlyph({ status }: { status: ChatToolCall['status'] }) {
+function StepStatusGlyph({ status }: { status: BotToolStatus }) {
   if (status === 'running') {
     return (
       <span className="relative flex h-2 w-2 shrink-0">
@@ -32,13 +32,16 @@ function StepStatusGlyph({ status }: { status: ChatToolCall['status'] }) {
       </span>
     );
   }
+  if (status === 'staged') {
+    return <span className="inline-flex h-2 w-2 shrink-0 rounded-pill bg-warn" />;
+  }
   if (status === 'error') {
     return <CloseIcon className="h-3 w-3 shrink-0 text-err" />;
   }
   return <CheckIcon className="h-3 w-3 shrink-0 text-ok" />;
 }
 
-function ToolStepItem({ step }: { step: ChatToolCall }) {
+function BotToolStepItem({ step }: { step: BotToolCall }) {
   const [expanded, setExpanded] = useState(false);
   const argsCopy = useCopyFeedback();
   const outputCopy = useCopyFeedback();
@@ -71,6 +74,8 @@ function ToolStepItem({ step }: { step: ChatToolCall }) {
         <span className="flex shrink-0 items-center gap-1.5">
           {step.status === 'error' ? (
             <span className="text-2xs font-medium text-err">失败</span>
+          ) : step.status === 'staged' ? (
+            <span className="text-2xs text-muted">待生效</span>
           ) : duration ? (
             <span className="font-mono text-2xs text-muted">{duration}</span>
           ) : null}
@@ -87,7 +92,7 @@ function ToolStepItem({ step }: { step: ChatToolCall }) {
       <AnimatePresence initial={false}>
         {expanded && hasDetail ? (
           <motion.div
-            key="tool-detail"
+            key="bot-tool-detail"
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
@@ -160,29 +165,30 @@ function ToolStepItem({ step }: { step: ChatToolCall }) {
   );
 }
 
-export interface ToolTraceProps {
-  steps: readonly ChatToolCall[];
+export interface BotToolTraceProps {
+  steps: readonly BotToolCall[];
   live?: boolean;
 }
 
 /**
- * Two-level progressive disclosure trace for non-`send` Foreground tool invocations:
- * - Level 0 (resting collapsed): subtle single-line summary above an assistant reply.
- * - Level 1 (expanded): ordered step list (`status + tool name + key arg preview + duration`).
- * - Level 2 (step click): full formatted JSON arguments and bounded output text.
+ * Reusable two-level progressive disclosure trace for specialist `Bot` tool invocations
+ * (designed for the project-bound Bot agent workspace; zero Foreground chat coupling).
  */
-export function ToolTrace({ steps, live = false }: ToolTraceProps) {
+export function BotToolTrace({ steps, live = false }: BotToolTraceProps) {
   const [open, setOpen] = useState(false);
 
   if (steps.length === 0) return null;
 
   const runningStep = steps.find((s) => s.status === 'running');
   const hasError = steps.some((s) => s.status === 'error');
-  const aggregateStatus: ChatToolCall['status'] = runningStep
+  const hasStaged = steps.some((s) => s.status === 'staged');
+  const aggregateStatus: BotToolStatus = runningStep
     ? 'running'
     : hasError
       ? 'error'
-      : 'ok';
+      : hasStaged
+        ? 'staged'
+        : 'ok';
 
   const summaryLabel = runningStep
     ? runningStep.argsSummary
@@ -212,7 +218,7 @@ export function ToolTrace({ steps, live = false }: ToolTraceProps) {
       <AnimatePresence initial={false}>
         {open ? (
           <motion.div
-            key="tool-list"
+            key="bot-tool-list"
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
@@ -221,7 +227,7 @@ export function ToolTrace({ steps, live = false }: ToolTraceProps) {
           >
             <div className="ml-1.5 space-y-0.5 border-l border-hairline pl-2.5 pt-0.5 pb-1">
               {steps.map((step) => (
-                <ToolStepItem key={step.callId} step={step} />
+                <BotToolStepItem key={step.callId} step={step} />
               ))}
             </div>
           </motion.div>

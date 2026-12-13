@@ -304,7 +304,7 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     let runtime = app_state.runtime();
     let avatar = runtime.avatar_snapshot();
     let chat = runtime.chat_snapshot();
-    let streaming = chat.stream.active && !chat.stream.silent;
+    let streaming = chat.activity.active_count > 0;
     let top_bubble_id = avatar.bubbles.first().map(|b| b.id.clone());
     let pet_visible = app
         .get_webview_window(WINDOW_PET)

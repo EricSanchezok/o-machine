@@ -99,6 +99,9 @@ pub struct PetBubble {
     /// `true` when the underlying reply exceeded the preview budget or contains fenced code blocks.
     #[serde(default)]
     pub truncated: bool,
+    /// Optional single-line preview of the referenced user message strictly when replying out-of-order.
+    #[serde(default)]
+    pub reply_preview: Option<String>,
 }
 
 /// Horizontal screen edge against which the `pet` companion is currently docked.

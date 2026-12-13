@@ -13,7 +13,7 @@ use proto::permissions::{is_valid_signal_name, is_valid_signal_pattern};
 use proto::{BotId, Map, Value};
 #[cfg(feature = "host")]
 use sdk::ExtensionHandlerError;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Canonical extension identifier declared in `extension.toml`.
@@ -1274,7 +1274,7 @@ pub struct JobGetResponse {
     pub recent_runs: Vec<JobRunRecord>,
 }
 
-/// Request for `scheduler.job.create` (and underlying payload of `ext_scheduler_jobs__create`).
+/// Request for `scheduler.job.create` (Control Plane & engine request; also constructed from flat `ext_scheduler_jobs__create` args).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobCreateRequest {
@@ -1322,7 +1322,7 @@ pub struct JobCreateResponse {
     pub job: JobRecord,
 }
 
-/// Request for `scheduler.job.update` (and underlying payload of `ext_scheduler_jobs__update`).
+/// Request for `scheduler.job.update` (Control Plane & engine request; also constructed from flat `ext_scheduler_jobs__update` args).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobUpdateRequest {
@@ -1371,30 +1371,30 @@ pub struct JobUpdateRequest {
     /// Optional update (`Some(Some(n))`) or clear (`Some(None)`) for `max_runs`.
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
+        deserialize_with = "deserialize_nullable_patch",
+        skip_serializing_if = "Option::is_none"
     )]
     pub max_runs: Option<Option<u32>>,
     /// Optional update (`Some(Some(iso))`) or clear (`Some(None)`) for `expires_at`.
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
+        deserialize_with = "deserialize_nullable_patch",
+        skip_serializing_if = "Option::is_none"
     )]
     pub expires_at: Option<Option<String>>,
 }
 
-/// Deserializes a tri-state JSON field: omitted -> `None`, explicit `null` -> `Some(None)`,
-/// present value -> `Some(Some(v))`.
+/// Deserializes a nullable patch field where omitted -> `None`, explicit JSON `null` ->
+/// `Some(None)`, and a concrete value -> `Some(Some(val))`.
 #[allow(clippy::option_option)]
-fn deserialize_double_option<'de, T, D>(
+pub(crate) fn deserialize_nullable_patch<'de, T, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
-    D: Deserializer<'de>,
+    D: serde::Deserializer<'de>,
 {
-    Deserialize::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Response for `scheduler.job.update`.

@@ -6,6 +6,7 @@
 //! `SecretStore`), three-timeline `Timeline` isolation, and pin-before-append helpers.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use async_trait::async_trait;
 use proto::event::{BlobData, Event, EventKind, EventStream, Part, Source};
@@ -15,6 +16,7 @@ pub use proto::policy::{
 };
 pub use proto::store::{
     BlobMeta, BotAnchor, BotCursor, BotPage, BotPatch, BotQuery, BotRecord, BotStatus, BotSummary,
+    ForegroundCommit, ForegroundCommitFootprint,
 };
 use proto::{BlobId, BotId, Bytes, SourceId, Value};
 use serde::Serialize;
@@ -36,6 +38,8 @@ pub struct NewEvent {
     pub interrupted: bool,
     /// Optional client idempotency key deduplicated under `(stream, idempotency_key)`.
     pub idempotency_key: Option<String>,
+    /// Optional validated same-channel causal reply target (`Event::id` on the same `EventStream::Channel`).
+    pub reply_to: Option<u64>,
 }
 
 impl NewEvent {
@@ -48,6 +52,7 @@ impl NewEvent {
             kind,
             interrupted,
             idempotency_key: None,
+            reply_to: None,
         }
     }
 
@@ -60,6 +65,7 @@ impl NewEvent {
             kind,
             interrupted,
             idempotency_key: None,
+            reply_to: None,
         }
     }
 
@@ -77,6 +83,7 @@ impl NewEvent {
             kind,
             interrupted: false,
             idempotency_key,
+            reply_to: None,
         }
     }
 
@@ -85,6 +92,14 @@ impl NewEvent {
     #[must_use]
     pub fn with_idempotency_key(mut self, idempotency_key: Option<String>) -> Self {
         self.idempotency_key = idempotency_key;
+        self
+    }
+
+    /// Attaches an optional validated same-channel causal reply target (`Event::id`).
+    #[inline]
+    #[must_use]
+    pub const fn with_reply_to(mut self, reply_to: Option<u64>) -> Self {
+        self.reply_to = reply_to;
         self
     }
 }
@@ -174,6 +189,84 @@ pub struct PersistedChannelSummary {
     pub last_event_at_ms: i64,
     /// Total persisted events on `Timeline::Channel(source_id)`.
     pub event_count: u64,
+}
+
+/// Point-in-time committed head of `Timeline::Foreground`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForegroundHead {
+    /// Latest committed Foreground version (`0` when no Foreground commits exist yet).
+    pub version: u64,
+    /// Highest committed `Event::id` on `Timeline::Foreground` at `version` (`0` when empty).
+    pub last_event_id: u64,
+}
+
+/// Atomic CAS outcome of [`EventStore::commit_foreground`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForegroundCommitOutcome {
+    /// Batch persisted atomically as `commit.version == expected_version + 1`.
+    Committed {
+        /// Persisted versioned commit ledger record.
+        commit: ForegroundCommit,
+        /// Newly assigned persisted events in ascending `Event::id` order.
+        events: Vec<Event>,
+    },
+    /// Rejected without writing because committed history advanced beyond `expected_version`.
+    VersionConflict {
+        /// Current committed Foreground version observed by the store.
+        current_version: u64,
+    },
+}
+
+/// Builds a bounded [`ForegroundCommitFootprint`] for a single event appended directly onto
+/// `Timeline::Foreground` (for example passive `event.append("foreground")`).
+#[must_use]
+pub fn summarize_passive_foreground_event(event: &Event) -> ForegroundCommitFootprint {
+    const MAX_PASSIVE_SUMMARY_BYTES: usize = 256;
+
+    let raw = match &event.kind {
+        EventKind::User { parts } | EventKind::CapabilityResult { parts, .. } => {
+            flatten_parts_preview(parts)
+        }
+        EventKind::Assistant(turn) => flatten_parts_preview(&turn.parts),
+    };
+    let compact = crate::text::collapse_whitespace(&raw);
+    let summary = crate::text::truncate_utf8(&compact, MAX_PASSIVE_SUMMARY_BYTES, "...");
+    ForegroundCommitFootprint {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        summary,
+    }
+}
+
+pub(crate) fn flatten_parts_preview(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            Part::Text { text } => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(text);
+            }
+            Part::Blob { mime, name, .. } => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                if let Some(n) = name {
+                    let _ = write!(out, "[blob:{n} {mime}]");
+                } else {
+                    let _ = write!(out, "[blob:{mime}]");
+                }
+            }
+            Part::Data { kind, .. } => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                let _ = write!(out, "[data:{kind}]");
+            }
+        }
+    }
+    out
 }
 
 /// Canonical shared event filter predicate used by all [`EventStore::search`] backends to ensure
@@ -318,6 +411,25 @@ pub trait EventStore: Send + Sync {
 
     /// Lists persisted `Timeline::Channel` ledgers ordered by `last_event_id DESC`, up to `limit`.
     async fn list_channels(&self, limit: usize) -> Result<Vec<PersistedChannelSummary>>;
+
+    /// Returns the latest committed `(version, last_event_id)` head of `Timeline::Foreground`.
+    async fn foreground_head(&self) -> Result<ForegroundHead>;
+
+    /// Lists all [`ForegroundCommit`] records strictly after `since_version` in ascending version order.
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> Result<Vec<ForegroundCommit>>;
+
+    /// Atomically commits a non-empty batch of `EventStream::Foreground` events iff the current
+    /// committed version equals `expected_version`, incrementing `version` by 1 in the same transaction.
+    async fn commit_foreground(
+        &self,
+        expected_version: u64,
+        turn_id: Option<u64>,
+        events: Vec<NewEvent>,
+        footprint: ForegroundCommitFootprint,
+    ) -> Result<ForegroundCommitOutcome>;
 }
 
 /// Persistent specialist `Bot` metadata, compaction cursor, and indexed roster/search store boundary.
@@ -650,24 +762,43 @@ pub trait SecretStore: Send + Sync {
 const UNCOMPACTED_PAGE_SIZE: usize = 256;
 const MAX_UNCOMPACTED_EVENTS: usize = 4_096;
 
-/// Loads every event on `timeline` strictly after `compacted_through_id` by paginating
-/// [`EventStore::list_since`] until `HEAD` is reached.
+/// Loads events on `timeline` strictly after `compacted_through_id`, optionally capped at
+/// `through_event_id` (`None` reads through live `HEAD`; `Some(bound)` freezes reads at `bound`).
 ///
 /// If active compaction is disabled and uncompacted history exceeds `MAX_UNCOMPACTED_EVENTS`,
-/// falls back to [`EventStore::tail`] (filtered by `id > compacted_through_id`) so the newest
-/// events are always preserved rather than truncated from the wrong end.
+/// preserves the newest events within the requested range rather than truncating from the tail.
 pub(crate) async fn load_uncompacted_events(
     events: &dyn EventStore,
     timeline: Timeline<'_>,
     compacted_through_id: u64,
+    through_event_id: Option<u64>,
 ) -> Result<Vec<Event>> {
+    if let Some(bound) = through_event_id
+        && bound <= compacted_through_id
+    {
+        return Ok(Vec::new());
+    }
+
     let mut out = Vec::new();
     let mut cursor = compacted_through_id;
 
     loop {
-        let page = events
-            .list_since(timeline, cursor, UNCOMPACTED_PAGE_SIZE)
-            .await?;
+        let page = match through_event_id {
+            Some(bound) => {
+                let start = cursor.saturating_add(1);
+                if start > bound {
+                    return Ok(out);
+                }
+                events
+                    .range(timeline, start, bound, UNCOMPACTED_PAGE_SIZE)
+                    .await?
+            }
+            None => {
+                events
+                    .list_since(timeline, cursor, UNCOMPACTED_PAGE_SIZE)
+                    .await?
+            }
+        };
         let page_len = page.len();
         if let Some(last) = page.last() {
             cursor = last.id;
@@ -678,8 +809,9 @@ pub(crate) async fn load_uncompacted_events(
             return Ok(out);
         }
         if out.len() >= MAX_UNCOMPACTED_EVENTS {
+            let before = through_event_id.map(|bound| bound.saturating_add(1));
             let tail = events
-                .list_before(timeline, None, MAX_UNCOMPACTED_EVENTS)
+                .list_before(timeline, before, MAX_UNCOMPACTED_EVENTS)
                 .await?;
             return Ok(tail
                 .into_iter()
@@ -713,10 +845,45 @@ pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> 
     blobs.pin(BLOB_PIN_OWNER_EVENTS, &ids).await
 }
 
+/// Verifies that `reply_to`, when present, refers to an existing persisted event strictly
+/// within `Timeline::Channel(channel_id)`.
+///
+/// Fails closed on `0`, missing IDs, and events belonging to any other channel or internal
+/// timeline without leaking the existence or name of other streams.
+pub(crate) async fn validate_channel_reply_to(
+    events: &dyn EventStore,
+    channel_id: &SourceId,
+    reply_to: Option<u64>,
+) -> Result<Option<u64>> {
+    let Some(ref_id) = reply_to else {
+        return Ok(None);
+    };
+    if ref_id == 0 {
+        return Err(KernelError::InvalidArgument(
+            "'reply_to' must be a positive event ID (>= 1)".to_owned(),
+        ));
+    }
+    let found = events
+        .range(Timeline::Channel(channel_id.as_str()), ref_id, ref_id, 1)
+        .await?;
+    if found.is_empty() {
+        return Err(KernelError::InvalidArgument(format!(
+            "reply_to event #{ref_id} was not found on channel '{channel_id}'; omit 'reply_to' for a standalone message, or target the channel that owns #{ref_id}"
+        )));
+    }
+    Ok(Some(ref_id))
+}
+
 /// `StateStore` key prefix persisting unconsumed `Timeline::Channel` receipts until Foreground drains them.
 pub(crate) const PENDING_CHANNEL_PREFIX: &str = "kernel:channel:pending:";
 
 /// Formats the canonical `StateStore` key for a pending `Timeline::Channel` receipt.
 pub(crate) fn pending_channel_key(event_id: u64) -> String {
     format!("{PENDING_CHANNEL_PREFIX}{event_id:020}")
+}
+
+/// Formats the canonical `Timeline::Foreground` idempotency key anchoring a channel-triggered
+/// input so crash recovery skips already-committed inputs without re-enqueuing duplicates.
+pub(crate) fn channel_input_idempotency_key(channel_event_id: u64) -> String {
+    format!("kernel:channel_input:{channel_event_id}")
 }

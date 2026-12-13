@@ -242,7 +242,7 @@ impl Gateway {
     }
 
     /// Returns `true` when `source_id` currently has an in-flight Foreground hook or capability
-    /// upcall (while `ForegroundDriver` holds `foreground_tape_lock`), preventing synchronous
+    /// upcall (while a leased Foreground trajectory holds `foreground_tape_lock`), preventing synchronous
     /// re-entrant deadlocks on `event.append("foreground")`.
     pub(super) fn is_source_in_foreground_upcall(&self, source_id: &SourceId) -> bool {
         let active = Arc::clone(

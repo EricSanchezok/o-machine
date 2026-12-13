@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use om_ext_memory::env::{
     OMACHINE_MEMORY_EMBEDDER, OMACHINE_MEMORY_HF_ENDPOINT, OMACHINE_MEMORY_MAX_INJECT_BYTES,
-    OMACHINE_MEMORY_MODE, OMACHINE_MEMORY_RECENCY_ALPHA, OMACHINE_MEMORY_RERANKER,
+    OMACHINE_MEMORY_MODE, OMACHINE_MEMORY_MODEL, OMACHINE_MEMORY_MODEL_SLOT,
+    OMACHINE_MEMORY_REASONING_EFFORT, OMACHINE_MEMORY_RECENCY_ALPHA, OMACHINE_MEMORY_RERANKER,
     load_fallback_config_from,
 };
 use om_ext_memory::{
@@ -14,7 +15,9 @@ use om_ext_memory::{
     bot_private_bank, decode_f32_le, dot_product, encode_f32_le, is_bot_bank, is_self_bank,
     is_shared_bank, l2_normalize, validate_bank_path, validate_bank_pattern,
 };
-use proto::{BotId, ExtensionConfigSnapshot, ExtensionManifest};
+use proto::{
+    BotId, ExtensionConfigSnapshot, ExtensionManifest, InferenceTarget, ModelSlot, ReasoningEffort,
+};
 use serde_json::json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -37,12 +40,25 @@ fn extension_manifest_parses_validates_and_starts_without_needs_config() -> Test
         Some("memory.test_config")
     );
 
-    // Default evaluation must have zero missing required fields so install starts immediately.
+    // Default evaluation must have zero missing required fields so install starts immediately,
+    // hiding custom-only `model` / `reasoning_effort` while `model_slot = "utility"`.
     let default_eval = manifest.config.evaluate(&BTreeMap::new(), &BTreeSet::new());
     assert_eq!(default_eval.missing_required, Vec::<String>::new());
+    assert!(default_eval.visible_fields.contains("model_slot"));
+    assert!(!default_eval.visible_fields.contains("model"));
+    assert!(!default_eval.visible_fields.contains("reasoning_effort"));
     assert!(default_eval.visible_fields.contains("reranker"));
     assert!(default_eval.visible_fields.contains("hf_endpoint"));
     assert!(default_eval.visible_fields.contains("warm_debounce_secs"));
+
+    // Selecting `model_slot = "custom"` reveals required `model` and optional `reasoning_effort`.
+    let custom_missing = manifest.config.evaluate(
+        &BTreeMap::from([("model_slot".to_owned(), json!("custom"))]),
+        &BTreeSet::new(),
+    );
+    assert!(custom_missing.visible_fields.contains("model"));
+    assert!(custom_missing.visible_fields.contains("reasoning_effort"));
+    assert_eq!(custom_missing.missing_required, vec!["model".to_owned()]);
 
     // Conditional visibility hides reranker/hf_endpoint when embedder = disabled,
     // and hides warm_debounce_secs when mode = explicit_only.
@@ -165,10 +181,66 @@ fn single_track_config_prefers_host_snapshot_over_env_fallback() -> TestResult {
     };
     let resolved = MemoryRuntimeConfig::resolve(&managed_snap, &fallback);
     assert_eq!(resolved.mode, MemoryMode::Auto);
+    assert_eq!(
+        resolved.inference_target,
+        InferenceTarget::Slot(ModelSlot::Utility)
+    );
     assert_eq!(resolved.embedder, EmbedderMode::LocalOnnx);
     assert_eq!(resolved.reranker, RerankerMode::Disabled);
     assert_eq!(resolved.max_inject_bytes, 6144);
     assert!((resolved.recency_alpha - 0.15).abs() < 1e-9);
+
+    // Host-managed snapshot with `model_slot = "custom"` resolves explicit model + effort.
+    let custom_snap = ExtensionConfigSnapshot {
+        extension_id: "memory".to_owned(),
+        schema_version: 1,
+        revision: 4,
+        values: BTreeMap::from([
+            ("model_slot".to_owned(), json!("custom")),
+            ("model".to_owned(), json!("deepseek/deepseek-flash")),
+            ("reasoning_effort".to_owned(), json!("low")),
+        ]),
+        secrets: BTreeMap::new(),
+    };
+    let resolved_custom = MemoryRuntimeConfig::resolve(&custom_snap, &fallback);
+    assert_eq!(
+        resolved_custom.inference_target,
+        InferenceTarget::model("deepseek/deepseek-flash", Some(ReasoningEffort::Low))
+    );
+
+    // Standalone env vars enforce strict slot XOR model and forbid reasoning_effort with slot.
+    let slot_env = load_fallback_config_from(|k| {
+        (k == OMACHINE_MEMORY_MODEL_SLOT).then(|| "default".to_owned())
+    })?;
+    assert_eq!(
+        slot_env.inference_target,
+        InferenceTarget::Slot(ModelSlot::Default)
+    );
+    let custom_env = load_fallback_config_from(|k| match k {
+        OMACHINE_MEMORY_MODEL_SLOT => Some("custom".to_owned()),
+        OMACHINE_MEMORY_MODEL => Some("deepseek/deepseek-flash".to_owned()),
+        OMACHINE_MEMORY_REASONING_EFFORT => Some("off".to_owned()),
+        _ => None,
+    })?;
+    assert_eq!(
+        custom_env.inference_target,
+        InferenceTarget::model("deepseek/deepseek-flash", Some(ReasoningEffort::Off))
+    );
+    assert!(
+        load_fallback_config_from(|k| match k {
+            OMACHINE_MEMORY_MODEL_SLOT => Some("utility".to_owned()),
+            OMACHINE_MEMORY_REASONING_EFFORT => Some("low".to_owned()),
+            _ => None,
+        })
+        .is_err()
+    );
+    assert!(
+        load_fallback_config_from(|k| match k {
+            OMACHINE_MEMORY_MODEL_SLOT => Some("custom".to_owned()),
+            _ => None,
+        })
+        .is_err()
+    );
     Ok(())
 }
 
@@ -258,5 +330,67 @@ fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> Tes
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn memory_capability_effects_are_valid_and_fail_closed() -> TestResult {
+    use om_ext_memory::{MemoryManager, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER};
+    use proto::capability::{CapabilityEffect, resolve_effect_resources, resource_sets_overlap};
+    use serde_json::json;
+
+    let groups = MemoryManager::capability_groups();
+    assert_eq!(groups.len(), 1);
+    let entries = &groups[0].entries;
+    for entry in entries {
+        assert_eq!(
+            entry.effect.validate_patterns(),
+            Ok(()),
+            "invalid effect pattern on memory tool '{}'",
+            entry.name
+        );
+    }
+
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| &e.effect)
+            .ok_or_else(|| format!("missing tool {name}"))
+    };
+
+    assert_eq!(
+        find(TOOL_RECALL)?,
+        &CapabilityEffect::read_only(vec!["bank:{bank}".to_owned()])
+    );
+    assert_eq!(
+        find(TOOL_DRILL_DOWN)?,
+        &CapabilityEffect::read_only(vec![
+            "memory:{memory_id}".to_owned(),
+            "episode:{episode_id}".to_owned(),
+        ])
+    );
+    assert_eq!(
+        find(TOOL_REMEMBER)?,
+        &CapabilityEffect::deferrable(Vec::new(), vec!["bank:{bank}".to_owned()])
+    );
+    assert_eq!(
+        find(TOOL_FORGET)?,
+        &CapabilityEffect::deferrable(
+            vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+            vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+        )
+    );
+
+    // Disjoint explicit banks commute; omitted bank widens fail-closed to `bank:*`.
+    let w_prefs = resolve_effect_resources(
+        find(TOOL_REMEMBER)?.writes(),
+        &json!({ "bank": "self/prefs" }),
+    );
+    let r_work =
+        resolve_effect_resources(find(TOOL_RECALL)?.reads(), &json!({ "bank": "work/api" }));
+    let r_any = resolve_effect_resources(find(TOOL_RECALL)?.reads(), &json!({ "query": "pref" }));
+    assert!(!resource_sets_overlap(&w_prefs, &r_work));
+    assert!(resource_sets_overlap(&w_prefs, &r_any));
     Ok(())
 }

@@ -17,6 +17,8 @@
 //   index  --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>]
 //          [--sequence <u64>] [--ttl-days <days>]
 //          [--key-id <id> (--signing-key <b64url-or-file> | --signing-key-env <VAR>)]
+//   verify --registry <registry.json> --key-id <id> --public-key <b64url>
+//          [--dir <release-files>] [--expected-extensions <N>]
 
 import {
   createHash,
@@ -24,6 +26,7 @@ import {
   createPublicKey,
   generateKeyPairSync,
   sign as cryptoSign,
+  verify as cryptoVerify,
 } from 'node:crypto';
 import {
   chmod,
@@ -49,8 +52,9 @@ const DOMAIN_BUNDLE_V1 = 'omachine-ext-bundle-v1';
 const DOMAIN_CLI_V1 = 'omachine-ext-cli-v1';
 const BUNDLE_SIGNATURE_SCHEMA_VERSION = 1;
 
-// RFC 8410 PKCS#8 DER prefix for a raw 32-byte Ed25519 private key seed.
+// RFC 8410 PKCS#8 / SPKI DER prefixes for raw 32-byte Ed25519 keys.
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 function parseArgs(argv) {
   const [subcommand, ...rest] = argv;
@@ -1043,6 +1047,163 @@ async function runIndex(flags) {
   }
 }
 
+function loadVerifyingKey(publicKeyB64) {
+  const pub = Buffer.from(publicKeyB64.trim(), 'base64url');
+  if (pub.length !== 32) {
+    throw new Error(
+      `invalid Ed25519 public key length (${pub.length} bytes; expected 32-byte Base64URL-no-pad)`,
+    );
+  }
+  return createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, pub]),
+    format: 'der',
+    type: 'spki',
+  });
+}
+
+function verifyEd25519B64(publicKeyObj, payloadBuf, signatureB64, label) {
+  if (typeof signatureB64 !== 'string' || !signatureB64.trim()) {
+    throw new Error(`${label}: missing Ed25519 signature`);
+  }
+  const sig = Buffer.from(signatureB64.trim(), 'base64url');
+  if (sig.length !== 64) {
+    throw new Error(`${label}: invalid Ed25519 signature length (${sig.length} bytes; expected 64)`);
+  }
+  if (!cryptoVerify(null, payloadBuf, publicKeyObj, sig)) {
+    throw new Error(`${label}: Ed25519 signature verification failed`);
+  }
+}
+
+function artifactFilenameFromUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('artifact missing non-empty url');
+  }
+  const clean = rawUrl.split('?')[0].split('#')[0];
+  const base = path.posix.basename(clean);
+  if (!base || base === '.' || base === '..') {
+    throw new Error(`cannot derive artifact filename from url '${rawUrl}'`);
+  }
+  return base;
+}
+
+async function runVerify(flags) {
+  const registryPath = path.resolve(requireFlag(flags, 'registry'));
+  const expectedKeyId = requireFlag(flags, 'key-id');
+  const publicKeyB64 = requireFlag(flags, 'public-key');
+  const artifactsDir =
+    typeof flags.dir === 'string' && flags.dir.trim() ? path.resolve(flags.dir.trim()) : null;
+  const expectedExtensions =
+    typeof flags['expected-extensions'] === 'string' && flags['expected-extensions'].trim()
+      ? Number.parseInt(flags['expected-extensions'].trim(), 10)
+      : null;
+
+  const publicKeyObj = loadVerifyingKey(publicKeyB64);
+  const index = JSON.parse(await readFile(registryPath, 'utf8'));
+
+  if (index.schema_version !== REGISTRY_SCHEMA_VERSION) {
+    throw new Error(
+      `unsupported registry schema_version '${String(index.schema_version)}' (expected ${REGISTRY_SCHEMA_VERSION})`,
+    );
+  }
+  if (!Number.isInteger(index.sequence) || index.sequence < 1) {
+    throw new Error(`invalid registry sequence '${String(index.sequence)}'`);
+  }
+  if (typeof index.expires_at_ms === 'number' && index.expires_at_ms > 0 && Date.now() > index.expires_at_ms) {
+    throw new Error(`registry index already expired at ${index.expires_at_ms} ms`);
+  }
+  if (index.key_id !== expectedKeyId) {
+    throw new Error(`registry key_id '${String(index.key_id)}' != expected '${expectedKeyId}'`);
+  }
+
+  const unsignedIndex = { ...index };
+  delete unsignedIndex.signature;
+  verifyEd25519B64(
+    publicKeyObj,
+    registrySigningPayload(unsignedIndex),
+    index.signature,
+    'registry.json envelope',
+  );
+
+  if (!Array.isArray(index.extensions) || index.extensions.length === 0) {
+    throw new Error('registry.json contains zero extension entries');
+  }
+  if (expectedExtensions !== null && index.extensions.length !== expectedExtensions) {
+    throw new Error(
+      `registry.json extension count ${index.extensions.length} != expected ${expectedExtensions}`,
+    );
+  }
+
+  let verifiedBundles = 0;
+  let verifiedClis = 0;
+  for (const entry of index.extensions) {
+    if (!entry.package || !entry.version) {
+      throw new Error('registry entry missing package or version');
+    }
+    const bundles = entry.bundles ?? {};
+    const bundlePlatforms = Object.keys(bundles);
+    if (bundlePlatforms.length === 0) {
+      throw new Error(`registry entry '${entry.package}@${entry.version}' has no bundles`);
+    }
+    for (const [platform, bundle] of Object.entries(bundles)) {
+      const label = `bundle ${entry.package}@${entry.version} (${platform})`;
+      if (bundle.key_id !== expectedKeyId) {
+        throw new Error(`${label}: key_id '${String(bundle.key_id)}' != expected '${expectedKeyId}'`);
+      }
+      verifyEd25519B64(
+        publicKeyObj,
+        bundleSigningPayload(
+          entry.package,
+          entry.version,
+          platform,
+          bundle.sha256,
+          bundle.manifest_sha256,
+        ),
+        bundle.signature,
+        label,
+      );
+      if (artifactsDir) {
+        const filePath = path.join(artifactsDir, artifactFilenameFromUrl(bundle.url));
+        const actual = await sha256File(filePath);
+        if (actual.sha256 !== bundle.sha256.toLowerCase()) {
+          throw new Error(`${label}: disk sha256 ${actual.sha256} != registry ${bundle.sha256}`);
+        }
+        if (actual.size_bytes !== bundle.size_bytes) {
+          throw new Error(`${label}: disk size ${actual.size_bytes} != registry ${bundle.size_bytes}`);
+        }
+      }
+      verifiedBundles += 1;
+    }
+
+    for (const [platform, cli] of Object.entries(entry.cli ?? {})) {
+      const label = `cli ${entry.package}@${entry.version} (${platform})`;
+      if (cli.key_id !== expectedKeyId) {
+        throw new Error(`${label}: key_id '${String(cli.key_id)}' != expected '${expectedKeyId}'`);
+      }
+      verifyEd25519B64(
+        publicKeyObj,
+        cliSigningPayload(entry.package, entry.version, platform, cli.sha256),
+        cli.signature,
+        label,
+      );
+      if (artifactsDir) {
+        const filePath = path.join(artifactsDir, artifactFilenameFromUrl(cli.url));
+        const actual = await sha256File(filePath);
+        if (actual.sha256 !== cli.sha256.toLowerCase()) {
+          throw new Error(`${label}: disk sha256 ${actual.sha256} != registry ${cli.sha256}`);
+        }
+        if (actual.size_bytes !== cli.size_bytes) {
+          throw new Error(`${label}: disk size ${actual.size_bytes} != registry ${cli.size_bytes}`);
+        }
+      }
+      verifiedClis += 1;
+    }
+  }
+
+  console.log(
+    `verified ${registryPath} (key_id=${expectedKeyId}, sequence=${index.sequence}, extensions=${index.extensions.length}, bundles=${verifiedBundles}, clis=${verifiedClis}${artifactsDir ? ', disk-hashes=ok' : ''})`,
+  );
+}
+
 async function main() {
   const { subcommand, flags } = parseArgs(process.argv.slice(2));
   if (subcommand === 'keygen') {
@@ -1051,12 +1212,15 @@ async function main() {
     await runPack(flags);
   } else if (subcommand === 'index') {
     await runIndex(flags);
+  } else if (subcommand === 'verify') {
+    await runVerify(flags);
   } else {
     console.error(
       'Usage:\n' +
         '  node scripts/build-extension-bundle.mjs keygen [--out-seed <file>] [--json]\n' +
         '  node scripts/build-extension-bundle.mjs pack --ext-dir <dir> --platform <os-arch> --target-dir <dir> --out-dir <dir> [--key-id <id> --signing-key <seed-or-pem>]\n' +
-        '  node scripts/build-extension-bundle.mjs index --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>] [--sequence <N>] [--ttl-days <D>] [--key-id <id> --signing-key-env <VAR>]',
+        '  node scripts/build-extension-bundle.mjs index --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>] [--sequence <N>] [--ttl-days <D>] [--key-id <id> --signing-key-env <VAR>]\n' +
+        '  node scripts/build-extension-bundle.mjs verify --registry <registry.json> --key-id <id> --public-key <b64url> [--dir <release-files>] [--expected-extensions <N>]',
     );
     process.exit(1);
   }

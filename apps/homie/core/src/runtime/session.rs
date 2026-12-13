@@ -324,6 +324,11 @@ fn handle_data_frame(
             };
             let (chat_snap, avatar_snap, uncached_blobs, dnd, bubble_shown) = {
                 let mut guard = shared.write_state();
+                let reply_preview = if is_assistant {
+                    guard.chat.non_adjacent_reply_preview(&event)
+                } else {
+                    None
+                };
                 let uncached = guard.chat.ingest_live_event(&event);
                 let dnd = guard.preferences.dnd;
                 let avatar = if is_assistant {
@@ -333,13 +338,12 @@ fn handle_data_frame(
                             id: seq,
                             text,
                             truncated,
+                            reply_preview,
                         });
                     } else {
                         guard.unread_count = guard.unread_count.saturating_add(1);
                     }
                     Some(guard.avatar_intent())
-                } else if is_user {
-                    guard.clear_bubbles().then(|| guard.avatar_intent())
                 } else {
                     None
                 };
@@ -379,6 +383,34 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
             tracing::info!(turn_id, capability = %name, "foreground stream capability call");
             None
         }
+        StreamFrame::TrajectoryBound {
+            triggers,
+            base_version,
+        } => {
+            tracing::debug!(
+                turn_id,
+                trigger_count = triggers.len(),
+                base_version,
+                "foreground trajectory bound"
+            );
+            None
+        }
+        StreamFrame::TrajectoryCoalesced { into_turn_id } => {
+            tracing::debug!(turn_id, into_turn_id, "foreground trajectory coalesced");
+            None
+        }
+        StreamFrame::TrajectoryRebased {
+            base_version,
+            retry,
+        } => {
+            tracing::debug!(
+                turn_id,
+                base_version,
+                retry,
+                "foreground trajectory rebased"
+            );
+            None
+        }
         StreamFrame::End { event_id } => {
             tracing::info!(turn_id, ?event_id, "foreground stream ended");
             None
@@ -389,13 +421,13 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
     };
     let (chat_snap, avatar_snap, started_turn) = {
         let mut guard = shared.write_state();
-        let started_turn = guard.chat.snapshot().stream.turn_id != Some(turn_id)
-            && !matches!(frame, StreamFrame::End { .. });
+        let started_turn =
+            guard.chat.is_new_turn(turn_id) && !matches!(frame, StreamFrame::End { .. });
         let prev_activity = guard.chat.activity();
-        let prev_capability = guard.chat.active_capability().map(str::to_owned);
-        guard.chat.apply_stream_frame(turn_id, frame);
+        let prev_capability = guard.chat.active_capability();
+        let chat_changed = guard.chat.apply_stream_frame(turn_id, frame);
         let mut avatar_changed = guard.chat.activity() != prev_activity
-            || guard.chat.active_capability() != prev_capability.as_deref();
+            || guard.chat.active_capability() != prev_capability;
         if let Some(err_msg) = stream_error {
             shared.record_cue(&mut guard, AvatarCueKind::Error);
             if !guard.preferences.dnd {
@@ -404,12 +436,13 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
                     id: seq,
                     text: format!("出错了：{err_msg}"),
                     truncated: false,
+                    reply_preview: None,
                 });
             }
             avatar_changed = true;
         }
         (
-            guard.chat.snapshot(),
+            chat_changed.then(|| guard.chat.snapshot()),
             avatar_changed.then(|| guard.avatar_intent()),
             started_turn,
         )
@@ -417,7 +450,9 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
     if started_turn {
         tracing::info!(turn_id, "foreground stream started");
     }
-    shared.emit(HomieEvent::ChatChanged(chat_snap));
+    if let Some(chat) = chat_snap {
+        shared.emit(HomieEvent::ChatChanged(chat));
+    }
     if let Some(avatar) = avatar_snap {
         shared.emit(HomieEvent::AvatarChanged(avatar));
     }

@@ -58,6 +58,7 @@ pub struct SkillFileContent {
 pub struct ResolvedRemoteSkill {
     name: String,
     description: String,
+    requires: Vec<proto::InterfaceRequirement>,
     tree_sha256: String,
     files: Vec<SkillFile>,
 }
@@ -300,8 +301,13 @@ impl SkillRegistry {
     pub async fn put(&self, req: SkillPutRequest) -> Result<SkillRecord> {
         let name = validate_skill_name(&req.name)?;
         let description = validate_skill_description(&req.description)?;
+        proto::validate_interface_requirements(&req.requires).map_err(|reason| {
+            KernelError::InvalidArgument(format!(
+                "invalid interface requirements for skill '{name}': {reason}"
+            ))
+        })?;
         let files = self.resolve_put_files(req.content, req.files).await?;
-        let tree_sha256 = compute_skill_tree_sha256(&name, &description, &files);
+        let tree_sha256 = compute_skill_tree_sha256(&name, &description, &req.requires, &files);
 
         let _guard = self.write_lock.lock().await;
         let previous = {
@@ -323,6 +329,7 @@ impl SkillRegistry {
             name: name.clone(),
             description,
             source: None,
+            requires: req.requires,
             tree_sha256,
             files,
             updated_at: self.clock.now_ms(),
@@ -501,11 +508,18 @@ impl SkillRegistry {
                     "remote skill '{name}' must provide a non-empty 'files' manifest"
                 )));
             }
+            proto::validate_interface_requirements(&spec.requires).map_err(|reason| {
+                KernelError::InvalidArgument(format!(
+                    "invalid interface requirements for skill '{name}': {reason}"
+                ))
+            })?;
             let files = self.resolve_multifile_tree(spec.files).await?;
-            let tree_sha256 = compute_skill_tree_sha256(&name, &description, &files);
+            let tree_sha256 =
+                compute_skill_tree_sha256(&name, &description, &spec.requires, &files);
             prepared.push(ResolvedRemoteSkill {
                 name,
                 description,
+                requires: spec.requires,
                 tree_sha256,
                 files,
             });
@@ -649,6 +663,7 @@ impl SkillRegistry {
                 name: item.name.clone(),
                 description: item.description,
                 source: Some(source_id.clone()),
+                requires: item.requires,
                 tree_sha256: item.tree_sha256,
                 files: item.files,
                 updated_at: now_ms,
@@ -866,9 +881,15 @@ fn remote_skill_pin_owner(source_id: &SourceId, epoch: u64) -> String {
     format!("{BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX}{source_id}:{epoch}")
 }
 
-/// Computes the deterministic `"sha256:<64-hex>"` tree digest over a skill's metadata and sorted files.
+/// Computes the deterministic `"sha256:<64-hex>"` tree digest over a skill's metadata,
+/// declared interface requirements, and sorted files.
 #[must_use]
-pub fn compute_skill_tree_sha256(name: &str, description: &str, files: &[SkillFile]) -> String {
+pub fn compute_skill_tree_sha256(
+    name: &str,
+    description: &str,
+    requires: &[proto::InterfaceRequirement],
+    files: &[SkillFile],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_SKILL_TREE);
     hash_len_str(&mut hasher, name);
@@ -879,6 +900,19 @@ pub fn compute_skill_tree_sha256(name: &str, description: &str, files: &[SkillFi
         hash_len_str(&mut hasher, file.blob_id.as_str());
         hasher.update(file.size_bytes.to_be_bytes());
         hasher.update([u8::from(file.executable)]);
+    }
+    if !requires.is_empty() {
+        hasher.update(b"requires\0");
+        hasher.update((u64::try_from(requires.len()).unwrap_or(u64::MAX)).to_be_bytes());
+        for requirement in requires {
+            hash_len_str(&mut hasher, &requirement.interface.to_string());
+            hasher.update(
+                (u64::try_from(requirement.operations.len()).unwrap_or(u64::MAX)).to_be_bytes(),
+            );
+            for op in &requirement.operations {
+                hash_len_str(&mut hasher, op);
+            }
+        }
     }
     format_sha256_digest(&hasher.finalize())
 }

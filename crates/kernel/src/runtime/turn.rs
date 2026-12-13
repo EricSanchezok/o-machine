@@ -23,8 +23,9 @@ use serde_json::json;
 
 use crate::cancel::CancelToken;
 use crate::capability::{
-    BatchDeps, BudgetTracker, Caller, CapabilityRegistry, ObservedCall, RunBudget, StuckDetector,
-    StuckVerdict, execute_batch,
+    BatchDeps, BatchOutcome, BudgetTracker, Caller, CapabilityRegistry, ExecutionMode,
+    ObservedCall, ResourceAccess, RunBudget, StagedAction, StuckDetector, StuckVerdict,
+    execute_batch,
 };
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
@@ -34,6 +35,21 @@ use crate::runtime::inbox::{Envelope, PriorityInbox};
 use crate::runtime::recovery::infer_with_recovery;
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
+
+/// Host decision when an [`ExecutionMode::Speculative`] batch encounters an `Immediate` capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BarrierDecision {
+    /// Execution lease acquired (and any staged actions flushed); re-run this batch directly.
+    ExecuteDirect,
+    /// Committed history advanced or conflicted while waiting for the lease; rebase cleanly.
+    Rebase,
+    /// Batch was preempted or a prerequisite staged flush failed before direct execution;
+    /// record paired error results and optionally append a factual recovery note before continuing.
+    CancelBatch {
+        reason: String,
+        follow_up_note: Option<String>,
+    },
+}
 
 /// Thin adapter trait isolating peripheral policy hooks between Foreground and `Bot`
 /// without polluting the unified [`run_turn`] state machine.
@@ -45,21 +61,64 @@ pub(crate) trait TurnHost: Send + Sync {
     /// Unforgeable [`Caller`] identity passed to capabilities invoked in the current step.
     fn caller(&self) -> Caller;
 
+    /// Execution discipline for capability batches (`Direct` for Bots and leased Foreground turns,
+    /// `Speculative` for unleased Foreground trajectories).
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Direct
+    }
+
     /// Receives borrowed incremental `Text` / `Reasoning` slices during `Oracle::infer`.
     fn on_delta(&self, delta: InferDelta<'_>);
 
     /// Optional live-telemetry hook fired right before executing a step's capability batch.
     fn on_capability_calls(&self, _calls: &[CapabilityCall]) {}
 
-    /// Optional live-telemetry hook fired as each capability call result commits.
-    fn on_capability_result(&self, _call_id: &str, _name: &str, _parts: &[Part], _is_error: bool) {}
+    /// Optional live-telemetry hook fired as each capability call result completes or stages.
+    fn on_capability_result(
+        &self,
+        _call_id: &str,
+        _name: &str,
+        _parts: &[Part],
+        _is_error: bool,
+        _staged: bool,
+    ) {
+    }
 
-    /// Persists an `Assistant` or `CapabilityResult` event onto this agent's authoritative `Timeline`.
-    async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event>;
+    /// Records a single call's resolved scoped resource footprint (`R^res`, `W^res`) and optional
+    /// speculatively buffered [`StagedAction`].
+    fn record_call_effect(
+        &mut self,
+        _access: &ResourceAccess,
+        _staged_action: Option<StagedAction>,
+    ) {
+    }
 
-    /// Commits newly drained `PriorityInbox` [`Envelope`]s as `EventKind::User` onto this agent's
-    /// `Timeline` and `ctx.items` (updating `anchor` / `hop` / channel ingestion cursor as needed).
-    async fn commit_envelopes(&mut self, ctx: &mut Context, envelopes: Vec<Envelope>)
+    /// Optional pre-step gate executed after registering `step_cancel` and before invoking
+    /// `Oracle::infer` (used by unleased Foreground trajectories to wait until lease `L` is free).
+    async fn before_step(&mut self, _cancel: &CancelToken) -> Result<()> {
+        Ok(())
+    }
+
+    /// Invoked when an [`ExecutionMode::Speculative`] batch hits at least one `Immediate` capability.
+    async fn on_immediate_barrier(
+        &mut self,
+        _immediate_names: &[String],
+        _cancel: &CancelToken,
+    ) -> Result<BarrierDecision> {
+        Ok(BarrierDecision::ExecuteDirect)
+    }
+
+    /// Records an `Assistant`, `CapabilityResult`, or guardrail `User` step event (persisting
+    /// directly onto `Timeline::Bot` for Bots, or buffering in memory for Foreground trajectories).
+    async fn record_step_event(
+        &mut self,
+        kind: EventKind,
+        interrupted: bool,
+    ) -> Result<Option<Event>>;
+
+    /// Records newly drained `PriorityInbox` [`Envelope`]s as `EventKind::User` onto this agent's
+    /// tape or in-memory trajectory and appends them to `ctx.items`.
+    async fn record_envelopes(&mut self, ctx: &mut Context, envelopes: Vec<Envelope>)
     -> Result<()>;
 
     /// Persists or updates ground-truth `Usage` immediately after every completed or cancelled
@@ -106,9 +165,11 @@ impl Drop for AbortOnDrop {
 #[derive(Debug, Clone)]
 pub(crate) enum TurnOutcome {
     /// Model emitted `final_response` (`calls.is_empty()`) and `PriorityInbox` was verified empty.
-    Completed { final_event: Event },
+    Completed { final_event: Option<Event> },
     /// Turn was terminated cooperatively via `turn_abort` (`Cancel`, `stop`, `close`, or `shutdown`).
     Aborted { partial_event: Option<Event> },
+    /// Speculative trajectory must rebase onto a newer committed Foreground snapshot.
+    NeedsRebase,
 }
 
 /// Shared execution dependencies for [`run_turn`].
@@ -159,7 +220,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let (step_cancel, step_guard) = inbox.begin_step(turn_abort);
-        if step_cancel.is_cancelled() {
+        if !await_step_gate(host, &step_cancel).await? {
             drop(step_guard);
             if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
                 return Ok(aborted);
@@ -185,19 +246,17 @@ pub(crate) async fn run_turn<H: TurnHost>(
 
         if outcome.is_cancelled() || step_cancel.is_cancelled() {
             drop(step_guard);
-            let partial = commit_interrupted_turn(host, ctx, outcome.turn).await?;
-            if turn_abort.is_cancelled() {
-                return Ok(TurnOutcome::Aborted {
-                    partial_event: partial,
-                });
+            if let Some(aborted) =
+                finish_interrupted_step(host, ctx, inbox, outcome.turn, turn_abort).await?
+            {
+                return Ok(aborted);
             }
-            drain_and_commit_envelopes(host, ctx, inbox).await?;
             continue;
         }
 
         let calls = outcome.turn.calls.clone();
         let assistant_event =
-            commit_and_append_item(host, ctx, EventKind::Assistant(outcome.turn), false).await?;
+            record_and_append_item(host, ctx, EventKind::Assistant(outcome.turn), false).await?;
 
         if calls.is_empty() {
             drop(step_guard);
@@ -218,33 +277,80 @@ pub(crate) async fn run_turn<H: TurnHost>(
 
         if let Some(reason) = usage_breach {
             drop(step_guard);
-            commit_skipped_results(host, ctx, &calls, "skipped: run budget exceeded", false)
-                .await?;
-            return Err(KernelError::GuardrailExceeded {
-                actor: host.actor_id().to_owned(),
-                reason,
-            });
+            return reject_calls_on_budget_breach(host, ctx, &calls, reason).await;
         }
 
-        let committed =
-            run_and_commit_calls(deps, host, ctx, &calls, &budget_tracker, &step_cancel).await?;
+        let batch_outcome =
+            run_and_record_calls(deps, host, ctx, &calls, &budget_tracker, &step_cancel).await?;
         let step_was_preempted = step_cancel.is_cancelled();
         drop(step_guard);
 
+        let (result_kinds, last_event) = match batch_outcome {
+            CallBatchResult::NeedsRebase => return Ok(TurnOutcome::NeedsRebase),
+            CallBatchResult::CancelledBatch => {
+                if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
+                    return Ok(aborted);
+                }
+                continue;
+            }
+            CallBatchResult::Completed { kinds, last_event } => (kinds, last_event.map(|ev| *ev)),
+        };
+
         if turn_abort.is_cancelled() {
             return Ok(TurnOutcome::Aborted {
-                partial_event: committed.into_iter().last(),
+                partial_event: last_event,
             });
         }
         if !step_was_preempted {
-            let obs = pair_observations(&calls, &committed);
+            let obs = pair_observations(&calls, &result_kinds);
             check_stuck_detector(deps, host, ctx, &mut stuck_detector, &obs).await?;
         }
 
-        drain_and_commit_envelopes(host, ctx, inbox).await?;
+        drain_and_record_envelopes(host, ctx, inbox).await?;
         host.maybe_compact_after_step(&outcome.usage, Some(ctx))
             .await?;
     }
+}
+
+async fn await_step_gate<H: TurnHost>(host: &mut H, step_cancel: &CancelToken) -> Result<bool> {
+    if step_cancel.is_cancelled() {
+        return Ok(false);
+    }
+    match host.before_step(step_cancel).await {
+        Ok(()) => Ok(true),
+        Err(KernelError::Cancelled) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+async fn reject_calls_on_budget_breach<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    calls: &[CapabilityCall],
+    reason: String,
+) -> Result<TurnOutcome> {
+    record_skipped_results(host, ctx, calls, "skipped: run budget exceeded", false).await?;
+    Err(KernelError::GuardrailExceeded {
+        actor: host.actor_id().to_owned(),
+        reason,
+    })
+}
+
+async fn finish_interrupted_step<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    inbox: &PriorityInbox,
+    turn: AssistantTurn,
+    turn_abort: &CancelToken,
+) -> Result<Option<TurnOutcome>> {
+    let partial = record_interrupted_turn(host, ctx, turn).await?;
+    if turn_abort.is_cancelled() {
+        return Ok(Some(TurnOutcome::Aborted {
+            partial_event: partial,
+        }));
+    }
+    drain_and_record_envelopes(host, ctx, inbox).await?;
+    Ok(None)
 }
 
 async fn abort_or_drain<H: TurnHost>(
@@ -258,7 +364,7 @@ async fn abort_or_drain<H: TurnHost>(
             partial_event: None,
         }));
     }
-    drain_and_commit_envelopes(host, ctx, inbox).await?;
+    drain_and_record_envelopes(host, ctx, inbox).await?;
     Ok(None)
 }
 
@@ -268,9 +374,9 @@ async fn finish_no_call_step<H: TurnHost>(
     inbox: &PriorityInbox,
     usage: &Usage,
     usage_breach: Option<String>,
-    assistant_event: Event,
+    assistant_event: Option<Event>,
 ) -> Result<Option<TurnOutcome>> {
-    if drain_and_commit_envelopes(host, ctx, inbox).await? {
+    if drain_and_record_envelopes(host, ctx, inbox).await? {
         if let Some(reason) = usage_breach {
             return Err(KernelError::GuardrailExceeded {
                 actor: host.actor_id().to_owned(),
@@ -286,7 +392,7 @@ async fn finish_no_call_step<H: TurnHost>(
     }))
 }
 
-async fn drain_and_commit_envelopes<H: TurnHost>(
+async fn drain_and_record_envelopes<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     inbox: &PriorityInbox,
@@ -295,18 +401,27 @@ async fn drain_and_commit_envelopes<H: TurnHost>(
     if batch.is_empty() {
         return Ok(false);
     }
-    host.commit_envelopes(ctx, batch).await?;
+    host.record_envelopes(ctx, batch).await?;
     Ok(true)
 }
 
-async fn run_and_commit_calls<H: TurnHost>(
+enum CallBatchResult {
+    Completed {
+        kinds: Vec<EventKind>,
+        last_event: Option<Box<Event>>,
+    },
+    CancelledBatch,
+    NeedsRebase,
+}
+
+async fn run_and_record_calls<H: TurnHost>(
     deps: &TurnDeps<'_>,
     host: &mut H,
     ctx: &mut Context,
     calls: &[CapabilityCall],
     budget_tracker: &BudgetTracker,
     step_cancel: &CancelToken,
-) -> Result<Vec<Event>> {
+) -> Result<CallBatchResult> {
     host.on_capability_calls(calls);
     let caller = host.caller();
     let call_cancel = step_cancel.child();
@@ -321,38 +436,49 @@ async fn run_and_commit_calls<H: TurnHost>(
         }))
     });
 
-    let batch = execute_batch(
-        BatchDeps {
-            registry: deps.registry,
-            hooks: deps.hooks,
-            blobs: deps.blobs,
-            telemetry: deps.telemetry,
-            clock: deps.clock,
-            metrics: deps.metrics,
-            bot_policy: deps.bot_policy,
-            bot_labels: deps.bot_labels,
-            idle_timeout: deps.capability_idle_timeout,
-            max_inline_bytes: deps.max_inline_bytes,
-        },
-        calls,
-        &caller,
-        &call_cancel,
-    )
-    .await;
+    let batch_deps = BatchDeps {
+        registry: deps.registry,
+        hooks: deps.hooks,
+        blobs: deps.blobs,
+        telemetry: deps.telemetry,
+        clock: deps.clock,
+        metrics: deps.metrics,
+        bot_policy: deps.bot_policy,
+        bot_labels: deps.bot_labels,
+        idle_timeout: deps.capability_idle_timeout,
+        max_inline_bytes: deps.max_inline_bytes,
+    };
+
+    let completed =
+        match execute_batch_with_barrier(batch_deps, host, ctx, calls, &caller, &call_cancel)
+            .await?
+        {
+            BarrierExecution::Completed(items) => items,
+            BarrierExecution::ShortCircuit(result) => {
+                drop(budget_timer);
+                return Ok(result);
+            }
+        };
     drop(budget_timer);
 
-    let mut committed = Vec::with_capacity(calls.len());
-    for (call, (result_kind, interrupted)) in calls.iter().zip(batch.results) {
-        let event = commit_and_append_item(host, ctx, result_kind, interrupted).await?;
+    let mut kinds = Vec::with_capacity(calls.len());
+    let mut last_event = None;
+    for (call, item) in calls.iter().zip(completed) {
+        host.record_call_effect(&item.access, item.staged_action);
         if let EventKind::CapabilityResult {
             call_id,
             parts,
             is_error,
-        } = &event.kind
+        } = &item.result
         {
-            host.on_capability_result(call_id, &call.name, parts, *is_error);
+            host.on_capability_result(call_id, &call.name, parts, *is_error, item.staged);
         }
-        committed.push(event);
+        let event =
+            record_and_append_item(host, ctx, item.result.clone(), item.interrupted).await?;
+        if let Some(ev) = event {
+            last_event = Some(Box::new(ev));
+        }
+        kinds.push(item.result);
     }
 
     if budget_expired.load(Ordering::Acquire) {
@@ -363,17 +489,89 @@ async fn run_and_commit_calls<H: TurnHost>(
         });
     }
 
-    Ok(committed)
+    Ok(CallBatchResult::Completed { kinds, last_event })
+}
+
+enum BarrierExecution {
+    Completed(Vec<crate::capability::BatchCallOutcome>),
+    ShortCircuit(CallBatchResult),
+}
+
+async fn execute_batch_with_barrier<H: TurnHost>(
+    batch_deps: BatchDeps<'_>,
+    host: &mut H,
+    ctx: &mut Context,
+    calls: &[CapabilityCall],
+    caller: &Caller,
+    call_cancel: &CancelToken,
+) -> Result<BarrierExecution> {
+    match execute_batch(
+        batch_deps,
+        calls,
+        caller,
+        host.execution_mode(),
+        call_cancel,
+    )
+    .await
+    {
+        BatchOutcome::Completed(items) => Ok(BarrierExecution::Completed(items)),
+        BatchOutcome::ImmediateBarrier { immediate_names } => {
+            match host
+                .on_immediate_barrier(&immediate_names, call_cancel)
+                .await?
+            {
+                BarrierDecision::Rebase => {
+                    Ok(BarrierExecution::ShortCircuit(CallBatchResult::NeedsRebase))
+                }
+                BarrierDecision::CancelBatch {
+                    reason,
+                    follow_up_note,
+                } => {
+                    record_skipped_results(host, ctx, calls, &reason, true).await?;
+                    if let Some(note) = follow_up_note {
+                        let _ = record_and_append_item(
+                            host,
+                            ctx,
+                            EventKind::User {
+                                parts: vec![Part::text(note)],
+                            },
+                            false,
+                        )
+                        .await?;
+                    }
+                    Ok(BarrierExecution::ShortCircuit(
+                        CallBatchResult::CancelledBatch,
+                    ))
+                }
+                BarrierDecision::ExecuteDirect => {
+                    match execute_batch(
+                        batch_deps,
+                        calls,
+                        caller,
+                        ExecutionMode::Direct,
+                        call_cancel,
+                    )
+                    .await
+                    {
+                        BatchOutcome::Completed(items) => Ok(BarrierExecution::Completed(items)),
+                        BatchOutcome::ImmediateBarrier { .. } => {
+                            Ok(BarrierExecution::ShortCircuit(CallBatchResult::NeedsRebase))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn pair_observations<'a>(
     calls: &'a [CapabilityCall],
-    committed_results: &'a [Event],
+    result_kinds: &'a [EventKind],
 ) -> Vec<ObservedCall<'a>> {
     calls
         .iter()
-        .zip(committed_results.iter())
-        .filter_map(|(call, event)| match &event.kind {
+        .zip(result_kinds.iter())
+        .filter_map(|(call, kind)| match kind {
             EventKind::CapabilityResult {
                 parts, is_error, ..
             } => Some(ObservedCall {
@@ -399,7 +597,7 @@ async fn check_stuck_detector<H: TurnHost>(
             let warn_kind = EventKind::User {
                 parts: vec![Part::text(warning)],
             };
-            commit_and_append_item(host, ctx, warn_kind, false).await?;
+            let _ = record_and_append_item(host, ctx, warn_kind, false).await?;
             Ok(())
         }
         StuckVerdict::Abort(reason) => {
@@ -416,7 +614,7 @@ async fn check_stuck_detector<H: TurnHost>(
     }
 }
 
-async fn commit_interrupted_turn<H: TurnHost>(
+async fn record_interrupted_turn<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     turn: AssistantTurn,
@@ -429,11 +627,10 @@ async fn commit_interrupted_turn<H: TurnHost>(
         reasoning: turn.reasoning,
         calls: Vec::new(),
     });
-    let event = commit_and_append_item(host, ctx, partial_kind, true).await?;
-    Ok(Some(event))
+    record_and_append_item(host, ctx, partial_kind, true).await
 }
 
-async fn commit_skipped_results<H: TurnHost>(
+async fn record_skipped_results<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     calls: &[CapabilityCall],
@@ -446,18 +643,18 @@ async fn commit_skipped_results<H: TurnHost>(
             parts: vec![Part::text(message)],
             is_error: true,
         };
-        commit_and_append_item(host, ctx, kind, interrupted).await?;
+        let _ = record_and_append_item(host, ctx, kind, interrupted).await?;
     }
     Ok(())
 }
 
-async fn commit_and_append_item<H: TurnHost>(
+async fn record_and_append_item<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     kind: EventKind,
     interrupted: bool,
-) -> Result<Event> {
-    let event = host.commit_step_event(kind.clone(), interrupted).await?;
+) -> Result<Option<Event>> {
+    let event = host.record_step_event(kind.clone(), interrupted).await?;
     ctx.items.push(kind);
     Ok(event)
 }
@@ -491,7 +688,8 @@ pub(crate) fn prepend_attribution(header: &str, mut parts: Vec<Part>) -> Vec<Par
     }
 }
 
-/// Builds a `[source: <id> (<kind>)]` attribution header for an external [`Source`].
+/// Builds a `[source: <id> (<kind>)]` attribution header for a direct external [`Source`]
+/// (e.g. Control/Extension `bot.talk` without a persisted channel message ID).
 pub(crate) fn format_source_header(source: &Source) -> String {
     match source
         .meta
@@ -503,6 +701,31 @@ pub(crate) fn format_source_header(source: &Source) -> String {
             format!("[source: {} ({}, \"{label}\")]", source.id, source.kind)
         }
         _ => format!("[source: {} ({})]", source.id, source.kind),
+    }
+}
+
+/// Builds a `[source: <id> (<kind>) #<event_id>]` (plus optional `reply_to=#<ref_id>`)
+/// attribution header for an external channel message delivered to Foreground.
+pub(crate) fn format_channel_source_header(
+    source: &Source,
+    event_id: u64,
+    reply_to: Option<u64>,
+) -> String {
+    let reply_suffix = reply_to.map_or_else(String::new, |id| format!(" reply_to=#{id}"));
+    match source
+        .meta
+        .get("label")
+        .and_then(proto::Value::as_str)
+        .map(str::trim)
+    {
+        Some(label) if !label.is_empty() => format!(
+            "[source: {} ({}, \"{label}\") #{event_id}{reply_suffix}]",
+            source.id, source.kind
+        ),
+        _ => format!(
+            "[source: {} ({}) #{event_id}{reply_suffix}]",
+            source.id, source.kind
+        ),
     }
 }
 

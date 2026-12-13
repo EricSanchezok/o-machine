@@ -468,6 +468,7 @@ async fn assert_remote_extension_readonly_skills(
                 description: "denied".to_owned(),
                 files: Vec::new(),
                 content: Some("# denied".to_owned()),
+                requires: Vec::new(),
             })
             .await,
         Err(GatewayError::Unauthorized(_))

@@ -174,6 +174,7 @@ impl BrowserManager {
         vec![CapabilityGroup {
             name: group_name.clone(),
             exposure: AgentExposure::Bot,
+            interface: proto::InterfaceContract::parse("browser@1.0").ok(),
             claim: Some(claim),
             instructions: Some(instructions),
             entries: vec![
@@ -768,6 +769,7 @@ fn open_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -814,6 +816,7 @@ fn snapshot_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -883,6 +886,7 @@ fn act_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -914,6 +918,7 @@ fn download_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -978,6 +983,7 @@ fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -1017,6 +1023,7 @@ fn handoff_capability_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 

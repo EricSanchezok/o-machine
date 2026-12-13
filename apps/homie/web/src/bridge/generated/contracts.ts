@@ -140,15 +140,151 @@ name: string | null,
  */
 presignedUrl: string | null, };
 
-export type ChatToolStatus = "running" | "ok" | "error";
+export type ChatDeliveryState = { "state": "settled" } | { "state": "sending" } | { "state": "delivered" } | { "state": "processing",
+/**
+ * Active Foreground trajectory sequence ID owning this message.
+ */
+turnId: number, } | { "state": "failed",
+/**
+ * Concise failure explanation.
+ */
+message: string, };
 
-export type ChatToolCall = {
+export type ChatPresenceKind = "idle" | "thinking" | "working" | "replying";
+
+export type ChatActivity = {
+/**
+ * Number of concurrently active non-silent Foreground trajectories (`0` when idle).
+ */
+activeCount: number,
+/**
+ * Highest-priority human-friendly presence across active trajectories.
+ */
+kind: ChatPresenceKind,
+/**
+ * Most recent unbound failure (e.g. proactive/heartbeat turn error) if any.
+ */
+lastError: string | null, };
+
+export type ChatMessage = {
+/**
+ * Stable event ID (`ev_<id>`) or optimistic idempotency key.
+ */
+id: string,
+/**
+ * Server-assigned monotonic event ID once committed (`None` while optimistic/pending).
+ */
+eventId: number | null,
+/**
+ * Optional same-channel causal reply target (`Event::id` on `Timeline::Channel`).
+ */
+replyTo: number | null,
+/**
+ * Message author role.
+ */
+role: ChatMessageRole,
+/**
+ * Ordered content parts.
+ */
+parts: Array<ChatPart>,
+/**
+ * Unix epoch timestamp in milliseconds.
+ */
+timestampMs: number,
+/**
+ * `true` while awaiting `DataServerFrame::Ack`.
+ */
+pending: boolean,
+/**
+ * `true` if the turn was interrupted/preempted before natural completion.
+ */
+interrupted: boolean,
+/**
+ * Live IM delivery/processing status for in-flight or failed user messages.
+ */
+delivery: ChatDeliveryState, };
+
+export type ChatSnapshot = {
+/**
+ * Chronologically ordered channel messages.
+ */
+messages: Array<ChatMessage>,
+/**
+ * Pure-IM live Foreground presence across concurrent trajectories.
+ */
+activity: ChatActivity,
+/**
+ * Whether older history pages exist before [`Self::oldest_event_id`].
+ */
+hasMoreHistory: boolean,
+/**
+ * Lowest committed event ID currently loaded (pagination cursor).
+ */
+oldestEventId: number | null, };
+
+export type SendMessageInput = {
+/**
+ * UTF-8 message text (may be empty if `attachment_paths` is non-empty).
+ */
+text: string,
+/**
+ * Optional local file paths to upload to `BlobStore` and attach as `Part::Blob`.
+ */
+attachmentPaths: Array<string>,
+/**
+ * Submit with `Priority::Urgent` preemption instead of default `Priority::High`.
+ */
+urgent: boolean,
+/**
+ * Optional same-channel `Event::id` being explicitly replied to (`Spec 0029`).
+ */
+replyTo: number | null, };
+
+export type ChatHistoryInput = {
+/**
+ * Exclusive upper bound `Event::id` (`None` fetches the latest page).
+ */
+beforeId: number | null,
+/**
+ * Maximum messages to return (`1..=100`, default `50`).
+ */
+limit: number | null, };
+
+export type ChatSearchInput = {
+/**
+ * Non-empty search query string.
+ */
+query: string,
+/**
+ * Maximum matches to return (`1..=50`, default `25`).
+ */
+limit: number | null, };
+
+export type ChatSearchResult = {
+/**
+ * Matching channel messages ordered newest-first.
+ */
+matches: Array<ChatMessage>,
+/**
+ * Whether additional search results exist before [`Self::next_before_id`].
+ */
+hasMore: boolean,
+/**
+ * Cursor event ID for fetching older matches.
+ */
+nextBeforeId: number | null, };
+
+export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
+
+export type BotToolStatus = "running" | "staged" | "ok" | "error";
+
+export type BotToolCall = {
 /**
  * Correlation identifier pairing `CapabilityCall` with `CapabilityResult`.
  */
 callId: string,
 /**
- * Tool/capability name (e.g. `"memory_write"`, `"spawn"`, `"workspace_exec"`).
+ * Tool/capability name (e.g. `"workspace_exec"`, `"memory_recall"`).
  */
 name: string,
 /**
@@ -160,9 +296,9 @@ argsSummary: string,
  */
 argsJson: string,
 /**
- * Current lifecycle status (`running`, `ok`, `error`).
+ * Current lifecycle status (`running`, `staged`, `ok`, `error`).
  */
-status: ChatToolStatus,
+status: BotToolStatus,
 /**
  * Optional single-line output/error summary shown on the step row.
  */
@@ -176,137 +312,41 @@ outputText: string | null,
  */
 durationMs: number | null, };
 
-export type ChatMessage = {
+export type BotExecutionTrace = {
 /**
- * Stable event ID (`ev_<id>`) or optimistic idempotency key.
- */
-id: string,
-/**
- * Server-assigned monotonic event ID once committed (`None` while optimistic/pending).
- */
-eventId: number | null,
-/**
- * Message author role.
- */
-role: ChatMessageRole,
-/**
- * Ordered content parts.
- */
-parts: Array<ChatPart>,
-/**
- * Non-`send` Foreground tool invocations executed for this assistant reply.
- */
-tools: Array<ChatToolCall>,
-/**
- * Unix epoch timestamp in milliseconds.
- */
-timestampMs: number,
-/**
- * `true` while awaiting `DataServerFrame::Ack`.
- */
-pending: boolean,
-/**
- * `true` if the turn was interrupted/preempted before natural completion.
- */
-interrupted: boolean, };
-
-export type StreamPreview = {
-/**
- * Whether a Foreground turn is currently executing on `oms`.
- */
-active: boolean,
-/**
- * `true` during silent post-`send` wrap-up (hides redundant thinking unless a new tool runs).
- */
-silent: boolean,
-/**
- * Active turn sequence ID reported by `DataServerFrame::Stream`.
+ * Active or completed Bot turn sequence ID.
  */
 turnId: number | null,
 /**
- * Live internal reasoning/monologue buffer (viewable only if expanded during live thinking).
+ * Bounded reasoning/monologue text captured during the turn.
  */
 thinkingText: string,
 /**
- * Ordered non-`send` tool calls running or completed in the current live phase.
+ * Ordered tool invocations executed during this turn.
  */
-steps: Array<ChatToolCall>,
+steps: Array<BotToolCall>,
 /**
- * Most recently active capability name (including `"send"` for Pet delivery posture).
+ * Currently running capability name, if any.
  */
 activeCapability: string | null,
 /**
- * Optional non-fatal stream error diagnostic.
+ * Last turn-level error emitted before termination, if any.
  */
 lastError: string | null, };
 
-export type ChatSnapshot = {
+export type BotWorkspaceBinding = {
 /**
- * Ordered user-visible channel messages (ascending chronological order).
+ * Primary project root directory path bound to this Bot.
  */
-messages: Array<ChatMessage>,
+rootDir: string,
 /**
- * Live ephemeral streaming telemetry.
+ * Optional additional subdirectories mounted alongside `root_dir`.
  */
-stream: StreamPreview,
+subDirs: Array<string>,
 /**
- * Whether older persisted messages remain available for `load_history`.
+ * Optional owning workspace extension ID (e.g. `ws-homie-...` or `workspace`).
  */
-hasMoreHistory: boolean,
-/**
- * Oldest loaded server event ID (`before_id` cursor for `load_history`).
- */
-oldestEventId: number | null, };
-
-export type SendMessageInput = {
-/**
- * UTF-8 message body.
- */
-text: string,
-/**
- * Optional local file paths to upload via `BlobsApi::upload`.
- */
-attachmentPaths: Array<string>,
-/**
- * Send with `Priority::Urgent` (barge-in preemption) instead of default `Priority::High`.
- */
-urgent: boolean, };
-
-export type ChatHistoryInput = {
-/**
- * Load messages strictly older than this server `event_id` (`None` fetches latest page).
- */
-beforeId: number | null,
-/**
- * Optional page size cap (defaults to `50`).
- */
-limit: number | null, };
-
-export type ChatSearchInput = {
-/**
- * Keyword substring to search for.
- */
-query: string,
-/**
- * Optional maximum number of matched messages to return (defaults to `25`).
- */
-limit: number | null, };
-
-export type ChatSearchResult = {
-/**
- * Matched messages in descending/server order.
- */
-matches: Array<ChatMessage>,
-/**
- * Whether additional matches exist before `next_before_id`.
- */
-hasMore: boolean,
-/**
- * Cursor for continuing search pagination.
- */
-nextBeforeId: number | null, };
-
-export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
+workspaceExtensionId: string | null, };
 
 export type BotSummary = {
 /**
@@ -667,7 +707,11 @@ text: string,
 /**
  * `true` when the underlying reply exceeded the preview budget or contains fenced code blocks.
  */
-truncated: boolean, };
+truncated: boolean,
+/**
+ * Optional single-line preview of the referenced user message strictly when replying out-of-order.
+ */
+replyPreview: string | null, };
 
 export type AvatarIntent = {
 /**
@@ -1075,7 +1119,7 @@ export type OracleModelDefaults = {
  */
 defaultModel: string,
 /**
- * Optional default reasoning effort for Foreground turns (`None` = provider default).
+ * Optional independent reasoning effort for `default_model` (`None` = provider default).
  */
 defaultReasoningEffort: OracleReasoningEffort | null,
 /**
@@ -1083,13 +1127,25 @@ defaultReasoningEffort: OracleReasoningEffort | null,
  */
 botModel: string | null,
 /**
- * Optional default reasoning effort for specialist Bot turns (`None` = provider default).
+ * Optional independent reasoning effort for `bot_model` (`None` = provider default).
  */
 botReasoningEffort: OracleReasoningEffort | null,
 /**
  * Optional auxiliary model route/ID for Bot status distillation & extension inference (`None` = inherits `default_model`).
  */
-utilityModel: string | null, };
+utilityModel: string | null,
+/**
+ * Optional independent reasoning effort for `utility_model` (`None` = provider default).
+ */
+utilityReasoningEffort: OracleReasoningEffort | null,
+/**
+ * Optional Tier-2 semantic commutativity arbiter model (`None` = inherits `utility_model`, then `default_model`).
+ */
+arbiterModel: string | null,
+/**
+ * Optional independent reasoning effort for `arbiter_model` (`None` = provider default).
+ */
+arbiterReasoningEffort: OracleReasoningEffort | null, };
 
 export type OracleAvailableModel = {
 /**
@@ -1225,7 +1281,19 @@ botReasoningEffort: OracleEffortOverridePatch,
 /**
  * Updates or clears `utility_model` (`Clear` inherits `default_model`).
  */
-utilityModel: OracleModelOverridePatch, };
+utilityModel: OracleModelOverridePatch,
+/**
+ * Updates or clears `utility_reasoning_effort`.
+ */
+utilityReasoningEffort: OracleEffortOverridePatch,
+/**
+ * Updates or clears `arbiter_model` (`Clear` inherits `utility_model` -> `default_model`).
+ */
+arbiterModel: OracleModelOverridePatch,
+/**
+ * Updates or clears `arbiter_reasoning_effort`.
+ */
+arbiterReasoningEffort: OracleEffortOverridePatch, };
 
 export type OracleProviderPutInput = {
 /**

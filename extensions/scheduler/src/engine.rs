@@ -1471,6 +1471,7 @@ impl SchedulerEngine {
                     source_kind: Some("scheduler".to_owned()),
                     source_id: Some(self.own_source_id.clone()),
                     idempotency_key: Some(idempotency_key.to_owned()),
+                    reply_to: None,
                     meta,
                 };
                 let receipt =
@@ -3144,7 +3145,7 @@ fn render_bot_message(
     let _ = writeln!(out, "fired_at: {}", format_rfc3339_in_tz(fired_at_ms, tz));
     let _ = writeln!(
         out,
-        "note: [source: {own_source_id}] is a stateless alarm and does NOT read or forward your final reply. Use {KERNEL_CAPABILITY_TALK}(to: \"foreground\", parts: [...]) whenever you need to report findings or completion."
+        "note: [source: {own_source_id}] is a stateless alarm and does NOT read or forward your final reply. Use {KERNEL_CAPABILITY_TALK}(to: \"foreground\", text: \"...\") whenever you need to report findings or completion."
     );
     if let Some(sig) = signal_summary {
         out.push_str("<trigger_signal_payload>\n");

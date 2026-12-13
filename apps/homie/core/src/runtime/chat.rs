@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Channel timeline ledger (`Timeline::Channel(source_id)`), optimistic `idempotency_key` send
-//! reconciliation, live `StreamFrame` projection, and short-lived `blob.presign` URL caching.
+//! Pure-IM channel timeline ledger (`Timeline::Channel(source_id)`), optimistic `idempotency_key`
+//! send reconciliation, ADR 0030 concurrent multi-trajectory tracking, Spec 0029 bidirectional
+//! `reply_to`, and short-lived `blob.presign` URL caching.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -14,13 +15,13 @@ use bytes::Bytes;
 use proto::control::{BlobDisposition, EventSearchRequest};
 use proto::event::{BlobData, Event, EventKind, Part, Priority, StreamFrame};
 use proto::wire::DataClientFrame;
-use proto::{BlobId, Map, Value};
+use proto::{BlobId, Map};
 use rand::RngExt as _;
 
 use crate::contract::{
-    AvatarCueKind, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput,
-    ChatSearchResult, ChatSnapshot, ChatToolCall, ChatToolStatus, ConnectionState, HomieEvent,
-    SendMessageInput, StreamPreview,
+    AvatarCueKind, ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole,
+    ChatPart, ChatPresenceKind, ChatSearchInput, ChatSearchResult, ChatSnapshot, ConnectionState,
+    HomieEvent, SendMessageInput,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -35,6 +36,11 @@ const PRESIGN_REFRESH_MARGIN_MS: i64 = 30_000;
 /// Default TTL (`240s`, within server `1..=300s` bounds) requested for `blob.presign`.
 pub const DEFAULT_PRESIGN_TTL_SECS: u64 = 240;
 
+const MAX_BUBBLE_PREVIEW_CHARS: usize = 900;
+const MAX_REPLY_PREVIEW_CHARS: usize = 64;
+const MAX_TRACKED_STREAM_HISTORY: usize = 512;
+const MAX_COALESCE_CHAIN_HOPS: usize = 32;
+
 #[derive(Debug, Clone)]
 struct CachedPresign {
     url: String,
@@ -48,44 +54,76 @@ struct PendingSend {
     message: ChatMessage,
 }
 
-const MAX_THINKING_CHARS: usize = 4_096;
-const MAX_ARGS_SUMMARY_CHARS: usize = 72;
-const MAX_OUTPUT_SUMMARY_CHARS: usize = 80;
-const MAX_ARGS_JSON_CHARS: usize = 4_096;
-const MAX_OUTPUT_TEXT_CHARS: usize = 6_144;
+#[derive(Debug, Default, Clone)]
+struct ActiveTurnState {
+    activity: ForegroundActivity,
+    active_capability: Option<String>,
+    running_calls: HashMap<String, String>,
+    trigger_event_ids: Vec<u64>,
+    staged_send: bool,
+    silent: bool,
+    replied: bool,
+    last_error: Option<String>,
+}
 
-/// Preferred argument keys prioritized when generating a compact single-line preview for a tool call.
-const PRIORITY_ARG_KEYS: &[&str] = &[
-    "command", "cmd", "path", "file", "query", "q", "name", "to", "bot_id", "title", "content",
-    "text", "url", "action", "op", "id",
-];
+impl ActiveTurnState {
+    fn recompute_activity(&mut self) {
+        if let Some((_, cap_name)) = self
+            .running_calls
+            .iter()
+            .find(|(_, name)| name.as_str() == "send")
+        {
+            self.active_capability = Some(cap_name.clone());
+            self.activity = ForegroundActivity::Speaking;
+        } else if let Some((_, cap_name)) = self.running_calls.iter().next() {
+            self.active_capability = Some(cap_name.clone());
+            self.activity = ForegroundActivity::Inspecting;
+        } else {
+            self.active_capability = None;
+            self.activity = if self.silent {
+                ForegroundActivity::Idle
+            } else if self.staged_send {
+                ForegroundActivity::Speaking
+            } else {
+                ForegroundActivity::Reasoning
+            };
+        }
+    }
+}
 
-/// In-memory projection of Homie's independent `Timeline::Channel(source_id)` ledger.
+/// Pure-IM in-memory projection of Homie's independent `Timeline::Channel(source_id)` ledger
+/// supporting ADR 0030 concurrent multi-trajectory tracking and Spec 0029 `reply_to` quotes.
 #[derive(Debug, Default)]
 pub struct ChatState {
     committed: BTreeMap<u64, ChatMessage>,
     pending: Vec<PendingSend>,
-    stream: StreamPreview,
-    activity: ForegroundActivity,
+    active_turns: BTreeMap<u64, ActiveTurnState>,
+    event_to_turn: HashMap<u64, u64>,
+    coalesced_into: HashMap<u64, u64>,
+    ended_turns: HashSet<u64>,
+    ended_turn_errors: HashMap<u64, String>,
+    live_delivery: HashMap<u64, ChatDeliveryState>,
+    unbound_error: Option<String>,
     has_more_history: bool,
     last_seen_event_id: u64,
     presign_cache: HashMap<String, CachedPresign>,
-    step_started_at: HashMap<String, i64>,
-    last_attached_event_id: Option<u64>,
 }
 
 impl ChatState {
-    /// Clears all channel messages and stream state (e.g. when switching paired machines).
+    /// Clears all channel messages and concurrent trajectory state (e.g. when switching machines).
     pub fn reset(&mut self) {
         self.committed.clear();
         self.pending.clear();
-        self.stream = StreamPreview::default();
-        self.activity = ForegroundActivity::Idle;
+        self.active_turns.clear();
+        self.event_to_turn.clear();
+        self.coalesced_into.clear();
+        self.ended_turns.clear();
+        self.ended_turn_errors.clear();
+        self.live_delivery.clear();
+        self.unbound_error = None;
         self.has_more_history = false;
         self.last_seen_event_id = 0;
         self.presign_cache.clear();
-        self.step_started_at.clear();
-        self.last_attached_event_id = None;
     }
 
     /// Returns the highest server-committed `Event::id` observed so far.
@@ -94,29 +132,39 @@ impl ChatState {
         self.last_seen_event_id
     }
 
-    /// Returns the current Foreground streaming activity derived from `StreamFrame`s.
-    #[inline]
-    pub const fn activity(&self) -> ForegroundActivity {
-        self.activity
+    /// Returns the highest-priority Foreground activity across all active trajectories.
+    pub fn activity(&self) -> ForegroundActivity {
+        self.aggregate_activity().1
     }
 
-    /// Name of the capability/tool currently executing in the active Foreground stream, if any.
-    #[inline]
-    pub fn active_capability(&self) -> Option<&str> {
-        self.stream.active_capability.as_deref()
+    /// Name of the capability/tool currently executing across active trajectories, if any.
+    pub fn active_capability(&self) -> Option<String> {
+        self.aggregate_activity().2
+    }
+
+    /// Returns `true` when `turn_id` is not yet tracked among active Foreground trajectories.
+    pub fn is_new_turn(&self, turn_id: u64) -> bool {
+        turn_id > 0 && !self.active_turns.contains_key(&turn_id)
     }
 
     /// Records a local optimistic user message prior to receiving `DataServerFrame::Ack`.
-    pub fn record_pending(&mut self, idempotency_key: String, parts: Vec<ChatPart>) {
+    pub fn record_pending(
+        &mut self,
+        idempotency_key: String,
+        parts: Vec<ChatPart>,
+        reply_to: Option<u64>,
+    ) {
+        self.unbound_error = None;
         let message = ChatMessage {
             id: idempotency_key.clone(),
             event_id: None,
+            reply_to,
             role: ChatMessageRole::User,
             parts,
-            tools: Vec::new(),
             timestamp_ms: now_epoch_ms(),
             pending: true,
             interrupted: false,
+            delivery: ChatDeliveryState::Sending,
         };
         self.pending.push(PendingSend {
             idempotency_key,
@@ -131,8 +179,12 @@ impl ChatState {
             .retain(|p| p.idempotency_key != idempotency_key);
     }
 
-    /// Reconciles `DataServerFrame::Ack { idempotency_key, event_id }`.
+    /// Reconciles `DataServerFrame::Ack { idempotency_key, event_id }`, preserving ordering even
+    /// when `StreamFrame::TrajectoryBound` arrived ahead of `Ack`.
     pub fn apply_ack(&mut self, idempotency_key: &str, event_id: u64) {
+        let initial_delivery = self.resolve_delivery_for_event(event_id);
+        self.set_live_delivery(event_id, &initial_delivery);
+
         if self.committed.contains_key(&event_id) {
             self.pending
                 .retain(|p| p.idempotency_key != idempotency_key);
@@ -146,6 +198,7 @@ impl ChatState {
             entry.acked_event_id = Some(event_id);
             entry.message.event_id = Some(event_id);
             entry.message.pending = false;
+            entry.message.delivery = initial_delivery;
         }
     }
 
@@ -167,15 +220,13 @@ impl ChatState {
         dedup_blob_ids(uncached_blobs)
     }
 
-    /// Applies a single persisted channel [`Event`] from historical `Sync` or pagination,
-    /// preserving any in-session tool traces already attached to `event.id`.
+    /// Applies a single persisted channel [`Event`] from historical `Sync` or pagination.
     pub fn ingest_event(&mut self, event: &Event) -> Vec<BlobId> {
         self.ingest_event_inner(event, false)
     }
 
-    /// Applies a live `DataServerFrame::Event`: when an assistant reply arrives during an active
-    /// turn, attaches all collected non-`send` tool steps onto that message and transitions the
-    /// live stream into silent post-`send` wrap-up so routine closing thoughts never flicker.
+    /// Applies a live `DataServerFrame::Event`: reconciles optimistic sends, settles answered
+    /// user messages cleanly, and transitions replied trajectories into silent post-`send` wrap-up.
     pub fn ingest_live_event(&mut self, event: &Event) -> Vec<BlobId> {
         self.ingest_event_inner(event, true)
     }
@@ -184,6 +235,14 @@ impl ChatState {
         if event.id > self.last_seen_event_id {
             self.last_seen_event_id = event.id;
         }
+
+        let matched_pending = self.pending.iter().any(|p| {
+            event
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| p.idempotency_key == key)
+                || p.acked_event_id == Some(event.id)
+        });
         if let Some(ref key) = event.idempotency_key {
             self.pending
                 .retain(|p| p.idempotency_key != *key && p.acked_event_id != Some(event.id));
@@ -192,205 +251,372 @@ impl ChatState {
         }
 
         let (mut msg, uncached_blobs) = self.project_event(event);
-        if let Some(existing) = self.committed.get(&event.id) {
-            msg.tools.clone_from(&existing.tools);
-        }
 
-        if live && matches!(event.kind, EventKind::Assistant(_)) && self.stream.active {
-            let steps = std::mem::take(&mut self.stream.steps);
-            if !steps.is_empty() {
-                msg.tools.extend(steps);
+        if matches!(event.kind, EventKind::User { .. }) {
+            if let Some(delivery) = self.live_delivery.get(&event.id).cloned() {
+                msg.delivery = delivery;
+            } else if live && matched_pending {
+                let resolved = self.resolve_delivery_for_event(event.id);
+                self.set_live_delivery(event.id, &resolved);
+                msg.delivery = resolved;
             }
-            self.last_attached_event_id = Some(event.id);
-            self.stream.silent = true;
-            self.stream.thinking_text.clear();
-            self.stream.active_capability = None;
-            self.activity = ForegroundActivity::Idle;
+        } else if live && matches!(event.kind, EventKind::Assistant(_)) {
+            self.reconcile_live_assistant_reply(event.reply_to);
         }
 
         self.committed.insert(event.id, msg);
         uncached_blobs
     }
 
-    /// Applies an ephemeral live `DataServerFrame::Stream` slice.
-    pub fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) {
-        if self.stream.turn_id != Some(turn_id) {
-            self.stream = StreamPreview {
-                active: true,
-                silent: false,
-                turn_id: Some(turn_id),
-                thinking_text: String::new(),
-                steps: Vec::new(),
-                active_capability: None,
-                last_error: None,
-            };
-            self.step_started_at.clear();
-            self.last_attached_event_id = None;
-        }
-        match frame {
-            StreamFrame::Reasoning { text } | StreamFrame::Text { text } => {
-                self.stream.active = true;
-                if !self.stream.silent {
-                    append_bounded_chars(&mut self.stream.thinking_text, text, MAX_THINKING_CHARS);
-                    if self.stream.active_capability.is_none() {
-                        self.activity = ForegroundActivity::Reasoning;
+    fn reconcile_live_assistant_reply(&mut self, reply_to: Option<u64>) {
+        self.unbound_error = None;
+
+        if let Some(target_ev_id) = reply_to {
+            self.live_delivery.remove(&target_ev_id);
+            if let Some(target_msg) = self.committed.get_mut(&target_ev_id) {
+                target_msg.delivery = ChatDeliveryState::Settled;
+            }
+            if let Some(&raw_turn) = self.event_to_turn.get(&target_ev_id) {
+                let turn_id = self.resolve_chain(raw_turn);
+                if let Some(turn) = self.active_turns.get_mut(&turn_id) {
+                    turn.replied = true;
+                    turn.staged_send = false;
+                    let still_unanswered = turn
+                        .trigger_event_ids
+                        .iter()
+                        .any(|ev_id| self.live_delivery.contains_key(ev_id));
+                    if !still_unanswered {
+                        turn.silent = true;
+                        turn.recompute_activity();
                     }
+                    return;
                 }
             }
-            StreamFrame::CapabilityCall {
-                call_id,
-                name,
-                args,
-            } => {
-                self.apply_capability_call(call_id, name, args);
+            // If `reply_to` quoted an older historical message whose trajectory already ended,
+            // fall through so the active speaking/sole turn that produced this reply still
+            // transitions cleanly to silent wrap-up and settles its own trigger events.
+        }
+
+        // Unquoted reply (or reply quoting a historical message): settle the speaking turn (or the
+        // sole active non-silent turn) cleanly.
+        let target_turn_id = self
+            .active_turns
+            .iter()
+            .find(|(_, t)| t.activity == ForegroundActivity::Speaking && !t.silent)
+            .map(|(id, _)| *id)
+            .or_else(|| {
+                let non_silent: Vec<u64> = self
+                    .active_turns
+                    .iter()
+                    .filter(|(_, t)| !t.silent)
+                    .map(|(id, _)| *id)
+                    .collect();
+                (non_silent.len() == 1).then(|| non_silent[0])
+            });
+
+        if let Some(turn_id) = target_turn_id {
+            let triggers = if let Some(turn) = self.active_turns.get_mut(&turn_id) {
+                turn.replied = true;
+                turn.staged_send = false;
+                turn.silent = true;
+                turn.recompute_activity();
+                turn.trigger_event_ids.clone()
+            } else {
+                Vec::new()
+            };
+            for ev_id in triggers {
+                self.settle_event_delivery(ev_id);
+            }
+        } else if self.active_turns.is_empty() {
+            // Legacy server without streaming frames: settle any waiting Delivered messages.
+            let waiting: Vec<u64> = self
+                .live_delivery
+                .iter()
+                .filter(|(_, d)| matches!(d, ChatDeliveryState::Delivered))
+                .map(|(id, _)| *id)
+                .collect();
+            for ev_id in waiting {
+                self.settle_event_delivery(ev_id);
+            }
+        }
+    }
+
+    /// Applies an ephemeral live `DataServerFrame::Stream` slice.
+    ///
+    /// Returns `true` when observable pure-IM state (`ChatActivity` or any message `delivery`)
+    /// changed, allowing the session bridge to skip emitting redundant `ChatChanged` events on
+    /// high-frequency token deltas.
+    pub fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) -> bool {
+        let before_activity = self.aggregate_activity().0;
+        let mut delivery_changed = false;
+
+        match frame {
+            StreamFrame::TrajectoryBound { triggers, .. } if turn_id > 0 => {
+                delivery_changed = self.apply_trajectory_bound(turn_id, triggers);
+            }
+            StreamFrame::TrajectoryCoalesced { into_turn_id }
+                if turn_id > 0 && *into_turn_id > 0 =>
+            {
+                delivery_changed = self.apply_trajectory_coalesced(turn_id, *into_turn_id);
+            }
+            StreamFrame::TrajectoryRebased { .. } if turn_id > 0 => {
+                if let Some(turn) = self.active_turns.get_mut(&turn_id) {
+                    turn.running_calls.clear();
+                    turn.active_capability = None;
+                    turn.staged_send = false;
+                    turn.silent = false;
+                    turn.last_error = None;
+                    turn.activity = ForegroundActivity::Reasoning;
+                }
+            }
+            StreamFrame::Reasoning { .. } | StreamFrame::Text { .. } if turn_id > 0 => {
+                let turn = self.active_turns.entry(turn_id).or_default();
+                if !turn.silent && !turn.staged_send && turn.running_calls.is_empty() {
+                    turn.activity = ForegroundActivity::Reasoning;
+                }
+            }
+            StreamFrame::CapabilityCall { call_id, name, .. } if turn_id > 0 => {
+                let turn = self.active_turns.entry(turn_id).or_default();
+                if name != "send" {
+                    turn.silent = false;
+                    turn.staged_send = false;
+                }
+                turn.running_calls.insert(call_id.clone(), name.clone());
+                turn.recompute_activity();
             }
             StreamFrame::CapabilityResult {
                 call_id,
                 name,
-                parts,
                 is_error,
-            } => {
-                self.apply_capability_result(call_id, name, parts, *is_error);
+                staged,
+                ..
+            } if turn_id > 0 => {
+                let turn = self.active_turns.entry(turn_id).or_default();
+                turn.running_calls.remove(call_id);
+                if name == "send" && !is_error && *staged {
+                    turn.staged_send = true;
+                }
+                turn.recompute_activity();
             }
             StreamFrame::Error { message, .. } => {
-                self.stream.active = true;
-                self.stream.silent = false;
-                self.stream.last_error = Some(message.clone());
+                delivery_changed = self.apply_stream_error(turn_id, message);
             }
-            StreamFrame::End { .. } => {
-                let trailing = std::mem::take(&mut self.stream.steps);
-                if !trailing.is_empty()
-                    && let Some(ev_id) = self.last_attached_event_id
-                    && let Some(msg) = self.committed.get_mut(&ev_id)
-                {
-                    msg.tools.extend(trailing);
-                }
-                self.clear_stream();
+            StreamFrame::End { .. } if turn_id > 0 => {
+                delivery_changed = self.apply_stream_end(turn_id);
             }
+            _ => {}
         }
+
+        delivery_changed || self.aggregate_activity().0 != before_activity
     }
 
-    fn apply_capability_call(&mut self, call_id: &str, name: &str, args: &Value) {
-        self.stream.active = true;
-        if name == "send" {
-            self.stream.active_capability = Some("send".to_owned());
-            self.activity = ForegroundActivity::Speaking;
-            return;
-        }
-
-        // Any real non-`send` tool call wakes out of silent post-`send` wrap-up cleanly.
-        if self.stream.silent {
-            self.stream.silent = false;
-            self.stream.thinking_text.clear();
-        }
-        self.step_started_at
-            .insert(call_id.to_owned(), now_epoch_ms());
-        self.stream.steps.push(ChatToolCall {
-            call_id: call_id.to_owned(),
-            name: name.to_owned(),
-            args_summary: summarize_tool_args(args),
-            args_json: format_tool_args_json(args),
-            status: ChatToolStatus::Running,
-            output_summary: None,
-            output_text: None,
-            duration_ms: None,
-        });
-        self.stream.active_capability = Some(name.to_owned());
-        self.activity = ForegroundActivity::Inspecting;
-    }
-
-    fn apply_capability_result(
+    fn apply_trajectory_bound(
         &mut self,
-        call_id: &str,
-        name: &str,
-        parts: &[Part],
-        is_error: bool,
-    ) {
-        self.stream.active = true;
-        if name == "send" {
-            if self.stream.active_capability.as_deref() == Some("send") {
-                self.stream.active_capability = self.first_running_step_name();
+        turn_id: u64,
+        triggers: &[proto::TrajectoryTrigger],
+    ) -> bool {
+        self.trim_history_if_needed();
+        self.unbound_error = None;
+        let mut bound_ids = Vec::with_capacity(triggers.len());
+        {
+            let turn = self
+                .active_turns
+                .entry(turn_id)
+                .or_insert_with(|| ActiveTurnState {
+                    activity: ForegroundActivity::Reasoning,
+                    ..ActiveTurnState::default()
+                });
+            for trigger in triggers {
+                if let Some(ev_id) = trigger.channel_event_id {
+                    if !turn.trigger_event_ids.contains(&ev_id) {
+                        turn.trigger_event_ids.push(ev_id);
+                    }
+                    bound_ids.push(ev_id);
+                }
             }
-            if self.stream.silent {
-                self.activity = ForegroundActivity::Idle;
-            }
-            return;
         }
+        let mut delivery_changed = false;
+        let state = ChatDeliveryState::Processing { turn_id };
+        for ev_id in bound_ids {
+            self.event_to_turn.insert(ev_id, turn_id);
+            if self.is_live_user_event(ev_id) && self.set_live_delivery(ev_id, &state) {
+                delivery_changed = true;
+            }
+        }
+        delivery_changed
+    }
 
-        let duration_ms = self
-            .step_started_at
-            .remove(call_id)
-            .map(|started| u64::try_from(now_epoch_ms().saturating_sub(started)).unwrap_or(0));
-        let (output_summary, output_text) = format_tool_output(parts);
-        let status = if is_error {
-            ChatToolStatus::Error
-        } else {
-            ChatToolStatus::Ok
+    fn apply_trajectory_coalesced(&mut self, turn_id: u64, into_turn_id: u64) -> bool {
+        self.trim_history_if_needed();
+        self.coalesced_into.insert(turn_id, into_turn_id);
+        let resolved_target = self.resolve_chain(into_turn_id);
+        let moved_triggers = self
+            .active_turns
+            .remove(&turn_id)
+            .map(|t| t.trigger_event_ids)
+            .unwrap_or_default();
+        {
+            let target_turn =
+                self.active_turns
+                    .entry(resolved_target)
+                    .or_insert_with(|| ActiveTurnState {
+                        activity: ForegroundActivity::Reasoning,
+                        ..ActiveTurnState::default()
+                    });
+            for &ev_id in &moved_triggers {
+                if !target_turn.trigger_event_ids.contains(&ev_id) {
+                    target_turn.trigger_event_ids.push(ev_id);
+                }
+            }
+        }
+        let mut delivery_changed = false;
+        let state = ChatDeliveryState::Processing {
+            turn_id: resolved_target,
         };
-
-        let target = self
-            .stream
-            .steps
-            .iter_mut()
-            .find(|s| s.call_id == call_id)
-            .or_else(|| {
-                let ev_id = self.last_attached_event_id?;
-                self.committed
-                    .get_mut(&ev_id)?
-                    .tools
-                    .iter_mut()
-                    .find(|s| s.call_id == call_id)
-            });
-        if let Some(step) = target {
-            step.status = status;
-            step.output_summary = output_summary;
-            step.output_text = output_text;
-            step.duration_ms = duration_ms;
+        for ev_id in moved_triggers {
+            self.event_to_turn.insert(ev_id, resolved_target);
+            if self.is_live_user_event(ev_id) && self.set_live_delivery(ev_id, &state) {
+                delivery_changed = true;
+            }
         }
+        delivery_changed
+    }
 
-        self.stream.active_capability = self.first_running_step_name();
-        if self.stream.active_capability.is_some() {
-            self.activity = ForegroundActivity::Inspecting;
-        } else if self.stream.silent {
-            self.activity = ForegroundActivity::Idle;
+    fn apply_stream_error(&mut self, turn_id: u64, message: &str) -> bool {
+        if turn_id == 0 {
+            if let Some(entry) = self.pending.iter_mut().find(|p| p.acked_event_id.is_none()) {
+                entry.message.pending = false;
+                entry.message.delivery = ChatDeliveryState::Failed {
+                    message: message.to_owned(),
+                };
+                return true;
+            }
+            self.unbound_error = Some(message.to_owned());
+            return false;
+        }
+        let turn = self.active_turns.entry(turn_id).or_default();
+        turn.silent = false;
+        turn.last_error = Some(message.to_owned());
+        if turn.trigger_event_ids.is_empty() {
+            self.unbound_error = Some(message.to_owned());
+        }
+        false
+    }
+
+    fn apply_stream_end(&mut self, turn_id: u64) -> bool {
+        self.trim_history_if_needed();
+        self.ended_turns.insert(turn_id);
+        let finished = self.active_turns.remove(&turn_id);
+        if self.coalesced_into.contains_key(&turn_id) {
+            return false;
+        }
+        let mut delivery_changed = false;
+        if let Some(turn) = finished {
+            if let Some(err_msg) = turn.last_error
+                && !turn.replied
+            {
+                self.ended_turn_errors.insert(turn_id, err_msg.clone());
+                if turn.trigger_event_ids.is_empty() {
+                    self.unbound_error = Some(err_msg);
+                } else {
+                    let failed = ChatDeliveryState::Failed { message: err_msg };
+                    for ev_id in turn.trigger_event_ids {
+                        if self.set_live_delivery(ev_id, &failed) {
+                            delivery_changed = true;
+                        }
+                    }
+                }
+            } else {
+                for ev_id in turn.trigger_event_ids {
+                    if self.settle_event_delivery(ev_id) {
+                        delivery_changed = true;
+                    }
+                }
+            }
+        }
+        if self.active_turns.is_empty() {
+            let waiting: Vec<u64> = self
+                .live_delivery
+                .iter()
+                .filter(|(_, d)| matches!(d, ChatDeliveryState::Delivered))
+                .map(|(id, _)| *id)
+                .collect();
+            for ev_id in waiting {
+                if self.settle_event_delivery(ev_id) {
+                    delivery_changed = true;
+                }
+            }
+        }
+        delivery_changed
+    }
+
+    /// Cancels one specific tracked trajectory (`Some(turn_id)`) or clears all active trajectories
+    /// (`None`) locally after invoking `timeline.cancel` or on disconnect.
+    pub fn cancel_local_turn(&mut self, turn_id: Option<u64>) {
+        if let Some(tid) = turn_id {
+            let triggers = self
+                .active_turns
+                .remove(&tid)
+                .map(|t| t.trigger_event_ids)
+                .unwrap_or_default();
+            for ev_id in triggers {
+                self.settle_event_delivery(ev_id);
+            }
+            let matching_live: Vec<u64> = self
+                .live_delivery
+                .iter()
+                .filter(|(_, d)| matches!(d, ChatDeliveryState::Processing { turn_id } if *turn_id == tid))
+                .map(|(id, _)| *id)
+                .collect();
+            for ev_id in matching_live {
+                self.settle_event_delivery(ev_id);
+            }
+            if self.active_turns.is_empty() {
+                self.unbound_error = None;
+            }
         } else {
-            self.activity = ForegroundActivity::Reasoning;
+            self.clear_stream();
         }
     }
 
-    fn first_running_step_name(&self) -> Option<String> {
-        self.stream
-            .steps
-            .iter()
-            .find(|s| s.status == ChatToolStatus::Running)
-            .map(|s| s.name.clone())
-    }
-
-    /// Optimistically activates the `Thinking` stream posture immediately after `send_message`
-    /// succeeds so the Pet bubble displays the `思考中` capsule at `t = 0ms` before TTFT arrives.
-    pub fn begin_pending_turn(&mut self) {
-        if !self.stream.active || self.stream.silent {
-            self.stream = StreamPreview {
-                active: true,
-                silent: false,
-                turn_id: None,
-                thinking_text: String::new(),
-                steps: Vec::new(),
-                active_capability: None,
-                last_error: None,
-            };
-            self.step_started_at.clear();
-            self.last_attached_event_id = None;
-            self.activity = ForegroundActivity::Reasoning;
-        }
-    }
-
-    /// Clears active streaming telemetry when a Foreground turn finishes or disconnects.
+    /// Clears all active streaming trajectories when cancelling all turns or disconnecting.
     pub fn clear_stream(&mut self) {
-        self.stream = StreamPreview::default();
-        self.step_started_at.clear();
-        self.last_attached_event_id = None;
-        self.activity = ForegroundActivity::Idle;
+        self.active_turns.clear();
+        self.unbound_error = None;
+        let to_settle: Vec<u64> = self
+            .live_delivery
+            .iter()
+            .filter(|(_, d)| {
+                matches!(
+                    d,
+                    ChatDeliveryState::Delivered | ChatDeliveryState::Processing { .. }
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for ev_id in to_settle {
+            self.settle_event_delivery(ev_id);
+        }
+    }
+
+    /// Extracts a compact single-line preview of the target message referenced by `event.reply_to`
+    /// ONLY when `reply_to` skips across another message (out-of-order concurrent reply or explicit
+    /// historical quote); returns `None` for ordinary sequential adjacent turns.
+    pub fn non_adjacent_reply_preview(&self, event: &Event) -> Option<String> {
+        let target_id = event.reply_to?;
+        if let Some((&prev_id, _)) = self.committed.range(..event.id).next_back()
+            && prev_id == target_id
+        {
+            return None;
+        }
+        let target_msg = self.committed.get(&target_id)?;
+        let raw = target_msg.parts.iter().find_map(|part| match part {
+            ChatPart::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            ChatPart::Attachment { name, .. } => name.as_deref().or(Some("[附件]")),
+            ChatPart::Text { .. } => None,
+        })?;
+        let compact = single_line_preview(raw, MAX_REPLY_PREVIEW_CHARS);
+        (!compact.is_empty()).then_some(compact)
     }
 
     /// Records a newly minted presigned URL and patches any referencing messages in place.
@@ -455,12 +681,13 @@ impl ChatState {
         let msg = ChatMessage {
             id: format!("ev_{}", event.id),
             event_id: Some(event.id),
+            reply_to: event.reply_to,
             role,
             parts,
-            tools: Vec::new(),
             timestamp_ms: event.created_at,
             pending: false,
             interrupted: event.interrupted,
+            delivery: ChatDeliveryState::Settled,
         };
         (msg, uncached)
     }
@@ -478,12 +705,180 @@ impl ChatState {
             messages.push(pending.message.clone());
         }
         let oldest_event_id = self.committed.keys().next().copied();
+        let (activity, _, _) = self.aggregate_activity();
         ChatSnapshot {
             messages,
-            stream: self.stream.clone(),
+            activity,
             has_more_history: self.has_more_history,
             oldest_event_id,
         }
+    }
+
+    fn aggregate_activity(&self) -> (ChatActivity, ForegroundActivity, Option<String>) {
+        let mut active_turn_count: usize = 0;
+        let mut best_fg = ForegroundActivity::Idle;
+        let mut best_cap: Option<String> = None;
+
+        for turn in self.active_turns.values() {
+            if turn.silent {
+                continue;
+            }
+            active_turn_count += 1;
+            if activity_rank(turn.activity) > activity_rank(best_fg) {
+                best_fg = turn.activity;
+                best_cap.clone_from(&turn.active_capability);
+            }
+        }
+
+        let sending_count = self
+            .pending
+            .iter()
+            .filter(|p| {
+                p.acked_event_id.is_none()
+                    && matches!(p.message.delivery, ChatDeliveryState::Sending)
+            })
+            .count();
+        let delivered_waiting_count = self
+            .live_delivery
+            .values()
+            .filter(|d| matches!(d, ChatDeliveryState::Delivered))
+            .count();
+        let unbound_waiting = sending_count + delivered_waiting_count;
+
+        let total_active = if active_turn_count > 0
+            && self
+                .active_turns
+                .values()
+                .all(|t| t.trigger_event_ids.is_empty())
+        {
+            // Legacy server without `TrajectoryBound`: avoid double-counting waiting messages.
+            active_turn_count.max(unbound_waiting)
+        } else {
+            active_turn_count + unbound_waiting
+        };
+
+        if total_active > 0 && best_fg == ForegroundActivity::Idle {
+            best_fg = ForegroundActivity::Reasoning;
+        }
+
+        let kind = match best_fg {
+            ForegroundActivity::Idle => ChatPresenceKind::Idle,
+            ForegroundActivity::Listening | ForegroundActivity::Reasoning => {
+                ChatPresenceKind::Thinking
+            }
+            ForegroundActivity::Inspecting => ChatPresenceKind::Working,
+            ForegroundActivity::Speaking => ChatPresenceKind::Replying,
+        };
+
+        let activity = ChatActivity {
+            active_count: u32::try_from(total_active).unwrap_or(u32::MAX),
+            kind,
+            last_error: self.unbound_error.clone(),
+        };
+        (activity, best_fg, best_cap)
+    }
+
+    fn resolve_chain(&self, start_turn_id: u64) -> u64 {
+        let mut cur = start_turn_id;
+        for _ in 0..MAX_COALESCE_CHAIN_HOPS {
+            match self.coalesced_into.get(&cur) {
+                Some(&next) if next != cur => cur = next,
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    fn resolve_delivery_for_event(&self, event_id: u64) -> ChatDeliveryState {
+        if let Some(&raw_turn) = self.event_to_turn.get(&event_id) {
+            let resolved = self.resolve_chain(raw_turn);
+            if let Some(turn) = self.active_turns.get(&resolved) {
+                if turn.silent {
+                    return ChatDeliveryState::Settled;
+                }
+                return ChatDeliveryState::Processing { turn_id: resolved };
+            }
+            if let Some(err) = self.ended_turn_errors.get(&resolved) {
+                return ChatDeliveryState::Failed {
+                    message: err.clone(),
+                };
+            }
+            if self.ended_turns.contains(&resolved) {
+                return ChatDeliveryState::Settled;
+            }
+        }
+        ChatDeliveryState::Delivered
+    }
+
+    fn is_live_user_event(&self, event_id: u64) -> bool {
+        self.live_delivery.contains_key(&event_id)
+            || self
+                .pending
+                .iter()
+                .any(|p| p.acked_event_id == Some(event_id))
+    }
+
+    fn set_live_delivery(&mut self, event_id: u64, next: &ChatDeliveryState) -> bool {
+        let prev = self.live_delivery.get(&event_id);
+        let changed = prev != Some(next);
+        if *next == ChatDeliveryState::Settled {
+            self.live_delivery.remove(&event_id);
+        } else {
+            self.live_delivery.insert(event_id, next.clone());
+        }
+        if let Some(msg) = self.committed.get_mut(&event_id) {
+            msg.delivery = next.clone();
+        }
+        for pending in &mut self.pending {
+            if pending.acked_event_id == Some(event_id) {
+                pending.message.delivery = next.clone();
+            }
+        }
+        changed
+    }
+
+    fn settle_event_delivery(&mut self, event_id: u64) -> bool {
+        let had = self.live_delivery.remove(&event_id).is_some();
+        if let Some(msg) = self.committed.get_mut(&event_id)
+            && msg.delivery != ChatDeliveryState::Settled
+        {
+            msg.delivery = ChatDeliveryState::Settled;
+            return true;
+        }
+        for pending in &mut self.pending {
+            if pending.acked_event_id == Some(event_id)
+                && pending.message.delivery != ChatDeliveryState::Settled
+            {
+                pending.message.delivery = ChatDeliveryState::Settled;
+                return true;
+            }
+        }
+        had
+    }
+
+    fn trim_history_if_needed(&mut self) {
+        if self.event_to_turn.len() > MAX_TRACKED_STREAM_HISTORY {
+            self.event_to_turn.clear();
+        }
+        if self.coalesced_into.len() > MAX_TRACKED_STREAM_HISTORY {
+            self.coalesced_into.clear();
+        }
+        if self.ended_turns.len() > MAX_TRACKED_STREAM_HISTORY {
+            self.ended_turns.clear();
+        }
+        if self.ended_turn_errors.len() > MAX_TRACKED_STREAM_HISTORY {
+            self.ended_turn_errors.clear();
+        }
+    }
+}
+
+const fn activity_rank(activity: ForegroundActivity) -> u8 {
+    match activity {
+        ForegroundActivity::Idle => 0,
+        ForegroundActivity::Listening => 1,
+        ForegroundActivity::Reasoning => 2,
+        ForegroundActivity::Inspecting => 3,
+        ForegroundActivity::Speaking => 4,
     }
 }
 
@@ -501,93 +896,8 @@ fn single_line_preview(raw: &str, max_chars: usize) -> String {
     truncate_chars(&compact, max_chars)
 }
 
-fn append_bounded_chars(buf: &mut String, delta: &str, max_chars: usize) {
-    let current = buf.chars().count();
-    if current >= max_chars {
-        return;
-    }
-    let remaining = max_chars - current;
-    for ch in delta.chars().take(remaining) {
-        buf.push(ch);
-    }
-}
-
-fn scalar_arg_value(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| single_line_preview(trimmed, MAX_ARGS_SUMMARY_CHARS))
-        }
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-/// Extracts a concise single-line preview of the primary argument(s) from a tool-call JSON object.
-pub fn summarize_tool_args(args: &Value) -> String {
-    let Some(obj) = args.as_object() else {
-        return scalar_arg_value(args).unwrap_or_default();
-    };
-    if obj.is_empty() {
-        return String::new();
-    }
-    for key in PRIORITY_ARG_KEYS {
-        if let Some(val) = obj.get(*key)
-            && let Some(preview) = scalar_arg_value(val)
-        {
-            return preview;
-        }
-    }
-    for (key, val) in obj {
-        if let Some(preview) = scalar_arg_value(val) {
-            return truncate_chars(&format!("{key}: {preview}"), MAX_ARGS_SUMMARY_CHARS);
-        }
-    }
-    truncate_chars(&args.to_string(), MAX_ARGS_SUMMARY_CHARS)
-}
-
-fn format_tool_args_json(args: &Value) -> String {
-    let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
-    truncate_chars(&pretty, MAX_ARGS_JSON_CHARS)
-}
-
-fn format_tool_output(parts: &[Part]) -> (Option<String>, Option<String>) {
-    let mut chunks = Vec::new();
-    for part in parts {
-        match part {
-            Part::Text { text } if !text.trim().is_empty() => chunks.push(text.trim().to_owned()),
-            Part::Data { kind, payload } => {
-                let pretty =
-                    serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
-                chunks.push(format!("{kind}\n{pretty}"));
-            }
-            Part::Blob { name, mime, id } => {
-                let label = name.as_deref().unwrap_or(id.as_str());
-                chunks.push(format!("[{mime}] {label}"));
-            }
-            Part::Text { .. } => {}
-        }
-    }
-    if chunks.is_empty() {
-        return (None, None);
-    }
-    let full = truncate_chars(&chunks.join("\n\n"), MAX_OUTPUT_TEXT_CHARS);
-    let summary = single_line_preview(&full, MAX_OUTPUT_SUMMARY_CHARS);
-    (
-        (!summary.is_empty()).then_some(summary),
-        (!full.is_empty()).then_some(full),
-    )
-}
-
-const MAX_BUBBLE_PREVIEW_CHARS: usize = 900;
-
 /// Extracts a clean multi-paragraph Markdown preview snippet and truncation flag from an assistant
 /// [`Event`] for a `PetBubble`.
-///
-/// Preserves paragraph rhythm up to 900 characters so 95% of everyday replies read completely right
-/// inside the scrollable Pet bubble without forcing Box 2 (`panel`) open; sets `truncated = true`
-/// when the full response exceeds the preview budget or contains fenced code blocks.
 pub fn extract_bubble_preview(event: &Event) -> Option<(String, bool)> {
     let EventKind::Assistant(turn) = &event.kind else {
         return None;
@@ -712,7 +1022,8 @@ impl HomieRuntime {
     }
 
     /// Uploads any attached local files via `BlobsApi::upload`, records an optimistic message,
-    /// and transmits an idempotent `DataClientFrame::Send` frame over the Data Plane.
+    /// and transmits an idempotent `DataClientFrame::Send` frame (with optional `reply_to`) over
+    /// the Data Plane without disturbing concurrently active Foreground trajectories.
     pub async fn send_message(&self, input: &SendMessageInput) -> Result<ChatSnapshot> {
         let session = self.active_session()?;
         let connection = self.shared.read_state().connection;
@@ -729,10 +1040,16 @@ impl HomieRuntime {
                 "message must contain text or at least one attachment".to_owned(),
             ));
         }
+        if matches!(input.reply_to, Some(0)) {
+            return Err(HomieError::InvalidArgument(
+                "reply_to must be a positive event ID (>= 1)".to_owned(),
+            ));
+        }
         tracing::info!(
             text_len = trimmed_text.len(),
             attachments = input.attachment_paths.len(),
             urgent = input.urgent,
+            reply_to = ?input.reply_to,
             "homie chat send submitted"
         );
 
@@ -764,11 +1081,10 @@ impl HomieRuntime {
             {
                 return Err(HomieError::NotConnected);
             }
-            guard.chat.record_pending(idempotency_key.clone(), ui_parts);
+            guard
+                .chat
+                .record_pending(idempotency_key.clone(), ui_parts, input.reply_to);
             guard.clear_bubbles();
-            // Arm optimistic thinking state atomically BEFORE sending so a fast server reply
-            // or `StreamFrame::End` can never race ahead and get overwritten back to Thinking.
-            guard.chat.begin_pending_turn();
             (guard.chat.snapshot(), guard.avatar_intent())
         };
         self.shared
@@ -784,6 +1100,7 @@ impl HomieRuntime {
             idempotency_key: idempotency_key.clone(),
             parts: proto_parts,
             priority,
+            reply_to: input.reply_to,
             meta: Map::new(),
         };
         if session.data_tx.send(frame).await.is_err() {
@@ -791,9 +1108,6 @@ impl HomieRuntime {
                 let mut guard = self.shared.write_state();
                 if self.shared.is_current_session(session.generation) {
                     guard.chat.rollback_pending(&idempotency_key);
-                    if guard.chat.stream.turn_id.is_none() {
-                        guard.chat.clear_stream();
-                    }
                     Some((guard.chat.snapshot(), guard.avatar_intent()))
                 } else {
                     None
@@ -867,17 +1181,20 @@ impl HomieRuntime {
         Ok(())
     }
 
-    /// Cancels the active Foreground turn and purges queued inputs for Homie's channel.
-    pub async fn cancel_turn(&self) -> Result<()> {
+    /// Cancels one specific active Foreground trajectory (`Some(turn_id)`) or cancels all active
+    /// trajectories & purges queued inputs (`None`) for Homie's channel.
+    pub async fn cancel_turn(&self, turn_id: Option<u64>) -> Result<()> {
         let session = self.active_session()?;
-        let _ = session.data_tx.send(DataClientFrame::Cancel).await;
-        let _ = session.client.timeline().cancel(None).await?;
+        if turn_id.is_none() {
+            let _ = session.data_tx.send(DataClientFrame::Cancel).await;
+        }
+        let _ = session.client.timeline().cancel(None, turn_id).await?;
         let (chat_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
             if !self.shared.is_current_session(session.generation) {
                 return Err(HomieError::NotConnected);
             }
-            guard.chat.clear_stream();
+            guard.chat.cancel_local_turn(turn_id);
             self.shared.record_cue(&mut guard, AvatarCueKind::Cancelled);
             (guard.chat.snapshot(), guard.avatar_intent())
         };

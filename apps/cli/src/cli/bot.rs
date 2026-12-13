@@ -799,6 +799,9 @@ const fn is_resting_bot_status(signal: &Signal) -> bool {
 fn render_bot_signal(signal: &Signal, need_newline: &mut bool, mode: host::theme::ColorMode) {
     match signal {
         Signal::Stream { frame, .. } => match frame {
+            StreamFrame::TrajectoryBound { .. }
+            | StreamFrame::TrajectoryCoalesced { .. }
+            | StreamFrame::TrajectoryRebased { .. } => {}
             StreamFrame::Text { text } => {
                 print!("{text}");
                 let _ = io::stdout().flush();

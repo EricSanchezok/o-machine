@@ -49,7 +49,7 @@ fn nullable_string_prop(desc: &str) -> Value {
 fn protocol_enum() -> Value {
     json!([
         "djev_evaluate",
-        "open_ai_structured",
+        "open_ai_chat",
         "action_chunk",
         "http_custom"
     ])
@@ -199,20 +199,20 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "display_name": { "type": "string", "description": "Optional human-friendly display name." },
                     "protocol": { "type": "string", "enum": protocol_enum(), "description": "Remote wire protocol driver." },
                     "endpoint": { "type": "string", "minLength": 1, "description": "Remote HTTP(S) endpoint URL." },
-                    "model": { "type": "string", "description": "Optional model identifier (required for open_ai_structured)." },
+                    "model": { "type": "string", "description": "Optional model identifier (required for open_ai_chat; optional for djev_evaluate e.g. 'jev-latest')." },
                     "supported_action_modes": { "type": "array", "items": { "type": "string", "enum": action_mode_enum(), "description": "Supported ActionMode." }, "description": "Supported action modes (defaults from protocol when empty)." },
                     "supports_vision": { "type": "boolean", "default": false, "description": "Whether this endpoint accepts visual/media frames." },
                     "action_space_id": { "type": "string", "description": "Optional continuous action space identifier." },
                     "observation_space_id": { "type": "string", "description": "Optional continuous observation space identifier." },
                     "stateful_session": { "type": "boolean", "default": false, "description": "Whether the endpoint maintains stateful session_id + /reset." },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "description": "Optional per-request HTTP timeout override in milliseconds (50..=60000)." },
-                    "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional max_tokens cap for open_ai_structured." },
+                    "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional max_tokens cap for open_ai_chat." },
                     "reasoning_effort": { "type": "string", "enum": reasoning_effort_enum(), "description": "Optional normalized reasoning_effort hint." },
                     "fallback_id": id_prop("Optional registered fallback Cerebellum ID."),
                     "api_key": { "type": "string", "description": "Write-only API key stored encrypted in EmbodiedVault (never echoed)." },
                     "clear_api_key": { "type": "boolean", "default": false, "description": "Delete any stored API key from EmbodiedVault." },
                     "auth_header_name": { "type": "string", "description": "Optional custom auth header name (defaults to Authorization: Bearer)." },
-                    "extra": { "type": "object", "description": "Optional non-secret driver options (deep-merged into open_ai_structured request body; top-level model/messages/stream are protected)." },
+                    "extra": { "type": "object", "description": "Optional non-secret driver options (e.g. deep-merged into open_ai_chat request body protecting model/messages/stream, or djev_evaluate 'dialect': 'typesafe_systemone' | 'openrouter_decisions' | 'local_evaluate')." },
                     "set_default_for_mode": { "type": "string", "enum": action_mode_enum(), "description": "Optional ActionMode to bind this Cerebellum as global default for." }
                 },
                 "additionalProperties": false
@@ -253,7 +253,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             .with_input_schema(cerebellum_id_schema("Target Cerebellum identifier.")),
             ControlActionSpec::new(
                 CONTROL_CEREBELLUM_TEST,
-                "Probe live connectivity and inference latency of a registered remote Cerebellum",
+                "Probe live connectivity and inference latency of a registered remote Cerebellum, resetting its circuit breaker if healthy",
             )
             .with_input_schema(cerebellum_id_schema("Target Cerebellum identifier.")),
             ControlActionSpec::new(

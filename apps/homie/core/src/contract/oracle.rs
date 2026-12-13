@@ -102,20 +102,27 @@ pub enum OracleReasoningEffort {
     Max,
 }
 
-/// Hot-reloadable kernel default model slots (`config.get` / `config.patch`).
+/// Hot-reloadable kernel 4-slot default models and independent per-slot reasoning effort
+/// (`config.get` / `config.patch`; ADR 0031).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct OracleModelDefaults {
     /// Primary model route/ID for Foreground chat & compaction (`default_model`).
     pub default_model: String,
-    /// Optional default reasoning effort for Foreground turns (`None` = provider default).
+    /// Optional independent reasoning effort for `default_model` (`None` = provider default).
     pub default_reasoning_effort: Option<OracleReasoningEffort>,
     /// Optional dedicated model route/ID for specialist Bots (`None` = inherits `default_model`).
     pub bot_model: Option<String>,
-    /// Optional default reasoning effort for specialist Bot turns (`None` = provider default).
+    /// Optional independent reasoning effort for `bot_model` (`None` = provider default).
     pub bot_reasoning_effort: Option<OracleReasoningEffort>,
     /// Optional auxiliary model route/ID for Bot status distillation & extension inference (`None` = inherits `default_model`).
     pub utility_model: Option<String>,
+    /// Optional independent reasoning effort for `utility_model` (`None` = provider default).
+    pub utility_reasoning_effort: Option<OracleReasoningEffort>,
+    /// Optional Tier-2 semantic commutativity arbiter model (`None` = inherits `utility_model`, then `default_model`).
+    pub arbiter_model: Option<String>,
+    /// Optional independent reasoning effort for `arbiter_model` (`None` = provider default).
+    pub arbiter_reasoning_effort: Option<OracleReasoningEffort>,
 }
 
 /// Concrete model currently exposed by a configured provider (`model.list`).
@@ -150,7 +157,7 @@ pub struct OracleSnapshot {
     pub models: Vec<OracleAvailableModel>,
 }
 
-/// Explicit tri-state patch for a clearable model slot override (`bot_model` / `utility_model`).
+/// Explicit tri-state patch for a clearable model slot override (`bot_model` / `utility_model` / `arbiter_model`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "action", content = "value", rename_all = "snake_case")]
 pub enum OracleModelOverridePatch {
@@ -176,7 +183,8 @@ pub enum OracleEffortOverridePatch {
     Set(OracleReasoningEffort),
 }
 
-/// Partial hot-reload patch for kernel default model slots (`config.patch`).
+/// Partial hot-reload patch for kernel 4-slot default models and independent per-slot reasoning
+/// effort (`config.patch`; ADR 0031).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct OracleDefaultsPatchInput {
@@ -194,6 +202,15 @@ pub struct OracleDefaultsPatchInput {
     /// Updates or clears `utility_model` (`Clear` inherits `default_model`).
     #[serde(default)]
     pub utility_model: OracleModelOverridePatch,
+    /// Updates or clears `utility_reasoning_effort`.
+    #[serde(default)]
+    pub utility_reasoning_effort: OracleEffortOverridePatch,
+    /// Updates or clears `arbiter_model` (`Clear` inherits `utility_model` -> `default_model`).
+    #[serde(default)]
+    pub arbiter_model: OracleModelOverridePatch,
+    /// Updates or clears `arbiter_reasoning_effort`.
+    #[serde(default)]
+    pub arbiter_reasoning_effort: OracleEffortOverridePatch,
 }
 
 /// Request payload for creating or updating a provider (`oracle.provider.put`).

@@ -677,6 +677,7 @@ async fn live_event_append_and_token_revoked_signal_flow_end_to_end() -> TestRes
             source_id: None,
             interrupted: false,
             idempotency_key: Some("voice-digest-1".to_owned()),
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;

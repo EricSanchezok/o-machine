@@ -136,6 +136,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "work".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Indexing & UI snapshots".to_owned()),
             instructions: None,
         },
@@ -148,6 +149,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 output: "step-ok".to_owned(),
             }),
@@ -159,6 +161,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
             }),
         ],
@@ -469,7 +472,7 @@ async fn seed_foreground_send_turn(h: &TestHarness) -> TestResult {
                     "send",
                     json!({
                         "target": "cli:args",
-                        "parts": [{ "type": "text", "text": "Confirmed deployment window 03:00 UTC" }]
+                        "text": "Confirmed deployment window 03:00 UTC"
                     }),
                 )],
             }),
@@ -633,6 +636,7 @@ fn register_phase_hook_and_tool(
         CapabilityGroupMeta {
             name: group_name.to_owned(),
             exposure,
+            interface: None,
             claim: Some("Stateful phase tool".to_owned()),
             instructions: None,
         },
@@ -644,6 +648,7 @@ fn register_phase_hook_and_tool(
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             phase,
             clock_advance_ms,

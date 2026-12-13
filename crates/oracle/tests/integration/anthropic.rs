@@ -91,6 +91,7 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }];
     let cancel = CancelToken::new();
 
@@ -492,6 +493,7 @@ async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_break
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
     }];
 
     // Case 1: Penultimate assistant contains ONLY thinking (not cacheable); rolling breakpoint

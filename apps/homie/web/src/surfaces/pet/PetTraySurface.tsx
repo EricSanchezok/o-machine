@@ -44,7 +44,7 @@ export function PetTraySurface() {
   const dnd = useHomieStore((s) => s.avatar.dnd);
   const docked = useHomieStore((s) => s.avatar.dock.side !== 'none');
   const machineConnection = useHomieStore((s) => s.machine.connection);
-  const streaming = useHomieStore((s) => s.chat.stream.active && !s.chat.stream.silent);
+  const streaming = useHomieStore((s) => s.chat.activity.activeCount > 0);
   const panelOpen = useHomieStore((s) => s.panelOpen);
 
   const sendMessage = useHomieStore((s) => s.sendMessage);
@@ -141,6 +141,7 @@ export function PetTraySurface() {
       text: draft,
       attachmentPaths: petOverlay.stagedAttachments,
       urgent: false,
+      replyTo: null,
     });
     setDraft('');
     await clearPetAttachments();

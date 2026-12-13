@@ -32,6 +32,7 @@ use crate::harness::{
 
 fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
     vec![CapabilityGroup {
+        interface: None,
         name: "mac_tools".to_owned(),
         exposure: AgentExposure::Both,
         claim: Some("Run local commands on MacBook".to_owned()),
@@ -46,6 +47,7 @@ fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
             exposure: None,
             locks: vec!["mac:shell".to_owned()],
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         }],
     }]
 }
@@ -83,7 +85,7 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": "mac-run-finished" }]
+            "text": "mac-run-finished"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));
@@ -277,6 +279,7 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         ))
         .await?;
     let sample_skill = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "live-ext-skill".to_owned(),
         description: "Mounted over WS /v1/extension".to_owned(),
         files: vec![SkillPutFile {
@@ -431,10 +434,10 @@ async fn http_control_inference_propagates_client_disconnect_and_server_shutdown
     let call1 = tokio::spawn(async move {
         client1
             .inference()
-            .generate(&InferenceGenerateRequest {
-                parts: vec![Part::text("disconnect me")],
-                ..InferenceGenerateRequest::default()
-            })
+            .generate(&InferenceGenerateRequest::for_slot(
+                gateway::ModelSlot::Utility,
+                vec![Part::text("disconnect me")],
+            ))
             .await
     });
     timeout_op("oracle entered (disconnect)", started1_fut).await?;
@@ -454,10 +457,10 @@ async fn http_control_inference_propagates_client_disconnect_and_server_shutdown
     let call2 = tokio::spawn(async move {
         client2
             .inference()
-            .generate(&InferenceGenerateRequest {
-                parts: vec![Part::text("shutdown me")],
-                ..InferenceGenerateRequest::default()
-            })
+            .generate(&InferenceGenerateRequest::for_slot(
+                gateway::ModelSlot::Utility,
+                vec![Part::text("shutdown me")],
+            ))
             .await
     });
     timeout_op("oracle entered (shutdown)", started2_fut).await?;

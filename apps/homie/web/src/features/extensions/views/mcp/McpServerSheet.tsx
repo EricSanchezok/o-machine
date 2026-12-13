@@ -22,7 +22,10 @@ import {
   McpServerConfigTab,
 } from '@/features/extensions/views/mcp/McpServerConfigTab';
 import { McpServerDiagnosticsTab } from '@/features/extensions/views/mcp/McpServerDiagnosticsTab';
-import { McpServerToolsTab } from '@/features/extensions/views/mcp/McpServerToolsTab';
+import {
+  type McpEffectOverrideChoice,
+  McpServerToolsTab,
+} from '@/features/extensions/views/mcp/McpServerToolsTab';
 import {
   MCP_STATE_META,
   type McpDeleteResult,
@@ -62,6 +65,7 @@ export function McpServerSheet({
   const [configDraft, setConfigDraft] = useState<McpConfigDraft | null>(null);
   const [loading, setLoading] = useState(false);
   const [togglingTool, setTogglingTool] = useState<string | null>(null);
+  const [updatingEffectTool, setUpdatingEffectTool] = useState<string | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
@@ -149,6 +153,23 @@ export function McpServerSheet({
       toast.error(formatBridgeError(err));
     } finally {
       setTogglingTool(null);
+    }
+  }
+
+  async function handleChangeToolEffect(tool: McpToolSummary, next: McpEffectOverrideChoice) {
+    if (!namespace || !detail || updatingEffectTool) return;
+    setUpdatingEffectTool(tool.raw_name);
+    try {
+      const patch: Record<string, unknown> =
+        next === 'auto'
+          ? { name: detail.spec.name, unset_tool_effects: [tool.raw_name] }
+          : { name: detail.spec.name, tool_effects: { [tool.raw_name]: { type: next } } };
+      await callExtensionJson<McpServerActionResponse>(namespace, 'patch', patch);
+      onMutated();
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    } finally {
+      setUpdatingEffectTool(null);
     }
   }
 
@@ -349,8 +370,11 @@ export function McpServerSheet({
               key={detail.spec.name}
               tools={detail.tools ?? []}
               skills={detail.skills ?? []}
+              toolEffects={detail.spec.tool_effects}
               togglingTool={togglingTool}
+              updatingEffectTool={updatingEffectTool}
               onToggleTool={(tool, mounted) => void handleToggleTool(tool, mounted)}
+              onChangeToolEffect={(tool, next) => void handleChangeToolEffect(tool, next)}
             />
           ) : tab === 'config' && configDraft ? (
             <McpServerConfigTab

@@ -20,13 +20,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use proto::capability::{
-    AgentExposure, CapabilityGroup, encode_remote_capability_name, namespace_remote_group,
-};
+use proto::capability::{AgentExposure, CapabilityGroup, namespace_remote_group};
 use proto::event::Part;
 use proto::identity::FieldPatch;
 use proto::skill::{RemoteSkillSpec, SKILL_ENTRY_FILE, SkillPutFile};
-use proto::{CapabilityOutput, SourceId, Value};
+use proto::{BlobId, CapabilityOutput, Value};
 use sdk::CancelToken;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
@@ -40,14 +38,15 @@ use crate::body::transport::{BodyConnectionHandle, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyHandshake, BodyInvokeToolCommand, BodyPatchRequest, BodyPerceptionFrame, BodySenseRequest,
-    BodySpec, BodyStopCommand, BodyStopMode, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
-    BodyToolResult, BodyTransportSpec, BodyUpsertRequest, CerebellumMediaFrame,
-    DEFAULT_EMBODIED_GROUP, EmbodiedBodyOfflineSignal, EmbodiedBodyOnlineSignal, EmbodiedError,
-    EmbodiedRegistryAction, EmbodiedRegistryChangedSignal, EmbodiedRegistryEntity, MediaFrameRef,
-    Result, SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
-    STATE_PREFIX_BODY, TOOL_ATTACH, body_dynamic_group_name, sanitize_untrusted_text,
-    validate_identifier, wrap_untrusted_body_telemetry,
+    BodyBlobAttachment, BodyControlCommand, BodyControlMode, BodyHandshake, BodyInvokeToolCommand,
+    BodyPatchRequest, BodyPerceptionFrame, BodySenseRequest, BodySpec, BodyToolCancelCommand,
+    BodyToolPart, BodyToolProgress, BodyToolResult, BodyTransportSpec, BodyUpsertRequest,
+    CerebellumMediaFrame, DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES, EmbodiedBodyOfflineSignal,
+    EmbodiedBodyOnlineSignal, EmbodiedError, EmbodiedRegistryAction, EmbodiedRegistryChangedSignal,
+    EmbodiedRegistryEntity, MAX_TOOL_BLOB_INPUT_BYTES, MediaFrameRef, Result,
+    SIGNAL_SUFFIX_BODY_OFFLINE, SIGNAL_SUFFIX_BODY_ONLINE, SIGNAL_SUFFIX_REGISTRY_CHANGED,
+    STATE_PREFIX_BODY, body_dynamic_group_name, sanitize_untrusted_text, validate_identifier,
+    wrap_untrusted_body_telemetry,
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
@@ -324,12 +323,18 @@ impl BodyRegistry {
 
     /// Returns all currently cached [`RemoteSkillSpec`] trees across connected Bodies.
     pub(crate) async fn all_remote_skills(&self) -> Vec<RemoteSkillSpec> {
-        self.cached_skills
-            .lock()
-            .await
-            .values()
-            .flat_map(|skills| skills.iter().cloned())
-            .collect()
+        // Skill names are unique across the extension. Multiple instances of
+        // one Body share a manual. Never publish an ambiguous manual.
+        let cache = self.cached_skills.lock().await;
+        let mut manuals = BTreeMap::new();
+        for skill in cache.values().flatten() {
+            let entry = manuals.entry(&skill.name).or_insert(Some(skill));
+            if entry.is_some_and(|previous| previous != skill) {
+                warn!(skill = %skill.name, "conflicting Body manuals omitted");
+                *entry = None;
+            }
+        }
+        manuals.into_values().flatten().cloned().collect()
     }
 
     /// Upserts a validated Body registry entry into `StateStore` and reconciles any managed
@@ -605,8 +610,8 @@ impl BodyRegistry {
         if let Some(slot) = removed_slot {
             let _ = slot
                 .handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
+                .control(BodyControlCommand {
+                    mode: BodyControlMode::SoftPause,
                     directive_revision: 0,
                     reason: "body removed by operator".to_owned(),
                 })
@@ -675,8 +680,8 @@ impl BodyRegistry {
             .map(|s| s.handle.clone());
         if let Some(slot) = live_handle {
             let _ = slot
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
+                .control(BodyControlCommand {
+                    mode: BodyControlMode::SoftPause,
                     directive_revision: 0,
                     reason: "body token revoked".to_owned(),
                 })
@@ -734,12 +739,7 @@ impl BodyRegistry {
             self.unmount_dynamic_group(body_id)
         } else {
             let raw_group_name = body_dynamic_group_name(body_id);
-            let group = build_dynamic_body_group(
-                self.host.source_id(),
-                body_id,
-                &raw_group_name,
-                &handshake,
-            );
+            let group = build_dynamic_body_group(body_id, &raw_group_name, &handshake);
             let mut groups = self
                 .mounted_groups
                 .write()
@@ -1065,12 +1065,83 @@ impl BodyRegistry {
         }
     }
 
+    async fn resolve_tool_blobs(
+        &self,
+        body_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> Result<BTreeMap<String, BodyBlobAttachment>> {
+        let Some(handshake) = self.handshake(body_id) else {
+            return Ok(BTreeMap::new());
+        };
+        let specs: Vec<_> = handshake
+            .tool_blob_inputs
+            .iter()
+            .filter(|spec| spec.tool_name == tool_name)
+            .collect();
+        if specs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let mut blobs = BTreeMap::new();
+        for spec in specs {
+            let Some(raw_id) = args
+                .get(&spec.arg_name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let blob_id = BlobId::new(raw_id).map_err(|err| {
+                EmbodiedError::InvalidArgument(format!(
+                    "invalid blob ID '{raw_id}' in parameter '{}': {err}",
+                    spec.arg_name
+                ))
+            })?;
+            let max_bytes = spec
+                .max_bytes
+                .unwrap_or(DEFAULT_TOOL_BLOB_INPUT_MAX_BYTES)
+                .min(MAX_TOOL_BLOB_INPUT_BYTES);
+            let downloaded = cancel
+                .run_until_cancelled(self.host.download_blob(&blob_id, max_bytes))
+                .await
+                .ok_or(EmbodiedError::Cancelled)??;
+            if !spec.allowed_mimes.is_empty()
+                && !spec
+                    .allowed_mimes
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&downloaded.mime))
+            {
+                return Err(EmbodiedError::InvalidArgument(format!(
+                    "blob '{blob_id}' in parameter '{}' has media type '{}'; expected one of: {}",
+                    spec.arg_name,
+                    downloaded.mime,
+                    spec.allowed_mimes.join(", ")
+                )));
+            }
+            blobs.insert(
+                blob_id.as_str().to_owned(),
+                BodyBlobAttachment {
+                    blob_id: downloaded.blob_id.as_str().to_owned(),
+                    mime: downloaded.mime,
+                    name: downloaded.name,
+                    size_bytes: downloaded.size_bytes,
+                    data_base64: BASE64_STANDARD.encode(&downloaded.bytes),
+                },
+            );
+        }
+        Ok(blobs)
+    }
+
     /// Invokes a Body-declared System-2 domain tool via `body.invoke_tool`, relaying progress and
     /// cooperative `body.tool_cancel` on `cancel`, and converting media parts via `/v1/blobs`.
     pub(crate) async fn invoke_domain_tool(
         &self,
         body_id: &str,
         tool_name: &str,
+        control_revision: u64,
         args: Value,
         progress_tx: Option<ToolProgressSender>,
         cancel: &CancelToken,
@@ -1081,6 +1152,9 @@ impl BodyRegistry {
             )));
         };
 
+        let blobs = self
+            .resolve_tool_blobs(body_id, tool_name, &args, cancel)
+            .await?;
         let call_id = next_req_id("btool");
         let (tx, rx) = oneshot::channel();
         self.pending_tools
@@ -1090,9 +1164,11 @@ impl BodyRegistry {
 
         if let Err(err) = handle
             .invoke_tool(BodyInvokeToolCommand {
+                control_revision,
                 call_id: call_id.clone(),
                 tool_name: tool_name.to_owned(),
                 args,
+                blobs,
                 timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
             })
             .await
@@ -1249,6 +1325,7 @@ impl BodyRegistry {
                             blob_id,
                             executable: false,
                         }],
+                        requires: skill.requires.clone(),
                     });
                 }
                 Err(err) => {
@@ -1323,7 +1400,6 @@ impl BodyRegistry {
 }
 
 fn build_dynamic_body_group(
-    source_id: &SourceId,
     body_id: &str,
     raw_group_name: &str,
     handshake: &BodyHandshake,
@@ -1335,22 +1411,20 @@ fn build_dynamic_body_group(
         .map(|d| sanitize_untrusted_text(d, 240));
     let claim = match safe_desc {
         Some(desc) if !desc.is_empty() => {
-            format!("Embodied domain tools for Body '{body_id}' ({safe_display}): {desc}")
+            format!("Actions for body '{body_id}' ({safe_display}): {desc}")
         }
         _ => format!(
-            "Embodied System-2 domain tools for Body '{body_id}' ({safe_display}; {} tools)",
+            "Actions for body '{body_id}' ({safe_display}; {} tools)",
             handshake.domain_tools.len()
         ),
     };
-    let attach_tool = encode_remote_capability_name(source_id, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
     let instructions = format!(
-        "These System-2 domain tools execute directly on embodied Body '{body_id}'. \
-         You MUST hold an active lease on '{body_id}' (via `{attach_tool}`) and the Body must be unlocked before calling these tools. \
-         While a domain tool runs, normal System-1 Cerebellum actions pause automatically while emergency monitoring stays active."
+        "These actions affect '{body_id}' directly. Use them only while you control the body and it is unlocked. Ongoing activity may resume after a single action."
     );
     CapabilityGroup {
         name: raw_group_name.to_owned(),
         exposure: AgentExposure::Bot,
+        interface: handshake.domain_interface.clone(),
         claim: Some(claim),
         instructions: Some(instructions),
         entries: handshake.domain_tools.clone(),

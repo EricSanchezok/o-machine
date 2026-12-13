@@ -40,7 +40,7 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": "online-reply-1" }]
+            "text": "online-reply-1"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done-1")));
@@ -136,7 +136,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
         "send",
         json!({
             "target": "cli:alice",
-            "parts": [{ "type": "text", "text": reply_text }]
+            "text": reply_text
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done-2")));
@@ -153,6 +153,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
                 idempotency_key: "idem-offline-2".to_owned(),
                 parts: vec![Part::text("trigger offline reply")],
                 priority: Priority::High,
+                reply_to: None,
                 meta: proto::Map::new(),
             },
         )
@@ -196,6 +197,7 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
     let mut rig = GatewayTestRig::start().await?;
     let source = Source::new(SourceId::new("ext:macbook")?, "extension");
     let groups = vec![CapabilityGroup {
+        interface: None,
         name: "edge".to_owned(),
         exposure: AgentExposure::Both,
         claim: Some("Edge node tools".to_owned()),
@@ -207,6 +209,7 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         }],
     }];
 
@@ -387,6 +390,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
     let mut ext_conn = peer_client.connect_extension_resilient(
         ExtensionRegistration::new(Source::new(paired.source_id.clone(), "node"))
             .with_capability_groups(vec![CapabilityGroup {
+                interface: None,
                 name: "rev".to_owned(),
                 exposure: AgentExposure::Foreground,
                 claim: None,
@@ -398,6 +402,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 }],
             }]),
     );

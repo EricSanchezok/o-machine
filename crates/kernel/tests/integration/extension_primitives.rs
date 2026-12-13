@@ -52,6 +52,7 @@ impl EchoTool {
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             invocations,
         }
@@ -226,6 +227,7 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
         CapabilityGroupMeta {
             name: "tools".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -352,6 +354,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -483,7 +486,7 @@ async fn signal_bus_emits_events_turns_usage_and_stream_without_blocking() -> Te
             "tok-obs2",
             ControlRequest {
                 op: "inference.generate".to_owned(),
-                payload: json!({ "prompt": "summarize" }),
+                payload: json!({ "slot": "utility", "prompt": "summarize" }),
                 parent_call_id: None,
                 parent_signal_id: None,
             },
@@ -659,14 +662,14 @@ async fn syscalls_enforce_inference_attribution_and_timeline_scope_separation() 
     let gw = h.kernel.gateway();
     gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
 
-    // Inference Syscall: defaults to `utility_model` and attributes Telemetry to `ext:demo`.
+    // Inference Syscall: explicit `slot: utility` resolves `utility_model` and attributes Telemetry to `ext:demo`.
     h.oracle
         .push_step("utility", ScriptedStep::turn(text_turn("distilled")));
     let infer_res = control_on(
         gw,
         "tok-ext",
         "inference.generate",
-        json!({ "prompt": "extract" }),
+        json!({ "slot": "utility", "prompt": "extract" }),
     )
     .await;
     assert!(infer_res.ok);
@@ -926,6 +929,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
         CapabilityGroupMeta {
             name: "ops".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -1024,6 +1028,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     let make_reg = |namespaces: Vec<String>| {
         ExtensionRegistration::new(proto::event::Source::new(ext_src.clone(), "extension"))
             .with_capability_groups(vec![proto::capability::CapabilityGroup {
+                interface: None,
                 name: "tools".to_owned(),
                 exposure: AgentExposure::Foreground,
                 claim: None,
@@ -1035,6 +1040,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 }],
             }])
             .with_control_services(

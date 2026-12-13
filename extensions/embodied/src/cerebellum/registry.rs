@@ -14,7 +14,7 @@ use std::time::Duration;
 use proto::identity::FieldPatch;
 use sdk::CancelToken;
 use serde_json::Value;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::cerebellum::driver::build_driver;
 use crate::contract::{
@@ -503,6 +503,10 @@ impl CerebellumRegistry {
     }
 
     /// Probes connectivity to registered Cerebellum `id`.
+    ///
+    /// When the live probe succeeds (`report.ok`), resets any open circuit breaker and clears
+    /// `consecutive_failures` so sessions can immediately resume using this Cerebellum without
+    /// re-upserting its configuration.
     pub(crate) async fn test_endpoint(
         &self,
         id: &str,
@@ -518,6 +522,13 @@ impl CerebellumRegistry {
         let report = driver
             .probe(&spec, api_key.as_deref().map(String::as_str), timeout)
             .await?;
+        if report.ok && self.record_success(id, report.latency_ms) {
+            info!(
+                cerebellum_id = %id,
+                latency_ms = report.latency_ms,
+                "cerebellum live probe succeeded; closed tripped circuit breaker"
+            );
+        }
         Ok(report)
     }
 
@@ -728,16 +739,28 @@ impl CerebellumRegistry {
             .await
     }
 
-    fn record_success(&self, id: &str, latency_ms: u64) {
+    /// Records a successful inference or live health probe. Returns `true` if a previously open
+    /// circuit breaker was closed. Ignores entries removed concurrently while a probe was in flight.
+    fn record_success(&self, id: &str, latency_ms: u64) -> bool {
+        let still_registered = self
+            .specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id);
+        if !still_registered {
+            return false;
+        }
         let mut health = self
             .health
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = health.entry(id.to_owned()).or_default();
+        let was_open = entry.circuit_open;
         entry.consecutive_failures = 0;
         entry.circuit_open = false;
         entry.last_latency_ms = Some(latency_ms);
         entry.last_error = None;
+        was_open
     }
 
     fn record_failure(&self, id: &str, err: &str, threshold: u32) -> bool {

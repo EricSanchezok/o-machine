@@ -410,6 +410,26 @@ const CORE_SURFACE_CLI_CASES: &[&[&str]] = &[
     &["om", "state", "scan", "--prefix", "demo:", "--limit", "20"],
     &["om", "trace", "list", "--kind", "oracle.", "--limit", "15"],
     &["om", "hook", "list"],
+    &[
+        "om",
+        "config",
+        "patch",
+        "--default-reasoning-effort",
+        "max",
+        "--bot-reasoning-effort",
+        "max",
+        "--utility-reasoning-effort",
+        "low",
+        "--arbiter-reasoning-effort",
+        "low",
+    ],
+    &[
+        "om",
+        "config",
+        "patch",
+        "--clear-utility-reasoning-effort",
+        "--clear-arbiter-reasoning-effort",
+    ],
 ];
 
 #[test]

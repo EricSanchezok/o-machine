@@ -36,6 +36,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         CapabilityGroupMeta {
             name: "db".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("SQLite query engine".to_owned()),
             instructions: Some("Run read-only SQL.".to_owned()),
         },
@@ -47,6 +48,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             output: "rows=42".to_owned(),
         })],
@@ -65,7 +67,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 "name": "sql-bot",
                 "role": "Database analyst",
                 "instructions": "Count rows accurately.",
-                "parts": [{ "type": "text", "text": "Count active users and report back." }]
+                "text": "Count active users and report back."
             }),
         )),
     );
@@ -90,10 +92,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         ScriptedStep::turn(call_turn(
             "t1",
             "talk",
-            json!({
-                "to": "foreground",
-                "parts": [{ "type": "text", "text": "Active users = 42" }]
-            }),
+            json!({ "to": "foreground", "text": "Active users = 42" }),
         )),
     );
     h.oracle
@@ -105,10 +104,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         ScriptedStep::turn(call_turn(
             "s1",
             "send",
-            json!({
-                "target": "tg:chat1",
-                "parts": [{ "type": "text", "text": "There are 42 active users." }]
-            }),
+            json!({ "target": "tg:chat1", "text": "There are 42 active users." }),
         )),
     );
     h.oracle
@@ -184,7 +180,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
                 "talk",
                 json!({
                     "to": target_b,
-                    "parts": [{ "type": "text", "text": "please review draft v1" }]
+                    "text": "please review draft v1"
                 }),
             ),
         },
@@ -463,11 +459,22 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
 async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResult {
     let mut cfg = TestHarness::default_config();
     cfg.utility_model = None;
+    cfg.default_reasoning_effort = Some(proto::ReasoningEffort::Max);
+    cfg.utility_reasoning_effort = Some(proto::ReasoningEffort::Low);
     let h = TestHarness::with_config(cfg);
 
-    assert_eq!(h.kernel.default_model(), "foreground");
-    assert_eq!(h.kernel.bot_model(), "bot");
-    assert_eq!(h.kernel.utility_model(), "foreground");
+    assert_eq!(
+        h.kernel.resolve_slot(proto::ModelSlot::Default),
+        ("foreground".to_owned(), Some(proto::ReasoningEffort::Max))
+    );
+    assert_eq!(
+        h.kernel.resolve_slot(proto::ModelSlot::Bot),
+        ("bot".to_owned(), None)
+    );
+    assert_eq!(
+        h.kernel.resolve_slot(proto::ModelSlot::Utility),
+        ("foreground".to_owned(), Some(proto::ReasoningEffort::Low))
+    );
 
     let long_report = "Long status line fallback verification. ".repeat(10);
     h.oracle
@@ -504,6 +511,24 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
         .await?;
     assert_eq!(note_usage.len(), 1);
     assert_eq!(note_usage[0].usage.model, "foreground");
+    let reqs = h.oracle.recorded_requests();
+    let bot_req = reqs
+        .iter()
+        .find(|r| r.model == "bot")
+        .ok_or("missing bot request")?;
+    assert_eq!(
+        bot_req.reasoning_effort, None,
+        "default_reasoning_effort must never leak into bot"
+    );
+    let distill_req = reqs
+        .iter()
+        .find(|r| r.is_generate && r.model == "foreground")
+        .ok_or("missing utility distillation request")?;
+    assert_eq!(
+        distill_req.reasoning_effort,
+        Some(proto::ReasoningEffort::Low),
+        "distill_status_note must forward utility_reasoning_effort independently of default_reasoning_effort"
+    );
     Ok(())
 }
 
@@ -707,16 +732,6 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
     Ok(())
 }
 
-fn has_user_blob(items: &[EventKind], target: &BlobId) -> bool {
-    items.iter().any(|item| {
-        matches!(
-            item,
-            EventKind::User { parts }
-                if parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == target))
-        )
-    })
-}
-
 fn script_multimodal_pdf_and_chart_flow(
     h: &TestHarness,
     pdf_id: &BlobId,
@@ -730,10 +745,8 @@ fn script_multimodal_pdf_and_chart_flow(
             json!({
                 "name": "pdf-analyst",
                 "role": "PDF & chart analyst",
-                "parts": [
-                    { "type": "text", "text": "Summarize this PDF and render chart" },
-                    { "type": "blob", "id": pdf_id, "mime": "application/pdf", "name": "q4.pdf" }
-                ]
+                "text": "Summarize this PDF and render chart",
+                "blobs": [pdf_id]
             }),
         )),
     );
@@ -751,10 +764,8 @@ fn script_multimodal_pdf_and_chart_flow(
                 "talk",
                 json!({
                     "to": "foreground",
-                    "parts": [
-                        { "type": "text", "text": "Chart attached for review" },
-                        { "type": "blob", "id": chart_id, "mime": "image/png", "name": "chart.png" }
-                    ]
+                    "text": "Chart attached for review",
+                    "blobs": [chart_id]
                 }),
             ),
         },
@@ -763,11 +774,42 @@ fn script_multimodal_pdf_and_chart_flow(
         .push_step("bot", ScriptedStep::turn(text_turn("reported chart")));
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(call_turn(
-            "bad_send",
-            "send",
-            json!({ "target": "cli:mm", "parts": [{ "type": "text", "text": "   " }] }),
-        )),
+        ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                proto::capability::CapabilityCall::new(
+                    "bad_send",
+                    "send",
+                    json!({ "target": "cli:mm", "text": "   " }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "missing_blob_send",
+                    "send",
+                    json!({ "target": "cli:mm", "blobs": ["blob_does_not_exist"] }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "missing_blob_spawn",
+                    "spawn",
+                    json!({ "name": "ghost", "role": "Ghost", "blobs": ["blob_does_not_exist"] }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "blank_spawn_tool",
+                    "spawn",
+                    json!({ "name": "blank-tool", "role": "Blank", "text": "   " }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "blobs_only_send",
+                    "send",
+                    json!({ "target": "cli:mm", "blobs": [chart_id] }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "empty_blobs_ok_send",
+                    "send",
+                    json!({ "target": "cli:mm", "text": "Summary ready", "blobs": [] }),
+                ),
+            ],
+        }),
     );
     h.oracle.push_step(
         "foreground",
@@ -776,10 +818,80 @@ fn script_multimodal_pdf_and_chart_flow(
     bot_release
 }
 
+fn has_user_blob_with_meta(
+    items: &[EventKind],
+    target: &BlobId,
+    expected_mime: &str,
+    expected_name: &str,
+) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            EventKind::User { parts }
+                if parts.iter().any(|p| matches!(
+                    p,
+                    Part::Blob { id, mime, name }
+                        if id == target
+                            && mime == expected_mime
+                            && name.as_deref() == Some(expected_name)
+                ))
+        )
+    })
+}
+
+fn assert_multimodal_tool_receipts(
+    fg_items: &[EventKind],
+    ch_events: &[proto::event::Event],
+    chart_id: &BlobId,
+) {
+    for (cid, expected_prefix) in [
+        ("bad_send", "[invalid_argument]"),
+        ("missing_blob_send", "[blob_not_found]"),
+        ("missing_blob_spawn", "[blob_not_found]"),
+        ("blank_spawn_tool", "[invalid_argument]"),
+    ] {
+        assert!(
+            fg_items.iter().any(|item| matches!(
+                item,
+                EventKind::CapabilityResult { call_id, parts, is_error: true }
+                    if call_id == cid && concat_parts_text(parts).starts_with(expected_prefix)
+            )),
+            "expected error result '{expected_prefix}' for {cid}"
+        );
+    }
+    for cid in ["blobs_only_send", "empty_blobs_ok_send"] {
+        assert!(
+            fg_items.iter().any(|item| matches!(
+                item,
+                EventKind::CapabilityResult { call_id, is_error: false, .. } if call_id == cid
+            )),
+            "expected successful result for {cid}"
+        );
+    }
+    assert!(ch_events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::Assistant(t)
+            if t.parts.len() == 1
+                && matches!(
+                    &t.parts[0],
+                    Part::Blob { id, mime, name }
+                        if id == chart_id
+                            && mime == "image/png"
+                            && name.as_deref() == Some("chart.png")
+                )
+    )));
+    assert!(ch_events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::Assistant(t) if concat_parts_text(&t.parts) == "Summary ready"
+    )));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report() -> TestResult {
+    // Exercises inline direct-execution `send` blank-parts validation receipt inside a single turn.
     let mut cfg = TestHarness::default_config();
     cfg.ephemeral_blob_ttl = std::time::Duration::from_secs(60);
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
     let h = TestHarness::with_config(cfg);
 
     let pdf_id = h
@@ -843,17 +955,28 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
         .iter()
         .find(|r| r.model == "bot")
         .ok_or("missing bot req")?;
-    assert!(has_user_blob(&bot_req.items, &pdf_id));
+    assert!(has_user_blob_with_meta(
+        &bot_req.items,
+        &pdf_id,
+        "application/pdf",
+        "q4.pdf"
+    ));
     let fg_turn2 = reqs
         .iter()
         .rev()
         .find(|r| r.model == "foreground")
         .ok_or("missing fg turn 2")?;
-    assert!(has_user_blob(&fg_turn2.items, &chart_id));
-    assert!(fg_turn2.items.iter().any(|item| matches!(
-        item,
-        EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "bad_send"
-    )));
+    assert!(has_user_blob_with_meta(
+        &fg_turn2.items,
+        &chart_id,
+        "image/png",
+        "chart.png"
+    ));
+    let ch_events = h
+        .events
+        .list_since(Timeline::Channel("cli:mm"), 0, 16)
+        .await?;
+    assert_multimodal_tool_receipts(&fg_turn2.items, &ch_events, &chart_id);
 
     // `chart_id` reported to `Timeline::Foreground` was automatically pinned and survives TTL sweep!
     h.clock.advance_ms(120_000);
@@ -1088,6 +1211,7 @@ fn static_bot_cap(name: &str, output: &str) -> Arc<dyn kernel::capability::Capab
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         },
         output: output.to_owned(),
     })
@@ -1098,6 +1222,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "repo_a".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Workspace repo A".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
         },
@@ -1107,6 +1232,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
         CapabilityGroupMeta {
             name: "cal".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CALENDAR_MANUAL".to_owned()),
         },
@@ -1656,7 +1782,7 @@ async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
         ScriptedStep::turn(call_turn(
             "send_ack",
             "send",
-            json!({ "target": "cli:fg-q", "parts": [{ "type": "text", "text": "done" }] }),
+            json!({ "target": "cli:fg-q", "text": "done" }),
         )),
     );
     h.oracle
@@ -1907,7 +2033,10 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
 #[allow(clippy::too_many_lines)]
 async fn patch_bot_and_stop_emit_compact_receipts_and_bot_receives_utc_runtime_snapshot()
 -> TestResult {
-    let h = TestHarness::new();
+    // Exercises inline direct-execution `patch_bot` / `stop` receipts and immediate next-step `query_bots`.
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = TestHarness::with_config(cfg);
     let bot = h
         .kernel
         .bots()
@@ -2211,6 +2340,7 @@ async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> 
         kernel::capability::CapabilityGroupMeta {
             name: "work".to_owned(),
             exposure: proto::AgentExposure::Bot,
+            interface: None,
             claim: Some("Work".to_owned()),
             instructions: None,
         },
@@ -2487,6 +2617,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
         kernel::capability::CapabilityGroupMeta {
             name: "probe".to_owned(),
             exposure: proto::AgentExposure::Bot,
+            interface: None,
             claim: Some("Probe".to_owned()),
             instructions: None,
         },
@@ -2498,6 +2629,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: proto::capability::InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             seen: Arc::clone(&cap_seen),
         })],

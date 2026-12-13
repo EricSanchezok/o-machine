@@ -43,7 +43,7 @@ mod client_ui_tests {
                 "add",
                 "fast_llm",
                 "--protocol",
-                "openai-structured",
+                "openai-chat",
                 "--url",
                 "http://127.0.0.1:8000",
                 "--model",
@@ -70,7 +70,7 @@ mod client_ui_tests {
                 "add",
                 "fast_llm",
                 "--protocol",
-                "openai-structured",
+                "openai-chat",
                 "--url",
                 "http://127.0.0.1:8000",
                 "--model",
@@ -395,6 +395,9 @@ mod client_ui_tests {
             &SessionTraceResponse {
                 body_id: "b1".to_owned(),
                 entries: vec![SessionTraceEntry {
+                    usage: None,
+                    axis_choices: std::collections::BTreeMap::new(),
+                    frame_age_ms: None,
                     timestamp_ms: 1_796_738_000_000,
                     body_id: "b1".to_owned(),
                     directive_revision: 3,
@@ -407,6 +410,7 @@ mod client_ui_tests {
                     top1_probability: Some(0.92),
                     normalized_entropy: Some(0.11),
                     disposition: HysteresisDecisionKind::HeldByCommitWindow,
+                    execute_status: None,
                     execute_sequence: Some(1),
                     escalation_code: None,
                     note: Some("commit window active".to_owned()),
@@ -437,6 +441,9 @@ mod client_ui_tests {
         let paged = SessionTraceResponse {
             body_id: "b1".to_owned(),
             entries: vec![SessionTraceEntry {
+                usage: None,
+                axis_choices: std::collections::BTreeMap::new(),
+                frame_age_ms: None,
                 timestamp_ms: 1_796_738_000_000,
                 body_id: "b1".to_owned(),
                 directive_revision: 1,
@@ -449,6 +456,7 @@ mod client_ui_tests {
                 top1_probability: None,
                 normalized_entropy: None,
                 disposition: HysteresisDecisionKind::HeldByCommitWindow,
+                execute_status: None,
                 execute_sequence: Some(10),
                 escalation_code: None,
                 note: None,

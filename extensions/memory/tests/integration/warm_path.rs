@@ -78,6 +78,7 @@ async fn submit_fg_text(h: &MemoryE2eHarness, text: &str, key: &str) -> TestResu
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some(key.to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;
@@ -174,13 +175,17 @@ async fn run_foreground_anti_echo_and_causal_turn(
     sig_sub: &mut SignalSubscription,
 ) -> TestResult {
     h.oracle.push_turn(vec![
-        CapabilityCall::new("warm_fg_recall", h.tool_name(TOOL_RECALL), json!({ "query": "Helios roadmap" })),
+        CapabilityCall::new(
+            "warm_fg_recall",
+            h.tool_name(TOOL_RECALL),
+            json!({ "query": "Helios roadmap" }),
+        ),
         CapabilityCall::new(
             "warm_fg_send",
             "send",
             json!({
                 "target": "cli:admin",
-                "parts": [{"type": "text", "text": "Confirmed: enabling SQLite WAL mode for Helios."}]
+                "text": "Confirmed: enabling SQLite WAL mode for Helios."
             }),
         ),
     ]);
@@ -594,6 +599,7 @@ async fn extension_plane_e2e_warm_observer_arms_on_standalone_event_append() -> 
             source_id: Some(SourceId::new("ext:voice")?),
             interrupted: false,
             idempotency_key: Some("voice-standalone-1".to_owned()),
+            reply_to: None,
             meta: proto::Map::new(),
         })
         .await?;

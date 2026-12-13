@@ -33,6 +33,7 @@ pub(super) fn build_capability_groups() -> Vec<CapabilityGroup> {
     vec![CapabilityGroup {
         name: TODO_GROUP.to_owned(),
         exposure: AgentExposure::Bot,
+        interface: proto::InterfaceContract::parse("todo@1.0").ok(),
         claim: Some(
             "Single-Bot structured task checklist: track multi-step progress, per-step outcome notes, and artifact refs across long tool chains, context compaction, and sleep/wake cycles."
                 .to_owned(),
@@ -184,6 +185,7 @@ fn build_set_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Atomic,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 
@@ -216,6 +218,7 @@ fn build_update_spec() -> CapabilitySpec {
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Atomic,
+        effect: proto::capability::CapabilityEffect::default(),
     }
 }
 

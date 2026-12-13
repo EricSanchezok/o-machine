@@ -2,21 +2,42 @@ import { useMemo, useState } from 'react';
 import { cn } from '@/design/cn';
 import { formatBytes } from '@/design/format';
 import { CaretDownIcon, CaretRightIcon, SearchIcon, ToolIcon } from '@/design/icons';
-import { Badge, EmptyState, Input, Switch } from '@/design/primitives';
-import type { McpSkillSummary, McpToolSummary } from '@/features/extensions/views/mcp/types';
+import { Badge, EmptyState, Input, Select, type SelectOption, Switch } from '@/design/primitives';
+import {
+  MCP_EFFECT_META,
+  type McpCapabilityEffect,
+  type McpCapabilityEffectKind,
+  type McpSkillSummary,
+  type McpToolSummary,
+} from '@/features/extensions/views/mcp/types';
+
+export type McpEffectOverrideChoice = 'auto' | McpCapabilityEffectKind;
+
+const EFFECT_OVERRIDE_OPTIONS: readonly SelectOption<McpEffectOverrideChoice>[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'read_only', label: '只读' },
+  { value: 'deferrable', label: '延迟提交' },
+  { value: 'immediate', label: '立即执行' },
+];
 
 export interface McpServerToolsTabProps {
   tools: readonly McpToolSummary[];
   skills: readonly McpSkillSummary[];
+  toolEffects?: Record<string, McpCapabilityEffect>;
   togglingTool: string | null;
+  updatingEffectTool: string | null;
   onToggleTool: (tool: McpToolSummary, nextMounted: boolean) => void;
+  onChangeToolEffect: (tool: McpToolSummary, next: McpEffectOverrideChoice) => void;
 }
 
 export function McpServerToolsTab({
   tools,
   skills,
+  toolEffects,
   togglingTool,
+  updatingEffectTool,
   onToggleTool,
+  onChangeToolEffect,
 }: McpServerToolsTabProps) {
   const [toolFilter, setToolFilter] = useState('');
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
@@ -53,6 +74,16 @@ export function McpServerToolsTab({
         <div className="space-y-1.5">
           {filteredTools.map((tool) => {
             const isExpanded = expandedTool === tool.raw_name;
+            const effectiveEffect: McpCapabilityEffect = tool.effect ?? { type: 'immediate' };
+            const effectMeta = MCP_EFFECT_META[effectiveEffect.type];
+            const overridden = Boolean(toolEffects && tool.raw_name in toolEffects);
+            const overrideValue: McpEffectOverrideChoice = overridden
+              ? (toolEffects?.[tool.raw_name]?.type ?? 'auto')
+              : 'auto';
+            const reads = effectiveEffect.reads ?? [];
+            const writes =
+              effectiveEffect.type === 'read_only' ? [] : (effectiveEffect.writes ?? []);
+
             return (
               <div key={tool.raw_name} className="homie-row-luminous overflow-hidden rounded-md">
                 <div className="flex items-start justify-between gap-2.5 px-3 py-2.5">
@@ -69,7 +100,7 @@ export function McpServerToolsTab({
                       <CaretRightIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span
                           className={cn(
                             'truncate font-mono text-xs font-medium',
@@ -78,6 +109,10 @@ export function McpServerToolsTab({
                         >
                           {tool.raw_name}
                         </span>
+                        <Badge tone={effectMeta.tone} className="text-2xs">
+                          {effectMeta.shortLabel}
+                          {overridden ? ' · 覆写' : ''}
+                        </Badge>
                         {!tool.mounted ? (
                           <Badge tone="neutral" className="text-2xs">
                             已禁用
@@ -102,6 +137,27 @@ export function McpServerToolsTab({
 
                 {isExpanded ? (
                   <div className="space-y-2 border-t border-hairline bg-wash px-3.5 py-2.5">
+                    <div className="flex items-center justify-between gap-2 text-2xs">
+                      <span className="text-muted">并发效应</span>
+                      <Select
+                        value={overrideValue}
+                        disabled={updatingEffectTool === tool.raw_name}
+                        onValueChange={(next) => onChangeToolEffect(tool, next)}
+                        options={EFFECT_OVERRIDE_OPTIONS}
+                        label={`${tool.raw_name} 并发效应`}
+                        className="h-7 min-w-[104px] px-2.5 text-2xs"
+                      />
+                    </div>
+                    {reads.length > 0 || writes.length > 0 ? (
+                      <div className="space-y-0.5 font-mono text-2xs text-muted">
+                        {reads.length > 0 ? (
+                          <p className="truncate">reads: {reads.join(', ')}</p>
+                        ) : null}
+                        {writes.length > 0 ? (
+                          <p className="truncate">writes: {writes.join(', ')}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {tool.encoded_name ? (
                       <div className="flex items-center justify-between gap-2 text-2xs">
                         <span className="text-muted">挂载标识</span>

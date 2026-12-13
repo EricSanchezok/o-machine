@@ -8,7 +8,8 @@
 use std::fmt::Write as _;
 
 use proto::capability::{
-    GroupClaim, GroupInstructions, KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_SPAWN,
+    GroupClaim, GroupInstructions, KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_READ_BLOB,
+    KERNEL_CAPABILITY_SPAWN,
 };
 use proto::event::Part;
 use proto::runtime::StaticSlot;
@@ -155,6 +156,38 @@ pub(crate) fn render_model_routes_section(
         }
     }
     Some(Part::text(out))
+}
+
+/// Renders the blob forwarding and/or `read_blob` protocol rule strictly from `surface`.
+///
+/// Decouples blob forwarding (`blobs: ["<blob_id>", ...]`) from `read_blob` so a caller allowed to
+/// forward blobs without `read_blob` still receives forwarding guidance, and vice versa.
+#[must_use]
+pub(crate) fn render_blob_rule(
+    surface: &TurnSurface,
+    forward_candidates: &[&str],
+) -> Option<String> {
+    let forwarders: Vec<String> = forward_candidates
+        .iter()
+        .copied()
+        .filter(|cap| surface.has_capability(cap))
+        .map(|cap| format!("`{cap}`"))
+        .collect();
+    let can_read = surface.has_capability(KERNEL_CAPABILITY_READ_BLOB);
+    match (forwarders.is_empty(), can_read) {
+        (true, false) => None,
+        (true, true) => Some(format!(
+            "Call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs."
+        )),
+        (false, false) => Some(format!(
+            "Forward media or file blobs in {} via `blobs` (pass existing blob IDs; never paste bare blob IDs as text alone).",
+            forwarders.join(", ")
+        )),
+        (false, true) => Some(format!(
+            "Forward media or file blobs in {} via `blobs` (pass existing blob IDs; never paste bare blob IDs as text alone); call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs.",
+            forwarders.join(", ")
+        )),
+    }
 }
 
 /// Returns whether at least one non-empty [`StaticSlot`] fits within `max_static_bytes`.

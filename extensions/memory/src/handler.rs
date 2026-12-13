@@ -17,7 +17,8 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
+    AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+    encode_remote_capability_name,
 };
 use proto::event::{Event, EventKind, EventStream, Part, Source};
 use proto::hook::{
@@ -288,6 +289,7 @@ impl MemoryManager {
         vec![CapabilityGroup {
             name: MEMORY_CAPABILITY_GROUP.to_owned(),
             exposure: AgentExposure::Both,
+            interface: proto::InterfaceContract::parse("memory@1.0").ok(),
             claim: Some(
                 "Long-term cognitive memory: recall facts/decisions/preferences, drill down into original conversation transcripts, and record durable memories."
                     .to_owned(),
@@ -317,6 +319,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: CapabilityEffect::read_only(vec!["bank:{bank}".to_owned()]),
                 },
                 CapabilitySpec {
                     name: TOOL_DRILL_DOWN.to_owned(),
@@ -333,6 +336,10 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: CapabilityEffect::read_only(vec![
+                        "memory:{memory_id}".to_owned(),
+                        "episode:{episode_id}".to_owned(),
+                    ]),
                 },
                 CapabilitySpec {
                     name: TOOL_REMEMBER.to_owned(),
@@ -353,6 +360,7 @@ impl MemoryManager {
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
+                    effect: CapabilityEffect::deferrable(Vec::new(), vec!["bank:{bank}".to_owned()]),
                 },
                 CapabilitySpec {
                     name: TOOL_FORGET.to_owned(),
@@ -370,6 +378,10 @@ impl MemoryManager {
                     exposure: Some(AgentExposure::Foreground),
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
+                    effect: CapabilityEffect::deferrable(
+                        vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+                        vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
+                    ),
                 },
             ],
         }]

@@ -274,6 +274,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
     let probe_reg =
         ExtensionRegistration::new(Source::new(SourceId::new("ext:probe")?, "extension"))
             .with_capability_groups(vec![CapabilityGroup {
+                interface: None,
                 name: "tools".to_owned(),
                 exposure: AgentExposure::Both,
                 claim: None,
@@ -285,6 +286,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::default(),
+                    effect: proto::capability::CapabilityEffect::default(),
                 }],
             }])
             .with_control_services([proto::ControlServiceSpec::new("probe")]);
@@ -931,6 +933,7 @@ async fn verify_upgrade_rollback_and_pinned_blob(
             source_kind: Some("test".to_owned()),
             source_id: None,
             idempotency_key: Some("pin-worker-v2".to_owned()),
+            reply_to: None,
             meta: proto::Map::new(),
         })
         .await?;

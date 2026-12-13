@@ -159,8 +159,8 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
         )
         .await;
     assert!(patched.ok);
-    assert_eq!(h.kernel.default_model(), "fg-v2");
-    assert_eq!(h.kernel.bot_model(), "bot-v2");
+    assert_eq!(h.kernel.resolve_slot(proto::ModelSlot::Default).0, "fg-v2");
+    assert_eq!(h.kernel.resolve_slot(proto::ModelSlot::Bot).0, "bot-v2");
 
     // 2. Next Foreground turn immediately sees the hot-updated persona and new model route,
     // and `read_blob` respects the hot-updated 300-byte slice cap!
@@ -208,7 +208,7 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
             .await
             .ok
     );
-    assert_eq!(h.kernel.bot_model(), "fg-v2");
+    assert_eq!(h.kernel.resolve_slot(proto::ModelSlot::Bot).0, "fg-v2");
 
     h.oracle
         .push_step("fg-v2", ScriptedStep::turn(text_turn("bot done")));

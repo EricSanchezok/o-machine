@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! External Body Adapter subsystem (`BodyRegistry` + `om-body/0-alpha` transports & `OMBF` codec).
+//! External Body Adapter subsystem (`BodyRegistry` + `om-body/0-beta` transports & `OMBF` codec).
 
 pub(crate) mod registry;
 pub(crate) mod transport;

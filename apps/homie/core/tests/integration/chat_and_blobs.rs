@@ -6,8 +6,8 @@ use std::fs;
 use std::sync::Arc;
 
 use o_machine_homie_core::contract::{
-    AvatarPhase, ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput, HomieEvent,
-    SendMessageInput,
+    AvatarPhase, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput,
+    HomieEvent, SendMessageInput,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -31,7 +31,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
 
     let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
 
-    // Script Foreground: stream reasoning + text, call `send` back to Homie's source_id, then stop.
+    // Script Foreground: stream reasoning + text, call flat `send` (ADR 0032), then stop.
     rig.oracle.push(ScriptedStep::streaming(
         vec!["inspecting image..."],
         vec!["preparing reply..."],
@@ -40,7 +40,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
             "send",
             json!({
                 "target": source_id,
-                "parts": [{ "type": "text", "text": "Hello from your companion needle-77!" }]
+                "text": "Hello from your companion needle-77!"
             }),
         ),
     ));
@@ -54,6 +54,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
             text: "Look at this sketch".to_owned(),
             attachment_paths: vec![png_path.display().to_string()],
             urgent: false,
+            reply_to: None,
         })
         .await?;
 
@@ -62,7 +63,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
         matches!(
             ev,
             HomieEvent::ChatChanged(snap)
-                if !snap.stream.active
+                if snap.activity.active_count == 0
                     && snap
                         .messages
                         .iter()
@@ -85,6 +86,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
     );
     assert!(!user_msgs[0].pending);
     assert!(user_msgs[0].event_id.is_some());
+    assert_eq!(user_msgs[0].delivery, ChatDeliveryState::Settled);
 
     // Verify PNG attachment was uploaded with `image/png` and hydrated with a presigned ticket URL.
     let attachment = user_msgs[0].parts.iter().find_map(|p| match p {
@@ -155,20 +157,21 @@ async fn cancel_turn_aborts_in_flight_foreground_oracle() -> TestResult {
             text: "start a long turn".to_owned(),
             attachment_paths: Vec::new(),
             urgent: false,
+            reply_to: None,
         })
         .await?;
 
     timeout_op("oracle start", started.notified()).await?;
-    runtime.cancel_turn().await?;
+    runtime.cancel_turn(None).await?;
     timeout_op("oracle cancel", rig.oracle.cancelled.notified()).await?;
 
-    assert!(!runtime.chat_snapshot().stream.active);
+    assert_eq!(runtime.chat_snapshot().activity.active_count, 0);
     runtime.shutdown().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> TestResult {
+async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_events() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (_dir, runtime, mut rx) = rig.pair_fresh_homie("stream-mac").await?;
     let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
@@ -179,7 +182,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
         "send",
         json!({
             "target": source_id,
-            "parts": [{ "type": "text", "text": "First reply bubble" }]
+            "text": "First reply bubble"
         }),
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));
@@ -189,6 +192,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
             text: "turn 1".to_owned(),
             attachment_paths: Vec::new(),
             urgent: false,
+            reply_to: None,
         })
         .await?;
 
@@ -196,11 +200,18 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
         matches!(
             ev,
             HomieEvent::ChatChanged(snap)
-                if !snap.stream.active
+                if snap.activity.active_count == 0
                     && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
         )
     })
     .await?;
+    let first_user_id = runtime
+        .chat_snapshot()
+        .messages
+        .iter()
+        .find(|m| m.role == ChatMessageRole::User)
+        .and_then(|m| m.event_id)
+        .ok_or("missing turn 1 user event_id")?;
     assert!(
         runtime
             .avatar_snapshot()
@@ -209,7 +220,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
             .is_some_and(|b| b.text == "First reply bubble")
     );
 
-    // Turn 2: stream 6 consecutive text deltas, then commit a second reply.
+    // Turn 2: reply explicitly to Turn 1's user message, stream 6 consecutive text deltas, and commit reply.
     rig.oracle.push(ScriptedStep::streaming(
         Vec::new(),
         vec!["a", "b", "c", "d", "e", "f"],
@@ -218,7 +229,8 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
             "send",
             json!({
                 "target": source_id,
-                "parts": [{ "type": "text", "text": "Second reply bubble" }]
+                "text": "Second reply bubble",
+                "reply_to": first_user_id
             }),
         ),
     ));
@@ -229,43 +241,43 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
             text: "turn 2".to_owned(),
             attachment_paths: Vec::new(),
             urgent: false,
+            reply_to: Some(first_user_id),
         })
         .await?;
 
     // Stale bubble stack from Turn 1 clears immediately and optimistic thinking activates at t = 0ms.
-    assert!(sent_snap.stream.active);
+    assert_eq!(sent_snap.activity.active_count, 1);
     assert!(runtime.avatar_snapshot().bubbles.is_empty());
 
-    let (thinking_avatar_events, thinking_chat_deltas, saw_silent_post_send) =
-        drain_turn_two_events(&mut rx).await?;
+    let (thinking_avatar_events, chat_events_during_turn2) = drain_turn_two_events(&mut rx).await?;
 
+    // Pure-IM chat suppresses raw text delta floods so neither AvatarChanged nor ChatChanged thrash.
     assert!(
-        thinking_chat_deltas >= 2,
-        "expected streamed thinking deltas, got {thinking_chat_deltas}"
+        thinking_avatar_events <= 2,
+        "redundant AvatarChanged emitted on thinking deltas ({thinking_avatar_events})"
     );
     assert!(
-        thinking_avatar_events < thinking_chat_deltas,
-        "redundant AvatarChanged emitted on every thinking delta ({thinking_avatar_events} vs {thinking_chat_deltas})"
+        chat_events_during_turn2 < 10,
+        "pure-IM mode must suppress token-delta ChatChanged floods ({chat_events_during_turn2})"
     );
-    assert!(
-        saw_silent_post_send,
-        "expected silent post-send wrap-up transition after assistant reply committed"
-    );
-    assert!(
-        runtime
-            .chat_snapshot()
-            .messages
-            .iter()
-            .all(|m| m.tools.is_empty()),
-        "pure send-only turns must keep tools empty"
-    );
-    assert!(
-        runtime
-            .avatar_snapshot()
-            .bubbles
-            .first()
-            .is_some_and(|b| b.text == "Second reply bubble")
-    );
+
+    let snap = runtime.chat_snapshot();
+    let second_reply = snap
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == ChatMessageRole::Assistant)
+        .ok_or("missing second assistant reply")?;
+    assert_eq!(second_reply.reply_to, Some(first_user_id));
+
+    let top_bubble = runtime
+        .avatar_snapshot()
+        .bubbles
+        .first()
+        .cloned()
+        .ok_or("missing second bubble")?;
+    assert_eq!(top_bubble.text, "Second reply bubble");
+    assert_eq!(top_bubble.reply_preview.as_deref(), Some("turn 1"));
 
     runtime.shutdown().await;
     Ok(())
@@ -273,10 +285,9 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_avatar_events() -> T
 
 async fn drain_turn_two_events(
     rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
-) -> TestResult<(usize, usize, bool)> {
+) -> TestResult<(usize, usize)> {
     let mut thinking_avatar_events = 0_usize;
-    let mut thinking_chat_deltas = 0_usize;
-    let mut saw_silent_post_send = false;
+    let mut chat_events = 0_usize;
     loop {
         let ev = timeout_op("turn 2 event", rx.recv()).await??;
         match ev {
@@ -284,20 +295,8 @@ async fn drain_turn_two_events(
                 thinking_avatar_events += 1;
             }
             HomieEvent::ChatChanged(snap) => {
-                if snap.stream.active
-                    && !snap.stream.silent
-                    && !snap.stream.thinking_text.is_empty()
-                {
-                    thinking_chat_deltas += 1;
-                }
-                if snap.stream.active && snap.stream.silent {
-                    saw_silent_post_send = true;
-                    assert!(
-                        snap.stream.thinking_text.is_empty(),
-                        "post-send silent wrap-up must not leak monologue into thinking_text"
-                    );
-                }
-                if !snap.stream.active
+                chat_events += 1;
+                if snap.activity.active_count == 0
                     && snap
                         .messages
                         .iter()
@@ -311,9 +310,5 @@ async fn drain_turn_two_events(
             _ => {}
         }
     }
-    Ok((
-        thinking_avatar_events,
-        thinking_chat_deltas,
-        saw_silent_post_send,
-    ))
+    Ok((thinking_avatar_events, chat_events))
 }

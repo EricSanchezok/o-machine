@@ -44,11 +44,11 @@ Non-goals for Phase 0:
 
 ## Plan
 
-1. Record [ADR 0029](../decisions/0029-homie-desktop-companion-architecture.md), Spec `0029`, and `docs/architecture.md` layout update.
+1. Record [ADR 0037](../decisions/0037-homie-desktop-companion-architecture.md), Spec `0036`, and `docs/architecture.md` layout update.
 2. Create `apps/homie/{Cargo.toml,.gitignore,README.md,scripts/verify-ui.mjs}` and scaffold `apps/homie/core/` with typed `ts-rs 12` contracts, placeholder services, pure `reduce_avatar_intent`, and modular `tests/unit/` suite.
 3. Scaffold `apps/homie/desktop/` with Tauri `2.13`, `window-vibrancy 0.8`, official Tauri v2 plugins, `capabilities/default.json`, placeholder icons, `src/env.rs`, and domain-sliced `src/commands/`.
 4. Scaffold `apps/homie/web/` with `pnpm`, Vite, React 19, Tailwind v4, `@base-ui/react`, `motion`, `streamdown`, `cmdk`, `sonner`, `@phosphor-icons/react`, `boopface`, `zustand`, `@biomejs/biome` v2, semantic tokens, primitives, generated bridge bindings, `Pet` + `Panel` surfaces, and domain feature views.
-5. Verify all Rust, frontend, UI anti-drift, and repository governance gates pass cleanly, promote Spec `0029` to `Implemented` and ADR `0029` to `Accepted` with durable evidence links, and commit atomically on `feat/homie`.
+5. Verify all Rust, frontend, UI anti-drift, and repository governance gates pass cleanly, promote Spec `0036` to `Implemented` and ADR `0037` to `Accepted` with durable evidence links, and commit atomically on `feat/homie`.
 
 ## Verification
 
@@ -61,7 +61,7 @@ Non-goals for Phase 0:
 
 ## Evidence
 
-- Decision record: [ADR 0029](../decisions/0029-homie-desktop-companion-architecture.md)
+- Decision record: [ADR 0037](../decisions/0037-homie-desktop-companion-architecture.md)
 - Self-contained nested workspace, anti-drift UI gate, and documentation: [apps/homie/Cargo.toml](../../apps/homie/Cargo.toml), [apps/homie/.gitignore](../../apps/homie/.gitignore), [apps/homie/README.md](../../apps/homie/README.md), [apps/homie/scripts/verify-ui.mjs](../../apps/homie/scripts/verify-ui.mjs)
 - Pure-Rust domain core, `ts-rs 12` contracts, reducer, placeholder services, and unit tests: [apps/homie/core/Cargo.toml](../../apps/homie/core/Cargo.toml), [apps/homie/core/src/lib.rs](../../apps/homie/core/src/lib.rs), [apps/homie/core/src/env.rs](../../apps/homie/core/src/env.rs), [apps/homie/core/src/layout.rs](../../apps/homie/core/src/layout.rs), [apps/homie/core/src/error.rs](../../apps/homie/core/src/error.rs), [apps/homie/core/src/contract/mod.rs](../../apps/homie/core/src/contract/mod.rs), [apps/homie/core/src/runtime/mod.rs](../../apps/homie/core/src/runtime/mod.rs), [apps/homie/core/src/runtime/reducer.rs](../../apps/homie/core/src/runtime/reducer.rs), [apps/homie/core/tests/unit/ts_bindings_parity.rs](../../apps/homie/core/tests/unit/ts_bindings_parity.rs)
 - Thin Tauri `2.13` desktop host shell (`window-vibrancy 0.8`, 8 official Tauri v2 plugins, two-window config, native tray/menu/drag/gaze, and domain-sliced commands): [apps/homie/desktop/Cargo.toml](../../apps/homie/desktop/Cargo.toml), [apps/homie/desktop/tauri.conf.json](../../apps/homie/desktop/tauri.conf.json), [apps/homie/desktop/capabilities/default.json](../../apps/homie/desktop/capabilities/default.json), [apps/homie/desktop/src/lib.rs](../../apps/homie/desktop/src/lib.rs), [apps/homie/desktop/src/app.rs](../../apps/homie/desktop/src/app.rs), [apps/homie/desktop/src/windows/mod.rs](../../apps/homie/desktop/src/windows/mod.rs), [apps/homie/desktop/src/windows/overlay.rs](../../apps/homie/desktop/src/windows/overlay.rs), [apps/homie/desktop/src/oauth.rs](../../apps/homie/desktop/src/oauth.rs), [apps/homie/desktop/src/menu.rs](../../apps/homie/desktop/src/menu.rs), [apps/homie/desktop/src/drag.rs](../../apps/homie/desktop/src/drag.rs), [apps/homie/desktop/src/gaze.rs](../../apps/homie/desktop/src/gaze.rs), [apps/homie/desktop/src/commands/mod.rs](../../apps/homie/desktop/src/commands/mod.rs)

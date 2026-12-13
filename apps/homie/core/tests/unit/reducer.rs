@@ -19,6 +19,7 @@ fn dnd_forces_sleepy_phase_and_suppresses_proactive_bubbles() {
             id: "b1".to_owned(),
             text: "Reminder".to_owned(),
             truncated: false,
+            reply_preview: None,
         }],
         ..RuntimeSignals::default()
     });

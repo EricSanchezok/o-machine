@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use proto::ModelSlot;
 use proto::event::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -37,6 +38,12 @@ pub struct ForegroundCompaction {
     pub compacted_through_id: u64,
     /// Rolling summary text.
     pub summary: String,
+}
+
+#[derive(Clone, Copy)]
+enum CompactionCut {
+    KeepRecentGroups(usize),
+    ThroughEvent(u64),
 }
 
 struct InFlightGuard(Arc<AtomicBool>);
@@ -109,7 +116,9 @@ impl ForegroundCompactor {
         let compactor = Arc::clone(self);
         let guard = InFlightGuard(Arc::clone(&self.in_flight));
         let min_recent_groups = cfg.foreground_min_recent_groups;
-        let model = cfg.default_model.clone();
+        // History compaction intentionally discards reasoning effort per ADR 0021.
+        let (default_model, _) = cfg.resolve_slot(ModelSlot::Default);
+        let model = default_model.to_owned();
         let mut set = self
             .tasks
             .lock()
@@ -120,7 +129,7 @@ impl ForegroundCompactor {
             if let Err(err) = compactor
                 .run_once(
                     &model,
-                    min_recent_groups,
+                    CompactionCut::KeepRecentGroups(min_recent_groups),
                     max_context_tokens,
                     None,
                     &compactor.shutdown,
@@ -139,17 +148,26 @@ impl ForegroundCompactor {
         });
     }
 
-    /// Runs a synchronous emergency compaction (retaining at least 1 recent `User` group) for
-    /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction,
-    /// returning the updated compaction checkpoint alongside the surviving uncompacted events.
+    /// Runs a synchronous emergency compaction folding all committed history up to the active
+    /// trajectory's pinned `through_event_id` for Stage-1 `ContextOverflow` self-healing (safe
+    /// because the live turn resides in memory inside `SpeculativeTrajectory`), returning the
+    /// updated compaction checkpoint alongside any surviving uncompacted events.
     pub(crate) async fn compact_now(
         &self,
         model: &str,
         max_context_tokens: usize,
+        through_event_id: u64,
         cancel: &CancelToken,
     ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
-        self.compact_manual(model, max_context_tokens, 1, None, cancel)
-            .await
+        self.drain().await;
+        self.run_once(
+            model,
+            CompactionCut::ThroughEvent(through_event_id),
+            max_context_tokens,
+            None,
+            cancel,
+        )
+        .await
     }
 
     /// Runs a synchronous compaction (retaining at least `min_recent_groups` recent `User` groups
@@ -166,7 +184,7 @@ impl ForegroundCompactor {
         self.drain().await;
         self.run_once(
             model,
-            min_recent_groups.max(1),
+            CompactionCut::KeepRecentGroups(min_recent_groups.max(1)),
             max_context_tokens,
             instructions,
             cancel,
@@ -189,7 +207,7 @@ impl ForegroundCompactor {
     async fn run_once(
         &self,
         model: &str,
-        min_recent_groups: usize,
+        cut: CompactionCut,
         max_context_tokens: usize,
         instructions: Option<&str>,
         cancel: &CancelToken,
@@ -198,12 +216,22 @@ impl ForegroundCompactor {
         let prev_cursor = current.as_ref().map_or(0, |c| c.compacted_through_id);
         let prev_summary = current.as_ref().map(|c| c.summary.as_str());
 
-        let events =
-            load_uncompacted_events(self.events.as_ref(), Timeline::Foreground, prev_cursor)
-                .await?;
+        let through_event_id = match cut {
+            CompactionCut::KeepRecentGroups(_) => None,
+            CompactionCut::ThroughEvent(id) => Some(id),
+        };
+        let events = load_uncompacted_events(
+            self.events.as_ref(),
+            Timeline::Foreground,
+            prev_cursor,
+            through_event_id,
+        )
+        .await?;
 
-        let Some((cut_event_id, cut_len)) = select_foreground_cut(&events, min_recent_groups)
-        else {
+        let Some((cut_event_id, cut_len)) = (match cut {
+            CompactionCut::KeepRecentGroups(keep) => select_foreground_cut(&events, keep),
+            CompactionCut::ThroughEvent(_) => events.last().map(|last| (last.id, events.len())),
+        }) else {
             return Ok(None);
         };
 

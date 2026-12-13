@@ -117,6 +117,7 @@ struct InboxInner {
     notify: Notify,
     max_depth: usize,
     metrics: Option<Arc<RuntimeMetrics>>,
+    track_depth: bool,
     next_step_seq: AtomicU64,
 }
 
@@ -139,22 +140,34 @@ impl PriorityInbox {
     /// Creates a bounded [`PriorityInbox`] without global Foreground queue-gauge reporting.
     #[must_use]
     pub fn new(max_depth: usize) -> Self {
-        Self::with_optional_metrics(max_depth, None)
+        Self::with_optional_metrics(max_depth, None, false)
     }
 
     /// Creates a bounded [`PriorityInbox`] reporting queue depth and preemptions into `metrics`.
     #[must_use]
     pub(crate) fn with_metrics(max_depth: usize, metrics: Arc<RuntimeMetrics>) -> Self {
-        Self::with_optional_metrics(max_depth, Some(metrics))
+        Self::with_optional_metrics(max_depth, Some(metrics), true)
     }
 
-    fn with_optional_metrics(max_depth: usize, metrics: Option<Arc<RuntimeMetrics>>) -> Self {
+    /// Creates a bounded per-trajectory [`PriorityInbox`] reporting step preemptions into `metrics`
+    /// without overwriting the global `foreground_inbox_depth` gauge.
+    #[must_use]
+    pub(crate) fn with_preempt_metrics(max_depth: usize, metrics: Arc<RuntimeMetrics>) -> Self {
+        Self::with_optional_metrics(max_depth, Some(metrics), false)
+    }
+
+    fn with_optional_metrics(
+        max_depth: usize,
+        metrics: Option<Arc<RuntimeMetrics>>,
+        track_depth: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(InboxInner {
                 state: Mutex::new(InboxState::default()),
                 notify: Notify::new(),
                 max_depth: max_depth.max(1),
                 metrics,
+                track_depth,
                 next_step_seq: AtomicU64::new(1),
             }),
         }
@@ -186,6 +199,16 @@ impl PriorityInbox {
 
     /// Delivers `envelope` into its priority bucket (`Urgent` immediately fires active `step_cancel`).
     pub fn deliver(&self, envelope: Envelope) -> Result<()> {
+        self.deliver_with_preempt(envelope, false)
+    }
+
+    /// Delivers `envelope` into its priority bucket and preempts any active step when either
+    /// `envelope.priority == Priority::Urgent` or `force_preempt` is `true` (mid-flight coalescing).
+    pub(crate) fn deliver_with_preempt(
+        &self,
+        envelope: Envelope,
+        force_preempt: bool,
+    ) -> Result<()> {
         let mut step_to_preempt: Option<CancelToken> = None;
 
         {
@@ -208,7 +231,7 @@ impl PriorityInbox {
                 });
             }
 
-            if envelope.priority == Priority::Urgent
+            if (envelope.priority == Priority::Urgent || force_preempt)
                 && let Some(active) = &state.active_step
                 && !active.cancel.is_cancelled()
             {
@@ -216,7 +239,9 @@ impl PriorityInbox {
             }
 
             state.bucket_mut(envelope.priority).push_back(envelope);
-            if let Some(metrics) = &self.inner.metrics {
+            if self.inner.track_depth
+                && let Some(metrics) = &self.inner.metrics
+            {
                 metrics.set_foreground_inbox_depth(state.total_len());
             }
         }
@@ -240,6 +265,7 @@ impl PriorityInbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let removed = state.purge_source(source_id);
         if removed > 0
+            && self.inner.track_depth
             && let Some(metrics) = &self.inner.metrics
         {
             metrics.set_foreground_inbox_depth(state.total_len());
@@ -256,6 +282,7 @@ impl PriorityInbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let batch = state.drain_all_ordered();
         if !batch.is_empty()
+            && self.inner.track_depth
             && let Some(metrics) = &self.inner.metrics
         {
             metrics.set_foreground_inbox_depth(0);

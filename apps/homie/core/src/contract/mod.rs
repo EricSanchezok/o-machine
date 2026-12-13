@@ -30,10 +30,13 @@ pub use avatar::{
     AvatarInteraction, AvatarMood, AvatarPhase, MAX_PET_BUBBLES, PetBubble, PetDockSide,
     PetDockState,
 };
-pub use bot::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
+pub use bot::{
+    BotExecutionTrace, BotRunState, BotSummary, BotTalkInput, BotToolCall, BotToolStatus,
+    BotWorkspaceBinding, BotsSnapshot,
+};
 pub use chat::{
-    ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart, ChatSearchInput, ChatSearchResult,
-    ChatSnapshot, ChatToolCall, ChatToolStatus, SendMessageInput, StreamPreview,
+    ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart,
+    ChatPresenceKind, ChatSearchInput, ChatSearchResult, ChatSnapshot, SendMessageInput,
 };
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
@@ -202,10 +205,10 @@ fn render_contracts_ts(cfg: &Config) -> String {
     // Domain 2: chat
     push_decl::<ChatMessageRole>(&mut out, cfg);
     push_decl::<ChatPart>(&mut out, cfg);
-    push_decl::<ChatToolStatus>(&mut out, cfg);
-    push_decl::<ChatToolCall>(&mut out, cfg);
+    push_decl::<ChatDeliveryState>(&mut out, cfg);
+    push_decl::<ChatPresenceKind>(&mut out, cfg);
+    push_decl::<ChatActivity>(&mut out, cfg);
     push_decl::<ChatMessage>(&mut out, cfg);
-    push_decl::<StreamPreview>(&mut out, cfg);
     push_decl::<ChatSnapshot>(&mut out, cfg);
     push_decl::<SendMessageInput>(&mut out, cfg);
     push_decl::<ChatHistoryInput>(&mut out, cfg);
@@ -214,6 +217,10 @@ fn render_contracts_ts(cfg: &Config) -> String {
 
     // Domain 3: bot
     push_decl::<BotRunState>(&mut out, cfg);
+    push_decl::<BotToolStatus>(&mut out, cfg);
+    push_decl::<BotToolCall>(&mut out, cfg);
+    push_decl::<BotExecutionTrace>(&mut out, cfg);
+    push_decl::<BotWorkspaceBinding>(&mut out, cfg);
     push_decl::<BotSummary>(&mut out, cfg);
     push_decl::<BotsSnapshot>(&mut out, cfg);
     push_decl::<BotTalkInput>(&mut out, cfg);

@@ -19,7 +19,7 @@ use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::Signal;
 use proto::store::{normalize_bot_label_patch, normalize_bot_labels};
-use proto::{BotId, SourceId};
+use proto::{BotId, ModelSlot, SourceId};
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -54,7 +54,6 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSu
 const DEFAULT_MAX_STATUS_NOTE_BYTES: usize = 240;
 const MAX_BOT_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_STATUS_NOTE_INPUT_BYTES: usize = 8 * 1024;
-const STATUS_NOTE_MAX_TOKENS: u32 = 128;
 const STATUS_NOTE_EXCERPT_MARKER: &str = "\n[...omitted...]\n";
 const RESTART_INTERRUPTED_NOTE: &str = "interrupted by kernel restart";
 const BOT_STATUS_NOTE_SYSTEM_PROMPT: &str =
@@ -292,11 +291,12 @@ impl BotPool {
             .await?
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
         let cfg = self.live_config.snapshot();
+        let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
         let model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
-        let reasoning_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+            .unwrap_or_else(|| slot_model.to_owned());
+        let reasoning_effort = record.reasoning_effort.or(slot_effort);
         let max_context_tokens = self
             .oracle
             .model(&model)
@@ -308,6 +308,7 @@ impl BotPool {
             self.events.as_ref(),
             Timeline::Bot(record.id.as_str()),
             record.compacted_through_id,
+            None,
         )
         .await?;
         let estimated_tokens =
@@ -344,11 +345,12 @@ impl BotPool {
             .await?
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
         let cfg = self.live_config.snapshot();
+        let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
         let model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
-        let reasoning_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+            .unwrap_or_else(|| slot_model.to_owned());
+        let reasoning_effort = record.reasoning_effort.or(slot_effort);
         let surface = TurnSurface::for_bot(&record.policy, &self.capabilities, &self.skills, &cfg);
         let system = compose_bot_system(&record, &surface);
         let prompt_text = flatten_parts_text(&system);
@@ -429,10 +431,11 @@ impl BotPool {
         }
 
         let cfg = self.live_config.snapshot();
+        let (slot_model, _) = cfg.resolve_slot(ModelSlot::Bot);
         let model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
+            .unwrap_or_else(|| slot_model.to_owned());
         let model_spec = self
             .oracle
             .model(&model)
@@ -443,6 +446,7 @@ impl BotPool {
             self.events.as_ref(),
             Timeline::Bot(record.id.as_str()),
             record.compacted_through_id,
+            None,
         )
         .await?;
         let before_tokens =
@@ -520,8 +524,9 @@ impl BotPool {
         let reasoning_effort = req.reasoning_effort;
         if model.is_some() || reasoning_effort.is_some() {
             let cfg = self.live_config.snapshot();
-            let effective_model = model.as_deref().unwrap_or_else(|| cfg.resolved_bot_model());
-            let effective_effort = reasoning_effort.or(cfg.bot_reasoning_effort);
+            let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
+            let effective_model = model.as_deref().unwrap_or(slot_model);
+            let effective_effort = reasoning_effort.or(slot_effort);
             validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
         }
 
@@ -613,8 +618,9 @@ impl BotPool {
                 FieldPatch::Set(e) => Some(e),
             };
             let cfg = self.live_config.snapshot();
-            let effective_model = next_model.unwrap_or_else(|| cfg.resolved_bot_model());
-            let effective_effort = next_effort.or(cfg.bot_reasoning_effort);
+            let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
+            let effective_model = next_model.unwrap_or(slot_model);
+            let effective_effort = next_effort.or(slot_effort);
             validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
         }
 
@@ -1222,11 +1228,12 @@ impl BotPool {
         }
 
         let cfg = self.live_config.snapshot();
+        let (slot_model, slot_effort) = cfg.resolve_slot(ModelSlot::Bot);
         let effective_model = record
             .model
             .clone()
-            .unwrap_or_else(|| cfg.resolved_bot_model().to_owned());
-        let effective_effort = record.reasoning_effort.or(cfg.bot_reasoning_effort);
+            .unwrap_or_else(|| slot_model.to_owned());
+        let effective_effort = record.reasoning_effort.or(slot_effort);
         let model_spec = self
             .oracle
             .model(&effective_model)
@@ -1386,21 +1393,23 @@ impl BotPool {
             return Some(crate::text::truncate_utf8(&text, max_bytes, "..."));
         }
 
-        let utility_model = cfg.resolved_utility_model();
+        let (utility_model, utility_effort) = cfg.resolve_slot(ModelSlot::Utility);
         let caller = format!("kernel:bot_status_note:{bot_id}");
         let excerpt = crate::text::excerpt_head_tail(
             &text,
             MAX_STATUS_NOTE_INPUT_BYTES,
             STATUS_NOTE_EXCERPT_MARKER,
         );
-        let req = GenerateRequest::prompt(
+        let mut req = GenerateRequest::prompt(
             &caller,
             utility_model,
             BOT_STATUS_NOTE_SYSTEM_PROMPT,
             excerpt,
         )
-        .with_max_tokens(STATUS_NOTE_MAX_TOKENS)
         .with_temperature(0.0);
+        if let Some(effort) = utility_effort {
+            req = req.with_reasoning_effort(effort);
+        }
 
         match self.infer.generate_text(req, close_cancel).await {
             Ok(summary) => {
@@ -1526,9 +1535,14 @@ impl BotPool {
 
         match outcome {
             Ok(TurnOutcome::Completed { final_event }) => {
-                let note = self
-                    .build_status_note(bot_id, &final_event, close_cancel, closing)
-                    .await;
+                let final_id = final_event.as_ref().map(|ev| ev.id);
+                let note = match final_event.as_ref() {
+                    Some(ev) => {
+                        self.build_status_note(bot_id, ev, close_cancel, closing)
+                            .await
+                    }
+                    None => None,
+                };
                 let res = self
                     .bots
                     .update_status(
@@ -1550,11 +1564,15 @@ impl BotPool {
                     }
                 }
                 self.publish_bot_stream(&record, turn_id, || StreamFrame::End {
-                    event_id: Some(final_event.id),
+                    event_id: final_id,
                 });
-                self.publish_bot_turn_finished(&record, turn_id, false, Some(final_event.id));
+                self.publish_bot_turn_finished(&record, turn_id, false, final_id);
             }
-            Ok(TurnOutcome::Aborted { partial_event }) => {
+            Ok(aborted @ (TurnOutcome::Aborted { .. } | TurnOutcome::NeedsRebase)) => {
+                let partial_event = match aborted {
+                    TurnOutcome::Aborted { partial_event } => partial_event,
+                    TurnOutcome::NeedsRebase | TurnOutcome::Completed { .. } => None,
+                };
                 let final_id = partial_event.as_ref().map(|ev| ev.id);
                 let note = match partial_event {
                     Some(ev) => {
@@ -1910,16 +1928,28 @@ impl TurnHost for BotTurnHost<'_> {
         }
     }
 
-    fn on_capability_result(&self, call_id: &str, name: &str, parts: &[Part], is_error: bool) {
+    fn on_capability_result(
+        &self,
+        call_id: &str,
+        name: &str,
+        parts: &[Part],
+        is_error: bool,
+        staged: bool,
+    ) {
         self.publish_stream(|| StreamFrame::CapabilityResult {
             call_id: call_id.to_owned(),
             name: name.to_owned(),
             parts: parts.to_vec(),
             is_error,
+            staged,
         });
     }
 
-    async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
+    async fn record_step_event(
+        &mut self,
+        kind: EventKind,
+        interrupted: bool,
+    ) -> Result<Option<Event>> {
         let ev = self
             .pool
             .events
@@ -1937,10 +1967,10 @@ impl TurnHost for BotTurnHost<'_> {
                 event: ev.clone(),
                 standalone: false,
             });
-        Ok(ev)
+        Ok(Some(ev))
     }
 
-    async fn commit_envelopes(
+    async fn record_envelopes(
         &mut self,
         ctx: &mut Context,
         envelopes: Vec<Envelope>,

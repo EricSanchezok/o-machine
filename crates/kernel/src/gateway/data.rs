@@ -28,11 +28,12 @@ use crate::foreground::{ForegroundDataPlane, ForegroundTurnGuard};
 use crate::gateway::Gateway;
 use crate::hook::run_before_input;
 use crate::runtime::{
-    Envelope, format_recorded_source_header, format_source_header, prepend_attribution,
+    Envelope, format_channel_source_header, format_recorded_source_header, prepend_attribution,
     validate_non_empty_parts,
 };
 use crate::store::{
-    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, pending_channel_key, pin_event_blobs,
+    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, channel_input_idempotency_key,
+    pending_channel_key, pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
@@ -47,6 +48,8 @@ struct PendingChannelInput {
     source: Source,
     parts: Vec<Part>,
     priority: Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to: Option<u64>,
     enqueued: bool,
 }
 
@@ -146,12 +149,17 @@ impl Drop for DataSession {
 }
 
 pub(super) struct ActiveForegroundTurn {
-    seq: u64,
     trigger_sources: Vec<Option<SourceId>>,
     abort: CancelToken,
 }
 
 impl ActiveForegroundTurn {
+    fn includes_source(&self, source_id: &SourceId) -> bool {
+        self.trigger_sources
+            .iter()
+            .any(|src| src.as_ref() == Some(source_id))
+    }
+
     fn is_exclusively_owned_by(&self, source_id: &SourceId) -> bool {
         !self.trigger_sources.is_empty()
             && self
@@ -161,18 +169,16 @@ impl ActiveForegroundTurn {
     }
 }
 
-/// RAII guard unregistering Foreground's active `turn_abort` token from [`Gateway`] on drop.
+/// RAII guard unregistering one active Foreground trajectory's `turn_abort` token from [`Gateway`].
 pub(crate) struct ActiveForegroundGuard {
-    slot: Arc<Mutex<Option<ActiveForegroundTurn>>>,
-    seq: u64,
+    turns: Arc<Mutex<BTreeMap<u64, ActiveForegroundTurn>>>,
+    turn_id: u64,
 }
 
 impl Drop for ActiveForegroundGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock()
-            && guard.as_ref().is_some_and(|t| t.seq == self.seq)
-        {
-            *guard = None;
+        if let Ok(mut map) = self.turns.lock() {
+            map.remove(&self.turn_id);
         }
     }
 }
@@ -180,11 +186,16 @@ impl Drop for ActiveForegroundGuard {
 impl ForegroundDataPlane for Gateway {
     fn register_foreground_turn(
         &self,
+        turn_id: u64,
         turn_abort: CancelToken,
         trigger_sources: Vec<Option<SourceId>>,
     ) -> ForegroundTurnGuard {
-        let guard = Self::register_foreground_turn(self, turn_abort, trigger_sources);
+        let guard = Self::register_foreground_turn(self, turn_id, turn_abort, trigger_sources);
         ForegroundTurnGuard::new(move || drop(guard))
+    }
+
+    fn add_foreground_turn_sources(&self, turn_id: u64, sources: &[Option<SourceId>]) {
+        Self::add_foreground_turn_sources(self, turn_id, sources);
     }
 
     fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
@@ -208,29 +219,43 @@ impl Gateway {
         )
     }
 
-    /// Registers an active Foreground `turn_abort` token alongside its triggering source IDs so
-    /// operator `DataClientFrame::Cancel` can preempt unconditionally while extension
-    /// `timeline.cancel` only aborts turns exclusively triggered by that extension.
+    /// Registers an active Foreground trajectory's `turn_abort` token keyed by `turn_id` alongside
+    /// its triggering source IDs so operator `Cancel` targets matching turns (with full-abort
+    /// fallback when none match) while extension `timeline.cancel` only aborts turns exclusively
+    /// owned by that extension.
     pub(crate) fn register_foreground_turn(
         &self,
+        turn_id: u64,
         turn_abort: CancelToken,
         trigger_sources: Vec<Option<SourceId>>,
     ) -> ActiveForegroundGuard {
-        let seq = self.next_foreground_seq.fetch_add(1, Ordering::Relaxed);
         {
-            let mut slot = self
-                .active_foreground_abort
+            let mut map = self
+                .active_foreground_turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some(ActiveForegroundTurn {
-                seq,
-                trigger_sources,
-                abort: turn_abort,
-            });
+            map.insert(
+                turn_id,
+                ActiveForegroundTurn {
+                    trigger_sources,
+                    abort: turn_abort,
+                },
+            );
         }
         ActiveForegroundGuard {
-            slot: Arc::clone(&self.active_foreground_abort),
-            seq,
+            turns: Arc::clone(&self.active_foreground_turns),
+            turn_id,
+        }
+    }
+
+    /// Appends newly coalesced triggering sources onto an active Foreground turn.
+    pub(crate) fn add_foreground_turn_sources(&self, turn_id: u64, sources: &[Option<SourceId>]) {
+        let mut map = self
+            .active_foreground_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&turn_id) {
+            entry.trigger_sources.extend(sources.iter().cloned());
         }
     }
 
@@ -361,10 +386,7 @@ impl Gateway {
             turn_id,
             frame: frame.clone(),
         });
-        let is_transient = matches!(
-            frame,
-            StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
-        );
+        let is_transient = frame.is_transient();
         let senders: Vec<mpsc::Sender<DataServerFrame>> = {
             let state = self
                 .data_plane
@@ -435,14 +457,15 @@ impl Gateway {
         priority: Priority,
         source: Source,
         parts: Vec<Part>,
+        reply_to: Option<u64>,
         idempotency_key: Option<String>,
     ) -> Result<AppendOutcome> {
-        self.submit_channel_input(priority, source, parts, idempotency_key, None)
+        self.submit_channel_input(priority, source, parts, reply_to, idempotency_key, None)
             .await
     }
 
     /// Passively appends one immutable event onto `Timeline::Channel` or `Timeline::Foreground`
-    /// without running `BeforeInput` hooks or waking `ForegroundDriver`.
+    /// without running `BeforeInput` hooks or waking `TrajectoryCoordinator`.
     ///
     /// - `Channel(source_id)`: accepts `User` (`interrupted == false`) and `Assistant` (with
     ///   optional `interrupted: true`), pins blobs, commits atomically, and pushes live
@@ -485,6 +508,9 @@ impl Gateway {
                         calls: Vec::new(),
                     }),
                 };
+                let reply_to =
+                    validate_channel_reply_to(self.events.as_ref(), &channel_id, req.reply_to)
+                        .await?;
                 pin_event_blobs(self.blobs.as_ref(), &kind).await?;
 
                 let outcome = self
@@ -495,6 +521,7 @@ impl Gateway {
                         kind,
                         interrupted: req.interrupted,
                         idempotency_key,
+                        reply_to,
                     })
                     .await?;
                 if let AppendOutcome::Created(event) = &outcome {
@@ -512,6 +539,11 @@ impl Gateway {
                     return Err(KernelError::InvalidArgument(
                         "'interrupted' is not valid on 'foreground' external fact entries"
                             .to_owned(),
+                    ));
+                }
+                if req.reply_to.is_some() {
+                    return Err(KernelError::InvalidArgument(
+                        "'reply_to' is only valid on 'channel:<source_id>' timelines".to_owned(),
                     ));
                 }
 
@@ -550,14 +582,13 @@ impl Gateway {
         }
     }
 
-    async fn submit_channel_input(
+    async fn run_channel_before_input(
         &self,
-        priority: Priority,
-        source: Source,
+        mut source: Source,
         parts: Vec<Part>,
-        idempotency_key: Option<String>,
-        ack_session: Option<(&DataSession, String)>,
-    ) -> Result<AppendOutcome> {
+        priority: Priority,
+        reply_to: Option<u64>,
+    ) -> Result<(Source, Vec<Part>, Priority)> {
         let original_label = source.meta.get(RESERVED_SOURCE_LABEL_KEY).cloned();
         let hook_meta = source.meta.clone();
         let hooked = run_before_input(
@@ -566,6 +597,7 @@ impl Gateway {
                 source: source.clone(),
                 parts,
                 priority,
+                reply_to,
                 meta: hook_meta,
             },
             &CancelToken::new(),
@@ -573,7 +605,6 @@ impl Gateway {
             self.clock.as_ref(),
         )
         .await?;
-        let mut source = source;
         source.meta = hooked.meta;
         match original_label {
             Some(label) => {
@@ -585,8 +616,23 @@ impl Gateway {
                 source.meta.remove(RESERVED_SOURCE_LABEL_KEY);
             }
         }
-        let parts = hooked.parts;
-        let priority = hooked.priority;
+        Ok((source, hooked.parts, hooked.priority))
+    }
+
+    async fn submit_channel_input(
+        &self,
+        priority: Priority,
+        source: Source,
+        parts: Vec<Part>,
+        reply_to: Option<u64>,
+        idempotency_key: Option<String>,
+        ack_session: Option<(&DataSession, String)>,
+    ) -> Result<AppendOutcome> {
+        let reply_to =
+            validate_channel_reply_to(self.events.as_ref(), &source.id, reply_to).await?;
+        let (source, parts, priority) = self
+            .run_channel_before_input(source, parts, priority, reply_to)
+            .await?;
 
         validate_non_empty_parts(&parts)?;
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
@@ -602,12 +648,15 @@ impl Gateway {
 
         let outcome = self
             .events
-            .append(NewEvent::channel(
-                source.id.clone(),
-                Some(source.clone()),
-                kind,
-                idempotency_key,
-            ))
+            .append(
+                NewEvent::channel(
+                    source.id.clone(),
+                    Some(source.clone()),
+                    kind,
+                    idempotency_key,
+                )
+                .with_reply_to(reply_to),
+            )
             .await?;
 
         let should_push_event = match &outcome {
@@ -617,6 +666,7 @@ impl Gateway {
                     source,
                     parts,
                     priority,
+                    reply_to,
                     enqueued: true,
                 };
                 self.state
@@ -671,7 +721,7 @@ impl Gateway {
         mut pending: PendingChannelInput,
     ) -> Result<()> {
         let pending_key = pending_channel_key(event.id);
-        let header = format_source_header(&pending.source);
+        let header = format_channel_source_header(&pending.source, event.id, pending.reply_to);
         let envelope = Envelope {
             source: Some(pending.source.clone()),
             parts: prepend_attribution(&header, pending.parts.clone()),
@@ -718,6 +768,7 @@ impl Gateway {
                 idempotency_key,
                 parts,
                 priority,
+                reply_to,
                 meta,
             } => {
                 if idempotency_key.trim().is_empty() {
@@ -739,6 +790,7 @@ impl Gateway {
                         priority,
                         authoritative_source,
                         parts,
+                        reply_to,
                         Some(idempotency_key.clone()),
                         Some((session, idempotency_key)),
                     )
@@ -746,7 +798,7 @@ impl Gateway {
                 Ok(())
             }
             DataClientFrame::Cancel => {
-                self.cancel_source_and_abort_foreground(session.source_id(), false)
+                self.cancel_source_and_abort_foreground(session.source_id(), None, false)
                     .await;
                 Ok(())
             }
@@ -757,7 +809,19 @@ impl Gateway {
         let pending_rows = self.state.scan_all(PENDING_CHANNEL_PREFIX).await?;
         for (key, raw) in pending_rows {
             if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
-                let header = format_source_header(&item.source);
+                if self
+                    .events
+                    .contains_idempotency_key(
+                        Timeline::Foreground,
+                        &channel_input_idempotency_key(item.event_id),
+                    )
+                    .await?
+                {
+                    let _ = self.state.delete(&key).await;
+                    continue;
+                }
+                let header =
+                    format_channel_source_header(&item.source, item.event_id, item.reply_to);
                 let delivered = self.foreground_inbox.deliver(Envelope {
                     source: Some(item.source.clone()),
                     parts: prepend_attribution(&header, item.parts.clone()),
@@ -780,34 +844,55 @@ impl Gateway {
     pub(super) async fn cancel_source_and_abort_foreground(
         &self,
         source_id: &SourceId,
+        turn_id: Option<u64>,
         only_if_owned_by_source: bool,
     ) {
-        self.foreground_inbox.purge_source(source_id);
+        if turn_id.is_none() {
+            self.foreground_inbox.purge_source(source_id);
 
-        if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {
-            for (key, raw) in rows {
-                if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
-                    && &item.source.id == source_id
-                {
-                    let _ = self.state.delete(&key).await;
+            if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {
+                for (key, raw) in rows {
+                    if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
+                        && &item.source.id == source_id
+                    {
+                        let _ = self.state.delete(&key).await;
+                    }
                 }
             }
         }
 
-        let token = {
-            let slot = self
-                .active_foreground_abort
+        let tokens: Vec<CancelToken> = {
+            let map = self
+                .active_foreground_turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.as_ref().and_then(|active| {
-                if !only_if_owned_by_source || active.is_exclusively_owned_by(source_id) {
-                    Some(active.abort.clone())
+            if let Some(target_id) = turn_id {
+                map.get(&target_id)
+                    .filter(|active| {
+                        !only_if_owned_by_source || active.is_exclusively_owned_by(source_id)
+                    })
+                    .map(|active| active.abort.clone())
+                    .into_iter()
+                    .collect()
+            } else if only_if_owned_by_source {
+                map.values()
+                    .filter(|active| active.is_exclusively_owned_by(source_id))
+                    .map(|active| active.abort.clone())
+                    .collect()
+            } else {
+                let matching: Vec<CancelToken> = map
+                    .values()
+                    .filter(|active| active.includes_source(source_id))
+                    .map(|active| active.abort.clone())
+                    .collect();
+                if matching.is_empty() {
+                    map.values().map(|active| active.abort.clone()).collect()
                 } else {
-                    None
+                    matching
                 }
-            })
+            }
         };
-        if let Some(cancel) = token {
+        for cancel in tokens {
             self.metrics.inc_preempted_steps();
             cancel.cancel();
         }

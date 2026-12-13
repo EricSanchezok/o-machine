@@ -7,14 +7,12 @@
 use std::fmt::Write as _;
 
 use proto::capability::{
-    KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_READ_SKILL,
-    KERNEL_CAPABILITY_TALK,
+    KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_TALK,
 };
 use proto::event::Part;
-use proto::skill::OMACHINE_SKILLS_DIR;
 
 use crate::runtime::{
-    TurnSurface, append_static_slots, has_rendered_static_slots,
+    TurnSurface, append_static_slots, has_rendered_static_slots, render_blob_rule,
     render_capability_group_instructions, render_skills_section,
 };
 use crate::store::BotRecord;
@@ -25,20 +23,20 @@ use crate::store::BotRecord;
 pub(crate) fn compose_bot_system(record: &BotRecord, surface: &TurnSurface) -> Vec<Part> {
     let mut system = vec![Part::text(render_bot_protocol(surface))];
 
-    let mut identity = format!(
-        "# Bot Identity\n- id: {}\n- name: {}\n- role: {}",
+    let mut profile = format!(
+        "# Bot Profile\n- id: {}\n- name: {}\n- role: {}",
         record.id, record.name, record.role
     );
-    if let Some(extra) = record
+    if let Some(instructions) = record
         .instructions
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        identity.push_str("\n\n## Instructions\n");
-        identity.push_str(extra);
+        profile.push_str("\n\n## Instructions\n");
+        profile.push_str(instructions);
     }
-    system.push(Part::text(identity));
+    system.push(Part::text(profile));
 
     if let Some(instructions_part) =
         render_capability_group_instructions(&surface.group_instructions)
@@ -46,20 +44,15 @@ pub(crate) fn compose_bot_system(record: &BotRecord, surface: &TurnSurface) -> V
         system.push(instructions_part);
     }
 
-    let skills_guidance = if surface.has_capability(KERNEL_CAPABILITY_READ_SKILL) {
-        format!(
-            "Call `{KERNEL_CAPABILITY_READ_SKILL}` to inspect `SKILL.md` or nested files on demand (when a workspace with synced skills is mounted, files are also available read-only under `${OMACHINE_SKILLS_DIR}/<name>/`)."
+    if surface.has_capability(KERNEL_CAPABILITY_READ_SKILL)
+        && let Some(skills_part) = render_skills_section(
+            "# Available Skills",
+            Some(&format!(
+                "Use `{KERNEL_CAPABILITY_READ_SKILL}` to read a skill or one of its files when needed."
+            )),
+            &surface.skills,
         )
-    } else {
-        format!(
-            "Read synced skill files under `${OMACHINE_SKILLS_DIR}/<name>/` when a workspace is mounted."
-        )
-    };
-    if let Some(skills_part) = render_skills_section(
-        "# Available Skills",
-        Some(&skills_guidance),
-        &surface.skills,
-    ) {
+    {
         system.push(skills_part);
     }
 
@@ -72,40 +65,28 @@ fn render_bot_protocol(surface: &TurnSurface) -> String {
     let mut rules = Vec::with_capacity(6);
 
     rules.push(
-        "You are a persistent specialist Bot operating in an isolated execution context."
+        "Follow your configured identity while working in the role below. Handle direct requests where they arrive. Reply through the appropriate channel and keep private exchanges private."
             .to_owned(),
     );
-
     rules.push(
-        "Ending a step without tool calls completes your turn, saves your final assistant response as your status summary, and returns you to sleep."
+        "For direct operator requests marked `[source: <id> (control...)]`, answer in your final response. Keep summaries brief and distinguish observations from inferences."
             .to_owned(),
     );
 
     if surface.has_capability(KERNEL_CAPABILITY_TALK) {
         rules.push(format!(
-            "For tasks from `[from: foreground]`, `[from: bot:<id>]`, or stateless automated triggers (such as scheduled wakeups), explicitly call `{KERNEL_CAPABILITY_TALK}` (`to: \"foreground\"` or `to: \"<bot_id>\"`, with `parts`) when you finish, reach a milestone, hit a blocker, or need substantive action; do not send polite acknowledgments via `{KERNEL_CAPABILITY_TALK}` when no further action is needed—simply end the turn."
-        ));
-        rules.push(format!(
-            "For direct interactive operator console messages (`[source: <id> ...]`), your final response is directly visible to the sender; do not call `{KERNEL_CAPABILITY_TALK}` to `\"foreground\"` unless global coordination is genuinely required."
+            "If `[from: foreground]` requests a result, you MUST call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` and the answer in `text` (and optional `blobs`) before finishing, even for a read-only check. For `[from: bot:<id> (<name>)]` use that Bot's ID. Plain text reaches neither recipient. Send the result once or explain what blocks it. Honor requested notifications. Skip routine updates and acknowledgments."
         ));
     }
 
     if surface.has_capability(KERNEL_CAPABILITY_QUERY_BOTS) {
         rules.push(format!(
-            "Use `{KERNEL_CAPABILITY_QUERY_BOTS}` (optionally filtered by `status`, `labels`, or `keyword`) to inspect active or historical peer Bots when cross-bot collaboration is needed."
+            "Use `{KERNEL_CAPABILITY_QUERY_BOTS}` to check existing reports when needed. Verify current facts before relying on an old report."
         ));
     }
 
-    if surface.has_capability(KERNEL_CAPABILITY_READ_BLOB) {
-        if surface.has_capability(KERNEL_CAPABILITY_TALK) {
-            rules.push(format!(
-                "Forward media or file blobs via `{KERNEL_CAPABILITY_TALK}` as `{{\"type\":\"blob\",\"id\":\"...\",\"mime\":\"...\",\"name\":\"...\"}}` parts (never bare `blob_id` text alone); call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs."
-            ));
-        } else {
-            rules.push(format!(
-                "Call `{KERNEL_CAPABILITY_READ_BLOB}` to read UTF-8 slices or reload pruned/referenced media blobs."
-            ));
-        }
+    if let Some(blob_rule) = render_blob_rule(surface, &[KERNEL_CAPABILITY_TALK]) {
+        rules.push(blob_rule);
     }
 
     rules.push(

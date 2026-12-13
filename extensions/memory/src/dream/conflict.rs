@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use proto::event::Part;
-use proto::oracle::InferenceGenerateRequest;
+use proto::oracle::{InferenceGenerateRequest, InferenceTarget};
 use sdk::CancelToken;
 use serde::Deserialize;
 use tracing::debug;
@@ -59,7 +59,7 @@ pub struct ConflictStageStats {
 pub fn build_conflict_request(
     older: &MemoryRecord,
     newer: &MemoryRecord,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
 ) -> InferenceGenerateRequest {
     let system = "You are evaluating bi-temporal memory conflicts for a personal AI agent.\n\
          Compare OLDER_MEMORY against NEWER_MEMORY carefully and reply with ONLY a JSON object:\n\
@@ -80,15 +80,11 @@ pub fn build_conflict_request(
     );
 
     InferenceGenerateRequest {
-        model: model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target: target.clone(),
         system: vec![Part::text(system)],
         parts: vec![Part::text(user)],
         temperature: Some(0.0),
         max_tokens: None,
-        reasoning_effort: None,
         extra: None,
     }
 }
@@ -135,7 +131,7 @@ pub(crate) fn parse_conflict_cursor(raw: Option<&str>) -> (i64, &str) {
 pub async fn run_conflict_resolution(
     backend: &dyn MemoryBackend,
     generator: &dyn TextGenerator,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
     now_ms: i64,
     cancel: &CancelToken,
 ) -> Result<ConflictStageStats> {
@@ -175,7 +171,7 @@ pub async fn run_conflict_resolution(
                 {
                     continue;
                 }
-                let req = build_conflict_request(&older, newer, model_override);
+                let req = build_conflict_request(&older, newer, target);
                 let raw = race_cancel(cancel, generator.generate(req)).await?;
                 let verdict = match parse_conflict_response(&raw) {
                     Ok(v) => v,

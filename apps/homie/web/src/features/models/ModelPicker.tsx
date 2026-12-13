@@ -11,8 +11,10 @@ export interface ModelPickerProps {
   /** Semantic indicator dot tone and tooltip for the current slot. */
   tone: StatusDotTone;
   tooltip: string;
-  /** Whether this slot supports clearing back to `同主脑` (`bot_model` / `utility_model`). */
+  /** Whether this slot supports clearing back to its fallback chain (`bot`/`utility`/`arbiter`). */
   allowInherit?: boolean;
+  /** Concise fallback label displayed when inheriting (e.g. `同主脑` or `同辅助`). */
+  inheritLabel?: string;
   disabled?: boolean;
   providers: readonly OracleProviderItem[];
   routes: readonly OracleRouteItem[];
@@ -31,6 +33,7 @@ export function ModelPicker({
   tone,
   tooltip,
   allowInherit = false,
+  inheritLabel = '同主脑',
   disabled = false,
   providers,
   routes,
@@ -92,7 +95,7 @@ export function ModelPicker({
     onSelect(next);
   }
 
-  const displayText = value ?? (allowInherit ? '同主脑' : '选择模型');
+  const displayText = value ?? (allowInherit ? inheritLabel : '选择模型');
   const isMutedDisplay = value === null || value.trim().length === 0;
 
   return (
@@ -146,7 +149,7 @@ export function ModelPicker({
               onClick={() => choose(null)}
               className="flex w-full cursor-pointer items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary"
             >
-              <span>同主脑</span>
+              <span>{inheritLabel}</span>
               <span className="text-2xs text-muted">恢复默认</span>
             </button>
           ) : null}

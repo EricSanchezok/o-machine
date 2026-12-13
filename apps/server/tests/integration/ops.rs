@@ -458,6 +458,7 @@ async fn assert_external_sidecar_enforcement(daemon: &ServerDaemon) -> TestResul
             description: "Published by isolated workspace sidecar".to_owned(),
             files: Vec::new(),
             content: Some("# Sidecar Skill".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     assert_eq!(put_skill.name, "sidecar-skill");

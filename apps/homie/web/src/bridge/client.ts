@@ -133,9 +133,9 @@ export const homieBridge = {
     return invoke<ChatSnapshot>(HOMIE_COMMANDS.CHAT_SEND, { input });
   },
 
-  async cancelTurn(): Promise<void> {
+  async cancelTurn(turnId?: number | null): Promise<void> {
     if (!isTauriRuntime()) return;
-    await invoke<void>(HOMIE_COMMANDS.CHAT_CANCEL);
+    await invoke<void>(HOMIE_COMMANDS.CHAT_CANCEL, { turnId: turnId ?? null });
   },
 
   async loadHistory(input: ChatHistoryInput): Promise<ChatSnapshot> {

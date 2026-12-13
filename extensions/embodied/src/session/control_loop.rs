@@ -20,8 +20,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::contract::{
-    ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyPerceptionFrame, BodyStopCommand,
-    BodyStopMode, CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
+    ActionMode, BodyControlCommand, BodyControlMode, BodyExecuteCommand, BodyExecutePayload,
+    BodyPerceptionFrame, CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
     CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
     EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SessionState, SessionTraceEntry,
 };
@@ -164,17 +164,6 @@ async fn process_single_tick(
         return;
     };
 
-    // Check Directive TTL expiration before invoking remote Cerebellum.
-    let now_ms = coordinator.now_ms();
-    if let Some(exp) = ctx.directive.expires_at_ms
-        && now_ms >= exp
-    {
-        coordinator
-            .handle_directive_expired(body_id, ctx.directive.directive_revision)
-            .await;
-        return;
-    }
-
     // Resolve frames only when Cerebellum declares `supports_vision = true`.
     let frames = if ctx.resolved.spec.supports_vision {
         coordinator.resolve_cerebellum_frames(body_id, &frame.frames)
@@ -230,10 +219,21 @@ async fn process_single_tick(
             active_execution: frame.active_execution.clone(),
         },
         action_request: CerebellumActionRequest {
+            topics: frame
+                .projection
+                .as_ref()
+                .map(|p| p.topics.clone())
+                .unwrap_or_default(),
             mode: ctx.resolved.action_mode,
             options: frame.options.clone(),
-            decision_axes: ctx.handshake.decision_axes.clone(),
-            escalation_codes: ctx.handshake.escalation_codes.clone(),
+            decision_axes: frame.projection.as_ref().map_or_else(
+                || ctx.handshake.decision_axes.clone(),
+                |p| p.decision_axes.clone(),
+            ),
+            escalation_codes: frame.projection.as_ref().map_or_else(
+                || ctx.handshake.escalation_codes.clone(),
+                |p| p.topics.keys().cloned().collect(),
+            ),
             chunk_spec,
         },
     };
@@ -275,10 +275,20 @@ async fn process_single_tick(
 
     // Optimistic version check & S1/S2 arbitration AFTER remote RTT completes.
     let (current_rev, current_state) = coordinator.current_revision_and_state(body_id);
-    if response.directive_revision < current_rev {
+    if response.directive_revision != current_rev
+        || coordinator.control_revision(body_id) != Some(frame.control_revision)
+    {
         coordinator.record_stale_drop(
             body_id,
             SessionTraceEntry {
+                usage: response.usage.clone(),
+                axis_choices: response.decision.axis_choices.clone(),
+                frame_age_ms: Some(
+                    coordinator
+                        .now_ms()
+                        .saturating_sub(frame.timestamp_ms)
+                        .max(0),
+                ),
                 timestamp_ms: coordinator.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision: response.directive_revision,
@@ -291,6 +301,7 @@ async fn process_single_tick(
                 top1_probability: response.confidence.top1_probability,
                 normalized_entropy: response.confidence.normalized_entropy,
                 disposition: HysteresisDecisionKind::DroppedStaleRevision,
+                execute_status: None,
                 execute_sequence: None,
                 escalation_code: response.escalation.code.clone(),
                 note: Some(format!(
@@ -325,6 +336,14 @@ async fn process_single_tick(
         coordinator.record_trace(
             body_id,
             SessionTraceEntry {
+                usage: response.usage.clone(),
+                axis_choices: response.decision.axis_choices.clone(),
+                frame_age_ms: Some(
+                    coordinator
+                        .now_ms()
+                        .saturating_sub(frame.timestamp_ms)
+                        .max(0),
+                ),
                 timestamp_ms: coordinator.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision: response.directive_revision,
@@ -337,6 +356,7 @@ async fn process_single_tick(
                 top1_probability: response.confidence.top1_probability,
                 normalized_entropy: response.confidence.normalized_entropy,
                 disposition: HysteresisDecisionKind::SuppressedByBrainTool,
+                execute_status: None,
                 execute_sequence: None,
                 escalation_code: urgent_esc.as_ref().map(|e| e.code.clone()),
                 note: Some("suppressed normal S1 output while Brain tool active".to_owned()),
@@ -355,11 +375,22 @@ async fn process_single_tick(
         return;
     }
 
-    // Evaluate three-gate escalation (Gates 1 & 2).
+    // Bodies with wide equal-value menus may explicitly opt out of Gate-2 confidence escalation
+    // via `BodyProjection.suppress_confidence_escalation`, relying on `projection.topics` + stalls.
+    let suppressed_confidence = crate::contract::CerebellumConfidence::default();
+    let confidence = if frame
+        .projection
+        .as_ref()
+        .is_some_and(|p| p.suppress_confidence_escalation)
+    {
+        &suppressed_confidence
+    } else {
+        &response.confidence
+    };
     let escalation_decision = coordinator.evaluate_step_escalation(
         body_id,
         &response.escalation,
-        &response.confidence,
+        confidence,
         frame.active_execution.as_ref(),
         response.decision.stop_probability,
     );
@@ -370,6 +401,7 @@ async fn process_single_tick(
 
     // Evaluate hysteresis and optionally dispatch `body.execute`.
     let mut execute_sequence: Option<u64> = None;
+    let mut execute_status = None;
     let disposition = if halt_before_execute {
         HysteresisDecisionKind::Executed
     } else {
@@ -392,6 +424,8 @@ async fn process_single_tick(
                             i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
                         );
                         let cmd = BodyExecuteCommand {
+                            control_revision: frame.control_revision,
+                            source_perception_sequence: frame.sequence,
                             directive_revision: current_rev,
                             sequence: exec_seq,
                             valid_until_ms,
@@ -401,10 +435,27 @@ async fn process_single_tick(
                                 params: response.decision.params.clone(),
                             },
                         };
+                        let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
                         if let Err(err) = ctx.handle.execute(cmd).await {
                             warn!(body_id = %body_id, error = %err, "body.execute failed");
                         } else {
                             execute_sequence = Some(exec_seq);
+                            let ack_wait_ms = budget_ms.clamp(250, 1_500);
+                            if let Some(Ok(Ok(ack))) = ctx
+                                .step_cancel
+                                .run_until_cancelled(tokio::time::timeout(
+                                    Duration::from_millis(ack_wait_ms),
+                                    ack_rx,
+                                ))
+                                .await
+                            {
+                                execute_status = Some(ack.status);
+                            }
+                        }
+                        if execute_status.is_none() {
+                            coordinator
+                                .cancel_pending_execute_ack(body_id, exec_seq)
+                                .await;
                         }
                     }
                     disp
@@ -419,6 +470,8 @@ async fn process_single_tick(
                         i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
                     );
                     let cmd = BodyExecuteCommand {
+                        control_revision: frame.control_revision,
+                        source_perception_sequence: frame.sequence,
                         directive_revision: current_rev,
                         sequence: exec_seq,
                         valid_until_ms,
@@ -440,12 +493,6 @@ async fn process_single_tick(
                             .await;
                         warn!(body_id = %body_id, error = %err, "body.execute action_chunk failed");
                     } else {
-                        coordinator.record_action_chunk_dispatch(
-                            body_id,
-                            chunk.dt_ms,
-                            chunk.steps.clone(),
-                            response.latency_ms,
-                        );
                         execute_sequence = Some(exec_seq);
                         let chunk_span_ms =
                             u64::from(chunk.dt_ms).saturating_mul(chunk.steps.len() as u64);
@@ -456,7 +503,17 @@ async fn process_single_tick(
                             .step_cancel
                             .run_until_cancelled(tokio::time::timeout(ack_timeout, ack_rx))
                             .await;
-                        if !matches!(ack_wait, Some(Ok(Ok(_)))) {
+                        if let Some(Ok(Ok(ack))) = ack_wait {
+                            execute_status = Some(ack.status);
+                            if ack.status == crate::contract::BodyExecuteStatus::Accepted {
+                                coordinator.record_action_chunk_dispatch(
+                                    body_id,
+                                    chunk.dt_ms,
+                                    chunk.steps.clone(),
+                                    response.latency_ms,
+                                );
+                            }
+                        } else {
                             coordinator
                                 .cancel_pending_execute_ack(body_id, exec_seq)
                                 .await;
@@ -471,6 +528,14 @@ async fn process_single_tick(
     coordinator.record_trace(
         body_id,
         SessionTraceEntry {
+            usage: response.usage.clone(),
+            axis_choices: response.decision.axis_choices.clone(),
+            frame_age_ms: Some(
+                coordinator
+                    .now_ms()
+                    .saturating_sub(frame.timestamp_ms)
+                    .max(0),
+            ),
             timestamp_ms: coordinator.now_ms(),
             body_id: body_id.to_owned(),
             directive_revision: response.directive_revision,
@@ -483,6 +548,7 @@ async fn process_single_tick(
             top1_probability: response.confidence.top1_probability,
             normalized_entropy: response.confidence.normalized_entropy,
             disposition,
+            execute_status,
             execute_sequence,
             escalation_code: escalation_decision.as_ref().map(|e| e.code.clone()),
             note: None,
@@ -492,13 +558,13 @@ async fn process_single_tick(
     if let Some(decision) = escalation_decision {
         if decision.halt_cerebellum {
             let stop_mode = if decision.urgency == EscalationUrgency::Urgent {
-                BodyStopMode::EmergencyHold
+                BodyControlMode::EmergencyHold
             } else {
-                BodyStopMode::SoftPause
+                BodyControlMode::SoftPause
             };
             let _ = ctx
                 .handle
-                .stop(BodyStopCommand {
+                .control(BodyControlCommand {
                     mode: stop_mode,
                     directive_revision: current_rev,
                     reason: format!("escalation: {}", decision.code),

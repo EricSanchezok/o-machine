@@ -300,7 +300,7 @@ impl DreamerWorker {
         }
         let started = StdInstant::now();
         let now_ms = current_unix_ms();
-        let model_override = self.config.model.as_deref();
+        let target = &self.config.inference_target;
 
         // Stage 0: Flush deferred Warm Path tape spans under `auto` / `sleep_only` (or explicit `--ingest`).
         let ingested_warm = if let Some(ref observer) = self.observer {
@@ -313,7 +313,7 @@ impl DreamerWorker {
         let conflict_stats = run_conflict_resolution(
             self.backend.as_ref(),
             self.generator.as_ref(),
-            model_override,
+            target,
             now_ms,
             &self.cancel,
         )
@@ -325,7 +325,7 @@ impl DreamerWorker {
             self.embedder.as_ref(),
             self.generator.as_ref(),
             self.config.cluster_min_items,
-            model_override,
+            target,
             now_ms,
             &self.cancel,
         )
@@ -342,7 +342,7 @@ impl DreamerWorker {
             self.backend.as_ref(),
             self.generator.as_ref(),
             self.slots.as_ref(),
-            model_override,
+            target,
             req.force_compile,
             now_ms,
             &self.cancel,

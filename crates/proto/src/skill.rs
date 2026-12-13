@@ -163,7 +163,10 @@ pub struct SkillRecord {
     /// Owning source (`None` = durable cloud skill in `oms`; `Some(src)` = ephemeral remote skill).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceId>,
-    /// Deterministic `"sha256:<64-hex>"` hash over `(name, description, sorted files)`.
+    /// Optional mounted capability interface prerequisites governing actor visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::InterfaceRequirement>,
+    /// Deterministic `"sha256:<64-hex>"` hash over `(name, description, requires, sorted files)`.
     pub tree_sha256: String,
     /// Sorted unique relative file entries (always contains `"SKILL.md"`).
     pub files: Vec<SkillFile>,
@@ -183,6 +186,7 @@ impl SkillRecord {
             name: self.name.clone(),
             description: self.description.clone(),
             source: self.source.clone(),
+            requires: self.requires.clone(),
             tree_sha256: self.tree_sha256.clone(),
             file_count: self.files.len(),
             total_bytes,
@@ -250,6 +254,8 @@ impl SkillRecord {
                 self.name
             ));
         }
+        crate::capability::validate_interface_requirements(&self.requires)
+            .map_err(|reason| format!("skill '{}' has invalid requires: {reason}", self.name))?;
         Ok(())
     }
 }
@@ -265,6 +271,9 @@ pub struct SkillSummary {
     /// Owning source (`None` = durable cloud skill; `Some(src)` = ephemeral remote skill).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceId>,
+    /// Optional mounted capability interface prerequisites governing actor visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::InterfaceRequirement>,
     /// Deterministic `"sha256:<64-hex>"` tree hash for incremental diffing.
     pub tree_sha256: String,
     /// Number of files in this skill.
@@ -319,6 +328,9 @@ pub struct SkillPutRequest {
     /// Single-file shorthand writing UTF-8 text directly as `"SKILL.md"`.
     #[serde(default)]
     pub content: Option<String>,
+    /// Optional mounted capability interface prerequisites governing actor visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::InterfaceRequirement>,
 }
 
 /// Ephemeral remote Skill declaration mounted by an extension over `WS /v1/extension`
@@ -336,6 +348,9 @@ pub struct RemoteSkillSpec {
     pub description: String,
     /// Multi-file tree referencing pre-uploaded [`BlobId`]s (must include `"SKILL.md"`).
     pub files: Vec<SkillPutFile>,
+    /// Optional mounted capability interface prerequisites governing actor visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::InterfaceRequirement>,
 }
 
 /// Optional `agentskills.io` metadata extracted from leading `--- ... ---` YAML frontmatter in `SKILL.md`.

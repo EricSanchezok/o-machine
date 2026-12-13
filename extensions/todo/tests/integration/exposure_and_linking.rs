@@ -35,6 +35,7 @@ async fn foreground_sees_zero_tools_and_zero_injection_while_bots_receive_linked
             source_id: Some(SourceId::new("cli:user")?),
             source_kind: Some("cli".to_owned()),
             idempotency_key: Some("fg-check-1".to_owned()),
+            reply_to: None,
             meta: Map::new(),
         })
         .await?;

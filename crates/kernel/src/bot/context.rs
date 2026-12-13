@@ -74,6 +74,7 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Co
         params.events,
         Timeline::Bot(params.record.id.as_str()),
         params.record.compacted_through_id,
+        None,
     )
     .await?;
     let split = uncompacted.partition_point(|ev| ev.id < params.turn_start_id);
@@ -128,6 +129,15 @@ pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<Eve
         items.push(project_bot_event(ev.clone(), prune, params.blobs).await);
     }
 
+    let trigger_parts: Vec<Part> = params
+        .trigger_events
+        .iter()
+        .filter_map(|ev| match &ev.kind {
+            EventKind::User { parts } => Some(parts.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let dynamic_parts = run_before_infer(
         params.hooks,
         BeforeInferParams {
@@ -135,7 +145,7 @@ pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<Eve
             policy: Some(&params.record.policy),
             bot_labels: params.bot_labels,
             model_id: params.model_id,
-            initial_events: params.trigger_events,
+            trigger_parts,
             max_dynamic_bytes: params.max_dynamic_bytes,
             now_ms: params.now_ms,
             cancel: params.cancel,

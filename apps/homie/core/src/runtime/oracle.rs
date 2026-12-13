@@ -83,6 +83,13 @@ fn map_defaults(cfg: RuntimeConfigView) -> OracleModelDefaults {
         bot_model: cfg.bot_model,
         bot_reasoning_effort: cfg.bot_reasoning_effort.map(from_proto_reasoning_effort),
         utility_model: cfg.utility_model,
+        utility_reasoning_effort: cfg
+            .utility_reasoning_effort
+            .map(from_proto_reasoning_effort),
+        arbiter_model: cfg.arbiter_model,
+        arbiter_reasoning_effort: cfg
+            .arbiter_reasoning_effort
+            .map(from_proto_reasoning_effort),
     }
 }
 
@@ -244,12 +251,18 @@ impl HomieRuntime {
         let bot_model = parse_optional_model(&input.bot_model, "bot_model")?;
         let bot_reasoning_effort = parse_optional_effort(&input.bot_reasoning_effort);
         let utility_model = parse_optional_model(&input.utility_model, "utility_model")?;
+        let utility_reasoning_effort = parse_optional_effort(&input.utility_reasoning_effort);
+        let arbiter_model = parse_optional_model(&input.arbiter_model, "arbiter_model")?;
+        let arbiter_reasoning_effort = parse_optional_effort(&input.arbiter_reasoning_effort);
 
         if default_model.is_none()
             && default_reasoning_effort.is_unchanged()
             && bot_model.is_unchanged()
             && bot_reasoning_effort.is_unchanged()
             && utility_model.is_unchanged()
+            && utility_reasoning_effort.is_unchanged()
+            && arbiter_model.is_unchanged()
+            && arbiter_reasoning_effort.is_unchanged()
         {
             return Err(HomieError::InvalidArgument(
                 "oracle_patch_defaults requires at least one change".to_owned(),
@@ -262,6 +275,9 @@ impl HomieRuntime {
             bot_model,
             bot_reasoning_effort,
             utility_model,
+            utility_reasoning_effort,
+            arbiter_model,
+            arbiter_reasoning_effort,
             ..RuntimeConfigPatch::default()
         };
         let _ = session.client.config().patch(&patch).await?;

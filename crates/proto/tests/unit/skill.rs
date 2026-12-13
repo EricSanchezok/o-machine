@@ -96,6 +96,7 @@ fn skill_record_validates_invariants_summarizes_and_rejects_unknown_fields() -> 
     let b1 = BlobId::new(sample_digest('1'))?;
     let b2 = BlobId::new(sample_digest('2'))?;
     let record = SkillRecord {
+        requires: Vec::new(),
         name: "pdf-report".to_owned(),
         description: "Generate structured PDF reports".to_owned(),
         source: Some(SourceId::new("ext:mcp")?),
@@ -168,20 +169,6 @@ fn skill_record_validates_invariants_summarizes_and_rejects_unknown_fields() -> 
     too_big.files[0].size_bytes = MAX_SKILL_TOTAL_BYTES + 1;
     assert!(too_big.validate().is_err());
 
-    // Serde round-trip for SkillPutRequest & SkillListResponse + strict deny_unknown_fields.
-    let put = SkillPutRequest {
-        name: "pdf-report".to_owned(),
-        description: "Generate PDFs".to_owned(),
-        files: vec![SkillPutFile {
-            path: SKILL_ENTRY_FILE.to_owned(),
-            blob_id: b1,
-            executable: false,
-        }],
-        content: None,
-    };
-    let put_rt: SkillPutRequest = serde_json::from_str(&serde_json::to_string(&put)?)?;
-    assert_eq!(put_rt, put);
-
     let list_unchanged = SkillListResponse {
         root_sha256: sample_digest('f'),
         unchanged: true,
@@ -200,6 +187,51 @@ fn skill_record_validates_invariants_summarizes_and_rejects_unknown_fields() -> 
             "content": "hi",
             "extra": true
         }))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_put_request_and_interface_requirement_validation() -> TestResult {
+    let b1 = BlobId::new(sample_digest('1'))?;
+    let put = SkillPutRequest {
+        name: "pdf-report".to_owned(),
+        description: "Generate PDFs".to_owned(),
+        files: vec![SkillPutFile {
+            path: SKILL_ENTRY_FILE.to_owned(),
+            blob_id: b1,
+            executable: false,
+        }],
+        content: None,
+        requires: vec![proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("workspace@1.0")?,
+            operations: vec!["exec".to_owned()],
+        }],
+    };
+    let put_rt: SkillPutRequest = serde_json::from_str(&serde_json::to_string(&put)?)?;
+    assert_eq!(put_rt, put);
+
+    assert!(proto::validate_interface_requirements(&put.requires).is_ok());
+    assert!(
+        proto::validate_interface_requirements(&[proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("workspace@1.0")?,
+            operations: Vec::new(),
+        }])
+        .is_err()
+    );
+    assert!(
+        proto::validate_interface_requirements(&[proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("workspace@1.0")?,
+            operations: vec!["exec".to_owned(), "exec".to_owned()],
+        }])
+        .is_err()
+    );
+    assert!(
+        proto::validate_interface_requirements(&[proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("workspace@1.0")?,
+            operations: vec!["bad op".to_owned()],
+        }])
         .is_err()
     );
     Ok(())
@@ -340,6 +372,7 @@ fn upcall_kind_skill_and_remote_skill_wire_frames_validate_tags() -> TestResult 
     assert_eq!(serde_json::to_string(&UpcallKind::Skill)?, "\"skill\"");
 
     let spec = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "pdf-processing".to_owned(),
         description: "Extract and assemble PDFs".to_owned(),
         files: vec![SkillPutFile {

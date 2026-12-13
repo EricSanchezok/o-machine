@@ -117,7 +117,7 @@ async fn oracle_snapshot_patches_defaults_resets_route_and_syncs_on_runtime_sign
     assert_eq!(initial.models[0].provider, "test-vendor");
     assert_eq!(initial.models[0].model, "foreground");
 
-    // 2. Patch default slots + reasoning effort and verify live persistence.
+    // 2. Patch all 4 default slots + independent per-slot reasoning effort (ADR 0031).
     let patched = runtime
         .oracle_patch_defaults(&OracleDefaultsPatchInput {
             default_model: Some("test-vendor/foreground".to_owned()),
@@ -125,6 +125,9 @@ async fn oracle_snapshot_patches_defaults_resets_route_and_syncs_on_runtime_sign
             bot_model: OracleModelOverridePatch::Set("default".to_owned()),
             bot_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Low),
             utility_model: OracleModelOverridePatch::Set("test-vendor/fast".to_owned()),
+            utility_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Off),
+            arbiter_model: OracleModelOverridePatch::Set("test-vendor/foreground".to_owned()),
+            arbiter_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Low),
         })
         .await?;
     assert_eq!(patched.defaults.default_model, "test-vendor/foreground");
@@ -141,21 +144,39 @@ async fn oracle_snapshot_patches_defaults_resets_route_and_syncs_on_runtime_sign
         patched.defaults.utility_model.as_deref(),
         Some("test-vendor/fast")
     );
+    assert_eq!(
+        patched.defaults.utility_reasoning_effort,
+        Some(OracleReasoningEffort::Off)
+    );
+    assert_eq!(
+        patched.defaults.arbiter_model.as_deref(),
+        Some("test-vendor/foreground")
+    );
+    assert_eq!(
+        patched.defaults.arbiter_reasoning_effort,
+        Some(OracleReasoningEffort::Low)
+    );
 
-    // 3. Clear bot_model, utility_model & reasoning effort overrides back to inherit/default.
+    // 3. Clear optional slot models & reasoning effort overrides back to inherit/default.
     let cleared = runtime
         .oracle_patch_defaults(&OracleDefaultsPatchInput {
             bot_model: OracleModelOverridePatch::Clear,
             utility_model: OracleModelOverridePatch::Clear,
+            arbiter_model: OracleModelOverridePatch::Clear,
             default_reasoning_effort: OracleEffortOverridePatch::Clear,
             bot_reasoning_effort: OracleEffortOverridePatch::Clear,
+            utility_reasoning_effort: OracleEffortOverridePatch::Clear,
+            arbiter_reasoning_effort: OracleEffortOverridePatch::Clear,
             ..OracleDefaultsPatchInput::default()
         })
         .await?;
     assert_eq!(cleared.defaults.bot_model, None);
     assert_eq!(cleared.defaults.utility_model, None);
+    assert_eq!(cleared.defaults.arbiter_model, None);
     assert_eq!(cleared.defaults.default_reasoning_effort, None);
     assert_eq!(cleared.defaults.bot_reasoning_effort, None);
+    assert_eq!(cleared.defaults.utility_reasoning_effort, None);
+    assert_eq!(cleared.defaults.arbiter_reasoning_effort, None);
 
     // 4. Route reset forwards cleanly to `oracle.route.reset`.
     let _ = runtime.oracle_reset_route("default").await?;

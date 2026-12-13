@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use proto::{SourceId, Value};
+use proto::SourceId;
 use tokio::sync::Notify;
 
 use crate::cancel::CancelToken;
@@ -21,51 +21,6 @@ pub struct Resource {
     pub scope: Option<SourceId>,
     /// Resolved lock key (e.g. `"desktop"`, `"repo:/srv/app"`).
     pub key: String,
-}
-
-/// Interpolates `{field}` placeholders in lock templates using top-level JSON object fields in `args`.
-pub(super) fn interpolate_locks(templates: &[String], args: &Value) -> Vec<String> {
-    let obj = args.as_object();
-    templates
-        .iter()
-        .map(|tpl| {
-            let Some(map) = obj else {
-                return tpl.clone();
-            };
-            let mut resolved = String::with_capacity(tpl.len());
-            let mut rest = tpl.as_str();
-            while let Some(open) = rest.find('{') {
-                resolved.push_str(&rest[..open]);
-                let after_open = &rest[open + 1..];
-                if let Some(close) = after_open.find('}') {
-                    let key = &after_open[..close];
-                    if let Some(val) = map.get(key) {
-                        match val {
-                            Value::String(s) => resolved.push_str(s),
-                            Value::Number(n) => resolved.push_str(&n.to_string()),
-                            Value::Bool(b) => resolved.push_str(if *b { "true" } else { "false" }),
-                            _ => {
-                                resolved.push('{');
-                                resolved.push_str(key);
-                                resolved.push('}');
-                            }
-                        }
-                    } else {
-                        resolved.push('{');
-                        resolved.push_str(key);
-                        resolved.push('}');
-                    }
-                    rest = &after_open[close + 1..];
-                } else {
-                    resolved.push('{');
-                    resolved.push_str(after_open);
-                    rest = "";
-                }
-            }
-            resolved.push_str(rest);
-            resolved
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

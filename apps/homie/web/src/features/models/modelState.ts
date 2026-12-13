@@ -7,7 +7,7 @@ import type {
 } from '@/bridge/generated';
 import type { SelectOption, StatusDotTone } from '@/design/primitives';
 
-export type SlotRole = 'default' | 'bot' | 'utility';
+export type SlotRole = 'default' | 'bot' | 'utility' | 'arbiter';
 
 export type EffortSelectValue = 'auto' | OracleReasoningEffort;
 
@@ -15,6 +15,7 @@ export const SLOT_LABELS: Record<SlotRole, string> = {
   default: '主脑',
   bot: '分身',
   utility: '辅助',
+  arbiter: '仲裁',
 };
 
 export const REASONING_EFFORT_OPTIONS: readonly SelectOption<EffortSelectValue>[] = [
@@ -126,6 +127,7 @@ function providerHealth(
 function resolveSlotReference(
   explicitValue: string | null,
   fallbackValue: string,
+  inheritLabel: string,
   providersById: Map<string, OracleProviderItem>,
   routesByAlias: Map<string, OracleRouteItem>,
   models: readonly OracleAvailableModel[],
@@ -136,7 +138,7 @@ function resolveSlotReference(
   if (!effectiveValue) {
     return {
       tone: inherited ? 'idle' : 'err',
-      tooltip: inherited ? '同主脑' : '未配置模型',
+      tooltip: inherited ? inheritLabel : '未配置模型',
       inherited,
       effectiveValue: '',
       supportsReasoning: null,
@@ -186,7 +188,7 @@ function resolveSlotReference(
       tooltip = '部分备用节点不可用';
     } else if (inherited) {
       tone = 'idle';
-      tooltip = `同主脑 (${effectiveValue})`;
+      tooltip = `${inheritLabel} (${effectiveValue})`;
     }
 
     return {
@@ -210,7 +212,7 @@ function resolveSlotReference(
     const tooltip =
       health.tone === 'ok'
         ? inherited
-          ? `同主脑 (${effectiveValue})`
+          ? `${inheritLabel} (${effectiveValue})`
           : effectiveValue
         : health.reason;
 
@@ -238,7 +240,7 @@ function resolveSlotReference(
       tooltip:
         health.tone === 'ok'
           ? inherited
-            ? `同主脑 (${matched.provider}/${matched.model})`
+            ? `${inheritLabel} (${matched.provider}/${matched.model})`
             : `${matched.provider}/${matched.model}`
           : health.reason,
       inherited,
@@ -261,16 +263,20 @@ function resolveSlotReference(
 }
 
 /**
- * Computes reverse-reference usage and semantic dot states across all 3 kernel slots,
- * configured providers, and failover routes.
+ * Computes reverse-reference usage and semantic dot states across all 4 kernel slots
+ * (`default`, `bot`, `utility`, `arbiter`), configured providers, and failover routes.
  */
 export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
   const providersById = new Map(snapshot.providers.map((p) => [p.id, p]));
   const routesByAlias = new Map(snapshot.routes.map((r) => [r.alias, r]));
+  const hasExplicitUtility = Boolean(snapshot.defaults.utilityModel?.trim());
+  const arbiterFallback = snapshot.defaults.utilityModel?.trim() || snapshot.defaults.defaultModel;
+  const arbiterInheritLabel = hasExplicitUtility ? '同辅助' : '同主脑';
 
   const defaultSlot = resolveSlotReference(
     snapshot.defaults.defaultModel,
     '',
+    '同主脑',
     providersById,
     routesByAlias,
     snapshot.models,
@@ -278,6 +284,7 @@ export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
   const botSlot = resolveSlotReference(
     snapshot.defaults.botModel,
     snapshot.defaults.defaultModel,
+    '同主脑',
     providersById,
     routesByAlias,
     snapshot.models,
@@ -285,6 +292,15 @@ export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
   const utilitySlot = resolveSlotReference(
     snapshot.defaults.utilityModel,
     snapshot.defaults.defaultModel,
+    '同主脑',
+    providersById,
+    routesByAlias,
+    snapshot.models,
+  );
+  const arbiterSlot = resolveSlotReference(
+    snapshot.defaults.arbiterModel,
+    arbiterFallback,
+    arbiterInheritLabel,
     providersById,
     routesByAlias,
     snapshot.models,
@@ -294,6 +310,7 @@ export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
     default: defaultSlot,
     bot: botSlot,
     utility: utilitySlot,
+    arbiter: arbiterSlot,
   };
 
   // Record explicit slot bindings so tooltips remain crisp (e.g. `主脑`, or `主脑 · 分身`).
@@ -317,6 +334,7 @@ export function computeOracleUsage(snapshot: OracleSnapshot): OracleUsageGraph {
   registerSlotUsage('default', defaultSlot);
   registerSlotUsage('bot', botSlot);
   registerSlotUsage('utility', utilitySlot);
+  registerSlotUsage('arbiter', arbiterSlot);
 
   const providerUsedByRoutes = new Map<string, string[]>();
   const routes = new Map<string, RouteUsageState>();

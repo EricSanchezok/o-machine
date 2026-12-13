@@ -37,10 +37,11 @@ pub use actor::Actor;
 pub use bytes::Bytes;
 #[cfg(feature = "cancel")]
 pub use cancel::{CancelGuard, CancelToken};
-pub use capability::AgentExposure;
+pub use capability::{AgentExposure, CapabilityEffect, validate_interface_requirements};
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,
+    InterfaceRequirement, MAX_INTERFACE_REQUIREMENTS, MAX_REQUIREMENT_OPERATIONS,
     MAX_SIGNAL_CONTRACT_FAMILY_LEN, SemVer, SignalContract, SignalContractFilter, compare_semver,
     is_valid_signal_contract_family,
 };
@@ -53,7 +54,7 @@ pub use control::{
     SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest,
     TimelineContextSnapshot, TimelineSurfaceSnapshot, TokenWhoami,
 };
-pub use event::{CapabilityOutput, Priority, StreamFrame};
+pub use event::{CapabilityOutput, Priority, StreamFrame, TrajectoryTrigger};
 pub use extension::{
     BUNDLE_SIGNATURE_FILE, BUNDLE_SIGNATURE_SCHEMA_VERSION, BundleSignature, BundleSignatureClaim,
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
@@ -78,7 +79,7 @@ pub use id::{
     BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MAX_PUBLISHER_ID_LEN, MachineId,
     OFFICIAL_PUBLISHER, PackageId, SourceId, is_valid_publisher_id,
 };
-pub use oracle::{ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
+pub use oracle::{InferenceTarget, ModelSlot, ORACLE_CONTROL_NAMESPACE, ReasoningEffort};
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, HOST_CONTROL_NAMESPACE,
     MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS, PermissionDiff, PlaneAccess,

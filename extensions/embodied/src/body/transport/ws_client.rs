@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `ForwardWsTransport`: optional outbound WebSocket connector dialing a LAN Body server on a
-//! fixed `ws://` / `wss://` URL with automatic reconnect backoff and identical `om-body/0-alpha`
+//! fixed `ws://` / `wss://` URL with automatic reconnect backoff and identical `om-body/0-beta`
 //! Text JSON + Binary `OMBF` framing.
 
 use std::sync::{Arc, RwLock};

@@ -31,8 +31,8 @@ Non-goals:
 3. **K3 — `ReasoningEffort`, `supports_reasoning`, `route_aliases`, & Symmetric Overrides**:
    - `proto::oracle::ReasoningEffort::{Off, Low, Medium, High, Max}` serializes 1:1 as `"off" | "low" | "medium" | "high" | "max"`.
    - `ModelSpec.supports_reasoning: Option<bool>` (`Some(false)` explicitly rejects non-`Off` effort; `None` permits passthrough and `ModelOverride.supports_reasoning` overrides).
-   - `KernelConfig` / `RuntimeConfigView` / `RuntimeConfigPatch` carry independent `default_reasoning_effort` and `bot_reasoning_effort`; `BotRecord` / `BotSummary` / `BotSpawnRequest` / `BotPatch` carry `model` and `reasoning_effort`.
-   - Bot inference, window sizing, multimodal MIME checks, and step compaction use `effective_model`; compaction and `status_note` distillation always pass `reasoning_effort: None`.
+   - `KernelConfig` / `RuntimeConfigView` / `RuntimeConfigPatch` carry four independent `*_reasoning_effort` knobs (`default_reasoning_effort`, `bot_reasoning_effort`, `utility_reasoning_effort`, `arbiter_reasoning_effort`, unified under `proto::oracle::ModelSlot` per [ADR 0031](../decisions/0031-four-slot-model-routing-and-explicit-inference-target.md)); `BotRecord` / `BotSummary` / `BotSpawnRequest` / `BotPatch` carry `model` and `reasoning_effort`.
+   - Bot inference, window sizing, multimodal MIME checks, and step compaction use `effective_model`; history compaction always passes `reasoning_effort: None`, while `status_note` distillation uses `ModelSlot::Utility` (`utility_model`, `utility_reasoning_effort`).
    - `Oracle::route_aliases(&self) -> Vec<String>` powers `StatusSnapshot.route_aliases`, `model.list`, and Foreground's `# Available Bot Model Routes` via `TurnSurface` / `runtime/prompt.rs` without dumping full catalog models.
 4. **K1 — `Bot.labels`, `ctx.bot_labels()`, & `Signal::BotUpdated`**:
    - `MAX_BOT_LABELS = 32`, key `1..=64` ASCII `[a-z0-9_.:/-]` (alphanumeric ends, no `..` or `//`), value `1..=128` trimmed non-control UTF-8; `ExtensionId::label_prefix()` returns `"ext:<id>:"`.
@@ -56,7 +56,7 @@ Execute in four atomic verified commits on `main` followed by full-chain reconci
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo test --workspace --all-features`
 - `cargo test --doc --workspace --all-features`
-- Dedicated unit and integration suites covering K1–K4 across `proto`, `storage` (including SQLite `v1 -> v2` migration), `oracle` (all 4 protocols), `kernel`, `gateway`, `sdk`, `apps/server`, and `apps/cli`.
+- Dedicated unit and integration suites covering K1–K4 across `proto`, `storage` (canonical pre-1.0 SQLite schema), `oracle` (all 4 protocols), `kernel`, `gateway`, `sdk`, `apps/server`, and `apps/cli`.
 
 ## Evidence
 
@@ -70,7 +70,7 @@ Execute in four atomic verified commits on `main` followed by full-chain reconci
   - Host adapter & first-party `.with_interface(...)`: [apps/server/src/extensions/mod.rs](../../apps/server/src/extensions/mod.rs), [apps/server/src/oracle_host.rs](../../apps/server/src/oracle_host.rs), [apps/cli/src/cli/ext.rs](../../apps/cli/src/cli/ext.rs)
 - K3 (`ReasoningEffort`, `ModelSpec.supports_reasoning`, `Oracle::route_aliases`, per-Bot overrides, & SQLite `v2` migration):
   - Enum & protocol adapters (4 vendors): [crates/proto/src/oracle.rs](../../crates/proto/src/oracle.rs), [crates/oracle/src/router.rs](../../crates/oracle/src/router.rs), [crates/oracle/tests/integration/anthropic.rs](../../crates/oracle/tests/integration/anthropic.rs), [crates/oracle/tests/integration/gemini.rs](../../crates/oracle/tests/integration/gemini.rs), [crates/oracle/tests/integration/openai_chat.rs](../../crates/oracle/tests/integration/openai_chat.rs), [crates/oracle/tests/integration/openai_responses.rs](../../crates/oracle/tests/integration/openai_responses.rs), [crates/oracle/tests/integration/router.rs](../../crates/oracle/tests/integration/router.rs)
-  - SQLite Migration `0002` & backup upgrade test: [crates/storage/src/sqlite/migrations/sql/0002_bot_labels_and_model.sql](../../crates/storage/src/sqlite/migrations/sql/0002_bot_labels_and_model.sql), [crates/storage/tests/integration/sqlite_fs.rs](../../crates/storage/tests/integration/sqlite_fs.rs)
+  - SQLite schema & backup safety test (squashed into canonical pre-1.0 `0001_initial.sql`): [crates/storage/src/sqlite/migrations/sql/0001_initial.sql](../../crates/storage/src/sqlite/migrations/sql/0001_initial.sql), [crates/storage/tests/integration/sqlite_fs.rs](../../crates/storage/tests/integration/sqlite_fs.rs)
   - Kernel validation, Foreground `Zone 0B`, Bot overrides & compaction isolation: [crates/kernel/src/oracle.rs](../../crates/kernel/src/oracle.rs), [crates/kernel/src/bot/pool.rs](../../crates/kernel/src/bot/pool.rs), [crates/kernel/tests/integration/bot_lifecycle.rs](../../crates/kernel/tests/integration/bot_lifecycle.rs)
 - K1 (`Bot.labels`, `bot_labels` index, `ctx.bot_labels()`, & `Signal::BotUpdated`):
   - Validators, `ExtensionId::label_prefix()`, & `Signal::BotUpdated`: [crates/proto/src/store.rs](../../crates/proto/src/store.rs), [crates/proto/src/id.rs](../../crates/proto/src/id.rs), [crates/proto/src/signal.rs](../../crates/proto/src/signal.rs), [crates/proto/tests/unit/id.rs](../../crates/proto/tests/unit/id.rs)

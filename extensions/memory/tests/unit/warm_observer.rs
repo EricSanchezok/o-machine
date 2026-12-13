@@ -33,6 +33,7 @@ fn user_event(id: u64, created_at: i64, source: Option<Source>, text: &str) -> E
         },
         interrupted: false,
         idempotency_key: None,
+        reply_to: None,
         created_at,
     }
 }
@@ -45,6 +46,7 @@ fn assistant_event(id: u64, created_at: i64, turn: AssistantTurn) -> Event {
         kind: EventKind::Assistant(turn),
         interrupted: false,
         idempotency_key: None,
+        reply_to: None,
         created_at,
     }
 }
@@ -65,6 +67,7 @@ fn cap_result_event(id: u64, created_at: i64, call_id: &str, text: &str, is_erro
         },
         interrupted: false,
         idempotency_key: None,
+        reply_to: None,
         created_at,
     }
 }
@@ -150,7 +153,8 @@ fn build_anti_echo_fixture(own_group: &str, cli_source: &Source) -> (Vec<Event>,
                         "send",
                         json!({
                             "target": "cli:mac",
-                            "parts": [{"type": "text", "text": "Confirmed: enabling SQLite WAL mode across O-Machine."}]
+                            "text": "Confirmed: enabling SQLite WAL mode across O-Machine.",
+                            "blobs": ["blob_wal_plan"]
                         }),
                     ),
                 ],
@@ -207,6 +211,11 @@ fn tape_formatter_anchors_created_at_renders_send_and_strips_memory_calls() -> T
         chunk
             .rendered_text
             .contains("Assistant -> [target: cli:mac]: Confirmed: enabling SQLite WAL mode")
+    );
+    assert!(
+        chunk.rendered_text.contains("[attachment: blob_wal_plan]"),
+        "expected flat blobs attachment rendering: {}",
+        chunk.rendered_text
     );
     for forbidden in [
         "INJECTED ECHO",
@@ -331,12 +340,13 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
                     "talk",
                     json!({
                         "to": "foreground",
-                        "parts": [{"type": "text", "text": "Alice prefers concise technical answers."}]
+                        "text": "Alice prefers concise technical answers."
                     }),
                 )],
             }),
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: MON_2026_12_07_14_20_MS,
         },
         cap_result_event(
@@ -374,14 +384,15 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
         aliases: vec!["@alice".to_owned()],
         mention_count: 4,
     }];
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
     let req = build_extraction_request(
         &chunks[0],
         &bot_mode,
         &["bot/b_social".to_owned(), "peer/alice".to_owned()],
         &known_entities,
-        None,
+        &target,
     );
-    assert_eq!(req.model, None);
+    assert_eq!(req.target, target);
     assert_eq!(req.max_tokens, None);
     assert_eq!(req.temperature, Some(0.1));
     let prompt_text = req.parts[0].as_text().unwrap_or_default();

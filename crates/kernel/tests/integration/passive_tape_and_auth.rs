@@ -389,6 +389,7 @@ fn register_barrier_capability(
         CapabilityGroupMeta {
             name: "barrier".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: Some("barrier test".to_owned()),
             instructions: None,
         },
@@ -400,6 +401,7 @@ fn register_barrier_capability(
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             entered: Arc::clone(entered),
             release: Arc::clone(release),
@@ -455,6 +457,7 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
                     source_id: None,
                     interrupted: false,
                     idempotency_key: None,
+                    reply_to: None,
                     meta: Map::new(),
                 },
                 voice_source,

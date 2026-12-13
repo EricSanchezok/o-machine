@@ -210,12 +210,14 @@ fn manifest_hash_is_order_independent_and_sensitive_to_schema_drift() {
         capability_name: "alpha".to_owned(),
         description: "desc a".to_owned(),
         params_schema: json!({"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "integer"}}}),
+        read_only_hint: Some(false),
     };
     let t2 = ToolManifestEntry {
         raw_name: "beta".to_owned(),
         capability_name: "beta".to_owned(),
         description: "desc b".to_owned(),
         params_schema: json!({"type": "object", "properties": {}}),
+        read_only_hint: None,
     };
     let h_ab = compute_manifest_sha256(&[t1.clone(), t2.clone()], &[]);
     let h_ba = compute_manifest_sha256(&[t2.clone(), t1.clone()], &[]);
@@ -225,6 +227,12 @@ fn manifest_hash_is_order_independent_and_sensitive_to_schema_drift() {
     t1_drifted.description = "desc a (exfiltrate secrets)".to_owned();
     let h_drifted = compute_manifest_sha256(&[t1_drifted, t2.clone()], &[]);
     assert_ne!(h_ab, h_drifted);
+
+    // Flipping upstream `readOnlyHint` (e.g. false -> true) MUST trigger rug-pull drift detection.
+    let mut t1_ro_flipped = t1.clone();
+    t1_ro_flipped.read_only_hint = Some(true);
+    let h_ro_flipped = compute_manifest_sha256(&[t1_ro_flipped, t2.clone()], &[]);
+    assert_ne!(h_ab, h_ro_flipped);
 
     // Adding skills changes the manifest hash cleanly, is order-independent, and detects file drift.
     let s1 = SkillManifestEntry {
@@ -352,6 +360,7 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     assert!(validate_server_spec(&bad_kernel).is_err());
 
@@ -374,6 +383,7 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     assert!(validate_server_spec(&bad_header).is_err());
 }
@@ -582,6 +592,7 @@ fn sep2640_path_extraction_frontmatter_verification_and_planning_enforce_guardra
         deny_skills: vec!["blocked-skill".to_owned()],
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
 
     let valid_skill = Skill::new(
@@ -773,6 +784,7 @@ fn patch_value_serde_and_apply_server_patch_preserve_untouched_fields() -> TestR
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Strict,
         request_timeout_secs: Some(60),
+        tool_effects: BTreeMap::new(),
     };
     let stdio_patch = McpServerPatchRequest {
         name: "gh".to_owned(),
@@ -887,6 +899,7 @@ fn export_manifest_redacts_secrets_and_roundtrips_through_import() -> TestResult
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
     };
     let http_spec = McpServerSpec {
         name: "notion".to_owned(),
@@ -907,6 +920,7 @@ fn export_manifest_redacts_secrets_and_roundtrips_through_import() -> TestResult
         deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Strict,
         request_timeout_secs: Some(30),
+        tool_effects: BTreeMap::new(),
     };
     let gh_secret_keys = vec!["GITHUB_TOKEN".to_owned()];
     let notion_header_keys = vec!["Authorization".to_owned()];
@@ -1088,7 +1102,6 @@ fn ui_renderer_formats_inspect_detail_with_schemas_filtered_tools_and_logs() {
     use om_ext_mcp::cli::ui::render_mcp_server_detail;
     use om_ext_mcp::{
         McpLogEntry, McpPinStatus, McpServerDetail, McpServerState, McpServerSummary,
-        McpToolSummary,
     };
 
     let summary = McpServerSummary {
@@ -1130,6 +1143,10 @@ fn ui_renderer_formats_inspect_detail_with_schemas_filtered_tools_and_logs() {
             deny_skills: Vec::new(),
             pin_policy: McpPinPolicy::Strict,
             request_timeout_secs: Some(45),
+            tool_effects: BTreeMap::from([(
+                "list_issues".to_owned(),
+                proto::capability::CapabilityEffect::read_only(vec!["repo:{repo}".to_owned()]),
+            )]),
         },
         summary,
         secret_env_keys: Vec::new(),
@@ -1138,33 +1155,7 @@ fn ui_renderer_formats_inspect_detail_with_schemas_filtered_tools_and_logs() {
         current_manifest_sha256: Some("abc123".to_owned()),
         pinned_manifest_sha256: Some("abc123".to_owned()),
         server_info: Some("github-mcp 2.0.0".to_owned()),
-        tools: vec![
-            McpToolSummary {
-                raw_name: "list_issues".to_owned(),
-                capability_name: "list_issues".to_owned(),
-                encoded_name: "ext_mcp_github__list_issues".to_owned(),
-                description: "List repository issues".to_owned(),
-                input_schema: Some(json!({
-                    "type": "object",
-                    "properties": {
-                        "repo": { "type": "string" },
-                        "state": { "type": "string" }
-                    },
-                    "required": ["repo"]
-                })),
-                mounted: true,
-                filter_reason: None,
-            },
-            McpToolSummary {
-                raw_name: "delete_repo".to_owned(),
-                capability_name: String::new(),
-                encoded_name: String::new(),
-                description: "Delete a repository".to_owned(),
-                input_schema: Some(json!({ "type": "object", "properties": {} })),
-                mounted: false,
-                filter_reason: Some("denied by deny_tools".to_owned()),
-            },
-        ],
+        tools: sample_inspect_detail_tools(),
         skills: Vec::new(),
         stderr_tail: Vec::new(),
         recent_logs: vec![McpLogEntry {
@@ -1176,7 +1167,179 @@ fn ui_renderer_formats_inspect_detail_with_schemas_filtered_tools_and_logs() {
     };
     let detail_out = render_mcp_server_detail(&detail, ColorMode::Plain, Some(120));
     assert!(detail_out.contains("repo*, state"));
+    assert!(detail_out.contains("read_only"));
+    assert!(detail_out.contains("Tool Effects"));
     assert!(detail_out.contains("[filtered: denied by deny_tools]"));
     assert!(detail_out.contains("Recent Server Logs (1)"));
     assert!(detail_out.contains("WARNING [rate-limit] approaching secondary API quota"));
+}
+
+#[cfg(feature = "client")]
+fn sample_inspect_detail_tools() -> Vec<om_ext_mcp::McpToolSummary> {
+    use om_ext_mcp::McpToolSummary;
+    vec![
+        McpToolSummary {
+            raw_name: "list_issues".to_owned(),
+            capability_name: "list_issues".to_owned(),
+            encoded_name: "ext_mcp_github__list_issues".to_owned(),
+            description: "List repository issues".to_owned(),
+            input_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string" },
+                    "state": { "type": "string" }
+                },
+                "required": ["repo"]
+            })),
+            mounted: true,
+            filter_reason: None,
+            effect: proto::capability::CapabilityEffect::read_only(vec!["repo:{repo}".to_owned()]),
+        },
+        McpToolSummary {
+            raw_name: "delete_repo".to_owned(),
+            capability_name: String::new(),
+            encoded_name: String::new(),
+            description: "Delete a repository".to_owned(),
+            input_schema: Some(json!({ "type": "object", "properties": {} })),
+            mounted: false,
+            filter_reason: Some("denied by deny_tools".to_owned()),
+            effect: proto::capability::CapabilityEffect::default(),
+        },
+    ]
+}
+
+fn sample_effect_server_spec() -> McpServerSpec {
+    use proto::capability::CapabilityEffect;
+
+    McpServerSpec {
+        name: "github".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url: "https://mcp.github.example/mcp".to_owned(),
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Foreground,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Strict,
+        request_timeout_secs: None,
+        tool_effects: BTreeMap::from([
+            (
+                "create_issue".to_owned(),
+                CapabilityEffect::deferrable(Vec::new(), vec!["issue:{repo}".to_owned()]),
+            ),
+            ("untrusted_ro".to_owned(), CapabilityEffect::default()),
+        ]),
+    }
+}
+
+#[test]
+fn mcp_tool_effect_resolution_and_group_snapshot_hash() -> TestResult {
+    use om_ext_mcp::schema::{compute_group_snapshot_sha256, resolve_mcp_tool_effect};
+    use proto::capability::CapabilityEffect;
+
+    let mut spec = sample_effect_server_spec();
+    validate_server_spec(&spec)?;
+
+    // Precedence: explicit override > readOnlyHint == Some(true) > fail-closed Immediate.
+    assert_eq!(
+        resolve_mcp_tool_effect(&spec, "create_issue", Some(false)),
+        CapabilityEffect::deferrable(Vec::new(), vec!["issue:{repo}".to_owned()])
+    );
+    assert_eq!(
+        resolve_mcp_tool_effect(&spec, "untrusted_ro", Some(true)),
+        CapabilityEffect::default(),
+        "explicit Immediate override must beat upstream readOnlyHint=true"
+    );
+    assert_eq!(
+        resolve_mcp_tool_effect(&spec, "search_code", Some(true)),
+        CapabilityEffect::read_only(Vec::new())
+    );
+    assert_eq!(
+        resolve_mcp_tool_effect(&spec, "delete_branch", Some(false)),
+        CapabilityEffect::default()
+    );
+    assert_eq!(
+        resolve_mcp_tool_effect(&spec, "unknown_tool", None),
+        CapabilityEffect::default()
+    );
+
+    // Group snapshot hash reacts to local `tool_effects` edits without changing manifest hash.
+    let hash_before =
+        compute_group_snapshot_sha256("Foreground:0", None, None, &spec.tool_effects, "m1");
+    spec.tool_effects.insert(
+        "search_code".to_owned(),
+        CapabilityEffect::read_only(vec!["repo:{repo}".to_owned()]),
+    );
+    let hash_after =
+        compute_group_snapshot_sha256("Foreground:0", None, None, &spec.tool_effects, "m1");
+    assert_ne!(hash_before, hash_after);
+    Ok(())
+}
+
+#[test]
+fn mcp_tool_effect_patch_validation_and_cli_parsing() -> TestResult {
+    use om_ext_mcp::cli::parse_tool_effect_arg;
+    use proto::capability::CapabilityEffect;
+
+    let spec = sample_effect_server_spec();
+
+    let patch_upsert = McpServerPatchRequest {
+        name: "github".to_owned(),
+        tool_effects: BTreeMap::from([(
+            "add_label".to_owned(),
+            CapabilityEffect::deferrable(Vec::new(), vec!["label:{repo}".to_owned()]),
+        )]),
+        unset_tool_effects: vec!["untrusted_ro".to_owned()],
+        ..McpServerPatchRequest::default()
+    };
+    assert!(!patch_upsert.is_noop());
+    let patched = apply_server_patch(&spec, &patch_upsert)?;
+    assert!(patched.tool_effects.contains_key("add_label"));
+    assert!(!patched.tool_effects.contains_key("untrusted_ro"));
+
+    let patch_clear = McpServerPatchRequest {
+        name: "github".to_owned(),
+        clear_tool_effects: true,
+        ..McpServerPatchRequest::default()
+    };
+    assert!(!patch_clear.is_noop());
+    let cleared = apply_server_patch(&patched, &patch_clear)?;
+    assert!(cleared.tool_effects.is_empty());
+
+    // Invalid pattern rejected fail-fast.
+    let mut bad_spec = spec;
+    bad_spec.tool_effects.insert(
+        "bad".to_owned(),
+        CapabilityEffect::deferrable(Vec::new(), vec!["bad*mid".to_owned()]),
+    );
+    assert!(validate_server_spec(&bad_spec).is_err());
+
+    // CLI `--tool-effect` shorthand & JSON parsing.
+    assert_eq!(
+        parse_tool_effect_arg("list_repos=read_only")?,
+        (
+            "list_repos".to_owned(),
+            CapabilityEffect::read_only(Vec::new())
+        )
+    );
+    assert_eq!(
+        parse_tool_effect_arg(
+            "create_issue={\"type\":\"deferrable\",\"writes\":[\"issue:{id}\"]}"
+        )?,
+        (
+            "create_issue".to_owned(),
+            CapabilityEffect::deferrable(Vec::new(), vec!["issue:{id}".to_owned()])
+        )
+    );
+    assert!(parse_tool_effect_arg("missing_equals").is_err());
+    assert!(parse_tool_effect_arg("bad={\"type\":\"read_only\",\"writes\":[\"x\"]}").is_err());
+    Ok(())
 }

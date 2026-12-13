@@ -33,14 +33,16 @@ pub(crate) async fn homie_chat_send(
         .map_err(|err| map_err(&err))
 }
 
-/// Cancels the active Foreground turn and purges queued inputs for Homie's channel.
+/// Cancels one specific active Foreground trajectory (`Some(turn_id)`) or cancels all active
+/// trajectories & purges queued inputs (`None`) for Homie's channel.
 #[tauri::command]
 pub(crate) async fn homie_chat_cancel(
     state: State<'_, HomieAppState>,
+    turn_id: Option<u64>,
 ) -> Result<(), HomieErrorPayload> {
     state
         .runtime()
-        .cancel_turn()
+        .cancel_turn(turn_id)
         .await
         .map_err(|err| map_err(&err))
 }

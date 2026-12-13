@@ -47,6 +47,7 @@ fn hook_identifiers_and_point_mappings_validate() -> TestResult {
                 source: Source::new(SourceId::new("cli:dev")?, "cli"),
                 parts: vec![Part::text("hi")],
                 priority: Priority::High,
+                reply_to: Some(7),
                 meta: Map::new(),
             }),
             HookOutput::BeforeInput(BeforeInputVerdict::Rewrite {
@@ -112,6 +113,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             created_at: 100,
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
         },
         standalone: false,
     };
@@ -126,6 +128,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             created_at: 101,
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
         },
         standalone: false,
     };
@@ -768,6 +771,219 @@ fn signal_channel_routing_and_inference_policy_contracts() -> TestResult {
 }
 
 #[test]
+fn foreground_concurrency_config_validates_bounds_and_rejects_unknown_fields() -> TestResult {
+    use proto::runtime::{
+        DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD,
+        DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES, DEFAULT_FOREGROUND_MAX_REBASE_RETRIES,
+        ForegroundConcurrencyConfig, ForegroundConcurrencyPatch,
+        MAX_FOREGROUND_CONCURRENT_TRAJECTORIES, MAX_FOREGROUND_REBASE_RETRIES,
+    };
+
+    let mut conc = ForegroundConcurrencyConfig::default();
+    conc.validate().map_err(std::io::Error::other)?;
+    assert_eq!(
+        conc.max_concurrent_trajectories,
+        DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES
+    );
+    assert_eq!(
+        conc.max_rebase_retries,
+        DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+    );
+    assert!(
+        (conc.arrival_conflict_threshold - DEFAULT_FOREGROUND_ARRIVAL_CONFLICT_THRESHOLD).abs()
+            < f64::EPSILON
+    );
+
+    let snapshot = conc;
+    let invalid_patches = [
+        ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(0),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(MAX_FOREGROUND_CONCURRENT_TRAJECTORIES + 1),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            max_rebase_retries: Some(0),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            max_rebase_retries: Some(MAX_FOREGROUND_REBASE_RETRIES + 1),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            arrival_conflict_threshold: Some(0.0),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            arrival_conflict_threshold: Some(1.01),
+            ..Default::default()
+        },
+        ForegroundConcurrencyPatch {
+            validation_conflict_threshold: Some(f64::NAN),
+            ..Default::default()
+        },
+    ];
+    for bad in invalid_patches {
+        assert!(bad.apply_to(&mut conc).is_err());
+        assert_eq!(conc, snapshot);
+    }
+    assert!(
+        serde_json::from_value::<ForegroundConcurrencyConfig>(json!({ "unknown_field": 1 }))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_config_patch_merges_arbiter_and_foreground_concurrency() -> TestResult {
+    use proto::identity::FieldPatch;
+    use proto::runtime::{
+        DEFAULT_FOREGROUND_MAX_REBASE_RETRIES, ForegroundConcurrencyConfig,
+        ForegroundConcurrencyPatch,
+    };
+
+    let mut conc = ForegroundConcurrencyConfig::default();
+    let mut conc_patch = ForegroundConcurrencyPatch::default();
+    assert!(conc_patch.is_empty());
+    conc_patch.merge_from(&ForegroundConcurrencyPatch {
+        max_concurrent_trajectories: Some(8),
+        ..Default::default()
+    });
+    conc_patch.merge_from(&ForegroundConcurrencyPatch {
+        validation_conflict_threshold: Some(0.10),
+        ..Default::default()
+    });
+    assert!(!conc_patch.is_empty());
+    conc_patch
+        .apply_to(&mut conc)
+        .map_err(std::io::Error::other)?;
+    assert_eq!(conc.max_concurrent_trajectories, 8);
+    assert_eq!(
+        conc.max_rebase_retries,
+        DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+    );
+    assert!((conc.validation_conflict_threshold - 0.10).abs() < f64::EPSILON);
+
+    let mut rt_patch = RuntimeConfigPatch::default();
+    rt_patch.merge_from(&RuntimeConfigPatch {
+        arbiter_model: FieldPatch::Set("  fast-mini  ".to_owned()),
+        utility_reasoning_effort: FieldPatch::Set(proto::ReasoningEffort::Low),
+        arbiter_reasoning_effort: FieldPatch::Set(proto::ReasoningEffort::Off),
+        foreground_concurrency: Some(ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(2),
+            ..Default::default()
+        }),
+        ..RuntimeConfigPatch::default()
+    });
+    rt_patch.merge_from(&RuntimeConfigPatch {
+        arbiter_reasoning_effort: FieldPatch::Clear,
+        foreground_concurrency: Some(ForegroundConcurrencyPatch {
+            max_rebase_retries: Some(5),
+            ..Default::default()
+        }),
+        ..RuntimeConfigPatch::default()
+    });
+    assert_eq!(
+        rt_patch.arbiter_model,
+        FieldPatch::Set("fast-mini".to_owned())
+    );
+    assert_eq!(
+        rt_patch.utility_reasoning_effort,
+        FieldPatch::Set(proto::ReasoningEffort::Low)
+    );
+    assert_eq!(rt_patch.arbiter_reasoning_effort, FieldPatch::Clear);
+    assert_eq!(
+        rt_patch.foreground_concurrency,
+        Some(ForegroundConcurrencyPatch {
+            max_concurrent_trajectories: Some(2),
+            max_rebase_retries: Some(5),
+            arrival_conflict_threshold: None,
+            validation_conflict_threshold: None,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn model_slot_fallback_dag_and_inference_target_fail_closed() -> TestResult {
+    use proto::event::Part;
+    use proto::oracle::{InferenceGenerateRequest, InferenceTarget, ModelSlot, ReasoningEffort};
+
+    fn resolved<'a>(
+        slot: ModelSlot,
+        bot: Option<&'a str>,
+        util: Option<&'a str>,
+        arb: Option<&'a str>,
+    ) -> &'a str {
+        slot.resolve_model("fg", |s| match s {
+            ModelSlot::Default => None,
+            ModelSlot::Bot => bot,
+            ModelSlot::Utility => util,
+            ModelSlot::Arbiter => arb,
+        })
+    }
+
+    assert_eq!(ModelSlot::Default.fallback_slot(), None);
+    assert_eq!(ModelSlot::Bot.fallback_slot(), Some(ModelSlot::Default));
+    assert_eq!(ModelSlot::Utility.fallback_slot(), Some(ModelSlot::Default));
+    assert_eq!(ModelSlot::Arbiter.fallback_slot(), Some(ModelSlot::Utility));
+    assert_eq!(
+        "arbiter".parse::<ModelSlot>().ok(),
+        Some(ModelSlot::Arbiter)
+    );
+    assert!("unknown".parse::<ModelSlot>().is_err());
+
+    assert_eq!(resolved(ModelSlot::Arbiter, None, None, None), "fg");
+    assert_eq!(
+        resolved(ModelSlot::Arbiter, None, Some("util"), None),
+        "util"
+    );
+    assert_eq!(
+        resolved(ModelSlot::Arbiter, None, Some("util"), Some("arb")),
+        "arb"
+    );
+    assert_eq!(resolved(ModelSlot::Bot, None, Some("util"), None), "fg");
+
+    // Flat JSON serialization for Slot target omits model & reasoning_effort.
+    let slot_req = InferenceGenerateRequest::for_slot(ModelSlot::Utility, vec![Part::text("hi")]);
+    let slot_json = serde_json::to_value(&slot_req)?;
+    assert_eq!(slot_json["slot"], "utility");
+    assert!(slot_json.get("model").is_none());
+    assert!(slot_json.get("reasoning_effort").is_none());
+    let slot_decoded: InferenceGenerateRequest = serde_json::from_value(slot_json)?;
+    assert_eq!(slot_decoded, slot_req);
+
+    // Flat JSON serialization for explicit Model target preserves optional reasoning_effort.
+    let model_req = InferenceGenerateRequest::new(
+        InferenceTarget::model("deepseek/deepseek-flash", Some(ReasoningEffort::Low)),
+        vec![Part::text("hi")],
+    );
+    let model_json = serde_json::to_value(&model_req)?;
+    assert!(model_json.get("slot").is_none());
+    assert_eq!(model_json["model"], "deepseek/deepseek-flash");
+    assert_eq!(model_json["reasoning_effort"], "low");
+    let model_decoded: InferenceGenerateRequest = serde_json::from_value(model_json)?;
+    assert_eq!(model_decoded, model_req);
+
+    // Fail-closed rejections: neither, empty model, both, and slot + reasoning_effort.
+    for invalid in [
+        json!({ "parts": [{ "type": "text", "text": "x" }] }),
+        json!({ "model": "   ", "parts": [{ "type": "text", "text": "x" }] }),
+        json!({ "slot": "utility", "model": "m", "parts": [{ "type": "text", "text": "x" }] }),
+        json!({ "slot": "utility", "reasoning_effort": "low", "parts": [{ "type": "text", "text": "x" }] }),
+    ] {
+        assert!(
+            serde_json::from_value::<InferenceGenerateRequest>(invalid.clone()).is_err(),
+            "expected invalid payload to fail closed: {invalid}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn multi_arch_runtime_targets_resolve_and_validate() -> TestResult {
     use std::collections::BTreeMap;
 
@@ -1305,11 +1521,13 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
         source_id: None,
         interrupted: true,
         idempotency_key: Some("turn-1".to_owned()),
+        reply_to: Some(12),
         meta: proto::Map::new(),
     };
     let append_json = serde_json::to_value(&append_req)?;
     assert_eq!(append_json["role"], "assistant");
     assert_eq!(append_json["interrupted"], true);
+    assert_eq!(append_json["reply_to"], 12);
     assert!(
         serde_json::from_value::<EventAppendRequest>(json!({
             "timeline": "foreground",
@@ -1332,6 +1550,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
             },
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 100,
         },
         standalone: false,
@@ -1350,6 +1569,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
             },
             interrupted: false,
             idempotency_key: None,
+            reply_to: None,
             created_at: 101,
         },
         standalone: true,

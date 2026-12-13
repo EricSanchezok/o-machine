@@ -258,6 +258,7 @@ async fn verify_live_static_slots_and_exposure(h: &MemoryE2eHarness) -> TestResu
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some("cold_slot_fg_1".to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;
@@ -337,6 +338,7 @@ async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() ->
             source_kind: Some("cli".to_owned()),
             source_id: None,
             idempotency_key: Some("sleep_only_turn_1".to_owned()),
+            reply_to: None,
             meta: serde_json::Map::new(),
         })
         .await?;

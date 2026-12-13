@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Chat timeline contracts mirrored from `Timeline::Channel(source_id)` to Box 2 (`panel`).
+//! Pure-IM channel timeline contracts mirrored from `Timeline::Channel(source_id)` to Box 2 (`panel`).
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -45,40 +45,62 @@ pub enum ChatPart {
     },
 }
 
-/// Execution status of a single Foreground capability/tool invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatToolStatus {
-    /// Tool invocation is currently executing.
-    Running,
-    /// Tool invocation completed normally.
-    Ok,
-    /// Tool invocation returned an error result.
-    Error,
+/// Honest per-message IM delivery & concurrent trajectory processing status for user messages.
+///
+/// Historical and answered messages settle cleanly to [`ChatDeliveryState::Settled`] so the
+/// timeline stays clutter-free like iMessage / Telegram / Feishu.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatDeliveryState {
+    /// Historical or answered message (renders zero status badges).
+    #[default]
+    Settled,
+    /// Optimistically submitted locally, awaiting `DataServerFrame::Ack`.
+    Sending,
+    /// Persisted and acknowledged by `oms`, awaiting `TrajectoryBound` pickup.
+    Delivered,
+    /// Picked up by live Foreground trajectory `turn_id` ("已读 · 处理中"); individually cancellable.
+    Processing {
+        /// Active Foreground trajectory sequence ID owning this message.
+        #[ts(type = "number")]
+        turn_id: u64,
+    },
+    /// Bound trajectory or pre-Ack submission failed without delivering a reply.
+    Failed {
+        /// Concise failure explanation.
+        message: String,
+    },
 }
 
-/// One non-`send` Foreground tool invocation recorded during a turn and attached to the
-/// resulting assistant reply (empty on pure chat turns with zero tool calls).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Coalesced human-facing IM presence across all concurrently active Foreground trajectories.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatPresenceKind {
+    /// No active Foreground trajectories.
+    #[default]
+    Idle,
+    /// Foreground is reasoning over one or more incoming messages.
+    Thinking,
+    /// Foreground is consulting capabilities or extensions in the background.
+    Working,
+    /// Foreground is composing/delivering an outbound reply.
+    Replying,
+}
+
+/// Pure-IM aggregate Foreground activity indicator (zero raw tool traces or monologue walls).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct ChatToolCall {
-    /// Correlation identifier pairing `CapabilityCall` with `CapabilityResult`.
-    pub call_id: String,
-    /// Tool/capability name (e.g. `"memory_write"`, `"spawn"`, `"workspace_exec"`).
-    pub name: String,
-    /// Single-line compact preview of primary argument(s) for collapsed step rows.
-    pub args_summary: String,
-    /// Pretty-printed bounded JSON arguments shown when expanding a single step.
-    pub args_json: String,
-    /// Current lifecycle status (`running`, `ok`, `error`).
-    pub status: ChatToolStatus,
-    /// Optional single-line output/error summary shown on the step row.
-    pub output_summary: Option<String>,
-    /// Optional bounded full output text shown when expanding a single step.
-    pub output_text: Option<String>,
-    /// Elapsed execution time in milliseconds once completed.
-    #[ts(type = "number | null")]
-    pub duration_ms: Option<u64>,
+pub struct ChatActivity {
+    /// Number of concurrently active non-silent Foreground trajectories (`0` when idle).
+    pub active_count: u32,
+    /// Highest-priority human-friendly presence across active trajectories.
+    pub kind: ChatPresenceKind,
+    /// Most recent unbound failure (e.g. proactive/heartbeat turn error) if any.
+    pub last_error: Option<String>,
 }
 
 /// Single persisted or optimistic chat entry shown in `ChatView`.
@@ -90,13 +112,14 @@ pub struct ChatMessage {
     /// Server-assigned monotonic event ID once committed (`None` while optimistic/pending).
     #[ts(type = "number | null")]
     pub event_id: Option<u64>,
+    /// Optional same-channel causal reply target (`Event::id` on `Timeline::Channel`).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub reply_to: Option<u64>,
     /// Message author role.
     pub role: ChatMessageRole,
     /// Ordered content parts.
     pub parts: Vec<ChatPart>,
-    /// Non-`send` Foreground tool invocations executed for this assistant reply.
-    #[serde(default)]
-    pub tools: Vec<ChatToolCall>,
     /// Unix epoch timestamp in milliseconds.
     #[ts(type = "number")]
     pub timestamp_ms: i64,
@@ -104,88 +127,74 @@ pub struct ChatMessage {
     pub pending: bool,
     /// `true` if the turn was interrupted/preempted before natural completion.
     pub interrupted: bool,
+    /// Live IM delivery/processing status for in-flight or failed user messages.
+    #[serde(default)]
+    pub delivery: ChatDeliveryState,
 }
 
-/// Ephemeral live Foreground telemetry displayed while a turn is actively working.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamPreview {
-    /// Whether a Foreground turn is currently executing on `oms`.
-    pub active: bool,
-    /// `true` during silent post-`send` wrap-up (hides redundant thinking unless a new tool runs).
-    pub silent: bool,
-    /// Active turn sequence ID reported by `DataServerFrame::Stream`.
-    #[ts(type = "number | null")]
-    pub turn_id: Option<u64>,
-    /// Live internal reasoning/monologue buffer (viewable only if expanded during live thinking).
-    pub thinking_text: String,
-    /// Ordered non-`send` tool calls running or completed in the current live phase.
-    pub steps: Vec<ChatToolCall>,
-    /// Most recently active capability name (including `"send"` for Pet delivery posture).
-    pub active_capability: Option<String>,
-    /// Optional non-fatal stream error diagnostic.
-    pub last_error: Option<String>,
-}
-
-/// Read-only chat state snapshot pushed to `apps/homie/web`.
+/// Reactive timeline snapshot pushed to `apps/homie/web` on every channel update.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSnapshot {
-    /// Ordered user-visible channel messages (ascending chronological order).
+    /// Chronologically ordered channel messages.
     pub messages: Vec<ChatMessage>,
-    /// Live ephemeral streaming telemetry.
-    pub stream: StreamPreview,
-    /// Whether older persisted messages remain available for `load_history`.
+    /// Pure-IM live Foreground presence across concurrent trajectories.
+    pub activity: ChatActivity,
+    /// Whether older history pages exist before [`Self::oldest_event_id`].
     pub has_more_history: bool,
-    /// Oldest loaded server event ID (`before_id` cursor for `load_history`).
+    /// Lowest committed event ID currently loaded (pagination cursor).
     #[ts(type = "number | null")]
     pub oldest_event_id: Option<u64>,
 }
 
-/// Payload submitted by the `panel` composer to send a user message.
+/// Payload for submitting a user message over `WS /v1/data`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
-    /// UTF-8 message body.
+    /// UTF-8 message text (may be empty if `attachment_paths` is non-empty).
     pub text: String,
-    /// Optional local file paths to upload via `BlobsApi::upload`.
+    /// Optional local file paths to upload to `BlobStore` and attach as `Part::Blob`.
     #[serde(default)]
     pub attachment_paths: Vec<String>,
-    /// Send with `Priority::Urgent` (barge-in preemption) instead of default `Priority::High`.
+    /// Submit with `Priority::Urgent` preemption instead of default `Priority::High`.
     #[serde(default)]
     pub urgent: bool,
+    /// Optional same-channel `Event::id` being explicitly replied to (`Spec 0029`).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub reply_to: Option<u64>,
 }
 
-/// Cursor input for paginating older persisted `Timeline::Channel` messages.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Pagination request for loading older channel messages (`event.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatHistoryInput {
-    /// Load messages strictly older than this server `event_id` (`None` fetches latest page).
+    /// Exclusive upper bound `Event::id` (`None` fetches the latest page).
     #[ts(type = "number | null")]
     pub before_id: Option<u64>,
-    /// Optional page size cap (defaults to `50`).
+    /// Maximum messages to return (`1..=100`, default `50`).
     pub limit: Option<u32>,
 }
 
-/// Query input for keyword search across Homie's persisted channel timeline (`event.search`).
+/// Full-text search request over `Timeline::Channel(source_id)` (`event.search`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSearchInput {
-    /// Keyword substring to search for.
+    /// Non-empty search query string.
     pub query: String,
-    /// Optional maximum number of matched messages to return (defaults to `25`).
+    /// Maximum matches to return (`1..=50`, default `25`).
     pub limit: Option<u32>,
 }
 
-/// Result returned by `homie_chat_search`.
+/// Search matches returned by `homie_chat_search`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSearchResult {
-    /// Matched messages in descending/server order.
+    /// Matching channel messages ordered newest-first.
     pub matches: Vec<ChatMessage>,
-    /// Whether additional matches exist before `next_before_id`.
+    /// Whether additional search results exist before [`Self::next_before_id`].
     pub has_more: bool,
-    /// Cursor for continuing search pagination.
+    /// Cursor event ID for fetching older matches.
     #[ts(type = "number | null")]
     pub next_before_id: Option<u64>,
 }

@@ -77,13 +77,17 @@ impl Capability for FailingCapability {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_tool() -> TestResult {
-    let h = Arc::new(TestHarness::new());
+    // Exercises single-lane `PriorityInbox` step-boundary folding (`max_concurrent_trajectories = 1`).
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = Arc::new(TestHarness::with_config(cfg));
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "diag".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -95,6 +99,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             started: Arc::clone(&started),
             release: Arc::clone(&release),
@@ -145,6 +150,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
         CapabilityGroupMeta {
             name: "slow".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -156,6 +162,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
             started: Arc::clone(&tool_started),
             release: tool_release,
@@ -233,6 +240,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
         CapabilityGroupMeta {
             name: "fs".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -244,6 +252,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
         })],
     )?;
@@ -362,6 +371,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         CapabilityGroupMeta {
             name: "hb".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Long heartbeating jobs".to_owned()),
             instructions: None,
         },
@@ -373,6 +383,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
                 exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
+                effect: proto::capability::CapabilityEffect::default(),
             },
         })],
     )?;
@@ -689,6 +700,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
         CapabilityGroupMeta {
             name: "poll".to_owned(),
             exposure: AgentExposure::Foreground,
+            interface: None,
             claim: None,
             instructions: None,
         },
@@ -701,6 +713,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 outputs: std::sync::Mutex::new(streaming_outputs),
             }),
@@ -712,6 +725,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
                     exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
                 },
                 outputs: std::sync::Mutex::new(hung_outputs),
             }),

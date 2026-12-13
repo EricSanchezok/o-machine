@@ -5,13 +5,14 @@
 use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotsSnapshot, ChatSnapshot,
-    DirectConnectInput, ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState,
-    MachineSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart, OracleAvailableModel,
-    OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
-    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
-    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetDockSide,
-    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotExecutionTrace,
+    BotToolCall, BotToolStatus, BotWorkspaceBinding, BotsSnapshot, ChatActivity, ChatDeliveryState,
+    ChatPresenceKind, ChatSnapshot, DirectConnectInput, ExtensionConfigPatchInput,
+    ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot, OAuthLoopbackCallback,
+    OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
+    OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
+    OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
+    PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
     PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
 };
 
@@ -139,6 +140,19 @@ fn default_snapshots_round_trip_json() -> TestResult {
         serde_json::from_str(&serde_json::to_string(&ChatSnapshot::default())?)?;
     assert_eq!(chat, ChatSnapshot::default());
 
+    let activity = ChatActivity {
+        active_count: 2,
+        kind: ChatPresenceKind::Working,
+        last_error: None,
+    };
+    let decoded_activity: ChatActivity = serde_json::from_str(&serde_json::to_string(&activity)?)?;
+    assert_eq!(decoded_activity, activity);
+
+    let delivery = ChatDeliveryState::Processing { turn_id: 14 };
+    let decoded_delivery: ChatDeliveryState =
+        serde_json::from_str(&serde_json::to_string(&delivery)?)?;
+    assert_eq!(decoded_delivery, delivery);
+
     let bots: BotsSnapshot =
         serde_json::from_str(&serde_json::to_string(&BotsSnapshot::default())?)?;
     assert_eq!(bots, BotsSnapshot::default());
@@ -198,6 +212,39 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let oracle: OracleSnapshot =
         serde_json::from_str(&serde_json::to_string(&OracleSnapshot::default())?)?;
     assert_eq!(oracle, OracleSnapshot::default());
+    Ok(())
+}
+
+#[test]
+fn bot_trace_and_oracle_routing_contracts_round_trip_json() -> TestResult {
+    let bot_trace = BotExecutionTrace {
+        turn_id: Some(7),
+        thinking_text: "checking repo".to_owned(),
+        steps: vec![BotToolCall {
+            call_id: "c1".to_owned(),
+            name: "workspace_exec".to_owned(),
+            args_summary: "git status".to_owned(),
+            args_json: r#"{"command":"git status"}"#.to_owned(),
+            status: BotToolStatus::Staged,
+            output_summary: Some("clean".to_owned()),
+            output_text: Some("clean".to_owned()),
+            duration_ms: Some(12),
+        }],
+        active_capability: None,
+        last_error: None,
+    };
+    let decoded_trace: BotExecutionTrace =
+        serde_json::from_str(&serde_json::to_string(&bot_trace)?)?;
+    assert_eq!(decoded_trace, bot_trace);
+
+    let binding = BotWorkspaceBinding {
+        root_dir: "/workspace/project".to_owned(),
+        sub_dirs: vec!["crates/kernel".to_owned()],
+        workspace_extension_id: Some("ws-homie-mac".to_owned()),
+    };
+    let decoded_binding: BotWorkspaceBinding =
+        serde_json::from_str(&serde_json::to_string(&binding)?)?;
+    assert_eq!(decoded_binding, binding);
 
     let defaults_patch = OracleDefaultsPatchInput {
         default_model: Some("deepseek/deepseek-chat".to_owned()),
@@ -205,6 +252,9 @@ fn default_snapshots_round_trip_json() -> TestResult {
         bot_model: OracleModelOverridePatch::Clear,
         bot_reasoning_effort: OracleEffortOverridePatch::Clear,
         utility_model: OracleModelOverridePatch::Set("deepseek/deepseek-flash".to_owned()),
+        utility_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Off),
+        arbiter_model: OracleModelOverridePatch::Set("deepseek/deepseek-lite".to_owned()),
+        arbiter_reasoning_effort: OracleEffortOverridePatch::Set(OracleReasoningEffort::Low),
     };
     let decoded_patch: OracleDefaultsPatchInput =
         serde_json::from_str(&serde_json::to_string(&defaults_patch)?)?;
@@ -217,6 +267,9 @@ fn default_snapshots_round_trip_json() -> TestResult {
             bot_model: Some("openai/gpt-5".to_owned()),
             bot_reasoning_effort: Some(OracleReasoningEffort::Low),
             utility_model: None,
+            utility_reasoning_effort: Some(OracleReasoningEffort::Off),
+            arbiter_model: Some("openai/gpt-5-mini".to_owned()),
+            arbiter_reasoning_effort: Some(OracleReasoningEffort::Low),
         },
         providers: Vec::new(),
         routes: Vec::new(),

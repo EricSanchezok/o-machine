@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ChatMessage, ChatPart } from '@/bridge/generated';
@@ -8,7 +8,7 @@ import { ChatIcon, CloseIcon, SearchIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
 import { IconButton, Input } from '@/design/primitives';
 import { ChatComposer } from '@/features/chat/ChatComposer';
-import { MessageStream } from '@/features/chat/MessageStream';
+import { type ChatReplyTarget, MessageStream } from '@/features/chat/MessageStream';
 import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
 
 function messagePreviewText(msg: ChatMessage): string {
@@ -32,17 +32,18 @@ export function ChatView() {
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<ChatMessage[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<ChatReplyTarget | null>(null);
 
-  // Clear inline search state whenever the active O-Machine switches so results never leak across hosts.
+  // Clear search and draft reply target whenever the active O-Machine switches.
   useEffect(() => {
     void activeMachine;
     setSearchOpen(false);
     setQuery('');
     setMatches(null);
+    setReplyTarget(null);
   }, [activeMachine]);
 
-  // Clear pending Pet unread indicator ONLY when Panel is actually focused and viewing Chat
-  // (never dismiss Pet's reply bubble while the user is interacting with Pet on the side!).
+  // Clear pending Pet unread indicator ONLY when Panel is actually focused and viewing Chat.
   useEffect(() => {
     if (panelOpen && unreadCount > 0 && document.hasFocus()) {
       void dismissAvatarBubble();
@@ -75,6 +76,8 @@ export function ChatView() {
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [searchOpen]);
+
+  const handleClearReply = useCallback(() => setReplyTarget(null), []);
 
   async function handleSearch(ev: FormEvent) {
     ev.preventDefault();
@@ -170,8 +173,8 @@ export function ChatView() {
         ) : null}
       </AnimatePresence>
 
-      <MessageStream />
-      <ChatComposer />
+      <MessageStream onReply={setReplyTarget} />
+      <ChatComposer replyTarget={replyTarget} onClearReplyTarget={handleClearReply} />
     </div>
   );
 }

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omachine-experiments"
+version = "0.1.0"
+description = "Reproducible discrete-event simulation and evaluation suite for concurrent persistent AI agent harnesses."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.9.0",
+    "numpy>=2.1.0",
+    "pyyaml>=6.0.2",
+    "scipy>=1.14.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+om-sim = "omachine_experiments.simulation.runner:main"
+om-plot = "omachine_experiments.plotting.simulation_plots:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omachine_experiments"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+# Let `ruff format` wrap code lines while preserving clear descriptive comments in config.py.
+ignore = ["E501"]

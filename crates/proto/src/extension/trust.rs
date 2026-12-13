@@ -24,11 +24,11 @@ use crate::id::{OFFICIAL_PUBLISHER, PackageId, is_valid_publisher_id};
 pub const EXTENSION_TRUST_STORE_SCHEMA_VERSION: u32 = 1;
 
 /// Canonical Ed25519 key identifier matching `.github/workflows/release.yml` official releases.
-pub const OFFICIAL_RELEASE_KEY_ID: &str = "omachine-release-v1";
+pub const OFFICIAL_RELEASE_KEY_ID: &str = "omachine-release-v2";
 
 /// Built-in Base64URL-no-pad 32-byte Ed25519 verifying key for official `omachine/*` GitHub
 /// Releases (`v*` signed `registry.json`, extension bundles, and companion CLIs).
-pub const OFFICIAL_RELEASE_PUBLIC_KEY: &str = "FvWsAaJvZYxxZpbFUtt4GlHlbIcRmzTC-D8JyJ54Fhk";
+pub const OFFICIAL_RELEASE_PUBLIC_KEY: &str = "_as6VtXtAsDlS_VDpoKlOwl0bG7Canfu8dQINm8htFA";
 
 /// Current schema version for detached/embedded `SIGNATURE.json` bundle signatures.
 pub const BUNDLE_SIGNATURE_SCHEMA_VERSION: u32 = 1;

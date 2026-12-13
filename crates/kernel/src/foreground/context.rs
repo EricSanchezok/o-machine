@@ -5,9 +5,9 @@
 //! Foreground 4-zone physical `Context` projection (`Zone 0` static protocol & `claim`s,
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
-use proto::Actor;
 use proto::control::{TimelineCompactReceipt, TimelineContextSnapshot, TimelineSurfaceSnapshot};
 use proto::event::{Event, EventKind, Part, Source};
+use proto::{Actor, ModelSlot};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -27,16 +27,47 @@ use crate::skill::SkillRegistry;
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
 
+/// Immutable point-in-time snapshot of committed `Timeline::Foreground` state pinned by a
+/// trajectory (`v_u`, `head_event_id`, and `Zone 1` compaction summary).
+///
+/// Capturing `compaction` strictly before `events.foreground_head()` guarantees
+/// `compacted_through_id <= head_event_id` without acquiring a lock because compaction only folds
+/// already-committed events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForegroundHistorySnapshot {
+    /// Committed `foreground_commits.version` pinned by this snapshot (`0` when empty).
+    pub version: u64,
+    /// Highest committed `Event::id` on `Timeline::Foreground` visible to this snapshot (`0` when empty).
+    pub head_event_id: u64,
+    /// `Zone 1` archived compaction state active when the snapshot was captured.
+    pub compaction: Option<ForegroundCompaction>,
+}
+
+/// Captures a lock-free consistent [`ForegroundHistorySnapshot`] by reading `Zone 1` compaction
+/// strictly before reading [`EventStore::foreground_head`].
+pub(crate) async fn capture_foreground_snapshot(
+    events: &dyn EventStore,
+    compactor: &ForegroundCompactor,
+) -> Result<ForegroundHistorySnapshot> {
+    let compaction = compactor.load().await?;
+    let head = events.foreground_head().await?;
+    Ok(ForegroundHistorySnapshot {
+        version: head.version,
+        head_event_id: head.last_event_id,
+        compaction,
+    })
+}
+
 /// Input bundle for [`build_foreground_context`].
 pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) model: &'a ModelSpec,
     pub(crate) surface: &'a TurnSurface,
-    pub(crate) compaction: Option<&'a ForegroundCompaction>,
+    pub(crate) snapshot: &'a ForegroundHistorySnapshot,
     pub(crate) media_pruned_through_id: u64,
     pub(crate) media_cache_ttl_ms: i64,
     pub(crate) media_keep_recent_turns: usize,
-    pub(crate) turn_start_id: u64,
-    pub(crate) initial_events: &'a [Event],
+    pub(crate) trigger_parts: Vec<Part>,
+    pub(crate) pending_items: &'a [EventKind],
     pub(crate) hooks: &'a HookRegistry,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) active_sources: &'a [Source],
@@ -53,9 +84,9 @@ pub(crate) struct ForegroundContextBuild<'a> {
 pub(crate) struct ForegroundItemsProjection<'a> {
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
     pub(crate) model_id: &'a str,
-    pub(crate) turn_start_id: u64,
-    pub(crate) trigger_events: &'a [Event],
-    pub(crate) uncompacted_events: &'a [Event],
+    pub(crate) committed_events: &'a [Event],
+    pub(crate) trigger_parts: Vec<Part>,
+    pub(crate) pending_items: &'a [EventKind],
     pub(crate) media_pruned_through_id: u64,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) active_sources: &'a [Source],
@@ -74,12 +105,20 @@ pub(crate) async fn build_foreground_context(
 ) -> Result<(Context, u64)> {
     let system = compose_foreground_system(params.surface);
 
-    let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
-    let uncompacted =
-        load_uncompacted_events(params.events, Timeline::Foreground, since_id).await?;
-    let split = uncompacted.partition_point(|ev| ev.id < params.turn_start_id);
+    let since_id = params
+        .snapshot
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.compacted_through_id);
+    let committed = load_uncompacted_events(
+        params.events,
+        Timeline::Foreground,
+        since_id,
+        Some(params.snapshot.head_event_id),
+    )
+    .await?;
     let next_watermark = advance_cold_media_watermark(
-        &uncompacted[..split],
+        &committed,
         params.media_pruned_through_id,
         params.now_ms,
         params.media_cache_ttl_ms,
@@ -88,11 +127,11 @@ pub(crate) async fn build_foreground_context(
     );
 
     let items = project_foreground_items(ForegroundItemsProjection {
-        compaction: params.compaction,
+        compaction: params.snapshot.compaction.as_ref(),
         model_id: &params.model.id,
-        turn_start_id: params.turn_start_id,
-        trigger_events: params.initial_events,
-        uncompacted_events: &uncompacted,
+        committed_events: &committed,
+        trigger_parts: params.trigger_parts,
+        pending_items: params.pending_items,
         media_pruned_through_id: next_watermark,
         max_dynamic_bytes: params.max_dynamic_bytes,
         active_sources: params.active_sources,
@@ -108,9 +147,10 @@ pub(crate) async fn build_foreground_context(
     Ok((Context { system, items }, next_watermark))
 }
 
-/// Single-track projector assembling Foreground `ctx.items` (`Zone 1` → pre-turn history → live
-/// `BeforeInfer` `Zone 3A` → `<runtime_snapshot>` → current-turn events → structural alignment)
-/// for both Turn start and Stage-1 `emergency_compact` rebuilds.
+/// Single-track projector assembling Foreground `ctx.items` (`Zone 1` archived summary →
+/// `Zone 2` committed snapshot events → `Zone 3A` live `BeforeInfer` + `<runtime_snapshot>` →
+/// `Zone 3B` in-memory trajectory items → structural alignment) for both Turn start and Stage-1
+/// `emergency_compact` rebuilds.
 pub(crate) async fn project_foreground_items(
     params: ForegroundItemsProjection<'_>,
 ) -> Vec<EventKind> {
@@ -123,12 +163,7 @@ pub(crate) async fn project_foreground_items(
         items.push(summary_item);
     }
 
-    let split = params
-        .uncompacted_events
-        .partition_point(|ev| ev.id < params.turn_start_id);
-    let (before_turn, from_turn) = params.uncompacted_events.split_at(split);
-
-    for ev in before_turn {
+    for ev in params.committed_events {
         items.push(project_foreground_event(
             ev.clone(),
             params.media_pruned_through_id,
@@ -142,7 +177,7 @@ pub(crate) async fn project_foreground_items(
             policy: None,
             bot_labels: empty_bot_labels(),
             model_id: params.model_id,
-            initial_events: params.trigger_events,
+            trigger_parts: params.trigger_parts,
             max_dynamic_bytes: params.max_dynamic_bytes,
             now_ms: params.now_ms,
             cancel: params.cancel,
@@ -199,12 +234,7 @@ pub(crate) async fn project_foreground_items(
         ))],
     });
 
-    for ev in from_turn {
-        items.push(project_foreground_event(
-            ev.clone(),
-            params.media_pruned_through_id,
-        ));
-    }
+    items.extend(params.pending_items.iter().cloned());
 
     align_context_items(&mut items);
     items
@@ -243,7 +273,8 @@ pub(crate) async fn inspect_foreground_context(
     include_summary: bool,
 ) -> Result<TimelineContextSnapshot> {
     let cfg = deps.live_config.snapshot();
-    let model = cfg.default_model.clone();
+    let (default_model, default_effort) = cfg.resolve_slot(ModelSlot::Default);
+    let model = default_model.to_owned();
     let max_context_tokens = deps
         .oracle
         .model(&model)
@@ -257,15 +288,20 @@ pub(crate) async fn inspect_foreground_context(
         .as_ref()
         .filter(|c| c.compacted_through_id > 0)
         .map(|c| c.summary.as_str());
-    let uncompacted =
-        load_uncompacted_events(deps.events, Timeline::Foreground, compacted_through_id).await?;
+    let uncompacted = load_uncompacted_events(
+        deps.events,
+        Timeline::Foreground,
+        compacted_through_id,
+        None,
+    )
+    .await?;
     let estimated_tokens = estimate_context_tokens(&system, summary_ref, &uncompacted);
     let usage_pct = compute_usage_pct(estimated_tokens, max_context_tokens);
     let summary_bytes = summary_ref.map_or(0, str::len);
     Ok(TimelineContextSnapshot {
         timeline: "foreground".to_owned(),
         model,
-        reasoning_effort: cfg.default_reasoning_effort,
+        reasoning_effort: default_effort,
         estimated_tokens,
         max_context_tokens,
         usage_pct,
@@ -299,11 +335,12 @@ pub(crate) fn inspect_foreground_surface(
         .map(|(alias, _)| alias.clone())
         .collect();
     let hooks = deps.hooks.list_for_actor(None);
+    let (default_model, default_effort) = cfg.resolve_slot(ModelSlot::Default);
     TimelineSurfaceSnapshot {
         timeline: "foreground".to_owned(),
         actor: Actor::Foreground,
-        model: cfg.default_model.clone(),
-        reasoning_effort: cfg.default_reasoning_effort,
+        model: default_model.to_owned(),
+        reasoning_effort: default_effort,
         capabilities,
         group_instructions_count: surface.group_instructions.len(),
         bot_claims: surface.bot_claims.to_vec(),
@@ -332,7 +369,9 @@ pub(crate) async fn compact_foreground_locked(
         guard = tape_lock.lock() => guard,
     };
     let cfg = deps.live_config.snapshot();
-    let model = cfg.default_model.clone();
+    // History compaction intentionally discards reasoning effort per ADR 0021.
+    let (default_model, _) = cfg.resolve_slot(ModelSlot::Default);
+    let model = default_model.to_owned();
     let model_spec = deps
         .oracle
         .model(&model)
@@ -347,7 +386,7 @@ pub(crate) async fn compact_foreground_locked(
         .filter(|c| c.compacted_through_id > 0)
         .map(|c| c.summary.as_str());
     let before_events =
-        load_uncompacted_events(deps.events, Timeline::Foreground, prev_cursor).await?;
+        load_uncompacted_events(deps.events, Timeline::Foreground, prev_cursor, None).await?;
     let before_tokens = estimate_context_tokens(&system, prev_summary, &before_events);
 
     let min_recent_groups = keep_recent

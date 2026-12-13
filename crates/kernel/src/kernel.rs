@@ -8,9 +8,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::ReasoningEffort;
 use proto::event::Event;
-use proto::runtime::ExtensionInferenceGuardrails;
+use proto::runtime::{ExtensionInferenceGuardrails, ForegroundConcurrencyConfig};
+use proto::{ModelSlot, ReasoningEffort};
 use serde_json::json;
 
 use crate::bot::{BotConfig, BotPool, BotPoolInit};
@@ -18,10 +18,10 @@ use crate::builtins::build_kernel_builtins;
 use crate::cancel::CancelToken;
 use crate::capability::CapabilityRegistry;
 use crate::clock::{Clock, SystemClock};
-use crate::error::{KernelError, Result};
+use crate::error::Result;
 use crate::foreground::{
-    ForegroundCompactor, ForegroundCompactorInit, ForegroundDataPlane, ForegroundDriver,
-    ForegroundDriverInit,
+    CommutativityArbiter, ForegroundCompactor, ForegroundCompactorInit, ForegroundDataPlane,
+    TrajectoryCoordinator, TrajectoryCoordinatorInit,
 };
 use crate::gateway::{Gateway, GatewayInit};
 use crate::hook::HookRegistry;
@@ -50,10 +50,19 @@ pub struct KernelConfig {
     /// Optional default reasoning effort for specialist Bot inference (`None` = provider default;
     /// never applied to Bot compaction or `status_note` distillation).
     pub bot_reasoning_effort: Option<ReasoningEffort>,
-    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight non-reasoning chores
-    /// (Bot `status_note` distillation and extension chores such as title/tag generation; `None`
+    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight chores
+    /// (Bot `status_note` distillation and `ModelSlot::Utility` extension calls; `None`
     /// falls back to `default_model`).
     pub utility_model: Option<String>,
+    /// Optional independent reasoning effort for `ModelSlot::Utility` (`None` = provider default;
+    /// never inherited from `default_reasoning_effort`).
+    pub utility_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional dedicated lightweight model route/ID for Tier-2 semantic commutativity arbitration
+    /// (`None` falls back to `utility_model`, then `default_model`).
+    pub arbiter_model: Option<String>,
+    /// Optional independent reasoning effort for `ModelSlot::Arbiter` (`None` = provider default;
+    /// never inherited from `utility_reasoning_effort` or `default_reasoning_effort`).
+    pub arbiter_reasoning_effort: Option<ReasoningEffort>,
     /// Host-configured static `Zone 0C` / `Zone B0D` system-prompt slots (ordered by `slot_id`;
     /// hot-updatable live via [`Kernel::upsert_static_slot`] or Control Plane `"slot.*"`).
     pub static_slots: Vec<StaticSlot>,
@@ -74,6 +83,8 @@ pub struct KernelConfig {
     pub foreground_compaction_watermark_pct: u8,
     /// Minimum complete `User` turn groups retained uncompressed on `Timeline::Foreground` (`6` default).
     pub foreground_min_recent_groups: usize,
+    /// Concurrent speculative Foreground trajectory limits and asymmetric Tier-2 conflict thresholds.
+    pub foreground_concurrency: ForegroundConcurrencyConfig,
     /// Bounded depth of Foreground's `PriorityInbox` (`1024` default; startup-fixed).
     pub foreground_inbox_capacity: usize,
     /// Bounded per-session transient `StreamFrame` buffer capacity in `Gateway` (`128` default; startup-fixed).
@@ -116,6 +127,9 @@ impl Default for KernelConfig {
             bot_model: None,
             bot_reasoning_effort: None,
             utility_model: None,
+            utility_reasoning_effort: None,
+            arbiter_model: None,
+            arbiter_reasoning_effort: None,
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
@@ -125,6 +139,7 @@ impl Default for KernelConfig {
             max_inline_result_bytes: 32 * 1024,
             foreground_compaction_watermark_pct: 75,
             foreground_min_recent_groups: 6,
+            foreground_concurrency: ForegroundConcurrencyConfig::default(),
             foreground_inbox_capacity: 1024,
             session_stream_capacity: 128,
             max_sync_batch: 256,
@@ -145,16 +160,25 @@ impl Default for KernelConfig {
 }
 
 impl KernelConfig {
-    /// Returns the resolved specialist `Bot` model route/ID (falling back to `default_model`).
+    /// Resolves `(effective_model, slot_reasoning_effort)` for `slot` via the single
+    /// [`ModelSlot::fallback_slot`] DAG (`arbiter -> utility -> default`, `bot -> default`,
+    /// `utility -> default`) with strictly independent per-slot reasoning effort.
     #[inline]
-    pub fn resolved_bot_model(&self) -> &str {
-        self.bot_model.as_deref().unwrap_or(&self.default_model)
-    }
-
-    /// Returns the resolved auxiliary utility model route/ID (falling back to `default_model`).
-    #[inline]
-    pub fn resolved_utility_model(&self) -> &str {
-        self.utility_model.as_deref().unwrap_or(&self.default_model)
+    #[must_use]
+    pub fn resolve_slot(&self, slot: ModelSlot) -> (&str, Option<ReasoningEffort>) {
+        let model = slot.resolve_model(&self.default_model, |s| match s {
+            ModelSlot::Default => None,
+            ModelSlot::Bot => self.bot_model.as_deref(),
+            ModelSlot::Utility => self.utility_model.as_deref(),
+            ModelSlot::Arbiter => self.arbiter_model.as_deref(),
+        });
+        let effort = match slot {
+            ModelSlot::Default => self.default_reasoning_effort,
+            ModelSlot::Bot => self.bot_reasoning_effort,
+            ModelSlot::Utility => self.utility_reasoning_effort,
+            ModelSlot::Arbiter => self.arbiter_reasoning_effort,
+        };
+        (model, effort)
     }
 
     fn into_live_snapshot(self) -> LiveConfigSnapshot {
@@ -164,6 +188,9 @@ impl KernelConfig {
             bot_model: self.bot_model,
             bot_reasoning_effort: self.bot_reasoning_effort,
             utility_model: self.utility_model,
+            utility_reasoning_effort: self.utility_reasoning_effort,
+            arbiter_model: self.arbiter_model,
+            arbiter_reasoning_effort: self.arbiter_reasoning_effort,
             static_slots: Arc::from(self.static_slots),
             max_static_slot_bytes: self.max_static_slot_bytes,
             max_dynamic_hook_bytes: self.max_dynamic_hook_bytes,
@@ -173,6 +200,7 @@ impl KernelConfig {
             max_inline_result_bytes: self.max_inline_result_bytes,
             foreground_compaction_watermark_pct: self.foreground_compaction_watermark_pct,
             foreground_min_recent_groups: self.foreground_min_recent_groups,
+            foreground_concurrency: self.foreground_concurrency,
             ephemeral_blob_ttl: self.ephemeral_blob_ttl,
             media_cache_ttl: self.media_cache_ttl,
             media_keep_recent_turns: self.media_keep_recent_turns,
@@ -210,7 +238,7 @@ pub struct KernelDeps {
 }
 
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `PriorityInbox`, `BotPool`,
-/// `ForegroundDriver`, `CapabilityRegistry`, `HookRegistry`, `SignalBus`, and `SkillRegistry`.
+/// `TrajectoryCoordinator`, `CapabilityRegistry`, `HookRegistry`, `SignalBus`, and `SkillRegistry`.
 pub struct Kernel {
     clock: Arc<dyn Clock>,
     blobs: Arc<dyn BlobStore>,
@@ -223,7 +251,7 @@ pub struct Kernel {
     foreground_inbox: Arc<PriorityInbox>,
     bots: Arc<BotPool>,
     gateway: Arc<Gateway>,
-    foreground: ForegroundDriver,
+    foreground: TrajectoryCoordinator,
     infer: InferCaller,
     live_config: Arc<LiveConfig>,
     metrics_sample_interval: Duration,
@@ -240,6 +268,7 @@ impl std::fmt::Debug for Kernel {
             .field("default_model", &cfg.default_model)
             .field("bot_model", &cfg.bot_model)
             .field("utility_model", &cfg.utility_model)
+            .field("arbiter_model", &cfg.arbiter_model)
             .field("active_bots", &self.bots.active_count())
             .finish_non_exhaustive()
     }
@@ -297,11 +326,12 @@ impl Kernel {
                 &core.skills,
                 &core.foreground_inbox,
                 &deps.events,
+                &core.capabilities,
                 &gateway,
                 live_config.max_inline_atomic(),
             ));
 
-        let foreground = assemble_foreground_driver(ForegroundAssembly {
+        let foreground = assemble_trajectory_coordinator(ForegroundAssembly {
             live_config: &live_config,
             core: &core,
             compactor: foreground_compactor,
@@ -387,37 +417,14 @@ impl Kernel {
         &self.metrics
     }
 
-    /// Returns the currently active primary Foreground model route/ID.
+    /// Resolves `(effective_model, slot_reasoning_effort)` for `slot` from the active hot-reloadable
+    /// runtime configuration via [`ModelSlot::fallback_slot`].
     #[inline]
-    pub fn default_model(&self) -> String {
-        self.live_config.snapshot().default_model.clone()
-    }
-
-    /// Returns the currently active primary Foreground reasoning effort default.
-    #[inline]
-    pub fn default_reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.live_config.snapshot().default_reasoning_effort
-    }
-
-    /// Returns the currently active specialist `Bot` model route/ID (falling back to `default_model`).
-    #[inline]
-    pub fn bot_model(&self) -> String {
-        self.live_config.snapshot().resolved_bot_model().to_owned()
-    }
-
-    /// Returns the currently active specialist `Bot` reasoning effort default.
-    #[inline]
-    pub fn bot_reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.live_config.snapshot().bot_reasoning_effort
-    }
-
-    /// Returns the currently active auxiliary utility model route/ID (falling back to `default_model`).
-    #[inline]
-    pub fn utility_model(&self) -> String {
-        self.live_config
-            .snapshot()
-            .resolved_utility_model()
-            .to_owned()
+    #[must_use]
+    pub fn resolve_slot(&self, slot: ModelSlot) -> (String, Option<ReasoningEffort>) {
+        let cfg = self.live_config.snapshot();
+        let (model, effort) = cfg.resolve_slot(slot);
+        (model.to_owned(), effort)
     }
 
     /// Returns an `O(1)` snapshot of the sorted static `Zone 0C` / `Zone B0D` prompt slots.
@@ -522,36 +529,17 @@ impl Kernel {
         Ok(recovered)
     }
 
-    /// Waits for the next batch in Foreground's `PriorityInbox` and runs one Foreground turn.
+    /// Waits for the next Foreground arrival(s) and runs the concurrent coordinator until settled.
     pub async fn step(&self) -> Result<Option<Event>> {
         self.foreground.step().await
     }
 
-    /// Runs the Foreground loop, periodic metrics sampler, and optional blob sweeper until [`Kernel::shutdown`].
+    /// Runs the concurrent Foreground coordinator, periodic metrics sampler, and optional blob
+    /// sweeper until [`Kernel::shutdown`].
     pub async fn run(&self) -> Result<()> {
         let _shutdown_guard = self.shutdown.drop_guard();
-        let foreground_loop = async {
-            loop {
-                match self.step().await {
-                    Ok(_) => {}
-                    Err(KernelError::ShuttingDown) => return Ok(()),
-                    Err(err) => {
-                        self.telemetry.record(TelemetryEntry::Trace {
-                            kind: "foreground.step_error".to_owned(),
-                            payload: json!({
-                                "code": err.code(),
-                                "retryable": err.is_retryable(),
-                                "message": err.to_string(),
-                            }),
-                            created_at: self.clock.now_ms(),
-                        });
-                    }
-                }
-            }
-        };
-
         let (res, (), (), (), ()) = tokio::join!(
-            foreground_loop,
+            self.foreground.run(),
             self.run_metrics_sampler(),
             self.run_blob_sweeper(),
             self.run_telemetry_pruner(),
@@ -827,8 +815,16 @@ struct ForegroundAssembly<'a> {
     shutdown: &'a CancelToken,
 }
 
-fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDriver {
-    ForegroundDriver::new(ForegroundDriverInit {
+fn assemble_trajectory_coordinator(params: ForegroundAssembly<'_>) -> TrajectoryCoordinator {
+    let arbiter = CommutativityArbiter::new(
+        Arc::clone(&params.oracle),
+        Arc::clone(&params.blobs),
+        Arc::clone(params.telemetry),
+        Arc::clone(params.clock),
+        Arc::clone(&params.core.metrics),
+        Arc::clone(&params.core.signals),
+    );
+    TrajectoryCoordinator::new(TrajectoryCoordinatorInit {
         live_config: Arc::clone(params.live_config),
         hooks: Arc::clone(&params.core.hooks),
         signals: Arc::clone(&params.core.signals),
@@ -844,6 +840,7 @@ fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDrive
         blobs: params.blobs,
         oracle: params.oracle,
         infer: params.core.infer.clone(),
+        arbiter,
         telemetry: Arc::clone(params.telemetry),
         metrics: Arc::clone(&params.core.metrics),
         clock: Arc::clone(params.clock),

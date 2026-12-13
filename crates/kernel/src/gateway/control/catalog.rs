@@ -350,17 +350,24 @@ fn timeline_service() -> ControlServiceSummary {
                         "source_id": { "type": "string" },
                         "source_kind": { "type": "string" },
                         "meta": { "type": "object" },
+                        "reply_to": { "type": "integer", "minimum": 1 },
                         "idempotency_key": { "type": "string" }
                     },
                     "required": ["parts"],
                     "additionalProperties": false
                 })),
-            ControlActionSpec::new("cancel", "Purge queued source inputs and abort active turn")
-                .with_input_schema(json!({
-                    "type": "object",
-                    "properties": { "source_id": { "type": "string" } },
-                    "additionalProperties": false
-                })),
+            ControlActionSpec::new(
+                "cancel",
+                "Purge queued source inputs and abort active turn(s), optionally targeting one turn_id",
+            )
+            .with_input_schema(json!({
+                "type": "object",
+                "properties": {
+                    "source_id": { "type": "string" },
+                    "turn_id": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            })),
             ControlActionSpec::new(
                 "context",
                 "Inspect read-only context token occupancy and compaction state",
@@ -468,6 +475,7 @@ fn event_service() -> ControlServiceSummary {
                     "source_kind": { "type": "string" },
                     "meta": { "type": "object" },
                     "interrupted": { "type": "boolean" },
+                    "reply_to": { "type": "integer", "minimum": 1 },
                     "idempotency_key": { "type": "string" }
                 },
                 "required": ["timeline", "role", "parts"],
@@ -486,14 +494,44 @@ fn inference_service() -> ControlServiceSummary {
                 .with_input_schema(json!({
                     "type": "object",
                     "properties": {
-                        "model": { "type": "string" },
-                        "system": {},
-                        "prompt": { "type": "string" },
-                        "parts": { "type": "array" },
-                        "temperature": { "type": "number" },
-                        "max_tokens": { "type": "integer", "minimum": 1 },
-                        "reasoning_effort": { "type": "string" },
-                        "extra": { "type": "object" }
+                        "slot": {
+                            "type": "string",
+                            "enum": ["default", "bot", "utility", "arbiter"],
+                            "description": "Logical kernel compute slot inheriting its configured model and reasoning effort (mutually exclusive with 'model' and 'reasoning_effort')"
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Explicit Oracle model ID or route alias (mutually exclusive with 'slot')"
+                        },
+                        "system": {
+                            "description": "Optional system instructions as a string or Part array"
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": "Single-text user prompt shorthand (alternative to 'parts')"
+                        },
+                        "parts": {
+                            "type": "array",
+                            "description": "Structured multimodal user prompt Part array (alternative to 'prompt')"
+                        },
+                        "temperature": {
+                            "type": "number",
+                            "description": "Optional sampling temperature"
+                        },
+                        "max_tokens": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Optional completion token cap"
+                        },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "enum": ["off", "low", "medium", "high", "max"],
+                            "description": "Optional reasoning effort level when targeting an explicit 'model' (forbidden when using 'slot')"
+                        },
+                        "extra": {
+                            "type": "object",
+                            "description": "Optional provider-specific extra request parameters"
+                        }
                     },
                     "additionalProperties": false
                 })),

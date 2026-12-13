@@ -46,6 +46,7 @@ fn assert_stream_frames_preserved(frames: &[DataServerFrame]) {
                 name,
                 parts,
                 is_error: false,
+                staged: false,
             },
             ..
         } if call_id == "qb1" && name == "query_bots" && !parts.is_empty()
@@ -111,7 +112,7 @@ async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hol
                 "send",
                 json!({
                     "target": "web:tab1",
-                    "parts": [{ "type": "text", "text": "Hi from Emily!" }]
+                    "text": "Hi from Emily!"
                 }),
             ),
             input_tokens: 100,
@@ -243,6 +244,7 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
             proto::event::Priority::High,
             Source::new(SourceId::new("cli:recover")?, "cli"),
             vec![Part::text("survive restart")],
+            None,
             Some("rec-1".to_owned()),
         )
         .await?;
@@ -397,6 +399,31 @@ impl EventStore for SaturateOnceEventStore {
     ) -> kernel::Result<Vec<kernel::store::PersistedChannelSummary>> {
         self.inner.list_channels(limit).await
     }
+
+    async fn foreground_head(&self) -> kernel::Result<kernel::store::ForegroundHead> {
+        self.inner.foreground_head().await
+    }
+
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> kernel::Result<Vec<kernel::store::ForegroundCommit>> {
+        self.inner
+            .list_foreground_commits_since(since_version)
+            .await
+    }
+
+    async fn commit_foreground(
+        &self,
+        expected_version: u64,
+        turn_id: Option<u64>,
+        events: Vec<NewEvent>,
+        footprint: kernel::store::ForegroundCommitFootprint,
+    ) -> kernel::Result<kernel::store::ForegroundCommitOutcome> {
+        self.inner
+            .commit_foreground(expected_version, turn_id, events, footprint)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -444,6 +471,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             Priority::High,
             src.clone(),
             vec![Part::text("retryable hello")],
+            None,
             Some("idem-sat-1".to_owned()),
         )
         .await
@@ -464,6 +492,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             Priority::High,
             src.clone(),
             vec![Part::text("retryable hello")],
+            None,
             Some("idem-sat-1".to_owned()),
         )
         .await?;
@@ -484,6 +513,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             Priority::High,
             src,
             vec![Part::text("retryable hello")],
+            None,
             Some("idem-sat-1".to_owned()),
         )
         .await?;
@@ -654,6 +684,35 @@ impl EventStore for FailForegroundAppendStore {
     ) -> kernel::Result<Vec<kernel::store::PersistedChannelSummary>> {
         self.inner.list_channels(limit).await
     }
+
+    async fn foreground_head(&self) -> kernel::Result<kernel::store::ForegroundHead> {
+        Err(KernelError::store(
+            StoreErrorKind::Unavailable,
+            "foreground tape offline",
+        ))
+    }
+
+    async fn list_foreground_commits_since(
+        &self,
+        since_version: u64,
+    ) -> kernel::Result<Vec<kernel::store::ForegroundCommit>> {
+        self.inner
+            .list_foreground_commits_since(since_version)
+            .await
+    }
+
+    async fn commit_foreground(
+        &self,
+        _expected_version: u64,
+        _turn_id: Option<u64>,
+        _events: Vec<NewEvent>,
+        _footprint: kernel::store::ForegroundCommitFootprint,
+    ) -> kernel::Result<kernel::store::ForegroundCommitOutcome> {
+        Err(KernelError::store(
+            StoreErrorKind::Unavailable,
+            "foreground tape offline",
+        ))
+    }
 }
 
 #[tokio::test]
@@ -691,6 +750,7 @@ async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -
             Priority::High,
             src,
             vec![Part::text("trigger storage err")],
+            None,
             Some("err-1".to_owned()),
         )
         .await?;
@@ -1639,6 +1699,7 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
     let mut reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"))
         .with_control_services(["demo"]);
     reg.capability_groups = vec![CapabilityGroup {
+        interface: None,
         name: "tools".to_owned(),
         exposure: AgentExposure::Bot,
         claim: Some("Demo tools".to_owned()),
@@ -1650,6 +1711,7 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::default(),
+            effect: proto::capability::CapabilityEffect::default(),
         }],
     }];
     Ok(reg)
@@ -2549,5 +2611,601 @@ async fn assert_scoped_robot_pairing_roundtrip(
 
     let op_denied = h.control(&redeemed.token, "token.list", json!({})).await;
     assert!(!op_denied.ok && op_denied.payload["code"] == "unauthorized");
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn channel_reply_to_end_to_end_and_cross_source_isolation() -> TestResult {
+    use async_trait::async_trait;
+    use kernel::hook::{Hook, HookContext, HookMeta, HookPoint};
+    use proto::hook::{BeforeInputVerdict, HookInput, HookOutput};
+
+    use crate::harness::concat_parts_text;
+
+    struct CaptureReplyHook(Arc<std::sync::Mutex<Vec<Option<u64>>>>);
+
+    #[async_trait]
+    impl Hook for CaptureReplyHook {
+        async fn call(&self, input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+            if let HookInput::BeforeInput(payload) = input {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(payload.reply_to);
+            }
+            Ok(HookOutput::BeforeInput(BeforeInputVerdict::Continue))
+        }
+    }
+
+    // Exercises inline direct-execution `send(reply_to)` error & receipt echo within one turn.
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = TestHarness::with_config(cfg);
+    let seen_hook_replies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.kernel.hooks().register(
+        "test_capture_reply",
+        HookMeta::new("test.capture_reply_to", HookPoint::BeforeInput),
+        Arc::new(CaptureReplyHook(Arc::clone(&seen_hook_replies))),
+    )?;
+
+    let admin_sid = SourceId::new("ctl:reply-admin")?;
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-reply-admin", TokenPolicy::full(admin_sid))?;
+
+    let (alpha_session, mut alpha_rx) = h.connect_channel("cli:alpha", "cli", "tok-alpha")?;
+    let (beta_session, mut beta_rx) = h.connect_channel("cli:beta", "cli", "tok-beta")?;
+
+    // 1. Alpha sends message #1 -> Foreground receives `[source: cli:alpha (cli) #1]`.
+    h.kernel
+        .gateway()
+        .handle_data_frame(
+            &alpha_session,
+            DataClientFrame::Send {
+                idempotency_key: "a-1".to_owned(),
+                parts: vec![Part::text("first alpha message")],
+                priority: Priority::High,
+                reply_to: None,
+                meta: proto::Map::new(),
+            },
+        )
+        .await?;
+    let alpha_ev1_id = drain_channel(&mut alpha_rx)
+        .into_iter()
+        .find_map(|f| match f {
+            DataServerFrame::Ack { event_id, .. } => Some(event_id),
+            _ => None,
+        })
+        .ok_or("missing Ack for a-1")?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("noted #1")));
+    h.kernel.step().await?;
+    let req1 = h.oracle.recorded_requests().pop().ok_or("missing req 1")?;
+    assert!(
+        req1.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if concat_parts_text(parts)
+                    .starts_with(&format!("[source: cli:alpha (cli) #{alpha_ev1_id}]\nfirst alpha message"))
+        )),
+        "expected channel event ID in Foreground header: {:?}",
+        req1.items
+    );
+
+    // 2. Alpha replies to #1 (`reply_to = Some(alpha_ev1_id)`) -> Foreground sees `reply_to=#<id>`
+    //    and `BeforeInputHook` observes the validated `reply_to`.
+    h.kernel
+        .gateway()
+        .handle_data_frame(
+            &alpha_session,
+            DataClientFrame::Send {
+                idempotency_key: "a-2".to_owned(),
+                parts: vec![Part::text("clarifying first message")],
+                priority: Priority::High,
+                reply_to: Some(alpha_ev1_id),
+                meta: proto::Map::new(),
+            },
+        )
+        .await?;
+    let alpha_ev2_id = drain_channel(&mut alpha_rx)
+        .into_iter()
+        .find_map(|f| match f {
+            DataServerFrame::Ack { event_id, .. } => Some(event_id),
+            _ => None,
+        })
+        .ok_or("missing Ack for a-2")?;
+    assert_eq!(
+        *seen_hook_replies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![None, Some(alpha_ev1_id)]
+    );
+
+    // 3. Foreground first attempts CROSS-SOURCE `send(target="cli:beta", reply_to=alpha_ev2_id)` ->
+    //    fails closed with [invalid_argument], ZERO persistence/push on cli:beta; then self-heals
+    //    with same-channel `send(target="cli:alpha", reply_to=alpha_ev2_id)`.
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "send_cross_err",
+            "send",
+            json!({
+                "target": "cli:beta",
+                "reply_to": alpha_ev2_id,
+                "text": "misrouted reply"
+            }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "send_alpha_ok",
+            "send",
+            json!({
+                "target": "cli:alpha",
+                "reply_to": alpha_ev2_id,
+                "text": "answering alpha #2"
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let recorded = h.oracle.recorded_requests();
+    let req2_step1 = &recorded[recorded.len() - 3];
+    let req2_step2 = &recorded[recorded.len() - 2];
+    let req2_step3 = &recorded[recorded.len() - 1];
+    assert!(
+        req2_step1.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if concat_parts_text(parts).contains(&format!(
+                    "[source: cli:alpha (cli) #{alpha_ev2_id} reply_to=#{alpha_ev1_id}]"
+                ))
+        )),
+        "expected inbound reply_to header in Foreground context"
+    );
+    assert!(
+        req2_step2.items.iter().any(|item| matches!(
+            item,
+            EventKind::CapabilityResult { call_id, parts, is_error: true }
+                if call_id == "send_cross_err"
+                    && concat_parts_text(parts).contains("[invalid_argument]")
+                    && concat_parts_text(parts).contains("cli:beta")
+        )),
+        "expected fail-closed [invalid_argument] for cross-source send reply_to"
+    );
+    assert!(
+        req2_step3.items.iter().any(|item| matches!(
+            item,
+            EventKind::CapabilityResult { call_id, parts, is_error: false }
+                if call_id == "send_alpha_ok"
+                    && concat_parts_text(parts).contains(&format!("\"reply_to\":{alpha_ev2_id}"))
+        )),
+        "expected reply_to echoed in send receipt JSON"
+    );
+
+    // Zero events persisted or pushed on cli:beta.
+    assert!(
+        h.events
+            .list_since(Timeline::Channel("cli:beta"), 0, 10)
+            .await?
+            .is_empty(),
+        "rejected cross-source send must never persist onto cli:beta"
+    );
+    assert!(
+        !drain_channel(&mut beta_rx)
+            .into_iter()
+            .any(|f| matches!(f, DataServerFrame::Event { .. })),
+        "rejected cross-source send must never push an Event to cli:beta"
+    );
+
+    // cli:alpha received the explicit reply Event with `reply_to == Some(alpha_ev2_id)`.
+    let alpha_reply_ev = drain_channel(&mut alpha_rx)
+        .into_iter()
+        .find_map(|f| match f {
+            DataServerFrame::Event { event } if matches!(event.kind, EventKind::Assistant(_)) => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .ok_or("missing assistant reply Event on cli:alpha")?;
+    assert_eq!(alpha_reply_ev.reply_to, Some(alpha_ev2_id));
+
+    // 4. Inbound fail-closed checks across DataClientFrame::Send, timeline.submit, and event.append.
+    let cross_ws = h
+        .kernel
+        .gateway()
+        .handle_data_frame(
+            &beta_session,
+            DataClientFrame::Send {
+                idempotency_key: "b-cross".to_owned(),
+                parts: vec![Part::text("cross reply")],
+                priority: Priority::High,
+                reply_to: Some(alpha_ev1_id),
+                meta: proto::Map::new(),
+            },
+        )
+        .await;
+    assert!(matches!(cross_ws, Err(KernelError::InvalidArgument(_))));
+
+    let zero_ws = h
+        .kernel
+        .gateway()
+        .handle_data_frame(
+            &alpha_session,
+            DataClientFrame::Send {
+                idempotency_key: "a-zero".to_owned(),
+                parts: vec![Part::text("zero reply")],
+                priority: Priority::High,
+                reply_to: Some(0),
+                meta: proto::Map::new(),
+            },
+        )
+        .await;
+    assert!(matches!(zero_ws, Err(KernelError::InvalidArgument(_))));
+
+    let cross_submit = h
+        .control(
+            "tok-reply-admin",
+            "timeline.submit",
+            json!({
+                "source_id": "cli:beta",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "cross submit" }]
+            }),
+        )
+        .await;
+    assert!(!cross_submit.ok && cross_submit.payload["code"] == "invalid_argument");
+
+    let cross_append = h
+        .control(
+            "tok-reply-admin",
+            "event.append",
+            json!({
+                "timeline": "channel:cli:beta",
+                "role": "assistant",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "cross append" }]
+            }),
+        )
+        .await;
+    assert!(!cross_append.ok && cross_append.payload["code"] == "invalid_argument");
+
+    let fg_append = h
+        .control(
+            "tok-reply-admin",
+            "event.append",
+            json!({
+                "timeline": "foreground",
+                "role": "user",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "fg reply_to invalid" }]
+            }),
+        )
+        .await;
+    assert!(!fg_append.ok && fg_append.payload["code"] == "invalid_argument");
+
+    let ok_append = h
+        .control(
+            "tok-reply-admin",
+            "event.append",
+            json!({
+                "timeline": "channel:cli:alpha",
+                "role": "assistant",
+                "reply_to": alpha_ev1_id,
+                "parts": [{ "type": "text", "text": "same-channel append reply" }]
+            }),
+        )
+        .await;
+    assert!(
+        ok_append.ok,
+        "same-channel event.append with reply_to failed: {:?}",
+        ok_append.payload
+    );
+    let appended_id = ok_append.payload["event_id"]
+        .as_u64()
+        .ok_or("missing appended event_id")?;
+    let appended = h
+        .events
+        .range(Timeline::Channel("cli:alpha"), appended_id, appended_id, 1)
+        .await?;
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0].reply_to, Some(alpha_ev1_id));
+
+    // 5. Crash recovery preserves `reply_to` in the reconstructed Foreground attribution header.
+    let rec_outcome = h
+        .kernel
+        .gateway()
+        .submit_trigger(
+            Priority::High,
+            Source::new(SourceId::new("cli:alpha")?, "cli"),
+            vec![Part::text("recover reply")],
+            Some(alpha_ev1_id),
+            Some("a-rec-reply".to_owned()),
+        )
+        .await?;
+    let rec_id = rec_outcome.event().id;
+    let _ = h.kernel.foreground_inbox().drain_ready();
+    let _ = h.kernel.recover().await?;
+    let recovered = h.kernel.foreground_inbox().drain_ready();
+    assert_eq!(recovered.len(), 1);
+    assert!(
+        concat_parts_text(&recovered[0].parts).starts_with(&format!(
+            "[source: cli:alpha (cli) #{rec_id} reply_to=#{alpha_ev1_id}]\nrecover reply"
+        )),
+        "crash recovery lost reply_to header: {:?}",
+        recovered[0].parts
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_config_hot_patches_arbiter_model_and_partial_foreground_concurrency() -> TestResult
+{
+    use kernel::runtime::{FieldPatch, ForegroundConcurrencyPatch, RuntimeConfigPatch};
+    use proto::{ModelSlot, ReasoningEffort};
+
+    let mut cfg = TestHarness::default_config();
+    cfg.default_model = "foreground".to_owned();
+    cfg.utility_model = Some("utility".to_owned());
+    cfg.arbiter_model = None;
+    let h = TestHarness::with_config(cfg);
+
+    // Fallback chain: arbiter_model (None) -> utility_model ("utility") -> default_model.
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("utility".to_owned(), None)
+    );
+
+    // Partial patch updates `max_concurrent_trajectories`, `arbiter_model`, and both new efforts.
+    let view = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            arbiter_model: FieldPatch::Set("arbiter-fast".to_owned()),
+            utility_reasoning_effort: FieldPatch::Set(ReasoningEffort::Low),
+            arbiter_reasoning_effort: FieldPatch::Set(ReasoningEffort::Off),
+            foreground_concurrency: Some(ForegroundConcurrencyPatch {
+                max_concurrent_trajectories: Some(8),
+                ..Default::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view.arbiter_model.as_deref(), Some("arbiter-fast"));
+    assert_eq!(view.utility_reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(view.arbiter_reasoning_effort, Some(ReasoningEffort::Off));
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Utility),
+        ("utility".to_owned(), Some(ReasoningEffort::Low))
+    );
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("arbiter-fast".to_owned(), Some(ReasoningEffort::Off))
+    );
+    assert_eq!(h.kernel.resolve_slot(ModelSlot::Default).1, None);
+    assert_eq!(h.kernel.resolve_slot(ModelSlot::Bot).1, None);
+    assert_eq!(view.foreground_concurrency.max_concurrent_trajectories, 8);
+    assert_eq!(
+        view.foreground_concurrency.max_rebase_retries,
+        proto::runtime::DEFAULT_FOREGROUND_MAX_REBASE_RETRIES
+    );
+    assert!(
+        h.kernel
+            .gateway()
+            .list_model_ids()
+            .contains(&"arbiter-fast".to_owned()),
+        "arbiter_model override must appear in list_model_ids"
+    );
+
+    // Second partial patch updates `max_rebase_retries` without clobbering `max_concurrent_trajectories`
+    // or `arbiter_model` / efforts.
+    let view2 = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            foreground_concurrency: Some(ForegroundConcurrencyPatch {
+                max_rebase_retries: Some(6),
+                ..Default::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view2.arbiter_model.as_deref(), Some("arbiter-fast"));
+    assert_eq!(view2.utility_reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(view2.arbiter_reasoning_effort, Some(ReasoningEffort::Off));
+    assert_eq!(view2.foreground_concurrency.max_concurrent_trajectories, 8);
+    assert_eq!(view2.foreground_concurrency.max_rebase_retries, 6);
+
+    // Invalid threshold fails cleanly without mutating live config.
+    let bad_err = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            foreground_concurrency: Some(ForegroundConcurrencyPatch {
+                validation_conflict_threshold: Some(0.0),
+                ..Default::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await
+        .err()
+        .ok_or("expected 0.0 validation_conflict_threshold to be rejected")?;
+    assert_eq!(bad_err.code(), "invalid_argument");
+
+    // Clearing arbiter_model and utility_model falls all the way back to default_model.
+    let view3 = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            arbiter_model: FieldPatch::Clear,
+            utility_model: FieldPatch::Clear,
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view3.arbiter_model, None);
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("foreground".to_owned(), Some(ReasoningEffort::Off))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_config_patch_revalidates_cascading_slot_fallback_reasoning_support() -> TestResult
+{
+    use kernel::oracle::ModelSpec;
+    use kernel::runtime::{FieldPatch, RuntimeConfigPatch};
+    use proto::{ModelSlot, ReasoningEffort};
+
+    let mut cfg = TestHarness::default_config();
+    cfg.default_model = "foreground".to_owned();
+    cfg.utility_model = None;
+    cfg.arbiter_model = None;
+    cfg.utility_reasoning_effort = Some(ReasoningEffort::Low);
+    cfg.arbiter_reasoning_effort = Some(ReasoningEffort::Low);
+    let h = TestHarness::with_config(cfg);
+
+    let mut plain_spec = ModelSpec::fallback("plain-only");
+    plain_spec.supports_reasoning = Some(false);
+    h.oracle.set_model_override("plain-only", Some(plain_spec));
+
+    let cascade_err = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            default_model: Some("plain-only".to_owned()),
+            ..RuntimeConfigPatch::default()
+        })
+        .await
+        .err()
+        .ok_or("expected cascading fallback validation to reject non-reasoning default_model")?;
+    assert_eq!(cascade_err.code(), "invalid_argument");
+
+    let view = h
+        .kernel
+        .update_runtime_config(&RuntimeConfigPatch {
+            default_model: Some("plain-only".to_owned()),
+            utility_reasoning_effort: FieldPatch::Clear,
+            arbiter_reasoning_effort: FieldPatch::Clear,
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(view.utility_reasoning_effort, None);
+    assert_eq!(view.arbiter_reasoning_effort, None);
+    assert_eq!(
+        h.kernel.resolve_slot(ModelSlot::Arbiter),
+        ("plain-only".to_owned(), None)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recover_pending_channel_inputs_skips_already_committed_and_ledger_tracks_passive_vs_turn_commits()
+-> TestResult {
+    use kernel::CancelToken;
+    use kernel::store::StateStore as _;
+    use proto::control::{EventAppendRequest, EventAppendRole};
+
+    let h = TestHarness::new();
+    let (session, _rx) = h.connect_channel("cli:ledger", "cli", "tok-ledger")?;
+    let src = Source::new(SourceId::new("cli:ledger")?, "cli");
+
+    // 1. Live Foreground turn commits atomically to `foreground_commits` with `turn_id = Some(...)`.
+    send_text_frame(&h, &session, "turn-1", "hello ledger").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ledger reply")));
+    let final_ev = h
+        .kernel
+        .step()
+        .await?
+        .ok_or("expected committed foreground reply")?;
+
+    let head1 = h.events.foreground_head().await?;
+    assert_eq!(head1.version, 1);
+    assert_eq!(head1.last_event_id, final_ev.id);
+
+    let commits1 = h.events.list_foreground_commits_since(0).await?;
+    assert_eq!(commits1.len(), 1);
+    assert!(commits1[0].turn_id.is_some());
+    assert!(commits1[0].footprint.summary.contains("ledger reply"));
+
+    // Public `Event.idempotency_key` masks internal `kernel:channel_input:*` recovery keys.
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 10).await?;
+    assert!(
+        fg_events.iter().all(|ev| ev.idempotency_key.is_none()),
+        "internal kernel recovery idempotency keys must not leak on public Foreground events: {fg_events:?}"
+    );
+
+    // 2. Passive `event.append("foreground")` increments `foreground_commits` with `turn_id = None`.
+    let passive_src = Source::new(SourceId::new("ext:voice")?, "extension");
+    let appended = h
+        .kernel
+        .gateway()
+        .append_event(
+            EventStream::Foreground,
+            EventAppendRequest {
+                timeline: "foreground".to_owned(),
+                role: EventAppendRole::User,
+                parts: vec![Part::text("ambient passive note")],
+                source_kind: None,
+                source_id: None,
+                interrupted: false,
+                idempotency_key: Some("p-1".to_owned()),
+                reply_to: None,
+                meta: proto::Map::default(),
+            },
+            passive_src,
+            &CancelToken::new(),
+        )
+        .await?;
+    assert!(!appended.is_duplicate());
+
+    let commits2 = h
+        .events
+        .list_foreground_commits_since(head1.version)
+        .await?;
+    assert_eq!(commits2.len(), 1);
+    assert_eq!(commits2[0].version, 2);
+    assert_eq!(commits2[0].turn_id, None);
+    assert!(
+        commits2[0]
+            .footprint
+            .summary
+            .contains("ambient passive note")
+    );
+
+    // 3. Simulate a crash after `commit_foreground` succeeded but before `pending_channel_key` was
+    //    deleted: `recover()` must detect the committed `kernel:channel_input:<id>` key, delete the
+    //    stale state row, and NOT re-enqueue a duplicate turn into Foreground.
+    let ch_events = h
+        .events
+        .list_since(Timeline::Channel("cli:ledger"), 0, 10)
+        .await?;
+    let ch_id = ch_events
+        .first()
+        .ok_or("missing persisted channel event")?
+        .id;
+    let stale_key = format!("kernel:channel:pending:{ch_id:020}");
+    h.state
+        .set(
+            &stale_key,
+            json!({
+                "event_id": ch_id,
+                "source": src,
+                "parts": [Part::text("hello ledger")],
+                "priority": Priority::High,
+                "enqueued": true
+            }),
+        )
+        .await?;
+
+    h.kernel.recover().await?;
+    assert!(
+        h.state.get(&stale_key).await?.is_none(),
+        "recover() must purge already-committed pending channel key"
+    );
+    assert!(
+        h.kernel.foreground_inbox().is_empty(),
+        "recover() must not re-enqueue already-committed channel input"
+    );
     Ok(())
 }

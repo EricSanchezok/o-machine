@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use proto::BotId;
 use proto::control::BotTalkRequest;
 use proto::event::{Part, Priority};
 use proto::store::{BotStatus, BotSummary as ProtoBotSummary};
+use proto::{BotId, Value};
 
 use crate::contract::{BotRunState, BotSummary, BotTalkInput, BotsSnapshot};
 use crate::error::{HomieError, Result};
@@ -197,4 +197,98 @@ fn parse_bot_id(raw: &str) -> Result<BotId> {
     let trimmed = raw.trim();
     BotId::new(trimmed)
         .map_err(|err| HomieError::InvalidArgument(format!("invalid bot_id '{raw}': {err}")))
+}
+
+const MAX_ARGS_SUMMARY_CHARS: usize = 72;
+const MAX_OUTPUT_SUMMARY_CHARS: usize = 80;
+const MAX_ARGS_JSON_CHARS: usize = 4_096;
+const MAX_OUTPUT_TEXT_CHARS: usize = 6_144;
+
+const PRIORITY_ARG_KEYS: &[&str] = &[
+    "command", "cmd", "path", "file", "query", "q", "name", "to", "bot_id", "title", "content",
+    "text", "url", "action", "op", "id",
+];
+
+/// Extracts a concise single-line preview of the primary argument(s) from a Bot tool-call JSON object.
+pub fn summarize_tool_args(args: &Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return scalar_arg_value(args).unwrap_or_default();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    for key in PRIORITY_ARG_KEYS {
+        if let Some(val) = obj.get(*key)
+            && let Some(preview) = scalar_arg_value(val)
+        {
+            return preview;
+        }
+    }
+    for (key, val) in obj {
+        if let Some(preview) = scalar_arg_value(val) {
+            return truncate_chars(&format!("{key}: {preview}"), MAX_ARGS_SUMMARY_CHARS);
+        }
+    }
+    truncate_chars(&args.to_string(), MAX_ARGS_SUMMARY_CHARS)
+}
+
+/// Formats bounded pretty-printed JSON arguments for expandable Bot tool-trace inspection.
+pub fn format_tool_args_json(args: &Value) -> String {
+    let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    truncate_chars(&pretty, MAX_ARGS_JSON_CHARS)
+}
+
+/// Formats a Bot capability result into `(single_line_summary, bounded_full_output)`.
+pub fn format_tool_output(parts: &[Part]) -> (Option<String>, Option<String>) {
+    let mut chunks = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text { text } if !text.trim().is_empty() => chunks.push(text.trim().to_owned()),
+            Part::Data { kind, payload } => {
+                let pretty =
+                    serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
+                chunks.push(format!("{kind}\n{pretty}"));
+            }
+            Part::Blob { name, mime, id } => {
+                let label = name.as_deref().unwrap_or(id.as_str());
+                chunks.push(format!("[{mime}] {label}"));
+            }
+            Part::Text { .. } => {}
+        }
+    }
+    if chunks.is_empty() {
+        return (None, None);
+    }
+    let full = truncate_chars(&chunks.join("\n\n"), MAX_OUTPUT_TEXT_CHARS);
+    let summary = single_line_preview(&full, MAX_OUTPUT_SUMMARY_CHARS);
+    (
+        (!summary.is_empty()).then_some(summary),
+        (!full.is_empty()).then_some(full),
+    )
+}
+
+fn scalar_arg_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| single_line_preview(trimmed, MAX_ARGS_SUMMARY_CHARS))
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&compact, max_chars)
 }

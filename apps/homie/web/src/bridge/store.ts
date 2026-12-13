@@ -75,7 +75,7 @@ interface HomieStoreState {
   reconnectMachine: () => Promise<MachineSnapshot>;
 
   sendMessage: (input: SendMessageInput) => Promise<ChatSnapshot>;
-  cancelTurn: () => Promise<void>;
+  cancelTurn: (turnId?: number | null) => Promise<void>;
   loadHistory: (input: ChatHistoryInput) => Promise<ChatSnapshot>;
 
   talkBot: (input: BotTalkInput) => Promise<BotsSnapshot>;
@@ -275,16 +275,6 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   subscribe: async (options) => {
     const allowNotifications = options?.notifications ?? true;
-    let pendingStreamChat: ChatSnapshot | null = null;
-    let streamChatRaf: number | null = null;
-
-    const cancelPendingStreamChat = () => {
-      if (streamChatRaf !== null) {
-        cancelAnimationFrame(streamChatRaf);
-        streamChatRaf = null;
-      }
-      pendingStreamChat = null;
-    };
 
     const unlisteners = await Promise.all([
       homieBridge.onEvent<MachineSnapshot>(HOMIE_EVENTS.MACHINE_CHANGED, (machine) => {
@@ -299,29 +289,6 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
       }),
       homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
-        const prev = get().chat;
-        const isPureStreamDelta =
-          chat.stream.active &&
-          prev.stream.active &&
-          chat.stream.silent === prev.stream.silent &&
-          chat.stream.turnId === prev.stream.turnId &&
-          chat.stream.steps.length === prev.stream.steps.length &&
-          chat.messages.length === prev.messages.length;
-
-        if (isPureStreamDelta) {
-          pendingStreamChat = chat;
-          if (streamChatRaf === null) {
-            streamChatRaf = requestAnimationFrame(() => {
-              streamChatRaf = null;
-              const next = pendingStreamChat;
-              pendingStreamChat = null;
-              if (next) set({ chat: next });
-            });
-          }
-          return;
-        }
-
-        cancelPendingStreamChat();
         set({ chat });
       }),
       homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
@@ -365,7 +332,6 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       }),
     ]);
     return () => {
-      cancelPendingStreamChat();
       for (const unlisten of unlisteners) unlisten();
     };
   },
@@ -409,14 +375,9 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   sendMessage: async (input) => {
     const chat = await homieBridge.sendMessage(input);
     set((prev) => {
-      if (
-        prev.chat.stream.active &&
-        prev.chat.stream.turnId !== null &&
-        chat.stream.turnId === null
-      ) {
-        return prev;
-      }
-      if (prev.chat.stream.active && !chat.stream.active) {
+      const prevMaxId = prev.chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
+      const nextMaxId = chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
+      if (prevMaxId > nextMaxId || prev.chat.messages.length > chat.messages.length) {
         return prev;
       }
       return { chat };
@@ -424,8 +385,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return chat;
   },
 
-  cancelTurn: async () => {
-    await homieBridge.cancelTurn();
+  cancelTurn: async (turnId) => {
+    await homieBridge.cancelTurn(turnId);
   },
 
   loadHistory: async (input) => {

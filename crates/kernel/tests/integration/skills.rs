@@ -43,6 +43,7 @@ fn make_group_cap(name: &str, out: &str) -> Arc<dyn Capability> {
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: proto::capability::CapabilityEffect::default(),
         },
         output: out.to_owned(),
     })
@@ -133,6 +134,7 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
                 put_file("references/guide.md", &shared_ref, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     assert_eq!(rec_v1.files[0].path, "SKILL.md");
@@ -155,6 +157,7 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
                 put_file("references/guide.md", &shared_ref, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     let _ = recv_skills_changed_root(&mut obs).await?;
@@ -192,6 +195,7 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
                 put_file("references/guide.md", &shared_ref, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     assert_ne!(rec_v2.tree_sha256, rec_v1.tree_sha256);
@@ -244,6 +248,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
         CapabilityGroupMeta {
             name: "cal".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CAL_MANUAL".to_owned()),
         },
@@ -253,6 +258,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
         CapabilityGroupMeta {
             name: "repo_a".to_owned(),
             exposure: AgentExposure::Bot,
+            interface: None,
             claim: Some("Repo A tools".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
         },
@@ -266,6 +272,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
             description: "Generate PDF reports".to_owned(),
             files: Vec::new(),
             content: Some("# PDF Report\nInstructions".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     let _ = h
@@ -276,6 +283,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
             description: "Internal compliance checks".to_owned(),
             files: Vec::new(),
             content: Some("# Audit\nSecret steps".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     Ok(pdf)
@@ -453,6 +461,7 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
                 put_file("references/api.md", &api_md, false),
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     let _ = h
@@ -463,6 +472,7 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
             description: "Restricted operations".to_owned(),
             files: Vec::new(),
             content: Some("# Secret Ops\nTop secret".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
 
@@ -716,6 +726,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
             description: "Durable cloud authority".to_owned(),
             files: Vec::new(),
             content: Some("# Cloud First\n".to_owned()),
+            requires: Vec::new(),
         })
         .await?;
     let _ = recv_skills_changed_root(&mut sub).await?;
@@ -747,6 +758,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
         .await?;
 
     let mcp_skill = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "mcp-guide".to_owned(),
         description: "MCP remote workflow".to_owned(),
         files: vec![
@@ -809,6 +821,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
         .await?;
 
     let colliding_cloud = RemoteSkillSpec {
+        requires: Vec::new(),
         name: "cloud-first".to_owned(),
         description: "Attempted remote shadow".to_owned(),
         files: vec![SkillPutFile {
@@ -882,6 +895,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
                 vec![
                     mcp_skill.clone(),
                     RemoteSkillSpec {
+                        requires: Vec::new(),
                         name: "peer-kit".to_owned(),
                         description: "Peer remote workflow".to_owned(),
                         files: vec![SkillPutFile {
@@ -989,6 +1003,29 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> TestResult {
+    let result = read_truncated_skill(BotPolicy::default()).await?;
+    assert!(result.contains("read_blob(id="));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_skill_omits_unavailable_blob_reader() -> TestResult {
+    let mut policy = BotPolicy::default();
+    policy.layers.insert(
+        "restricted".to_owned(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![CapabilitySelector::Tool("read_blob".to_owned())],
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let result = read_truncated_skill(policy).await?;
+    assert!(!result.contains("read_blob"));
+    Ok(())
+}
+
+async fn read_truncated_skill(policy: BotPolicy) -> Result<String, Box<dyn std::error::Error>> {
     let mut cfg = TestHarness::default_config();
     cfg.max_inline_result_bytes = 512;
     let h = TestHarness::with_config(cfg);
@@ -1012,6 +1049,7 @@ async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> Te
             description: "Skill with 81 files".to_owned(),
             files,
             content: None,
+            requires: Vec::new(),
         })
         .await?;
 
@@ -1020,7 +1058,8 @@ async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> Te
         .bots()
         .spawn(
             &BotSender::foreground(),
-            proto::control::BotSpawnRequest::new("reader", "Reads large skills"),
+            proto::control::BotSpawnRequest::new("reader", "Reads large skills")
+                .with_policy(policy),
         )
         .await?;
 
@@ -1072,9 +1111,232 @@ async fn read_skill_bounds_large_file_manifest_and_never_double_offloads() -> Te
         result_text.contains("more)"),
         "expected bounded files manifest ellipsis: {result_text}"
     );
+    assert!(result_text.contains("truncated=true"));
+    assert!(!result_text.contains("[offloaded"));
+    Ok(result_text)
+}
+
+async fn assert_foreground_advertises_bot_skill(
+    h: &TestHarness,
+    skill_name: &str,
+    group_name: &str,
+    expected_interface: &str,
+) -> TestResult {
+    h.kernel
+        .gateway()
+        .set_memory_token("op-surface", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    let fg_resp = h
+        .control(
+            "op-surface",
+            "timeline.surface",
+            json!({ "timeline": "foreground", "include_prompt": true }),
+        )
+        .await;
+    assert!(fg_resp.ok);
+    let fg_surface: proto::TimelineSurfaceSnapshot = serde_json::from_value(fg_resp.payload)?;
     assert!(
-        result_text.contains("read_blob(id=") && !result_text.contains("[offloaded"),
-        "must point directly to the skill blob without double-offloading: {result_text}"
+        fg_surface.skills.iter().any(|s| s.name == skill_name),
+        "expected Foreground delegatable skills to include Bot-only interface skill: {:?}",
+        fg_surface.skills
     );
+    assert!(
+        fg_surface
+            .static_prompt
+            .as_deref()
+            .is_some_and(|p| p.contains(skill_name)),
+        "expected Foreground static prompt `# Delegatable Bot Skills` to advertise {skill_name}"
+    );
+    assert!(
+        h.kernel.capabilities().online_groups().iter().any(|g| {
+            g.name == group_name
+                && g.interface
+                    .as_ref()
+                    .is_some_and(|iface| iface.to_string() == expected_interface)
+        }),
+        "capability.list group summary must reflect mounted interface contract"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skill_requirements_follow_the_callers_actual_tools() -> TestResult {
+    use proto::policy::CapabilitySelector;
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let id = ExtensionId::new("portable")?;
+    let src = id.source_id();
+    let mut permissions = ExtensionPermissions::minimal(id);
+    permissions
+        .upcalls
+        .extend([UpcallKind::Capability, UpcallKind::Skill]);
+    gw.set_memory_token("portable", TokenPolicy::extension(permissions))?;
+    let mut group = super::capability::sample_remote_ws_group();
+    group.interface = Some(proto::InterfaceContract::parse("work@1.3")?);
+    let doc = put_blob_str(&h, "text/markdown", "SKILL.md", "# Combined guide").await?;
+    let skill = RemoteSkillSpec {
+        name: "combined-guide".into(),
+        description: "Requires both operations".into(),
+        requires: vec![proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("work@1.1")?,
+            operations: vec!["exec".into(), "proc".into()],
+        }],
+        files: vec![put_file("SKILL.md", &doc, false)],
+    };
+    let (session, _rx, _) = gw
+        .connect_extension(
+            "portable",
+            ExtensionRegistration::new(Source::new(src, "extension"))
+                .with_capability_groups(vec![group])
+                .with_skills(vec![skill]),
+        )
+        .await?;
+
+    // Foreground's `# Delegatable Bot Skills` must see Bot-capability-dependent skills
+    // whenever the online Bot capability pool satisfies `skill.requires`.
+    assert_foreground_advertises_bot_skill(&h, "combined-guide", "ext_portable_ws", "work@1.3")
+        .await?;
+
+    for (name, restricted) in [("partial", true), ("complete", false)] {
+        let mut policy = BotPolicy::default();
+        if restricted {
+            policy.layers.insert(
+                "restrict".into(),
+                BotPolicyLayer {
+                    capabilities: Some(PolicyRule::All {
+                        deny: vec![CapabilitySelector::Tool("ext_portable_ws__proc".into())],
+                    }),
+                    ..BotPolicyLayer::default()
+                },
+            );
+        }
+        let bot = h
+            .kernel
+            .bots()
+            .spawn(
+                &BotSender::foreground(),
+                proto::control::BotSpawnRequest::new(name, "Try guide").with_policy(policy),
+            )
+            .await?;
+        h.oracle.push_step(
+            "bot",
+            ScriptedStep::turn(call_turn(
+                "guide",
+                "read_skill",
+                json!({"name":"combined-guide"}),
+            )),
+        );
+        h.oracle
+            .push_step("bot", ScriptedStep::turn(text_turn("done")));
+        h.kernel
+            .bots()
+            .talk(
+                &BotSender::foreground(),
+                &bot.id,
+                vec![Part::text("read")],
+                Priority::Normal,
+                None,
+            )
+            .await?;
+        h.wait_until_bots_idle().await;
+        let requests = h.oracle.recorded_requests();
+        let req = requests
+            .iter()
+            .rev()
+            .find(|r| r.model == "bot")
+            .ok_or("missing inference")?;
+        assert_eq!(
+            concat_parts_text(&req.system).contains("combined-guide"),
+            !restricted
+        );
+        let results = collect_bot_cap_results(&h, &bot.id).await?;
+        assert_eq!(results[0].1, restricted);
+        if restricted {
+            assert!(
+                results[0]
+                    .2
+                    .contains("missing mounted interface capabilities (work@1.1(exec, proc))"),
+                "expected truthful missing-interface error, got: {}",
+                results[0].2
+            );
+        }
+    }
+    session.disconnect();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_skill_put_requires_and_local_group_interface_drive_visibility_and_tree_hash()
+-> TestResult {
+    let h = TestHarness::new();
+    let req_v1 = vec![proto::InterfaceRequirement {
+        interface: proto::InterfaceContract::parse("localtool@1.0")?,
+        operations: vec!["run".to_owned()],
+    }];
+    let first = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "cloud-conditional".to_owned(),
+            description: "Cloud skill gated on localtool".to_owned(),
+            files: Vec::new(),
+            content: Some("# Cloud Conditional".to_owned()),
+            requires: req_v1.clone(),
+        })
+        .await?;
+    assert_eq!(first.requires, req_v1);
+
+    // Updating only `requires` must change `tree_sha256` and `root_sha256` deterministically.
+    let updated = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "cloud-conditional".to_owned(),
+            description: "Cloud skill gated on localtool".to_owned(),
+            files: Vec::new(),
+            content: Some("# Cloud Conditional".to_owned()),
+            requires: vec![proto::InterfaceRequirement {
+                interface: proto::InterfaceContract::parse("localtool@1.1")?,
+                operations: vec!["run".to_owned()],
+            }],
+        })
+        .await?;
+    assert_ne!(first.tree_sha256, updated.tree_sha256);
+
+    // Before mounting a provider, Foreground's delegatable skills hide it.
+    h.kernel
+        .gateway()
+        .set_memory_token("op-cloud", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    let before_resp = h
+        .control(
+            "op-cloud",
+            "timeline.surface",
+            json!({ "timeline": "foreground" }),
+        )
+        .await;
+    assert!(before_resp.ok);
+    let before: proto::TimelineSurfaceSnapshot = serde_json::from_value(before_resp.payload)?;
+    assert!(!before.skills.iter().any(|s| s.name == "cloud-conditional"));
+
+    // Register a local Bot group advertising `localtool@1.2` -> satisfies `localtool@1.1`.
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "local_pack".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(proto::InterfaceContract::parse("localtool@1.2")?),
+            claim: Some("Local runner".to_owned()),
+            instructions: None,
+        },
+        vec![make_group_cap("run", "ok")],
+    )?;
+    let after_resp = h
+        .control(
+            "op-cloud",
+            "timeline.surface",
+            json!({ "timeline": "foreground" }),
+        )
+        .await;
+    assert!(after_resp.ok);
+    let after: proto::TimelineSurfaceSnapshot = serde_json::from_value(after_resp.payload)?;
+    assert!(after.skills.iter().any(|s| s.name == "cloud-conditional"));
     Ok(())
 }

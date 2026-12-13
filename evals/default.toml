@@ -1,0 +1,33 @@
+# Default live E2E evaluation configuration for O-Machine.
+# API keys are read strictly from environment variables (never stored in TOML).
+# Individual scenarios may override narrow keys (e.g. `max_concurrent_trajectories`) locally.
+
+[server]
+storage = "sqlite_fs"          # Real persistent SQLite+FS backend matching production defaults
+bind_host = "127.0.0.1"
+oms_bin = "auto"               # Prefers repo target/release/oms, then PATH oms
+om_bin = "auto"                # Prefers repo target/release/om, then PATH om
+log_level = "info"
+
+[oracle]
+discover_from_env = true
+provider = "deepseek"
+protocol = "open_ai_chat"
+base_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+default_model = "deepseek/deepseek-flash"
+bot_model = "deepseek/deepseek-flash"
+arbiter_model = "deepseek/deepseek-flash"
+
+[foreground]
+max_concurrent_trajectories = 4
+max_rebase_retries = 3
+arrival_conflict_threshold = 0.80
+validation_conflict_threshold = 0.05
+
+[run]
+runs = 1
+max_parallel_scenarios = 2
+scenario_timeout_secs = 180
+settle_timeout_secs = 25
+output_dir = "runs"

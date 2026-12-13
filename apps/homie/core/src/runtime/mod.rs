@@ -34,9 +34,10 @@ use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
+pub use bot::{format_tool_args_json, format_tool_output, summarize_tool_args};
 pub use chat::{
     ChatState, detect_attachment_mime, extract_bubble_preview, generate_idempotency_key,
-    resolve_presigned_url, summarize_tool_args,
+    resolve_presigned_url,
 };
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
@@ -90,7 +91,7 @@ impl RuntimeState {
             connection: self.connection,
             dnd: self.preferences.dnd,
             activity: self.chat.activity(),
-            active_capability: self.chat.active_capability().map(ToOwned::to_owned),
+            active_capability: self.chat.active_capability(),
             user_typing: self.user_typing,
             awaiting_approval: self.awaiting_approval,
             bots: self.bots.snapshot().bots,

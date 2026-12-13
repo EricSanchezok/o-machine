@@ -18,10 +18,20 @@ use proto::signal::SignalEmitRequest;
 use proto::skill::RemoteSkillSpec;
 use proto::store::BotPatch;
 use proto::{BlobId, BotId, SourceId, Value};
-use sdk::{CancelToken, ExtensionSender, OMachineClient};
+use sdk::{CancelToken, ExtensionSender, GatewayError, OMachineClient};
 
 use crate::blob_bridge::{BlobBridge, UploadedBlob};
 use crate::contract::{EmbodiedError, LABEL_EMBODIED_BODY, Result, signal_name};
+
+/// Verified raw blob bytes downloaded from host `BlobStore` for a declared Body tool input.
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadedBlob {
+    pub(crate) blob_id: BlobId,
+    pub(crate) mime: String,
+    pub(crate) name: Option<String>,
+    pub(crate) size_bytes: u64,
+    pub(crate) bytes: Bytes,
+}
 
 /// Serializes `event` and emits it onto `SignalBus` under `<host.signal_prefix()>.<suffix>`.
 pub(crate) async fn emit_typed_signal<T: serde::Serialize + Sync>(
@@ -49,6 +59,9 @@ pub(crate) trait EmbodiedHostPort: Send + Sync + 'static {
     fn now_ms(&self) -> i64 {
         system_now_ms()
     }
+
+    /// Reads one exact relative key from scoped `StateStore` (`ext:embodied:*`).
+    async fn state_get(&self, key: &str) -> Result<Option<Value>>;
 
     /// Writes one relative key into scoped `StateStore` (`ext:embodied:*`).
     async fn state_set(&self, key: &str, value: Value) -> Result<()>;
@@ -82,6 +95,9 @@ pub(crate) trait EmbodiedHostPort: Send + Sync + 'static {
         name: Option<String>,
         cancel: &CancelToken,
     ) -> Result<UploadedBlob>;
+
+    /// Downloads one verified host blob bounded strictly by `max_bytes`.
+    async fn download_blob(&self, id: &BlobId, max_bytes: u64) -> Result<DownloadedBlob>;
 
     /// Uploads a UTF-8 skill document as a blob and returns its [`BlobId`].
     async fn upload_skill_blob(&self, content: &str, path_name: &str) -> Result<BlobId>;
@@ -152,6 +168,14 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
 
     fn signal_prefix(&self) -> &str {
         &self.signal_prefix
+    }
+
+    async fn state_get(&self, key: &str) -> Result<Option<Value>> {
+        self.omachine
+            .state()
+            .get(key)
+            .await
+            .map_err(|err| EmbodiedError::Transport(format!("state.get '{key}' failed: {err}")))
     }
 
     async fn state_set(&self, key: &str, value: Value) -> Result<()> {
@@ -236,6 +260,37 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
         <OMachineClient as BlobBridge>::upload_blob(&self.omachine, bytes, mime, name, cancel).await
     }
 
+    async fn download_blob(&self, id: &BlobId, max_bytes: u64) -> Result<DownloadedBlob> {
+        let blobs = self.omachine.blobs();
+        let meta = blobs
+            .head(id)
+            .await
+            .map_err(|err| map_blob_error(id, err))?;
+        if meta.size_bytes > max_bytes {
+            return Err(EmbodiedError::LimitExceeded(format!(
+                "blob '{id}' is {} bytes, exceeding the {max_bytes}-byte limit",
+                meta.size_bytes
+            )));
+        }
+        let file = blobs
+            .download(id)
+            .await
+            .map_err(|err| map_blob_error(id, err))?;
+        let actual_size = u64::try_from(file.bytes.len()).unwrap_or(u64::MAX);
+        if actual_size > max_bytes {
+            return Err(EmbodiedError::LimitExceeded(format!(
+                "blob '{id}' is {actual_size} bytes, exceeding the {max_bytes}-byte limit"
+            )));
+        }
+        Ok(DownloadedBlob {
+            blob_id: id.clone(),
+            mime: meta.mime,
+            name: meta.name,
+            size_bytes: actual_size,
+            bytes: file.bytes,
+        })
+    }
+
     async fn upload_skill_blob(&self, content: &str, path_name: &str) -> Result<BlobId> {
         let blob = BlobData::new(
             "text/markdown".to_owned(),
@@ -276,4 +331,20 @@ pub(crate) fn system_now_ms() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+fn map_blob_error(id: &BlobId, err: GatewayError) -> EmbodiedError {
+    match err {
+        GatewayError::NotFound(_) => EmbodiedError::NotFound(format!("blob '{id}' not found")),
+        GatewayError::InvalidArgument(msg) => EmbodiedError::InvalidArgument(msg),
+        GatewayError::Unauthorized(msg) | GatewayError::Forbidden(msg) => {
+            EmbodiedError::Unauthorized(format!("blob '{id}' access denied: {msg}"))
+        }
+        GatewayError::PayloadTooLarge { max_bytes } => EmbodiedError::LimitExceeded(format!(
+            "blob '{id}' exceeds transport limit of {max_bytes} bytes"
+        )),
+        other => {
+            EmbodiedError::TemporarilyUnavailable(format!("failed to fetch blob '{id}': {other}"))
+        }
+    }
 }

@@ -19,6 +19,13 @@ export type McpServerState =
 export type McpSkillMountStatus = 'mounted' | 'blocked_by_pin' | 'skipped';
 export type McpExportFormat = 'mcp_servers_json' | 'native_json' | 'toml';
 
+export type McpCapabilityEffectKind = 'read_only' | 'deferrable' | 'immediate';
+
+export type McpCapabilityEffect =
+  | { type: 'read_only'; reads?: string[] }
+  | { type: 'deferrable'; reads?: string[]; writes?: string[] }
+  | { type: 'immediate'; reads?: string[]; writes?: string[] };
+
 export interface McpOAuthSpec {
   client_id?: string | null;
   client_metadata_url?: string | null;
@@ -56,6 +63,7 @@ export interface McpServerSpec {
   deny_skills?: string[];
   pin_policy: McpPinPolicy;
   request_timeout_secs?: number | null;
+  tool_effects?: Record<string, McpCapabilityEffect>;
 }
 
 export interface McpSecretUpdate {
@@ -74,6 +82,7 @@ export interface McpToolSummary {
   input_schema?: unknown;
   mounted: boolean;
   filter_reason?: string | null;
+  effect?: McpCapabilityEffect;
 }
 
 export interface McpLogEntry {
@@ -236,6 +245,15 @@ export const MCP_EXPOSURE_LABELS: Record<AgentExposure, string> = {
   foreground: '仅主脑',
   bot: '仅分身',
   both: '主脑与分身',
+};
+
+export const MCP_EFFECT_META: Record<
+  McpCapabilityEffectKind,
+  { shortLabel: string; label: string; tone: 'ok' | 'neutral' }
+> = {
+  read_only: { shortLabel: '只读', label: '只读', tone: 'ok' },
+  deferrable: { shortLabel: '延迟', label: '延迟提交', tone: 'neutral' },
+  immediate: { shortLabel: '立即', label: '立即执行', tone: 'neutral' },
 };
 
 export function hasSecretUpdate(secrets: McpSecretUpdate): boolean {

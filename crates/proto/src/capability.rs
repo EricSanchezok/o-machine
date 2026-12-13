@@ -52,6 +52,9 @@ pub const MAX_GROUP_NAME_LEN: usize = 30;
 /// Maximum length of a `CapabilitySpec::name` (`<= 32` so `<group>__<name>` never exceeds `64` chars).
 pub const MAX_CAPABILITY_NAME_LEN: usize = 32;
 
+/// Maximum UTF-8 byte length of a single declared resource pattern in [`CapabilityEffect`] or `locks`.
+pub const MAX_RESOURCE_PATTERN_LEN: usize = 128;
+
 /// Stage-1 kernel exposure gate declaring which agent tier may mount a [`CapabilityGroup`]
 /// or [`crate::runtime::StaticSlot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -138,6 +141,153 @@ pub enum InterruptPolicy {
     Atomic,
 }
 
+/// Declarative side-effect scheduling class and resource read/write patterns of a [`CapabilitySpec`].
+///
+/// Uses a single tagged enum with `deny_unknown_fields` so illegal combinations (such as a
+/// `ReadOnly` capability declaring write resources) are unrepresentable at compile time and
+/// rejected fail-closed during deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapabilityEffect {
+    /// Pure read: safe to execute directly during speculative trajectory steps.
+    ReadOnly {
+        /// Resource patterns read by this capability (e.g. `"bot:*"`, `"memory:{scope}"`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads: Vec<String>,
+    },
+    /// Deferrable side effect: buffered in private `B_u` during speculative steps and released
+    /// atomically/idempotently on commit or Early Semantic Barrier flush.
+    Deferrable {
+        /// Resource patterns read by this capability.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads: Vec<String>,
+        /// Resource patterns written or externally affected by this capability.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        writes: Vec<String>,
+    },
+    /// Immediate / irreversible side effect (fail-closed default): triggers an Early Semantic
+    /// Barrier acquiring the exclusive serialization lease before execution.
+    Immediate {
+        /// Resource patterns read by this capability.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reads: Vec<String>,
+        /// Resource patterns written or externally affected by this capability.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        writes: Vec<String>,
+    },
+}
+
+impl Default for CapabilityEffect {
+    #[inline]
+    fn default() -> Self {
+        Self::Immediate {
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+}
+
+impl CapabilityEffect {
+    /// Constructs a [`CapabilityEffect::ReadOnly`] declaration with read resource patterns.
+    #[inline]
+    #[must_use]
+    pub fn read_only(reads: Vec<String>) -> Self {
+        Self::ReadOnly { reads }
+    }
+
+    /// Constructs a [`CapabilityEffect::Deferrable`] declaration with read and write resource patterns.
+    #[inline]
+    #[must_use]
+    pub fn deferrable(reads: Vec<String>, writes: Vec<String>) -> Self {
+        Self::Deferrable { reads, writes }
+    }
+
+    /// Constructs a [`CapabilityEffect::Immediate`] declaration with read and write resource patterns.
+    #[inline]
+    #[must_use]
+    pub fn immediate(reads: Vec<String>, writes: Vec<String>) -> Self {
+        Self::Immediate { reads, writes }
+    }
+
+    /// Returns `true` when this value equals the fail-closed default (`Immediate` with empty sets).
+    #[inline]
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Immediate { reads, writes } if reads.is_empty() && writes.is_empty())
+    }
+
+    /// Returns `true` when this capability is declared [`CapabilityEffect::ReadOnly`].
+    #[inline]
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly { .. })
+    }
+
+    /// Returns `true` when this capability is declared [`CapabilityEffect::Deferrable`].
+    #[inline]
+    #[must_use]
+    pub const fn is_deferrable(&self) -> bool {
+        matches!(self, Self::Deferrable { .. })
+    }
+
+    /// Returns `true` when this capability is declared [`CapabilityEffect::Immediate`].
+    #[inline]
+    #[must_use]
+    pub const fn is_immediate(&self) -> bool {
+        matches!(self, Self::Immediate { .. })
+    }
+
+    /// Borrows the declared read resource patterns.
+    #[inline]
+    #[must_use]
+    pub fn reads(&self) -> &[String] {
+        match self {
+            Self::ReadOnly { reads }
+            | Self::Deferrable { reads, .. }
+            | Self::Immediate { reads, .. } => reads,
+        }
+    }
+
+    /// Borrows the declared write resource patterns (always empty for [`CapabilityEffect::ReadOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn writes(&self) -> &[String] {
+        match self {
+            Self::ReadOnly { .. } => &[],
+            Self::Deferrable { writes, .. } | Self::Immediate { writes, .. } => writes,
+        }
+    }
+
+    /// Returns the canonical `snake_case` wire/UI label (`"read_only"`, `"deferrable"`, or `"immediate"`).
+    #[inline]
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::ReadOnly { .. } => "read_only",
+            Self::Deferrable { .. } => "deferrable",
+            Self::Immediate { .. } => "immediate",
+        }
+    }
+
+    /// Validates every declared `reads` and `writes` resource pattern via
+    /// [`is_valid_resource_pattern`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((field, invalid_pattern))` naming the first invalid pattern in `"reads"` or
+    /// `"writes"`.
+    pub fn validate_patterns(&self) -> std::result::Result<(), (&'static str, &str)> {
+        for (field, patterns) in [("reads", self.reads()), ("writes", self.writes())] {
+            for pattern in patterns {
+                if !is_valid_resource_pattern(pattern) {
+                    return Err((field, pattern));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Declarative specification of a single callable tool inside a [`CapabilityGroup`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySpec {
@@ -159,10 +309,15 @@ pub struct CapabilitySpec {
     /// Cancellation handling policy during active execution.
     #[serde(default)]
     pub interrupt_policy: InterruptPolicy,
+    /// Declarative side-effect scheduling class and resource read/write patterns.
+    /// Defaults to fail-closed [`CapabilityEffect::Immediate`] with empty resource sets.
+    #[serde(default, skip_serializing_if = "CapabilityEffect::is_default")]
+    pub effect: CapabilityEffect,
 }
 
 impl CapabilitySpec {
-    /// Constructs a lock-free, group-inheriting [`CapabilitySpec`] with default cancel policy.
+    /// Constructs a lock-free, group-inheriting [`CapabilitySpec`] with default cancel policy
+    /// and fail-closed [`CapabilityEffect::Immediate`].
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -176,6 +331,7 @@ impl CapabilitySpec {
             exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
+            effect: CapabilityEffect::default(),
         }
     }
 
@@ -199,6 +355,13 @@ impl CapabilitySpec {
         self.interrupt_policy = policy;
         self
     }
+
+    /// Sets the declarative side-effect scheduling class and resource patterns.
+    #[must_use]
+    pub fn with_effect(mut self, effect: CapabilityEffect) -> Self {
+        self.effect = effect;
+        self
+    }
 }
 
 /// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.
@@ -209,6 +372,9 @@ pub struct CapabilityGroup {
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`; defaults to `Bot`).
     #[serde(default = "AgentExposure::bot")]
     pub exposure: AgentExposure,
+    /// Optional portable [`crate::InterfaceContract`] provided by this group, independent of its routing name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<crate::InterfaceContract>,
     /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -251,6 +417,9 @@ pub struct CapabilityGroupSummary {
     pub owner: Option<SourceId>,
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
     pub exposure: AgentExposure,
+    /// Optional portable [`crate::InterfaceContract`] advertised by this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<crate::InterfaceContract>,
     /// Optional concise capability claim surfaced for Bot-delegatable groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -644,6 +813,240 @@ fn link_schema_node(
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// Validates a declared resource pattern used in [`CapabilityEffect`] (`reads` / `writes`).
+///
+/// Rules:
+/// - `1..=MAX_RESOURCE_PATTERN_LEN` UTF-8 bytes with no whitespace or control characters.
+/// - Optional prefix wildcard `*` is permitted only as the final character.
+/// - `{field}` placeholders must be balanced, non-empty, and contain no nested `{`, `}`, or `*`.
+#[must_use]
+pub fn is_valid_resource_pattern(pattern: &str) -> bool {
+    if pattern.is_empty()
+        || pattern.len() > MAX_RESOURCE_PATTERN_LEN
+        || pattern
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    if let Some(star_idx) = pattern.find('*')
+        && star_idx != pattern.len() - 1
+    {
+        return false;
+    }
+
+    let mut in_brace = false;
+    let mut field_len = 0_usize;
+    for ch in pattern.chars() {
+        match ch {
+            '{' => {
+                if in_brace {
+                    return false;
+                }
+                in_brace = true;
+                field_len = 0;
+            }
+            '}' => {
+                if !in_brace || field_len == 0 {
+                    return false;
+                }
+                in_brace = false;
+            }
+            '*' if in_brace => return false,
+            _ if in_brace => field_len += 1,
+            _ => {}
+        }
+    }
+    !in_brace
+}
+
+/// Interpolates `{field}` placeholders in `CapabilitySpec::locks` patterns using top-level
+/// scalar JSON fields in `args`. Missing or non-scalar fields remain literal `{field}`.
+#[must_use]
+pub fn resolve_lock_keys(patterns: &[String], args: &Value) -> Vec<String> {
+    let obj = args.as_object();
+    patterns
+        .iter()
+        .map(|pattern| {
+            let Some(map) = obj else {
+                return pattern.clone();
+            };
+            let mut resolved = String::with_capacity(pattern.len());
+            let mut rest = pattern.as_str();
+            while let Some(open) = rest.find('{') {
+                resolved.push_str(&rest[..open]);
+                let after_open = &rest[open + 1..];
+                if let Some(close) = after_open.find('}') {
+                    let key = &after_open[..close];
+                    if let Some(scalar) = map.get(key).and_then(format_scalar_arg) {
+                        resolved.push_str(&scalar);
+                    } else {
+                        resolved.push('{');
+                        resolved.push_str(key);
+                        resolved.push('}');
+                    }
+                    rest = &after_open[close + 1..];
+                } else {
+                    resolved.push('{');
+                    resolved.push_str(after_open);
+                    rest = "";
+                }
+            }
+            resolved.push_str(rest);
+            resolved
+        })
+        .collect()
+}
+
+/// Resolves `{field}` placeholders in [`CapabilityEffect`] (`reads` / `writes`) patterns against
+/// top-level scalar JSON fields in `args`, deduplicating and sorting deterministically.
+///
+/// Any missing, empty/whitespace-only, or non-scalar placeholder degrades fail-closed to a
+/// trailing prefix wildcard `*` (for example `"memory:{scope}"` without `scope` resolves to
+/// `"memory:*"`) so Tier-1 commutativity never silently misses a conflict.
+#[must_use]
+pub fn resolve_effect_resources(patterns: &[String], args: &Value) -> Vec<String> {
+    let obj = args.as_object();
+    let mut out = std::collections::BTreeSet::new();
+    for pattern in patterns {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut resolved = String::with_capacity(trimmed.len());
+        let mut rest = trimmed;
+        let mut widened = false;
+        while let Some(open) = rest.find('{') {
+            resolved.push_str(&rest[..open]);
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find('}') else {
+                widened = true;
+                break;
+            };
+            let key = &after_open[..close];
+            let value = obj
+                .and_then(|map| map.get(key))
+                .and_then(format_non_empty_scalar_arg);
+            if let Some(scalar) = value {
+                resolved.push_str(&scalar);
+                rest = &after_open[close + 1..];
+            } else {
+                widened = true;
+                break;
+            }
+        }
+        if widened {
+            if !resolved.ends_with('*') {
+                resolved.push('*');
+            }
+        } else {
+            resolved.push_str(rest);
+        }
+        if !resolved.is_empty() {
+            out.insert(resolved);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Namespaces a resolved resource key by its owning capability scope (`None` -> `"kernel:<key>"`,
+/// `Some(source_id)` -> `"<source_id>:<key>"`) so extension wildcards cannot collide across
+/// unrelated extensions or kernel built-ins.
+#[inline]
+#[must_use]
+pub fn scope_resource(scope: Option<&SourceId>, resource: &str) -> String {
+    let trimmed = resource.trim();
+    match scope {
+        None => format!("{KERNEL_GROUP_NAME}:{trimmed}"),
+        Some(source_id) => format!("{source_id}:{trimmed}"),
+    }
+}
+
+/// Returns `true` when two resolved resource keys (each either exact or ending with a trailing
+/// prefix wildcard `*`) intersect. Symmetric: `resources_overlap(l, r) == resources_overlap(r, l)`.
+#[inline]
+#[must_use]
+pub fn resources_overlap(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    match (left.strip_suffix('*'), right.strip_suffix('*')) {
+        (None, None) => left == right,
+        (Some(lp), None) => right.starts_with(lp),
+        (None, Some(rp)) => left.starts_with(rp),
+        (Some(lp), Some(rp)) => lp.starts_with(rp) || rp.starts_with(lp),
+    }
+}
+
+/// Returns `true` when any resource in `left` overlaps any resource in `right`.
+#[inline]
+#[must_use]
+pub fn resource_sets_overlap(left: &[String], right: &[String]) -> bool {
+    left.iter()
+        .any(|l| right.iter().any(|r| resources_overlap(l, r)))
+}
+
+/// Validates a slice of [`crate::InterfaceRequirement`] entries against cardinality,
+/// non-empty operation sets, valid capability names, and duplicate operation constraints.
+pub fn validate_interface_requirements(
+    requirements: &[crate::InterfaceRequirement],
+) -> Result<(), String> {
+    if requirements.len() > crate::MAX_INTERFACE_REQUIREMENTS {
+        return Err(format!(
+            "exceeded maximum of {} interface requirements (got {})",
+            crate::MAX_INTERFACE_REQUIREMENTS,
+            requirements.len()
+        ));
+    }
+    for req in requirements {
+        if req.operations.is_empty() || req.operations.len() > crate::MAX_REQUIREMENT_OPERATIONS {
+            return Err(format!(
+                "interface requirement '{}' must list 1..={} operations (got {})",
+                req.interface,
+                crate::MAX_REQUIREMENT_OPERATIONS,
+                req.operations.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for op in &req.operations {
+            if !is_valid_capability_name(op) {
+                return Err(format!(
+                    "interface requirement '{}' contains invalid operation name '{op}'",
+                    req.interface
+                ));
+            }
+            if !seen.insert(op.as_str()) {
+                return Err(format!(
+                    "interface requirement '{}' lists duplicate operation '{op}'",
+                    req.interface
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_scalar_arg(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn format_non_empty_scalar_arg(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        _ => None,
     }
 }
 

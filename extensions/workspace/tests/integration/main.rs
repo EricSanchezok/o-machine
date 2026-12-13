@@ -1568,6 +1568,7 @@ async fn seed_pre_seeded_skill(
                 },
             ],
             content: None,
+            requires: Vec::new(),
         })
         .await?;
     Ok(kernel.skills().root_sha256())
@@ -1981,6 +1982,7 @@ async fn verify_remote_extension_skill_auto_sync(
     mcp_conn
         .sender()
         .sync_skills(vec![sdk::RemoteSkillSpec {
+            requires: Vec::new(),
             name: "mcp-remote-kit".to_owned(),
             description: "Remote MCP skill".to_owned(),
             files: vec![sdk::SkillPutFile {

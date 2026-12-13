@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use proto::event::Part;
-use proto::oracle::InferenceGenerateRequest;
+use proto::oracle::{InferenceGenerateRequest, InferenceTarget};
 use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot};
 use sdk::{CancelToken, OMachineClient};
 
@@ -101,7 +101,7 @@ pub fn build_mental_model_request(
     model: &MentalModelRecord,
     memories: &[MemoryRecord],
     max_bytes: usize,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
 ) -> InferenceGenerateRequest {
     let system = format!(
         "You are compiling a standing mental model Markdown card for O-Machine's static prompt prefix.\n\
@@ -130,15 +130,11 @@ pub fn build_mental_model_request(
     );
 
     InferenceGenerateRequest {
-        model: model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target: target.clone(),
         system: vec![Part::text(system)],
         parts: vec![Part::text(user)],
         temperature: Some(0.1),
         max_tokens: None,
-        reasoning_effort: None,
         extra: None,
     }
 }
@@ -166,7 +162,7 @@ pub async fn run_mental_model_compilation(
     backend: &dyn MemoryBackend,
     generator: &dyn TextGenerator,
     slots: &dyn SlotPublisher,
-    model_override: Option<&str>,
+    target: &InferenceTarget,
     force_compile: bool,
     now_ms: i64,
     cancel: &CancelToken,
@@ -219,7 +215,7 @@ pub async fn run_mental_model_compilation(
             continue;
         }
 
-        let req = build_mental_model_request(&model, &memories, budget, model_override);
+        let req = build_mental_model_request(&model, &memories, budget, target);
         let raw_md = race_cancel(cancel, generator.generate(req)).await?;
         let compiled_md = clamp_markdown_bytes(&raw_md, budget);
         let new_sha = if compiled_md.is_empty() {

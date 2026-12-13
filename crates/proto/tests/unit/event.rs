@@ -7,7 +7,9 @@
 use proto::capability::CapabilityCall;
 use proto::event::{
     AssistantTurn, Event, EventKind, EventStream, Part, Priority, ReasoningBlock, Source,
+    StreamFrame, TrajectoryTrigger,
 };
+use proto::store::{ForegroundCommit, ForegroundCommitFootprint};
 use proto::{BlobId, BotId, SourceId};
 use serde_json::json;
 
@@ -75,11 +77,13 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         }),
         interrupted: false,
         idempotency_key: None,
+        reply_to: None,
         created_at: 1_764_590_000_000,
     };
     let fg_json = serde_json::to_value(&fg_event)?;
     assert_eq!(fg_json["stream"], json!({ "type": "foreground" }));
     assert!(fg_json.get("idempotency_key").is_none());
+    assert!(fg_json.get("reply_to").is_none());
     assert_eq!(serde_json::from_value::<Event>(fg_json)?, fg_event);
 
     let bot_event = Event {
@@ -93,6 +97,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         },
         interrupted: true,
         idempotency_key: Some("idem-bot-43".to_owned()),
+        reply_to: None,
         created_at: 1_764_590_001_200,
     };
     let bot_json = serde_json::to_value(&bot_event)?;
@@ -113,6 +118,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         },
         interrupted: false,
         idempotency_key: Some("idem-ch-44".to_owned()),
+        reply_to: Some(41),
         created_at: 1_764_590_002_000,
     };
     let ch_json = serde_json::to_value(&ch_event)?;
@@ -121,6 +127,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         json!({ "type": "channel", "id": "feishu:work" })
     );
     assert_eq!(ch_json["idempotency_key"], json!("idem-ch-44"));
+    assert_eq!(ch_json["reply_to"], json!(41));
     assert_eq!(serde_json::from_value::<Event>(ch_json)?, ch_event);
 
     // Foreground event.append internal "{len}:{source_id}:{raw_key}" prefix unwraps deterministically.
@@ -141,6 +148,153 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
             Some(&scoped),
         ),
         Some(scoped)
+    );
+    Ok(())
+}
+
+#[test]
+fn trajectory_stream_frames_round_trip() -> TestResult {
+    let channel_src = Source::new(SourceId::new("cli:mac")?, "cli");
+    let bot_src = Source::new(SourceId::new("bot:researcher")?, "bot");
+    let bound = StreamFrame::TrajectoryBound {
+        triggers: vec![
+            TrajectoryTrigger::new(Some(channel_src), Some(42)),
+            TrajectoryTrigger::new(Some(bot_src), None),
+        ],
+        base_version: 7,
+    };
+    let bound_json = serde_json::to_value(&bound)?;
+    assert_eq!(bound_json["type"], json!("trajectory_bound"));
+    assert_eq!(bound_json["base_version"], json!(7));
+    assert_eq!(bound_json["triggers"][0]["channel_event_id"], json!(42));
+    assert!(bound_json["triggers"][1].get("channel_event_id").is_none());
+    assert_eq!(serde_json::from_value::<StreamFrame>(bound_json)?, bound);
+
+    let coalesced = StreamFrame::TrajectoryCoalesced { into_turn_id: 9 };
+    let coalesced_json = serde_json::to_value(&coalesced)?;
+    assert_eq!(
+        coalesced_json,
+        json!({ "type": "trajectory_coalesced", "into_turn_id": 9 })
+    );
+    assert_eq!(
+        serde_json::from_value::<StreamFrame>(coalesced_json)?,
+        coalesced
+    );
+
+    let rebased = StreamFrame::TrajectoryRebased {
+        base_version: 8,
+        retry: 1,
+    };
+    let rebased_json = serde_json::to_value(&rebased)?;
+    assert_eq!(
+        rebased_json,
+        json!({ "type": "trajectory_rebased", "base_version": 8, "retry": 1 })
+    );
+    assert_eq!(
+        serde_json::from_value::<StreamFrame>(rebased_json)?,
+        rebased
+    );
+
+    let committed_result = StreamFrame::CapabilityResult {
+        call_id: "c_1".to_owned(),
+        name: "query_bots".to_owned(),
+        parts: vec![Part::text("ok")],
+        is_error: false,
+        staged: false,
+    };
+    let committed_json = serde_json::to_value(&committed_result)?;
+    assert!(
+        committed_json.get("staged").is_none(),
+        "default staged=false must be omitted on the wire"
+    );
+    assert_eq!(
+        serde_json::from_value::<StreamFrame>(committed_json)?,
+        committed_result
+    );
+
+    let staged_result = StreamFrame::CapabilityResult {
+        call_id: "c_2".to_owned(),
+        name: "send".to_owned(),
+        parts: vec![Part::text("staged")],
+        is_error: false,
+        staged: true,
+    };
+    let staged_json = serde_json::to_value(&staged_result)?;
+    assert_eq!(staged_json["staged"], json!(true));
+    assert_eq!(
+        serde_json::from_value::<StreamFrame>(staged_json)?,
+        staged_result
+    );
+
+    // Only incremental Text/Reasoning deltas are transient; trajectory lifecycle frames stay reliable.
+    assert!(StreamFrame::Text { text: "a".into() }.is_transient());
+    assert!(StreamFrame::Reasoning { text: "r".into() }.is_transient());
+    assert!(!bound.is_transient());
+    assert!(!coalesced.is_transient());
+    assert!(!rebased.is_transient());
+    assert!(!staged_result.is_transient());
+    assert!(!StreamFrame::End { event_id: None }.is_transient());
+    Ok(())
+}
+
+#[test]
+fn foreground_commit_ledger_dtos_round_trip() -> TestResult {
+    let trajectory_commit = ForegroundCommit {
+        version: 11,
+        turn_id: Some(42),
+        first_event_id: 100,
+        last_event_id: 103,
+        footprint: ForegroundCommitFootprint {
+            reads: vec!["kernel:bot:*".to_owned()],
+            writes: vec!["kernel:channel:cli:mac".to_owned()],
+            summary: "replied to cli:mac".to_owned(),
+        },
+        committed_at: 1_764_590_010_000,
+    };
+    let commit_json = serde_json::to_value(&trajectory_commit)?;
+    assert_eq!(commit_json["turn_id"], json!(42));
+    assert_eq!(
+        serde_json::from_value::<ForegroundCommit>(commit_json)?,
+        trajectory_commit
+    );
+
+    let passive_commit = ForegroundCommit {
+        version: 12,
+        turn_id: None,
+        first_event_id: 104,
+        last_event_id: 104,
+        footprint: ForegroundCommitFootprint {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            summary: "voice transcript recorded".to_owned(),
+        },
+        committed_at: 1_764_590_011_000,
+    };
+    let passive_json = serde_json::to_value(&passive_commit)?;
+    assert!(passive_json.get("turn_id").is_none());
+    assert_eq!(
+        serde_json::from_value::<ForegroundCommit>(passive_json)?,
+        passive_commit
+    );
+
+    // `expose_event_idempotency_key` strips passive source prefixes and hides `kernel:` internal keys.
+    let voice_src = Source::new(SourceId::new("ext:voice")?, "extension");
+    assert_eq!(
+        proto::event::expose_event_idempotency_key(
+            &EventStream::Foreground,
+            Some(&voice_src),
+            Some("9:ext:voice:v-1"),
+        )
+        .as_deref(),
+        Some("v-1")
+    );
+    assert_eq!(
+        proto::event::expose_event_idempotency_key(
+            &EventStream::Foreground,
+            Some(&voice_src),
+            Some("kernel:channel_input:42"),
+        ),
+        None
     );
     Ok(())
 }
