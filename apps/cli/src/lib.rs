@@ -16,15 +16,18 @@ pub mod target;
 
 pub use env::{
     ENV_SPECS, EnvVarSpec, EnvVarStatus, NO_COLOR, OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_CLI_DIR,
-    OMACHINE_DEVICE_LABEL, OMACHINE_ENDPOINT, OMACHINE_JSON, OMACHINE_MACHINE, OMACHINE_MACHINE_ID,
-    OMACHINE_SOURCE_ID, OMACHINE_TOKEN, TerminalGraphics, current_exe_dir, default_cli_dir,
-    default_device_label, detect_color_mode, detect_terminal_graphics,
-    detect_terminal_graphics_from, env_status_snapshot, env_status_snapshot_from,
-    find_executable_in_path, is_executable_file,
+    OMACHINE_DEVICE_LABEL, OMACHINE_ENDPOINT, OMACHINE_EXT_REGISTRY, OMACHINE_JSON,
+    OMACHINE_MACHINE, OMACHINE_MACHINE_ID, OMACHINE_NO_UPDATE_CHECK, OMACHINE_RELEASE_API_BASE,
+    OMACHINE_RELEASE_DOWNLOAD_BASE, OMACHINE_SOURCE_ID, OMACHINE_TOKEN, TerminalGraphics,
+    current_exe_dir, current_exe_path, default_cli_dir, default_device_label, detect_color_mode,
+    detect_terminal_graphics, detect_terminal_graphics_from, env_status_snapshot,
+    env_status_snapshot_from, find_executable_in_path, is_executable_file,
+    is_update_check_disabled, is_update_check_disabled_from, resolve_home_dir,
 };
 pub use error::{CliError, Result};
 pub use layout::{
-    ClientLayout, HISTORY_FILE_NAME, MACHINES_CONFIG_FILE, TOKENS_DIR_NAME, validate_machine_name,
+    AGENT_SKILLS_STAMP_FILE, ClientLayout, HISTORY_FILE_NAME, MACHINES_CONFIG_FILE,
+    TOKENS_DIR_NAME, UPDATE_CACHE_FILE, validate_machine_name,
 };
 pub use store::{
     LoadedMachine, MACHINES_SCHEMA_VERSION, MachineProfile, MachineStore, MachinesConfig,

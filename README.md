@@ -22,6 +22,35 @@ Unlike session-scoped local coding harnesses or frontend-heavy avatar frameworks
 
 ---
 
+## Quick Install (AI Agents & Humans)
+
+- **Let your AI coding agent install & configure O-Machine** (Claude Code, Codex, Cursor, Antigravity, Gemini CLI): paste [INSTALL_PROMPT.md](INSTALL_PROMPT.md) (or ask your agent to follow `https://raw.githubusercontent.com/EricSanchezok/o-machine/main/INSTALL_PROMPT.md`).
+- **Claude Code plugin marketplace**:
+
+```text
+/plugin marketplace add EricSanchezok/o-machine
+/plugin install o-machine
+```
+
+- **Zero-toolchain binary install + local agent skills sync** (Linux & Apple Silicon macOS, SHA-256 verified):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh \
+  | sh -s -- --prerelease --sync-skills
+```
+
+- **Keep `om` and synced agent skills current**:
+
+```sh
+om update --check
+om update
+om agent-skills status
+```
+
+See [deploy/README.md](deploy/README.md) for Docker Compose Auto-HTTPS VPS deployment (`deploy/setup.sh`) and SLSA provenance verification.
+
+---
+
 ## Core Design Pillars
 
 1. **Three-Timeline Isolation, Independent Per-Device Channels & 100% Explicit Speaking**
@@ -99,6 +128,7 @@ o-machine/
 │   └── sdk/                # Unified official zero-kernel SDK (`client`, `ext`, `ext-daemon`, `ext-cli`)
 ├── extensions/             # Hot-pluggable out-of-process extensions (`memory`, `scheduler`, `todo`, `mcp`, `workspace`, `browser`, `realtime`, `embodied`)
 ├── apps/                   # Shippable executables & client surfaces (`server` / `oms`, `cli` / `om`, future `node` / `desktop` / `mobile`)
+├── skills/                 # External AI coding-agent skills embedded into `om` (`omachine-shared`, `omachine-setup`, `omachine-ops`)
 ├── deploy/                 # Docker stacks, system service units & cross-platform installers
 ├── docs/                   # Architecture map, roadmap, testing policy, specs, MADR decision log, postmortems
 └── scripts/                # Deterministic repository governance gates

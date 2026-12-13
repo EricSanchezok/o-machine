@@ -9,13 +9,16 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh -s -- --version v0.1.0-alpha.4
+#   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh -s -- --prerelease --sync-skills
+#   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh -s -- --version v0.1.0-alpha.7
 #   sh deploy/install.sh --version v0.1.0 --bin all --install-dir /usr/local/bin
 
 set -eu
 
 REPO="${OMACHINE_REPO:-EricSanchezok/o-machine}"
 VERSION="${OMACHINE_VERSION:-latest}"
+PRERELEASE=0
+SYNC_SKILLS=0
 BIN_SELECTION="om"
 INSTALL_DIR="${OMACHINE_INSTALL_DIR:-${HOME}/.local/bin}"
 
@@ -27,9 +30,11 @@ Install prebuilt O-Machine binaries (`om` / `oms`) with SHA-256 verification.
 
 Options:
   --version <latest|vX.Y.Z>  Release tag to install (default: latest stable)
+  --prerelease               Resolve the newest published release, including pre-releases (when --version is latest)
   --bin <om|oms|all>         Which binary to install (default: om)
   --install-dir <DIR>        Target directory (default: ~/.local/bin)
   --repo <OWNER/REPO>        GitHub repository (default: EricSanchezok/o-machine)
+  --sync-skills              Run `om agent-skills sync` after installing `om`
   -h, --help                 Show this help message
 EOF
 }
@@ -40,6 +45,14 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "install.sh: --version requires a value" >&2; exit 2; }
       VERSION="$2"
       shift 2
+      ;;
+    --prerelease)
+      PRERELEASE=1
+      shift
+      ;;
+    --sync-skills)
+      SYNC_SKILLS=1
+      shift
       ;;
     --bin)
       [ "$#" -ge 2 ] || { echo "install.sh: --bin requires a value" >&2; exit 2; }
@@ -119,6 +132,21 @@ resolve_release_tag() {
     esac
     return
   fi
+  if [ "${PRERELEASE}" = "1" ]; then
+    atom_url="https://github.com/${REPO}/releases.atom"
+    releases_atom="$(curl -fsSL --proto '=https' --tlsv1.2 "${atom_url}")"
+    tag="$(printf '%s\n' "${releases_atom}" \
+      | sed -n 's|.*/releases/tag/\([^"/?<]*\)".*|\1|p' \
+      | head -n 1)"
+    case "${tag}" in
+      v*) printf '%s' "${tag}" ;;
+      *)
+        echo "install.sh: failed to resolve latest pre-release tag from '${atom_url}'" >&2
+        exit 1
+        ;;
+    esac
+    return
+  fi
   resolved_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   tag="${resolved_url##*/}"
   case "${tag}" in
@@ -194,6 +222,14 @@ case "${BIN_SELECTION}" in
     install_one oms
     ;;
 esac
+
+if [ "${SYNC_SKILLS}" = "1" ]; then
+  if [ -x "${INSTALL_DIR}/om" ]; then
+    "${INSTALL_DIR}/om" agent-skills sync
+  else
+    echo "install.sh: skipping --sync-skills because 'om' was not installed (use --bin om or --bin all)" >&2
+  fi
+fi
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;

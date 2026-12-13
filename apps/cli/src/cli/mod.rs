@@ -5,6 +5,7 @@
 //! Modular CLI frontend for `om`: multi-machine pairing, streaming terminal REPL (`chat`),
 //! scriptable `ask`, and complete Control Plane console.
 
+pub mod agent_skills;
 pub mod ask;
 pub mod attach;
 pub mod blob;
@@ -33,11 +34,13 @@ pub mod timeline;
 pub mod token;
 pub mod trace;
 pub mod ui;
+pub mod update;
 pub mod usage;
 
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::ReasoningEffort;
@@ -69,6 +72,7 @@ impl From<ReasoningEffortArg> for ReasoningEffort {
     }
 }
 
+use crate::cli::agent_skills::{AgentSkillsCommand, run_agent_skills};
 use crate::cli::ask::{AskArgs, run_ask};
 use crate::cli::blob::{BlobCommand, run_blob};
 use crate::cli::bot::{BotCommand, run_bot};
@@ -93,13 +97,25 @@ use crate::cli::status::run_status;
 use crate::cli::timeline::{TimelineCommand, run_timeline};
 use crate::cli::token::{TokenCommand, run_token};
 use crate::cli::trace::{TraceCommand, run_trace};
+use crate::cli::update::{
+    UpdateArgs, emit_cached_drift_notices, maybe_spawn_update_cache_refresh, run_update,
+};
 use crate::cli::usage::{UsageArgs, run_usage};
 use crate::env::{
     OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_MACHINE,
     OMACHINE_TOKEN, default_cli_dir,
 };
 use crate::error::Result;
+use crate::layout::ClientLayout;
 use crate::target::TargetOptions;
+
+const AGENT_QUICKSTART_HELP: &str = "\
+AGENT QUICKSTART:
+  Structured reads:  pass global `--json` on any command (stdout stays pure JSON; drift notices go to stderr)
+  Live discovery:    `om <cmd> --help`, `om control list --json`, `om control inspect <ns> --json`
+  Bundled skills:    `om agent-skills read omachine-shared` · `om agent-skills sync`
+  Updates & drift:   `om update --check --json` · disable notices via `OMACHINE_NO_UPDATE_CHECK=1`
+  Safety boundary:   confirm with the user before destructive, trust-change, or upgrade actions";
 
 /// Top-level `om` command-line arguments.
 #[derive(Parser)]
@@ -107,7 +123,8 @@ use crate::target::TargetOptions;
     name = "om",
     version,
     about = "Cross-platform terminal client and operator console for O-Machine",
-    long_about = None
+    long_about = None,
+    after_help = AGENT_QUICKSTART_HELP
 )]
 pub struct Cli {
     /// Local client home directory storing `machines.toml`, `0600 tokens/`, and `history.txt`.
@@ -300,15 +317,41 @@ pub enum Command {
         #[command(subcommand)]
         command: BlobCommand,
     },
+    /// Manage bundled local AI coding-agent skills (`list`, `read`, `status`, `sync`, `remove`).
+    AgentSkills {
+        /// Local external coding-agent skill action to execute.
+        #[command(subcommand)]
+        command: AgentSkillsCommand,
+    },
+    /// Check for newer `om` releases, self-update with SHA-256 verification, and refresh local agent skills.
+    Update(UpdateArgs),
     /// Dispatch any unknown `<name>` subcommand to a companion `om-<name>` extension binary.
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
 
+const fn should_emit_drift_notices(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Chat(_) | Command::Ask(_) | Command::AgentSkills { .. } | Command::Update(_)
+    )
+}
+
 /// Parses process arguments and executes the selected CLI subcommand.
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    dispatch(cli).await
+    if !should_emit_drift_notices(&cli.command) {
+        return dispatch(cli).await;
+    }
+    let layout = ClientLayout::new(&cli.cli_dir);
+    let json_out = cli.json;
+    let refresh_handle = maybe_spawn_update_cache_refresh(&layout, cli.allow_insecure_http);
+    let result = dispatch(cli).await;
+    if let Some(handle) = refresh_handle {
+        let _ = tokio::time::timeout(Duration::from_millis(150), handle).await;
+    }
+    emit_cached_drift_notices(&layout, json_out);
+    result
 }
 
 /// Dispatches a parsed [`Cli`] command tree (shared by [`run`] and integration tests).
@@ -348,6 +391,10 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Events { command } => Box::pin(run_events(&target_opts, command, json_out)).await,
         Command::Ext { command } => Box::pin(run_ext(&target_opts, command, json_out)).await,
         Command::Blob { command } => Box::pin(run_blob(&target_opts, command, json_out)).await,
+        Command::AgentSkills { command } => {
+            run_agent_skills(&target_opts.cli_dir, command, json_out)
+        }
+        Command::Update(args) => Box::pin(run_update(&target_opts, &args, json_out)).await,
         Command::External(args) => {
             Box::pin(run_external_subcommand(&target_opts, json_out, &args)).await
         }

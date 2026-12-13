@@ -24,6 +24,7 @@ pub(super) async fn dispatch(
     match op {
         "status" => Ok(json!({
             "metrics": gw.metrics.snapshot(),
+            "version": env!("CARGO_PKG_VERSION"),
             "platform": proto::current_platform_target(),
             "active_sources": gw.active_sources().as_ref(),
             "bots": gw.bots.roster_snapshot().as_ref(),

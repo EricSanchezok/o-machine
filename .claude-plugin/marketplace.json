@@ -1,0 +1,22 @@
+{
+  "name": "o-machine",
+  "owner": {
+    "name": "O-Machine"
+  },
+  "metadata": {
+    "description": "Official O-Machine plugin marketplace exporting external AI agent skills for the om/oms CLI."
+  },
+  "plugins": [
+    {
+      "name": "o-machine",
+      "source": "./",
+      "description": "Install, deploy, configure, and operate O-Machine servers and extensions via om / oms.",
+      "version": "0.1.0-alpha.6",
+      "skills": [
+        "./skills/omachine-shared",
+        "./skills/omachine-setup",
+        "./skills/omachine-ops"
+      ]
+    }
+  ]
+}

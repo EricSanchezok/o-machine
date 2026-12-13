@@ -5,6 +5,7 @@
 //! Live runtime status overview command (`om status`).
 
 use crate::cli::ui::{print_json, print_status_card};
+use crate::cli::update::emit_server_skew_notice;
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
@@ -20,6 +21,9 @@ pub async fn run_status(target_opts: &TargetOptions, json_out: bool) -> Result<(
             &target.client.active_endpoint(),
             &snapshot,
         );
+    }
+    if let Some(server_version) = &snapshot.version {
+        emit_server_skew_notice(server_version, json_out);
     }
     Ok(())
 }

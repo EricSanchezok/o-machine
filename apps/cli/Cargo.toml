@@ -28,6 +28,7 @@ clap.workspace = true
 cliclack.workspace = true
 infer.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,9 +39,12 @@ zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+flate2.workspace = true
 kernel.workspace = true
 o-machine-server = { path = "../server" }
 storage.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

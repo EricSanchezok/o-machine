@@ -173,6 +173,54 @@ async function readExtensionVersions(repoRoot) {
   return out;
 }
 
+const CLAUDE_PLUGIN_MANIFEST = '.claude-plugin/plugin.json';
+const CLAUDE_MARKETPLACE_MANIFEST = '.claude-plugin/marketplace.json';
+
+async function readClaudePluginVersions(repoRoot) {
+  const out = [];
+  const pluginPath = path.join(repoRoot, CLAUDE_PLUGIN_MANIFEST);
+  const pluginJson = JSON.parse(await readFile(pluginPath, 'utf8'));
+  if (typeof pluginJson.version !== 'string' || !pluginJson.version.trim()) {
+    throw new Error(`${CLAUDE_PLUGIN_MANIFEST}: missing string 'version' field`);
+  }
+  out.push({ rel: CLAUDE_PLUGIN_MANIFEST, version: pluginJson.version.trim() });
+
+  const marketplacePath = path.join(repoRoot, CLAUDE_MARKETPLACE_MANIFEST);
+  const marketplaceJson = JSON.parse(await readFile(marketplacePath, 'utf8'));
+  if (!Array.isArray(marketplaceJson.plugins) || marketplaceJson.plugins.length === 0) {
+    throw new Error(`${CLAUDE_MARKETPLACE_MANIFEST}: missing non-empty 'plugins' array`);
+  }
+  for (const entry of marketplaceJson.plugins) {
+    if (typeof entry?.version !== 'string' || !entry.version.trim()) {
+      throw new Error(
+        `${CLAUDE_MARKETPLACE_MANIFEST}: plugin '${entry?.name ?? '<unnamed>'}' missing string 'version' field`,
+      );
+    }
+    out.push({
+      rel: `${CLAUDE_MARKETPLACE_MANIFEST}[${entry.name ?? 'plugin'}]`,
+      version: entry.version.trim(),
+    });
+  }
+  return out;
+}
+
+async function bumpClaudePluginVersions(repoRoot, nextVersion) {
+  const pluginPath = path.join(repoRoot, CLAUDE_PLUGIN_MANIFEST);
+  const pluginJson = JSON.parse(await readFile(pluginPath, 'utf8'));
+  pluginJson.version = nextVersion;
+  await writeFile(pluginPath, `${JSON.stringify(pluginJson, null, 2)}\n`, 'utf8');
+
+  const marketplacePath = path.join(repoRoot, CLAUDE_MARKETPLACE_MANIFEST);
+  const marketplaceJson = JSON.parse(await readFile(marketplacePath, 'utf8'));
+  if (!Array.isArray(marketplaceJson.plugins) || marketplaceJson.plugins.length === 0) {
+    throw new Error(`${CLAUDE_MARKETPLACE_MANIFEST}: missing non-empty 'plugins' array`);
+  }
+  for (const entry of marketplaceJson.plugins) {
+    entry.version = nextVersion;
+  }
+  await writeFile(marketplacePath, `${JSON.stringify(marketplaceJson, null, 2)}\n`, 'utf8');
+}
+
 async function readCargoLockWorkspaceVersions(repoRoot) {
   const lockPath = path.join(repoRoot, 'Cargo.lock');
   const raw = await readFile(lockPath, 'utf8');
@@ -342,6 +390,16 @@ async function runCheck(flags) {
     }
   }
 
+  const pluginVersions = await readClaudePluginVersions(REPO_ROOT);
+  for (const plugin of pluginVersions) {
+    parseSemVer(plugin.version);
+    if (plugin.version !== parsedWorkspace.version) {
+      throw new Error(
+        `version drift: ${plugin.rel} has version '${plugin.version}', expected workspace version '${parsedWorkspace.version}'`,
+      );
+    }
+  }
+
   const lockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT);
   if (lockMembers.length === 0) {
     throw new Error('Cargo.lock contains zero workspace member entries');
@@ -420,6 +478,8 @@ async function runBump(positionals, flags) {
     await writeFile(manifestPath, updated, 'utf8');
   }
 
+  await bumpClaudePluginVersions(REPO_ROOT, info.version);
+
   if (!flags['skip-cargo-lock']) {
     execFileSync('cargo', ['update', '--workspace'], {
       cwd: REPO_ROOT,
@@ -445,7 +505,7 @@ async function runBump(positionals, flags) {
   await writeFile(changelogPath, updatedChangelog, 'utf8');
 
   console.log(
-    `bumped workspace + ${manifests.length} extensions + Cargo.lock + CHANGELOG.md -> v${info.version} (prev=${prevTag || 'none'})`,
+    `bumped workspace + ${manifests.length} extensions + .claude-plugin + Cargo.lock + CHANGELOG.md -> v${info.version} (prev=${prevTag || 'none'})`,
   );
 }
 

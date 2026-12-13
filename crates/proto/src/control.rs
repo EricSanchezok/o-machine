@@ -155,6 +155,9 @@ pub struct ControlServiceSummary {
 pub struct StatusSnapshot {
     /// Point-in-time kernel gauges and monotonic counters.
     pub metrics: MetricsSnapshot,
+    /// Optional server build version (`SemVer` string, e.g. `"0.1.0-alpha.7"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// Optional server host platform target (`<os>-<arch>`, e.g. `"linux-x86_64"`, `"macos-aarch64"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,

@@ -68,6 +68,9 @@ pub fn render_status_string(
         ("Machine", machine_label.to_owned()),
         ("Endpoint", endpoint.to_owned()),
     ];
+    if let Some(version) = &snapshot.version {
+        rows.push(("Version", format_status_version(version, mode)));
+    }
     if let Some(platform) = &snapshot.platform {
         rows.push(("Platform", platform.clone()));
     }
@@ -145,6 +148,18 @@ pub fn render_status_string(
         render_header("Status", mode),
         render_kv_table(&rows, mode)
     )
+}
+
+fn format_status_version(version: &str, mode: ColorMode) -> String {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    if version == cli_version {
+        format!("v{version}")
+    } else {
+        format!(
+            "v{version} {}",
+            warning_badge(&format!("CLI is v{cli_version}"), mode)
+        )
+    }
 }
 
 /// Renders a specialist Bot roster table string (shared by `om bot list` and REPL `/bots`).

@@ -12,6 +12,8 @@
 //! ├── extensions/           (0700)
 //! │   ├── cache/            (0700) Content-addressed `<id>/<version>/<sha256>/om-<id>` binaries
 //! │   └── bindings.toml     Per-machine companion CLI version/SHA-256 bindings
+//! ├── agent-skills.stamp    Version & synced directories for local external AI agent skills
+//! ├── update-check.json     24-hour cached GitHub Releases check metadata
 //! └── history.txt           (0600) Persistent interactive chat REPL history
 //! ```
 
@@ -34,6 +36,10 @@ pub const EXTENSIONS_CACHE_DIR_NAME: &str = "cache";
 pub const EXTENSION_BINDINGS_FILE_NAME: &str = "bindings.toml";
 /// Filename of the persistent interactive `chat` REPL line history.
 pub const HISTORY_FILE_NAME: &str = "history.txt";
+/// Filename of the local external coding-agent skill sync stamp (`agent-skills.stamp`).
+pub const AGENT_SKILLS_STAMP_FILE: &str = "agent-skills.stamp";
+/// Filename of the 24-hour cached GitHub Releases check file (`update-check.json`).
+pub const UPDATE_CACHE_FILE: &str = "update-check.json";
 
 const MAX_MACHINE_NAME_LEN: usize = 64;
 
@@ -144,6 +150,18 @@ impl ClientLayout {
     #[must_use]
     pub fn history_path(&self) -> PathBuf {
         self.root.join(HISTORY_FILE_NAME)
+    }
+
+    /// Path to the local external coding-agent skills stamp (`<root_dir>/agent-skills.stamp`).
+    #[must_use]
+    pub fn agent_skills_stamp_path(&self) -> PathBuf {
+        self.root.join(AGENT_SKILLS_STAMP_FILE)
+    }
+
+    /// Path to the 24-hour cached CLI update check metadata (`<root_dir>/update-check.json`).
+    #[must_use]
+    pub fn update_cache_path(&self) -> PathBuf {
+        self.root.join(UPDATE_CACHE_FILE)
     }
 
     /// Ensures `<root_dir>`, `<root_dir>/tokens`, `<root_dir>/extensions`, and

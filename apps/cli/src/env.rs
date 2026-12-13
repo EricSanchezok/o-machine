@@ -11,11 +11,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use host::env::{
+    ENV_HOME, ENV_USERPROFILE, env_status_snapshot_from as host_env_status_snapshot_from,
+    resolve_home_subdir_from,
+};
 pub use host::env::{
     EnvVarSpec, EnvVarStatus, NO_COLOR, TerminalGraphics, detect_terminal_graphics_from,
-};
-use host::env::{
-    env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
 };
 use host::extension::{
     OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP, OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT,
@@ -44,6 +45,12 @@ pub const OMACHINE_JSON: &str = OMACHINE_CLI_ENV_JSON;
 pub const OMACHINE_ALLOW_INSECURE_HTTP: &str = OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
 /// Overrides the default static `registry.json` URL/path used by `om ext search` and `om ext install <id>`.
 pub const OMACHINE_EXT_REGISTRY: &str = "OMACHINE_EXT_REGISTRY";
+/// Disables automatic update/skill-drift background checks and `stderr` notices when set.
+pub const OMACHINE_NO_UPDATE_CHECK: &str = "OMACHINE_NO_UPDATE_CHECK";
+/// Optional GitHub Releases API base URL override used by `om update` (defaults to official repo).
+pub const OMACHINE_RELEASE_API_BASE: &str = "OMACHINE_RELEASE_API_BASE";
+/// Optional release asset download base URL override used by `om update` (defaults to official repo).
+pub const OMACHINE_RELEASE_DOWNLOAD_BASE: &str = "OMACHINE_RELEASE_DOWNLOAD_BASE";
 
 const ENV_HOSTNAME: &str = "HOSTNAME";
 const ENV_HOST: &str = "HOST";
@@ -108,6 +115,27 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         description: "Static extension registry.json URL or local file path for om ext search/install",
     },
     EnvVarSpec {
+        name: OMACHINE_NO_UPDATE_CHECK,
+        scope: "updates",
+        default_hint: "<unset>",
+        sensitive: false,
+        description: "Disables background CLI release checks and stderr update/skill-drift notices when set",
+    },
+    EnvVarSpec {
+        name: OMACHINE_RELEASE_API_BASE,
+        scope: "updates",
+        default_hint: "https://api.github.com/repos/EricSanchezok/o-machine",
+        sensitive: false,
+        description: "Override GitHub Releases API base URL queried by om update",
+    },
+    EnvVarSpec {
+        name: OMACHINE_RELEASE_DOWNLOAD_BASE,
+        scope: "updates",
+        default_hint: "https://github.com/EricSanchezok/o-machine/releases/download",
+        sensitive: false,
+        description: "Override release asset download base URL used by om update",
+    },
+    EnvVarSpec {
         name: NO_COLOR,
         scope: "terminal",
         default_hint: "<unset>",
@@ -126,6 +154,53 @@ pub fn process_var(name: &str) -> Option<String> {
 #[must_use]
 pub fn is_no_color_set() -> bool {
     std::env::var_os(NO_COLOR).is_some()
+}
+
+/// Returns `true` when `OMACHINE_NO_UPDATE_CHECK` disables update/drift checks and `stderr` notices.
+#[must_use]
+pub fn is_update_check_disabled() -> bool {
+    is_update_check_disabled_from(process_var)
+}
+
+/// Pure testable variant of [`is_update_check_disabled`] using an injectable lookup closure.
+#[must_use]
+pub fn is_update_check_disabled_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    let Some(raw) = lookup(OMACHINE_NO_UPDATE_CHECK) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("0")
+        && !trimmed.eq_ignore_ascii_case("false")
+}
+
+/// Returns the optional trimmed `OMACHINE_RELEASE_API_BASE` override.
+#[must_use]
+pub fn release_api_base() -> Option<String> {
+    process_var(OMACHINE_RELEASE_API_BASE)
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Returns the optional trimmed `OMACHINE_RELEASE_DOWNLOAD_BASE` override.
+#[must_use]
+pub fn release_download_base() -> Option<String> {
+    process_var(OMACHINE_RELEASE_DOWNLOAD_BASE)
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves the current user's home directory (`HOME` on Unix, `USERPROFILE` on Windows).
+#[must_use]
+pub fn resolve_home_dir() -> Option<PathBuf> {
+    for key in [ENV_HOME, ENV_USERPROFILE] {
+        if let Some(val) = std::env::var_os(key)
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    None
 }
 
 /// Auto-detects [`ColorMode`] from `stdout` TTY state and the process `NO_COLOR` flag.
@@ -196,12 +271,16 @@ pub fn env_status_snapshot_from(
     host_env_status_snapshot_from(ENV_SPECS, lookup)
 }
 
+/// Returns the path of the currently executing `om` binary, if resolvable.
+#[must_use]
+pub fn current_exe_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
 /// Returns the parent directory of the running `om` executable, if resolvable.
 #[must_use]
 pub fn current_exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+    current_exe_path().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
 /// Searches the process `PATH` for an executable regular file named `binary_name`.
