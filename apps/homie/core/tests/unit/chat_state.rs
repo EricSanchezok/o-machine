@@ -1,0 +1,429 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::path::Path;
+
+use o_machine_homie_core::contract::{
+    ChatDeliveryState, ChatPart, ChatPresenceKind, MessageOrigin, MessageOriginKind,
+};
+use o_machine_homie_core::runtime::{
+    ChatState, ForegroundActivity, detect_attachment_mime, extract_bubble_preview,
+    format_tool_args_json, format_tool_output, summarize_tool_args,
+};
+use proto::SourceId;
+use proto::event::{
+    AssistantTurn, Event, EventKind, EventStream, Part, Source, StreamFrame, TrajectoryTrigger,
+};
+use serde_json::json;
+
+use crate::TestResult;
+
+fn sample_user_event(id: u64, text: &str, key: Option<&str>, reply_to: Option<u64>) -> Event {
+    Event {
+        id,
+        stream: EventStream::Foreground,
+        created_at: 1_700_000_000_000 + i64::try_from(id).unwrap_or(0),
+        source: None,
+        kind: EventKind::User {
+            parts: vec![Part::Text {
+                text: text.to_owned(),
+            }],
+        },
+        interrupted: false,
+        idempotency_key: key.map(ToOwned::to_owned),
+        reply_to,
+    }
+}
+
+fn sample_assistant_event(id: u64, text: &str, reply_to: Option<u64>) -> Event {
+    Event {
+        id,
+        stream: EventStream::Foreground,
+        created_at: 1_700_000_000_000 + i64::try_from(id).unwrap_or(0),
+        source: None,
+        kind: EventKind::Assistant(AssistantTurn {
+            parts: vec![Part::Text {
+                text: text.to_owned(),
+            }],
+            calls: Vec::new(),
+            reasoning: Vec::new(),
+        }),
+        interrupted: false,
+        idempotency_key: None,
+        reply_to,
+    }
+}
+
+#[test]
+fn bubble_preview_preserves_paragraphs_and_enforces_900_char_budget() -> TestResult {
+    let multi_para = "这问题好 👇\n\n\n**1. 先干一件小事**\n\n比如摸一下西红柿。";
+    let (preview, truncated) = extract_bubble_preview(&sample_assistant_event(1, multi_para, None))
+        .ok_or("missing assistant preview")?;
+    assert_eq!(
+        preview,
+        "这问题好 👇\n\n**1. 先干一件小事**\n\n比如摸一下西红柿。"
+    );
+    assert!(!truncated);
+
+    let with_code = "示例：\n```rust\nfn main() {}\n```";
+    let (_, code_truncated) = extract_bubble_preview(&sample_assistant_event(2, with_code, None))
+        .ok_or("missing code preview")?;
+    assert!(code_truncated);
+
+    let long = "啊".repeat(950);
+    let (clipped, long_truncated) = extract_bubble_preview(&sample_assistant_event(3, &long, None))
+        .ok_or("missing long preview")?;
+    assert!(long_truncated);
+    assert_eq!(clipped.chars().count(), 900);
+    assert!(clipped.ends_with('…'));
+    Ok(())
+}
+
+fn submit_user_message(chat: &mut ChatState, key: &str, text: &str) {
+    chat.record_pending(
+        key.to_owned(),
+        vec![ChatPart::Text {
+            text: text.to_owned(),
+        }],
+        None,
+    );
+}
+
+#[test]
+fn concurrent_turns_track_independent_delivery_out_of_order_reply_and_quotes() {
+    let mut chat = ChatState::default();
+
+    // User submits message A (kA) -> Ack(101) -> TrajectoryBound(turn 11).
+    submit_user_message(&mut chat, "kA", "帮我查一下 Mac 磁盘和编译缓存");
+    assert_eq!(chat.snapshot().activity.active_count, 1);
+    chat.apply_ack("kA", 101);
+    let _ = chat.ingest_live_event(&sample_user_event(
+        101,
+        "帮我查一下 Mac 磁盘和编译缓存",
+        Some("kA"),
+        None,
+    ));
+    assert!(chat.apply_stream_frame(
+        11,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(101))],
+            base_version: 1,
+        },
+    ));
+
+    // User submits message B (kB) while turn 11 is still working; TrajectoryBound arrives BEFORE Ack!
+    submit_user_message(&mut chat, "kB", "今天上海天气怎么样？");
+    let _ = chat.apply_stream_frame(
+        12,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(102))],
+            base_version: 1,
+        },
+    );
+    chat.apply_ack("kB", 102);
+    let _ = chat.ingest_live_event(&sample_user_event(
+        102,
+        "今天上海天气怎么样？",
+        Some("kB"),
+        None,
+    ));
+
+    // Both trajectories run concurrently; token deltas do NOT spuriously trigger snapshot changes.
+    assert!(!chat.apply_stream_frame(
+        11,
+        &StreamFrame::Reasoning {
+            text: "thinking".to_owned(),
+        },
+    ));
+    let snap_both = chat.snapshot();
+    assert_eq!(snap_both.activity.active_count, 2);
+    assert_eq!(snap_both.activity.kind, ChatPresenceKind::Thinking);
+    assert_eq!(
+        snap_both.messages[0].delivery,
+        ChatDeliveryState::Processing { turn_id: 11 }
+    );
+    assert_eq!(
+        snap_both.messages[1].delivery,
+        ChatDeliveryState::Processing { turn_id: 12 }
+    );
+
+    // Turn 12 replies FIRST to adjacent message B (102) -> no quote preview needed; A stays Processing!
+    let reply_b = sample_assistant_event(103, "今天上海晴，22℃。", Some(102));
+    assert_eq!(chat.non_adjacent_reply_preview(&reply_b), None);
+    let _ = chat.ingest_live_event(&reply_b);
+    let _ = chat.apply_stream_frame(12, &StreamFrame::End { event_id: None });
+
+    let snap_after_b = chat.snapshot();
+    assert_eq!(snap_after_b.activity.active_count, 1);
+    assert_eq!(
+        snap_after_b.messages[0].delivery,
+        ChatDeliveryState::Processing { turn_id: 11 }
+    );
+    assert_eq!(
+        snap_after_b.messages[1].delivery,
+        ChatDeliveryState::Settled
+    );
+
+    // Turn 11 runs a tool (`Working`) and later replies out-of-order to A (101) -> quote preview populated!
+    assert!(chat.apply_stream_frame(
+        11,
+        &StreamFrame::CapabilityCall {
+            call_id: "c1".to_owned(),
+            name: "workspace_exec".to_owned(),
+            args: json!({ "command": "df -h" }),
+        },
+    ));
+    assert_eq!(chat.snapshot().activity.kind, ChatPresenceKind::Working);
+    let _ = chat.apply_stream_frame(
+        11,
+        &StreamFrame::CapabilityResult {
+            call_id: "c1".to_owned(),
+            name: "workspace_exec".to_owned(),
+            parts: vec![Part::text("ok")],
+            is_error: false,
+            staged: true,
+        },
+    );
+
+    let reply_a = sample_assistant_event(104, "编译缓存占用 18.4 GB。", Some(101));
+    assert_eq!(
+        chat.non_adjacent_reply_preview(&reply_a).as_deref(),
+        Some("帮我查一下 Mac 磁盘和编译缓存")
+    );
+    let _ = chat.ingest_live_event(&reply_a);
+    let _ = chat.apply_stream_frame(11, &StreamFrame::End { event_id: None });
+
+    let final_snap = chat.snapshot();
+    assert_eq!(final_snap.activity.active_count, 0);
+    assert_eq!(final_snap.activity.kind, ChatPresenceKind::Idle);
+    assert_eq!(final_snap.messages[0].delivery, ChatDeliveryState::Settled);
+    assert_eq!(final_snap.messages[3].reply_to, Some(101));
+}
+
+#[test]
+fn coalesced_rebased_cancelled_and_failed_turns_preserve_im_honesty() {
+    let mut chat = ChatState::default();
+
+    // Message 201 -> turn 21, Message 202 -> turn 22 coalesced into 21.
+    chat.record_pending(
+        "k1".to_owned(),
+        vec![ChatPart::Text {
+            text: "A".to_owned(),
+        }],
+        None,
+    );
+    chat.apply_ack("k1", 201);
+    let _ = chat.ingest_live_event(&sample_user_event(201, "A", Some("k1"), None));
+    let _ = chat.apply_stream_frame(
+        21,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(201))],
+            base_version: 2,
+        },
+    );
+
+    chat.record_pending(
+        "k2".to_owned(),
+        vec![ChatPart::Text {
+            text: "B".to_owned(),
+        }],
+        None,
+    );
+    chat.apply_ack("k2", 202);
+    let _ = chat.ingest_live_event(&sample_user_event(202, "B", Some("k2"), None));
+    let _ = chat.apply_stream_frame(
+        22,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(202))],
+            base_version: 2,
+        },
+    );
+
+    // Coalesce turn 22 into turn 21 -> active_count drops to 1 and both messages point to turn 21.
+    let _ = chat.apply_stream_frame(22, &StreamFrame::TrajectoryCoalesced { into_turn_id: 21 });
+    let _ = chat.apply_stream_frame(22, &StreamFrame::End { event_id: None });
+    let coalesced_snap = chat.snapshot();
+    assert_eq!(coalesced_snap.activity.active_count, 1);
+    assert_eq!(
+        coalesced_snap.messages[0].delivery,
+        ChatDeliveryState::Processing { turn_id: 21 }
+    );
+    assert_eq!(
+        coalesced_snap.messages[1].delivery,
+        ChatDeliveryState::Processing { turn_id: 21 }
+    );
+
+    // Rebase keeps turn 21 quietly thinking.
+    let _ = chat.apply_stream_frame(
+        21,
+        &StreamFrame::TrajectoryRebased {
+            base_version: 3,
+            retry: 1,
+        },
+    );
+    assert_eq!(chat.activity(), ForegroundActivity::Reasoning);
+
+    // Error followed by End without any assistant reply marks both bound messages Failed.
+    let _ = chat.apply_stream_frame(
+        21,
+        &StreamFrame::Error {
+            code: "oracle_failed".to_owned(),
+            message: "quota exceeded".to_owned(),
+            retryable: false,
+        },
+    );
+    let _ = chat.apply_stream_frame(21, &StreamFrame::End { event_id: None });
+    let failed_snap = chat.snapshot();
+    assert_eq!(failed_snap.activity.active_count, 0);
+    assert_eq!(
+        failed_snap.messages[0].delivery,
+        ChatDeliveryState::Failed {
+            message: "quota exceeded".to_owned()
+        }
+    );
+    assert_eq!(
+        failed_snap.messages[1].delivery,
+        ChatDeliveryState::Failed {
+            message: "quota exceeded".to_owned()
+        }
+    );
+
+    // Cancelling one turn locally leaves sibling concurrent turns untouched.
+    let _ = chat.apply_stream_frame(
+        31,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![],
+            base_version: 4,
+        },
+    );
+    let _ = chat.apply_stream_frame(
+        32,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![],
+            base_version: 4,
+        },
+    );
+    assert_eq!(chat.snapshot().activity.active_count, 2);
+    chat.cancel_local_turn(Some(31));
+    assert_eq!(chat.snapshot().activity.active_count, 1);
+}
+
+#[test]
+fn pending_send_arms_thinking_and_rolls_back_cleanly() {
+    let mut chat = ChatState::default();
+    chat.record_pending(
+        "homie-key-1".to_owned(),
+        vec![ChatPart::Text {
+            text: "hi".to_owned(),
+        }],
+        Some(42),
+    );
+    assert_eq!(chat.activity(), ForegroundActivity::Reasoning);
+    assert_eq!(chat.snapshot().activity.active_count, 1);
+    assert_eq!(chat.snapshot().messages.len(), 1);
+    assert_eq!(chat.snapshot().messages[0].reply_to, Some(42));
+    assert_eq!(
+        chat.snapshot().messages[0].delivery,
+        ChatDeliveryState::Sending
+    );
+
+    chat.rollback_pending("homie-key-1");
+    assert!(chat.snapshot().messages.is_empty());
+    assert_eq!(chat.snapshot().activity.active_count, 0);
+    assert_eq!(chat.activity(), ForegroundActivity::Idle);
+}
+
+#[test]
+fn bot_tool_formatting_helpers_extract_priority_args_and_output() {
+    assert_eq!(
+        summarize_tool_args(&json!({ "command": "ls -la /tmp", "cwd": "/tmp" })),
+        "ls -la /tmp"
+    );
+    assert_eq!(
+        summarize_tool_args(&json!({ "content": "你的 Mac 已挂上 workspace 节点" })),
+        "你的 Mac 已挂上 workspace 节点"
+    );
+    assert_eq!(summarize_tool_args(&json!({})), "");
+    assert!(format_tool_args_json(&json!({ "a": 1 })).contains("\"a\": 1"));
+
+    let (summary, full) = format_tool_output(&[Part::text("line 1\nline 2")]);
+    assert_eq!(summary.as_deref(), Some("line 1 line 2"));
+    assert_eq!(full.as_deref(), Some("line 1\nline 2"));
+}
+
+#[test]
+fn detect_attachment_mime_refines_ooxml_zip_and_video_formats() {
+    let zip_magic = b"PK\x03\x04\x14\x00\x00\x00\x00\x00";
+    assert_eq!(
+        detect_attachment_mime(Path::new("中文报告.docx"), zip_magic),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("预算.xlsx"), zip_magic),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("演示.pptx"), zip_magic),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("归档.zip"), zip_magic),
+        "application/zip"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("数据表格.csv"), b"a,b\n1,2\n"),
+        "text/csv"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("录屏2026-12-13.mov"), b""),
+        "video/quicktime"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("icon.svg"), b"<?xml version=\"1.0\"?><svg/>"),
+        "image/svg+xml"
+    );
+}
+
+#[test]
+fn chat_state_attributes_non_self_user_events_and_keeps_self_silent() -> TestResult {
+    let mut chat = ChatState::default();
+    chat.set_self_source_id(Some("homie-mac".to_owned()));
+
+    let mut self_ev = sample_user_event(1, "你好", None, None);
+    self_ev.source = Some(Source::new(SourceId::new("homie-mac")?, "channel"));
+    let _ = chat.ingest_event(&self_ev);
+
+    let mut sched_ev = sample_user_event(2, "每日回顾", None, None);
+    sched_ev.source = Some(Source::new(SourceId::new("ext:scheduler")?, "extension"));
+    let _ = chat.ingest_event(&sched_ev);
+
+    let snap = chat.snapshot();
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].origin, None);
+    assert_eq!(
+        snap.messages[1].origin,
+        Some(MessageOrigin {
+            kind: MessageOriginKind::Scheduler,
+            label: None,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn forward_sync_without_has_more_override_preserves_backward_history_flag() {
+    let mut chat = ChatState::default();
+    let page = vec![
+        sample_user_event(10, "older", None, None),
+        sample_user_event(11, "newer", None, None),
+    ];
+    let _ = chat.ingest_events(&page, Some(true));
+    assert!(chat.snapshot().has_more_history);
+
+    // Simulates `DataServerFrame::Sync` passing `None`: must NEVER wipe `has_more_history`.
+    let sync_batch = vec![sample_user_event(12, "reconnected", None, None)];
+    let _ = chat.ingest_events(&sync_batch, None);
+    assert!(chat.snapshot().has_more_history);
+    assert_eq!(chat.last_seen_event_id(), 12);
+}

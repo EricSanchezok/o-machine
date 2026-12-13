@@ -1,0 +1,257 @@
+import { motion } from 'motion/react';
+import { type KeyboardEvent, lazy, Suspense, useState } from 'react';
+import { toast } from 'sonner';
+import { formatBridgeError } from '@/bridge/client';
+import type { ThemeMode } from '@/bridge/generated';
+import { useHomieStore } from '@/bridge/store';
+import { copyToClipboard } from '@/design/clipboard';
+import { cn } from '@/design/cn';
+import {
+  AppearanceIcon,
+  AutostartIcon,
+  CompanionIcon,
+  CopyIcon,
+  DarkThemeIcon,
+  DndIcon,
+  FolderIcon,
+  LightThemeIcon,
+  PinIcon,
+  ShortcutIcon,
+  SkinIcon,
+  SystemThemeIcon,
+} from '@/design/icons';
+import { SPRING_SNAPPY } from '@/design/motion';
+import { Button, ScrollArea, SectionGroup, SettingRow, Switch } from '@/design/primitives';
+import { HOMIE_SKINS, resolveSkinId } from '@/design/skins';
+
+const AvatarSkinPicker = lazy(() => import('@/avatar/boopface/AvatarSkinPicker'));
+
+const THEME_MODES: readonly {
+  id: ThemeMode;
+  label: string;
+  icon: typeof SystemThemeIcon;
+}[] = [
+  { id: 'system', label: '跟随系统', icon: SystemThemeIcon },
+  { id: 'light', label: '浅色', icon: LightThemeIcon },
+  { id: 'dark', label: '深色', icon: DarkThemeIcon },
+];
+
+function formatRecordedShortcut(ev: KeyboardEvent<HTMLButtonElement>): string | null {
+  if (ev.key === 'Escape') return null;
+  if (['Meta', 'Control', 'Alt', 'Shift'].includes(ev.key)) return null;
+
+  const parts: string[] = [];
+  if (ev.metaKey || ev.ctrlKey) parts.push('CmdOrCtrl');
+  if (ev.altKey) parts.push('Alt');
+  if (ev.shiftKey) parts.push('Shift');
+  if (parts.length === 0) return null;
+
+  const key = ev.key === ' ' ? 'Space' : ev.key.length === 1 ? ev.key.toUpperCase() : ev.key;
+  parts.push(key);
+  return parts.join('+');
+}
+
+export function SettingsView() {
+  const settings = useHomieStore((s) => s.settings);
+  const patchSettings = useHomieStore((s) => s.patchSettings);
+  const { preferences } = settings;
+  const activePanelSkin = resolveSkinId(preferences.panelSkin);
+
+  const [recordingShortcut, setRecordingShortcut] = useState(false);
+
+  async function applyPatch(patch: Parameters<typeof patchSettings>[0]) {
+    try {
+      await patchSettings(patch);
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  function handleShortcutKeyDown(ev: KeyboardEvent<HTMLButtonElement>) {
+    if (!recordingShortcut) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.key === 'Escape') {
+      setRecordingShortcut(false);
+      return;
+    }
+    const recorded = formatRecordedShortcut(ev);
+    if (!recorded) return;
+    setRecordingShortcut(false);
+    void applyPatch({ wakeShortcut: recorded }).then(() => {
+      toast.success(`已绑定 ${recorded}`);
+    });
+  }
+
+  async function handleCopyDataDir() {
+    const ok = await copyToClipboard(settings.dataDir, '已复制本地数据目录');
+    if (!ok) {
+      toast(settings.dataDir);
+    }
+  }
+
+  return (
+    <ScrollArea className="h-full" viewportClassName="px-6 py-5">
+      <div className="mx-auto max-w-2xl space-y-6 pb-4">
+        <SectionGroup title="外观与桌宠" description="实时同步主面板与桌宠视觉风格">
+          <SettingRow
+            icon={<AppearanceIcon className="h-4 w-4" />}
+            label="色彩模式"
+            description="跟随系统或固定浅色 / 深色"
+          >
+            <div className="flex items-center gap-0.5 rounded-pill bg-wash p-0.5">
+              {THEME_MODES.map((opt) => {
+                const Icon = opt.icon;
+                const active = preferences.theme === opt.id;
+                return (
+                  <motion.button
+                    key={opt.id}
+                    type="button"
+                    aria-label={opt.label}
+                    title={opt.label}
+                    whileTap={{ scale: 0.92 }}
+                    transition={SPRING_SNAPPY}
+                    onClick={() => void applyPatch({ theme: opt.id })}
+                    className={cn(
+                      'flex h-7 w-8 cursor-pointer items-center justify-center rounded-pill transition-all outline-none focus:outline-none',
+                      active ? 'homie-tactile text-primary' : 'text-muted hover:text-primary',
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                  </motion.button>
+                );
+              })}
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            icon={<SkinIcon className="h-4 w-4" />}
+            label="面板皮肤"
+            description="统一控制面板材质、强调色与图表色板"
+          >
+            <div className="flex items-center gap-1.5">
+              {HOMIE_SKINS.map((entry) => {
+                const active = activePanelSkin === entry.id;
+                return (
+                  <motion.button
+                    key={entry.id}
+                    type="button"
+                    whileTap={{ scale: 0.94 }}
+                    transition={SPRING_SNAPPY}
+                    onClick={() => void applyPatch({ panelSkin: entry.id })}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-medium transition-all outline-none focus:outline-none',
+                      active
+                        ? 'homie-tactile text-primary'
+                        : 'bg-wash text-muted hover:text-primary',
+                    )}
+                  >
+                    <span className={cn('h-2.5 w-2.5 rounded-pill', entry.swatchClass)} />
+                    <span>{entry.label}</span>
+                  </motion.button>
+                );
+              })}
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            icon={<CompanionIcon className="h-4 w-4" />}
+            label="桌宠造型"
+            description={`188 款 3D 材质 · 当前 ${preferences.avatarSize}px / 圆润度 ${preferences.avatarRoundness}`}
+          >
+            <Suspense
+              fallback={<span className="inline-flex h-7 w-28 rounded-pill bg-wash" aria-hidden />}
+            >
+              <AvatarSkinPicker
+                panelSkin={activePanelSkin}
+                avatarSkin={preferences.avatarSkin}
+                avatarRoundness={preferences.avatarRoundness}
+                avatarSize={preferences.avatarSize}
+                onChangeSkin={(avatarSkin) => void applyPatch({ avatarSkin })}
+                onChangeRoundness={(avatarRoundness) => void applyPatch({ avatarRoundness })}
+                onChangeSize={(avatarSize) => void applyPatch({ avatarSize })}
+              />
+            </Suspense>
+          </SettingRow>
+        </SectionGroup>
+
+        <SectionGroup title="陪伴与提醒" description="控制桌宠悬浮层级与消息打扰方式">
+          <SettingRow
+            icon={<DndIcon className="h-4 w-4" />}
+            label="勿扰休眠"
+            description="闭眼休息并静默后台通知，主动在桌宠发消息时自动唤醒"
+          >
+            <Switch
+              label="勿扰"
+              checked={preferences.dnd}
+              onCheckedChange={(dnd) => void applyPatch({ dnd })}
+            />
+          </SettingRow>
+
+          <SettingRow
+            icon={<PinIcon className="h-4 w-4" />}
+            label="桌宠置顶"
+            description="始终悬浮于其他桌面应用之上"
+          >
+            <Switch
+              label="桌宠置顶"
+              checked={preferences.petAlwaysOnTop}
+              onCheckedChange={(petAlwaysOnTop) => void applyPatch({ petAlwaysOnTop })}
+            />
+          </SettingRow>
+        </SectionGroup>
+
+        <SectionGroup title="系统与快捷键">
+          <SettingRow
+            icon={<ShortcutIcon className="h-4 w-4" />}
+            label="全局唤醒键"
+            description="随时在桌宠下方唤起快捷输入框"
+          >
+            <motion.button
+              type="button"
+              data-recording-shortcut={recordingShortcut ? 'true' : undefined}
+              whileTap={{ scale: 0.95 }}
+              transition={SPRING_SNAPPY}
+              onClick={() => setRecordingShortcut((v) => !v)}
+              onBlur={() => setRecordingShortcut(false)}
+              onKeyDown={handleShortcutKeyDown}
+              className={cn(
+                'cursor-pointer rounded-pill px-3 py-1 font-mono text-xs transition-all outline-none',
+                recordingShortcut
+                  ? 'homie-tactile-accent text-accent-fg'
+                  : 'homie-tactile text-primary',
+              )}
+            >
+              {recordingShortcut ? '按下组合键…' : preferences.wakeShortcut}
+            </motion.button>
+          </SettingRow>
+
+          <SettingRow
+            icon={<AutostartIcon className="h-4 w-4" />}
+            label="开机启动"
+            description="登录系统后自动启动 Homie 桌宠"
+          >
+            <Switch
+              label="开机启动"
+              checked={preferences.launchAtLogin}
+              onCheckedChange={(launchAtLogin) => void applyPatch({ launchAtLogin })}
+            />
+          </SettingRow>
+        </SectionGroup>
+
+        <SectionGroup title="本地存储">
+          <SettingRow
+            icon={<FolderIcon className="h-4 w-4" />}
+            label="配置与令牌目录"
+            description={settings.dataDir}
+          >
+            <Button size="sm" variant="soft" onClick={() => void handleCopyDataDir()}>
+              <CopyIcon className="h-3.5 w-3.5" />
+              <span>复制路径</span>
+            </Button>
+          </SettingRow>
+        </SectionGroup>
+      </div>
+    </ScrollArea>
+  );
+}

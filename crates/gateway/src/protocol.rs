@@ -233,14 +233,126 @@ impl ByteRange {
     }
 }
 
-/// Strips CR/LF/control characters from optional filename headers to prevent HTTP header injection.
+/// Maximum UTF-8 byte length preserved for optional blob filenames (`x-blob-name` / `?name=`).
+pub const MAX_BLOB_NAME_BYTES: usize = 255;
+
+/// Normalizes an optional blob filename for safe HTTP header transmission and RFC 6266 §4.3
+/// attachment downloads: keeps only the final path segment (stripping `/` and `\`), strips
+/// CR/LF/control characters, rejects `.` and `..`, and truncates on a UTF-8 boundary to
+/// [`MAX_BLOB_NAME_BYTES`].
+#[must_use]
 pub fn sanitize_header_filename(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|ch| !ch.is_control() && *ch != '\r' && *ch != '\n')
         .collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let basename = cleaned
+        .rsplit(['/', '\\'])
+        .map(str::trim)
+        .find(|seg| !seg.is_empty())?;
+    if matches!(basename, "." | "..") {
+        return None;
+    }
+    let truncated = truncate_utf8_bytes(basename, MAX_BLOB_NAME_BYTES).trim();
+    if truncated.is_empty() || matches!(truncated, "." | "..") {
+        return None;
+    }
+    Some(truncated.to_owned())
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Percent-encodes a UTF-8 string using RFC 3986 unreserved characters (`A-Z a-z 0-9 - _ . ~`),
+/// yielding a strictly visible-ASCII string safe for URL query parameters and HTTP headers.
+#[must_use]
+pub fn percent_encode_utf8(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    out
+}
+
+/// Decodes a percent-encoded UTF-8 string back into its original text.
+///
+/// Unencoded plain strings pass through unchanged, and malformed `%` sequences or invalid UTF-8
+/// byte runs fall back lossily without panicking.
+#[must_use]
+pub fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        decoded.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(decoded)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Formats an HTTP `Content-Disposition: attachment` header value that is guaranteed to be valid
+/// visible ASCII while preserving full UTF-8 filenames via RFC 5987 (`filename*=UTF-8''...`).
+#[must_use]
+pub fn format_attachment_content_disposition(raw_name: &str) -> String {
+    let Some(sanitized) = sanitize_header_filename(raw_name) else {
+        return "attachment".to_owned();
+    };
+    let is_plain_ascii = sanitized
+        .bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';' | b'/'));
+    if is_plain_ascii {
+        return format!("attachment; filename=\"{sanitized}\"");
+    }
+
+    let ascii_fallback: String = sanitized
+        .chars()
+        .filter(|ch| ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | ';' | '/'))
+        .collect();
+    let fallback = if ascii_fallback.is_empty()
+        || matches!(ascii_fallback.as_str(), "." | "..")
+        || ascii_fallback.starts_with("..")
+    {
+        "download".to_owned()
+    } else if ascii_fallback.starts_with('.') {
+        format!("download{ascii_fallback}")
+    } else {
+        ascii_fallback
+    };
+    let encoded = percent_encode_utf8(&sanitized);
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 /// Parses an endpoint URL's scheme (`http`/`https`/`ws`/`wss`, case-insensitive) and validates its

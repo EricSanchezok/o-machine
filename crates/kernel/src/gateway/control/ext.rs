@@ -452,6 +452,9 @@ impl Gateway {
             if summary.name.is_none() {
                 summary.name = peer.name;
             }
+            if summary.description.is_none() {
+                summary.description = peer.description;
+            }
             if summary.version.is_none() {
                 summary.version = peer.version;
             }
@@ -476,6 +479,7 @@ impl Gateway {
         let (epoch, peer) = self.extension_session_and_peer(id, &source_id);
         let (
             name,
+            description,
             version,
             platform,
             api_level,
@@ -486,6 +490,7 @@ impl Gateway {
         ) = match peer {
             Some(p) => (
                 p.name,
+                p.description,
                 p.version,
                 p.platform,
                 p.api_level,
@@ -495,6 +500,7 @@ impl Gateway {
                 p.signal_contracts,
             ),
             None => (
+                None,
                 None,
                 None,
                 None,
@@ -517,6 +523,7 @@ impl Gateway {
             id: id.clone(),
             package: None,
             name: name.or(token_entry.label),
+            description,
             version,
             platform,
             api_level,

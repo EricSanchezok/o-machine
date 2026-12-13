@@ -379,6 +379,9 @@ pub struct ControlListRequest {
     pub namespace: Option<String>,
 }
 
+/// Default maximum raw binary blob upload size (`50 MiB`).
+pub const DEFAULT_MAX_BLOB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+
 /// Default TTL in seconds for stateless presigned blob URL tickets (`60s`).
 pub const DEFAULT_BLOB_PRESIGN_TTL_SECS: u64 = 60;
 

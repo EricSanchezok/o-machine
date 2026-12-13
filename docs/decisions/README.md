@@ -107,3 +107,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0037 — First-class multi-vendor decision protocols, multi-client Cerebellum discovery, and operator-owned routing](0037-first-class-decision-protocols-and-operator-owned-cerebellum.md)
 - [0038 — Embodied whisper channel framing and single-watermark pre-commit dialogue guard](0038-embodied-whisper-isolation-and-dialogue-watermark-guard.md)
 - [0039 — Agent-Native Embodied Surface and Static Body Context Projection](0039-agent-native-embodied-surface-and-static-body-context.md)
+- [0040 — First-Party Desktop Companion (`apps/homie`): self-contained nested workspace, two-window Tauri v2 host, deterministic `ts-rs` bridge, and anti-drift UI guardrails](0040-homie-desktop-companion-architecture.md)

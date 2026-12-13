@@ -1,0 +1,277 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Surgical per-open-Bot `WS /v1/signal` subscription loop (`[SignalTopic::Events, SignalTopic::Stream]`
+//! scoped strictly to `bot_ids: [active_bot_id]`) with automatic blob presign hydration and
+//! zero-cost teardown whenever no Bot thread is open.
+
+use std::sync::Arc;
+
+use proto::actor::Actor;
+use proto::cancel::CancelToken;
+use proto::control::BlobDisposition;
+use proto::event::EventStream;
+use proto::signal::{Signal, SignalFilter, SignalTopic};
+use proto::wire::SignalServerFrame;
+use proto::{BlobId, BotId};
+use sdk::{OMachineClient, SignalStreamEvent};
+
+use crate::contract::HomieEvent;
+use crate::runtime::SharedRuntime;
+use crate::runtime::chat::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
+
+const RECONNECT_REHYDRATE_LIMIT: usize = 60;
+
+/// Managed handle to the single active per-Bot Signal Bus subscription task.
+#[derive(Debug)]
+pub(crate) struct ActiveBotStream {
+    pub(crate) cancel: CancelToken,
+}
+
+impl ActiveBotStream {
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Spawns a resilient surgical `WS /v1/signal` stream strictly for `bot_id` (`Events` + `Stream`).
+pub(crate) fn spawn_bot_stream(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    session_gen: u64,
+    bot_id: BotId,
+) -> ActiveBotStream {
+    let cancel = CancelToken::new();
+    let task_cancel = cancel.clone();
+
+    tokio::spawn(async move {
+        let filter = SignalFilter::topics([SignalTopic::Events, SignalTopic::Stream])
+            .with_bot_ids([bot_id.clone()]);
+        let mut conn = client.connect_signals_resilient(filter);
+
+        loop {
+            tokio::select! {
+                biased;
+                () = task_cancel.cancelled() => {
+                    conn.close();
+                    break;
+                }
+                maybe_event = conn.recv() => {
+                    let Some(event) = maybe_event else {
+                        break;
+                    };
+                    if !shared.is_current_session(session_gen) || task_cancel.is_cancelled() {
+                        conn.close();
+                        break;
+                    }
+                    handle_bot_signal_event(
+                        &shared,
+                        &client,
+                        session_gen,
+                        &bot_id,
+                        &task_cancel,
+                        event,
+                    );
+                }
+            }
+        }
+    });
+
+    ActiveBotStream { cancel }
+}
+
+fn handle_bot_signal_event(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    session_gen: u64,
+    bot_id: &BotId,
+    cancel: &CancelToken,
+    event: SignalStreamEvent,
+) {
+    match event {
+        SignalStreamEvent::Subscribed {
+            reconnected: true, ..
+        }
+        | SignalStreamEvent::Frame(SignalServerFrame::Lagged { .. }) => {
+            spawn_bot_rehydrate(
+                Arc::clone(shared),
+                client.clone(),
+                session_gen,
+                bot_id.clone(),
+                cancel.clone(),
+            );
+        }
+        SignalStreamEvent::Frame(SignalServerFrame::Signal { signal }) => match signal {
+            Signal::Stream {
+                actor: Actor::Bot { ref id, .. },
+                turn_id,
+                frame,
+            } if id == bot_id => {
+                let maybe_snap = {
+                    let mut guard = shared.write_state();
+                    if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str())
+                        && thread.apply_stream_frame(turn_id, &frame)
+                    {
+                        Some(thread.snapshot())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = maybe_snap {
+                    shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
+                }
+            }
+            Signal::EventAppended { event, .. } if matches!(event.stream, EventStream::Bot(ref id) if id == bot_id) =>
+            {
+                let (maybe_snap, uncached) = {
+                    let mut guard = shared.write_state();
+                    if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str()) {
+                        let uncached = thread.ingest_events(std::slice::from_ref(&event), None);
+                        (Some(thread.snapshot()), uncached)
+                    } else {
+                        (None, Vec::new())
+                    }
+                };
+                if let Some(snap) = maybe_snap {
+                    shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
+                }
+                spawn_bot_blob_hydration(
+                    Arc::clone(shared),
+                    client.clone(),
+                    session_gen,
+                    bot_id.as_str().to_owned(),
+                    uncached,
+                    cancel.clone(),
+                );
+            }
+            _ => {}
+        },
+        SignalStreamEvent::Frame(SignalServerFrame::Error { code, message }) => {
+            tracing::warn!(%code, %message, bot_id = %bot_id, "per-bot signal stream error");
+        }
+        SignalStreamEvent::Subscribed {
+            reconnected: false, ..
+        }
+        | SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. })
+        | SignalStreamEvent::Disconnected { .. }
+        | SignalStreamEvent::Closed => {}
+    }
+}
+
+fn spawn_bot_rehydrate(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    session_gen: u64,
+    bot_id: BotId,
+    cancel: CancelToken,
+) {
+    tokio::spawn(async move {
+        let timeline = format!("bot:{bot_id}");
+        let Some(Ok(page)) = cancel
+            .run_until_cancelled(client.timeline().events_before(
+                &timeline,
+                None,
+                Some(RECONNECT_REHYDRATE_LIMIT),
+            ))
+            .await
+        else {
+            return;
+        };
+        if !shared.is_current_session(session_gen) {
+            return;
+        }
+        let (maybe_snap, uncached) = {
+            let mut guard = shared.write_state();
+            if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str()) {
+                let uncached = thread.ingest_events(&page.events, Some(page.has_more));
+                (Some(thread.snapshot()), uncached)
+            } else {
+                (None, Vec::new())
+            }
+        };
+        if let Some(snap) = maybe_snap {
+            shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
+        }
+        spawn_bot_blob_hydration(
+            shared,
+            client,
+            session_gen,
+            bot_id.as_str().to_owned(),
+            uncached,
+            cancel,
+        );
+    });
+}
+
+/// Asynchronously mints short-lived `blob.presign` URLs for attachments inside the open Bot thread.
+pub(crate) fn spawn_bot_blob_hydration(
+    shared: Arc<SharedRuntime>,
+    client: OMachineClient,
+    session_gen: u64,
+    bot_id: String,
+    blobs: Vec<BlobId>,
+    cancel: CancelToken,
+) {
+    if blobs.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = cancel
+            .run_until_cancelled(async {
+                let mut hydrated_any = false;
+                for blob_id in blobs {
+                    if !shared.is_current_session(session_gen) {
+                        return;
+                    }
+                    match client
+                        .blobs()
+                        .presign(
+                            &blob_id,
+                            Some(DEFAULT_PRESIGN_TTL_SECS),
+                            BlobDisposition::Inline,
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            if !shared.is_current_session(session_gen) {
+                                return;
+                            }
+                            let full_url =
+                                resolve_presigned_url(&client.active_endpoint(), &receipt.url_path);
+                            let mut guard = shared.write_state();
+                            if let Some(thread) = guard.bots.open_thread_mut(&bot_id) {
+                                thread.record_presigned_url(
+                                    blob_id.as_str(),
+                                    &full_url,
+                                    receipt.expires_at_ms,
+                                );
+                                hydrated_any = true;
+                            } else {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                blob_id = %blob_id,
+                                bot_id = %bot_id,
+                                error = %err,
+                                "failed to presign bot attachment"
+                            );
+                        }
+                    }
+                }
+                if hydrated_any && shared.is_current_session(session_gen) {
+                    let maybe_snap = shared
+                        .read_state()
+                        .bots
+                        .open_thread(&bot_id)
+                        .map(super::thread::BotThreadState::snapshot);
+                    if let Some(snap) = maybe_snap {
+                        shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
+                    }
+                }
+            })
+            .await;
+    });
+}

@@ -2301,6 +2301,7 @@ impl kernel::gateway::ExtensionSupervisor for MockExtHost {
                 id: req.id.clone(),
                 package: None,
                 name: None,
+                description: None,
                 version: Some("0.1.0".to_owned()),
                 platform: None,
                 api_level: Some(proto::wire::EXTENSION_API_LEVEL),

@@ -97,6 +97,7 @@ fn sample_register_json() -> serde_json::Value {
             }]
         }],
         "name": "MacBook Node",
+        "description": "Local desktop companion node",
         "version": "1.2.3",
         "platform": "macos-aarch64"
     })
@@ -114,6 +115,7 @@ fn extension_register_frame_round_trip() -> TestResult {
         features,
         source,
         name,
+        description,
         version,
         platform,
         capability_groups,
@@ -128,6 +130,7 @@ fn extension_register_frame_round_trip() -> TestResult {
     assert!(features.is_empty());
     assert_eq!(source.id.as_str(), "node:macbook");
     assert_eq!(name.as_deref(), Some("MacBook Node"));
+    assert_eq!(description.as_deref(), Some("Local desktop companion node"));
     assert_eq!(version.as_deref(), Some("1.2.3"));
     assert_eq!(platform.as_deref(), Some("macos-aarch64"));
     assert_eq!(skills, Vec::new());

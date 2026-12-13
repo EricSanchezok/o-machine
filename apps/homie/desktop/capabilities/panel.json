@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "panel",
+  "description": "Least-privilege capability grant scoped strictly to Box 2 (panel Control Center).",
+  "windows": [
+    "panel"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-position",
+    "core:window:allow-start-dragging",
+    "dialog:allow-open",
+    "notification:default"
+  ]
+}

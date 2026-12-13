@@ -1195,27 +1195,13 @@ fn authorize_registration(
     Ok(())
 }
 
-const MAX_EXTENSION_PEER_METADATA_BYTES: usize = 64;
-
-fn normalize_peer_metadata_field(field: &str, raw: Option<&str>) -> Result<Option<String>> {
-    let Some(value) = raw else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.len() > MAX_EXTENSION_PEER_METADATA_BYTES {
-        return Err(KernelError::InvalidArgument(format!(
-            "extension registration '{field}' exceeds maximum of {MAX_EXTENSION_PEER_METADATA_BYTES} bytes"
-        )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(KernelError::InvalidArgument(format!(
-            "extension registration '{field}' must not contain control characters"
-        )));
-    }
-    Ok(Some(trimmed.to_owned()))
+fn normalize_peer_metadata_field(
+    field: &str,
+    raw: Option<&str>,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    proto::normalize_extension_metadata_field(field, raw, max_bytes)
+        .map_err(KernelError::InvalidArgument)
 }
 
 fn build_stored_peer_from_registration(
@@ -1229,9 +1215,26 @@ fn build_stored_peer_from_registration(
     let Some(id) = id else {
         return Ok(None);
     };
-    let name = normalize_peer_metadata_field("name", reg.name.as_deref())?;
-    let version = normalize_peer_metadata_field("version", reg.version.as_deref())?;
-    let platform = normalize_peer_metadata_field("platform", reg.platform.as_deref())?;
+    let name = normalize_peer_metadata_field(
+        "name",
+        reg.name.as_deref(),
+        proto::MAX_EXTENSION_METADATA_BYTES,
+    )?;
+    let description = normalize_peer_metadata_field(
+        "description",
+        reg.description.as_deref(),
+        proto::MAX_EXTENSION_DESCRIPTION_BYTES,
+    )?;
+    let version = normalize_peer_metadata_field(
+        "version",
+        reg.version.as_deref(),
+        proto::MAX_EXTENSION_METADATA_BYTES,
+    )?;
+    let platform = normalize_peer_metadata_field(
+        "platform",
+        reg.platform.as_deref(),
+        proto::MAX_EXTENSION_METADATA_BYTES,
+    )?;
 
     let mut namespaces = BTreeSet::new();
     let mut interfaces = BTreeSet::new();
@@ -1250,6 +1253,7 @@ fn build_stored_peer_from_registration(
     Ok(Some(StoredExtensionPeer {
         id,
         name,
+        description,
         version,
         platform,
         api_level: Some(reg.api_level.min(EXTENSION_API_LEVEL)),

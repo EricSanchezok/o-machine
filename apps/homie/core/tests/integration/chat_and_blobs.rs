@@ -1,0 +1,454 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::fs;
+use std::sync::Arc;
+
+use o_machine_homie_core::HomieError;
+use o_machine_homie_core::contract::{
+    AvatarPhase, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput,
+    HomieEvent, SendMessageInput,
+};
+use serde_json::json;
+use tokio::sync::Notify;
+
+use crate::TestResult;
+use crate::harness::{
+    HomieTestRig, ScriptedStep, call_turn, text_turn, timeout_op, wait_for_event,
+};
+
+/// Minimal valid 1x1 PNG header so `infer` detects `image/png`.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE,
+];
+
+#[tokio::test]
+async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("chat-mac").await?;
+
+    let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
+
+    // Script Foreground: stream reasoning + text, call flat `send` (ADR 0032), then stop.
+    rig.oracle.push(ScriptedStep::streaming(
+        vec!["inspecting image..."],
+        vec!["preparing reply..."],
+        call_turn(
+            "call-send-1",
+            "send",
+            json!({
+                "target": source_id,
+                "text": "Hello from your companion needle-77!"
+            }),
+        ),
+    ));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let png_path = dir.path().join("sketch.png");
+    fs::write(&png_path, TINY_PNG)?;
+    runtime.approve_attachment_paths([png_path.clone()]);
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "Look at this sketch".to_owned(),
+            attachment_paths: vec![png_path.display().to_string()],
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+
+    // Wait until the assistant reply arrives AND the Foreground turn finishes streaming.
+    wait_for_event(&mut rx, "assistant ChatChanged and turn end", |ev| {
+        matches!(
+            ev,
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap
+                        .messages
+                        .iter()
+                        .any(|m| m.role == ChatMessageRole::Assistant)
+        )
+    })
+    .await?;
+
+    let chat = runtime.chat_snapshot();
+    // Deduplication check: exactly 1 User message + 1 Assistant message (no duplicate pending copy).
+    let user_msgs: Vec<_> = chat
+        .messages
+        .iter()
+        .filter(|m| m.role == ChatMessageRole::User)
+        .collect();
+    assert_eq!(
+        user_msgs.len(),
+        1,
+        "optimistic send must deduplicate cleanly"
+    );
+    assert!(!user_msgs[0].pending);
+    assert!(user_msgs[0].event_id.is_some());
+    assert_eq!(user_msgs[0].delivery, ChatDeliveryState::Settled);
+
+    // Verify PNG attachment was uploaded with `image/png` and hydrated with a presigned ticket URL.
+    let attachment = user_msgs[0].parts.iter().find_map(|p| match p {
+        ChatPart::Attachment {
+            blob_id,
+            mime,
+            name,
+            presigned_url,
+        } => Some((blob_id, mime, name, presigned_url)),
+        ChatPart::Text { .. } => None,
+    });
+    let (blob_id, mime, name, presigned_url) =
+        attachment.ok_or("expected uploaded PNG attachment part")?;
+    assert!(blob_id.starts_with("sha256:"));
+    assert_eq!(mime, "image/png");
+    assert_eq!(name.as_deref(), Some("sketch.png"));
+    let url = presigned_url
+        .as_deref()
+        .ok_or("expected presigned URL to be hydrated")?;
+    assert!(url.contains("?ticket="), "unexpected presigned url: {url}");
+
+    // Verify incoming assistant message raised a PetBubble stack entry and incremented unread_count.
+    let avatar = runtime.avatar_snapshot();
+    assert_eq!(avatar.unread_count, 1);
+    assert_eq!(avatar.bubbles.len(), 1);
+    assert!(avatar.bubbles[0].text.contains("needle-77"));
+
+    // Dismissing the bubble by ID removes that entry, clears unread_count, and transitions back to Idle.
+    let top_id = avatar.bubbles[0].id.clone();
+    let dismissed = runtime.dismiss_bubble(Some(&top_id));
+    assert_eq!(dismissed.unread_count, 0);
+    assert!(dismissed.bubbles.is_empty());
+    assert_eq!(dismissed.phase, AvatarPhase::Idle);
+
+    // Verify channel search & history pagination RPCs work end-to-end.
+    let search = runtime
+        .search_history(&ChatSearchInput {
+            query: "needle-77".to_owned(),
+            limit: Some(10),
+        })
+        .await?;
+    assert_eq!(search.matches.len(), 1);
+
+    let history = runtime
+        .load_history(&ChatHistoryInput {
+            before_id: None,
+            limit: Some(20),
+        })
+        .await?;
+    assert!(history.messages.len() >= 2);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_turn_aborts_in_flight_foreground_oracle() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("cancel-mac").await?;
+
+    let started = Arc::new(Notify::new());
+    rig.oracle.push(ScriptedStep::WaitUntilCancelled {
+        started: Arc::clone(&started),
+    });
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "start a long turn".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+
+    timeout_op("oracle start", started.notified()).await?;
+    runtime.cancel_turn(None).await?;
+    timeout_op("oracle cancel", rig.oracle.cancelled.notified()).await?;
+
+    assert_eq!(runtime.chat_snapshot().activity.active_count, 0);
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_events() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, mut rx) = rig.pair_fresh_homie("stream-mac").await?;
+    let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
+
+    // Turn 1: deliver a committed assistant reply so a PetBubble is visible.
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "call-send-t1",
+        "send",
+        json!({
+            "target": source_id,
+            "text": "First reply bubble"
+        }),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "turn 1".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+
+    wait_for_event(&mut rx, "turn 1 complete", |ev| {
+        matches!(
+            ev,
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
+        )
+    })
+    .await?;
+    let first_user_id = runtime
+        .chat_snapshot()
+        .messages
+        .iter()
+        .find(|m| m.role == ChatMessageRole::User)
+        .and_then(|m| m.event_id)
+        .ok_or("missing turn 1 user event_id")?;
+    assert!(
+        runtime
+            .avatar_snapshot()
+            .bubbles
+            .first()
+            .is_some_and(|b| b.text == "First reply bubble")
+    );
+
+    // Turn 2: reply explicitly to Turn 1's user message, stream 6 consecutive text deltas, and commit reply.
+    rig.oracle.push(ScriptedStep::streaming(
+        Vec::new(),
+        vec!["a", "b", "c", "d", "e", "f"],
+        call_turn(
+            "call-send-t2",
+            "send",
+            json!({
+                "target": source_id,
+                "text": "Second reply bubble",
+                "reply_to": first_user_id
+            }),
+        ),
+    ));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let sent_snap = runtime
+        .send_message(&SendMessageInput {
+            text: "turn 2".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+            reply_to: Some(first_user_id),
+        })
+        .await?;
+
+    // Stale bubble stack from Turn 1 clears immediately and optimistic thinking activates at t = 0ms.
+    assert_eq!(sent_snap.activity.active_count, 1);
+    assert!(runtime.avatar_snapshot().bubbles.is_empty());
+
+    let (thinking_avatar_events, chat_events_during_turn2) = drain_turn_two_events(&mut rx).await?;
+
+    // Pure-IM chat suppresses raw text delta floods so neither AvatarChanged nor ChatChanged thrash.
+    assert!(
+        thinking_avatar_events <= 2,
+        "redundant AvatarChanged emitted on thinking deltas ({thinking_avatar_events})"
+    );
+    assert!(
+        chat_events_during_turn2 < 10,
+        "pure-IM mode must suppress token-delta ChatChanged floods ({chat_events_during_turn2})"
+    );
+
+    let snap = runtime.chat_snapshot();
+    let second_reply = snap
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == ChatMessageRole::Assistant)
+        .ok_or("missing second assistant reply")?;
+    assert_eq!(second_reply.reply_to, Some(first_user_id));
+
+    let top_bubble = runtime
+        .avatar_snapshot()
+        .bubbles
+        .first()
+        .cloned()
+        .ok_or("missing second bubble")?;
+    assert_eq!(top_bubble.text, "Second reply bubble");
+    assert_eq!(top_bubble.reply_preview.as_deref(), Some("turn 1"));
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("panel-mac").await?;
+    let source_id = runtime.machine_snapshot().machines[0].source_id.clone();
+
+    // Deliver one normal reply first so a bubble is populated, then activate Panel chat suppression.
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "call-send-initial",
+        "send",
+        json!({ "target": source_id, "text": "Initial bubble before Panel opens" }),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "before panel".to_owned(),
+            attachment_paths: Vec::new(),
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+    wait_for_event(&mut rx, "initial reply", |ev| {
+        matches!(
+            ev,
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
+        )
+    })
+    .await?;
+    assert!(!runtime.avatar_snapshot().bubbles.is_empty());
+
+    // Activating Panel chat clears existing bubbles immediately and suppresses new ones while
+    // preserving live BoopFace animations and lossless UTF-8 attachment uploads.
+    runtime.set_bubble_suppressed(true);
+    assert!(runtime.avatar_snapshot().bubbles.is_empty());
+    assert_eq!(runtime.avatar_snapshot().unread_count, 0);
+    // Drain any pre-suppression Turn 1 events still buffered in `rx` before asserting Turn 2.
+    while rx.try_recv().is_ok() {}
+
+    let utf8_file = dir.path().join("中文报告.docx");
+    std::fs::write(&utf8_file, b"PK\x03\x04\x14\x00\x00\x00\x00\x00test-docx")?;
+    runtime.approve_attachment_paths([utf8_file.clone()]);
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "call-send-suppressed",
+        "send",
+        json!({ "target": source_id, "text": "Panel reply stays off pet-bubble" }),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let _ = runtime
+        .send_message(&SendMessageInput {
+            text: "panel chat with utf8 docx".to_owned(),
+            attachment_paths: vec![utf8_file.display().to_string()],
+            urgent: false,
+            reply_to: None,
+        })
+        .await?;
+
+    let mut saw_thinking_animation = false;
+    loop {
+        let ev = timeout_op("suppressed turn event", rx.recv()).await??;
+        match ev {
+            HomieEvent::AvatarChanged(intent) => {
+                if intent.phase == AvatarPhase::Thinking {
+                    saw_thinking_animation = true;
+                }
+                assert!(
+                    intent.bubbles.is_empty(),
+                    "pet bubbles must stay suppressed while Panel chat is active"
+                );
+                assert_eq!(intent.unread_count, 0);
+            }
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == ChatMessageRole::Assistant)
+                        .count()
+                        >= 2 =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_thinking_animation);
+    let final_snap = runtime.chat_snapshot();
+    assert!(final_snap.messages.iter().any(|m| {
+        m.parts.iter().any(|p| {
+            matches!(
+                p,
+                ChatPart::Attachment { name, mime, .. }
+                    if name.as_deref() == Some("中文报告.docx")
+                        && mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+        })
+    }));
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_message_rejects_unapproved_local_attachment_path_without_leaking_path() -> TestResult
+{
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, _rx) = rig.pair_fresh_homie("unapproved-attach-mac").await?;
+
+    let secret_file = dir.path().join("id_ed25519_private_key");
+    fs::write(&secret_file, b"super-secret-material")?;
+
+    let err = runtime
+        .send_message(&SendMessageInput {
+            text: "attempt arbitrary read".to_owned(),
+            attachment_paths: vec![secret_file.display().to_string()],
+            urgent: false,
+            reply_to: None,
+        })
+        .await
+        .err()
+        .ok_or("expected unapproved attachment path to be rejected")?;
+
+    match err {
+        HomieError::InvalidArgument(msg) => {
+            assert!(
+                !msg.contains("id_ed25519_private_key"),
+                "error message must not echo unapproved filesystem paths: {msg}"
+            );
+        }
+        other => return Err(format!("expected InvalidArgument, got {other:?}").into()),
+    }
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+async fn drain_turn_two_events(
+    rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+) -> TestResult<(usize, usize)> {
+    let mut thinking_avatar_events = 0_usize;
+    let mut chat_events = 0_usize;
+    loop {
+        let ev = timeout_op("turn 2 event", rx.recv()).await??;
+        match ev {
+            HomieEvent::AvatarChanged(intent) if intent.phase == AvatarPhase::Thinking => {
+                thinking_avatar_events += 1;
+            }
+            HomieEvent::ChatChanged(snap) => {
+                chat_events += 1;
+                if snap.activity.active_count == 0
+                    && snap
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == ChatMessageRole::Assistant)
+                        .count()
+                        >= 2
+                {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((thinking_avatar_events, chat_events))
+}

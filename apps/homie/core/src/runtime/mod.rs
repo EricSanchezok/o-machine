@@ -1,0 +1,552 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 9 core domains (`machine`,
+//! `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`, `oracle`) and
+//! reactive [`HomieEvent`] broadcast streams.
+
+mod avatar;
+mod blob;
+pub mod bot;
+pub mod chat;
+pub mod extension;
+mod machine;
+mod oracle;
+pub mod reducer;
+mod session;
+mod settings;
+mod telemetry;
+pub mod workspace;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Instant;
+
+use tokio::sync::broadcast;
+
+use crate::contract::{
+    AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, ConnectionState, HomieEvent,
+    HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES, MachineSnapshot,
+    MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
+};
+use crate::error::{HomieError, Result};
+use crate::layout::HomieLayout;
+use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
+
+pub use bot::{
+    LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json, format_tool_output,
+    merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
+    strip_bot_attribution, summarize_tool_args,
+};
+pub use chat::{
+    ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
+    generate_idempotency_key, resolve_presigned_url,
+};
+pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
+pub use workspace::{
+    WORKSPACE_SIDECAR_BINARY, build_workspace_permissions, derive_workspace_extension_id,
+    resolve_workspace_binary,
+};
+
+use bot::{ActiveBotStream, BotState};
+use extension::ExtensionState;
+use session::{ActiveSession, prepare_session, start_session_tasks};
+use workspace::WorkspaceSupervisor;
+
+const EVENT_BROADCAST_CAPACITY: usize = 256;
+const MAX_APPROVED_ATTACHMENTS: usize = 512;
+
+#[derive(Debug)]
+pub(crate) struct RuntimeState {
+    pub(crate) connection: ConnectionState,
+    pub(crate) active_machine: Option<String>,
+    pub(crate) machines: Vec<MachineSummary>,
+    pub(crate) last_machine_error: Option<String>,
+    pub(crate) chat: ChatState,
+    pub(crate) bots: BotState,
+    pub(crate) extensions: ExtensionState,
+    pub(crate) preferences: HomiePreferences,
+    pub(crate) workspace_prefs: PersistedWorkspacePrefs,
+    pub(crate) workspace_state: LocalWorkspaceState,
+    pub(crate) gaze: AvatarGaze,
+    pub(crate) dock: PetDockState,
+    pub(crate) user_typing: bool,
+    pub(crate) awaiting_approval: bool,
+    pub(crate) cue: Option<AvatarCue>,
+    pub(crate) happy_until: Option<Instant>,
+    pub(crate) audio_level: f32,
+    pub(crate) unread_count: u32,
+    pub(crate) bubbles: Vec<PetBubble>,
+    pub(crate) bubble_suppressed: bool,
+}
+
+impl RuntimeState {
+    pub(crate) fn machine_snapshot(&self) -> MachineSnapshot {
+        MachineSnapshot {
+            connection: self.connection,
+            active_machine: self.active_machine.clone(),
+            machines: self.machines.clone(),
+            last_error: self.last_machine_error.clone(),
+        }
+    }
+
+    pub(crate) fn avatar_intent(&self) -> AvatarIntent {
+        let happy_boost = self.happy_until.is_some_and(|until| Instant::now() < until);
+        let signals = RuntimeSignals {
+            connection: self.connection,
+            dnd: self.preferences.dnd,
+            activity: self.chat.activity(),
+            active_capability: self.chat.active_capability(),
+            user_typing: self.user_typing,
+            awaiting_approval: self.awaiting_approval,
+            bots: self.bots.snapshot().bots,
+            cue: self.cue,
+            gaze: self.gaze,
+            dock: self.dock,
+            happy_boost,
+            audio_level: self.audio_level,
+            unread_count: self.unread_count,
+            bubbles: self.bubbles.clone(),
+        };
+        reduce_avatar_intent(&signals)
+    }
+
+    pub(crate) fn push_bubble(&mut self, bubble: PetBubble) {
+        self.bubbles.insert(0, bubble);
+        self.bubbles.truncate(MAX_PET_BUBBLES);
+        self.unread_count = self.unread_count.saturating_add(1);
+    }
+
+    pub(crate) fn clear_bubbles(&mut self) -> bool {
+        let had = !self.bubbles.is_empty() || self.unread_count > 0 || self.awaiting_approval;
+        self.bubbles.clear();
+        self.unread_count = 0;
+        self.awaiting_approval = false;
+        had
+    }
+
+    pub(crate) fn settings_snapshot(&self, data_dir: String) -> SettingsSnapshot {
+        SettingsSnapshot {
+            preferences: self.preferences.clone(),
+            data_dir,
+        }
+    }
+
+    pub(crate) fn clear_session_projections(&mut self) {
+        self.chat.reset();
+        self.bots.reset();
+        self.extensions.reset();
+        self.user_typing = false;
+        self.cue = None;
+        self.happy_until = None;
+        self.clear_bubbles();
+        self.last_machine_error = None;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SharedRuntime {
+    pub(crate) store: HomieStore,
+    pub(crate) state: RwLock<RuntimeState>,
+    pub(crate) session: RwLock<Option<ActiveSession>>,
+    pub(crate) active_bot_stream: std::sync::Mutex<Option<ActiveBotStream>>,
+    pub(crate) workspace: tokio::sync::Mutex<WorkspaceSupervisor>,
+    pub(crate) events_tx: broadcast::Sender<HomieEvent>,
+    pub(crate) workspace_bin_override: Option<PathBuf>,
+    pub(crate) current_exe_dir: Option<PathBuf>,
+    pub(crate) next_bubble_seq: AtomicU64,
+    pub(crate) next_cue_seq: AtomicU64,
+    pub(crate) session_gen: AtomicU64,
+    pub(crate) bot_open_gen: AtomicU64,
+    pub(crate) approved_attachments: RwLock<HashSet<PathBuf>>,
+}
+
+impl SharedRuntime {
+    pub(crate) fn read_state(&self) -> RwLockReadGuard<'_, RuntimeState> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn write_state(&self) -> RwLockWriteGuard<'_, RuntimeState> {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn emit(&self, event: HomieEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub(crate) fn next_bubble_id(&self) -> String {
+        let seq = self.next_bubble_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("bubble_{seq}")
+    }
+
+    pub(crate) fn record_cue(&self, guard: &mut RuntimeState, kind: AvatarCueKind) {
+        let id = self.next_cue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.cue = Some(AvatarCue { id, kind });
+    }
+
+    pub(crate) fn is_current_session(&self, generation: u64) -> bool {
+        self.session_gen.load(Ordering::Acquire) == generation
+    }
+
+    pub(crate) fn next_bot_open_gen(&self) -> u64 {
+        self.bot_open_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn is_current_bot_open(&self, open_gen: u64) -> bool {
+        self.bot_open_gen.load(Ordering::Acquire) == open_gen
+    }
+
+    pub(crate) fn approve_attachment_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut guard = self
+            .approved_attachments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for raw in paths {
+            let Ok(canonical) = std::fs::canonicalize(&raw) else {
+                continue;
+            };
+            if !canonical.is_file() {
+                continue;
+            }
+            if guard.len() >= MAX_APPROVED_ATTACHMENTS
+                && !guard.contains(&canonical)
+                && let Some(evict) = guard.iter().next().cloned()
+            {
+                guard.remove(&evict);
+            }
+            guard.insert(canonical);
+        }
+    }
+
+    pub(crate) fn is_attachment_path_approved(&self, path: &Path) -> bool {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        self.approved_attachments
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&canonical)
+    }
+
+    pub(crate) fn clear_approved_attachments(&self) {
+        self.approved_attachments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn replace_active_bot_stream(&self, next: Option<ActiveBotStream>) {
+        let prev = {
+            let mut guard = self
+                .active_bot_stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(old) = prev {
+            old.cancel();
+        }
+    }
+
+    pub(crate) fn stop_active_bot_stream(&self) {
+        self.replace_active_bot_stream(None);
+    }
+
+    pub(crate) fn reload_machine_summaries_and_emit(&self) {
+        let Ok((active, machines)) = self.store.list_machine_summaries() else {
+            return;
+        };
+        let machine_snap = {
+            let mut guard = self.write_state();
+            guard.active_machine = active;
+            guard.machines = machines;
+            guard.machine_snapshot()
+        };
+        self.emit(HomieEvent::MachineChanged(machine_snap));
+    }
+}
+
+/// Thread-safe, pure-Rust runtime facade hosted by `apps/homie/desktop` (and directly testable
+/// headless without any OS window or webview).
+#[derive(Debug, Clone)]
+pub struct HomieRuntime {
+    pub(crate) shared: Arc<SharedRuntime>,
+}
+
+impl HomieRuntime {
+    /// Constructs a [`HomieRuntime`] with explicit sidecar binary discovery paths injected by the
+    /// executable host or test harness.
+    pub fn with_options(
+        layout: HomieLayout,
+        workspace_bin_override: Option<PathBuf>,
+        current_exe_dir: Option<PathBuf>,
+    ) -> Self {
+        let store = HomieStore::new(layout);
+        let persisted = store.load_settings().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "failed to load settings.toml; using defaults");
+            PersistedSettings::default()
+        });
+        let (active_machine, machines) = store.list_machine_summaries().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "failed to load machines.toml; starting unpaired");
+            (None, Vec::new())
+        });
+        let connection = if active_machine.is_some() {
+            ConnectionState::Offline
+        } else {
+            ConnectionState::Unpaired
+        };
+        let workspace_state = LocalWorkspaceState {
+            enabled: persisted.local_workspace.enabled,
+            status: LocalWorkspaceStatus::Disabled,
+            extension_id: None,
+            root_dir: persisted.local_workspace.root_dir.clone(),
+            last_error: None,
+        };
+        let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+
+        let shared = Arc::new(SharedRuntime {
+            store,
+            state: RwLock::new(RuntimeState {
+                connection,
+                active_machine,
+                machines,
+                last_machine_error: None,
+                chat: ChatState::default(),
+                bots: BotState::default(),
+                extensions: ExtensionState::default(),
+                preferences: persisted.preferences,
+                workspace_prefs: persisted.local_workspace,
+                workspace_state,
+                gaze: AvatarGaze::default(),
+                dock: PetDockState::default(),
+                user_typing: false,
+                awaiting_approval: false,
+                cue: None,
+                happy_until: None,
+                audio_level: 0.0,
+                unread_count: 0,
+                bubbles: Vec::new(),
+                bubble_suppressed: false,
+            }),
+            session: RwLock::new(None),
+            active_bot_stream: std::sync::Mutex::new(None),
+            workspace: tokio::sync::Mutex::new(WorkspaceSupervisor::default()),
+            events_tx,
+            workspace_bin_override,
+            current_exe_dir,
+            next_bubble_seq: AtomicU64::new(0),
+            next_cue_seq: AtomicU64::new(0),
+            session_gen: AtomicU64::new(0),
+            bot_open_gen: AtomicU64::new(0),
+            approved_attachments: RwLock::new(HashSet::new()),
+        });
+
+        Self { shared }
+    }
+
+    /// Registers user-picked or user-dropped local file paths in the runtime's attachment
+    /// allowlist so `send_message`, `spawn_bot`, and `talk_bot` never read arbitrary unapproved
+    /// paths supplied by webview JavaScript.
+    pub fn approve_attachment_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.shared.approve_attachment_paths(paths);
+    }
+
+    /// Returns `true` when `path` was explicitly approved via native file picking or OS drag-drop.
+    #[must_use]
+    pub fn is_attachment_path_approved(&self, path: &Path) -> bool {
+        self.shared.is_attachment_path_approved(path)
+    }
+
+    /// Subscribes to the live reactive [`HomieEvent`] broadcast stream.
+    pub fn subscribe(&self) -> broadcast::Receiver<HomieEvent> {
+        self.shared.events_tx.subscribe()
+    }
+
+    /// Starts background server connectivity for the active paired machine (if any) and launches
+    /// the optional bundled `oms-ext-workspace` sidecar when explicitly opted in.
+    pub async fn start(&self) -> Result<()> {
+        let Some(loaded) = self.shared.store.load_active_machine()? else {
+            return Ok(());
+        };
+        self.launch_session(&loaded, 0)?;
+
+        let ws_prefs = self.shared.read_state().workspace_prefs.clone();
+        if ws_prefs.enabled
+            && let Err(err) = self
+                .start_workspace_if_connected(ws_prefs.root_dir.as_deref())
+                .await
+        {
+            tracing::warn!(error = %err, "auto-start of local workspace sidecar failed");
+        }
+        Ok(())
+    }
+
+    /// Cleanly cancels active Data/Signal WebSocket sessions and terminates any supervised
+    /// `oms-ext-workspace` sidecar process.
+    pub async fn shutdown(&self) {
+        self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.shared.next_bot_open_gen();
+        self.shared.clear_approved_attachments();
+        self.shared.stop_active_bot_stream();
+        let old = self
+            .shared
+            .session
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(session) = old {
+            session.cancel.cancel();
+        }
+        let (ws_state, machine_snap, avatar_snap) = {
+            let mut ws = self.shared.workspace.lock().await;
+            let ws_state = ws.stop().await;
+            let (machine_snap, avatar_snap) = {
+                let mut guard = self.shared.write_state();
+                guard.workspace_state = ws_state.clone();
+                if guard.active_machine.is_some() {
+                    guard.connection = ConnectionState::Offline;
+                }
+                guard.chat.clear_stream();
+                (guard.machine_snapshot(), guard.avatar_intent())
+            };
+            (ws_state, machine_snap, avatar_snap)
+        };
+        self.shared.emit(HomieEvent::WorkspaceChanged(ws_state));
+        self.shared.emit(HomieEvent::MachineChanged(machine_snap));
+        self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal session orchestration shared across domain modules
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn active_session(&self) -> Result<ActiveSession> {
+        self.shared
+            .session
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(HomieError::NotConnected)
+    }
+
+    pub(crate) fn launch_session(
+        &self,
+        loaded: &LoadedMachine,
+        initial_since_id: u64,
+    ) -> Result<()> {
+        let generation = self.shared.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let (new_session, data_rx) = prepare_session(&self.shared, loaded, generation)?;
+        let (active, machines) = self.shared.store.list_machine_summaries()?;
+
+        let previous = self
+            .shared
+            .session
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(new_session.clone());
+        if let Some(old) = previous {
+            old.cancel.cancel();
+        }
+
+        let (machine_snap, avatar_snap) = {
+            let mut guard = self.shared.write_state();
+            guard.active_machine = active;
+            guard.machines = machines;
+            guard.connection = ConnectionState::Reconnecting;
+            guard.last_machine_error = None;
+            guard
+                .chat
+                .set_self_source_id(Some(new_session.source_id.clone()));
+            (guard.machine_snapshot(), guard.avatar_intent())
+        };
+        self.shared.emit(HomieEvent::MachineChanged(machine_snap));
+        self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+
+        // Spawn background WS loops strictly AFTER publishing `Reconnecting` and installing
+        // `ActiveSession` so fast localhost connects can never be overwritten back to Reconnecting.
+        start_session_tasks(&self.shared, &new_session, initial_since_id, data_rx);
+        Ok(())
+    }
+
+    pub(crate) async fn stop_active_session_and_workspace(&self) {
+        self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.shared.next_bot_open_gen();
+        self.shared.clear_approved_attachments();
+        self.shared.stop_active_bot_stream();
+        let old = self
+            .shared
+            .session
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(session) = old {
+            session.cancel.cancel();
+        }
+        let ws_state = {
+            let mut ws = self.shared.workspace.lock().await;
+            let ws_state = ws.stop().await;
+            self.shared.write_state().workspace_state = ws_state.clone();
+            ws_state
+        };
+        self.shared.emit(HomieEvent::WorkspaceChanged(ws_state));
+    }
+
+    pub(crate) async fn switch_active_session(
+        &self,
+        loaded: &LoadedMachine,
+    ) -> Result<MachineSnapshot> {
+        self.stop_active_session_and_workspace().await;
+
+        let (chat_snap, bots_snap, ext_snap) = {
+            let mut guard = self.shared.write_state();
+            guard.clear_session_projections();
+            (
+                guard.chat.snapshot(),
+                guard.bots.snapshot(),
+                guard.extensions.snapshot(),
+            )
+        };
+        self.shared.emit(HomieEvent::ChatChanged(chat_snap));
+        self.shared.emit(HomieEvent::BotChanged(bots_snap));
+        self.shared.emit(HomieEvent::BotThreadChanged(None));
+        self.shared.emit(HomieEvent::ExtensionChanged(ext_snap));
+
+        if let Err(err) = self.launch_session(loaded, 0) {
+            let summaries = self.shared.store.list_machine_summaries().ok();
+            let (machine_snap, avatar_snap) = {
+                let mut guard = self.shared.write_state();
+                if let Some((active, machines)) = summaries {
+                    guard.active_machine = active;
+                    guard.machines = machines;
+                }
+                guard.connection = if guard.active_machine.is_some() {
+                    ConnectionState::Offline
+                } else {
+                    ConnectionState::Unpaired
+                };
+                guard.last_machine_error = Some(err.to_string());
+                (guard.machine_snapshot(), guard.avatar_intent())
+            };
+            self.shared.emit(HomieEvent::MachineChanged(machine_snap));
+            self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+            return Err(err);
+        }
+
+        let ws_prefs = self.shared.read_state().workspace_prefs.clone();
+        if ws_prefs.enabled
+            && let Err(err) = self
+                .start_workspace_if_connected(ws_prefs.root_dir.as_deref())
+                .await
+        {
+            tracing::warn!(error = %err, "workspace sidecar restart skipped after machine switch");
+        }
+        Ok(self.machine_snapshot())
+    }
+}

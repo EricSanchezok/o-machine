@@ -25,7 +25,7 @@ Non-goals:
    - `SqliteEventStore` and `InMemoryEventStore` populate `Event.idempotency_key` uniformly across `append`, `list_since`, `list_before`, `range`, and `Signal::EventAppended`.
 2. **K2 — Single-Track `ext.*`, `ExtensionSupervisor`, & `interface`**:
    - `ControlServiceSpec` and `ControlServiceSummary` carry `interface: Option<String>` validated by `proto::permissions::is_valid_control_interface` (`1..=30` `[a-z0-9-]`).
-   - `ExtensionRegistration` carries optional self-descriptive `name`, `version`, and `platform`.
+   - `ExtensionRegistration` carries optional self-descriptive `name`, `description` (<=512 bytes), `version`, and `platform`.
    - `ExtensionSummary` replaces flat supervised fields with `management: ExtensionManagement::{Supervised { .. }, External { persisted, token_ids }}` and surfaces `platform`, `last_seen_at`, `control_namespaces`, and `interfaces`; `ExtensionDetail` sets `manifest: Option<ExtensionManifest>` and `installed_at_ms: Option<i64>`.
    - `Gateway` owns `ext.*` dispatch (`ext.list` and `ext.get` public read-only via `is_public_readonly_control_op`, stripping `stderr_tail` for extension callers; `TokenRevoked` GC; `RuntimeChangeKind::Extensions` on connect/disconnect) and delegates supervision actions to `Option<Weak<dyn ExtensionSupervisor>>`.
 3. **K3 — `ReasoningEffort`, `supports_reasoning`, `route_aliases`, & Symmetric Overrides**:

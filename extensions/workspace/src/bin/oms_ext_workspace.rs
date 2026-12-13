@@ -296,6 +296,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let registration = ExtensionRegistration::new(resolved.source.clone())
         .with_name("Workspace Sandbox")
+        .with_description(env!("CARGO_PKG_DESCRIPTION"))
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_platform(proto::current_platform_target())
         .with_capability_groups(manager.capability_groups())

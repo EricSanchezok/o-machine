@@ -1,0 +1,7 @@
+# Build artifacts for the self-contained apps/homie nested workspace
+/target/
+/desktop/gen/
+/web/dist/
+/web/node_modules/
+/web/.vite/
+*.tsbuildinfo

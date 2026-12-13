@@ -1,0 +1,611 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * Homie Design System — Zero-Border Tonal & Extensible Skin Architecture
+ *
+ * Single visual source of truth enforced by apps/homie/scripts/verify-ui.mjs.
+ * Adding a new skin requires ONLY a new [data-skin="<id>"] token block here
+ * and a metadata entry in src/design/skins.ts — zero component or Rust churn.
+ * ============================================================================ */
+
+:root {
+  /* Typography */
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Concentric radii (4 tiers) */
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 9999px;
+
+  /* Built-in skin preview swatches (kept strictly in tokens.css) */
+  --swatch-ivory: #c96c3a;
+  --swatch-glass: #5258e8;
+}
+
+/* ----------------------------------------------------------------------------
+ * Skin 1 (Default): Warm Ivory (玉纸暖光) — Light
+ * ---------------------------------------------------------------------------- */
+:root,
+:root[data-skin="ivory"],
+:root[data-skin="ivory"][data-theme="light"] {
+  color-scheme: light;
+
+  --surface-canvas: rgba(251, 249, 245, 0.88);
+  --surface-sidebar: rgba(244, 239, 231, 0.76);
+  --surface-content: rgba(253, 251, 248, 0.62);
+  --surface-floating: rgba(255, 255, 255, 0.94);
+  --surface-elevated: rgba(255, 255, 255, 0.86);
+  --surface-wash: rgba(38, 30, 22, 0.048);
+  --surface-wash-hover: rgba(38, 30, 22, 0.088);
+  --surface-scrim: rgba(26, 20, 14, 0.22);
+  --border-hairline: rgba(56, 38, 22, 0.085);
+
+  --chart-1: #c96c3a;
+  --chart-2: #2f926b;
+  --chart-3: #d18d2b;
+  --chart-4: #6a7aa6;
+  --chart-5: #a5648c;
+
+  --ink-primary: #1e1914;
+  --ink-secondary: #5d5348;
+  --ink-muted: #8f8477;
+
+  --accent: #c96c3a;
+  --accent-hover: #b65d2e;
+  --accent-wash: rgba(201, 108, 58, 0.12);
+  --accent-glow: rgba(214, 128, 76, 0.26);
+  --accent-fg: #ffffff;
+
+  --status-ok: #218c60;
+  --status-ok-wash: rgba(33, 140, 96, 0.12);
+  --status-warn: #c77d17;
+  --status-warn-wash: rgba(199, 125, 23, 0.12);
+  --status-err: #c94141;
+  --status-err-wash: rgba(201, 65, 65, 0.12);
+
+  --shadow-float: 0 10px 28px rgba(34, 24, 14, 0.07), 0 2px 6px rgba(34, 24, 14, 0.03);
+  --shadow-popover: 0 20px 50px rgba(30, 20, 10, 0.14), 0 3px 10px rgba(30, 20, 10, 0.05);
+  --shadow-glow: 0 12px 32px rgba(201, 108, 58, 0.22);
+
+  /* Sculpted porcelain materiality (Ivory Light) */
+  --tactile-fill: linear-gradient(
+    180deg,
+    rgba(255, 254, 251, 0.98) 0%,
+    rgba(246, 240, 231, 0.97) 100%
+  );
+  --tactile-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(56, 38, 22, 0.07),
+    0 0 0 0.5px rgba(56, 38, 22, 0.09),
+    0 12px 28px rgba(38, 24, 12, 0.11),
+    0 3px 8px rgba(38, 24, 12, 0.05);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(56, 38, 22, 0.07),
+    0 0 0 0.5px rgba(56, 38, 22, 0.09),
+    0 14px 32px rgba(201, 108, 58, 0.16),
+    0 3px 8px rgba(38, 24, 12, 0.06);
+  --accent-tactile-fill: linear-gradient(180deg, #d97d4a 0%, #bd5e2c 100%);
+  --accent-tactile-shadow:
+    inset 0 1px 0 rgba(255, 246, 236, 0.45), inset 0 -1px 0 rgba(88, 34, 8, 0.25),
+    0 6px 18px rgba(201, 108, 58, 0.3), 0 2px 4px rgba(38, 24, 12, 0.12);
+  --row-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.68) 0%, rgba(246, 241, 234, 0.56) 100%);
+  --row-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 2px rgba(38, 24, 12, 0.04);
+  --panel-top-rim: rgba(255, 255, 255, 0.72);
+  --knob-fill: linear-gradient(180deg, #ffffff 0%, #f4efe8 100%);
+  --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 5px rgba(38, 24, 12, 0.2);
+}
+
+/* Skin 1: Warm Ivory (玉纸暖光) — Dark */
+:root[data-theme="dark"],
+:root[data-skin="ivory"][data-theme="dark"] {
+  color-scheme: dark;
+
+  --surface-canvas: rgba(24, 22, 20, 0.86);
+  --surface-sidebar: rgba(20, 18, 16, 0.72);
+  --surface-content: rgba(30, 27, 24, 0.56);
+  --surface-floating: rgba(44, 40, 36, 0.95);
+  --surface-elevated: rgba(36, 33, 29, 0.84);
+  --surface-wash: rgba(255, 244, 228, 0.06);
+  --surface-wash-hover: rgba(255, 244, 228, 0.11);
+  --surface-scrim: rgba(0, 0, 0, 0.42);
+  --border-hairline: rgba(255, 240, 220, 0.09);
+
+  --chart-1: #e59362;
+  --chart-2: #46c48c;
+  --chart-3: #f0b14b;
+  --chart-4: #8ea1d4;
+  --chart-5: #d28bb5;
+
+  --ink-primary: #f4eee5;
+  --ink-secondary: #b4a99b;
+  --ink-muted: #82786c;
+
+  --accent: #e59362;
+  --accent-hover: #eda478;
+  --accent-wash: rgba(229, 147, 98, 0.16);
+  --accent-glow: rgba(229, 147, 98, 0.24);
+  --accent-fg: #1b130d;
+
+  --status-ok: #46c48c;
+  --status-ok-wash: rgba(70, 196, 140, 0.15);
+  --status-warn: #f0b14b;
+  --status-warn-wash: rgba(240, 177, 75, 0.15);
+  --status-err: #f06e6e;
+  --status-err-wash: rgba(240, 110, 110, 0.15);
+
+  --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.18);
+  --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.28);
+  --shadow-glow: 0 12px 34px rgba(229, 147, 98, 0.24);
+
+  /* Sculpted warm smoked-ceramic materiality (Ivory Dark) */
+  --tactile-fill: linear-gradient(180deg, rgba(64, 56, 49, 0.98) 0%, rgba(42, 37, 33, 0.98) 100%);
+  --tactile-shadow:
+    inset 0 1px 0 rgba(255, 244, 228, 0.18),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 0 0 0.5px rgba(255, 238, 216, 0.12),
+    0 16px 36px rgba(0, 0, 0, 0.54),
+    0 4px 10px rgba(0, 0, 0, 0.3);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(255, 244, 228, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 0 0 0.5px rgba(255, 238, 216, 0.12),
+    0 16px 36px rgba(229, 147, 98, 0.16),
+    0 4px 10px rgba(0, 0, 0, 0.34);
+  --accent-tactile-fill: linear-gradient(180deg, #f2a879 0%, #d97f4c 100%);
+  --accent-tactile-shadow:
+    inset 0 1px 0 rgba(255, 248, 238, 0.48), inset 0 -1px 0 rgba(92, 36, 10, 0.32),
+    0 8px 22px rgba(229, 147, 98, 0.32), 0 2px 5px rgba(0, 0, 0, 0.26);
+  --row-fill: linear-gradient(
+    180deg,
+    rgba(255, 244, 228, 0.075) 0%,
+    rgba(255, 244, 228, 0.042) 100%
+  );
+  --row-shadow: inset 0 1px 0 rgba(255, 244, 228, 0.1), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --panel-top-rim: rgba(255, 244, 228, 0.14);
+  --knob-fill: linear-gradient(180deg, #ffffff 0%, #eae3da 100%);
+  --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 6px rgba(0, 0, 0, 0.36);
+}
+
+/* ----------------------------------------------------------------------------
+ * Skin 2: Clear Glass (晴空玻璃) — Light
+ * ---------------------------------------------------------------------------- */
+:root[data-skin="glass"],
+:root[data-skin="glass"][data-theme="light"] {
+  color-scheme: light;
+
+  --surface-canvas: rgba(247, 250, 254, 0.82);
+  --surface-sidebar: rgba(238, 244, 253, 0.74);
+  --surface-content: rgba(251, 253, 255, 0.62);
+  --surface-floating: rgba(255, 255, 255, 0.94);
+  --surface-elevated: rgba(255, 255, 255, 0.84);
+  --surface-wash: rgba(15, 23, 42, 0.048);
+  --surface-wash-hover: rgba(15, 23, 42, 0.088);
+  --surface-scrim: rgba(15, 23, 42, 0.2);
+  --border-hairline: rgba(15, 28, 60, 0.085);
+
+  --chart-1: #5258e8;
+  --chart-2: #0a9668;
+  --chart-3: #0284c7;
+  --chart-4: #d97706;
+  --chart-5: #9333ea;
+
+  --ink-primary: #0f172a;
+  --ink-secondary: #475569;
+  --ink-muted: #7f8ea3;
+
+  --accent: #5258e8;
+  --accent-hover: #4348d6;
+  --accent-wash: rgba(82, 88, 232, 0.11);
+  --accent-glow: rgba(99, 112, 248, 0.24);
+  --accent-fg: #ffffff;
+
+  --status-ok: #0a9668;
+  --status-ok-wash: rgba(10, 150, 104, 0.11);
+  --status-warn: #d97706;
+  --status-warn-wash: rgba(217, 119, 6, 0.11);
+  --status-err: #dc3c3c;
+  --status-err-wash: rgba(220, 60, 60, 0.11);
+
+  --shadow-float: 0 10px 28px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.03);
+  --shadow-popover: 0 20px 50px rgba(15, 23, 42, 0.14), 0 3px 10px rgba(15, 23, 42, 0.05);
+  --shadow-glow: 0 12px 32px rgba(82, 88, 232, 0.22);
+  --shadow-panel: 0 16px 40px rgba(15, 23, 42, 0.12);
+
+  /* Sculpted crystalline glass materiality (Clear Glass Light) */
+  --tactile-fill: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.98) 0%,
+    rgba(238, 245, 255, 0.96) 100%
+  );
+  --tactile-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(15, 28, 60, 0.07),
+    0 0 0 0.5px rgba(15, 28, 60, 0.09),
+    0 12px 28px rgba(15, 28, 60, 0.11),
+    0 3px 8px rgba(15, 28, 60, 0.05);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(15, 28, 60, 0.07),
+    0 0 0 0.5px rgba(15, 28, 60, 0.09),
+    0 14px 32px rgba(82, 88, 232, 0.16),
+    0 3px 8px rgba(15, 28, 60, 0.06);
+  --accent-tactile-fill: linear-gradient(180deg, #686ef2 0%, #464cd8 100%);
+  --accent-tactile-shadow:
+    inset 0 1px 0 rgba(240, 244, 255, 0.45), inset 0 -1px 0 rgba(24, 28, 120, 0.28),
+    0 6px 18px rgba(82, 88, 232, 0.3), 0 2px 4px rgba(15, 28, 60, 0.12);
+  --row-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(239, 245, 255, 0.54) 100%);
+  --row-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88), 0 1px 2px rgba(15, 28, 60, 0.04);
+  --panel-top-rim: rgba(255, 255, 255, 0.78);
+  --knob-fill: linear-gradient(180deg, #ffffff 0%, #edf2fb 100%);
+  --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 5px rgba(15, 28, 60, 0.2);
+}
+
+/* Skin 2: Clear Glass (晴空玻璃) — Dark */
+:root[data-skin="glass"][data-theme="dark"] {
+  color-scheme: dark;
+
+  --surface-canvas: rgba(19, 23, 32, 0.84);
+  --surface-sidebar: rgba(15, 19, 28, 0.76);
+  --surface-content: rgba(24, 30, 42, 0.56);
+  --surface-floating: rgba(35, 42, 57, 0.95);
+  --surface-elevated: rgba(29, 35, 48, 0.84);
+  --surface-wash: rgba(255, 255, 255, 0.06);
+  --surface-wash-hover: rgba(255, 255, 255, 0.11);
+  --surface-scrim: rgba(0, 0, 0, 0.44);
+  --border-hairline: rgba(210, 226, 255, 0.1);
+
+  --chart-1: #8a94ff;
+  --chart-2: #34d399;
+  --chart-3: #38bdf8;
+  --chart-4: #fbbf24;
+  --chart-5: #c084fc;
+
+  --ink-primary: #f1f5fb;
+  --ink-secondary: #9ba8be;
+  --ink-muted: #6e7b91;
+
+  --accent: #8a94ff;
+  --accent-hover: #9ca5ff;
+  --accent-wash: rgba(138, 148, 255, 0.16);
+  --accent-glow: rgba(138, 148, 255, 0.24);
+  --accent-fg: #0b0e18;
+
+  --status-ok: #34d399;
+  --status-ok-wash: rgba(52, 211, 153, 0.14);
+  --status-warn: #fbbf24;
+  --status-warn-wash: rgba(251, 191, 36, 0.14);
+  --status-err: #f87171;
+  --status-err-wash: rgba(248, 113, 113, 0.14);
+
+  --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.2);
+  --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.3);
+  --shadow-glow: 0 12px 34px rgba(138, 148, 255, 0.24);
+
+  /* Sculpted luminous frosted-ice materiality (Clear Glass Dark) */
+  --tactile-fill: linear-gradient(180deg, rgba(50, 62, 84, 0.97) 0%, rgba(30, 38, 54, 0.98) 100%);
+  --tactile-shadow:
+    inset 0 1px 0 rgba(214, 230, 255, 0.22),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.44),
+    0 0 0 0.5px rgba(196, 218, 255, 0.14),
+    0 16px 36px rgba(0, 0, 0, 0.56),
+    0 4px 10px rgba(0, 0, 0, 0.32);
+  --tactile-glow-shadow:
+    inset 0 1px 0 rgba(214, 230, 255, 0.24),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.44),
+    0 0 0 0.5px rgba(196, 218, 255, 0.14),
+    0 16px 36px rgba(138, 148, 255, 0.18),
+    0 4px 10px rgba(0, 0, 0, 0.36);
+  --accent-tactile-fill: linear-gradient(180deg, #9fa8ff 0%, #6f7bf0 100%);
+  --accent-tactile-shadow:
+    inset 0 1px 0 rgba(242, 246, 255, 0.52), inset 0 -1px 0 rgba(24, 30, 110, 0.34),
+    0 8px 22px rgba(138, 148, 255, 0.34), 0 2px 5px rgba(0, 0, 0, 0.28);
+  --row-fill: linear-gradient(
+    180deg,
+    rgba(216, 230, 255, 0.085) 0%,
+    rgba(216, 230, 255, 0.042) 100%
+  );
+  --row-shadow: inset 0 1px 0 rgba(216, 230, 255, 0.12), 0 1px 3px rgba(0, 0, 0, 0.24);
+  --panel-top-rim: rgba(216, 230, 255, 0.16);
+  --knob-fill: linear-gradient(180deg, #ffffff 0%, #e4ecf8 100%);
+  --knob-shadow: inset 0 1px 0 #ffffff, 0 2px 6px rgba(0, 0, 0, 0.38);
+}
+
+@theme inline {
+  --color-canvas: var(--surface-canvas);
+  --color-sidebar: var(--surface-sidebar);
+  --color-content: var(--surface-content);
+  --color-floating: var(--surface-floating);
+  --color-elevated: var(--surface-elevated);
+  --color-wash: var(--surface-wash);
+  --color-wash-hover: var(--surface-wash-hover);
+  --color-scrim: var(--surface-scrim);
+  --color-hairline: var(--border-hairline);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --color-primary: var(--ink-primary);
+  --color-secondary: var(--ink-secondary);
+  --color-muted: var(--ink-muted);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-wash: var(--accent-wash);
+  --color-accent-glow: var(--accent-glow);
+  --color-accent-fg: var(--accent-fg);
+
+  --color-ok: var(--status-ok);
+  --color-ok-wash: var(--status-ok-wash);
+  --color-warn: var(--status-warn);
+  --color-warn-wash: var(--status-warn-wash);
+  --color-err: var(--status-err);
+  --color-err-wash: var(--status-err-wash);
+
+  --color-swatch-ivory: var(--swatch-ivory);
+  --color-swatch-glass: var(--swatch-glass);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 17px;
+
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+  --radius-pill: var(--radius-pill);
+
+  --shadow-float: var(--shadow-float);
+  --shadow-popover: var(--shadow-popover);
+  --shadow-glow: var(--shadow-glow);
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+/* Global zero click-border / zero WebKit focus-ring lockdown (enforced with verify-ui Rule 7) */
+*,
+*::before,
+*::after,
+*:focus,
+*:focus-visible,
+*:focus-within,
+svg:focus,
+.recharts-wrapper,
+.recharts-wrapper *,
+.recharts-surface {
+  outline: none;
+  outline-offset: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Feathered scroll viewport — text dissolves into air with zero divider lines */
+.feather-scroll {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 18px,
+    black calc(100% - 22px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 18px,
+    black calc(100% - 22px),
+    transparent 100%
+  );
+}
+
+.homie-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+/* Tokenized paper-like Markdown prose for ChatMarkdown (Streamdown) */
+.homie-prose p {
+  margin: 0.45em 0;
+  line-height: 1.72;
+}
+.homie-prose p:first-child {
+  margin-top: 0;
+}
+.homie-prose p:last-child {
+  margin-bottom: 0;
+}
+.homie-prose ul {
+  margin: 0.45em 0;
+  padding-left: 1.35em;
+  list-style-type: disc;
+}
+.homie-prose ol {
+  margin: 0.45em 0;
+  padding-left: 1.45em;
+  list-style-type: decimal;
+}
+.homie-prose ul ul {
+  list-style-type: circle;
+  margin: 0.25em 0;
+}
+.homie-prose li {
+  margin: 0.22em 0;
+  line-height: 1.68;
+}
+.homie-prose li::marker {
+  color: var(--ink-muted);
+}
+.homie-prose hr {
+  margin: 1em 0;
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+}
+.homie-prose blockquote {
+  margin: 0.65em 0;
+  padding-left: 0.9em;
+  border-left: 2px solid var(--border-hairline);
+  color: var(--ink-secondary);
+}
+.homie-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+  padding: 0.12em 0.4em;
+  border-radius: 5px;
+  background: var(--surface-wash);
+  color: var(--ink-primary);
+}
+.homie-prose pre {
+  margin: 0;
+  border: 0;
+  background: transparent;
+  overflow-x: auto;
+}
+.homie-prose pre code {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.homie-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+@keyframes homie-aura-drift {
+  0%,
+  100% {
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-48%, 6px, 0) scale(1.1);
+  }
+}
+
+@keyframes homie-pulse-ring {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.homie-aura-drift {
+  animation: homie-aura-drift 6.8s ease-in-out infinite;
+}
+
+.homie-pulse-ring {
+  animation: homie-pulse-ring 2.1s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+@keyframes homie-think-dot {
+  0%,
+  80%,
+  100% {
+    transform: translateY(0) scale(0.82);
+    opacity: 0.4;
+  }
+  40% {
+    transform: translateY(-2px) scale(1);
+    opacity: 1;
+  }
+}
+
+.homie-think-dot {
+  animation: homie-think-dot 1.2s ease-in-out infinite;
+}
+
+/* ============================================================================
+ * Two-Tier Tactile Material Utilities (Tailwind v4 @utility so variant prefixes
+ * like `data-[active]:homie-tactile` compile cleanly)
+ * ============================================================================ */
+
+/* Tier 1: Sculpted porcelain / frosted-glass surface for Pet objects & floating composers */
+@utility homie-tactile {
+  background: var(--tactile-fill);
+  box-shadow: var(--tactile-shadow);
+}
+
+/* Ambient soft glow reserved for active streaming or file drag-hover (never click focus) */
+@utility homie-tactile-glow {
+  box-shadow: var(--tactile-glow-shadow);
+}
+
+/* Tier 1 Accent: Luminous sculpted orb / primary CTA jewel */
+@utility homie-tactile-accent {
+  background: var(--accent-tactile-fill);
+  box-shadow: var(--accent-tactile-shadow);
+}
+
+/* Tier 2: Softly chamfered luminous Panel rows & active chrome (messages remain flat) */
+@utility homie-row-luminous {
+  background: var(--row-fill);
+  box-shadow: var(--row-shadow);
+}
+
+@utility homie-panel-shell {
+  box-shadow: inset 0 1px 0 var(--panel-top-rim);
+}
+
+/* Tactile ceramic white knob for Switches & Sliders */
+@utility homie-knob {
+  background: var(--knob-fill);
+  box-shadow: var(--knob-shadow);
+}
+
+/* Soft edge feathering for scrollable Pet bubbles */
+.pet-bubble-scroll {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 10px,
+    black calc(100% - 14px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 10px,
+    black calc(100% - 14px),
+    transparent 100%
+  );
+}
+
+/* Soft bottom fade mask for collapsed long User messages (seamless on any translucent surface) */
+.user-text-collapse-mask {
+  mask-image: linear-gradient(to bottom, black 0%, black calc(100% - 26px), transparent 100%);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    black 0%,
+    black calc(100% - 26px),
+    transparent 100%
+  );
+}

@@ -353,6 +353,7 @@ impl EmbodiedManager {
             .map_or_default(|ns| vec![control_service_spec(ns)]);
         ExtensionRegistration::new(source)
             .with_name("Embodied Dual-Brain")
+            .with_description(env!("CARGO_PKG_DESCRIPTION"))
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_platform(proto::current_platform_target())
             .with_capability_groups(vec![Self::base_capability_group()])

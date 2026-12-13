@@ -1397,7 +1397,7 @@ impl WorkspaceManager {
             }
             (Some(other), _) => {
                 return Err(WorkspaceError::NotFound(format!(
-                    "bot is bound to workspace node '{other}', not node '{}'; do not retry on this node — invoke the workspace tools on node '{other}' or update {LABEL_WORKSPACE_NODE}",
+                    "bot is bound to workspace node '{other}', not node '{}'; do not retry on this node — invoke the workspace tools on node '{other}' (if no tools for '{other}' are mounted, that node is offline or not attached to this bot; report to the user or coordinator to switch {LABEL_WORKSPACE_NODE})",
                     self.node_id
                 )));
             }
@@ -2128,7 +2128,7 @@ fn render_foreground_workspace_xml(
 ) -> Option<String> {
     let header = format!("<workspace_context node=\"{node_attr}\" group=\"{group_attr}\">\n");
     let footer = format!(
-        "Delegate via {KERNEL_CAPABILITY_SPAWN} or {KERNEL_CAPABILITY_PATCH_BOT} with labels {{\"{LABEL_WORKSPACE_NODE}\": \"{}\", \"{LABEL_WORKSPACE_ID}\": \"{{id}}\"}} and capabilities [\"{}\"].\n{WORKSPACE_XML_CLOSE}",
+        "Delegate via {KERNEL_CAPABILITY_SPAWN} or {KERNEL_CAPABILITY_PATCH_BOT} with labels {{\"{LABEL_WORKSPACE_NODE}\": \"{}\", \"{LABEL_WORKSPACE_ID}\": \"{{id}}\"}} and groups [\"{}\"].\n{WORKSPACE_XML_CLOSE}",
         escape_xml_text(node_id),
         escape_xml_text(wired_group)
     );

@@ -259,6 +259,7 @@ impl RealtimeManager {
     pub fn registration(source: Source) -> ExtensionRegistration {
         ExtensionRegistration::new(source)
             .with_name("Realtime SFU")
+            .with_description(env!("CARGO_PKG_DESCRIPTION"))
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_platform(proto::current_platform_target())
             .with_signal_filter(SignalFilter::topics([SignalTopic::Auth]))

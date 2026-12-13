@@ -48,11 +48,12 @@ pub use contract::{
 pub use control::{
     BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BotTalkReceipt, ChannelLedgerSummary,
     ControlActionSpec, ControlListRequest, ControlListScope, ControlServiceSpec,
-    ControlServiceSummary, DEFAULT_BLOB_PRESIGN_TTL_SECS, DoctorCheck, DoctorReport, DoctorStatus,
-    EventAppendReceipt, EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse,
-    EventSearchPage, EventSearchRequest, MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS,
-    SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest,
-    TimelineContextSnapshot, TimelineSurfaceSnapshot, TokenWhoami,
+    ControlServiceSummary, DEFAULT_BLOB_PRESIGN_TTL_SECS, DEFAULT_MAX_BLOB_UPLOAD_BYTES,
+    DoctorCheck, DoctorReport, DoctorStatus, EventAppendReceipt, EventAppendRequest,
+    EventAppendRole, EventGetRequest, EventGetResponse, EventSearchPage, EventSearchRequest,
+    MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS, SurfaceCapabilitySummary,
+    SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest, TimelineContextSnapshot,
+    TimelineSurfaceSnapshot, TokenWhoami,
 };
 pub use event::{CapabilityOutput, Priority, StreamFrame, TrajectoryTrigger};
 pub use extension::{
@@ -69,11 +70,12 @@ pub use extension::{
     ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
     ExtensionRollbackResult, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
     ExtensionTrustAddRequest, ExtensionTrustPolicy, ExtensionTrustStore, LockedExtensionEntry,
-    OFFICIAL_RELEASE_KEY_ID, OFFICIAL_RELEASE_PUBLIC_KEY, REGISTRY_SCHEMA_VERSION,
-    RegistryArtifact, RegistryEnvelopeClaim, RegistryExtensionEntry, SecretFieldStatus,
-    TrustedKeyRecord, TrustedKeyRole, ValidatedConfigPatch, current_platform_target,
-    is_forbidden_pass_env_key, is_valid_config_field_key, is_valid_platform_target,
-    is_valid_sha256_hex,
+    MAX_EXTENSION_DESCRIPTION_BYTES, MAX_EXTENSION_METADATA_BYTES, OFFICIAL_RELEASE_KEY_ID,
+    OFFICIAL_RELEASE_PUBLIC_KEY, REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryEnvelopeClaim,
+    RegistryExtensionEntry, SecretFieldStatus, TrustedKeyRecord, TrustedKeyRole,
+    ValidatedConfigPatch, current_platform_target, is_forbidden_pass_env_key,
+    is_valid_config_field_key, is_valid_platform_target, is_valid_sha256_hex,
+    normalize_extension_metadata_field,
 };
 pub use id::{
     BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MAX_PUBLISHER_ID_LEN, MachineId,
