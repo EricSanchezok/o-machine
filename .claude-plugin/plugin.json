@@ -1,6 +1,6 @@
 {
   "name": "o-machine",
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.7",
   "description": "Agent-first skills for installing, deploying, configuring, and operating O-Machine (om / oms).",
   "repository": "https://github.com/EricSanchezok/o-machine",
   "license": "MPL-2.0",
