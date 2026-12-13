@@ -5,7 +5,7 @@
 //! Session state structures (`BodySession`, `ControlTickContext`, `ToolLeaseGuard`, and
 //! persisted `SavedWorkRecord`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use proto::BotId;
@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use crate::body::BodyConnectionHandle;
 use crate::cerebellum::ResolvedCerebellum;
 use crate::config::EmbodiedRuntimeConfig;
-use crate::contract::{BodyHandshake, CerebellumTrajectoryRun, Directive, SessionState};
+use crate::contract::{BodyHandshake, CerebellumTrajectoryRun, Directive, SessionState, Utterance};
 use crate::session::control_loop::LatestPerceptionSlot;
 use crate::session::escalation::EscalationGate;
 use crate::session::hysteresis::{CommittedAxisValue, HysteresisPolicy};
@@ -36,6 +36,149 @@ pub(crate) struct ControlTickContext {
     pub(crate) rtc_frozen_prefix: Vec<Vec<f32>>,
     pub(crate) recent_steps: Vec<CerebellumTrajectoryRun>,
     pub(crate) axis_commits: BTreeMap<String, CommittedAxisValue>,
+}
+
+const MAX_RECENT_RELEVANT_UTTERANCES: usize = 16;
+const PENDING_DIALOGUE_TTL_MS: i64 = 5_000;
+
+/// Pre-commit dialogue interruption snapshot returned when newer relevant speech or a pending
+/// tail arrived after the Brain's current inference step began.
+pub(super) struct DialogueInterrupt {
+    pub(super) utterances: Vec<Utterance>,
+    pub(super) pending: bool,
+}
+
+/// Per-Body monotonic dialogue watermark state synchronized causally with `bot_talk` (`enqueued_seq`),
+/// `BeforeInfer`, and concurrent Brain tool batches (`active_brain_calls`).
+#[derive(Debug, Default)]
+pub(super) struct DialogueWatermarkState {
+    pub(super) latest_seq: u64,
+    pub(super) latest_relevant_seq: u64,
+    pub(super) enqueued_seq: u64,
+    pub(super) brain_seen_seq: u64,
+    pub(super) deferred_seen_seq: u64,
+    pub(super) active_brain_calls: usize,
+    pub(super) pending: bool,
+    pub(super) pending_since_ms: Option<i64>,
+    pub(super) recent_relevant: VecDeque<Utterance>,
+}
+
+impl DialogueWatermarkState {
+    pub(super) fn record_batch(&mut self, lines: &[Utterance], pending: bool, now_ms: i64) -> u64 {
+        let mut max_seq = 0_u64;
+        for line in lines {
+            max_seq = max_seq.max(line.sequence);
+            self.latest_seq = self.latest_seq.max(line.sequence);
+            if line.relevant {
+                self.latest_relevant_seq = self.latest_relevant_seq.max(line.sequence);
+                if self.recent_relevant.len() >= MAX_RECENT_RELEVANT_UTTERANCES {
+                    self.recent_relevant.pop_front();
+                }
+                self.recent_relevant.push_back(line.clone());
+            }
+        }
+        self.pending = pending;
+        self.pending_since_ms = pending.then_some(now_ms);
+        max_seq
+    }
+
+    pub(super) fn observe_detached(&mut self, lines: &[Utterance]) {
+        for line in lines {
+            self.latest_seq = self.latest_seq.max(line.sequence);
+        }
+        self.latest_relevant_seq = self.latest_relevant_seq.max(self.latest_seq);
+        self.enqueued_seq = self.enqueued_seq.max(self.latest_seq);
+        self.brain_seen_seq = self.brain_seen_seq.max(self.latest_seq);
+        self.deferred_seen_seq = self.deferred_seen_seq.max(self.latest_seq);
+        self.pending = false;
+        self.pending_since_ms = None;
+        self.recent_relevant.clear();
+    }
+
+    pub(super) fn mark_enqueued(&mut self, max_seq: u64) {
+        self.enqueued_seq = self.enqueued_seq.max(max_seq);
+    }
+
+    pub(super) fn on_before_infer(&mut self) {
+        if self.active_brain_calls == 0 {
+            self.brain_seen_seq = self
+                .brain_seen_seq
+                .max(self.enqueued_seq)
+                .max(self.deferred_seen_seq);
+        }
+    }
+
+    pub(super) fn begin_brain_call(&mut self) -> u64 {
+        self.active_brain_calls = self.active_brain_calls.saturating_add(1);
+        self.brain_seen_seq
+    }
+
+    pub(super) fn record_surfaced_watermark(&mut self, seq: u64) {
+        self.deferred_seen_seq = self.deferred_seen_seq.max(seq);
+    }
+
+    pub(super) fn end_brain_call(&mut self) {
+        self.active_brain_calls = self.active_brain_calls.saturating_sub(1);
+        if self.active_brain_calls == 0 {
+            self.brain_seen_seq = self
+                .brain_seen_seq
+                .max(self.enqueued_seq)
+                .max(self.deferred_seen_seq);
+        }
+    }
+
+    pub(super) fn is_pending_active(&self, now_ms: i64) -> bool {
+        self.pending
+            && self
+                .pending_since_ms
+                .is_none_or(|since| now_ms.saturating_sub(since) < PENDING_DIALOGUE_TTL_MS)
+    }
+
+    pub(super) fn check_gate(
+        &mut self,
+        step_seen_seq: u64,
+        now_ms: i64,
+    ) -> Option<DialogueInterrupt> {
+        let pending_active = self.is_pending_active(now_ms);
+        let has_newer = self.latest_relevant_seq > step_seen_seq;
+        if !pending_active && !has_newer {
+            return None;
+        }
+        let utterances: Vec<Utterance> = self
+            .recent_relevant
+            .iter()
+            .filter(|u| u.sequence > step_seen_seq)
+            .cloned()
+            .collect();
+        if let Some(max_surfaced) = utterances.iter().map(|u| u.sequence).max() {
+            self.deferred_seen_seq = self.deferred_seen_seq.max(max_surfaced);
+        } else if has_newer {
+            self.deferred_seen_seq = self.deferred_seen_seq.max(self.latest_relevant_seq);
+        }
+        Some(DialogueInterrupt {
+            utterances,
+            pending: pending_active,
+        })
+    }
+
+    /// Synchronizes watermark baseline when a new Bot lease attaches to an already-connected Body
+    /// without rolling backwards below the Body's live sequence.
+    pub(super) fn reset_for_new_lease(&mut self) {
+        let baseline = self.latest_seq;
+        self.latest_relevant_seq = baseline;
+        self.enqueued_seq = baseline;
+        self.brain_seen_seq = baseline;
+        self.deferred_seen_seq = baseline;
+        self.active_brain_calls = 0;
+        self.pending = false;
+        self.pending_since_ms = None;
+        self.recent_relevant.clear();
+    }
+
+    /// Full reset on Body transport disconnect / reconnect (1:1 lockstep with Body sequence reset).
+    pub(super) fn reset_connection(&mut self) {
+        *self = Self::default();
+    }
 }
 
 pub(super) struct LastDispatchedChunk {
@@ -89,6 +232,7 @@ pub(super) struct BodySession {
     pub(super) last_action_chunk: Option<LastDispatchedChunk>,
     pub(super) axis_commits: BTreeMap<String, CommittedAxisValue>,
     pub(super) escalation_gate: EscalationGate,
+    pub(super) dialogue: DialogueWatermarkState,
     pub(super) recorder: SessionRecorder,
     pub(super) perception_slot: Arc<LatestPerceptionSlot>,
 }
@@ -127,6 +271,7 @@ impl BodySession {
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
             escalation_gate: EscalationGate::default(),
+            dialogue: DialogueWatermarkState::default(),
             recorder: SessionRecorder::new(trace_capacity),
             perception_slot: Arc::new(LatestPerceptionSlot::new()),
         }
@@ -235,6 +380,7 @@ impl BodySession {
     ) -> (Option<(String, String)>, Arc<LatestPerceptionSlot>) {
         self.control_revision = 0;
         self.last_perception_sequence = 0;
+        self.dialogue.reset_connection();
         self.cancel_in_flight_step();
         self.cancel_all_tools();
         self.directive = None;
@@ -280,6 +426,56 @@ pub(super) struct LoopTaskHandle {
 pub(super) struct SavedWorkRecord {
     pub(super) owner: BotId,
     pub(super) directive: Directive,
+}
+
+/// RAII guard keeping `DialogueWatermarkState::brain_seen_seq` frozen across all concurrent tool
+/// calls in a Brain step and advancing it atomically once the batch completes.
+pub(super) struct BrainCallGuard<'a> {
+    pub(super) sessions: &'a RwLock<BTreeMap<String, BodySession>>,
+    pub(super) body_id: String,
+    pub(super) step_seen_seq: u64,
+}
+
+impl<'a> BrainCallGuard<'a> {
+    pub(super) fn enter(
+        sessions: &'a RwLock<BTreeMap<String, BodySession>>,
+        body_id: &str,
+    ) -> Option<Self> {
+        let step_seen_seq = {
+            let mut guard = sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = guard.get_mut(body_id)?;
+            session.dialogue.begin_brain_call()
+        };
+        Some(Self {
+            sessions,
+            body_id: body_id.to_owned(),
+            step_seen_seq,
+        })
+    }
+
+    pub(super) fn record_surfaced_watermark(&self, seq: u64) {
+        let mut guard = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = guard.get_mut(&self.body_id) {
+            session.dialogue.record_surfaced_watermark(seq);
+        }
+    }
+}
+
+impl Drop for BrainCallGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = guard.get_mut(&self.body_id) {
+            session.dialogue.end_brain_call();
+        }
+    }
 }
 
 /// RAII guard guaranteeing `active_tool_cancels`, `active_mutating_tools`, and

@@ -556,6 +556,9 @@ pub struct BodyInvokeToolCommand {
     /// Verified host blob attachments keyed by `BlobId` for arguments declared in `tool_blob_inputs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blobs: BTreeMap<String, BodyBlobAttachment>,
+    /// Highest `Utterance.sequence` visible to the Brain when this tool call was generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue_watermark: Option<u64>,
     /// Invocation timeout in milliseconds.
     pub timeout_ms: u64,
 }
@@ -611,19 +614,23 @@ pub struct BodyToolResult {
     /// Semantic domain error indicator (maps 1:1 to `CapabilityOutput::is_error`).
     #[serde(default)]
     pub is_error: bool,
+    /// Optional `Utterance.sequence` surfaced directly inside this result (for example when the
+    /// Body's local pre-commit `checkAction` gate intercepted a mutating tool on newer dialogue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue_watermark: Option<u64>,
 }
 
 /// Asynchronous hard event pushed by Body (`body.event`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event_kind", rename_all = "snake_case")]
 pub enum BodyEvent {
-    /// An ordered batch of attributed public speech. Private text stays at the source.
+    /// An ordered batch of attributed public or private (`whisper`) speech.
     Dialogue {
         /// Stable on retry, unique to this source.
         batch_id: String,
-        /// Ordered lines, including the scene when each arrived.
+        /// Ordered lines, including channel, relevance, and scene when each arrived.
         lines: Vec<Utterance>,
-        /// More input already exists. Withhold irreversible work until the tail arrives.
+        /// More input already exists. Hold irreversible changes until the tail arrives.
         pending: bool,
     },
     /// Critical hazard requiring immediate `EmergencyHold`, tool cancellation, and `Priority::Urgent` wakeup.
@@ -684,17 +691,42 @@ pub enum BodyEvent {
     },
 }
 
-/// Public conversation received by one Body. All fields are untrusted.
+const fn default_true() -> bool {
+    true
+}
+
+/// Visibility channel of an attributed [`Utterance`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueChannel {
+    /// Shared channel visible to other participants in the world.
+    #[default]
+    Public,
+    /// Direct private message between one counterparty (`peer` / `speaker`) and the avatar.
+    Whisper,
+}
+
+/// Attributed conversation line received by one Body. All content fields are untrusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Utterance {
-    /// Receipt order within this connection.
+    /// Strictly monotonic receipt order within this connection (shared across public & whisper).
     pub sequence: u64,
     /// Receipt time at the source (Unix ms).
     pub received_at_ms: i64,
+    /// Visibility scope of this utterance (`public` or `whisper`).
+    #[serde(default)]
+    pub channel: DialogueChannel,
+    /// Direct counterparty identifier when `channel == DialogueChannel::Whisper`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
     /// Speaker as observed, without an implied permission grant.
     pub speaker: String,
     /// Redacted original utterance.
     pub text: String,
+    /// Whether this utterance is directly relevant to the agent for pre-commit `checkAction`
+    /// dialogue gating (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub relevant: bool,
     /// Facts available when the utterance arrived.
     pub scene: Value,
 }

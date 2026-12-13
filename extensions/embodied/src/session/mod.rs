@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use proto::capability::{encode_remote_capability_name, namespace_remote_group};
+use proto::event::Part;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
 use tokio::sync::{Mutex, oneshot};
@@ -44,13 +45,20 @@ use crate::contract::{
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::session::control_loop::spawn_body_control_loop;
-use crate::session::dialogue::DialogueWorkerHandle;
+use crate::session::dialogue::{DialogueWorkerHandle, format_dialogue_interrupt};
 use crate::session::escalation::{EscalationDecision, EscalationGateConfig};
 use crate::session::hysteresis::HysteresisPolicy;
 use crate::session::state::{
-    BodySession, ControlTickContext, KnownLabel, LastDispatchedChunk, LoopTaskHandle,
-    ToolLeaseGuard, bodies_bound_to_bot,
+    BodySession, BrainCallGuard, ControlTickContext, KnownLabel, LastDispatchedChunk,
+    LoopTaskHandle, ToolLeaseGuard, bodies_bound_to_bot,
 };
+
+/// Outcome of `set_directive`: either applied normally or intercepted pre-commit by newer
+/// relevant dialogue / pending dialogue tail.
+pub(crate) enum DirectiveOutcome {
+    Applied(Box<SessionSnapshot>),
+    Interrupted(CapabilityOutput),
+}
 
 /// Coordinates all Body sessions, leases, safety locks, S1/S2 arbitration, and `BeforeInfer`
 /// telemetry projection.
@@ -327,6 +335,7 @@ impl SessionCoordinator {
                 session.is_default_activity = false;
                 session.directive_revision = session.directive_revision.saturating_add(1);
                 session.escalation_gate.reset_for_new_directive();
+                session.dialogue.reset_for_new_lease();
                 session.remote_session_id = format!("sess_{body_id}_{}", self.now_ms());
                 if let Some(activity) = handshake.default_activity.as_deref()
                     && default_resolved.is_some()
@@ -427,6 +436,7 @@ impl SessionCoordinator {
             session.human_takeover_realtime_session_id = None;
             session.human_takeover_floor_epoch = None;
             session.escalation_gate.reset_for_new_directive();
+            session.dialogue.reset_for_new_lease();
             let prev = session.bound_bot_id.take();
             let reset = session
                 .last_used_cerebellum_id
@@ -462,14 +472,15 @@ impl SessionCoordinator {
     }
 
     /// Publishes or atomically updates a `Directive` card, validating `params` against the Body's
-    /// optional `directive_params_schema`, incrementing `directive_revision`, and starting the S1 loop.
+    /// optional `directive_params_schema`, gating on newer relevant dialogue / pending tail,
+    /// incrementing `directive_revision`, and starting the S1 loop.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn set_directive(
         &self,
         bot_id: &BotId,
         args: SetDirectiveToolArgs,
         label_body_id: Option<&str>,
-    ) -> Result<SessionSnapshot> {
+    ) -> Result<DirectiveOutcome> {
         if args.intent.trim().is_empty() {
             return Err(EmbodiedError::InvalidArgument(
                 "set_directive requires non-empty 'intent'".to_owned(),
@@ -477,6 +488,7 @@ impl SessionCoordinator {
         }
         let body_id =
             self.resolve_target_body(Some(bot_id), args.body_id.as_deref(), label_body_id)?;
+        let call_guard = BrainCallGuard::enter(&self.sessions, &body_id);
         let body_spec = self
             .bodies
             .get_spec(&body_id)
@@ -536,6 +548,14 @@ impl SessionCoordinator {
                 return Err(EmbodiedError::Conflict(format!(
                     "body '{body_id}' is in state '{}' and cannot accept a new directive until cleared",
                     session.state
+                )));
+            }
+            if let Some(step_seen_seq) = call_guard.as_ref().map(|g| g.step_seen_seq)
+                && let Some(interrupt) = session.dialogue.check_gate(step_seen_seq, now_ms)
+            {
+                let text = format_dialogue_interrupt(&body_id, "Directive", &interrupt);
+                return Ok(DirectiveOutcome::Interrupted(CapabilityOutput::error(
+                    vec![Part::text(text)],
                 )));
             }
 
@@ -624,7 +644,9 @@ impl SessionCoordinator {
         slot.wake();
         self.emit_session_changed(&body_id, EmbodiedSessionChangeKind::DirectiveUpdated)
             .await;
-        Ok(self.snapshot_for_body(&body_id))
+        Ok(DirectiveOutcome::Applied(Box::new(
+            self.snapshot_for_body(&body_id),
+        )))
     }
 
     /// Stops Cerebellum execution and Body actuation while retaining the Bot's write lease.
@@ -713,6 +735,8 @@ impl SessionCoordinator {
                 .any(|tool| tool.name == tool_name && tool.effect.is_read_only())
         });
         let is_mutating = !read_only;
+        let call_guard = BrainCallGuard::enter(&self.sessions, body_id);
+        let dialogue_watermark = call_guard.as_ref().map(|g| g.step_seen_seq);
         let tool_cancel = caller_cancel.child();
         let (tool_token_id, control_revision) = {
             let mut sessions = self
@@ -772,16 +796,24 @@ impl SessionCoordinator {
             is_mutating,
         };
 
-        self.bodies
+        let (output, body_watermark) = self
+            .bodies
             .invoke_domain_tool(
                 body_id,
                 tool_name,
                 control_revision,
+                dialogue_watermark,
                 args,
                 progress_tx,
                 &tool_cancel,
             )
-            .await
+            .await?;
+        if let Some(seq) = body_watermark
+            && let Some(ref guard) = call_guard
+        {
+            guard.record_surfaced_watermark(seq);
+        }
+        Ok(output)
     }
 
     /// Processes an asynchronous hard `BodyEvent` (Gate 3, `Dialogue`, `HumanTakeover`, `SafetyLockChanged`).

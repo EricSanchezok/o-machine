@@ -56,6 +56,7 @@ pub(crate) const TINY_JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF_MOCK_FRAME\xf
 pub(crate) struct RecordingOracle {
     turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
     seen_contexts: RwLock<Vec<(String, String, Vec<String>)>>,
+    infer_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl RecordingOracle {
@@ -63,7 +64,14 @@ impl RecordingOracle {
         Self {
             turns: RwLock::new(VecDeque::new()),
             seen_contexts: RwLock::new(Vec::new()),
+            infer_gate: Mutex::new(None),
         }
+    }
+
+    pub(crate) async fn arm_infer_gate(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.infer_gate.lock().await = Some(rx);
+        tx
     }
 
     pub(crate) fn push_turn(&self, calls: Vec<CapabilityCall>) {
@@ -124,6 +132,10 @@ impl Oracle for RecordingOracle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((sys, user, caps));
 
+        let gate = self.infer_gate.lock().await.take();
+        if let Some(rx) = gate {
+            let _ = rx.await;
+        }
         let next = self
             .turns
             .write()
@@ -967,6 +979,8 @@ async fn handle_reset(
 // Real Loopback WebSocket Mock Body Client (`om-body/0-beta` + `OMBF`)
 // ---------------------------------------------------------------------------
 
+pub(crate) type MockToolOverride = (bool, String, Option<u64>);
+
 pub(crate) struct MockWsBody {
     pub(crate) ack: BodyHandshakeAck,
     out_tx: mpsc::Sender<Message>,
@@ -976,6 +990,7 @@ pub(crate) struct MockWsBody {
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
+    pub(crate) next_tool_override: Arc<Mutex<Option<MockToolOverride>>>,
     pub(crate) sense_with_media: Arc<AtomicBool>,
     cancel: CancelToken,
     task: tokio::task::JoinHandle<()>,
@@ -1018,6 +1033,7 @@ impl MockWsBody {
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
+        let next_tool_override: Arc<Mutex<Option<MockToolOverride>>> = Arc::new(Mutex::new(None));
         let sense_with_media = Arc::new(AtomicBool::new(false));
         let cancel = CancelToken::new();
 
@@ -1027,6 +1043,7 @@ impl MockWsBody {
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
         let delay_bg = Arc::clone(&tool_delay_ms);
+        let override_bg = Arc::clone(&next_tool_override);
         let sense_media_bg = Arc::clone(&sense_with_media);
         let tx_bg = out_tx.clone();
         let cancel_bg = cancel.clone();
@@ -1122,6 +1139,7 @@ impl MockWsBody {
                                     tool_calls_bg.lock().await.push(cmd);
                                     let tx_tool = tx_bg.clone();
                                     let d_ms = delay_bg.load(Ordering::Relaxed);
+                                    let override_val = override_bg.lock().await.take();
                                     tokio::spawn(async move {
                                         if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::ToolProgress(BodyToolProgress {
                                             call_id: call_id.clone(),
@@ -1132,12 +1150,19 @@ impl MockWsBody {
                                         if d_ms > 0 {
                                             tokio::time::sleep(Duration::from_millis(d_ms)).await;
                                         }
+                                        let (is_error, text, dialogue_watermark) =
+                                            override_val.unwrap_or_else(|| {
+                                                (
+                                                    false,
+                                                    format!("tool {tool_name} completed with args {args}"),
+                                                    None,
+                                                )
+                                            });
                                         let res = BodyInboundEnvelope::ToolResult(BodyToolResult {
                                             call_id,
-                                            parts: vec![BodyToolPart::Text {
-                                                text: format!("tool {tool_name} completed with args {args}"),
-                                            }],
-                                            is_error: false,
+                                            parts: vec![BodyToolPart::Text { text }],
+                                            is_error,
+                                            dialogue_watermark,
                                         });
                                         if let Ok(s) = serde_json::to_string(&res) {
                                             let _ = tx_tool.send(Message::Text(s.into())).await;
@@ -1172,6 +1197,7 @@ impl MockWsBody {
             tool_calls,
             tool_cancels,
             tool_delay_ms,
+            next_tool_override,
             sense_with_media,
             cancel,
             task,

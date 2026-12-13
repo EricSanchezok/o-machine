@@ -363,15 +363,17 @@ impl BodyRegistry {
 
     /// Invokes a Body-declared System-2 domain tool via `body.invoke_tool`, relaying progress and
     /// cooperative `body.tool_cancel` on `cancel`, and converting media parts via `/v1/blobs`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn invoke_domain_tool(
         &self,
         body_id: &str,
         tool_name: &str,
         control_revision: u64,
+        dialogue_watermark: Option<u64>,
         args: Value,
         progress_tx: Option<ToolProgressSender>,
         cancel: &CancelToken,
-    ) -> Result<CapabilityOutput> {
+    ) -> Result<(CapabilityOutput, Option<u64>)> {
         let Some(handle) = self.connection_handle(body_id) else {
             return Err(EmbodiedError::TemporarilyUnavailable(format!(
                 "body '{body_id}' is offline, waiting for reconnect"
@@ -401,6 +403,7 @@ impl BodyRegistry {
                 tool_name: tool_name.to_owned(),
                 args,
                 blobs,
+                dialogue_watermark,
                 timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
             })
             .await
@@ -467,11 +470,12 @@ impl BodyRegistry {
             parts.push(Part::text("ok"));
         }
 
-        if raw_result.is_error {
-            Ok(CapabilityOutput::error(parts))
+        let output = if raw_result.is_error {
+            CapabilityOutput::error(parts)
         } else {
-            Ok(CapabilityOutput::ok(parts))
-        }
+            CapabilityOutput::ok(parts)
+        };
+        Ok((output, raw_result.dialogue_watermark))
     }
 
     /// Relays a `body.tool_progress` heartbeat to the active caller after verifying ownership.

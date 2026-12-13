@@ -20,7 +20,7 @@ use crate::contract::{
     validate_identifier, wrap_untrusted_body_telemetry,
 };
 use crate::session::SessionCoordinator;
-use crate::session::state::bodies_bound_to_bot;
+use crate::session::state::{BrainCallGuard, bodies_bound_to_bot};
 
 const MAX_OBSERVE_OUTPUT_BYTES: usize = 16_384;
 
@@ -149,6 +149,7 @@ impl SessionCoordinator {
         cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
         let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id, label_body_id)?;
+        let _call_guard = BrainCallGuard::enter(&self.sessions, &body_id);
         let captured = self
             .capture_body_sense(&body_id, include_media, stream_ids, cancel)
             .await?;
@@ -171,13 +172,18 @@ impl SessionCoordinator {
             return Vec::new();
         };
 
-        let sessions = self
+        let mut sessions = self
             .sessions
-            .read()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let body_ids = bodies_bound_to_bot(&sessions, bot_id);
         if body_ids.is_empty() {
             return Vec::new();
+        }
+        for body_id in &body_ids {
+            if let Some(session) = sessions.get_mut(body_id) {
+                session.dialogue.on_before_infer();
+            }
         }
 
         let total_bodies = body_ids.len();

@@ -66,7 +66,7 @@ use crate::contract::{
 };
 use crate::host_port::{EmbodiedHostPort, GatewayEmbodiedHostPort};
 use crate::layout::EmbodiedLayout;
-use crate::session::SessionCoordinator;
+use crate::session::{DirectiveOutcome, SessionCoordinator};
 use crate::vault::EmbodiedVault;
 
 const TRANSPORT_EVENT_QUEUE_CAP: usize = 512;
@@ -951,11 +951,16 @@ impl EmbodiedManager {
             }
             TOOL_SET_DIRECTIVE => {
                 let req: SetDirectiveToolArgs = decode_args(args)?;
-                let snap = self
+                match self
                     .sessions
                     .set_directive(&bot_id, req, label_body)
-                    .await?;
-                Ok(json_output(&project_session_receipt(&snap)))
+                    .await?
+                {
+                    DirectiveOutcome::Applied(snap) => {
+                        Ok(json_output(&project_session_receipt(&snap)))
+                    }
+                    DirectiveOutcome::Interrupted(output) => Ok(output),
+                }
             }
             TOOL_STOP => {
                 let req: StopToolArgs = decode_args(args)?;

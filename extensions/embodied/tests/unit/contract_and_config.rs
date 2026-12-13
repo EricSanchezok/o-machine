@@ -780,11 +780,62 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
 
 #[test]
 fn public_dialogue_retains_order_and_tail() -> Result<(), serde_json::Error> {
-    let packet = serde_json::json!({"event_kind":"dialogue","batch_id":"sample_1","pending":true,
+    let minimal = serde_json::json!({"event_kind":"dialogue","batch_id":"sample_1","pending":true,
         "lines":[{"sequence":1,"received_at_ms":8,"speaker":"Kai","text":"Four","scene":{}},
         {"sequence":2,"received_at_ms":9,"speaker":"Kai","text":"Wait","scene":{"x":2}}]});
-    let event: om_ext_embodied::BodyEvent = serde_json::from_value(packet.clone())?;
-    assert_eq!(serde_json::to_value(event)?, packet);
+    let event: om_ext_embodied::BodyEvent = serde_json::from_value(minimal)?;
+    let om_ext_embodied::BodyEvent::Dialogue {
+        batch_id,
+        lines,
+        pending,
+    } = &event
+    else {
+        panic!("expected Dialogue event");
+    };
+    assert_eq!(batch_id, "sample_1");
+    assert!(*pending);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].channel, om_ext_embodied::DialogueChannel::Public);
+    assert!(lines[0].peer.is_none());
+    assert!(lines[0].relevant);
+    assert_eq!(lines[1].sequence, 2);
+
+    let whisper = serde_json::json!({
+        "event_kind": "dialogue",
+        "batch_id": "sample_whisper",
+        "pending": false,
+        "lines": [{
+            "sequence": 3,
+            "received_at_ms": 10,
+            "channel": "whisper",
+            "peer": "Eric",
+            "speaker": "Eric",
+            "text": "Keep this secret",
+            "relevant": true,
+            "scene": {}
+        }]
+    });
+    let parsed_whisper: om_ext_embodied::BodyEvent = serde_json::from_value(whisper.clone())?;
+    assert_eq!(serde_json::to_value(parsed_whisper)?, whisper);
+
+    let invoke: om_ext_embodied::BodyInvokeToolCommand =
+        serde_json::from_value(serde_json::json!({
+            "control_revision": 2,
+            "call_id": "c_1",
+            "tool_name": "act",
+            "args": { "action": "mine" },
+            "dialogue_watermark": 7,
+            "timeout_ms": 5000
+        }))?;
+    assert_eq!(invoke.dialogue_watermark, Some(7));
+
+    let res: om_ext_embodied::BodyToolResult = serde_json::from_value(serde_json::json!({
+        "call_id": "c_1",
+        "parts": [{ "kind": "text", "text": "interrupted" }],
+        "is_error": true,
+        "dialogue_watermark": 8
+    }))?;
+    assert_eq!(res.dialogue_watermark, Some(8));
     Ok(())
 }
 
