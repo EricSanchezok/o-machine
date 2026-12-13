@@ -1,8 +1,6 @@
-import { toast } from 'sonner';
-import { formatBridgeError } from '@/bridge/client';
 import type { BotProjectRef } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
-import { ConfigIcon, FolderIcon, StopIcon } from '@/design/icons';
+import { ConfigIcon, FolderIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { useWorkspaceProjects } from '@/features/workspace/projects';
@@ -76,9 +74,6 @@ export function BotTopBarTitle() {
  * Right-aligned action controls rendered inside `PanelTopBar` beside `⌘K` while `activeTab === 'bots'`.
  */
 export function BotTopBarControls() {
-  const botThread = useHomieStore((s) => s.botThread);
-  const bots = useHomieStore((s) => s.bots.bots);
-  const stopBot = useHomieStore((s) => s.stopBot);
   const mode = useBotWorkspaceStore((s) => s.mode);
   const selectedBotId = useBotWorkspaceStore((s) => s.selectedBotId);
   const configSheetOpen = useBotWorkspaceStore((s) => s.configSheetOpen);
@@ -86,35 +81,15 @@ export function BotTopBarControls() {
 
   if (mode !== 'bot' || !selectedBotId) return null;
 
-  const status =
-    (botThread && botThread.detail.id === selectedBotId ? botThread.detail.status : null) ??
-    bots.find((b) => b.id === selectedBotId)?.status ??
-    'idle';
-  const running = status === 'running';
-
   return (
-    <div className="flex shrink-0 items-center gap-1">
-      {running ? (
-        <IconButton
-          label="停止当前任务"
-          tooltipSide="bottom"
-          onClick={() => {
-            void stopBot(selectedBotId).catch((err) => toast.error(formatBridgeError(err)));
-          }}
-          className="h-7 w-7 text-err hover:bg-err-wash hover:text-err"
-        >
-          <StopIcon className="h-3.5 w-3.5" />
-        </IconButton>
-      ) : null}
-      <IconButton
-        label="分身配置"
-        tooltipSide="bottom"
-        active={configSheetOpen}
-        onClick={() => setConfigSheetOpen(!configSheetOpen)}
-        className="h-7 w-7"
-      >
-        <ConfigIcon className="h-3.5 w-3.5" />
-      </IconButton>
-    </div>
+    <IconButton
+      label="分身配置"
+      tooltipSide="bottom"
+      active={configSheetOpen}
+      onClick={() => setConfigSheetOpen(!configSheetOpen)}
+      className="h-7 w-7"
+    >
+      <ConfigIcon className="h-3.5 w-3.5" />
+    </IconButton>
   );
 }
