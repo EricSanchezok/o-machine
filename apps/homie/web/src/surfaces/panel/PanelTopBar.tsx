@@ -1,10 +1,8 @@
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { useEffect, useRef } from 'react';
-import type { ChatPresenceKind } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { CommandKeyIcon, SidebarToggleIcon } from '@/design/icons';
-import { SPRING_FLUID } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { resolveExtensionSlotMeta } from '@/features/extensions/views/registry';
 import { MachineSwitcher } from '@/features/machines/MachineSwitcher';
@@ -20,14 +18,6 @@ export interface PanelTopBarProps {
   onExpandSidebar: () => void;
 }
 
-function formatPresenceLabel(activeCount: number, kind: ChatPresenceKind): string | null {
-  if (activeCount <= 0) return null;
-  if (activeCount > 1) return `处理 ${activeCount} 条消息中…`;
-  if (kind === 'working') return '正在查阅…';
-  if (kind === 'replying') return '正在回复…';
-  return '正在思考…';
-}
-
 /**
  * Clean draggable title bar spanning the right workspace pane.
  * Transitions left clearance in lockstep with sidebar collapse/expand so the title never crosses
@@ -36,8 +26,6 @@ function formatPresenceLabel(activeCount: number, kind: ChatPresenceKind): strin
 export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarProps) {
   const headerRef = useRef<HTMLElement | null>(null);
   const activeTab = useHomieStore((s) => s.activeTab);
-  const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
-  const presenceKind = useHomieStore((s) => s.chat.activity.kind);
   const setCommandOpen = useHomieStore((s) => s.setCommandOpen);
   const isMacDesktop = isMacDesktopRuntime();
 
@@ -59,8 +47,6 @@ export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarPr
     return resolveCoreNavItem(activeTab)?.label ?? 'Homie';
   })();
 
-  const presenceLabel =
-    activeTab === 'chat' ? formatPresenceLabel(activeCount, presenceKind) : null;
   const targetPaddingLeft = sidebarCollapsed ? (isMacDesktop ? 82 : 12) : 20;
 
   return (
@@ -89,21 +75,6 @@ export function PanelTopBar({ sidebarCollapsed, onExpandSidebar }: PanelTopBarPr
           </>
         ) : null}
         <h1 className="truncate text-sm font-semibold text-primary">{title}</h1>
-        <AnimatePresence initial={false}>
-          {presenceLabel ? (
-            <motion.span
-              key={presenceLabel}
-              initial={{ opacity: 0, y: 2 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -2 }}
-              transition={SPRING_FLUID}
-              className="inline-flex shrink-0 items-center gap-1.5 text-2xs font-medium text-muted"
-            >
-              <span className="h-1.5 w-1.5 rounded-pill bg-accent" />
-              <span>{presenceLabel}</span>
-            </motion.span>
-          ) : null}
-        </AnimatePresence>
       </div>
 
       {/* Calm open drag grip */}
