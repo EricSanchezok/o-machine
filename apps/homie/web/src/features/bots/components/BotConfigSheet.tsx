@@ -379,16 +379,16 @@ export function BotConfigSheet({
           {/* Project & Capabilities */}
           <SectionGroup title="项目与能力">
             <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <span className="text-xs font-medium text-primary">绑定项目</span>
-              <div className="w-48">
-                <Select
-                  label="绑定项目"
-                  value={projectValue}
-                  disabled={isArchived}
-                  onValueChange={setProjectValue}
-                  options={projectOptions}
-                />
-              </div>
+              <span className="shrink-0 text-xs font-medium text-primary">绑定项目</span>
+              <Select
+                label="绑定项目"
+                align="end"
+                className="w-[216px] shrink-0"
+                value={projectValue}
+                disabled={isArchived}
+                onValueChange={setProjectValue}
+                options={projectOptions}
+              />
             </div>
 
             {boundWorkspaceGroup ? (
@@ -476,16 +476,16 @@ export function BotConfigSheet({
 
             {showEffort ? (
               <div className="flex items-center justify-between gap-3 px-4 py-3">
-                <span className="text-xs font-medium text-primary">推理强度</span>
-                <div className="w-32">
-                  <Select
-                    label="推理强度"
-                    value={effort}
-                    disabled={isArchived}
-                    onValueChange={setEffort}
-                    options={REASONING_EFFORT_OPTIONS}
-                  />
-                </div>
+                <span className="shrink-0 text-xs font-medium text-primary">推理强度</span>
+                <Select
+                  label="推理强度"
+                  align="end"
+                  className="w-[104px] shrink-0"
+                  value={effort}
+                  disabled={isArchived}
+                  onValueChange={setEffort}
+                  options={REASONING_EFFORT_OPTIONS}
+                />
               </div>
             ) : null}
           </SectionGroup>

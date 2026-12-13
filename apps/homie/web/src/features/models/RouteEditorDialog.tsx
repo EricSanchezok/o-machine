@@ -153,7 +153,7 @@ export function RouteEditorDialog({
                     onValueChange={(val) => updateTarget(target.rowId, { provider: val })}
                     options={providerOptions}
                     label="选择供应商"
-                    className="w-32 min-w-[112px] shrink-0"
+                    className="w-32 shrink-0"
                   />
                 ) : (
                   <Input

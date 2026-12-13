@@ -150,12 +150,15 @@ export function PetTraySurface() {
     await setPetTray('closed');
   }
 
-  const alignClass =
+  const itemSlotClass = cn(
+    'col-start-1 row-start-1',
     align === 'right'
-      ? 'justify-end pr-3'
+      ? 'justify-self-end'
       : align === 'left'
-        ? 'justify-start pl-3'
-        : 'justify-center';
+        ? 'justify-self-start'
+        : 'justify-self-center',
+    placement === 'above' ? 'self-end' : 'self-start',
+  );
 
   return (
     <MotionConfig reducedMotion="user">
@@ -171,9 +174,9 @@ export function PetTraySurface() {
                 : { width: PET_TRAY_WIDTH_PT, height: PET_TRAY_HEIGHT_PT }
             }
             className={cn(
-              'flex overflow-hidden bg-transparent',
-              placement === 'above' ? 'items-end pb-5' : 'items-start pt-4',
-              alignClass,
+              'grid grid-cols-1 grid-rows-1 overflow-hidden bg-transparent',
+              placement === 'above' ? 'pb-5' : 'pt-4',
+              align === 'right' ? 'pr-3' : align === 'left' ? 'pl-3' : undefined,
               isTauriRuntime() ? 'h-full w-full' : 'm-auto',
             )}
           >
@@ -194,6 +197,7 @@ export function PetTraySurface() {
                   placement={placement}
                   stageWidthPx={PET_TRAY_WIDTH_PT}
                   avatarCenterXPt={anchorXPt}
+                  className={itemSlotClass}
                   onOpenComposer={() => void setPetTray('composer')}
                   onToggleDnd={() => {
                     void patchSettings({ dnd: !dnd });
@@ -215,6 +219,7 @@ export function PetTraySurface() {
                   placement={placement}
                   draft={draft}
                   attachments={petOverlay.stagedAttachments}
+                  className={itemSlotClass}
                   onDraftChange={setDraft}
                   onRemoveAttachment={(path) => void clearPetAttachments(path)}
                   onPickFiles={() => void handlePickFiles()}

@@ -134,6 +134,7 @@ export function MemoryAclDialog({ open, onOpenChange, namespace }: MemoryAclDial
               onValueChange={setBotId}
               label="选择分身"
               placeholder="选择分身…"
+              className="w-full"
               options={bots.map((b) => ({ value: b.id, label: b.name || b.id }))}
             />
           ) : (
@@ -228,7 +229,7 @@ export function MemoryAclDialog({ open, onOpenChange, namespace }: MemoryAclDial
                 value={permission}
                 onValueChange={(v) => setPermission(v as BankPermission)}
                 label="权限"
-                className="w-24 min-w-0 shrink-0"
+                className="w-24 shrink-0"
                 options={[
                   { value: 'read', label: '只读' },
                   { value: 'write', label: '只写' },

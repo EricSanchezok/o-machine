@@ -47,6 +47,7 @@ export function SchedulerTargetFields({
             onValueChange={(botId) => onPatch({ botId })}
             placeholder="选择常驻分身…"
             label="目标分身"
+            className="w-full"
             options={bots.map((b) => ({ value: b.id, label: b.name || b.id }))}
           />
         ) : (

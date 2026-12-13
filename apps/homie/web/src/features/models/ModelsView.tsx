@@ -319,7 +319,8 @@ export default function ModelsView() {
                         onValueChange={(next) => void handleSelectEffort(role, next)}
                         options={REASONING_EFFORT_OPTIONS}
                         label={`${SLOT_LABELS[role]}推理强度`}
-                        className="min-w-[74px] px-2.5"
+                        align="end"
+                        className="w-[78px] shrink-0 px-2.5"
                       />
                     ) : null}
 

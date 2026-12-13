@@ -15,6 +15,7 @@ export interface SelectProps<T extends string = string> {
   placeholder?: string;
   disabled?: boolean;
   label?: string;
+  align?: 'start' | 'center' | 'end';
   className?: string;
 }
 
@@ -28,6 +29,7 @@ export function Select<T extends string = string>({
   placeholder = '请选择…',
   disabled = false,
   label,
+  align = 'start',
   className,
 }: SelectProps<T>) {
   const selected = options.find((opt) => opt.value === value);
@@ -45,7 +47,7 @@ export function Select<T extends string = string>({
       <BaseSelect.Trigger
         aria-label={label}
         className={cn(
-          'inline-flex h-8 min-w-[136px] cursor-pointer items-center justify-between gap-2 rounded-sm bg-wash px-3 text-xs font-medium text-primary transition-colors outline-none hover:bg-wash-hover focus:bg-elevated focus:shadow-float disabled:pointer-events-none disabled:opacity-45',
+          'inline-flex h-8 min-w-0 max-w-full cursor-pointer items-center justify-between gap-2 rounded-sm bg-wash px-3 text-xs font-medium text-primary transition-colors outline-none hover:bg-wash-hover focus:bg-elevated focus:shadow-float disabled:pointer-events-none disabled:opacity-45',
           className,
         )}
       >
@@ -54,7 +56,7 @@ export function Select<T extends string = string>({
       </BaseSelect.Trigger>
 
       <BaseSelect.Portal>
-        <BaseSelect.Positioner sideOffset={6} align="start" className="z-60">
+        <BaseSelect.Positioner sideOffset={6} align={align} collisionPadding={8} className="z-60">
           <BaseSelect.Popup className="homie-tactile min-w-[168px] max-w-[280px] origin-(--transform-origin) rounded-md p-1 outline-none transition-[transform,opacity] duration-150 ease-out data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
             <BaseSelect.List className="homie-scroll max-h-60 space-y-0.5 overflow-y-auto">
               {options.map((opt) => (

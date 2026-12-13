@@ -1,3 +1,4 @@
+import { Tooltip } from '@base-ui/react/tooltip';
 import { motion } from 'motion/react';
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { formatBridgeError } from '@/bridge/client';
@@ -5,8 +6,14 @@ import type { ConnectionState, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ArrowUpIcon, PlusIcon, StopIcon } from '@/design/icons';
 import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
-import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+import { SPRING_SNAPPY } from '@/design/motion';
 import { useTypingSignal } from '@/design/useTypingSignal';
+
+const COMPOSER_ENTER_TRANSITION = {
+  duration: 0.18,
+  delay: 0.04,
+  ease: [0.22, 1, 0.36, 1] as const,
+};
 
 export interface PetMiniComposerProps {
   connection: ConnectionState;
@@ -15,6 +22,7 @@ export interface PetMiniComposerProps {
   placement?: PetTrayPlacement;
   draft: string;
   attachments: string[];
+  className?: string;
   onDraftChange: (value: string) => void;
   onRemoveAttachment: (path: string) => void;
   onPickFiles: () => void;
@@ -38,6 +46,7 @@ export function PetMiniComposer({
   placement = 'below',
   draft,
   attachments,
+  className,
   onDraftChange,
   onRemoveAttachment,
   onPickFiles,
@@ -114,24 +123,27 @@ export function PetMiniComposer({
     }
   }
 
-  const enterY = placement === 'above' ? 14 : -14;
-  const exitY = placement === 'above' ? 10 : -10;
+  const enterY = placement === 'above' ? 6 : -6;
+  const exitY = placement === 'above' ? 4 : -4;
+  const tooltipSide = placement === 'above' ? 'top' : 'bottom';
 
   if (connection === 'unpaired') {
     return (
       <motion.div
         data-no-drag="true"
-        initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: enterY }}
-        animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
+        initial={{ opacity: 0, scale: 0.93, y: enterY }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{
           opacity: 0,
-          scaleX: 0.72,
-          scaleY: 0.85,
+          scale: 0.95,
           y: exitY,
-          transition: { duration: 0.14, ease: 'easeIn' },
+          transition: { duration: 0.12, ease: 'easeIn' },
         }}
-        transition={SPRING_FLUID}
-        className="homie-tactile flex w-[268px] items-center justify-between gap-2 rounded-pill py-1.5 pr-1.5 pl-3.5"
+        transition={COMPOSER_ENTER_TRANSITION}
+        className={cn(
+          'homie-tactile flex w-[268px] items-center justify-between gap-2 rounded-pill py-1.5 pr-1.5 pl-3.5',
+          className,
+        )}
       >
         <span className="truncate text-xs text-secondary">尚未连接 O-Machine</span>
         <motion.button
@@ -153,24 +165,23 @@ export function PetMiniComposer({
   return (
     <motion.div
       data-no-drag="true"
-      initial={{ opacity: 0, scaleX: 0.55, scaleY: 0.78, y: enterY }}
-      animate={{ opacity: 1, scaleX: 1, scaleY: 1, y: 0 }}
+      initial={{ opacity: 0, scale: 0.93, y: enterY }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
       exit={{
         opacity: 0,
-        scaleX: 0.72,
-        scaleY: 0.85,
+        scale: 0.95,
         y: exitY,
-        transition: { duration: 0.14, ease: 'easeIn' },
+        transition: { duration: 0.12, ease: 'easeIn' },
       }}
-      transition={SPRING_FLUID}
-      className="w-[276px] space-y-1.5"
+      transition={COMPOSER_ENTER_TRANSITION}
+      className={cn('w-[276px] space-y-1.5', className)}
     >
       <ComposerAttachmentStrip
         paths={attachments}
         onRemove={onRemoveAttachment}
         variant="compact"
         maxVisible={6}
-        tooltipSide={placement === 'above' ? 'top' : 'bottom'}
+        tooltipSide={tooltipSide}
       />
 
       <form
@@ -180,17 +191,34 @@ export function PetMiniComposer({
           streaming && 'homie-tactile-glow',
         )}
       >
-        <motion.button
-          type="button"
-          title="添加文件"
-          aria-label="添加文件"
-          whileTap={{ scale: 0.9 }}
-          transition={SPRING_SNAPPY}
-          onClick={onPickFiles}
-          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary focus:outline-none"
-        >
-          <PlusIcon className="h-3.5 w-3.5" />
-        </motion.button>
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            render={
+              <motion.button
+                type="button"
+                aria-label="添加文件"
+                whileTap={{ scale: 0.9 }}
+                transition={SPRING_SNAPPY}
+                onClick={onPickFiles}
+                className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill text-secondary transition-colors outline-none hover:bg-wash-hover hover:text-primary focus:outline-none"
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+              </motion.button>
+            }
+          />
+          <Tooltip.Portal>
+            <Tooltip.Positioner
+              side={tooltipSide}
+              sideOffset={6}
+              collisionPadding={8}
+              className="z-70"
+            >
+              <Tooltip.Popup className="rounded-pill bg-floating px-2.5 py-1 text-2xs font-medium text-primary shadow-float transition-[transform,opacity] duration-150 ease-out select-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
+                添加文件
+              </Tooltip.Popup>
+            </Tooltip.Positioner>
+          </Tooltip.Portal>
+        </Tooltip.Root>
 
         <input
           ref={inputRef}

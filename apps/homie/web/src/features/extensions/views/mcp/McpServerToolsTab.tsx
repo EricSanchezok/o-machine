@@ -145,7 +145,8 @@ export function McpServerToolsTab({
                         onValueChange={(next) => onChangeToolEffect(tool, next)}
                         options={EFFECT_OVERRIDE_OPTIONS}
                         label={`${tool.raw_name} 并发效应`}
-                        className="h-7 min-w-[104px] px-2.5 text-2xs"
+                        align="end"
+                        className="h-7 w-[108px] shrink-0 px-2.5 text-2xs"
                       />
                     </div>
                     {reads.length > 0 || writes.length > 0 ? (

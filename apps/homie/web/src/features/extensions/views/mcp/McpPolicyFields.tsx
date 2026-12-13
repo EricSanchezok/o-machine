@@ -56,6 +56,7 @@ export function McpPolicyFields({
             value={exposure}
             onValueChange={onExposureChange}
             label="暴露范围"
+            className="w-full"
             options={EXPOSURE_OPTIONS}
           />
         </div>
@@ -65,6 +66,7 @@ export function McpPolicyFields({
             value={pinPolicy}
             onValueChange={onPinPolicyChange}
             label="变更防护"
+            className="w-full"
             options={PIN_POLICY_OPTIONS}
           />
         </div>

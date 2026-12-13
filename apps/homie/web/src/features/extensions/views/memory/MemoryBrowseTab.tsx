@@ -284,7 +284,7 @@ export function MemoryBrowseTab({
           value={kindFilter}
           onValueChange={(v) => setKindFilter(v as 'all' | MemoryKind)}
           label="记忆类型"
-          className="h-8.5 w-28 min-w-0 shrink-0 rounded-pill"
+          className="h-8.5 w-28 shrink-0 rounded-pill"
           options={[
             { value: 'all', label: '全部类型' },
             { value: 'world', label: '事实' },

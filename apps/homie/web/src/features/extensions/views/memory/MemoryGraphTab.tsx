@@ -850,7 +850,8 @@ export function MemoryGraphTab({
               value={selectedBank}
               onValueChange={onSelectBank}
               label="记忆库"
-              className="w-36 min-w-0"
+              align="end"
+              className="w-36 shrink-0"
               options={[
                 { value: '__all__', label: '全部记忆库' },
                 ...banks.map((b) => ({ value: b.bank, label: b.bank })),

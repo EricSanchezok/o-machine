@@ -1,3 +1,4 @@
+import { Tooltip } from '@base-ui/react/tooltip';
 import { motion, type Variants } from 'motion/react';
 import type { ComponentType } from 'react';
 import type { PetOverlayAlign, PetTrayPlacement } from '@/bridge/generated';
@@ -13,6 +14,7 @@ export interface PetActionBarProps {
   placement?: PetTrayPlacement;
   stageWidthPx: number;
   avatarCenterXPt: number;
+  className?: string;
   onOpenComposer: () => void;
   onToggleDnd: () => void;
   onToggleDock: () => void;
@@ -63,15 +65,13 @@ const ORB_SLOT_VARIANTS: Variants = {
       delay: custom.index * 0.04,
     },
   }),
-  exit: (custom: { index: number; fromCenterX: number; sign: number }) => ({
+  exit: (custom: { sign: number }) => ({
     opacity: 0,
-    scale: 0.28,
-    x: custom.fromCenterX * 0.72,
-    y: -20 * custom.sign,
+    scale: 0.78,
+    y: -6 * custom.sign,
     transition: {
-      duration: 0.16,
-      delay: (3 - custom.index) * 0.022,
-      ease: 'easeIn',
+      duration: 0.11,
+      ease: 'easeOut',
     },
   }),
 };
@@ -90,6 +90,7 @@ export function PetActionBar({
   placement = 'below',
   stageWidthPx,
   avatarCenterXPt,
+  className,
   onOpenComposer,
   onToggleDnd,
   onToggleDock,
@@ -155,6 +156,8 @@ export function PetActionBar({
     },
   ];
 
+  const tooltipSide = placement === 'above' ? 'top' : 'bottom';
+
   return (
     <motion.div
       data-no-drag="true"
@@ -166,7 +169,7 @@ export function PetActionBar({
       onPointerMove={onPointerActivity}
       role="toolbar"
       aria-label="Homie 快捷动作"
-      className="inline-flex items-center gap-2.5 select-none"
+      className={cn('inline-flex items-center gap-2.5 select-none', className)}
     >
       {orbs.map((orb, index) => {
         const Icon = orb.icon;
@@ -177,27 +180,44 @@ export function PetActionBar({
             custom={{ index, arcY: orb.arcY, fromCenterX: orb.fromCenterX, sign }}
             variants={ORB_SLOT_VARIANTS}
           >
-            <motion.button
-              type="button"
-              data-no-drag="true"
-              title={orb.title}
-              aria-label={orb.title}
-              aria-pressed={isToggle ? orb.active : undefined}
-              whileHover={{ scale: 1.12, y: -3 }}
-              whileTap={{ scale: 0.9 }}
-              transition={SPRING_SNAPPY}
-              onClick={orb.onClick}
-              className={cn(
-                'flex h-9 w-9 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
-                orb.active
-                  ? 'homie-tactile-accent text-accent-fg'
-                  : orb.tone === 'primary'
-                    ? 'homie-tactile text-accent hover:text-accent-hover'
-                    : 'homie-tactile text-secondary hover:text-primary',
-              )}
-            >
-              <Icon className="h-4 w-4" />
-            </motion.button>
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <motion.button
+                    type="button"
+                    data-no-drag="true"
+                    aria-label={orb.title}
+                    aria-pressed={isToggle ? orb.active : undefined}
+                    whileHover={{ scale: 1.12, y: -3 }}
+                    whileTap={{ scale: 0.9 }}
+                    transition={SPRING_SNAPPY}
+                    onClick={orb.onClick}
+                    className={cn(
+                      'flex h-9 w-9 cursor-pointer items-center justify-center rounded-pill transition-colors outline-none focus:outline-none',
+                      orb.active
+                        ? 'homie-tactile-accent text-accent-fg'
+                        : orb.tone === 'primary'
+                          ? 'homie-tactile text-accent hover:text-accent-hover'
+                          : 'homie-tactile text-secondary hover:text-primary',
+                    )}
+                  >
+                    <Icon className="h-4 w-4" />
+                  </motion.button>
+                }
+              />
+              <Tooltip.Portal>
+                <Tooltip.Positioner
+                  side={tooltipSide}
+                  sideOffset={8}
+                  collisionPadding={8}
+                  className="z-70"
+                >
+                  <Tooltip.Popup className="rounded-pill bg-floating px-2.5 py-1 text-2xs font-medium text-primary shadow-float transition-[transform,opacity] duration-150 ease-out select-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
+                    {orb.title}
+                  </Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
           </motion.div>
         );
       })}

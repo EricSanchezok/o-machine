@@ -304,17 +304,16 @@ export default function MemoryExtensionView({ extension, services }: ExtensionVi
         }}
         controls={
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="w-44">
-              <Select
-                value={exportBank}
-                onValueChange={setExportBank}
-                label="导出记忆库"
-                options={[
-                  { value: '__all__', label: '全部记忆库' },
-                  ...banks.map((b) => ({ value: b.bank, label: b.bank })),
-                ]}
-              />
-            </div>
+            <Select
+              value={exportBank}
+              onValueChange={setExportBank}
+              label="导出记忆库"
+              className="w-44"
+              options={[
+                { value: '__all__', label: '全部记忆库' },
+                ...banks.map((b) => ({ value: b.bank, label: b.bank })),
+              ]}
+            />
             <div className="flex items-center gap-4 text-xs text-secondary">
               <div className="flex items-center gap-2">
                 <span>含画像</span>

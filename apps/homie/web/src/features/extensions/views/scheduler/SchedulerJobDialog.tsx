@@ -315,6 +315,7 @@ export function SchedulerJobDialog({
                     value={draft.priority}
                     onValueChange={(priority) => patchDraft({ priority })}
                     label="优先级"
+                    className="w-full"
                     options={PRIORITY_OPTIONS}
                   />
                 </div>
@@ -326,6 +327,7 @@ export function SchedulerJobDialog({
                       value={draft.quietPolicy}
                       onValueChange={(quietPolicy) => patchDraft({ quietPolicy })}
                       label="勿扰策略"
+                      className="w-full"
                       options={QUIET_OPTIONS}
                     />
                   </div>
@@ -337,6 +339,7 @@ export function SchedulerJobDialog({
                     value={draft.overlapPolicy}
                     onValueChange={(overlapPolicy) => patchDraft({ overlapPolicy })}
                     label="重叠策略"
+                    className="w-full"
                     options={OVERLAP_OPTIONS}
                   />
                 </div>
@@ -347,6 +350,7 @@ export function SchedulerJobDialog({
                     value={draft.misfirePolicy}
                     onValueChange={(misfirePolicy) => patchDraft({ misfirePolicy })}
                     label="离线漏跑策略"
+                    className="w-full"
                     options={MISFIRE_OPTIONS}
                   />
                 </div>

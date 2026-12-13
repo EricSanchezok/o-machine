@@ -234,6 +234,7 @@ export function ProjectDialog({
               </label>
               <Select
                 label="选择节点"
+                className="w-full"
                 value={selectedNode}
                 onValueChange={(next) => {
                   setSelectedNode(next);
