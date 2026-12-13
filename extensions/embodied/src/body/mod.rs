@@ -5,9 +5,12 @@
 //! External Body Adapter subsystem (`BodyRegistry` + `om-body/0-beta` transports & `OMBF` codec).
 
 pub(crate) mod registry;
+mod rpc;
+mod skills_sync;
 pub(crate) mod transport;
 
-pub(crate) use registry::{BodyRegistry, ToolProgressSender};
+pub(crate) use registry::BodyRegistry;
+pub(crate) use rpc::ToolProgressSender;
 pub use transport::frame::{
     DecodedMediaFrame, MediaFrameCodec, MediaFrameHeader, MediaKindByte, OMBF_MAGIC, OMBF_VERSION,
 };

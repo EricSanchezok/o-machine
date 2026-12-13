@@ -203,7 +203,15 @@ async fn run_child(
                     Ok(Some(line)) => {
                         match serde_json::from_str::<BodyInboundEnvelope>(&line) {
                             Ok(env) => {
-                                if !dispatch_inbound_envelope(body_id, env, &mut last_seq, event_tx).await {
+                                if !dispatch_inbound_envelope(
+                                    body_id,
+                                    connection_id,
+                                    env,
+                                    &mut last_seq,
+                                    event_tx,
+                                )
+                                .await
+                                {
                                     break "event receiver dropped".to_owned();
                                 }
                             }

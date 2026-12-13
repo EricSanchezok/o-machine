@@ -236,7 +236,6 @@ impl CerebellumRegistry {
             supported_action_modes: supported_modes,
             supports_vision: req.supports_vision,
             action_space_id: req.action_space_id,
-            observation_space_id: req.observation_space_id,
             stateful_session: req.stateful_session,
             timeout_ms: req.timeout_ms,
             max_tokens: req.max_tokens,
@@ -380,11 +379,6 @@ impl CerebellumRegistry {
             FieldPatch::Unchanged => {}
             FieldPatch::Clear => spec.action_space_id = None,
             FieldPatch::Set(v) => spec.action_space_id = Some(v),
-        }
-        match req.observation_space_id {
-            FieldPatch::Unchanged => {}
-            FieldPatch::Clear => spec.observation_space_id = None,
-            FieldPatch::Set(v) => spec.observation_space_id = Some(v),
         }
         if let Some(s) = req.stateful_session {
             spec.stateful_session = s;
@@ -598,7 +592,6 @@ impl CerebellumRegistry {
 
         let mut visited = BTreeSet::new();
         let mut cursor = Some(start_id.as_str());
-        let mut first_candidate: Option<ResolvedCerebellum> = None;
 
         while let Some(id) = cursor {
             if !visited.insert(id.to_owned()) {
@@ -613,9 +606,6 @@ impl CerebellumRegistry {
                 spec: spec.clone(),
                 action_mode,
             };
-            if first_candidate.is_none() {
-                first_candidate = Some(candidate.clone());
-            }
             if !is_open {
                 return Ok(Some(candidate));
             }
@@ -648,6 +638,7 @@ impl CerebellumRegistry {
                 Ok(resp)
             }
             Err(EmbodiedError::Cancelled) => Err(EmbodiedError::Cancelled),
+            Err(EmbodiedError::InvalidArgument(msg)) => Err(EmbodiedError::InvalidArgument(msg)),
             Err(primary_err) => {
                 let tripped = self.record_failure(
                     &resolved.spec.id,

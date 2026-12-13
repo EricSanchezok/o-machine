@@ -203,7 +203,6 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "supported_action_modes": { "type": "array", "items": { "type": "string", "enum": action_mode_enum(), "description": "Supported ActionMode." }, "description": "Supported action modes (defaults from protocol when empty)." },
                     "supports_vision": { "type": "boolean", "default": false, "description": "Whether this endpoint accepts visual/media frames." },
                     "action_space_id": { "type": "string", "description": "Optional continuous action space identifier." },
-                    "observation_space_id": { "type": "string", "description": "Optional continuous observation space identifier." },
                     "stateful_session": { "type": "boolean", "default": false, "description": "Whether the endpoint maintains stateful session_id + /reset." },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "description": "Optional per-request HTTP timeout override in milliseconds (50..=60000)." },
                     "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional max_tokens cap for open_ai_chat." },
@@ -232,7 +231,6 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
                     "supported_action_modes": { "type": "array", "items": { "type": "string", "enum": action_mode_enum(), "description": "Supported ActionMode." }, "description": "Replacement supported action modes." },
                     "supports_vision": { "type": "boolean", "description": "Update vision capability flag." },
                     "action_space_id": nullable_string_prop("Replace or clear (null) action_space_id."),
-                    "observation_space_id": nullable_string_prop("Replace or clear (null) observation_space_id."),
                     "stateful_session": { "type": "boolean", "description": "Update stateful_session toggle." },
                     "timeout_ms": { "type": ["integer", "null"], "minimum": 50, "maximum": 60000, "description": "Replace or clear (null) per-request timeout_ms (50..=60000)." },
                     "max_tokens": { "type": ["integer", "null"], "minimum": 1, "description": "Replace or clear (null) max_tokens cap." },
@@ -339,7 +337,7 @@ pub fn control_service_spec(namespace: &str) -> ControlServiceSpec {
             .with_input_schema(safety_lock_schema()),
             ControlActionSpec::new(
                 CONTROL_BODY_LOCK,
-                "Explicitly engage a Body's safety lock and send SoftPause (callable by operator Control or authorized safety extensions)",
+                "Explicitly engage a Body's safety lock and send SafetyLock (callable by operator Control or authorized safety extensions)",
             )
             .with_input_schema(safety_lock_schema()),
             ControlActionSpec::new(

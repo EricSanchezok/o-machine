@@ -225,7 +225,32 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
                 idempotency_key,
             })
             .await
-            .map_err(|err| EmbodiedError::Transport(format!("bot.talk '{bot_id}' failed: {err}")))
+            .map_err(|err| match err {
+                GatewayError::NotFound(msg) => {
+                    EmbodiedError::NotFound(format!("bot '{bot_id}' not found: {msg}"))
+                }
+                GatewayError::Control {
+                    code,
+                    message,
+                    retryable: false,
+                    ..
+                } if code == "not_found" => {
+                    EmbodiedError::NotFound(format!("bot '{bot_id}' not found: {message}"))
+                }
+                GatewayError::Control {
+                    code,
+                    message,
+                    retryable: false,
+                    ..
+                } if matches!(
+                    code.as_str(),
+                    "conflict" | "bot_closed" | "invalid_state" | "failed_precondition"
+                ) =>
+                {
+                    EmbodiedError::Conflict(format!("bot '{bot_id}' unavailable: {message}"))
+                }
+                other => EmbodiedError::Transport(format!("bot.talk '{bot_id}' failed: {other}")),
+            })
     }
 
     async fn patch_bot_body_label(&self, bot_id: &BotId, body_id: Option<&str>) -> Result<()> {

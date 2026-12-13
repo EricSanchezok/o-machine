@@ -158,3 +158,18 @@ where
 pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+/// Truncates a diagnostic response snippet safely on a UTF-8 character boundary.
+#[must_use]
+pub(crate) fn truncate_diag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 240 {
+        trimmed.to_owned()
+    } else {
+        let mut end = 240;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    }
+}

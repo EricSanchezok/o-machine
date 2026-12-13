@@ -19,7 +19,9 @@ use sdk::CancelToken;
 use serde::Deserialize;
 use serde_json::{Map, json};
 
-use crate::cerebellum::driver::{CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded};
+use crate::cerebellum::driver::{
+    CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded, truncate_diag,
+};
 use crate::contract::{
     ActionChunkPayload, ActionMode, CerebellumConfidence, CerebellumDecision, CerebellumEscalation,
     CerebellumProtocol, CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse,
@@ -257,18 +259,5 @@ impl CerebellumDriver for ActionChunkDriver {
                 message: err.to_string(),
             }),
         }
-    }
-}
-
-fn truncate_diag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= 240 {
-        trimmed.to_owned()
-    } else {
-        let mut end = 240;
-        while !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &trimmed[..end])
     }
 }

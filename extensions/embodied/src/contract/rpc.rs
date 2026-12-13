@@ -150,9 +150,6 @@ pub struct CerebellumPatchRequest {
     /// Optional replacement or removal (`null`) of `action_space_id`.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub action_space_id: FieldPatch<String>,
-    /// Optional replacement or removal (`null`) of `observation_space_id`.
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub observation_space_id: FieldPatch<String>,
     /// Optional stateful session toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stateful_session: Option<bool>,

@@ -430,9 +430,6 @@ pub struct CerebellumAddArgs {
     /// Optional continuous action space ID.
     #[arg(long)]
     pub action_space_id: Option<String>,
-    /// Optional continuous observation space ID.
-    #[arg(long)]
-    pub observation_space_id: Option<String>,
     /// Endpoint tracks stateful `session_id` + `/reset`.
     #[arg(long)]
     pub stateful: bool,
@@ -513,12 +510,6 @@ pub struct CerebellumPatchArgs {
     /// Clear action space ID.
     #[arg(long)]
     pub clear_action_space_id: bool,
-    /// Replace observation space ID.
-    #[arg(long, conflicts_with = "clear_observation_space_id")]
-    pub observation_space_id: Option<String>,
-    /// Clear observation space ID.
-    #[arg(long)]
-    pub clear_observation_space_id: bool,
     /// Toggle stateful session tracking (`true`/`false`).
     #[arg(long)]
     pub stateful: Option<bool>,
@@ -945,7 +936,6 @@ async fn dispatch_cerebellum(
                 supported_action_modes: args.modes.into_iter().map(Into::into).collect(),
                 supports_vision: args.vision,
                 action_space_id: args.action_space_id,
-                observation_space_id: args.observation_space_id,
                 stateful_session: args.stateful,
                 timeout_ms: args.timeout_ms,
                 max_tokens: args.max_tokens,
@@ -993,10 +983,6 @@ async fn dispatch_cerebellum(
                 supported_action_modes,
                 supports_vision: args.vision,
                 action_space_id: field_patch_opt(args.action_space_id, args.clear_action_space_id),
-                observation_space_id: field_patch_opt(
-                    args.observation_space_id,
-                    args.clear_observation_space_id,
-                ),
                 stateful_session: args.stateful,
                 timeout_ms: field_patch_opt(args.timeout_ms, args.clear_timeout_ms),
                 max_tokens: field_patch_opt(args.max_tokens, args.clear_max_tokens),

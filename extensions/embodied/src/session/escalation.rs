@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::contract::{
     ActiveExecution, BodyEvent, CerebellumConfidence, CerebellumEscalation, EscalationUrgency,
+    MediaFrameRef,
 };
 
 /// Effective configuration knobs for [`EscalationGate`].
@@ -37,6 +38,8 @@ pub(crate) struct EscalationDecision {
     pub(crate) reason: String,
     /// Optional `frame_id` attached by a Body hard event for `/v1/blobs` upload.
     pub(crate) frame_id: Option<String>,
+    /// Optional inline [`MediaFrameRef`] attached by a Body hard event (e.g. over `stdio`).
+    pub(crate) frame: Option<MediaFrameRef>,
 }
 
 /// Stateful per-Body three-gate escalation evaluator with consecutive confirmation and cooldown.
@@ -99,6 +102,7 @@ impl EscalationGate {
                         .clone()
                         .unwrap_or_else(|| format!("urgent cerebellum escalation '{raw_code}'")),
                     frame_id: None,
+                    frame: None,
                 });
             }
 
@@ -124,6 +128,7 @@ impl EscalationGate {
                         .clone()
                         .unwrap_or_else(|| format!("cerebellum escalated '{raw_code}'")),
                     frame_id: None,
+                    frame: None,
                 });
             }
             return None;
@@ -146,6 +151,7 @@ impl EscalationGate {
                     halt_cerebellum: true,
                     reason: format!("cerebellum reported stop_probability={stop_p:.2}"),
                     frame_id: None,
+                    frame: None,
                 });
             }
         }
@@ -194,6 +200,7 @@ impl EscalationGate {
                     halt_cerebellum: true,
                     reason: reasons.join("; "),
                     frame_id: None,
+                    frame: None,
                 });
             }
         } else {
@@ -215,6 +222,7 @@ impl EscalationGate {
                 code,
                 summary,
                 frame_id,
+                frame,
             } => {
                 self.last_emitted_ms.insert(code.clone(), now_ms);
                 Some(EscalationDecision {
@@ -223,6 +231,7 @@ impl EscalationGate {
                     halt_cerebellum: true,
                     reason: summary.clone(),
                     frame_id: frame_id.clone(),
+                    frame: frame.clone(),
                 })
             }
             BodyEvent::Alert {
@@ -231,6 +240,7 @@ impl EscalationGate {
                 halt_cerebellum,
                 summary,
                 frame_id,
+                frame,
             } => {
                 if *urgency != EscalationUrgency::Urgent
                     && !self.cooldown_elapsed(code, cooldown_secs, now_ms)
@@ -244,6 +254,7 @@ impl EscalationGate {
                     halt_cerebellum: *halt_cerebellum || *urgency == EscalationUrgency::Urgent,
                     reason: summary.clone(),
                     frame_id: frame_id.clone(),
+                    frame: frame.clone(),
                 })
             }
             BodyEvent::ExecutionStuck {
@@ -261,6 +272,7 @@ impl EscalationGate {
                     halt_cerebellum: false,
                     reason: format!("body reported action '{action_id}' stuck for {elapsed_ms}ms"),
                     frame_id: None,
+                    frame: None,
                 })
             }
             BodyEvent::Dialogue { .. }

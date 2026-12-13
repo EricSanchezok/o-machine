@@ -215,14 +215,6 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
             c.spec.action_space_id.as_deref().unwrap_or("-").to_owned(),
         ),
         (
-            "Observation Space",
-            c.spec
-                .observation_space_id
-                .as_deref()
-                .unwrap_or("-")
-                .to_owned(),
-        ),
-        (
             "Timeout",
             c.spec
                 .timeout_ms

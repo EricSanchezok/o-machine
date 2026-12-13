@@ -1068,13 +1068,15 @@ fn ensure_bot_skill_allowed(
             |host| host.missing_requirements_for_bot(policy, &skill.requires),
         );
         if !missing.is_empty() {
-            let summary = missing
+            let missing_ops: Vec<&str> = missing
                 .iter()
-                .map(|req| format!("{}({})", req.interface, req.operations.join(", ")))
-                .collect::<Vec<_>>()
-                .join("; ");
+                .flat_map(|req| req.operations.iter().map(String::as_str))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
             return Err(KernelError::Unauthorized(format!(
-                "skill '{skill_name}' is unavailable to this bot: missing mounted interface capabilities ({summary})"
+                "skill '{skill_name}' requires tools not mounted on this bot ({}); this bot's policy does not include the needed capability group",
+                missing_ops.join(", ")
             )));
         }
     }

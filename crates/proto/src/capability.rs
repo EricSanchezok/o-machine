@@ -1001,7 +1001,14 @@ pub fn validate_interface_requirements(
             requirements.len()
         ));
     }
+    let mut seen_interfaces = std::collections::BTreeSet::new();
     for req in requirements {
+        let iface_key = req.interface.to_string();
+        if !seen_interfaces.insert(iface_key.clone()) {
+            return Err(format!(
+                "duplicate interface requirement '{iface_key}'; combine operations under one entry"
+            ));
+        }
         if req.operations.is_empty() || req.operations.len() > crate::MAX_REQUIREMENT_OPERATIONS {
             return Err(format!(
                 "interface requirement '{}' must list 1..={} operations (got {})",

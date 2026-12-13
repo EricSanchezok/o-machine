@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use sdk::CancelToken;
 use serde_json::json;
 
-use crate::cerebellum::driver::{CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded};
+use crate::cerebellum::driver::{
+    CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded, truncate_diag,
+};
 use crate::contract::{
     CerebellumProtocol, CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse,
     CerebellumTestReport, EmbodiedError, Result,
@@ -132,18 +134,5 @@ impl CerebellumDriver for CustomHttpDriver {
                 message: err.to_string(),
             }),
         }
-    }
-}
-
-fn truncate_diag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= 240 {
-        trimmed.to_owned()
-    } else {
-        let mut end = 240;
-        while !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &trimmed[..end])
     }
 }

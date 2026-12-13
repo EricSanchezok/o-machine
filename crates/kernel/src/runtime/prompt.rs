@@ -5,6 +5,7 @@
 //! Shared deterministic static-zone prompt renderers (`Zone 0` / `Zone B0`) preserving
 //! byte-identical prefix KV-caching across Foreground and `Bot` turns.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use proto::capability::{
@@ -98,6 +99,7 @@ pub(crate) fn render_skills_section(
     heading: &str,
     guidance: Option<&str>,
     skills: &[SkillSummary],
+    required_groups: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Option<Part> {
     if skills.is_empty() {
         return None;
@@ -111,6 +113,12 @@ pub(crate) fn render_skills_section(
     for item in skills {
         out.push_str("\n- ");
         out.push_str(&item.name);
+        if let Some(groups) = required_groups
+            .and_then(|map| map.get(&item.name))
+            .filter(|groups| !groups.is_empty())
+        {
+            let _ = write!(out, " [requires groups: {}]", groups.join(", "));
+        }
         out.push_str(": ");
         out.push_str(&item.description);
     }

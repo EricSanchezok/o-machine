@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use proto::time::format_utc_rfc3339;
 use sdk::CancelToken;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::cerebellum::driver::{CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded};
+use crate::cerebellum::driver::{
+    CerebellumDriver, apply_auth_header, elapsed_ms, run_bounded, truncate_diag,
+};
 use crate::contract::{
     ActionMode, CerebellumConfidence, CerebellumDecision, CerebellumEscalation, CerebellumProtocol,
     CerebellumSpec, CerebellumStepRequest, CerebellumStepResponse, CerebellumTestReport,
@@ -135,7 +138,7 @@ Rules:\n\
             "directive": req.directive,
             "perception": {
                 "sequence": req.perception.sequence,
-                "timestamp_ms": req.perception.timestamp_ms,
+                "observed_utc": format_utc_rfc3339(req.perception.timestamp_ms),
                 "summary_text": req.perception.summary_text,
                 "state": req.perception.state,
                 "cues": req.perception.cues,
@@ -145,6 +148,7 @@ Rules:\n\
                 "mode": req.action_request.mode,
                 "options": req.action_request.options,
                 "decision_axes": req.action_request.decision_axes,
+                "topics": req.action_request.topics,
                 "escalation_codes": req.action_request.escalation_codes,
             }
         });
@@ -265,12 +269,22 @@ Rules:\n\
                     .code
                     .map(|c| c.trim().to_owned())
                     .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none"));
+                let topic = clean_code
+                    .as_deref()
+                    .and_then(|code| req.action_request.topics.get(code));
+                let urgency = topic.map_or(esc.urgency, |t| t.urgency.max(esc.urgency));
+                let halt_cerebellum =
+                    esc.halt_cerebellum || topic.is_some_and(|t| t.halt_cerebellum);
+                let reason = esc
+                    .reason
+                    .filter(|r| !r.trim().is_empty())
+                    .or_else(|| topic.map(|t| t.summary.clone()));
                 CerebellumEscalation {
                     code: clean_code,
-                    urgency: esc.urgency,
-                    halt_cerebellum: esc.halt_cerebellum,
+                    urgency,
+                    halt_cerebellum,
                     confidence: output.confidence.map(|c| c.clamp(0.0, 1.0)),
-                    reason: esc.reason,
+                    reason,
                 }
             }
             None => CerebellumEscalation::default(),
@@ -425,17 +439,4 @@ fn strip_json_fence(raw: &str) -> &str {
         return rest.trim().strip_suffix("```").unwrap_or(rest).trim();
     }
     trimmed
-}
-
-fn truncate_diag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= 240 {
-        trimmed.to_owned()
-    } else {
-        let mut end = 240;
-        while !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &trimmed[..end])
-    }
 }

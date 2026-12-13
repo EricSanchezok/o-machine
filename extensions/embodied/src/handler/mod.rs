@@ -10,8 +10,19 @@
 //! - Upcall #3 (`Hook`): `< 1 ms` KV-cache-safe `BeforeInfer` hook (`embodied_state`).
 //! - Upcall #4 (`Signal`): `Bots` (`BotStatus::Closed`), `Auth` (`TokenRevoked`), `Custom`
 //!   (`realtime` Floor Control), plus emitting `<namespace>.*`.
-//! - Upcall #5 (`Control`): 24 symmetrical `<namespace>.*` RPCs with 3-tier authorization.
+//! - Upcall #5 (`Control`): 24 symmetrical `<namespace>.*` RPCs (`control.rs`, `doctor.rs`).
+//!
+//! Transport event architecture:
+//! - Fast-path events (`Perception`, `MediaFrame`, `ControlAck`, `ExecuteAck`, `SenseResult`,
+//!   `ToolProgress`, `ToolResult`, `Dialogue`) execute immediately on `event_rx` with zero
+//!   outbound network/gateway I/O so `ws_server` never backpressures into a bidirectional deadlock.
+//! - Slow I/O events (`Connected` tail, `Disconnected` tail, `Emergency`/`Alert`/`HumanTakeover`/
+//!   `SafetyLockChanged`/`ExecutionStuck`) run on per-Body FIFO async workers.
 
+mod control;
+mod doctor;
+
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,11 +30,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use proto::actor::Actor;
 use proto::capability::{
     AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec, InterruptPolicy,
 };
-use proto::control::{DoctorCheck, DoctorStatus};
 use proto::event::{Part, Source};
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
@@ -48,24 +57,12 @@ use crate::body::{BodyRegistry, BodyTransportEvent};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    AttachToolArgs, BodyBindCerebellumRequest, BodyIdRequest, BodyListRequest, BodyListResponse,
-    BodyPatchRequest, BodySafetyLockRequest, BodySenseRpcRequest, BodySummary,
-    BodyTokenCreateResponse, BodyTransportSpec, BodyUpsertRequest, CONTROL_BODY_BIND_CEREBELLUM,
-    CONTROL_BODY_GET, CONTROL_BODY_LIST, CONTROL_BODY_LOCK, CONTROL_BODY_PATCH,
-    CONTROL_BODY_REMOVE, CONTROL_BODY_SENSE, CONTROL_BODY_TOKEN_CREATE, CONTROL_BODY_TOKEN_REVOKE,
-    CONTROL_BODY_UNLOCK, CONTROL_BODY_UPSERT, CONTROL_CEREBELLUM_GET, CONTROL_CEREBELLUM_LIST,
-    CONTROL_CEREBELLUM_PATCH, CONTROL_CEREBELLUM_REMOVE, CONTROL_CEREBELLUM_TEST,
-    CONTROL_CEREBELLUM_UPSERT, CONTROL_SESSION_DETACH, CONTROL_SESSION_EMERGENCY_STOP,
-    CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, CerebellumIdRequest, CerebellumListRequest, CerebellumPatchRequest,
-    CerebellumUpsertRequest, DEFAULT_BEFORE_INFER_TIMEOUT_MS, DEFAULT_EMBODIED_GROUP,
-    DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport, EmbodiedError,
-    EmbodiedStatusReport, HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY, ListBodiesToolArgs,
-    ObserveToolArgs, RemoveResponse, Result, SessionDetachRequest, SessionEmergencyStopRequest,
-    SessionEmergencyStopResponse, SessionListRequest, SessionListResponse, SessionSnapshot,
-    SessionTraceRequest, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
+    AttachToolArgs, BodyEvent, BodyHandshake, BodySummary, DEFAULT_BEFORE_INFER_TIMEOUT_MS,
+    DEFAULT_EMBODIED_GROUP, DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedError,
+    HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY, ListBodiesToolArgs, ObserveToolArgs, Result,
+    SessionSnapshot, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
     TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, control_service_spec,
-    signal_specs,
+    sanitize_untrusted_text, signal_specs,
 };
 use crate::host_port::{EmbodiedHostPort, GatewayEmbodiedHostPort};
 use crate::layout::EmbodiedLayout;
@@ -74,35 +71,33 @@ use crate::vault::EmbodiedVault;
 
 const TRANSPORT_EVENT_QUEUE_CAP: usize = 512;
 const GRACE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_INLINE_ATTACH_SCHEMA_BYTES: usize = 2_048;
+const MAX_PROJECTED_ATTACH_SCHEMA_BYTES: usize = 4_096;
 
-/// Authorization tier enforced per Control Plane action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlAccessTier {
-    /// Read-only inspection or sensory capture (`Actor::Control` or `Actor::Extension`).
-    ReadOnly,
-    /// Safety-tightening emergency / lock / detach (`Actor::Control` or authorized `Actor::Extension`).
-    SafetyTighten,
-    /// Security-sensitive mutation, unlocking, or credential minting (strictly `Actor::Control`).
-    OperatorOnly,
+enum SlowBodyWork {
+    Connected {
+        body_id: String,
+        superseded_connection_id: Option<u64>,
+        reset_cerebellum: Option<(String, String)>,
+        handshake: Box<BodyHandshake>,
+    },
+    BodyEvent {
+        body_id: String,
+        event: BodyEvent,
+    },
+    Disconnected {
+        body_id: String,
+        connection_id: u64,
+        was_current: bool,
+        existed: bool,
+        reset_cerebellum: Option<(String, String)>,
+        reason: String,
+    },
 }
 
-fn control_access_tier(action: &str) -> ControlAccessTier {
-    match action {
-        CONTROL_STATUS
-        | CONTROL_TEST_CONFIG
-        | CONTROL_CEREBELLUM_LIST
-        | CONTROL_CEREBELLUM_GET
-        | CONTROL_BODY_LIST
-        | CONTROL_BODY_GET
-        | CONTROL_BODY_SENSE
-        | CONTROL_SESSION_LIST
-        | CONTROL_SESSION_INSPECT
-        | CONTROL_SESSION_TRACE => ControlAccessTier::ReadOnly,
-        CONTROL_BODY_LOCK | CONTROL_SESSION_DETACH | CONTROL_SESSION_EMERGENCY_STOP => {
-            ControlAccessTier::SafetyTighten
-        }
-        _ => ControlAccessTier::OperatorOnly,
-    }
+struct SlowBodyWorker {
+    tx: mpsc::UnboundedSender<SlowBodyWork>,
+    join: JoinHandle<()>,
 }
 
 fn derive_signal_prefix(source_id: &SourceId, control_namespace: Option<&str>) -> String {
@@ -124,20 +119,21 @@ fn derive_signal_prefix(source_id: &SourceId, control_namespace: Option<&str>) -
 
 /// Top-level universal real-time embodied dual-brain extension runtime (`oms-ext-embodied`).
 pub struct EmbodiedManager {
-    gateway_port: Arc<GatewayEmbodiedHostPort>,
-    control_namespace: Option<String>,
-    config_revision: AtomicU64,
-    vault: Arc<EmbodiedVault>,
-    cerebellums: Arc<CerebellumRegistry>,
-    bodies: Arc<BodyRegistry>,
-    sessions: Arc<SessionCoordinator>,
-    runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
+    pub(super) gateway_port: Arc<GatewayEmbodiedHostPort>,
+    pub(super) control_namespace: Option<String>,
+    pub(super) config_revision: AtomicU64,
+    pub(super) vault: Arc<EmbodiedVault>,
+    pub(super) cerebellums: Arc<CerebellumRegistry>,
+    pub(super) bodies: Arc<BodyRegistry>,
+    pub(super) sessions: Arc<SessionCoordinator>,
+    pub(super) runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     fallback_config: EmbodiedRuntimeConfig,
     event_tx: mpsc::Sender<BodyTransportEvent>,
     ws_listener: Mutex<Option<ReverseWsTransport>>,
     lifecycle_cancel: CancelToken,
     event_task: Mutex<Option<JoinHandle<()>>>,
     grace_task: Mutex<Option<JoinHandle<()>>>,
+    slow_workers: RwLock<BTreeMap<String, SlowBodyWorker>>,
     hydrated: AtomicBool,
     registered_epoch: AtomicU64,
 }
@@ -251,6 +247,7 @@ impl EmbodiedManager {
             lifecycle_cancel,
             event_task: Mutex::new(None),
             grace_task: Mutex::new(None),
+            slow_workers: RwLock::new(BTreeMap::new()),
             hydrated: AtomicBool::new(false),
             registered_epoch: AtomicU64::new(0),
         });
@@ -316,7 +313,7 @@ impl EmbodiedManager {
     }
 
     /// Gracefully stops Reverse-WS listener, managed Body connectors, per-Body control loops,
-    /// and background sweepers.
+    /// slow event workers, and background sweepers.
     pub async fn shutdown(&self) {
         self.lifecycle_cancel.cancel();
         if let Some(ws) = self.ws_listener.lock().await.take() {
@@ -326,6 +323,17 @@ impl EmbodiedManager {
         self.sessions.shutdown_all().await;
         if let Some(t) = self.event_task.lock().await.take() {
             let _ = t.await;
+        }
+        let workers: Vec<SlowBodyWorker> = {
+            let mut guard = self
+                .slow_workers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for worker in workers {
+            drop(worker.tx);
+            let _ = worker.join.await;
         }
         if let Some(t) = self.grace_task.lock().await.take() {
             let _ = t.await;
@@ -382,7 +390,7 @@ impl EmbodiedManager {
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "include_offline": { "type": "boolean", "default": false, "description": "Include registered Bodies that are currently offline." }
+                            "include_offline": { "type": "boolean", "default": false, "description": "Include registered bodies that are currently offline." }
                         },
                         "additionalProperties": false
                     }),
@@ -405,7 +413,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_DETACH.to_owned(),
@@ -420,7 +428,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_SET_DIRECTIVE.to_owned(),
@@ -431,9 +439,9 @@ impl EmbodiedManager {
                             "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit when a single body is assigned." },
                             "intent": { "type": "string", "minLength": 1, "description": "Describe the goal and when to stop." },
                             "rules": { "type": "array", "items": { "type": "string", "description": "Single behavioral constraint or escalation rule." }, "description": "Behavioral constraints and escalation criteria." },
-                            "params": { "type": "object", "description": "Use the settings shown in directive_params_schema when you attach or list bodies. Omit params when no settings are needed." },
+                            "params": { "type": "object", "description": "Use the settings shown in directive_params_schema when you attach. Omit params when no settings are needed." },
                             "cerebellum_override": { "type": "string", "description": "Omit to keep continuous control. Select a different cerebellum policy ID for this goal only when needed. Selecting 'none' disables ongoing activity." },
-                            "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional directive expiration TTL in seconds." }
+                            "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional duration limit in seconds before the goal expires." }
                         },
                         "required": ["intent"],
                         "additionalProperties": false
@@ -441,7 +449,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_STOP.to_owned(),
@@ -450,7 +458,7 @@ impl EmbodiedManager {
                         "type": "object",
                         "properties": {
                             "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit when a single body is assigned." },
-                            "emergency": { "type": "boolean", "default": false, "description": "Trigger an emergency hold instead of a soft pause and cancel any in-flight domain tools." },
+                            "emergency": { "type": "boolean", "default": false, "description": "Trigger an emergency hold instead of a soft pause and cancel any in-flight direct actions." },
                             "reason": { "type": "string", "description": "Optional human-readable stop reason." }
                         },
                         "additionalProperties": false
@@ -458,7 +466,7 @@ impl EmbodiedManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
-                    effect: proto::capability::CapabilityEffect::default(),
+                    effect: CapabilityEffect::default(),
                 },
                 CapabilitySpec {
                     name: TOOL_OBSERVE.to_owned(),
@@ -467,8 +475,8 @@ impl EmbodiedManager {
                         "type": "object",
                         "properties": {
                             "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Body ID. Omit when a single body is assigned." },
-                            "include_media": { "type": "boolean", "default": false, "description": "Capture fresh media frames and attach them directly in context for inspection." },
-                            "stream_ids": { "type": "array", "items": { "type": "string", "description": "Body media stream identifier." }, "description": "Optional subset of Body media stream IDs to capture." }
+                            "include_media": { "type": "boolean", "default": false, "description": "Capture fresh visual frames and attach them directly in context for inspection." },
+                            "stream_ids": { "type": "array", "items": { "type": "string", "description": "Media stream identifier." }, "description": "Optional subset of media stream IDs to capture." }
                         },
                         "additionalProperties": false
                     }),
@@ -523,14 +531,114 @@ impl EmbodiedManager {
                 {
                     break;
                 }
-                if mgr_grace.bodies.sweep_expired_grace() {
+                let (caps_changed, skills_changed) = mgr_grace.bodies.sweep_expired_grace().await;
+                if caps_changed {
                     mgr_grace.sync_all_capabilities().await;
+                }
+                if skills_changed {
+                    mgr_grace.sync_all_skills().await;
                 }
             }
         });
         *self.grace_task.lock().await = Some(grace_handle);
     }
 
+    fn enqueue_slow_body_work(self: &Arc<Self>, body_id: &str, work: SlowBodyWork) {
+        let tx = {
+            let mut workers = self
+                .slow_workers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = workers.get(body_id)
+                && !existing.tx.is_closed()
+            {
+                existing.tx.clone()
+            } else {
+                let (tx, mut rx) = mpsc::unbounded_channel::<SlowBodyWork>();
+                let mgr = Arc::clone(self);
+                let cancel = self.lifecycle_cancel.child();
+                let join = tokio::spawn(async move {
+                    while let Some(Some(task)) = cancel.run_until_cancelled(rx.recv()).await {
+                        mgr.process_slow_body_work(task).await;
+                    }
+                });
+                workers.insert(
+                    body_id.to_owned(),
+                    SlowBodyWorker {
+                        tx: tx.clone(),
+                        join,
+                    },
+                );
+                tx
+            }
+        };
+        let _ = tx.send(work);
+    }
+
+    async fn process_slow_body_work(self: &Arc<Self>, work: SlowBodyWork) {
+        match work {
+            SlowBodyWork::Connected {
+                body_id,
+                superseded_connection_id,
+                reset_cerebellum,
+                handshake,
+            } => {
+                if superseded_connection_id.is_some() {
+                    self.sessions
+                        .finish_connection_reset_io(&body_id, reset_cerebellum, false)
+                        .await;
+                }
+                let outcome = self
+                    .bodies
+                    .finish_connected_io(&body_id, superseded_connection_id, *handshake)
+                    .await;
+                self.sessions.ensure_session_loop(&body_id).await;
+                if let Err(error) = self.sessions.sync_control_hold(&body_id).await {
+                    warn!(%body_id, %error, "failed to restore control hold");
+                }
+                if outcome.caps_changed {
+                    self.sync_all_capabilities().await;
+                }
+                if outcome.skills_changed {
+                    self.sync_all_skills().await;
+                }
+                if let Err(error) = self.sessions.notify_interrupted_work(&body_id).await {
+                    warn!(%body_id, %error, "could not recover interrupted activity");
+                }
+            }
+            SlowBodyWork::BodyEvent { body_id, event } => {
+                self.sessions.on_body_event(&body_id, event).await;
+            }
+            SlowBodyWork::Disconnected {
+                body_id,
+                connection_id,
+                was_current,
+                existed,
+                reset_cerebellum,
+                reason,
+            } => {
+                let (caps_changed, skills_changed) = self
+                    .bodies
+                    .finish_disconnected_io(&body_id, connection_id, was_current, &reason)
+                    .await;
+                if was_current {
+                    self.sessions
+                        .finish_connection_reset_io(&body_id, reset_cerebellum, existed)
+                        .await;
+                }
+                if caps_changed {
+                    self.sync_all_capabilities().await;
+                }
+                if skills_changed {
+                    self.sync_all_skills().await;
+                }
+            }
+        }
+    }
+
+    /// Processes inbound transport events without ever awaiting outbound WS/gateway I/O on the
+    /// global `event_rx` loop (preventing `event_tx <-> out_tx` deadlocks and cross-Body blocking).
+    #[allow(clippy::too_many_lines)]
     async fn handle_transport_event(self: &Arc<Self>, event: BodyTransportEvent) {
         match event {
             BodyTransportEvent::Connected {
@@ -539,90 +647,155 @@ impl EmbodiedManager {
                 handshake,
                 handle,
             } => {
-                let (caps_changed, skills_changed) = self
-                    .bodies
-                    .on_connected(&body_id, connection_id, *handshake, handle)
-                    .await;
-                self.sessions.ensure_session_loop(&body_id).await;
-                if let Err(error) = self.sessions.sync_control_hold(&body_id).await {
-                    tracing::warn!(%body_id, %error, "failed to restore control hold");
-                }
-                if caps_changed {
-                    self.sync_all_capabilities().await;
-                }
-                if skills_changed {
-                    self.sync_all_skills().await;
-                }
-                if let Err(error) = self.sessions.notify_interrupted_work(&body_id).await {
-                    tracing::warn!(%body_id,%error,"could not recover interrupted activity");
+                let superseded_connection_id = self.bodies.install_live_connection(
+                    &body_id,
+                    connection_id,
+                    (*handshake).clone(),
+                    handle,
+                );
+                let reset_cerebellum = self
+                    .sessions
+                    .begin_connected_session(&body_id, superseded_connection_id.is_some());
+                self.enqueue_slow_body_work(
+                    &body_id,
+                    SlowBodyWork::Connected {
+                        body_id: body_id.clone(),
+                        superseded_connection_id,
+                        reset_cerebellum,
+                        handshake,
+                    },
+                );
+            }
+            BodyTransportEvent::Perception {
+                body_id,
+                connection_id,
+                frame,
+            } => {
+                if self.bodies.is_current_connection(&body_id, connection_id) {
+                    self.sessions.on_perception(&body_id, *frame);
                 }
             }
-            BodyTransportEvent::Perception { body_id, frame, .. } => {
-                self.sessions.on_perception(&body_id, *frame).await;
-            }
-            BodyTransportEvent::MediaFrame { body_id, frame, .. } => {
-                self.bodies.store_media_frame(&body_id, frame);
+            BodyTransportEvent::MediaFrame {
+                body_id,
+                connection_id,
+                frame,
+            } => {
+                if self.bodies.is_current_connection(&body_id, connection_id) {
+                    self.bodies.store_media_frame(&body_id, frame);
+                }
             }
             BodyTransportEvent::SenseResult {
+                body_id,
+                connection_id,
                 request_id,
                 perception,
-                ..
             } => {
-                self.bodies.complete_sense(&request_id, *perception).await;
+                self.bodies
+                    .complete_sense(&body_id, connection_id, &request_id, *perception)
+                    .await;
             }
             BodyTransportEvent::ControlAck {
                 body_id,
+                connection_id,
                 directive_revision,
                 control_revision,
+                mode,
                 held,
             } => {
-                self.sessions
-                    .confirm_control(&body_id, directive_revision, control_revision, held);
-            }
-            BodyTransportEvent::ExecuteAck { body_id, ack, .. } => {
-                if ack.status != crate::contract::BodyExecuteStatus::Accepted {
-                    debug!(
-                        body_id = %body_id,
-                        sequence = ack.sequence,
-                        status = ?ack.status,
-                        reason = ?ack.reason,
-                        "body.execute non-accepted ack"
+                if self.bodies.is_current_connection(&body_id, connection_id) {
+                    self.sessions.confirm_control(
+                        &body_id,
+                        directive_revision,
+                        control_revision,
+                        mode,
+                        held,
                     );
                 }
-                self.sessions.complete_execute_ack(&body_id, ack).await;
             }
-            BodyTransportEvent::ToolProgress { progress, .. } => {
-                self.bodies.handle_tool_progress(progress).await;
+            BodyTransportEvent::ExecuteAck {
+                body_id,
+                connection_id,
+                ack,
+            } => {
+                if self.bodies.is_current_connection(&body_id, connection_id) {
+                    if ack.status != crate::contract::BodyExecuteStatus::Accepted {
+                        debug!(
+                            body_id = %body_id,
+                            sequence = ack.sequence,
+                            status = ?ack.status,
+                            reason = ?ack.reason,
+                            "body.execute non-accepted ack"
+                        );
+                    }
+                    self.sessions.complete_execute_ack(&body_id, ack).await;
+                }
             }
-            BodyTransportEvent::ToolResult { result, .. } => {
-                self.bodies.complete_tool_result(result).await;
+            BodyTransportEvent::ToolProgress {
+                body_id,
+                connection_id,
+                progress,
+            } => {
+                self.bodies
+                    .handle_tool_progress(&body_id, connection_id, progress)
+                    .await;
             }
-            BodyTransportEvent::Event { body_id, event, .. } => {
-                self.sessions.on_body_event(&body_id, event).await;
+            BodyTransportEvent::ToolResult {
+                body_id,
+                connection_id,
+                result,
+            } => {
+                self.bodies
+                    .complete_tool_result(&body_id, connection_id, result)
+                    .await;
+            }
+            BodyTransportEvent::Event {
+                body_id,
+                connection_id,
+                event,
+            } => {
+                if !self.bodies.is_current_connection(&body_id, connection_id) {
+                    return;
+                }
+                if matches!(event, BodyEvent::Dialogue { .. }) {
+                    // Dialogue enqueue is pure in-memory into a dedicated dialogue worker.
+                    self.sessions.on_body_event(&body_id, event).await;
+                } else {
+                    self.enqueue_slow_body_work(
+                        &body_id,
+                        SlowBodyWork::BodyEvent {
+                            body_id: body_id.clone(),
+                            event,
+                        },
+                    );
+                }
             }
             BodyTransportEvent::Disconnected {
                 body_id,
                 connection_id,
                 reason,
             } => {
-                let (was_current, caps_changed, skills_changed) = self
-                    .bodies
-                    .on_disconnected(&body_id, connection_id, &reason)
-                    .await;
-                if was_current {
-                    self.sessions.on_body_disconnected(&body_id).await;
-                }
-                if caps_changed {
-                    self.sync_all_capabilities().await;
-                }
-                if skills_changed {
-                    self.sync_all_skills().await;
-                }
+                let was_current = self.bodies.remove_live_connection(&body_id, connection_id);
+                let (existed, reset_cerebellum) = if was_current {
+                    self.sessions.begin_disconnected_session(&body_id)
+                } else {
+                    (false, None)
+                };
+                self.enqueue_slow_body_work(
+                    &body_id,
+                    SlowBodyWork::Disconnected {
+                        body_id: body_id.clone(),
+                        connection_id,
+                        was_current,
+                        existed,
+                        reset_cerebellum,
+                        reason,
+                    },
+                );
             }
         }
     }
 
-    async fn sync_all_capabilities(&self) {
+    pub(super) async fn sync_all_capabilities(&self) {
         let mut groups = vec![Self::base_capability_group()];
         groups.extend(self.bodies.dynamic_capability_groups());
         if let Err(err) = self.gateway_port.sync_capabilities(groups).await {
@@ -630,7 +803,7 @@ impl EmbodiedManager {
         }
     }
 
-    async fn sync_all_skills(&self) {
+    pub(super) async fn sync_all_skills(&self) {
         let skills = self.bodies.all_remote_skills().await;
         if let Err(err) = self.gateway_port.sync_skills(skills).await {
             warn!(error = %err, "embodied skills_sync failed");
@@ -649,7 +822,7 @@ impl EmbodiedManager {
         }
     }
 
-    fn build_body_summary(&self, body_id: &str) -> Result<BodySummary> {
+    pub(super) fn build_body_summary(&self, body_id: &str) -> Result<BodySummary> {
         let spec = self
             .bodies
             .get_spec(body_id)
@@ -682,7 +855,10 @@ impl EmbodiedManager {
                 row.insert("kind_label".to_owned(), json!(kind_label));
             }
             if let Some(desc) = hs.as_ref().and_then(|h| h.description.as_deref()) {
-                row.insert("description".to_owned(), json!(desc));
+                row.insert(
+                    "description".to_owned(),
+                    json!(sanitize_untrusted_text(desc, 240)),
+                );
             }
             row.insert("online".to_owned(), json!(snap.online));
             row.insert("state".to_owned(), json!(snap.state));
@@ -701,8 +877,18 @@ impl EmbodiedManager {
                 row.insert("domain_tool_group".to_owned(), json!(group));
             }
             if let Some(ref hs) = hs {
-                if let Some(schema) = &hs.directive_params_schema {
-                    row.insert("directive_params_schema".to_owned(), schema.clone());
+                // Keep list_bodies compact: surface only top-level setting keys; full schema
+                // summary is returned on attach (Law #4).
+                if let Some(keys) = hs
+                    .directive_params_schema
+                    .as_ref()
+                    .and_then(|s| s.get("properties"))
+                    .and_then(Value::as_object)
+                {
+                    let key_names: Vec<&String> = keys.keys().collect();
+                    if !key_names.is_empty() {
+                        row.insert("directive_params_keys".to_owned(), json!(key_names));
+                    }
                 }
                 row.insert(
                     "supported_action_modes".to_owned(),
@@ -722,7 +908,7 @@ impl EmbodiedManager {
     ) -> Result<CapabilityOutput> {
         let bot_id = ctx.bot_id().cloned().ok_or_else(|| {
             EmbodiedError::Unauthorized(
-                "embodied tools are restricted to specialist Bots (never Foreground)".to_owned(),
+                "body tools can only be called by specialist Bots".to_owned(),
             )
         })?;
         let label_body = ctx
@@ -750,9 +936,9 @@ impl EmbodiedManager {
                 if let Some(schema) = self
                     .bodies
                     .handshake(&snap.body_id)
-                    .and_then(|hs| hs.directive_params_schema.clone())
+                    .and_then(|hs| hs.directive_params_schema)
                 {
-                    receipt["directive_params_schema"] = schema;
+                    receipt["directive_params_schema"] = compact_directive_params_schema(&schema);
                 }
                 Ok(json_output(&receipt))
             }
@@ -806,420 +992,6 @@ impl EmbodiedManager {
             }
             other => Err(EmbodiedError::NotFound(format!(
                 "unknown embodied capability '{other}'"
-            ))),
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn handle_control_action(
-        &self,
-        action: &str,
-        payload: Value,
-        ctx: &ExtensionCallContext,
-    ) -> Result<Value> {
-        let ns_label = self
-            .control_namespace
-            .as_deref()
-            .unwrap_or(EMBODIED_CONTROL_NAMESPACE);
-        match control_access_tier(action) {
-            ControlAccessTier::ReadOnly | ControlAccessTier::SafetyTighten => match ctx.actor() {
-                Some(Actor::Control { .. } | Actor::Extension { .. }) => {}
-                Some(other) => {
-                    return Err(EmbodiedError::Unauthorized(format!(
-                        "control action '{ns_label}.{action}' requires Control or Extension actor (got {})",
-                        other.label()
-                    )));
-                }
-                None => {
-                    return Err(EmbodiedError::Unauthorized(format!(
-                        "control action '{ns_label}.{action}' requires an authenticated Control or Extension actor"
-                    )));
-                }
-            },
-            ControlAccessTier::OperatorOnly => match ctx.actor() {
-                Some(Actor::Control { .. }) => {}
-                Some(other) => {
-                    return Err(EmbodiedError::Unauthorized(format!(
-                        "operator control action '{ns_label}.{action}' requires operator Control actor (got {})",
-                        other.label()
-                    )));
-                }
-                None => {
-                    return Err(EmbodiedError::Unauthorized(format!(
-                        "operator control action '{ns_label}.{action}' requires an authenticated operator Control actor"
-                    )));
-                }
-            },
-        }
-
-        let caller_ext_id = match ctx.actor() {
-            Some(Actor::Extension { id, .. }) => Some(id.as_str()),
-            _ => None,
-        };
-
-        match action {
-            CONTROL_STATUS => {
-                let cfg = self
-                    .runtime_config
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let ws_addr = self.ws_bound_addr().await.map(|a| a.to_string());
-                let report = EmbodiedStatusReport {
-                    source_id: self.gateway_port.source_id().to_string(),
-                    control_namespace: self.control_namespace.clone(),
-                    config_revision: self.config_revision.load(Ordering::Acquire),
-                    ws_listen_addr: ws_addr,
-                    base_group: DEFAULT_EMBODIED_GROUP.to_owned(),
-                    cerebellum_count: self.cerebellums.count(),
-                    body_count: self.bodies.body_count(),
-                    online_body_count: self.bodies.online_body_count(),
-                    active_session_count: self.sessions.active_session_count(),
-                    dynamic_group_count: self.bodies.dynamic_group_count(),
-                    mode_defaults: self.cerebellums.mode_defaults(),
-                    disconnect_grace_secs: cfg.disconnect_grace_secs,
-                    default_max_rate_hz: cfg.default_max_rate_hz,
-                    force_require_safety_unlock: cfg.force_require_safety_unlock,
-                };
-                encode_value(report)
-            }
-            CONTROL_TEST_CONFIG => {
-                let cfg = self
-                    .runtime_config
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let ws_addr = self.ws_bound_addr().await.map(|a| a.to_string());
-                let mut checks = Vec::with_capacity(4);
-
-                let config_res = cfg.validate();
-                checks.push(match &config_res {
-                    Ok(()) => DoctorCheck {
-                        name: "runtime_config".to_owned(),
-                        status: DoctorStatus::Pass,
-                        summary: format!(
-                            "Runtime config valid (grace={}s, default_max_rate_hz={})",
-                            cfg.disconnect_grace_secs, cfg.default_max_rate_hz
-                        ),
-                        details: None,
-                    },
-                    Err(err) => DoctorCheck {
-                        name: "runtime_config".to_owned(),
-                        status: DoctorStatus::Fail,
-                        summary: "Invalid embodied runtime configuration".to_owned(),
-                        details: Some(err.to_string()),
-                    },
-                });
-
-                let configured_ws = cfg
-                    .ws_listen_addr
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                checks.push(match (&ws_addr, configured_ws) {
-                    (Some(bound), _) => DoctorCheck {
-                        name: "reverse_ws_listener".to_owned(),
-                        status: DoctorStatus::Pass,
-                        summary: format!("Bound on {bound}"),
-                        details: None,
-                    },
-                    (None, Some(wanted)) => DoctorCheck {
-                        name: "reverse_ws_listener".to_owned(),
-                        status: DoctorStatus::Fail,
-                        summary: "Configured reverse-WS listener is not bound".to_owned(),
-                        details: Some(format!("configured ws_listen_addr: {wanted}")),
-                    },
-                    (None, None) => DoctorCheck {
-                        name: "reverse_ws_listener".to_owned(),
-                        status: DoctorStatus::Warn,
-                        summary: "Reverse-WS listener disabled (outbound transports only)"
-                            .to_owned(),
-                        details: None,
-                    },
-                });
-
-                let cereb_list = self.cerebellums.list(&CerebellumListRequest::default());
-                let open_circuits: Vec<String> = cereb_list
-                    .cerebellums
-                    .iter()
-                    .filter(|c| c.circuit_open)
-                    .map(|c| c.spec.id.clone())
-                    .collect();
-                checks.push(if cereb_list.cerebellums.is_empty() {
-                    DoctorCheck {
-                        name: "cerebellums".to_owned(),
-                        status: DoctorStatus::Warn,
-                        summary: "0 cerebellums registered (Brain-only mode)".to_owned(),
-                        details: None,
-                    }
-                } else if !open_circuits.is_empty() {
-                    DoctorCheck {
-                        name: "cerebellums".to_owned(),
-                        status: DoctorStatus::Warn,
-                        summary: format!(
-                            "{} registered ({} circuit open)",
-                            cereb_list.cerebellums.len(),
-                            open_circuits.len()
-                        ),
-                        details: Some(format!("circuit open: {}", open_circuits.join(", "))),
-                    }
-                } else {
-                    DoctorCheck {
-                        name: "cerebellums".to_owned(),
-                        status: DoctorStatus::Pass,
-                        summary: format!(
-                            "{} registered, all circuits closed",
-                            cereb_list.cerebellums.len()
-                        ),
-                        details: None,
-                    }
-                });
-
-                let specs = self.bodies.list_specs();
-                let missing_tokens: Vec<String> = specs
-                    .iter()
-                    .filter(|s| {
-                        matches!(s.transport, BodyTransportSpec::ReverseWs)
-                            && !self.vault.has_body_token(&s.id)
-                    })
-                    .map(|s| s.id.clone())
-                    .collect();
-                let online = self.bodies.online_body_count();
-                let active = self.sessions.active_session_count();
-                checks.push(if missing_tokens.is_empty() {
-                    DoctorCheck {
-                        name: "bodies".to_owned(),
-                        status: DoctorStatus::Pass,
-                        summary: format!(
-                            "{online}/{} online, {active} active sessions",
-                            specs.len()
-                        ),
-                        details: None,
-                    }
-                } else {
-                    DoctorCheck {
-                        name: "bodies".to_owned(),
-                        status: DoctorStatus::Warn,
-                        summary: format!(
-                            "{online}/{} online, {active} active ({} missing reverse-WS token)",
-                            specs.len(),
-                            missing_tokens.len()
-                        ),
-                        details: Some(format!("missing tokens: {}", missing_tokens.join(", "))),
-                    }
-                });
-
-                let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
-                let message = match config_res {
-                    Ok(()) if ok => format!(
-                        "embodied runtime configuration valid (ws_listen={}, grace={}s, cerebellums={}, bodies={})",
-                        ws_addr.as_deref().unwrap_or("disabled"),
-                        cfg.disconnect_grace_secs,
-                        cereb_list.cerebellums.len(),
-                        specs.len()
-                    ),
-                    Ok(()) => "embodied runtime checks reported failure (see checks)".to_owned(),
-                    Err(err) => err.to_string(),
-                };
-                encode_value(EmbodiedConfigTestReport {
-                    ok,
-                    ws_listen_addr: ws_addr,
-                    message,
-                    checks,
-                })
-            }
-            CONTROL_CEREBELLUM_LIST => {
-                let req: CerebellumListRequest = decode_args(payload)?;
-                encode_value(self.cerebellums.list(&req))
-            }
-            CONTROL_CEREBELLUM_GET => {
-                let req: CerebellumIdRequest = decode_args(payload)?;
-                encode_value(self.cerebellums.get(&req.id)?)
-            }
-            CONTROL_CEREBELLUM_UPSERT => {
-                let req: CerebellumUpsertRequest = decode_args(payload)?;
-                encode_value(self.cerebellums.upsert(req).await?)
-            }
-            CONTROL_CEREBELLUM_PATCH => {
-                let req: CerebellumPatchRequest = decode_args(payload)?;
-                encode_value(self.cerebellums.patch(req).await?)
-            }
-            CONTROL_CEREBELLUM_REMOVE => {
-                let req: CerebellumIdRequest = decode_args(payload)?;
-                let removed = self.cerebellums.remove(&req.id).await?;
-                encode_value(RemoveResponse {
-                    id: req.id,
-                    removed,
-                })
-            }
-            CONTROL_CEREBELLUM_TEST => {
-                let req: CerebellumIdRequest = decode_args(payload)?;
-                let default_timeout = self
-                    .runtime_config
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .default_cerebellum_timeout_ms;
-                let report = self
-                    .cerebellums
-                    .test_endpoint(&req.id, default_timeout)
-                    .await?;
-                encode_value(report)
-            }
-            CONTROL_BODY_LIST => {
-                let req: BodyListRequest = decode_args(payload)?;
-                let specs = self.bodies.list_specs();
-                let mut bodies = Vec::with_capacity(specs.len());
-                for s in specs {
-                    let summary = self.build_body_summary(&s.id)?;
-                    if req.online.is_some_and(|o| summary.online != o) {
-                        continue;
-                    }
-                    if req.state.is_some_and(|st| summary.session.state != st) {
-                        continue;
-                    }
-                    if req
-                        .bot_id
-                        .as_ref()
-                        .is_some_and(|b| summary.session.bound_bot_id.as_ref() != Some(b))
-                    {
-                        continue;
-                    }
-                    bodies.push(summary);
-                }
-                encode_value(BodyListResponse { bodies })
-            }
-            CONTROL_BODY_GET => {
-                let req: BodyIdRequest = decode_args(payload)?;
-                encode_value(self.build_body_summary(&req.body_id)?)
-            }
-            CONTROL_BODY_UPSERT => {
-                let req: BodyUpsertRequest = decode_args(payload)?;
-                let spec = self.bodies.upsert(req).await?;
-                encode_value(self.build_body_summary(&spec.id)?)
-            }
-            CONTROL_BODY_PATCH => {
-                let req: BodyPatchRequest = decode_args(payload)?;
-                let spec = self.bodies.patch(req).await?;
-                encode_value(self.build_body_summary(&spec.id)?)
-            }
-            CONTROL_BODY_REMOVE => {
-                let req: BodyIdRequest = decode_args(payload)?;
-                self.sessions.remove_body_session(&req.body_id).await;
-                let (removed, group_removed) = self.bodies.remove(&req.body_id).await?;
-                if group_removed {
-                    self.sync_all_capabilities().await;
-                }
-                self.sync_all_skills().await;
-                encode_value(RemoveResponse {
-                    id: req.body_id,
-                    removed,
-                })
-            }
-            CONTROL_BODY_BIND_CEREBELLUM => {
-                let req: BodyBindCerebellumRequest = decode_args(payload)?;
-                let spec = self
-                    .bodies
-                    .bind_cerebellum(&req.body_id, req.cerebellum_id)
-                    .await?;
-                encode_value(self.build_body_summary(&spec.id)?)
-            }
-            CONTROL_BODY_TOKEN_CREATE => {
-                let req: BodyIdRequest = decode_args(payload)?;
-                let raw_token = self.bodies.create_token(&req.body_id).await?;
-                let ws_url = self
-                    .ws_bound_addr()
-                    .await
-                    .map(|addr| format!("ws://{addr}/v1/body"));
-                encode_value(BodyTokenCreateResponse {
-                    body_id: req.body_id,
-                    bearer_token: (*raw_token).clone(),
-                    ws_url,
-                })
-            }
-            CONTROL_BODY_TOKEN_REVOKE => {
-                let req: BodyIdRequest = decode_args(payload)?;
-                let removed = self.bodies.revoke_token(&req.body_id).await?;
-                encode_value(RemoveResponse {
-                    id: req.body_id,
-                    removed,
-                })
-            }
-            CONTROL_BODY_UNLOCK => {
-                let req: BodySafetyLockRequest = decode_args(payload)?;
-                encode_value(self.sessions.unlock_body(&req.body_id, req.reason).await?)
-            }
-            CONTROL_BODY_LOCK => {
-                let req: BodySafetyLockRequest = decode_args(payload)?;
-                let reason = req.reason.or_else(|| {
-                    caller_ext_id.map(|ext| format!("safety lock by extension '{ext}'"))
-                });
-                encode_value(self.sessions.lock_body(&req.body_id, reason).await?)
-            }
-            CONTROL_BODY_SENSE => {
-                let req: BodySenseRpcRequest = decode_args(payload)?;
-                let resp = self
-                    .sessions
-                    .sense_body(
-                        &req.body_id,
-                        req.include_media,
-                        req.stream_ids,
-                        ctx.cancel(),
-                    )
-                    .await?;
-                encode_value(resp)
-            }
-            CONTROL_SESSION_LIST => {
-                let req: SessionListRequest = decode_args(payload)?;
-                encode_value(SessionListResponse {
-                    sessions: self.sessions.list_snapshots(&req),
-                })
-            }
-            CONTROL_SESSION_INSPECT => {
-                let req: BodyIdRequest = decode_args(payload)?;
-                if self.bodies.get_spec(&req.body_id).is_none() {
-                    return Err(EmbodiedError::NotFound(format!(
-                        "unknown body '{}'",
-                        req.body_id
-                    )));
-                }
-                encode_value(self.sessions.snapshot_for_body(&req.body_id))
-            }
-            CONTROL_SESSION_TRACE => {
-                let req: SessionTraceRequest = decode_args(payload)?;
-                let trace = self.sessions.session_trace(
-                    &req.body_id,
-                    req.limit.unwrap_or(50),
-                    req.after_step_sequence,
-                )?;
-                encode_value(trace)
-            }
-            CONTROL_SESSION_DETACH => {
-                let req: SessionDetachRequest = decode_args(payload)?;
-                let reason = req.reason.unwrap_or_else(|| {
-                    caller_ext_id.map_or_else(
-                        || "operator detach".to_owned(),
-                        |ext| format!("detach by extension '{ext}'"),
-                    )
-                });
-                let snap = self
-                    .sessions
-                    .detach(None, Some(&req.body_id), None, &reason)
-                    .await?;
-                encode_value(snap)
-            }
-            CONTROL_SESSION_EMERGENCY_STOP => {
-                let req: SessionEmergencyStopRequest = decode_args(payload)?;
-                let reason = req.reason.or_else(|| {
-                    caller_ext_id.map(|ext| format!("emergency stop by extension '{ext}'"))
-                });
-                let stopped_bodies = self
-                    .sessions
-                    .operator_emergency_stop(req.body_id.as_deref(), reason)
-                    .await?;
-                encode_value(SessionEmergencyStopResponse { stopped_bodies })
-            }
-            other => Err(EmbodiedError::NotFound(format!(
-                "unknown embodied control action '{other}'"
             ))),
         }
     }
@@ -1291,7 +1063,7 @@ impl ExtensionHandler for EmbodiedManager {
         };
         let Some(bot_id) = ctx.bot_id().cloned() else {
             return Err(ExtensionHandlerError::unauthorized(
-                "Body domain tools are restricted to specialist Bots",
+                "body direct actions are restricted to specialist Bots",
             ));
         };
 
@@ -1383,13 +1155,13 @@ impl ExtensionHandler for EmbodiedManager {
     }
 }
 
-fn decode_args<T: DeserializeOwned>(value: Value) -> Result<T> {
+pub(super) fn decode_args<T: DeserializeOwned>(value: Value) -> Result<T> {
     let normalized = if value.is_null() { json!({}) } else { value };
     serde_json::from_value(normalized)
         .map_err(|err| EmbodiedError::InvalidArgument(format!("invalid request arguments: {err}")))
 }
 
-fn encode_value<T: serde::Serialize>(val: T) -> Result<Value> {
+pub(super) fn encode_value<T: serde::Serialize>(val: T) -> Result<Value> {
     serde_json::to_value(val)
         .map_err(|err| EmbodiedError::Internal(format!("serialize response failed: {err}")))
 }
@@ -1397,6 +1169,55 @@ fn encode_value<T: serde::Serialize>(val: T) -> Result<Value> {
 fn json_output<T: serde::Serialize>(val: &T) -> CapabilityOutput {
     let text = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
     CapabilityOutput::ok(vec![Part::text(text)])
+}
+
+/// Projects `directive_params_schema` into a bounded Bot-facing summary so large (up to 64 KiB)
+/// handshake schemas never bloat the Brain context window while compact schemas stay verbatim.
+fn compact_directive_params_schema(schema: &Value) -> Value {
+    let raw_len = serde_json::to_vec(schema).map_or(usize::MAX, |b| b.len());
+    if raw_len <= MAX_INLINE_ATTACH_SCHEMA_BYTES {
+        return schema.clone();
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("type".to_owned(), Value::String("object".to_owned()));
+    if let Some(req) = schema.get("required") {
+        out.insert("required".to_owned(), req.clone());
+    }
+    let mut props_out = serde_json::Map::new();
+    let mut omitted = Vec::new();
+    let mut used = 256_usize;
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            let mut summary = serde_json::Map::new();
+            if let Some(t) = v.get("type") {
+                summary.insert("type".to_owned(), t.clone());
+            }
+            if let Some(e) = v.get("enum") {
+                summary.insert("enum".to_owned(), e.clone());
+            }
+            if let Some(desc) = v.get("description").and_then(Value::as_str) {
+                summary.insert(
+                    "description".to_owned(),
+                    Value::String(sanitize_untrusted_text(desc, 120)),
+                );
+            }
+            let entry_val = Value::Object(summary);
+            let entry_len =
+                serde_json::to_string(&entry_val).map_or(usize::MAX, |s| s.len() + k.len() + 6);
+            if used.saturating_add(entry_len) <= MAX_PROJECTED_ATTACH_SCHEMA_BYTES {
+                props_out.insert(k.clone(), entry_val);
+                used += entry_len;
+            } else {
+                omitted.push(Value::String(k.clone()));
+            }
+        }
+    }
+    out.insert("properties".to_owned(), Value::Object(props_out));
+    out.insert("truncated".to_owned(), Value::Bool(true));
+    if !omitted.is_empty() {
+        out.insert("omitted_properties".to_owned(), Value::Array(omitted));
+    }
+    Value::Object(out)
 }
 
 fn project_session_receipt(snap: &SessionSnapshot) -> Value {
