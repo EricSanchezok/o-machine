@@ -141,6 +141,9 @@ pub const CMD_WINDOW_PET_OVERLAY_STATE: &str = "homie_window_pet_overlay_state";
 pub const CMD_WINDOW_SET_PET_TRAY: &str = "homie_window_set_pet_tray";
 /// Open `pet-tray` directly into `composer` mode, optionally appending staged file attachments.
 pub const CMD_WINDOW_OPEN_PET_COMPOSER: &str = "homie_window_open_pet_composer";
+/// Open a native OS file picker for Panel composers (`ChatView` / `BotsView`) and approve
+/// selected local paths in Rust so attachment uploads can never read arbitrary unpicked files.
+pub const CMD_WINDOW_PICK_FILES: &str = "homie_window_pick_files";
 /// Open a native file picker for `PetMiniComposer` while suspending tray blur auto-close.
 pub const CMD_WINDOW_PICK_PET_FILES: &str = "homie_window_pick_pet_files";
 /// Remove one staged attachment path (`Some`) or clear all staged attachments (`None`).
@@ -286,6 +289,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_PET_OVERLAY_STATE", CMD_WINDOW_PET_OVERLAY_STATE),
     ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
     ("WINDOW_OPEN_PET_COMPOSER", CMD_WINDOW_OPEN_PET_COMPOSER),
+    ("WINDOW_PICK_FILES", CMD_WINDOW_PICK_FILES),
     ("WINDOW_PICK_PET_FILES", CMD_WINDOW_PICK_PET_FILES),
     (
         "WINDOW_CLEAR_PET_ATTACHMENTS",

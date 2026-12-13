@@ -48,6 +48,14 @@ impl ExtensionState {
         self.recent_signals.clear();
     }
 
+    /// Returns `true` when `namespace` belongs to a mounted extension Control Plane service.
+    #[must_use]
+    pub fn has_control_service(&self, namespace: &str) -> bool {
+        self.control_services
+            .iter()
+            .any(|svc| svc.namespace == namespace)
+    }
+
     /// Replaces the live catalog from fresh `ext.list`, `control.list`, and `signal.list` calls.
     pub fn replace_catalog(
         &mut self,
@@ -367,7 +375,7 @@ impl HomieRuntime {
     }
 
     /// Invokes any live extension Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`,
-    /// `scheduler.list`, `todo.list`), decoupled from compile-time extension knowledge.
+    /// `scheduler.list`, `todo.list`), strictly rejecting kernel-reserved or unknown namespaces.
     pub async fn extension_control_call(
         &self,
         input: &ExtensionControlCallInput,
@@ -375,9 +383,9 @@ impl HomieRuntime {
         let session = self.active_session()?;
         let namespace = input.namespace.trim();
         let action = input.action.trim();
-        if namespace.is_empty() || namespace.contains('.') {
+        if !proto::permissions::is_valid_control_namespace(namespace) {
             return Err(HomieError::InvalidArgument(format!(
-                "invalid extension control namespace '{}'",
+                "invalid or kernel-reserved extension control namespace '{}'",
                 input.namespace
             )));
         }
@@ -385,6 +393,25 @@ impl HomieRuntime {
             return Err(HomieError::InvalidArgument(
                 "extension control action must not be empty".to_owned(),
             ));
+        }
+        if !self
+            .shared
+            .read_state()
+            .extensions
+            .has_control_service(namespace)
+        {
+            let _ =
+                refresh_extensions_catalog(&self.shared, &session.client, session.generation).await;
+            if !self
+                .shared
+                .read_state()
+                .extensions
+                .has_control_service(namespace)
+            {
+                return Err(HomieError::InvalidArgument(format!(
+                    "unknown or unmounted extension control namespace '{namespace}'"
+                )));
+            }
         }
         let payload: Value = if input.payload_json.trim().is_empty() {
             serde_json::json!({})

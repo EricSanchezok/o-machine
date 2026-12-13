@@ -193,9 +193,11 @@ impl WorkspaceSupervisor {
             }
         };
 
-        ensure_secure_dir(root_dir).map_err(|err| {
-            self.fail_state(format!("failed to prepare workspace directory: {err}"))
-        })?;
+        if let Err(msg) =
+            prepare_workspace_root_dir(root_dir, shared.store.layout().default_workspace_dir())
+        {
+            return Err(self.fail_state(msg));
+        }
 
         let token_path =
             match Self::ensure_sidecar_token(&shared.store, client, machine_name, extension_id)
@@ -526,5 +528,26 @@ impl HomieRuntime {
         };
         self.shared.emit(HomieEvent::WorkspaceChanged(latest_state));
         result
+    }
+}
+
+fn prepare_workspace_root_dir(
+    root_dir: &Path,
+    default_dir: &Path,
+) -> std::result::Result<(), String> {
+    if root_dir == default_dir {
+        ensure_secure_dir(root_dir)
+            .map_err(|err| format!("failed to prepare default workspace directory: {err}"))
+    } else if root_dir.exists() {
+        if !root_dir.is_dir() {
+            return Err(format!(
+                "configured workspace path '{}' is not a directory",
+                root_dir.display()
+            ));
+        }
+        Ok(())
+    } else {
+        std::fs::create_dir_all(root_dir)
+            .map_err(|err| format!("failed to create workspace directory: {err}"))
     }
 }

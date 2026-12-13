@@ -167,3 +167,50 @@ async fn sidecar_mints_least_privilege_token_and_reports_early_exit_diagnostic()
     runtime.shutdown().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn user_selected_workspace_dir_preserves_existing_permissions() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rig = HomieTestRig::start().await?;
+    let dir = TempDir::new()?;
+    let homie_dir = dir.path().join("homie");
+    let user_dir = dir.path().join("shared-project");
+    fs::create_dir_all(&user_dir)?;
+    fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o755))?;
+
+    let fake_bin = dir.path().join("fake-oms-ext-workspace");
+    fs::write(&fake_bin, "#!/bin/sh\nsleep 10\n")?;
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
+
+    let runtime = HomieRuntime::with_options(HomieLayout::new(&homie_dir), Some(fake_bin), None);
+    let mut rx = runtime.subscribe();
+    let uri = rig.mint_pairing_uri().await?;
+    let _ = runtime
+        .pair_machine(&PairMachineInput {
+            pairing_uri: uri,
+            machine_name: Some("ws-perm".to_owned()),
+            label: None,
+            device_label: Some("Homie Perm Test".to_owned()),
+            allow_insecure_http: false,
+        })
+        .await?;
+    wait_for_connected(&runtime, &mut rx).await?;
+
+    let _ = runtime
+        .configure_workspace(&WorkspaceConfigureInput {
+            enabled: true,
+            root_dir: Some(user_dir.display().to_string()),
+        })
+        .await?;
+
+    let mode = fs::metadata(&user_dir)?.permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o755,
+        "Homie must never chmod 0700 a user-selected workspace directory"
+    );
+
+    runtime.shutdown().await;
+    Ok(())
+}

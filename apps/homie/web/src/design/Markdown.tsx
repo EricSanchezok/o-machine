@@ -52,20 +52,43 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
   );
 }
 
+function parseSafeExternalHref(href?: string): string | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.length > 0
+    ) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function ExternalLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const safeHref = parseSafeExternalHref(href);
+  if (!safeHref) {
+    return <span className="text-secondary">{children}</span>;
+  }
+
   function handleClick(ev: MouseEvent<HTMLAnchorElement>) {
-    if (!href || !isTauriRuntime()) return;
-    if (href.startsWith('http://') || href.startsWith('https://')) {
-      ev.preventDefault();
-      void homieBridge.openExternalUrl(href);
+    if (!isTauriRuntime()) return;
+    ev.preventDefault();
+    if (safeHref) {
+      void homieBridge.openExternalUrl(safeHref);
     }
   }
 
   return (
     <a
-      href={href}
+      href={safeHref}
       target="_blank"
-      rel="noreferrer"
+      rel="noopener noreferrer"
       onClick={handleClick}
       className="text-accent underline underline-offset-2"
     >

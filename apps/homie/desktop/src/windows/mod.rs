@@ -20,8 +20,10 @@ use o_machine_homie_core::contract::{
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{
-    AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _, WebviewWindow, WindowEvent,
+    AppHandle, DragDropEvent, Emitter as _, LogicalPosition, LogicalSize, Manager as _,
+    WebviewWindow, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
 use crate::app::{HomieAppState, PanelWindowController};
@@ -167,6 +169,12 @@ fn configure_panel_window(app: &AppHandle, is_unpaired: bool) {
                 emit_panel_open(&panel_app, true);
             }
         }
+        WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+            panel_app
+                .state::<HomieAppState>()
+                .runtime()
+                .approve_attachment_paths(paths.clone());
+        }
         _ => {}
     });
 
@@ -218,12 +226,19 @@ fn configure_pet_window(app: &AppHandle, is_unpaired: bool) {
     let _ = pet.set_size(LogicalSize::new(f64::from(tight_w), f64::from(tight_h)));
 
     let pet_app = app.clone();
-    pet.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
+    pet.on_window_event(move |event| match event {
+        WindowEvent::Focused(false) => {
             drag::cancel_active_drag_for(&pet_app, WINDOW_PET);
             overlay::schedule_tray_blur_check(&pet_app);
             schedule_panel_blur_check(&pet_app);
         }
+        WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+            pet_app
+                .state::<HomieAppState>()
+                .runtime()
+                .approve_attachment_paths(paths.clone());
+        }
+        _ => {}
     });
     place_pet_cleanly_on_startup(app, &pet, is_unpaired, tight_w, tight_h);
     menu::attach_pet_menu_handler(app, &pet);
@@ -243,11 +258,18 @@ fn configure_pet_satellites(app: &AppHandle) {
         ));
         let _ = pet_tray.hide();
         let tray_app = app.clone();
-        pet_tray.on_window_event(move |event| {
-            if let WindowEvent::Focused(false) = event {
+        pet_tray.on_window_event(move |event| match event {
+            WindowEvent::Focused(false) => {
                 overlay::schedule_tray_blur_check(&tray_app);
                 schedule_panel_blur_check(&tray_app);
             }
+            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                tray_app
+                    .state::<HomieAppState>()
+                    .runtime()
+                    .approve_attachment_paths(paths.clone());
+            }
+            _ => {}
         });
     } else {
         tracing::warn!("pet-tray satellite window missing during desktop setup");
@@ -660,17 +682,68 @@ pub(crate) fn toggle_pet(app: &AppHandle) {
     }
 }
 
-/// Opens a validated external `https://` or `http://` URL in the user's default OS browser.
-pub(crate) fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieErrorPayload> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+/// Opens a native OS multi-file picker for Panel composers, registers every selected local path
+/// in `HomieRuntime`'s attachment allowlist, and returns the selected display paths.
+pub(crate) async fn pick_panel_files(app: &AppHandle) -> Vec<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |picked| {
+        let paths: Vec<std::path::PathBuf> = picked
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|fp| fp.into_path().ok())
+            .collect();
+        let _ = tx.send(paths);
+    });
+    let paths = rx.await.unwrap_or_default();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    app.state::<HomieAppState>()
+        .runtime()
+        .approve_attachment_paths(paths.clone());
+    paths
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+/// Validates and canonicalizes an external URL before handing it to the OS browser launcher.
+///
+/// Only well-formed `http://` and `https://` URLs with a non-empty host and zero ASCII control
+/// characters are accepted.
+pub fn validate_external_url(url: &str) -> Result<String, HomieErrorPayload> {
+    if url.chars().any(char::is_control) {
         return Err(HomieErrorPayload {
             code: "invalid_argument".to_owned(),
-            message: "only http:// and https:// URLs can be opened externally".to_owned(),
+            message: "only valid http:// and https:// URLs can be opened externally".to_owned(),
         });
     }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(HomieErrorPayload {
+            code: "invalid_argument".to_owned(),
+            message: "only valid http:// and https:// URLs can be opened externally".to_owned(),
+        });
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| HomieErrorPayload {
+        code: "invalid_argument".to_owned(),
+        message: "only valid http:// and https:// URLs can be opened externally".to_owned(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(HomieErrorPayload {
+            code: "invalid_argument".to_owned(),
+            message: "only http:// and https:// URLs with a host can be opened externally"
+                .to_owned(),
+        });
+    }
+    Ok(parsed.into())
+}
+
+/// Opens a validated external `https://` or `http://` URL in the user's default OS browser.
+pub(crate) fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieErrorPayload> {
+    let validated = validate_external_url(url)?;
     app.opener()
-        .open_url(trimmed, None::<&str>)
+        .open_url(validated, None::<&str>)
         .map_err(|err| HomieErrorPayload {
             code: "io".to_owned(),
             message: format!("failed to open external URL: {err}"),

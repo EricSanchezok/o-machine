@@ -149,9 +149,8 @@ pub(super) async fn handle_upload(
         .get(HEADER_BLOB_NAME)
         .and_then(|v| v.to_str().ok())
         .map(percent_decode_utf8)
-        .or(query.name)
-        .as_deref()
-        .and_then(sanitize_header_filename);
+        .and_then(|decoded| sanitize_header_filename(&decoded))
+        .or_else(|| query.name.as_deref().and_then(sanitize_header_filename));
 
     let mut writer = match state
         .kernel

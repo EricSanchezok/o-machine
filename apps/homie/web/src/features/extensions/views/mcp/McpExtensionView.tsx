@@ -121,6 +121,10 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
     setRefreshTick((t) => t + 1);
   }, [loadFleet]);
 
+  const handleAuthOpenChange = useCallback((open: boolean) => {
+    if (!open) setAuthServer(null);
+  }, []);
+
   useExtensionSignalRefresh('mcp.', triggerRefresh);
 
   const counts = useMemo(() => {
@@ -469,9 +473,7 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
 
       <McpAuthDialog
         open={authServer !== null}
-        onOpenChange={(open) => {
-          if (!open) setAuthServer(null);
-        }}
+        onOpenChange={handleAuthOpenChange}
         serverName={authServer}
         namespace={primaryNamespace}
         onCompleted={triggerRefresh}

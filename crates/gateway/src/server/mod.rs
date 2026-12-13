@@ -64,7 +64,7 @@ pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum Control Plane JSON RPC request body size (`2 MiB`).
 pub const DEFAULT_MAX_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum raw binary blob upload size (`50 MiB`).
-pub const DEFAULT_MAX_BLOB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+pub use proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES;
 /// Default maximum concurrent WebSocket sessions across Data, Signal, and Extension planes (`512`).
 pub const DEFAULT_MAX_WS_CONNECTIONS: usize = 512;
 

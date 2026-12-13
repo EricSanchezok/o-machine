@@ -19,7 +19,8 @@ mod settings;
 mod telemetry;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
@@ -56,6 +57,7 @@ use session::{ActiveSession, prepare_session, start_session_tasks};
 use workspace::WorkspaceSupervisor;
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
+const MAX_APPROVED_ATTACHMENTS: usize = 512;
 
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
@@ -158,6 +160,8 @@ pub(crate) struct SharedRuntime {
     pub(crate) next_bubble_seq: AtomicU64,
     pub(crate) next_cue_seq: AtomicU64,
     pub(crate) session_gen: AtomicU64,
+    pub(crate) bot_open_gen: AtomicU64,
+    pub(crate) approved_attachments: RwLock<HashSet<PathBuf>>,
 }
 
 impl SharedRuntime {
@@ -189,6 +193,53 @@ impl SharedRuntime {
 
     pub(crate) fn is_current_session(&self, generation: u64) -> bool {
         self.session_gen.load(Ordering::Acquire) == generation
+    }
+
+    pub(crate) fn next_bot_open_gen(&self) -> u64 {
+        self.bot_open_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn is_current_bot_open(&self, open_gen: u64) -> bool {
+        self.bot_open_gen.load(Ordering::Acquire) == open_gen
+    }
+
+    pub(crate) fn approve_attachment_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut guard = self
+            .approved_attachments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for raw in paths {
+            let Ok(canonical) = std::fs::canonicalize(&raw) else {
+                continue;
+            };
+            if !canonical.is_file() {
+                continue;
+            }
+            if guard.len() >= MAX_APPROVED_ATTACHMENTS
+                && !guard.contains(&canonical)
+                && let Some(evict) = guard.iter().next().cloned()
+            {
+                guard.remove(&evict);
+            }
+            guard.insert(canonical);
+        }
+    }
+
+    pub(crate) fn is_attachment_path_approved(&self, path: &Path) -> bool {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        self.approved_attachments
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&canonical)
+    }
+
+    pub(crate) fn clear_approved_attachments(&self) {
+        self.approved_attachments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub(crate) fn replace_active_bot_stream(&self, next: Option<ActiveBotStream>) {
@@ -293,9 +344,24 @@ impl HomieRuntime {
             next_bubble_seq: AtomicU64::new(0),
             next_cue_seq: AtomicU64::new(0),
             session_gen: AtomicU64::new(0),
+            bot_open_gen: AtomicU64::new(0),
+            approved_attachments: RwLock::new(HashSet::new()),
         });
 
         Self { shared }
+    }
+
+    /// Registers user-picked or user-dropped local file paths in the runtime's attachment
+    /// allowlist so `send_message`, `spawn_bot`, and `talk_bot` never read arbitrary unapproved
+    /// paths supplied by webview JavaScript.
+    pub fn approve_attachment_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.shared.approve_attachment_paths(paths);
+    }
+
+    /// Returns `true` when `path` was explicitly approved via native file picking or OS drag-drop.
+    #[must_use]
+    pub fn is_attachment_path_approved(&self, path: &Path) -> bool {
+        self.shared.is_attachment_path_approved(path)
     }
 
     /// Subscribes to the live reactive [`HomieEvent`] broadcast stream.
@@ -326,6 +392,8 @@ impl HomieRuntime {
     /// `oms-ext-workspace` sidecar process.
     pub async fn shutdown(&self) {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.shared.next_bot_open_gen();
+        self.shared.clear_approved_attachments();
         self.shared.stop_active_bot_stream();
         let old = self
             .shared
@@ -409,6 +477,8 @@ impl HomieRuntime {
 
     pub(crate) async fn stop_active_session_and_workspace(&self) {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.shared.next_bot_open_gen();
+        self.shared.clear_approved_attachments();
         self.shared.stop_active_bot_stream();
         let old = self
             .shared

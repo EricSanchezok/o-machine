@@ -9,6 +9,7 @@ mod commands;
 mod drag;
 pub mod env;
 mod gaze;
+mod logging;
 mod menu;
 pub mod oauth;
 mod shortcuts;
@@ -16,31 +17,20 @@ mod tray;
 mod windows;
 
 pub use app::{DesktopDragState, PanelWindowController, PetOverlayController};
+pub use windows::validate_external_url;
 
 use std::process::ExitCode;
 
 use tauri::{Manager as _, RunEvent};
-use tracing_subscriber::EnvFilter;
 
 use crate::app::HomieAppState;
 use crate::env::{current_exe_dir, resolve_process_env};
-
-fn init_tracing(log_level: Option<&str>) {
-    let filter = log_level.map_or_else(
-        || EnvFilter::new("info"),
-        |level| EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info")),
-    );
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-}
 
 /// Boots the Tauri v2 desktop application with Homie's official plugin suite, native vibrancy,
 /// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 10-domain IPC commands.
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
-    init_tracing(resolved_env.log_level.as_deref());
+    logging::init_tracing(resolved_env.log_level.as_deref());
     let state = HomieAppState::new(
         resolved_env.homie_dir,
         resolved_env.workspace_bin,

@@ -17,8 +17,9 @@
 //    in production dependencies.
 // 7. Layering invariants in production `[dependencies]` (excluding `[dev-dependencies]`):
 //    - `crates/sdk` must not depend on `kernel` or `axum`.
-//    - `apps/cli` and `extensions/*` must not depend directly on `gateway` or `kernel`
-//      (all client apps and extensions consume O-Machine through `crates/sdk`).
+//    - Client apps under `apps/*` (except `apps/server`) and `extensions/*` must not depend
+//      directly on `gateway` or `kernel` (all client apps and extensions consume O-Machine
+//      through `crates/sdk`).
 // 8. O-Machine environment variables declared in production `src/` must use the full `OMACHINE_*`
 //    prefix (never abbreviated `OM_*` env constants or literals).
 // 9. Extension ecosystem invariants (ADR 0028):
@@ -67,7 +68,14 @@ async function collectFiles(dir, predicate, out = []) {
   }
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
-    if (entry.name === 'target' || entry.name.startsWith('.')) continue;
+    if (
+      entry.name === 'target' ||
+      entry.name === 'node_modules' ||
+      entry.name === 'dist' ||
+      entry.name.startsWith('.')
+    ) {
+      continue;
+    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       await collectFiles(full, predicate, out);
@@ -256,7 +264,10 @@ function checkCargoTomlHygiene(rel, tomlText, hasLibRs) {
     }
   }
 
-  if (pkgRelDir === 'apps/cli' || pkgRelDir.startsWith('extensions/')) {
+  if (
+    (pkgRelDir.startsWith('apps/') && pkgRelDir !== 'apps/server') ||
+    pkgRelDir.startsWith('extensions/')
+  ) {
     for (const forbidden of ['gateway', 'kernel']) {
       if (prodDeps.has(forbidden)) {
         errors.push(

@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_HTTP_HEAD_BYTES: usize = 8192;
+const MAX_CONCURRENT_FLOWS: usize = 16;
 
 const SUCCESS_HTML: &str = "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -34,6 +35,18 @@ h1{font-size:17px;margin:0 0 8px;font-weight:600}\
 p{font-size:13px;color:#5d5348;margin:0;line-height:1.6}</style></head>\
 <body><div class=\"card\"><h1>授权已完成</h1>\
 <p>回调已安全回传至 Homie，现在可以关闭此浏览器标签页。</p></div></body></html>";
+
+const ERROR_HTML: &str = "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Homie · 授权未完成</title>\
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+background:#faf8f4;color:#1e1914;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif}\
+.card{background:#fff;border:1px solid rgba(180,52,52,.18);border-radius:16px;padding:28px 34px;\
+box-shadow:0 12px 32px rgba(38,24,12,.08);text-align:center;max-width:360px}\
+h1{font-size:17px;margin:0 0 8px;font-weight:600;color:#b43434}\
+p{font-size:13px;color:#5d5348;margin:0;line-height:1.6}</style></head>\
+<body><div class=\"card\"><h1>授权未完成</h1>\
+<p>授权服务返回了错误或已取消，请返回 Homie 查看详情并重试。</p></div></body></html>";
 
 struct PendingLoopbackFlow {
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -60,6 +73,20 @@ impl OAuthLoopbackRegistry {
     /// Binds a new ephemeral `127.0.0.1:0` loopback listener and returns its single-use
     /// `flow_id` and `redirect_uri` (`http://127.0.0.1:<port>/callback`).
     pub async fn start(&self) -> Result<OAuthLoopbackStart, HomieErrorPayload> {
+        {
+            let map = self
+                .flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.len() >= MAX_CONCURRENT_FLOWS {
+                return Err(HomieErrorPayload {
+                    code: "limit_exceeded".to_owned(),
+                    message: format!(
+                        "too many pending OAuth loopback listeners (limit: {MAX_CONCURRENT_FLOWS})"
+                    ),
+                });
+            }
+        }
         let listener =
             TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -86,6 +113,14 @@ impl OAuthLoopbackRegistry {
                 .flows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.len() >= MAX_CONCURRENT_FLOWS {
+                return Err(HomieErrorPayload {
+                    code: "limit_exceeded".to_owned(),
+                    message: format!(
+                        "too many pending OAuth loopback listeners (limit: {MAX_CONCURRENT_FLOWS})"
+                    ),
+                });
+            }
             map.insert(
                 flow_id.clone(),
                 PendingLoopbackFlow {
@@ -236,6 +271,11 @@ async fn handle_http_request(mut stream: TcpStream, port: u16) -> Option<String>
     }
 
     let head = String::from_utf8_lossy(&buf[..n]);
+    if !is_allowed_loopback_host(&head, port) {
+        let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", "Forbidden").await;
+        return None;
+    }
+
     let request_line = head.lines().next()?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?;
@@ -257,14 +297,42 @@ async fn handle_http_request(mut stream: TcpStream, port: u16) -> Option<String>
         return None;
     }
 
-    let _ = write_http_response(
-        &mut stream,
-        "200 OK",
-        "text/html; charset=utf-8",
-        SUCCESS_HTML,
-    )
-    .await;
+    let is_error_callback = target.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| pair == "error" || pair.starts_with("error="))
+    });
+    let html = if is_error_callback {
+        ERROR_HTML
+    } else {
+        SUCCESS_HTML
+    };
+    let _ = write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", html).await;
     Some(format!("http://127.0.0.1:{port}{target}"))
+}
+
+fn is_allowed_loopback_host(head: &str, port: u16) -> bool {
+    let mut host_value: Option<&str> = None;
+    for line in head.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+        {
+            if host_value.is_some() {
+                return false;
+            }
+            host_value = Some(value.trim());
+        }
+    }
+    let Some(host) = host_value else {
+        return false;
+    };
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_local = format!("localhost:{port}");
+    host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_local)
 }
 
 async fn write_http_response(

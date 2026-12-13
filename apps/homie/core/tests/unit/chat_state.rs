@@ -410,3 +410,20 @@ fn chat_state_attributes_non_self_user_events_and_keeps_self_silent() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn forward_sync_without_has_more_override_preserves_backward_history_flag() {
+    let mut chat = ChatState::default();
+    let page = vec![
+        sample_user_event(10, "older", None, None),
+        sample_user_event(11, "newer", None, None),
+    ];
+    let _ = chat.ingest_events(&page, Some(true));
+    assert!(chat.snapshot().has_more_history);
+
+    // Simulates `DataServerFrame::Sync` passing `None`: must NEVER wipe `has_more_history`.
+    let sync_batch = vec![sample_user_event(12, "reconnected", None, None)];
+    let _ = chat.ingest_events(&sync_batch, None);
+    assert!(chat.snapshot().has_more_history);
+    assert_eq!(chat.last_seen_event_id(), 12);
+}

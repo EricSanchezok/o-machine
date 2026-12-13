@@ -1195,32 +1195,13 @@ fn authorize_registration(
     Ok(())
 }
 
-const MAX_EXTENSION_PEER_METADATA_BYTES: usize = 64;
-const MAX_EXTENSION_PEER_DESCRIPTION_BYTES: usize = 512;
-
 fn normalize_peer_metadata_field(
     field: &str,
     raw: Option<&str>,
     max_bytes: usize,
 ) -> Result<Option<String>> {
-    let Some(value) = raw else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.len() > max_bytes {
-        return Err(KernelError::InvalidArgument(format!(
-            "extension registration '{field}' exceeds maximum of {max_bytes} bytes"
-        )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(KernelError::InvalidArgument(format!(
-            "extension registration '{field}' must not contain control characters"
-        )));
-    }
-    Ok(Some(trimmed.to_owned()))
+    proto::normalize_extension_metadata_field(field, raw, max_bytes)
+        .map_err(KernelError::InvalidArgument)
 }
 
 fn build_stored_peer_from_registration(
@@ -1237,22 +1218,22 @@ fn build_stored_peer_from_registration(
     let name = normalize_peer_metadata_field(
         "name",
         reg.name.as_deref(),
-        MAX_EXTENSION_PEER_METADATA_BYTES,
+        proto::MAX_EXTENSION_METADATA_BYTES,
     )?;
     let description = normalize_peer_metadata_field(
         "description",
         reg.description.as_deref(),
-        MAX_EXTENSION_PEER_DESCRIPTION_BYTES,
+        proto::MAX_EXTENSION_DESCRIPTION_BYTES,
     )?;
     let version = normalize_peer_metadata_field(
         "version",
         reg.version.as_deref(),
-        MAX_EXTENSION_PEER_METADATA_BYTES,
+        proto::MAX_EXTENSION_METADATA_BYTES,
     )?;
     let platform = normalize_peer_metadata_field(
         "platform",
         reg.platform.as_deref(),
-        MAX_EXTENSION_PEER_METADATA_BYTES,
+        proto::MAX_EXTENSION_METADATA_BYTES,
     )?;
 
     let mut namespaces = BTreeSet::new();

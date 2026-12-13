@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "pet",
+  "description": "Minimal window-only capability grant scoped strictly to Homie's pet cluster (pet, pet-tray, pet-bubble).",
+  "windows": [
+    "pet",
+    "pet-tray",
+    "pet-bubble"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-position",
+    "core:window:allow-start-dragging"
+  ]
+}

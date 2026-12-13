@@ -460,6 +460,7 @@ impl HomieRuntime {
     /// Opens a specialist Bot thread (`Some(bot_id)`), hydrating `bot.get` + `Timeline::Bot` and
     /// attaching a surgical per-Bot `WS /v1/signal` stream; or detaches (`None`) at zero cost.
     pub async fn open_bot(&self, bot_id: Option<&str>) -> Result<Option<BotThreadSnapshot>> {
+        let open_gen = self.shared.next_bot_open_gen();
         let Some(raw_id) = bot_id.map(str::trim).filter(|s| !s.is_empty()) else {
             self.shared.stop_active_bot_stream();
             self.shared.write_state().bots.set_open_thread(None);
@@ -476,11 +477,25 @@ impl HomieRuntime {
             .await?
             .ok_or_else(|| HomieError::InvalidArgument(format!("bot '{raw_id}' not found")))?;
 
+        if !self.shared.is_current_session(session.generation) {
+            return Err(HomieError::NotConnected);
+        }
+        if !self.shared.is_current_bot_open(open_gen) {
+            return Ok(None);
+        }
+
         let detail = map_proto_detail(&record);
         let timeline = format!("bot:{parsed}");
 
-        // Attach surgical per-Bot Signal stream BEFORE fetching history so no live frame or
-        // committed event can slip through the window between hydration and live subscription.
+        // Install the initial BotThreadState BEFORE spawning the surgical per-Bot Signal stream
+        // so live frames arriving during `events_before` hydration are captured instead of dropped.
+        {
+            let mut guard = self.shared.write_state();
+            guard
+                .bots
+                .set_open_thread(Some(BotThreadState::new(detail, session.source_id.clone())));
+        }
+
         let stream_cancel = if record.status == BotStatus::Closed {
             self.shared.stop_active_bot_stream();
             None
@@ -496,23 +511,37 @@ impl HomieRuntime {
             Some(cancel)
         };
 
-        let page = session
+        let page = match session
             .client
             .timeline()
             .events_before(&timeline, None, Some(DEFAULT_BOT_HISTORY_LIMIT))
-            .await?;
+            .await
+        {
+            Ok(page) => page,
+            Err(err) => {
+                if self.shared.is_current_bot_open(open_gen) {
+                    self.shared.stop_active_bot_stream();
+                    self.shared.write_state().bots.set_open_thread(None);
+                    self.shared.emit(HomieEvent::BotThreadChanged(None));
+                }
+                return Err(err.into());
+            }
+        };
 
         if !self.shared.is_current_session(session.generation) {
             return Err(HomieError::NotConnected);
         }
+        if !self.shared.is_current_bot_open(open_gen) {
+            return Ok(None);
+        }
 
         let (snap, uncached) = {
             let mut guard = self.shared.write_state();
-            let mut thread = BotThreadState::new(detail, session.source_id.clone());
+            let Some(thread) = guard.bots.open_thread_mut(parsed.as_str()) else {
+                return Ok(None);
+            };
             let uncached = thread.ingest_events(&page.events, Some(page.has_more));
-            let snap = thread.snapshot();
-            guard.bots.set_open_thread(Some(thread));
-            (snap, uncached)
+            (thread.snapshot(), uncached)
         };
         self.shared
             .emit(HomieEvent::BotThreadChanged(Some(Box::new(snap.clone()))));
@@ -601,7 +630,7 @@ impl HomieRuntime {
                 input.project.as_ref(),
                 input.capability_groups.as_deref(),
             )
-            .await;
+            .await?;
 
         let mut proto_parts = Vec::new();
         let mut ui_parts = Vec::new();
@@ -611,7 +640,8 @@ impl HomieRuntime {
                 text: input.text.clone(),
             });
         }
-        let uploaded = upload_attachment_parts(&session.client, &input.attachment_paths).await?;
+        let uploaded =
+            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 
@@ -657,25 +687,25 @@ impl HomieRuntime {
         &self,
         project: Option<&BotProjectRef>,
         capability_groups: Option<&[String]>,
-    ) -> (BTreeMap<String, String>, Option<BotPolicy>) {
+    ) -> Result<(BTreeMap<String, String>, Option<BotPolicy>)> {
         let mut labels = BTreeMap::new();
         if let Some(proj) = project {
             labels.insert(LABEL_WORKSPACE_NODE.to_owned(), proj.node.clone());
             labels.insert(LABEL_WORKSPACE_ID.to_owned(), proj.workspace_id.clone());
-            let catalog = self.list_bot_capability_groups().await.unwrap_or_default();
+            let catalog = self.list_bot_capability_groups().await?;
             let mount_groups = compute_project_mount_groups(proj, capability_groups, &catalog);
             let mut layers = BTreeMap::new();
             layers.insert(
                 MOUNT_POLICY_LAYER.to_owned(),
                 BotPolicyLayer::mount_groups(mount_groups),
             );
-            return (
+            return Ok((
                 labels,
                 Some(BotPolicy {
                     layers,
                     in_roster: true,
                 }),
-            );
+            ));
         }
         let policy = capability_groups.map(|groups| {
             let mut layers = BTreeMap::new();
@@ -688,7 +718,7 @@ impl HomieRuntime {
                 in_roster: true,
             }
         });
-        (labels, policy)
+        Ok((labels, policy))
     }
 
     async fn attach_spawned_bot_thread(
@@ -698,15 +728,7 @@ impl HomieRuntime {
         ui_parts: Vec<ChatPart>,
         presigned: &[(String, String, i64)],
     ) -> BotThreadSnapshot {
-        let stream_handle = spawn_bot_stream(
-            Arc::clone(&self.shared),
-            session.client.clone(),
-            session.generation,
-            created.id.clone(),
-        );
-        let stream_cancel = stream_handle.cancel.clone();
-        self.shared.replace_active_bot_stream(Some(stream_handle));
-
+        let open_gen = self.shared.next_bot_open_gen();
         let detail = map_proto_detail(created);
         let optimistic_id = format!("pending-{}", generate_idempotency_key());
         let initial_snap = {
@@ -720,6 +742,16 @@ impl HomieRuntime {
             guard.bots.set_open_thread(Some(thread));
             snap
         };
+
+        let stream_handle = spawn_bot_stream(
+            Arc::clone(&self.shared),
+            session.client.clone(),
+            session.generation,
+            created.id.clone(),
+        );
+        let stream_cancel = stream_handle.cancel.clone();
+        self.shared.replace_active_bot_stream(Some(stream_handle));
+
         self.shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(
             initial_snap.clone(),
         ))));
@@ -731,7 +763,10 @@ impl HomieRuntime {
             .events_before(&timeline, None, Some(DEFAULT_BOT_HISTORY_LIMIT))
             .await
         {
-            Ok(page) if self.shared.is_current_session(session.generation) => {
+            Ok(page)
+                if self.shared.is_current_session(session.generation)
+                    && self.shared.is_current_bot_open(open_gen) =>
+            {
                 let (next_snap, uncached) = {
                     let mut guard = self.shared.write_state();
                     if let Some(thread) = guard.bots.open_thread_mut(created.id.as_str()) {
@@ -778,7 +813,8 @@ impl HomieRuntime {
                 text: input.text.clone(),
             });
         }
-        let uploaded = upload_attachment_parts(&session.client, &input.attachment_paths).await?;
+        let uploaded =
+            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 
@@ -850,7 +886,7 @@ impl HomieRuntime {
         };
         patch.policy = self
             .build_bot_policy_patch(input, &current, next_project.as_ref())
-            .await;
+            .await?;
 
         let updated = if patch.is_empty() {
             current
@@ -879,17 +915,17 @@ impl HomieRuntime {
         input: &BotPatchInput,
         current: &BotRecord,
         next_project: Option<&BotProjectRef>,
-    ) -> Option<BotPolicyPatch> {
+    ) -> Result<Option<BotPolicyPatch>> {
         let project_changed = input.clear_project || input.project.is_some();
         let caps_changed = input.clear_capability_restriction
             || input.capability_groups.is_some()
             || project_changed;
         if !caps_changed {
-            return None;
+            return Ok(None);
         }
         let mut layer_patch = BTreeMap::new();
         if let Some(proj) = next_project {
-            let catalog = self.list_bot_capability_groups().await.unwrap_or_default();
+            let catalog = self.list_bot_capability_groups().await?;
             let current_non_ws = extract_mounted_groups(&current.policy);
             let explicit = input
                 .capability_groups
@@ -908,7 +944,7 @@ impl HomieRuntime {
                 Some(BotPolicyLayer::mount_groups(groups.iter().cloned())),
             );
         } else if input.clear_project {
-            let catalog = self.list_bot_capability_groups().await.unwrap_or_default();
+            let catalog = self.list_bot_capability_groups().await?;
             let all_ws_names: HashSet<&str> = catalog
                 .iter()
                 .filter(|g| g.is_workspace)
@@ -925,10 +961,10 @@ impl HomieRuntime {
                 );
             }
         }
-        (!layer_patch.is_empty()).then_some(BotPolicyPatch {
+        Ok((!layer_patch.is_empty()).then_some(BotPolicyPatch {
             layers: layer_patch,
             in_roster: None,
-        })
+        }))
     }
 
     /// Explicitly re-summarizes a Bot's `name` and `role` from its recent `Timeline::Bot` messages

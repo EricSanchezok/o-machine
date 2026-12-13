@@ -189,14 +189,17 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     state
 }
 
-/// Opens `pet-tray` directly in `composer` mode, appending any non-empty file paths to
+/// Opens `pet-tray` directly in `composer` mode, appending any Rust-approved file paths to
 /// `staged_attachments` (used by Finder file-drop onto `pet`, bubble reply, and file picker).
 pub(crate) fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> PetOverlayState {
     if !attachments.is_empty() {
-        app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
+        let app_state = app.state::<HomieAppState>();
+        let runtime = app_state.runtime();
+        app_state.with_pet_overlay(|ctrl| {
             for raw in attachments {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty()
+                    && runtime.is_attachment_path_approved(std::path::Path::new(trimmed))
                     && !ctrl.state.staged_attachments.iter().any(|p| p == trimmed)
                 {
                     ctrl.state.staged_attachments.push(trimmed.to_owned());
@@ -208,22 +211,29 @@ pub(crate) fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> Pe
 }
 
 /// Opens a native OS file picker for `PetMiniComposer` while temporarily suspending `pet-tray`
-/// blur auto-close, then stages any chosen files and returns focus cleanly to `pet-tray`.
+/// blur auto-close, approves selected paths in Rust, stages them, and returns focus cleanly to
+/// `pet-tray`.
 pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
     app_state.set_tray_blur_suspended(true);
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_files(move |picked| {
-        let paths: Vec<String> = picked
+        let paths: Vec<std::path::PathBuf> = picked
             .unwrap_or_default()
             .into_iter()
             .filter_map(|fp| fp.into_path().ok())
-            .map(|p| p.display().to_string())
             .collect();
         let _ = tx.send(paths);
     });
     let picked = rx.await.unwrap_or_default();
-    let state = open_pet_composer(app, picked);
+    if !picked.is_empty() {
+        app_state.runtime().approve_attachment_paths(picked.clone());
+    }
+    let display_paths: Vec<String> = picked
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let state = open_pet_composer(app, display_paths);
     app_state.set_tray_blur_suspended(false);
     focus_webview_window(app, WINDOW_PET_TRAY);
     state

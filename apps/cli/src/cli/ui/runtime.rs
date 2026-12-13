@@ -1439,8 +1439,13 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
 
     let pass_env: &[String] = if let Some(m) = &detail.manifest {
         rows.push(("Command", format_runtime_command(&m.runtime)));
-        if let Some(desc) = &m.extension.description {
-            rows.push(("Description", desc.clone()));
+        if let Some(desc) = m
+            .extension
+            .description
+            .as_deref()
+            .or(s.description.as_deref())
+        {
+            rows.push(("Description", desc.to_owned()));
         }
         if let Some(cli_summary) = format_runtime_cli(&s.id, &m.runtime) {
             rows.push(("Companion CLI", cli_summary));
@@ -1457,6 +1462,9 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
         }
         m.runtime.pass_env.as_slice()
     } else {
+        if let Some(desc) = s.description.as_deref() {
+            rows.push(("Description", desc.to_owned()));
+        }
         &[]
     };
     append_permission_rows(&mut rows, &s.permissions, pass_env);

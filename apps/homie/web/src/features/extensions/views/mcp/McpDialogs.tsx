@@ -52,6 +52,13 @@ export function McpAuthDialog({
 
   const flowIdRef = useRef<string | null>(null);
   const cancelledRef = useRef(false);
+  const onOpenChangeRef = useRef(onOpenChange);
+  const onCompletedRef = useRef(onCompleted);
+
+  useEffect(() => {
+    onOpenChangeRef.current = onOpenChange;
+    onCompletedRef.current = onCompleted;
+  }, [onOpenChange, onCompleted]);
 
   const cancelActiveFlow = useCallback(() => {
     const flowId = flowIdRef.current;
@@ -74,8 +81,8 @@ export function McpAuthDialog({
           callback_url: callbackUrl.trim(),
         });
         toast.success(`${targetServer} 授权完成`);
-        onCompleted();
-        onOpenChange(false);
+        onCompletedRef.current();
+        onOpenChangeRef.current(false);
       } catch (err) {
         if (!cancelledRef.current) {
           setPhase('error');
@@ -83,7 +90,7 @@ export function McpAuthDialog({
         }
       }
     },
-    [cancelActiveFlow, namespace, onCompleted, onOpenChange],
+    [cancelActiveFlow, namespace],
   );
 
   const startFlow = useCallback(
@@ -180,7 +187,7 @@ export function McpAuthDialog({
   function handleDismiss() {
     cancelledRef.current = true;
     cancelActiveFlow();
-    onOpenChange(false);
+    onOpenChangeRef.current(false);
   }
 
   return (

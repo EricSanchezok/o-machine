@@ -16,7 +16,7 @@ use proto::signal::{CustomSignal, RuntimeChangeKind, Signal, SignalFilter, Signa
 use proto::store::BotStatus;
 use proto::wire::{DataClientFrame, DataServerFrame, SignalServerFrame};
 use sdk::{ClientConfig, DataEvent, OMachineClient, SignalStreamEvent};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::contract::{AvatarCueKind, BotRunState, ConnectionState, HomieEvent, PetBubble};
 use crate::error::Result;
@@ -167,6 +167,7 @@ async fn run_data_loop(
     cancel: CancelToken,
 ) {
     let mut data_conn = client.connect_data_resilient("desktop", initial_since_id);
+    let (cursor_tx, mut cursor_rx) = watch::channel(initial_since_id);
 
     loop {
         tokio::select! {
@@ -174,6 +175,10 @@ async fn run_data_loop(
             () = cancel.cancelled() => {
                 data_conn.close();
                 break;
+            }
+            Ok(()) = cursor_rx.changed() => {
+                let hydrated_id = *cursor_rx.borrow_and_update();
+                data_conn.advance_last_seen_event_id(hydrated_id);
             }
             maybe_out = outbound_rx.recv() => {
                 let Some(frame) = maybe_out else {
@@ -188,7 +193,15 @@ async fn run_data_loop(
                 let Some(event) = maybe_event else {
                     break;
                 };
-                handle_data_event(&shared, &client, &source_id, generation, &cancel, event);
+                handle_data_event(
+                    &shared,
+                    &client,
+                    &source_id,
+                    generation,
+                    &cancel,
+                    &cursor_tx,
+                    event,
+                );
             }
         }
     }
@@ -200,6 +213,7 @@ fn handle_data_event(
     source_id: &str,
     generation: u64,
     cancel: &CancelToken,
+    cursor_tx: &watch::Sender<u64>,
     event: DataEvent,
 ) {
     if !shared.is_current_session(generation) {
@@ -227,6 +241,7 @@ fn handle_data_event(
                 source_id.to_owned(),
                 generation,
                 reconnected,
+                cursor_tx.clone(),
                 cancel.clone(),
             );
         }
@@ -296,10 +311,13 @@ fn handle_data_frame(
             };
             shared.emit(HomieEvent::ChatChanged(chat_snap));
         }
-        DataServerFrame::Sync { events, has_more } => {
+        DataServerFrame::Sync { events, .. } => {
+            // `DataServerFrame::Sync.has_more` tracks forward catch-up pagination from `since_id`,
+            // NEVER backward history pagination before `oldest_event_id`. Pass `None` so reconnects
+            // never wipe `ChatState.has_more_history`.
             let (chat_snap, uncached_blobs) = {
                 let mut guard = shared.write_state();
-                let uncached = guard.chat.ingest_events(&events, Some(has_more));
+                let uncached = guard.chat.ingest_events(&events, None);
                 (guard.chat.snapshot(), uncached)
             };
             shared.emit(HomieEvent::ChatChanged(chat_snap));
@@ -706,12 +724,16 @@ fn spawn_initial_hydration(
     source_id: String,
     generation: u64,
     reconnected: bool,
+    cursor_tx: watch::Sender<u64>,
     cancel: CancelToken,
 ) {
     tokio::spawn(async move {
         let _ = Box::pin(cancel.run_until_cancelled(async {
             if !reconnected {
-                hydrate_initial_history(&shared, &client, &source_id, generation, &cancel).await;
+                hydrate_initial_history(
+                    &shared, &client, &source_id, generation, &cursor_tx, &cancel,
+                )
+                .await;
             }
             let _ = tokio::join!(
                 refresh_bots_roster(&shared, &client, generation),
@@ -744,6 +766,7 @@ async fn hydrate_initial_history(
     client: &OMachineClient,
     source_id: &str,
     generation: u64,
+    cursor_tx: &watch::Sender<u64>,
     cancel: &CancelToken,
 ) {
     let timeline = format!("channel:{source_id}");
@@ -756,11 +779,25 @@ async fn hydrate_initial_history(
             if !shared.is_current_session(generation) {
                 return;
             }
-            let (chat_snap, uncached) = {
+            let (chat_snap, uncached, latest_event_id) = {
                 let mut guard = shared.write_state();
                 let uncached = guard.chat.ingest_events(&page.events, Some(page.has_more));
-                (guard.chat.snapshot(), uncached)
+                (
+                    guard.chat.snapshot(),
+                    uncached,
+                    guard.chat.last_seen_event_id(),
+                )
             };
+            if latest_event_id > 0 {
+                cursor_tx.send_if_modified(|cur| {
+                    if latest_event_id > *cur {
+                        *cur = latest_event_id;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             shared.emit(HomieEvent::ChatChanged(chat_snap));
             spawn_blob_hydration(
                 Arc::clone(shared),

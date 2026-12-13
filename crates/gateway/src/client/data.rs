@@ -174,6 +174,13 @@ impl ResilientDataConnection {
         self.last_seen_id.load(Ordering::Acquire)
     }
 
+    /// Monotonically advances the reconnect `Sync` cursor to at least `event_id` (e.g. after
+    /// out-of-band `timeline.events_before` history hydration on initial connect).
+    #[inline]
+    pub fn advance_last_seen_event_id(&self, event_id: u64) {
+        self.last_seen_id.fetch_max(event_id, Ordering::AcqRel);
+    }
+
     /// Queues a [`DataClientFrame`] for delivery over the active session.
     pub async fn send_frame(&self, frame: DataClientFrame) -> Result<()> {
         self.outbound_tx

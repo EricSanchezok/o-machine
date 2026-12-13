@@ -233,14 +233,42 @@ impl ByteRange {
     }
 }
 
-/// Strips CR/LF/control characters from optional filename headers to prevent HTTP header injection.
+/// Maximum UTF-8 byte length preserved for optional blob filenames (`x-blob-name` / `?name=`).
+pub const MAX_BLOB_NAME_BYTES: usize = 255;
+
+/// Normalizes an optional blob filename for safe HTTP header transmission and RFC 6266 §4.3
+/// attachment downloads: keeps only the final path segment (stripping `/` and `\`), strips
+/// CR/LF/control characters, rejects `.` and `..`, and truncates on a UTF-8 boundary to
+/// [`MAX_BLOB_NAME_BYTES`].
+#[must_use]
 pub fn sanitize_header_filename(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|ch| !ch.is_control() && *ch != '\r' && *ch != '\n')
         .collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let basename = cleaned
+        .rsplit(['/', '\\'])
+        .map(str::trim)
+        .find(|seg| !seg.is_empty())?;
+    if matches!(basename, "." | "..") {
+        return None;
+    }
+    let truncated = truncate_utf8_bytes(basename, MAX_BLOB_NAME_BYTES).trim();
+    if truncated.is_empty() || matches!(truncated, "." | "..") {
+        return None;
+    }
+    Some(truncated.to_owned())
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Percent-encodes a UTF-8 string using RFC 3986 unreserved characters (`A-Z a-z 0-9 - _ . ~`),
@@ -304,16 +332,21 @@ pub fn format_attachment_content_disposition(raw_name: &str) -> String {
     };
     let is_plain_ascii = sanitized
         .bytes()
-        .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';'));
+        .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';' | b'/'));
     if is_plain_ascii {
         return format!("attachment; filename=\"{sanitized}\"");
     }
 
     let ascii_fallback: String = sanitized
         .chars()
-        .filter(|ch| ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | ';'))
+        .filter(|ch| ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | ';' | '/'))
         .collect();
-    let fallback = if ascii_fallback.is_empty() || ascii_fallback.starts_with('.') {
+    let fallback = if ascii_fallback.is_empty()
+        || matches!(ascii_fallback.as_str(), "." | "..")
+        || ascii_fallback.starts_with("..")
+    {
+        "download".to_owned()
+    } else if ascii_fallback.starts_with('.') {
         format!("download{ascii_fallback}")
     } else {
         ascii_fallback

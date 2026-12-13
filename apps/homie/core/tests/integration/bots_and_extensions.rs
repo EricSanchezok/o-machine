@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use gateway::{
     BotSpawnRequest, ControlActionSpec, ControlServiceSpec, CreateTokenRequest, SignalSpec,
 };
+use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
     BotPatchInput, BotProjectRef, BotQueryInput, BotRunState, BotSpawnInput, BotTalkInput,
     ExtensionControlCallInput, HomieEvent, OracleEffortOverridePatch, OracleModelOverridePatch,
@@ -84,6 +85,7 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
     // Prepare a real UTF-8 named attachment file to verify shared blob upload on Bot spawn.
     let note_path = dir.path().join("中文日志.txt");
     std::fs::write(&note_path, b"error: timeout on line 42")?;
+    runtime.approve_attachment_paths([note_path.clone()]);
 
     // Script two Oracle steps:
     // 1) Bot's own initial reply turn (streaming reasoning + text)
@@ -359,6 +361,75 @@ async fn universal_memory_extension_discovery_control_rpc_and_custom_signal() ->
     );
 
     ext_task.abort();
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_control_call_rejects_kernel_namespaces() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("ext-acl-mac").await?;
+
+    for (namespace, action) in [
+        ("token", "list"),
+        ("config", "get"),
+        ("ext", "list"),
+        ("oracle", "status"),
+        ("host", "status"),
+    ] {
+        let err = runtime
+            .extension_control_call(&ExtensionControlCallInput {
+                namespace: namespace.to_owned(),
+                action: action.to_owned(),
+                payload_json: "{}".to_owned(),
+            })
+            .await
+            .err()
+            .ok_or_else(|| format!("expected kernel namespace '{namespace}' to be rejected"))?;
+        assert!(
+            matches!(err, HomieError::InvalidArgument(_)),
+            "expected InvalidArgument for '{namespace}.{action}', got {err:?}"
+        );
+    }
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_bot_rapid_switches_preserve_latest_selection() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("bot-switch-mac").await?;
+    let admin = rig.admin_client()?;
+
+    let bot_a = admin
+        .bots()
+        .spawn(&BotSpawnRequest::new("bot-alpha", "Alpha specialist"))
+        .await?;
+    let bot_b = admin
+        .bots()
+        .spawn(&BotSpawnRequest::new("bot-beta", "Beta specialist"))
+        .await?;
+
+    // Rapidly race two concurrent open_bot calls, then settle explicitly on bot_b.
+    let (_res_a, _res_b) = tokio::join!(
+        runtime.open_bot(Some(bot_a.id.as_str())),
+        runtime.open_bot(Some(bot_b.id.as_str())),
+    );
+    let final_open = runtime
+        .open_bot(Some(bot_b.id.as_str()))
+        .await?
+        .ok_or("expected bot_b snapshot")?;
+    assert_eq!(final_open.detail.id, bot_b.id.as_str());
+    assert_eq!(
+        runtime.bot_thread_snapshot().map(|s| s.detail.id),
+        Some(bot_b.id.as_str().to_owned())
+    );
+
+    // Detaching clears the open thread cleanly.
+    assert!(runtime.open_bot(None).await?.is_none());
+    assert!(runtime.bot_thread_snapshot().is_none());
+
     runtime.shutdown().await;
     Ok(())
 }

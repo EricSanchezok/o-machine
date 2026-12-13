@@ -5,6 +5,7 @@
 use std::fs;
 use std::sync::Arc;
 
+use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
     AvatarPhase, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput,
     HomieEvent, SendMessageInput,
@@ -48,6 +49,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
 
     let png_path = dir.path().join("sketch.png");
     fs::write(&png_path, TINY_PNG)?;
+    runtime.approve_attachment_paths([png_path.clone()]);
 
     let _ = runtime
         .send_message(&SendMessageInput {
@@ -325,6 +327,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
 
     let utf8_file = dir.path().join("中文报告.docx");
     std::fs::write(&utf8_file, b"PK\x03\x04\x14\x00\x00\x00\x00\x00test-docx")?;
+    runtime.approve_attachment_paths([utf8_file.clone()]);
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "call-send-suppressed",
         "send",
@@ -381,6 +384,40 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
             )
         })
     }));
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_message_rejects_unapproved_local_attachment_path_without_leaking_path() -> TestResult
+{
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, _rx) = rig.pair_fresh_homie("unapproved-attach-mac").await?;
+
+    let secret_file = dir.path().join("id_ed25519_private_key");
+    fs::write(&secret_file, b"super-secret-material")?;
+
+    let err = runtime
+        .send_message(&SendMessageInput {
+            text: "attempt arbitrary read".to_owned(),
+            attachment_paths: vec![secret_file.display().to_string()],
+            urgent: false,
+            reply_to: None,
+        })
+        .await
+        .err()
+        .ok_or("expected unapproved attachment path to be rejected")?;
+
+    match err {
+        HomieError::InvalidArgument(msg) => {
+            assert!(
+                !msg.contains("id_ed25519_private_key"),
+                "error message must not echo unapproved filesystem paths: {msg}"
+            );
+        }
+        other => return Err(format!("expected InvalidArgument, got {other:?}").into()),
+    }
 
     runtime.shutdown().await;
     Ok(())

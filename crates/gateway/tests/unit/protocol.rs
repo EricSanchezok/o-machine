@@ -174,6 +174,45 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
     assert!(cd_utf8.contains("%E5%BD%95%E5%B1%8F"));
     let cd_all_cjk = format_attachment_content_disposition("中文报告.docx");
     assert!(cd_all_cjk.starts_with("attachment; filename=\"download.docx\"; filename*=UTF-8''"));
+
+    // Path traversal segments and directory separators must be stripped fail-closed (RFC 6266 §4.3).
+    assert_eq!(
+        sanitize_header_filename("../../etc/passwd").as_deref(),
+        Some("passwd")
+    );
+    assert_eq!(
+        sanitize_header_filename("测试/../../evil.sh").as_deref(),
+        Some("evil.sh")
+    );
+    assert_eq!(
+        sanitize_header_filename("..\\..\\evil.exe").as_deref(),
+        Some("evil.exe")
+    );
+    assert_eq!(sanitize_header_filename(".."), None);
+    assert_eq!(sanitize_header_filename("/../.."), None);
+    assert_eq!(sanitize_header_filename("."), None);
+    assert_eq!(
+        format_attachment_content_disposition("../../etc/passwd"),
+        "attachment; filename=\"passwd\""
+    );
+    assert_eq!(
+        format_attachment_content_disposition("..\\..\\evil.exe"),
+        "attachment; filename=\"evil.exe\""
+    );
+    assert_eq!(
+        format_attachment_content_disposition("测试/../../evil.sh"),
+        "attachment; filename=\"evil.sh\""
+    );
+
+    // Malformed percent sequences and invalid UTF-8 bytes fall back lossily without panicking.
+    assert_eq!(percent_decode_utf8("bad%ZZname.txt"), "bad%ZZname.txt");
+    assert_eq!(percent_decode_utf8("%FF%FE.bin"), "\u{FFFD}\u{FFFD}.bin");
+
+    // Oversized UTF-8 filenames are truncated on valid char boundaries to MAX_BLOB_NAME_BYTES.
+    let huge_cjk = "中文文件名".repeat(40); // 600 UTF-8 bytes
+    let truncated = sanitize_header_filename(&huge_cjk).ok_or("expected truncated filename")?;
+    assert!(truncated.len() <= gateway::protocol::MAX_BLOB_NAME_BYTES);
+    assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
     Ok(())
 }
 

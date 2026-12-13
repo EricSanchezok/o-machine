@@ -456,6 +456,39 @@ impl ExtensionPermissionsSection {
     }
 }
 
+/// Maximum UTF-8 byte length for short extension metadata fields (`name`, `version`, `platform`).
+pub const MAX_EXTENSION_METADATA_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length for an extension `description` field.
+pub const MAX_EXTENSION_DESCRIPTION_BYTES: usize = 512;
+
+/// Validates and normalizes an optional extension metadata string (`trim`, empty -> `None`,
+/// rejecting control characters and values exceeding `max_bytes`).
+pub fn normalize_extension_metadata_field(
+    field: &str,
+    raw: Option<&str>,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_bytes {
+        return Err(format!(
+            "extension metadata '{field}' exceeds maximum of {max_bytes} bytes"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "extension metadata '{field}' must not contain control characters"
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 impl ExtensionManifest {
     /// Validates manifest schema version, `PackageId`, `SemVer`, ABI compatibility syntax,
     /// `[contracts]`, relative entrypoint paths, `$self`-only self-owned permissions, and `[config]`.
@@ -476,6 +509,16 @@ impl ExtensionManifest {
         if self.extension.api_level == 0 {
             return Err("extension.api_level must be >= 1".to_owned());
         }
+        let _ = normalize_extension_metadata_field(
+            "name",
+            self.extension.name.as_deref(),
+            MAX_EXTENSION_METADATA_BYTES,
+        )?;
+        let _ = normalize_extension_metadata_field(
+            "description",
+            self.extension.description.as_deref(),
+            MAX_EXTENSION_DESCRIPTION_BYTES,
+        )?;
         for feature in &self.extension.required_features {
             if !ExtensionFeature::is_valid_wire_name(feature) {
                 return Err(format!(

@@ -80,6 +80,12 @@ pub(crate) fn homie_window_open_pet_composer(
     windows::open_pet_composer(&app, attachments)
 }
 
+/// Opens a native OS file picker for Panel composers and registers selected paths in Rust.
+#[tauri::command]
+pub(crate) async fn homie_window_pick_files(app: AppHandle) -> Vec<String> {
+    windows::pick_panel_files(&app).await
+}
+
 /// Opens a native OS file picker for `PetMiniComposer` while suspending `pet-tray` blur auto-close.
 #[tauri::command]
 pub(crate) async fn homie_window_pick_pet_files(app: AppHandle) -> PetOverlayState {

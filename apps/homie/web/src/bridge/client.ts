@@ -572,10 +572,7 @@ export const homieBridge = {
   // Native OS plugins (strictly encapsulated in bridge/)
   async pickFiles(): Promise<string[]> {
     if (!isTauriRuntime()) return [];
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({ multiple: true, directory: false });
-    if (!selected) return [];
-    return Array.isArray(selected) ? selected : [selected];
+    return invoke<string[]>(HOMIE_COMMANDS.WINDOW_PICK_FILES);
   },
 
   async pickDirectory(options?: { title?: string; defaultPath?: string }): Promise<string | null> {

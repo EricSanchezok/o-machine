@@ -9,12 +9,15 @@
 use std::path::Path;
 
 use bytes::Bytes;
+use proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES;
 use proto::control::BlobDisposition;
 use proto::event::{BlobData, Part};
 use sdk::OMachineClient;
+use tokio::io::AsyncReadExt as _;
 
 use crate::contract::ChatPart;
-use crate::error::Result;
+use crate::error::{HomieError, Result};
+use crate::runtime::SharedRuntime;
 use crate::runtime::chat::{
     DEFAULT_PRESIGN_TTL_SECS, detect_attachment_mime, resolve_presigned_url,
 };
@@ -30,18 +33,63 @@ pub(crate) struct UploadedAttachments {
     pub(crate) presigned: Vec<(String, String, i64)>,
 }
 
-/// Reads local files at `attachment_paths`, detects MIME types (including OOXML ZIP/media
-/// sniffing), uploads via `POST /v1/blobs`, and eagerly mints short-lived inline presigned URLs.
+/// Reads user-approved local files at `attachment_paths`, enforces size bounds, detects MIME
+/// types (including OOXML ZIP/media sniffing), uploads via `POST /v1/blobs`, and eagerly mints
+/// short-lived inline presigned URLs.
 pub(crate) async fn upload_attachment_parts(
+    shared: &SharedRuntime,
     client: &OMachineClient,
     attachment_paths: &[String],
 ) -> Result<UploadedAttachments> {
     let mut out = UploadedAttachments::default();
+    let max_bytes = DEFAULT_MAX_BLOB_UPLOAD_BYTES;
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+
     for raw_path in attachment_paths {
-        let path = Path::new(raw_path);
-        let raw_bytes = tokio::fs::read(path).await?;
-        let mime = detect_attachment_mime(path, &raw_bytes);
-        let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+        let canonical = tokio::fs::canonicalize(Path::new(raw_path))
+            .await
+            .map_err(|_| {
+                HomieError::InvalidArgument(
+                    "attachment file is unavailable or was not approved by user selection"
+                        .to_owned(),
+                )
+            })?;
+        if !shared.is_attachment_path_approved(&canonical) {
+            return Err(HomieError::InvalidArgument(
+                "attachment path was not approved via native file picker or drag-and-drop"
+                    .to_owned(),
+            ));
+        }
+        let meta = tokio::fs::metadata(&canonical).await?;
+        if !meta.is_file() {
+            return Err(HomieError::InvalidArgument(
+                "attachment path must refer to a regular file".to_owned(),
+            ));
+        }
+        if meta.len() > max_bytes_u64 {
+            return Err(HomieError::InvalidArgument(format!(
+                "attachment exceeds maximum allowed upload size of {} MiB",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+
+        let file = tokio::fs::File::open(&canonical).await?;
+        let mut raw_bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(max_bytes_u64.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+            .await?;
+        if raw_bytes.len() > max_bytes {
+            return Err(HomieError::InvalidArgument(format!(
+                "attachment exceeds maximum allowed upload size of {} MiB",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+
+        let mime = detect_attachment_mime(&canonical, &raw_bytes);
+        let name = canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
         let receipt = client
             .blobs()
             .upload(BlobData::new(mime, name, Bytes::from(raw_bytes)))

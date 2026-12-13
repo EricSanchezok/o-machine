@@ -1397,7 +1397,7 @@ impl WorkspaceManager {
             }
             (Some(other), _) => {
                 return Err(WorkspaceError::NotFound(format!(
-                    "bot is bound to workspace node '{other}', not node '{}'; do not retry on this node — invoke the workspace tools on node '{other}' (if no tools for '{other}' are mounted, that node is offline or not in this bot's `groups`; report to the coordinator) or update {LABEL_WORKSPACE_NODE}",
+                    "bot is bound to workspace node '{other}', not node '{}'; do not retry on this node — invoke the workspace tools on node '{other}' (if no tools for '{other}' are mounted, that node is offline or not attached to this bot; report to the user or coordinator to switch {LABEL_WORKSPACE_NODE})",
                     self.node_id
                 )));
             }

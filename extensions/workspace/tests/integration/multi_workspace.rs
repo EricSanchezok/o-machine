@@ -340,7 +340,7 @@ async fn verify_unbound_other_node_and_missing_bot_routing(
             && other_msg.contains("other-mac")
             && other_msg.contains("do not retry on this node")
             && other_msg.contains("offline")
-            && other_msg.contains("`groups`"),
+            && other_msg.contains("not attached to this bot"),
         "misrouted workspace.node must fail closed with actionable [not_found], got ({other_err}, {other_msg})"
     );
     assert!(

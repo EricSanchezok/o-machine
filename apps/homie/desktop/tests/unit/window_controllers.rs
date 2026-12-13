@@ -5,7 +5,9 @@
 use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::PetTrayMode;
-use o_machine_homie_desktop::{DesktopDragState, PanelWindowController, PetOverlayController};
+use o_machine_homie_desktop::{
+    DesktopDragState, PanelWindowController, PetOverlayController, validate_external_url,
+};
 
 #[test]
 fn panel_controller_guards_unminimize_grace_and_rejects_stale_timers() {
@@ -151,4 +153,38 @@ fn pet_overlay_controller_tracks_generations_and_hides_satellites_synchronously(
     assert!(!overlay.should_close_tray_for_blur(3));
     assert_ne!(overlay.tray_gen, 3);
     assert_ne!(overlay.bubble_gen, prev_bubble_gen);
+}
+
+#[test]
+fn validate_external_url_allows_only_well_formed_http_and_https() {
+    assert_eq!(
+        validate_external_url(" https://example.com/docs?q=1 ")
+            .ok()
+            .as_deref(),
+        Some("https://example.com/docs?q=1")
+    );
+    assert_eq!(
+        validate_external_url("http://127.0.0.1:8080/callback")
+            .ok()
+            .as_deref(),
+        Some("http://127.0.0.1:8080/callback")
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "mailto:test@example.com",
+        "https://",
+        "http://",
+        "https://example.com/ok\nLocation: evil",
+        "https://example.com/\r\n",
+    ] {
+        assert!(
+            validate_external_url(bad).is_err(),
+            "expected URL '{bad:?}' to be rejected"
+        );
+    }
 }

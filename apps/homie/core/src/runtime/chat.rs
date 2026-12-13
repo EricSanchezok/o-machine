@@ -1283,7 +1283,8 @@ impl HomieRuntime {
             });
         }
 
-        let uploaded = upload_attachment_parts(&session.client, &input.attachment_paths).await?;
+        let uploaded =
+            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 

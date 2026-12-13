@@ -111,15 +111,13 @@ impl ExtensionSnapshot {
             id: self.installed.id.clone(),
             package: Some(self.installed.manifest.extension.package.clone()),
             name: self.installed.manifest.extension.name.clone(),
-            description: self
-                .installed
-                .manifest
-                .extension
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            description: proto::normalize_extension_metadata_field(
+                "description",
+                self.installed.manifest.extension.description.as_deref(),
+                proto::MAX_EXTENSION_DESCRIPTION_BYTES,
+            )
+            .ok()
+            .flatten(),
             version: Some(self.installed.manifest.extension.version.clone()),
             platform: None,
             api_level: Some(self.installed.manifest.extension.api_level),

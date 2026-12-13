@@ -113,6 +113,63 @@ jobs:
       - name: Run workspace doctests
         run: cargo test --doc --workspace --all-features
 
+  homie-rust:
+    name: Homie Rust Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+      - name: Rust build cache (Homie CI-isolated)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/homie
+          prefix-key: v1-homie-ci
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Prepare placeholder web dist directory for Tauri build context
+        run: mkdir -p apps/homie/web/dist
+      - name: Check Homie Rust formatting
+        run: cargo fmt --manifest-path apps/homie/Cargo.toml --all -- --check
+      - name: Run Homie Clippy lints
+        run: cargo clippy --manifest-path apps/homie/Cargo.toml --workspace --all-targets --all-features -- -D warnings
+      - name: Run Homie Rust tests
+        run: cargo nextest run --manifest-path apps/homie/Cargo.toml --workspace --all-features --no-fail-fast
+
+  homie-web:
+    name: Homie Web Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.7.0"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/homie/web/pnpm-lock.yaml
+      - name: Install Homie web dependencies
+        run: pnpm --dir apps/homie/web install --frozen-lockfile
+      - name: Run Homie web lint, UI anti-drift gate, typecheck, and build
+        run: pnpm --dir apps/homie/web check
+
   docker-check:
     name: Dockerfile Build Check (${{ matrix.name }})
     needs: workflow-lint
