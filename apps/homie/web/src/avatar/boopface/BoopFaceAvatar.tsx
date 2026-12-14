@@ -1,4 +1,5 @@
 import { AnimatePresence, motion, useSpring } from 'motion/react';
+import { BotOrbitSatellites } from '@/avatar/boopface/BotOrbitSatellites';
 import { isBoopFaceAntennaHit, useBoopFaceBridge } from '@/avatar/boopface/useBoopFaceBridge';
 import { useBoopFaceGaze } from '@/avatar/boopface/useBoopFaceGaze';
 import { useBoopFaceStateMachine } from '@/avatar/boopface/useBoopFaceStateMachine';
@@ -92,13 +93,12 @@ export function BoopFaceAvatar({
         ? 8
         : 0;
 
-  // Orbiting Bot micro-orbs (1..3 calm companion orbs), shadow & drop halo scaled proportionally.
-  const activeBots = !dockTucked ? intent.activeBots.slice(0, 3) : [];
+  // 3D orbiting Bot satellites (hidden while docked half-peek or sleeping in DND).
+  const activeBots = !dockTucked && !intent.dnd ? intent.activeBots.slice(0, 3) : [];
   const showWarn = intent.connection === 'reconnecting' || intent.connection === 'offline';
   const showUnreadBadge = unreadBadgeCount > 0 && !lifting && !dockTucked;
   const accentColor = panelSkin === 'glass' ? '#5258E8' : '#C96C3A';
   const slotHeight = clampedSize + AVATAR_SLOT_PADDING_PX;
-  const orbitSize = clampedSize + 18;
   const haloSize = clampedSize + 4;
   const shadowWidth = Math.round(clampedSize * 0.62);
 
@@ -162,36 +162,15 @@ export function BoopFaceAvatar({
               />
             ) : null}
 
-            {/* Orbiting Specialist Bot companion micro-orbs */}
-            {activeBots.map((bot, idx) => {
-              const angleDeg = idx * (360 / activeBots.length);
-              const color = bot.status === 'failed' ? '#D9534F' : accentColor;
-              return (
-                <motion.div
-                  key={bot.id}
-                  aria-hidden="true"
-                  animate={{ rotate: [angleDeg, angleDeg + 360] }}
-                  transition={{
-                    duration: 6.4 + idx * 1.4,
-                    repeat: Number.POSITIVE_INFINITY,
-                    ease: 'linear',
-                  }}
-                  style={{ width: orbitSize, height: orbitSize }}
-                  className="pointer-events-none absolute"
-                >
-                  <span
-                    className="block rounded-full shadow-sm"
-                    style={{
-                      width: idx === 0 ? 8 : 6,
-                      height: idx === 0 ? 8 : 6,
-                      background: color,
-                      opacity: idx === 0 ? 0.85 : 0.58,
-                      marginLeft: '50%',
-                    }}
-                  />
-                </motion.div>
-              );
-            })}
+            {/* 3D tilted-ellipse orbiting specialist Bot satellites (z-5 behind / z-20 in front) */}
+            <BotOrbitSatellites
+              bots={activeBots}
+              avatarSize={clampedSize}
+              stageWidth={tightWidthPx}
+              stageHeight={slotHeight}
+              panelSkin={panelSkin}
+              lifting={lifting}
+            />
 
             {/* Tight interactive BoopFace hit zone (owns tap, drag, and native context menu) */}
             <div

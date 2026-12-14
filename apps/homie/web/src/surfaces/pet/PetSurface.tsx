@@ -218,16 +218,26 @@ export function PetSurface() {
       } else if (ev.key.toLowerCase() === 't') {
         setPreviewBadgeCount((cur) => (cur ? null : 3));
       } else if (ev.key.toLowerCase() === 'b') {
-        setPreviewOverride((prev) => ({
-          ...prev,
-          activeBots:
-            (prev?.activeBots?.length ?? 0) > 0
-              ? []
-              : [
-                  { id: 'b1', name: 'Researcher', status: 'running' },
-                  { id: 'b2', name: 'Reviewer', status: 'running' },
-                ],
-        }));
+        setPreviewOverride((prev) => {
+          const count = prev?.activeBots?.length ?? 0;
+          if (count === 0) {
+            return {
+              ...prev,
+              activeBots: [{ id: 'bot-mc', name: 'mc-companion', status: 'running' }],
+            };
+          }
+          if (count === 1) {
+            return {
+              ...prev,
+              activeBots: [
+                { id: 'bot-mc', name: 'mc-companion', status: 'running' },
+                { id: 'bot-todo', name: 'todo-tester', status: 'running' },
+                { id: 'bot-diag', name: 'ws-diag', status: 'failed' },
+              ],
+            };
+          }
+          return { ...prev, activeBots: [] };
+        });
       } else if (ev.key.toLowerCase() === 'f') {
         setFileDropHover((v) => !v);
       } else if (ev.key.toLowerCase() === 'l') {
