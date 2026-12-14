@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 use proto::BotId;
 use sdk::CancelToken;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::body::BodyConnectionHandle;
@@ -215,6 +216,10 @@ pub(super) struct BodySession {
     pub(super) step_sequence: u64,
     pub(super) execute_sequence: u64,
     pub(super) control_revision: u64,
+    /// Monotonic `(acked_directive_revision, connection_generation)` updated on every
+    /// `body.control_ack` and bumped on connection reset so `finalize_halt` can await Body-side
+    /// control application without racing subsequent domain tool invocations.
+    pub(super) control_ack_tx: watch::Sender<(u64, u64)>,
     pub(super) last_perception_sequence: u64,
     pub(super) last_perception_at_ms: Option<i64>,
     pub(super) last_summary_preview: Option<String>,
@@ -262,6 +267,7 @@ impl BodySession {
             step_sequence: 0,
             execute_sequence: 0,
             control_revision: 0,
+            control_ack_tx: watch::channel((0, 0)).0,
             last_perception_sequence: 0,
             last_perception_at_ms: None,
             last_summary_preview: None,
@@ -390,6 +396,8 @@ impl BodySession {
         &mut self,
     ) -> (Option<(String, String)>, Arc<LatestPerceptionSlot>) {
         self.control_revision = 0;
+        let next_conn_gen = self.control_ack_tx.borrow().1.saturating_add(1);
+        let _ = self.control_ack_tx.send((0, next_conn_gen));
         self.last_perception_sequence = 0;
         self.dialogue.reset_connection();
         self.cancel_in_flight_step();

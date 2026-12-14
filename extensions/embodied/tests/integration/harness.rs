@@ -1014,6 +1014,7 @@ pub(crate) struct MockWsBody {
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
+    pub(crate) control_ack_delay_ms: Arc<AtomicU64>,
     pub(crate) next_tool_override: Arc<Mutex<Option<MockToolOverride>>>,
     pub(crate) sense_with_media: Arc<AtomicBool>,
     cancel: CancelToken,
@@ -1057,6 +1058,7 @@ impl MockWsBody {
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
+        let control_ack_delay_ms = Arc::new(AtomicU64::new(0));
         let next_tool_override: Arc<Mutex<Option<MockToolOverride>>> = Arc::new(Mutex::new(None));
         let sense_with_media = Arc::new(AtomicBool::new(false));
         let cancel = CancelToken::new();
@@ -1067,6 +1069,7 @@ impl MockWsBody {
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
         let delay_bg = Arc::clone(&tool_delay_ms);
+        let control_ack_delay_bg = Arc::clone(&control_ack_delay_ms);
         let override_bg = Arc::clone(&next_tool_override);
         let sense_media_bg = Arc::clone(&sense_with_media);
         let tx_bg = out_tx.clone();
@@ -1107,8 +1110,17 @@ impl MockWsBody {
                                         held: matches!(cmd.mode, om_ext_embodied::BodyControlMode::SafetyLock | om_ext_embodied::BodyControlMode::EmergencyHold | om_ext_embodied::BodyControlMode::Manual),
                                     };
                                     controls_bg.lock().await.push(cmd);
+                                    let ack_delay = control_ack_delay_bg.load(Ordering::Relaxed);
                                     if let Ok(s) = serde_json::to_string(&ack) {
-                                        let _ = tx_bg.send(Message::Text(s.into())).await;
+                                        if ack_delay > 0 {
+                                            let tx_delayed = tx_bg.clone();
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(Duration::from_millis(ack_delay)).await;
+                                                let _ = tx_delayed.send(Message::Text(s.into())).await;
+                                            });
+                                        } else {
+                                            let _ = tx_bg.send(Message::Text(s.into())).await;
+                                        }
                                     }
                                 }
                                 BodyOutboundEnvelope::Sense(BodySenseRequest { request_id, include_media, .. }) => {
@@ -1221,6 +1233,7 @@ impl MockWsBody {
             tool_calls,
             tool_cancels,
             tool_delay_ms,
+            control_ack_delay_ms,
             next_tool_override,
             sense_with_media,
             cancel,
@@ -1273,6 +1286,7 @@ pub(crate) fn make_handshake(
         supported_action_modes: modes,
         supports_projection_context: false,
         default_activity: None,
+        cerebellum_guidance: None,
         observation_schema: None,
         action_space_spec: None,
         directive_params_schema: None,

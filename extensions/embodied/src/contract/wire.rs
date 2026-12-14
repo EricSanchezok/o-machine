@@ -241,6 +241,10 @@ pub struct BodyHandshake {
     /// Optional autonomous default activity started when an unlocked lease begins or a directive TTL expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_activity: Option<String>,
+    /// Optional static domain intuition declared by the Body and prepended verbatim to the
+    /// KV-cached Cerebellum prompt prefix outside `<untrusted_body_telemetry>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cerebellum_guidance: Option<String>,
     /// Optional JSON Schema describing `perception.state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_schema: Option<Value>,

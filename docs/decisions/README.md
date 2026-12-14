@@ -110,3 +110,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0040 — First-Party Desktop Companion (`apps/homie`): self-contained nested workspace, two-window Tauri v2 host, deterministic `ts-rs` bridge, and anti-drift UI guardrails](0040-homie-desktop-companion-architecture.md)
 - [0041 — External AI Coding-Agent Skills Distribution, CLI Self-Update, and Drift Detection](0041-external-agent-skills-and-cli-self-update.md)
 - [0042 — Embodied Turn-Scoped S1/S2 Yield, Emergency Release Parity, Non-Actuating Domain Tools, and Single-Option Short-Circuit](0042-embodied-turn-scoped-yield-release-and-single-option-short-circuit.md)
+- [0043 — Body-Declared Static Cerebellum Guidance and Bounded `ControlAck` Halt Barrier](0043-body-declared-cerebellum-guidance-and-control-ack-barrier.md)

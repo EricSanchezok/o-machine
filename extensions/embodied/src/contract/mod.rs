@@ -195,6 +195,8 @@ pub const MAX_TOOL_BLOB_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_TOTAL_TOOL_BLOB_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// Hard ceiling on serialized JSON Schema byte size inside `body.handshake` (`64 KiB`).
 pub const MAX_HANDSHAKE_SCHEMA_BYTES: usize = 64 * 1024;
+/// Hard UTF-8 byte ceiling on Body-declared static Cerebellum guidance inside `body.handshake` (`16 KiB`).
+pub const MAX_CEREBELLUM_GUIDANCE_BYTES: usize = 16 * 1024;
 /// `StateStore` relative key prefix for mode-level default Cerebellum bindings.
 pub const STATE_PREFIX_MODE_DEFAULT: &str = "mode_default:";
 

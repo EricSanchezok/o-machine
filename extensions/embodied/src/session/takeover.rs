@@ -165,6 +165,9 @@ impl SessionCoordinator {
                 return;
             }
             session.control_revision = control_revision;
+            let (prev_acked, conn_gen) = *session.control_ack_tx.borrow();
+            let next_acked = prev_acked.max(directive_revision);
+            let _ = session.control_ack_tx.send((next_acked, conn_gen));
             if held
                 && mode != BodyControlMode::SoftPause
                 && directive_revision == session.directive_revision

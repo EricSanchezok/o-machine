@@ -13,8 +13,8 @@ use proto::capability::{CapabilitySpec, is_valid_group_name, sanitize_group_segm
 use super::cerebellum::{ActionMode, CerebellumProtocol, CerebellumSpec};
 use super::wire::{BodyHandshake, ToolBlobInputSpec};
 use super::{
-    BODY_PROTOCOL_VERSION, EmbodiedError, MAX_HANDSHAKE_SCHEMA_BYTES, MAX_IDENTIFIER_LEN,
-    MAX_TOOL_BLOB_INPUT_BYTES, Result,
+    BODY_PROTOCOL_VERSION, EmbodiedError, MAX_CEREBELLUM_GUIDANCE_BYTES,
+    MAX_HANDSHAKE_SCHEMA_BYTES, MAX_IDENTIFIER_LEN, MAX_TOOL_BLOB_INPUT_BYTES, Result,
 };
 
 /// Validates a Body or Cerebellum identifier: `1..=64` ASCII `[a-zA-Z0-9._-]`, no leading/trailing
@@ -262,6 +262,18 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
         return Err(EmbodiedError::InvalidArgument(
             "body.handshake default_activity must not be blank when supplied".to_owned(),
         ));
+    }
+    if let Some(ref guidance) = handshake.cerebellum_guidance {
+        if guidance.trim().is_empty() {
+            return Err(EmbodiedError::InvalidArgument(
+                "body.handshake cerebellum_guidance must not be blank when supplied".to_owned(),
+            ));
+        }
+        if guidance.len() > MAX_CEREBELLUM_GUIDANCE_BYTES {
+            return Err(EmbodiedError::LimitExceeded(format!(
+                "body.handshake cerebellum_guidance exceeds {MAX_CEREBELLUM_GUIDANCE_BYTES} bytes"
+            )));
+        }
     }
     if let Some(ref schema) = handshake.observation_schema {
         validate_handshake_json_schema(schema, "observation_schema", false)?;

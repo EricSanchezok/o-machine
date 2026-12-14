@@ -7972,3 +7972,311 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
     harness.shutdown().await;
     Ok(())
 }
+
+/// Regression suite verifying:
+/// 1. `BodyHandshake.cerebellum_guidance` is prepended verbatim to the Decision Cerebellum KV
+///    prefix before `Directive Intent:` and strictly outside `<untrusted_body_telemetry>`.
+/// 2. Bodies that omit `cerebellum_guidance` receive zero generic runtime boilerplate in their
+///    prompt prefix (starts directly with `Directive Intent:`).
+/// 3. `stop()` awaits `body.control_ack` matching the halt's `directive_revision` before returning
+///    so an immediate follow-up domain tool cannot race a delayed `SoftPause`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn body_declared_cerebellum_guidance_and_control_ack_barrier() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let djev_cfg = MockCerebellumConfig::default();
+    let djev_server = MockCerebellumServer::start(djev_cfg.clone()).await?;
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "openrouter_guidance".to_owned(),
+            display_name: Some("Guidance OpenRouter".to_owned()),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", djev_server.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("or_test_key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    // Register two bodies: one declaring custom `cerebellum_guidance`, one omitting it.
+    for body_id in ["guided_bot", "plain_bot"] {
+        harness
+            .admin
+            .embodied_body_upsert(&BodyUpsertRequest {
+                body_id: body_id.to_owned(),
+                display_name: Some(format!("Body {body_id}")),
+                transport: BodyTransportSpec::ReverseWs,
+                default_cerebellum_id: Some("openrouter_guidance".to_owned()),
+                cerebellum_disabled: false,
+                force_require_safety_unlock: false,
+                hysteresis_override: None,
+                max_rate_hz_override: Some(20),
+                ..Default::default()
+            })
+            .await?;
+    }
+    let guided_tok = harness
+        .admin
+        .embodied_body_token_create("guided_bot")
+        .await?;
+    let plain_tok = harness
+        .admin
+        .embodied_body_token_create("plain_bot")
+        .await?;
+
+    let guidance_text = "Domain intuition: step back from hazards immediately and avoid cliffs.";
+    let mut guided_hs = make_handshake(
+        "guided_bot",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    guided_hs.decision_axes = Vec::new();
+    guided_hs.escalation_codes = Vec::new();
+    guided_hs.cerebellum_guidance = Some(guidance_text.to_owned());
+    let guided_body =
+        MockWsBody::connect(harness.ws_addr, &guided_tok.bearer_token, guided_hs).await?;
+
+    let mut plain_hs = make_handshake(
+        "plain_bot",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    plain_hs.decision_axes = Vec::new();
+    plain_hs.escalation_codes = Vec::new();
+    let plain_body =
+        MockWsBody::connect(harness.ws_addr, &plain_tok.bearer_token, plain_hs).await?;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            harness
+                .admin
+                .embodied_body_get("guided_bot")
+                .await
+                .is_ok_and(|b| b.online)
+                && harness
+                    .admin
+                    .embodied_body_get("plain_bot")
+                    .await
+                    .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_directive = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    let cap_stop =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_STOP);
+
+    // 1. Guided body: attach + set_directive + send 2-option perception.
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "g_att",
+            cap_attach.clone(),
+            json!({ "body_id": "guided_bot" }),
+        ),
+        CapabilityCall::new(
+            "g_dir",
+            cap_directive.clone(),
+            json!({ "body_id": "guided_bot", "intent": "Walk east smoothly." }),
+        ),
+    ]);
+    let bot_a = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("guided-brain", "Drive guided body")
+                .with_parts(vec![Part::text("Start guided run.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot_a.id).await?;
+
+    guided_body
+        .send_perception(BodyPerceptionFrame {
+            projection: None,
+            control_revision: 0,
+            sequence: 1,
+            timestamp_ms: 1_796_740_000_000,
+            summary_text: "Open meadow; safe.".to_owned(),
+            state: json!({ "hp": 20 }),
+            tensors: Vec::new(),
+            frames: Vec::new(),
+            cues: Vec::new(),
+            active_execution: None,
+            options: vec![
+                DiscreteOption {
+                    id: "opt_a".to_owned(),
+                    label: "Walk east".to_owned(),
+                    tags: vec!["move".to_owned()],
+                    target_ref: None,
+                    interruptible: true,
+                    preempt_hysteresis: false,
+                    estimated_duration_ms: None,
+                },
+                DiscreteOption {
+                    id: "opt_b".to_owned(),
+                    label: "Hold position".to_owned(),
+                    tags: vec!["hold".to_owned()],
+                    target_ref: None,
+                    interruptible: true,
+                    preempt_hysteresis: false,
+                    estimated_duration_ms: None,
+                },
+            ],
+        })
+        .await?;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            !djev_cfg.step_requests.lock().await.is_empty()
+        })
+        .await,
+        "guided body must dispatch a decision request"
+    );
+    let guided_req = djev_cfg.step_requests.lock().await[0].clone();
+    let guided_state = guided_req
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let guidance_pos = guided_state
+        .find(guidance_text)
+        .ok_or("cerebellum_guidance must appear in decision state")?;
+    let intent_pos = guided_state
+        .find("Directive Intent: Walk east smoothly.")
+        .ok_or("Directive Intent must appear in decision state")?;
+    let telemetry_pos = guided_state
+        .find("<untrusted_body_telemetry>")
+        .ok_or("telemetry wrapper must appear in decision state")?;
+    assert!(
+        guidance_pos < intent_pos && intent_pos < telemetry_pos,
+        "cerebellum_guidance must precede Directive Intent and stay outside <untrusted_body_telemetry>; got: {guided_state}"
+    );
+
+    // 2. Plain body omitting `cerebellum_guidance`: zero boilerplate before Directive Intent.
+    let reqs_before_plain = djev_cfg.step_requests.lock().await.len();
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("p_att", cap_attach, json!({ "body_id": "plain_bot" })),
+        CapabilityCall::new(
+            "p_dir",
+            cap_directive,
+            json!({ "body_id": "plain_bot", "intent": "Stand still." }),
+        ),
+    ]);
+    let bot_b = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("plain-brain", "Drive plain body")
+                .with_parts(vec![Part::text("Start plain run.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot_b.id).await?;
+
+    plain_body
+        .send_perception(BodyPerceptionFrame {
+            projection: None,
+            control_revision: 0,
+            sequence: 1,
+            timestamp_ms: 1_796_740_001_000,
+            summary_text: "Idle room.".to_owned(),
+            state: json!({}),
+            tensors: Vec::new(),
+            frames: Vec::new(),
+            cues: Vec::new(),
+            active_execution: None,
+            options: vec![
+                DiscreteOption {
+                    id: "opt_a".to_owned(),
+                    label: "Stay".to_owned(),
+                    tags: vec!["hold".to_owned()],
+                    target_ref: None,
+                    interruptible: true,
+                    preempt_hysteresis: false,
+                    estimated_duration_ms: None,
+                },
+                DiscreteOption {
+                    id: "opt_b".to_owned(),
+                    label: "Pivot".to_owned(),
+                    tags: vec!["move".to_owned()],
+                    target_ref: None,
+                    interruptible: true,
+                    preempt_hysteresis: false,
+                    estimated_duration_ms: None,
+                },
+            ],
+        })
+        .await?;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            djev_cfg.step_requests.lock().await.len() > reqs_before_plain
+        })
+        .await,
+        "plain body must dispatch a decision request"
+    );
+    let plain_req = djev_cfg.step_requests.lock().await[reqs_before_plain].clone();
+    let plain_state = plain_req
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        plain_state.starts_with("Directive Intent: Stand still."),
+        "body without cerebellum_guidance must start directly with Directive Intent (zero boilerplate); got: {plain_state}"
+    );
+
+    // 3. ControlAck barrier: stop() must wait for Body's delayed `body.control_ack` before returning.
+    guided_body
+        .control_ack_delay_ms
+        .store(180, Ordering::Relaxed);
+    let stop_started = std::time::Instant::now();
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "g_stop",
+        cap_stop,
+        json!({ "body_id": "guided_bot", "reason": "barrier check" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot_a.id,
+            vec![Part::text("Stop guided body.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot_a.id).await?;
+    let stop_elapsed = stop_started.elapsed();
+    assert!(
+        stop_elapsed >= Duration::from_millis(150),
+        "stop() must wait for delayed body.control_ack before returning (elapsed={stop_elapsed:?})"
+    );
+
+    guided_body.disconnect().await;
+    plain_body.disconnect().await;
+    djev_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}

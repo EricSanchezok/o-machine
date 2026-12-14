@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use om_ext_embodied::contract::{
     ActionDimensionSpec, ActionMode, ActionSpaceSpec, BODY_PROTOCOL_VERSION, BodyHandshake,
     BodySkillSpec, CONFIG_KEY_DISCONNECT_GRACE_SECS, CONFIG_KEY_FORCE_REQUIRE_SAFETY_UNLOCK,
-    CONFIG_KEY_WS_LISTEN_ADDR, CerebellumProtocol, CerebellumSpec, resolve_compatible_action_mode,
-    sanitize_untrusted_text, validate_body_handshake, validate_cerebellum_spec,
-    validate_identifier, wrap_untrusted_body_telemetry,
+    CONFIG_KEY_WS_LISTEN_ADDR, CerebellumProtocol, CerebellumSpec, MAX_CEREBELLUM_GUIDANCE_BYTES,
+    resolve_compatible_action_mode, sanitize_untrusted_text, validate_body_handshake,
+    validate_cerebellum_spec, validate_identifier, wrap_untrusted_body_telemetry,
 };
 use om_ext_embodied::{EmbodiedRuntimeConfig, body_dynamic_group_name};
 use proto::capability::{
@@ -822,6 +822,7 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
         supported_action_modes: vec![ActionMode::DiscreteChoice],
         supports_projection_context: false,
         default_activity: None,
+        cerebellum_guidance: None,
         observation_schema: None,
         action_space_spec: None,
         directive_params_schema: None,
@@ -1140,5 +1141,40 @@ fn handshake_non_actuating_tools_roundtrip_and_validation() -> TestResult {
     let mut duplicate = with_non_actuating;
     duplicate.non_actuating_tools = vec!["chat".to_owned(), "chat".to_owned()];
     assert!(validate_body_handshake(&duplicate, 32).is_err());
+    Ok(())
+}
+
+#[test]
+fn handshake_cerebellum_guidance_roundtrip_and_validation() -> TestResult {
+    let mut with_guidance = sample_handshake("guidance_test");
+    with_guidance.cerebellum_guidance =
+        Some("Stay clear of drop-offs and move smoothly around obstacles.".to_owned());
+    validate_body_handshake(&with_guidance, 32)?;
+
+    let encoded = serde_json::to_value(&with_guidance)?;
+    let decoded: BodyHandshake = serde_json::from_value(encoded)?;
+    assert_eq!(
+        decoded.cerebellum_guidance.as_deref(),
+        Some("Stay clear of drop-offs and move smoothly around obstacles.")
+    );
+
+    // Handshakes omitting `cerebellum_guidance` default to `None` cleanly.
+    let mut omitted = serde_json::to_value(sample_handshake("omitted_guidance"))?;
+    if let Some(obj) = omitted.as_object_mut() {
+        obj.remove("cerebellum_guidance");
+    }
+    let decoded_omitted: BodyHandshake = serde_json::from_value(omitted)?;
+    assert!(decoded_omitted.cerebellum_guidance.is_none());
+    validate_body_handshake(&decoded_omitted, 32)?;
+
+    // Blank guidance must be rejected.
+    let mut blank = sample_handshake("blank_guidance");
+    blank.cerebellum_guidance = Some("   \n\t  ".to_owned());
+    assert!(validate_body_handshake(&blank, 32).is_err());
+
+    // Oversized guidance exceeding `MAX_CEREBELLUM_GUIDANCE_BYTES` must be rejected.
+    let mut huge = sample_handshake("huge_guidance");
+    huge.cerebellum_guidance = Some("a".repeat(MAX_CEREBELLUM_GUIDANCE_BYTES + 1));
+    assert!(validate_body_handshake(&huge, 32).is_err());
     Ok(())
 }

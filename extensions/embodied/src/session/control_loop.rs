@@ -363,6 +363,14 @@ async fn process_single_tick(
         .timeout_ms
         .unwrap_or(ctx.runtime_cfg.default_cerebellum_timeout_ms);
 
+    let body_guidance = ctx
+        .handshake
+        .cerebellum_guidance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let step_req = CerebellumStepRequest {
         request_id: format!("req_{}_{}", body_id, ctx.step_sequence),
         session_id: ctx
@@ -373,8 +381,13 @@ async fn process_single_tick(
         body_id: body_id.to_owned(),
         directive_revision: ctx.directive.directive_revision,
         step_sequence: ctx.step_sequence,
-        prefix_cache_key: compute_prefix_cache_key(body_id, &ctx.directive),
+        prefix_cache_key: compute_prefix_cache_key(
+            body_id,
+            body_guidance.as_deref(),
+            &ctx.directive,
+        ),
         budget_ms,
+        body_guidance,
         directive: CerebellumDirectiveInput {
             intent: ctx.directive.intent.clone(),
             rules: ctx.directive.rules.clone(),
@@ -786,12 +799,20 @@ async fn process_single_tick(
     }
 }
 
-/// Computes a deterministic `sha256:...` prefix cache key stable while `(body_id, directive)`
-/// remains constant.
+/// Computes a deterministic `sha256:...` prefix cache key stable while
+/// `(body_id, body_guidance, directive)` remains constant.
 #[must_use]
-pub(crate) fn compute_prefix_cache_key(body_id: &str, directive: &Directive) -> String {
+pub(crate) fn compute_prefix_cache_key(
+    body_id: &str,
+    body_guidance: Option<&str>,
+    directive: &Directive,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(body_id.as_bytes());
+    if let Some(guidance) = body_guidance.map(str::trim).filter(|s| !s.is_empty()) {
+        hasher.update(b"\0guidance:");
+        hasher.update(guidance.as_bytes());
+    }
     hasher.update(b":");
     hasher.update(directive.directive_revision.to_le_bytes());
     hasher.update(b":");

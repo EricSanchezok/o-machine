@@ -1834,10 +1834,29 @@ impl SessionCoordinator {
         stop_cmd: Option<BodyControlCommand>,
         reset_pair: Option<(String, String)>,
     ) {
+        const CONTROL_ACK_BARRIER_TIMEOUT_MS: u64 = 1_500;
         if let Some(cmd) = stop_cmd
             && let Some(handle) = self.bodies.connection_handle(body_id)
         {
-            let _ = handle.control(cmd).await;
+            let target_rev = cmd.directive_revision;
+            let ack_rx = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(body_id)
+                .map(|s| s.control_ack_tx.subscribe());
+            let start_gen = ack_rx.as_ref().map_or(0, |rx| rx.borrow().1);
+            if handle.control(cmd).await.is_ok()
+                && let Some(mut rx) = ack_rx
+            {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(CONTROL_ACK_BARRIER_TIMEOUT_MS),
+                    rx.wait_for(|&(acked_rev, conn_gen)| {
+                        conn_gen != start_gen || acked_rev >= target_rev
+                    }),
+                )
+                .await;
+            }
         }
         self.clear_saved_work(body_id).await;
         if let Some((cid, sid)) = reset_pair {

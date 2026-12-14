@@ -922,6 +922,10 @@ pub struct CerebellumStepRequest {
     pub prefix_cache_key: String,
     /// Caller-enforced latency budget in milliseconds.
     pub budget_ms: u64,
+    /// Optional static domain intuition declared by the Body (`BodyHandshake::cerebellum_guidance`),
+    /// placed in the KV-cached prompt prefix before the active directive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_guidance: Option<String>,
     /// Active Brain `Directive`.
     pub directive: CerebellumDirectiveInput,
     /// Atomic same-tick Body perception.
