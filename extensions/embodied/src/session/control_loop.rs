@@ -11,6 +11,7 @@
 //! - Applies configurable `HysteresisEvaluator` and 3-gate `EscalationGate`.
 //! - Records every evaluated tick in `SessionRecorder`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,9 @@ use tracing::{debug, warn};
 
 use crate::contract::{
     ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyPerceptionFrame,
-    CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
-    CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
+    CerebellumActionRequest, CerebellumChunkSpec, CerebellumConfidence, CerebellumDecision,
+    CerebellumDirectiveInput, CerebellumEscalation, CerebellumPerceptionInput,
+    CerebellumStepRequest, CerebellumStepResponse, Directive, EmbodiedEmergencySource,
     EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SensoryCue, SessionState,
     SessionTraceEntry,
 };
@@ -252,8 +254,26 @@ pub(crate) fn spawn_body_control_loop(
             }
 
             // Do not discard cached perceptions while idle/paused; keep the newest frame ready
-            // so `set_directive` reacts immediately upon waking the loop.
+            // so `set_directive` or Turn-Scoped Yield expiry reacts immediately upon waking.
             if !coordinator.is_cerebellum_active(&body_id) {
+                if let Some(wait_ms) = coordinator.poll_brain_turn_yield_wait_ms(&body_id) {
+                    if wait_ms == 0 {
+                        continue;
+                    }
+                    let woke = shutdown
+                        .run_until_cancelled(async {
+                            tokio::select! {
+                                () = slot.notified() => {}
+                                () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                            }
+                        })
+                        .await;
+                    if woke.is_none() {
+                        break;
+                    }
+                    let _ = coordinator.poll_brain_turn_yield_wait_ms(&body_id);
+                    continue;
+                }
                 if shutdown
                     .run_until_cancelled(slot.notified())
                     .await
@@ -393,40 +413,83 @@ async fn process_single_tick(
         recent_steps: ctx.recent_steps.clone(),
     };
 
-    let response = match coordinator
-        .execute_cerebellum_step(
-            &ctx.resolved,
-            &ctx.handshake,
-            &step_req,
-            ctx.runtime_cfg.default_cerebellum_timeout_ms,
-            ctx.runtime_cfg.circuit_breaker_threshold,
-            &ctx.step_cancel,
-        )
-        .await
-    {
-        Ok(resp) => resp,
-        Err(EmbodiedError::Cancelled) => return,
-        Err(err) => {
-            warn!(
-                body_id = %body_id,
-                cerebellum_id = %ctx.resolved.spec.id,
-                error = %err,
-                "remote cerebellum step failed"
-            );
-            coordinator
-                .record_failed_step(
-                    body_id,
-                    ctx.directive.directive_revision,
-                    ctx.step_sequence,
-                    frame.sequence,
-                    &ctx.resolved.spec.id,
-                    frame.options.len(),
-                    &err.to_string(),
+    // Single-option deterministic short-circuit: when only 1 discrete option is legal (e.g.
+    // `allowed: ["hold"]`), skip remote Cerebellum HTTP RTT (0ms, $0 cost, prevents 422 errors
+    // from providers requiring >= 2 choices).
+    let response =
+        if ctx.resolved.action_mode == ActionMode::DiscreteChoice && frame.options.len() == 1 {
+            let sole = &frame.options[0];
+            let mut default_axes = BTreeMap::new();
+            let mut default_axis_probs = BTreeMap::new();
+            for axis in &step_req.action_request.decision_axes {
+                if let Some(choice_key) = axis.choices.keys().next() {
+                    default_axes.insert(axis.name.clone(), choice_key.clone());
+                    default_axis_probs.insert(
+                        axis.name.clone(),
+                        BTreeMap::from([(choice_key.clone(), 1.0)]),
+                    );
+                }
+            }
+            CerebellumStepResponse {
+                request_id: step_req.request_id.clone(),
+                cerebellum_id: ctx.resolved.spec.id.clone(),
+                directive_revision: ctx.directive.directive_revision,
+                step_sequence: ctx.step_sequence,
+                latency_ms: 0,
+                decision: CerebellumDecision {
+                    mode: ActionMode::DiscreteChoice,
+                    selected_option_id: Some(sole.id.clone()),
+                    axis_choices: default_axes,
+                    axis_probabilities: default_axis_probs,
+                    params: serde_json::Map::new(),
+                    action_chunk: None,
+                    stop_probability: Some(0.0),
+                },
+                confidence: CerebellumConfidence {
+                    top1_probability: Some(1.0),
+                    normalized_entropy: Some(0.0),
+                    candidate_mass: Some(1.0),
+                    distribution: BTreeMap::from([(sole.id.clone(), 1.0)]),
+                },
+                escalation: CerebellumEscalation::default(),
+                usage: None,
+            }
+        } else {
+            match coordinator
+                .execute_cerebellum_step(
+                    &ctx.resolved,
+                    &ctx.handshake,
+                    &step_req,
+                    ctx.runtime_cfg.default_cerebellum_timeout_ms,
+                    ctx.runtime_cfg.circuit_breaker_threshold,
+                    &ctx.step_cancel,
                 )
-                .await;
-            return;
-        }
-    };
+                .await
+            {
+                Ok(resp) => resp,
+                Err(EmbodiedError::Cancelled) => return,
+                Err(err) => {
+                    warn!(
+                        body_id = %body_id,
+                        cerebellum_id = %ctx.resolved.spec.id,
+                        error = %err,
+                        "remote cerebellum step failed"
+                    );
+                    coordinator
+                        .record_failed_step(
+                            body_id,
+                            ctx.directive.directive_revision,
+                            ctx.step_sequence,
+                            frame.sequence,
+                            &ctx.resolved.spec.id,
+                            frame.options.len(),
+                            &err.to_string(),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        };
 
     // Optimistic version check & S1/S2 arbitration AFTER remote RTT completes.
     let (current_rev, current_state, current_control_rev) =

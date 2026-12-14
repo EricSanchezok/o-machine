@@ -262,6 +262,10 @@ pub struct BodyHandshake {
     /// Low-frequency System-2 domain tools mounted dynamically as `ext_embodied_b_<slug>__*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_tools: Vec<CapabilitySpec>,
+    /// Domain tool names that mutate non-physical state (e.g. chat, memory, blueprint drafts)
+    /// without actuating body motors and therefore need not suspend S1 motion or fail on motor-control revisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_actuating_tools: Vec<String>,
     /// Optional declarative blob-attachment bindings for `domain_tools` arguments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_blob_inputs: Vec<ToolBlobInputSpec>,

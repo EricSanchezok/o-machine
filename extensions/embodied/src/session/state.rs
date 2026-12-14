@@ -17,6 +17,7 @@ use crate::body::BodyConnectionHandle;
 use crate::cerebellum::ResolvedCerebellum;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{BodyHandshake, CerebellumTrajectoryRun, Directive, SessionState, Utterance};
+use crate::host_port::EmbodiedHostPort;
 use crate::session::control_loop::LatestPerceptionSlot;
 use crate::session::escalation::EscalationGate;
 use crate::session::hysteresis::{CommittedAxisValue, HysteresisPolicy};
@@ -40,6 +41,9 @@ pub(crate) struct ControlTickContext {
 
 const MAX_RECENT_RELEVANT_UTTERANCES: usize = 16;
 const PENDING_DIALOGUE_TTL_MS: i64 = 5_000;
+/// Maximum safety ceiling for Turn-Scoped Brain Yield between consecutive mutating domain tools
+/// inside a single active Brain turn before System-1 automatically resumes.
+pub(super) const BRAIN_TURN_YIELD_CAP_MS: i64 = 25_000;
 
 /// Pre-commit dialogue interruption snapshot returned when newer relevant speech or a pending
 /// tail arrived after the Brain's current inference step began.
@@ -229,6 +233,10 @@ pub(super) struct BodySession {
     pub(super) active_tool_cancels: BTreeMap<u64, CancelToken>,
     pub(super) active_mutating_tools: BTreeSet<u64>,
     pub(super) pre_tool_state: Option<SessionState>,
+    /// Turn-scoped yield deadline after a mutating Brain tool finishes so System-1 does not hijack
+    /// control mid-turn between consecutive Brain tool calls, while automatically resuming on
+    /// `BotStatusChanged(Idle|Failed|Cancelled)`, `set_directive`, or deadline expiry.
+    pub(super) brain_turn_yield_until_ms: Option<i64>,
     pub(super) last_action_chunk: Option<LastDispatchedChunk>,
     pub(super) axis_commits: BTreeMap<String, CommittedAxisValue>,
     pub(super) escalation_gate: EscalationGate,
@@ -268,6 +276,7 @@ impl BodySession {
             active_tool_cancels: BTreeMap::new(),
             active_mutating_tools: BTreeSet::new(),
             pre_tool_state: None,
+            brain_turn_yield_until_ms: None,
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
             escalation_gate: EscalationGate::default(),
@@ -309,6 +318,7 @@ impl BodySession {
         let cancels = std::mem::take(&mut self.active_tool_cancels);
         self.active_mutating_tools.clear();
         self.pre_tool_state = None;
+        self.brain_turn_yield_until_ms = None;
         for (_, tok) in cancels {
             tok.cancel();
         }
@@ -364,6 +374,7 @@ impl BodySession {
         }
         self.directive_revision = self.directive_revision.saturating_add(1);
         self.state = next_state;
+        self.brain_turn_yield_until_ms = None;
         self.axis_commits.clear();
         self.human_takeover_realtime_session_id = None;
         self.human_takeover_floor_epoch = None;
@@ -398,6 +409,36 @@ impl BodySession {
             .clone()
             .map(|cid| (cid, self.remote_session_id.clone()));
         (reset, Arc::clone(&self.perception_slot))
+    }
+
+    /// Releases an active Turn-Scoped Brain Yield once no mutating Brain tools remain in-flight
+    /// and either the Brain turn ended (`force == true`) or the safety ceiling elapsed.
+    /// Returns `true` when the session transitioned back into `CerebellumActive`.
+    pub(super) fn release_brain_turn_yield_if_ready(&mut self, now_ms: i64, force: bool) -> bool {
+        let Some(until_ms) = self.brain_turn_yield_until_ms else {
+            return false;
+        };
+        if !self.active_mutating_tools.is_empty() {
+            return false;
+        }
+        if !force && now_ms < until_ms {
+            return false;
+        }
+        self.brain_turn_yield_until_ms = None;
+        if self.state != SessionState::BrainToolActive {
+            return false;
+        }
+        let prev = self.pre_tool_state.take();
+        let resume_cerebellum = self.directive.is_some()
+            && !self.is_safety_locked()
+            && (prev == Some(SessionState::CerebellumActive)
+                || self.last_used_cerebellum_id.is_some());
+        self.state = if resume_cerebellum {
+            SessionState::CerebellumActive
+        } else {
+            self.idle_or_locked_state()
+        };
+        self.state == SessionState::CerebellumActive
     }
 }
 
@@ -479,16 +520,19 @@ impl Drop for BrainCallGuard<'_> {
 }
 
 /// RAII guard guaranteeing `active_tool_cancels`, `active_mutating_tools`, and
-/// `SessionState::BrainToolActive` are released on normal completion, error, or future drop.
+/// `SessionState::BrainToolActive` (with Turn-Scoped Yield when a Cerebellum directive is active)
+/// are released on normal completion, error, or future drop.
 pub(super) struct ToolLeaseGuard<'a> {
     pub(super) sessions: &'a RwLock<BTreeMap<String, BodySession>>,
+    pub(super) host: &'a Arc<dyn EmbodiedHostPort>,
     pub(super) body_id: String,
     pub(super) tool_token_id: u64,
-    pub(super) is_mutating: bool,
+    pub(super) suspends_cerebellum: bool,
 }
 
 impl Drop for ToolLeaseGuard<'_> {
     fn drop(&mut self) {
+        let now_ms = self.host.now_ms();
         let mut sessions = self
             .sessions
             .write()
@@ -498,7 +542,7 @@ impl Drop for ToolLeaseGuard<'_> {
             session
                 .active_tool_cancels
                 .retain(|_, tok| !tok.is_cancelled());
-            if self.is_mutating {
+            if self.suspends_cerebellum {
                 session.active_mutating_tools.remove(&self.tool_token_id);
                 session
                     .active_mutating_tools
@@ -506,18 +550,21 @@ impl Drop for ToolLeaseGuard<'_> {
                 if session.state == SessionState::BrainToolActive
                     && session.active_mutating_tools.is_empty()
                 {
-                    let prev = session.pre_tool_state.take();
-                    let resume_cerebellum = session.directive.is_some()
+                    let should_resume_cerebellum = session.directive.is_some()
                         && !session.is_safety_locked()
-                        && (prev == Some(SessionState::CerebellumActive)
+                        && (session.pre_tool_state == Some(SessionState::CerebellumActive)
                             || session.last_used_cerebellum_id.is_some());
-                    session.state = if resume_cerebellum {
-                        SessionState::CerebellumActive
-                    } else {
-                        session.idle_or_locked_state()
-                    };
-                    if session.state == SessionState::CerebellumActive {
+                    if should_resume_cerebellum {
+                        // Hold a Turn-Scoped Yield until `BotStatusChanged(Idle|Failed|Cancelled)`,
+                        // a fresh `set_directive`, or the safety cap elapses so S1 never hijacks
+                        // control mid-turn while always resuming automatically once Brain finishes.
+                        session.brain_turn_yield_until_ms =
+                            Some(now_ms.saturating_add(BRAIN_TURN_YIELD_CAP_MS));
                         session.perception_slot.wake();
+                    } else {
+                        session.pre_tool_state = None;
+                        session.brain_turn_yield_until_ms = None;
+                        session.state = session.idle_or_locked_state();
                     }
                 }
             }

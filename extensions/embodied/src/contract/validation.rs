@@ -377,6 +377,19 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
         }
     }
     validate_tool_blob_inputs(&handshake.domain_tools, &handshake.tool_blob_inputs)?;
+    let mut seen_non_actuating = BTreeSet::new();
+    for tool_name in &handshake.non_actuating_tools {
+        if !seen_tools.contains(tool_name.as_str()) {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "body.handshake non_actuating_tools entry '{tool_name}' does not match any declared domain_tool"
+            )));
+        }
+        if !seen_non_actuating.insert(tool_name.as_str()) {
+            return Err(EmbodiedError::InvalidArgument(format!(
+                "body.handshake declares duplicate non_actuating_tools entry '{tool_name}'"
+            )));
+        }
+    }
 
     let mut seen_skills = BTreeSet::new();
     for skill in &handshake.skills {

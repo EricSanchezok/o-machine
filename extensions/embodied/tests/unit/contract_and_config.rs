@@ -838,6 +838,7 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
         }],
         escalation_codes: vec!["done".to_owned(), "blocked".to_owned()],
         domain_tools: Vec::new(),
+        non_actuating_tools: Vec::new(),
         tool_blob_inputs: Vec::new(),
         skills: vec![BodySkillSpec {
             name: "generic-manual".to_owned(),
@@ -1097,5 +1098,47 @@ fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResul
         serde_json::to_string(&HysteresisDecisionKind::HaltedByEscalation)?,
         "\"halted_by_escalation\""
     );
+    Ok(())
+}
+
+#[test]
+fn handshake_non_actuating_tools_roundtrip_and_validation() -> TestResult {
+    let mut with_non_actuating = sample_handshake("non_actuating_test");
+    with_non_actuating.domain_tools = vec![CapabilitySpec {
+        name: "chat".to_owned(),
+        description: "Speak in chat".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
+    }];
+    with_non_actuating.non_actuating_tools = vec!["chat".to_owned()];
+    validate_body_handshake(&with_non_actuating, 32)?;
+
+    let decoded: BodyHandshake =
+        serde_json::from_value(serde_json::to_value(&with_non_actuating)?)?;
+    assert_eq!(decoded.non_actuating_tools, vec!["chat".to_owned()]);
+
+    // Legacy handshakes omitting `non_actuating_tools` default to empty.
+    let mut legacy = serde_json::to_value(sample_handshake("legacy_test"))?;
+    if let Some(obj) = legacy.as_object_mut() {
+        obj.remove("non_actuating_tools");
+    }
+    let decoded_legacy: BodyHandshake = serde_json::from_value(legacy)?;
+    assert!(decoded_legacy.non_actuating_tools.is_empty());
+
+    // Undeclared or duplicate entries must be rejected.
+    let mut unknown = with_non_actuating.clone();
+    unknown.non_actuating_tools = vec!["missing_tool".to_owned()];
+    assert!(validate_body_handshake(&unknown, 32).is_err());
+
+    let mut duplicate = with_non_actuating;
+    duplicate.non_actuating_tools = vec!["chat".to_owned(), "chat".to_owned()];
+    assert!(validate_body_handshake(&duplicate, 32).is_err());
     Ok(())
 }

@@ -204,18 +204,30 @@ impl SessionCoordinator {
     /// Reasserts a hold on a new transport. A reconnect is never a release.
     pub(crate) async fn sync_control_hold(&self, body_id: &str) -> Result<()> {
         let (directive_revision, state) = self.current_revision_and_state(body_id);
-        let mode = match state {
-            SessionState::SafetyLocked => BodyControlMode::SafetyLock,
-            SessionState::EmergencyHold => BodyControlMode::EmergencyHold,
-            SessionState::PausedByHuman => BodyControlMode::Manual,
-            _ => return Ok(()),
+        let (mode, reason) = match state {
+            SessionState::SafetyLocked => {
+                (BodyControlMode::SafetyLock, "Control remains safety-locked")
+            }
+            SessionState::EmergencyHold => (
+                BodyControlMode::EmergencyHold,
+                "Control remains in emergency hold",
+            ),
+            SessionState::PausedByHuman => (
+                BodyControlMode::Manual,
+                "Control remains paused by a person",
+            ),
+            SessionState::ReadyIdle | SessionState::CerebellumActive => (
+                BodyControlMode::Release,
+                "Control session active and unlocked",
+            ),
+            SessionState::Detached | SessionState::BrainToolActive => return Ok(()),
         };
         if let Some(handle) = self.bodies.connection_handle(body_id) {
             handle
                 .control(BodyControlCommand {
                     mode,
                     directive_revision,
-                    reason: "Control remains suspended".into(),
+                    reason: reason.to_owned(),
                 })
                 .await?;
         }

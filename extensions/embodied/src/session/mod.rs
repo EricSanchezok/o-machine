@@ -44,7 +44,7 @@ use crate::contract::{
     SetDirectiveToolArgs, TOOL_ATTACH, sanitize_untrusted_text, validate_identifier,
 };
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
-use crate::session::control_loop::spawn_body_control_loop;
+use crate::session::control_loop::{LatestPerceptionSlot, spawn_body_control_loop};
 use crate::session::dialogue::{DialogueWorkerHandle, format_dialogue_interrupt};
 use crate::session::escalation::{EscalationDecision, EscalationGateConfig};
 use crate::session::hysteresis::HysteresisPolicy;
@@ -480,7 +480,7 @@ impl SessionCoordinator {
         sync_label: bool,
     ) -> Result<SessionSnapshot> {
         let body_id = self.resolve_target_body(caller_bot, explicit_body_id, label_body_id)?;
-        let (prev_bot, rev, reset_pair) = {
+        let (prev_bot, rev, reset_pair, was_clearable_emergency_hold) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -497,6 +497,9 @@ impl SessionCoordinator {
                     "bot '{bot}' does not own the lease for body '{body_id}'"
                 )));
             }
+            let was_clearable_emergency_hold = session.state == SessionState::EmergencyHold
+                && (caller_bot.is_none()
+                    || (!session.operator_emergency_stop && !session.is_safety_locked()));
             let rev = session.halt_actuation(SessionState::Detached, true, true, None);
             session.lease_epoch = session.lease_epoch.saturating_add(1);
             if caller_bot.is_none() {
@@ -513,7 +516,7 @@ impl SessionCoordinator {
                 .last_used_cerebellum_id
                 .take()
                 .map(|cid| (cid, session.remote_session_id.clone()));
-            (prev, rev, reset)
+            (prev, rev, reset, was_clearable_emergency_hold)
         };
 
         self.stop_dialogue_worker(&body_id).await;
@@ -528,7 +531,11 @@ impl SessionCoordinator {
         self.finalize_halt(
             &body_id,
             Some(BodyControlCommand {
-                mode: BodyControlMode::SoftPause,
+                mode: if was_clearable_emergency_hold {
+                    BodyControlMode::Release
+                } else {
+                    BodyControlMode::SoftPause
+                },
                 directive_revision: rev,
                 reason: reason.to_owned(),
             }),
@@ -692,15 +699,23 @@ impl SessionCoordinator {
             session.directive = Some(directive);
             session.is_default_activity = false;
             session.hold_reason = None;
+            session.brain_turn_yield_until_ms = None;
             session.axis_commits.clear();
             session.escalation_gate.reset_for_new_directive();
             session.last_used_cerebellum_id = new_cid;
-            if session.state != SessionState::BrainToolActive {
+            if session.active_mutating_tools.is_empty() {
+                session.pre_tool_state = None;
                 session.state = if resolved.is_some() {
                     SessionState::CerebellumActive
                 } else {
                     SessionState::ReadyIdle
                 };
+            } else {
+                session.pre_tool_state = Some(if resolved.is_some() {
+                    SessionState::CerebellumActive
+                } else {
+                    SessionState::ReadyIdle
+                });
             }
             (
                 reset_old,
@@ -759,7 +774,7 @@ impl SessionCoordinator {
                 "brain stop".to_owned()
             }
         });
-        let (rev, reset_pair) = {
+        let (rev, control_mode, reset_pair) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -772,6 +787,18 @@ impl SessionCoordinator {
                     "bot '{bot_id}' does not own lease on body '{body_id}'"
                 )));
             }
+            if !emergency && (session.operator_emergency_stop || session.is_safety_locked()) {
+                return Err(EmbodiedError::SafetyLocked(format!(
+                    "body '{body_id}' is safety-locked or under an operator emergency stop and requires external clearance"
+                )));
+            }
+            if !emergency && session.state == SessionState::PausedByHuman {
+                return Err(EmbodiedError::Conflict(format!(
+                    "body '{body_id}' is paused by a person and cannot be resumed remotely"
+                )));
+            }
+            let clearing_brain_emergency =
+                !emergency && session.state == SessionState::EmergencyHold;
             let next_state = if emergency {
                 SessionState::EmergencyHold
             } else {
@@ -783,22 +810,28 @@ impl SessionCoordinator {
                 true,
                 emergency.then(|| reason_str.clone()),
             );
+            if clearing_brain_emergency {
+                session.hold_reason = None;
+            }
             session.escalation_gate.reset_debounce();
+            let control_mode = if emergency {
+                BodyControlMode::EmergencyHold
+            } else if clearing_brain_emergency {
+                BodyControlMode::Release
+            } else {
+                BodyControlMode::SoftPause
+            };
             let reset = session
                 .last_used_cerebellum_id
                 .clone()
                 .map(|cid| (cid, session.remote_session_id.clone()));
-            (rev, reset)
+            (rev, control_mode, reset)
         };
 
         self.finalize_halt(
             &body_id,
             Some(BodyControlCommand {
-                mode: if emergency {
-                    BodyControlMode::EmergencyHold
-                } else {
-                    BodyControlMode::SoftPause
-                },
+                mode: control_mode,
                 directive_revision: rev,
                 reason: reason_str,
             }),
@@ -822,12 +855,16 @@ impl SessionCoordinator {
         progress_tx: Option<ToolProgressSender>,
         caller_cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
-        let read_only = self.bodies.handshake(body_id).is_some_and(|h| {
+        let handshake = self.bodies.handshake(body_id);
+        let read_only = handshake.as_ref().is_some_and(|h| {
             h.domain_tools
                 .iter()
                 .any(|tool| tool.name == tool_name && tool.effect.is_read_only())
         });
-        let is_mutating = !read_only;
+        let is_non_actuating = handshake
+            .as_ref()
+            .is_some_and(|h| h.non_actuating_tools.iter().any(|name| name == tool_name));
+        let suspends_cerebellum = !read_only && !is_non_actuating;
         let call_guard = BrainCallGuard::enter(&self.sessions, body_id);
         let dialogue_watermark = call_guard.as_ref().map(|g| g.step_seen_seq);
         let tool_cancel = caller_cancel.child();
@@ -851,23 +888,26 @@ impl SessionCoordinator {
                     "bot '{bot_id}' does not own lease on body '{body_id}'"
                 )));
             }
-            if session.state == SessionState::SafetyLocked || session.is_safety_locked() {
-                return Err(EmbodiedError::SafetyLocked(format!(
-                    "body '{body_id}' is safety-locked; report the lock and wait for clearance before calling '{tool_name}'"
-                )));
-            }
-            if matches!(
-                session.state,
-                SessionState::EmergencyHold | SessionState::PausedByHuman
-            ) {
-                return Err(EmbodiedError::Conflict(format!(
-                    "body '{body_id}' is in state '{}' and cannot execute domain tools",
-                    session.state
-                )));
+            if !read_only {
+                if session.state == SessionState::SafetyLocked || session.is_safety_locked() {
+                    return Err(EmbodiedError::SafetyLocked(format!(
+                        "body '{body_id}' is safety-locked; report the lock and wait for clearance before calling '{tool_name}'"
+                    )));
+                }
+                if matches!(
+                    session.state,
+                    SessionState::EmergencyHold | SessionState::PausedByHuman
+                ) {
+                    return Err(EmbodiedError::Conflict(format!(
+                        "body '{body_id}' is in state '{}' and cannot execute mutating tools (read-only inspection remains available)",
+                        session.state
+                    )));
+                }
             }
             let token_id = session.next_tool_token_id;
             session.next_tool_token_id = session.next_tool_token_id.saturating_add(1);
-            if is_mutating {
+            if suspends_cerebellum {
+                session.brain_turn_yield_until_ms = None;
                 if session.active_mutating_tools.is_empty()
                     && session.state != SessionState::BrainToolActive
                 {
@@ -884,9 +924,10 @@ impl SessionCoordinator {
 
         let _guard = ToolLeaseGuard {
             sessions: &self.sessions,
+            host: &self.host,
             body_id: body_id.to_owned(),
             tool_token_id,
-            is_mutating,
+            suspends_cerebellum,
         };
 
         let (output, body_watermark) = self
@@ -1564,6 +1605,50 @@ impl SessionCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(body_id)
             .is_some_and(|s| s.state == SessionState::CerebellumActive && !s.is_safety_locked())
+    }
+
+    /// Releases Turn-Scoped Brain Yield immediately when the bound specialist Bot finishes its
+    /// turn (`Idle`, `Failed`, or `Cancelled`) so System-1 resumes seamlessly without ever getting
+    /// stuck paused.
+    pub(crate) fn on_bot_turn_ended(&self, bot_id: &BotId) {
+        let now_ms = self.now_ms();
+        let slots_to_wake: Vec<Arc<LatestPerceptionSlot>> = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .values_mut()
+                .filter(|s| s.bound_bot_id.as_ref() == Some(bot_id))
+                .filter_map(|s| {
+                    s.release_brain_turn_yield_if_ready(now_ms, true)
+                        .then(|| Arc::clone(&s.perception_slot))
+                })
+                .collect()
+        };
+        for slot in slots_to_wake {
+            slot.wake();
+        }
+    }
+
+    /// Returns remaining milliseconds until a Turn-Scoped Brain Yield expires (if any), and
+    /// immediately expires/resumes System-1 when the deadline has already passed.
+    pub(crate) fn poll_brain_turn_yield_wait_ms(&self, body_id: &str) -> Option<u64> {
+        let now_ms = self.now_ms();
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get_mut(body_id)?;
+        let until_ms = session.brain_turn_yield_until_ms?;
+        if !session.active_mutating_tools.is_empty() {
+            return None;
+        }
+        if now_ms >= until_ms {
+            let _ = session.release_brain_turn_yield_if_ready(now_ms, false);
+            return Some(0);
+        }
+        u64::try_from(until_ms.saturating_sub(now_ms)).ok()
     }
 
     /// Atomically validates that the session is still in `CerebellumActive`, unlocked, and on the

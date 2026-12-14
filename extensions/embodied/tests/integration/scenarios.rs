@@ -7356,3 +7356,506 @@ done"#
     harness.shutdown().await;
     Ok(())
 }
+
+/// Verifies:
+/// 1. `attach` and `stop(emergency=false)` send `BodyControlMode::Release` so Brain emergency
+///    hold clears cleanly (while operator emergency stop / safety lock cannot be bypassed).
+/// 2. `read_only` domain tools remain callable during `EmergencyHold`, while mutating tools fail.
+/// 3. `non_actuating_tools` declared on `BodyHandshake` never suspend S1 (`CerebellumActive`).
+/// 4. Turn-Scoped Yield keeps S1 yielded after a mutating physical tool finishes until the Brain
+///    turn ends (`BotStatusChanged(Idle)`), then auto-resumes `CerebellumActive` seamlessly.
+/// 5. Single-option `DiscreteChoice` frames short-circuit deterministically in 0ms without calling
+///    the remote Cerebellum endpoint.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_single_option_short_circuit()
+-> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let djev_cfg = MockCerebellumConfig::default();
+    let djev_server = MockCerebellumServer::start(djev_cfg.clone()).await?;
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "djev_s21".to_owned(),
+            display_name: None,
+            protocol: CerebellumProtocol::DecisionEvaluate,
+            endpoint: Some(djev_server.base_url.clone()),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "coord_bot".to_owned(),
+            display_name: Some("Coordination Test Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("djev_s21".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("coord_bot")
+        .await?;
+
+    let inspect_tool = CapabilitySpec {
+        name: "inspect_state".to_owned(),
+        description: "Pure read-only world sensor snapshot".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: proto::capability::CapabilityEffect::ReadOnly { reads: Vec::new() },
+    };
+    let speak_tool = CapabilitySpec {
+        name: "speak_note".to_owned(),
+        description: "Non-actuating social / memory tool".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
+    };
+    let act_tool = CapabilitySpec {
+        name: "act_phys".to_owned(),
+        description: "Physical motor tool".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
+    };
+
+    let mut hs = make_handshake(
+        "coord_bot",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        vec![inspect_tool, speak_tool, act_tool],
+    );
+    hs.non_actuating_tools = vec!["speak_note".to_owned()];
+
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("coord_bot")
+                .await
+                .is_ok_and(|b| b.online && b.dynamic_group_name.is_some())
+        })
+        .await
+    );
+    let raw_group = harness
+        .admin
+        .embodied_body_get("coord_bot")
+        .await?
+        .dynamic_group_name
+        .ok_or("missing dynamic group")?;
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    let cap_stop =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_STOP);
+    let cap_inspect =
+        encode_remote_capability_name(&harness.ext_source, &raw_group, "inspect_state");
+    let cap_speak = encode_remote_capability_name(&harness.ext_source, &raw_group, "speak_note");
+    let cap_act = encode_remote_capability_name(&harness.ext_source, &raw_group, "act_phys");
+
+    // 1. Attach must emit `BodyControlMode::Release` when unlocked.
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("s21_attach", cap_attach, json!({ "body_id": "coord_bot" })),
+        CapabilityCall::new(
+            "s21_dir",
+            cap_dir.clone(),
+            json!({ "intent": "Patrol smoothly." }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("coord-bot", "Coordinate embodied body")
+                .with_parts(vec![Part::text("Attach and patrol.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.controls
+                .lock()
+                .await
+                .iter()
+                .any(|c| c.mode == BodyControlMode::Release)
+        })
+        .await,
+        "attach on unlocked body must send BodyControlMode::Release"
+    );
+
+    // 2. Single-option deterministic short-circuit: 0 remote Cerebellum calls, latency_ms == 0.
+    let mut sole_frame = simple_perception(1, "sole option state", None);
+    sole_frame.options = vec![DiscreteOption {
+        id: "only_hold".to_owned(),
+        label: "Hold position".to_owned(),
+        tags: Vec::new(),
+        target_ref: None,
+        interruptible: true,
+        preempt_hysteresis: false,
+        estimated_duration_ms: Some(500),
+    }];
+    body.send_perception(sole_frame).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.iter().any(|e| {
+                matches!(
+                    &e.payload,
+                    BodyExecutePayload::Discrete { option_id, .. } if option_id == "only_hold"
+                )
+            })
+        })
+        .await,
+        "sole-option frame must dispatch directly to body.execute"
+    );
+    assert_eq!(
+        djev_cfg.step_requests.lock().await.len(),
+        0,
+        "single-option short-circuit must bypass remote Cerebellum HTTP call"
+    );
+    let trace_sole = harness
+        .admin
+        .embodied_session_trace(&SessionTraceRequest {
+            body_id: "coord_bot".to_owned(),
+            after_step_sequence: None,
+            limit: Some(10),
+        })
+        .await?;
+    assert!(
+        trace_sole
+            .entries
+            .iter()
+            .any(|e| e.selected_option_id.as_deref() == Some("only_hold") && e.latency_ms == 0),
+        "single-option short-circuit trace must record latency_ms=0"
+    );
+
+    // 3. Non-actuating tool (`speak_note`) must NOT suspend S1 (`CerebellumActive`).
+    body.tool_delay_ms.store(220, Ordering::Relaxed);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s21_speak",
+        cap_speak,
+        json!({ "text": "walking and talking" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Say hello while walking.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.tool_calls
+                .lock()
+                .await
+                .iter()
+                .any(|c| c.tool_name == "speak_note")
+        })
+        .await
+    );
+    let during_speak = harness.admin.embodied_body_get("coord_bot").await?;
+    assert_eq!(
+        during_speak.session.state,
+        SessionState::CerebellumActive,
+        "non_actuating_tools must keep session in CerebellumActive"
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    body.tool_delay_ms.store(0, Ordering::Relaxed);
+
+    // 4. Turn-Scoped Yield: after mutating physical `act_phys` finishes inside an ongoing turn,
+    //    S1 must stay yielded (`BrainToolActive`) until the turn finishes (`BotStatus::Idle`),
+    //    then immediately auto-resume `CerebellumActive` and execute the next perception tick.
+    body.tool_delay_ms.store(120, Ordering::Relaxed);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s21_act1",
+        cap_act.clone(),
+        json!({}),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Do physical step.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    // Wait until `act_phys` reaches the Body, then arm the infer gate so the turn stays open
+    // after `act_phys` returns its ToolResult.
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.tool_calls
+                .lock()
+                .await
+                .iter()
+                .any(|c| c.tool_name == "act_phys")
+        })
+        .await
+    );
+    let release_turn = harness.oracle.arm_infer_gate().await;
+    // Wait past `tool_delay_ms` so `act_phys` has definitely returned and `ToolLeaseGuard` dropped.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let execs_before_yield_probe = body.executes.lock().await.len();
+    let reqs_before_yield_probe = djev_cfg.step_requests.lock().await.len();
+    body.send_perception(simple_perception(2, "mid-turn yield check", None))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let mid_turn_summary = harness.admin.embodied_body_get("coord_bot").await?;
+    assert_eq!(
+        mid_turn_summary.session.state,
+        SessionState::BrainToolActive,
+        "S1 must remain yielded in BrainToolActive after act_phys returns while Brain turn is still running"
+    );
+    assert_eq!(
+        body.executes.lock().await.len(),
+        execs_before_yield_probe,
+        "S1 must not dispatch body.execute during Turn-Scoped Yield"
+    );
+    assert_eq!(
+        djev_cfg.step_requests.lock().await.len(),
+        reqs_before_yield_probe,
+        "S1 must not query remote Cerebellum during Turn-Scoped Yield"
+    );
+
+    // Release the Brain turn -> `BotStatusChanged(Idle)` must auto-resume S1 immediately!
+    let _ = release_turn.send(());
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("coord_bot")
+                .await
+                .is_ok_and(|b| b.session.state == SessionState::CerebellumActive)
+        })
+        .await,
+        "BotStatusChanged(Idle) must release Turn-Scoped Yield back to CerebellumActive"
+    );
+    // The cached frame (sequence 2) woken on yield release must now be dispatched by S1!
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() > execs_before_yield_probe
+        })
+        .await,
+        "S1 must resume dispatching body.execute automatically after turn end"
+    );
+    body.tool_delay_ms.store(0, Ordering::Relaxed);
+
+    // 5. Brain `stop(emergency=true)`: enters EmergencyHold, permits `read_only` tools, rejects
+    //    mutating physical tools, and `stop(emergency=false)` sends `Release` to recover cleanly.
+    let controls_before_estop = body.controls.lock().await.len();
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s21_estop",
+        cap_stop.clone(),
+        json!({ "emergency": true, "reason": "self-triggered hazard hold" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Emergency stop now.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_body_get("coord_bot")
+            .await?
+            .session
+            .state,
+        SessionState::EmergencyHold
+    );
+    assert!(
+        body.controls.lock().await[controls_before_estop..]
+            .iter()
+            .any(|c| c.mode == BodyControlMode::EmergencyHold)
+    );
+
+    // In EmergencyHold: `inspect_state` (read_only) succeeds; `act_phys` (mutating) is rejected!
+    let inspect_before = body
+        .tool_calls
+        .lock()
+        .await
+        .iter()
+        .filter(|c| c.tool_name == "inspect_state")
+        .count();
+    let act_before = body
+        .tool_calls
+        .lock()
+        .await
+        .iter()
+        .filter(|c| c.tool_name == "act_phys")
+        .count();
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("s21_inspect", cap_inspect, json!({})),
+        CapabilityCall::new("s21_act2", cap_act, json!({})),
+    ]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Inspect and try physical act during hold.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        body.tool_calls
+            .lock()
+            .await
+            .iter()
+            .filter(|c| c.tool_name == "inspect_state")
+            .count(),
+        inspect_before + 1,
+        "read_only domain tool must still execute during EmergencyHold"
+    );
+    assert_eq!(
+        body.tool_calls
+            .lock()
+            .await
+            .iter()
+            .filter(|c| c.tool_name == "act_phys")
+            .count(),
+        act_before,
+        "mutating physical tool must be blocked during EmergencyHold"
+    );
+
+    // Brain `stop(emergency=false)` clears Brain-initiated EmergencyHold and sends `Release`!
+    let controls_before_release = body.controls.lock().await.len();
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s21_release",
+        cap_stop.clone(),
+        json!({ "emergency": false, "reason": "hazard cleared" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Release emergency hold.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_body_get("coord_bot")
+            .await?
+            .session
+            .state,
+        SessionState::ReadyIdle,
+        "stop(emergency=false) must clear Brain-initiated EmergencyHold to ReadyIdle"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.controls.lock().await[controls_before_release..]
+                .iter()
+                .any(|c| c.mode == BodyControlMode::Release)
+        })
+        .await,
+        "stop(emergency=false) must send BodyControlMode::Release to clear Body remoteHold"
+    );
+
+    // 6. Operator emergency stop MUST NOT be cleared by Brain `stop(emergency=false)`.
+    harness
+        .admin
+        .embodied_session_emergency_stop(&SessionEmergencyStopRequest {
+            body_id: Some("coord_bot".to_owned()),
+            reason: Some("operator kill-switch".to_owned()),
+        })
+        .await?;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s21_bypass",
+        cap_stop,
+        json!({ "emergency": false, "reason": "attempt bypass" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Try clearing operator emergency stop.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_body_get("coord_bot")
+            .await?
+            .session
+            .state,
+        SessionState::PausedByHuman,
+        "Brain stop(emergency=false) must NEVER clear an operator emergency stop"
+    );
+
+    body.disconnect().await;
+    djev_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}

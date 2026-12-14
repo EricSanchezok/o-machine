@@ -1272,6 +1272,7 @@ pub(crate) fn make_handshake(
         }],
         escalation_codes: vec!["goal_done".to_owned(), "blocked".to_owned()],
         domain_tools,
+        non_actuating_tools: Vec::new(),
         tool_blob_inputs: Vec::new(),
         skills: Vec::new(),
         disconnect_policy: om_ext_embodied::DisconnectPolicy::Stop,
