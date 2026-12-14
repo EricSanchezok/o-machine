@@ -15,6 +15,7 @@ import {
 import type {
   AvatarIntent,
   AvatarInteraction,
+  BlobUploadItem,
   BotHistoryInput,
   BotPatchInput,
   BotSpawnInput,
@@ -70,6 +71,8 @@ interface HomieStoreState {
   extensions: ExtensionsSnapshot;
   workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
+  blobUploads: Record<string, BlobUploadItem>;
+  chatDraftUploadIds: string[];
 
   setActiveTab: (tab: PanelTabId) => void;
   exitBotsWorkspace: () => void;
@@ -112,8 +115,23 @@ interface HomieStoreState {
   setPetTray: (tray: PetTrayMode) => Promise<PetOverlayState>;
   openPetComposer: (attachments?: string[]) => Promise<PetOverlayState>;
   pickPetFiles: () => Promise<PetOverlayState>;
-  clearPetAttachments: (path?: string) => Promise<PetOverlayState>;
+  clearPetAttachments: (uploadId?: string) => Promise<PetOverlayState>;
   setPetBubbleFolded: (folded: boolean) => Promise<PetOverlayState>;
+
+  stageBlobUploads: (paths: string[]) => Promise<BlobUploadItem[]>;
+  cancelBlobUpload: (uploadId: string) => Promise<void>;
+  retryBlobUpload: (uploadId: string) => Promise<BlobUploadItem>;
+  addChatDraftUploadIds: (uploadIds: string[]) => void;
+  removeChatDraftUploadId: (uploadId: string) => void;
+  clearChatDraftUploadIds: () => void;
+}
+
+function indexBlobUploads(items: readonly BlobUploadItem[]): Record<string, BlobUploadItem> {
+  const out: Record<string, BlobUploadItem> = {};
+  for (const item of items) {
+    out[item.uploadId] = item;
+  }
+  return out;
 }
 
 let activeThemeMode: ThemeMode = 'system';
@@ -158,6 +176,8 @@ function applyMachineUpdate(
       machine,
       botThread: null,
       oracle: DEFAULT_ORACLE,
+      blobUploads: {},
+      chatDraftUploadIds: [],
       activeTab: prev.activeTab.startsWith('ext:') ? 'chat' : prev.activeTab,
     };
   }
@@ -260,6 +280,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   extensions: DEFAULT_EXTENSIONS,
   workspace: DEFAULT_WORKSPACE,
   settings: DEFAULT_SETTINGS,
+  blobUploads: {},
+  chatDraftUploadIds: [],
 
   setActiveTab: (activeTab) =>
     set((prev) => ({
@@ -278,18 +300,29 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
   hydrate: async () => {
-    const [machine, avatar, chat, bots, extensions, workspace, settings, panelState, petOverlay] =
-      await Promise.all([
-        homieBridge.getMachineSnapshot(),
-        homieBridge.getAvatarSnapshot(),
-        homieBridge.getChatSnapshot(),
-        homieBridge.getBotsSnapshot(),
-        homieBridge.getExtensionsSnapshot(),
-        homieBridge.getWorkspaceSnapshot(),
-        homieBridge.getSettingsSnapshot(),
-        homieBridge.getPanelWindowState(),
-        homieBridge.getPetOverlayState(),
-      ]);
+    const [
+      machine,
+      avatar,
+      chat,
+      bots,
+      extensions,
+      workspace,
+      settings,
+      panelState,
+      petOverlay,
+      uploads,
+    ] = await Promise.all([
+      homieBridge.getMachineSnapshot(),
+      homieBridge.getAvatarSnapshot(),
+      homieBridge.getChatSnapshot(),
+      homieBridge.getBotsSnapshot(),
+      homieBridge.getExtensionsSnapshot(),
+      homieBridge.getWorkspaceSnapshot(),
+      homieBridge.getSettingsSnapshot(),
+      homieBridge.getPanelWindowState(),
+      homieBridge.getPetOverlayState(),
+      homieBridge.getBlobUploadSnapshot(),
+    ]);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
     set({
       hydrated: true,
@@ -302,6 +335,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       extensions,
       workspace,
       settings,
+      blobUploads: indexBlobUploads(uploads),
     });
   },
 
@@ -370,6 +404,9 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       }),
       homieBridge.onEvent<PetOverlayState>(HOMIE_EVENTS.WINDOW_PET_OVERLAY, (petOverlay) => {
         set({ petOverlay });
+      }),
+      homieBridge.onEvent<BlobUploadItem[]>(HOMIE_EVENTS.BLOB_UPLOADS_CHANGED, (uploads) => {
+        set({ blobUploads: indexBlobUploads(uploads) });
       }),
     ]);
     return () => {
@@ -573,8 +610,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return petOverlay;
   },
 
-  clearPetAttachments: async (path) => {
-    const petOverlay = await homieBridge.clearPetAttachments(path);
+  clearPetAttachments: async (uploadId) => {
+    const petOverlay = await homieBridge.clearPetAttachments(uploadId);
     set({ petOverlay });
     return petOverlay;
   },
@@ -584,6 +621,50 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     set({ petOverlay });
     return petOverlay;
   },
+
+  stageBlobUploads: async (paths) => {
+    const created = await homieBridge.stageBlobUploads({ paths });
+    if (created.length > 0) {
+      set((prev) => {
+        const next = { ...prev.blobUploads };
+        for (const item of created) {
+          next[item.uploadId] = item;
+        }
+        return { blobUploads: next };
+      });
+    }
+    return created;
+  },
+
+  cancelBlobUpload: async (uploadId) => {
+    set((prev) => {
+      if (!(uploadId in prev.blobUploads)) return prev;
+      const next = { ...prev.blobUploads };
+      delete next[uploadId];
+      return { blobUploads: next };
+    });
+    await homieBridge.cancelBlobUpload(uploadId);
+  },
+
+  retryBlobUpload: async (uploadId) => {
+    const updated = await homieBridge.retryBlobUpload(uploadId);
+    set((prev) => ({
+      blobUploads: { ...prev.blobUploads, [updated.uploadId]: updated },
+    }));
+    return updated;
+  },
+
+  addChatDraftUploadIds: (uploadIds) =>
+    set((prev) => ({
+      chatDraftUploadIds: Array.from(new Set([...prev.chatDraftUploadIds, ...uploadIds])),
+    })),
+
+  removeChatDraftUploadId: (uploadId) =>
+    set((prev) => ({
+      chatDraftUploadIds: prev.chatDraftUploadIds.filter((id) => id !== uploadId),
+    })),
+
+  clearChatDraftUploadIds: () => set({ chatDraftUploadIds: [] }),
 }));
 
 /**

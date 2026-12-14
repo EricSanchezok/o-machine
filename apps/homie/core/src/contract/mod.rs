@@ -33,8 +33,8 @@ pub use avatar::{
 };
 pub use blob::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobReadTextInput, BlobReadTextOutput, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES,
-    MAX_BLOB_TEXT_PREVIEW_BYTES,
+    BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage,
+    DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 pub use bot::{
     BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProcessBlock,
@@ -56,7 +56,8 @@ pub use extension::{
 };
 pub use ipc::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, CMD_AVATAR_DISMISS_BUBBLE, CMD_AVATAR_INTERACT,
-    CMD_AVATAR_SNAPSHOT, CMD_BLOB_DOWNLOAD, CMD_BLOB_OPEN_NATIVE, CMD_BLOB_READ_TEXT,
+    CMD_AVATAR_SNAPSHOT, CMD_BLOB_CANCEL_UPLOAD, CMD_BLOB_DOWNLOAD, CMD_BLOB_OPEN_NATIVE,
+    CMD_BLOB_READ_TEXT, CMD_BLOB_RETRY_UPLOAD, CMD_BLOB_STAGE_UPLOADS, CMD_BLOB_UPLOAD_SNAPSHOT,
     CMD_BOT_CAPABILITY_GROUPS, CMD_BOT_CLOSE, CMD_BOT_LOAD_HISTORY, CMD_BOT_OPEN, CMD_BOT_PATCH,
     CMD_BOT_QUERY, CMD_BOT_SNAPSHOT, CMD_BOT_SPAWN, CMD_BOT_STOP, CMD_BOT_SUMMARIZE_PROFILE,
     CMD_BOT_TALK, CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY, CMD_CHAT_SEARCH, CMD_CHAT_SEND,
@@ -77,10 +78,10 @@ pub use ipc::{
     CMD_WINDOW_SET_PET_BUBBLE_FOLDED, CMD_WINDOW_SET_PET_TRAY, CMD_WINDOW_SHOW_PET_MENU,
     CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET_DOCK,
     CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED,
-    EVENT_BOT_CHANGED, EVENT_BOT_THREAD_CHANGED, EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED,
-    EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED, EVENT_SETTINGS_CHANGED,
-    EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG, EVENT_WINDOW_PET_OVERLAY,
-    EVENT_WORKSPACE_CHANGED,
+    EVENT_BLOB_UPLOADS_CHANGED, EVENT_BOT_CHANGED, EVENT_BOT_THREAD_CHANGED, EVENT_CHAT_CHANGED,
+    EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED,
+    EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
+    EVENT_WINDOW_PET_OVERLAY, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
@@ -136,6 +137,8 @@ pub enum HomieEvent {
     SettingsChanged(SettingsSnapshot),
     /// Remote default models, providers, or failover routes changed.
     OracleChanged(OracleSnapshot),
+    /// Staged composer attachment upload state or byte progress changed.
+    BlobUploadsChanged(Vec<BlobUploadItem>),
 }
 
 impl HomieEvent {
@@ -153,6 +156,7 @@ impl HomieEvent {
             Self::AvatarChanged(_) => EVENT_AVATAR_CHANGED,
             Self::SettingsChanged(_) => EVENT_SETTINGS_CHANGED,
             Self::OracleChanged(_) => EVENT_ORACLE_CHANGED,
+            Self::BlobUploadsChanged(_) => EVENT_BLOB_UPLOADS_CHANGED,
         }
     }
 }
@@ -304,6 +308,9 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_oracle_contracts(&mut out, cfg);
 
     // Domain 11: blob
+    push_decl::<BlobUploadStage>(&mut out, cfg);
+    push_decl::<BlobUploadItem>(&mut out, cfg);
+    push_decl::<BlobStageUploadsInput>(&mut out, cfg);
     push_decl::<BlobReadTextInput>(&mut out, cfg);
     push_decl::<BlobReadTextOutput>(&mut out, cfg);
     push_decl::<BlobDownloadInput>(&mut out, cfg);

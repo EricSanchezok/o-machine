@@ -107,7 +107,7 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
     let send_err = runtime
         .send_message(&SendMessageInput {
             text: "hello homie".to_owned(),
-            attachment_paths: Vec::new(),
+            upload_ids: Vec::new(),
             urgent: false,
             reply_to: None,
         })

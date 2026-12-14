@@ -5,13 +5,20 @@
 //! Binary blob transfer (`/v1/blobs`), presigned tickets (`blob.presign`), and garbage collection
 //! (`blob.sweep`) domain sub-client.
 
+use std::convert::Infallible;
+use std::sync::Arc;
+
 use bytes::Bytes;
+use futures_util::stream;
 use proto::BlobId;
 use proto::control::{BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport};
 use proto::event::BlobData;
 use proto::store::BlobMeta;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use serde_json::json;
+
+const UPLOAD_PROGRESS_CHUNK_BYTES: usize = 64 * 1024;
+type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 use super::decode_value;
 use crate::client::{
@@ -31,6 +38,27 @@ pub struct BlobsApi<'a>(pub(super) &'a OMachineClient);
 impl BlobsApi<'_> {
     /// Uploads raw binary bytes directly (`POST /v1/blobs`, zero Base64 bloat).
     pub async fn upload(&self, data: BlobData) -> Result<BlobUploadReceipt> {
+        self.upload_inner(data, None).await
+    }
+
+    /// Uploads raw binary bytes directly (`POST /v1/blobs`) while reporting streaming byte
+    /// progress (`bytes_sent`, `total_bytes`) as zero-copy `64 KiB` chunks enter the HTTP stream.
+    pub async fn upload_with_progress<F>(
+        &self,
+        data: BlobData,
+        on_progress: F,
+    ) -> Result<BlobUploadReceipt>
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        self.upload_inner(data, Some(Arc::new(on_progress))).await
+    }
+
+    async fn upload_inner(
+        &self,
+        data: BlobData,
+        progress_cb: Option<ProgressCallback>,
+    ) -> Result<BlobUploadReceipt> {
         let token = self.0.config.token.clone();
         let expected_mid = self.0.config.expected_machine_id.clone();
         let mime = data.mime;
@@ -45,6 +73,7 @@ impl BlobsApi<'_> {
                 let mime = mime.clone();
                 let name = name.clone();
                 let raw_bytes = raw_bytes.clone();
+                let progress_cb = progress_cb.clone();
                 async move {
                     let url = match name.as_deref() {
                         Some(filename) => {
@@ -52,14 +81,42 @@ impl BlobsApi<'_> {
                         }
                         None => format!("{base}{PATH_BLOBS}"),
                     };
-                    let resp = http
+                    let mut req = http
                         .post(url)
                         .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .header(CONTENT_TYPE, mime)
-                        .body(raw_bytes)
-                        .send()
-                        .await
-                        .map_err(|e| map_reqwest_err(&e))?;
+                        .header(CONTENT_TYPE, mime);
+                    req = match progress_cb {
+                        Some(cb) => {
+                            let total = u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX);
+                            cb(0, total);
+                            if raw_bytes.is_empty() {
+                                req.header(CONTENT_LENGTH, "0").body(raw_bytes)
+                            } else {
+                                let body_stream = stream::unfold(
+                                    (raw_bytes, 0_usize, total, cb),
+                                    |(buf, offset, total_bytes, cb)| async move {
+                                        if offset >= buf.len() {
+                                            return None;
+                                        }
+                                        let end = offset
+                                            .saturating_add(UPLOAD_PROGRESS_CHUNK_BYTES)
+                                            .min(buf.len());
+                                        let chunk = buf.slice(offset..end);
+                                        let sent = u64::try_from(end).unwrap_or(total_bytes);
+                                        cb(sent, total_bytes);
+                                        Some((
+                                            Ok::<Bytes, Infallible>(chunk),
+                                            (buf, end, total_bytes, cb),
+                                        ))
+                                    },
+                                );
+                                req.header(CONTENT_LENGTH, total.to_string())
+                                    .body(reqwest::Body::wrap_stream(body_stream))
+                            }
+                        }
+                        None => req.body(raw_bytes),
+                    };
+                    let resp = req.send().await.map_err(|e| map_reqwest_err(&e))?;
                     verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
                     let ver = parse_profile_version_header(resp.headers());
                     let resp = check_http_status(resp).await?;

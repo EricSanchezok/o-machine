@@ -5,6 +5,7 @@
 mod bot_thread;
 mod chat_state;
 mod contracts;
+mod image_compress;
 mod layout_and_env;
 mod pet_placement;
 mod reducer;

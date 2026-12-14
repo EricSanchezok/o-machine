@@ -2,14 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain 11 (`blob`) runtime operations and shared local-file attachment upload helpers used
-//! identically by Foreground channel chat (`runtime/chat.rs`) and specialist Bots (`runtime/bot/`).
+//! Domain 11 (`blob`): eager staged attachment compression & concurrent streaming uploads,
+//! authenticated UTF-8 text preview, Chrome-style collision-free Downloads save, and cached native
+//! OS opening shared identically across Foreground chat, specialist Bots, and Pet composers.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use proto::cancel::CancelToken;
 use proto::control::BlobDisposition;
 use proto::event::{BlobData, Part};
 use proto::{BlobId, DEFAULT_MAX_BLOB_UPLOAD_BYTES};
@@ -18,19 +22,261 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::contract::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobReadTextInput, BlobReadTextOutput, ChatPart, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES,
+    BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage,
+    ChatPart, ConnectionState, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent,
     MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::chat::{
     DEFAULT_PRESIGN_TTL_SECS, detect_attachment_mime, resolve_presigned_url,
 };
-use crate::runtime::{HomieRuntime, SharedRuntime};
+use crate::runtime::image_compress::{is_compressible_raster_mime, optimize_image_for_upload};
+use crate::runtime::{HomieRuntime, RuntimeState, SharedRuntime};
+
+pub(crate) const MAX_CONCURRENT_BLOB_UPLOADS: usize = 4;
 
 const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
 const MAX_COLLISION_ATTEMPTS: u32 = 999;
+const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const PROGRESS_EMIT_MIN_DELTA: f32 = 0.03;
+const STREAM_PROGRESS_CEILING: f32 = 0.92;
+const PRESIGN_PROGRESS_MARK: f32 = 0.95;
+
+#[derive(Debug)]
+pub(crate) struct StagedBlobUpload {
+    pub(crate) item: BlobUploadItem,
+    pub(crate) canonical_path: PathBuf,
+    pub(crate) session_gen: u64,
+    pub(crate) presigned_expires_at_ms: Option<i64>,
+    pub(crate) attempt_gen: u64,
+    pub(crate) cancel: CancelToken,
+}
+
+/// Verified ready attachments resolved from staged `upload_ids` for zero-wait message dispatch.
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedReadyUploads {
+    /// Protocol `Part::Blob` references to transmit to `oms`.
+    pub(crate) proto_parts: Vec<Part>,
+    /// Optimistic UI `ChatPart::Attachment` items (with presigned URLs when available).
+    pub(crate) ui_parts: Vec<ChatPart>,
+    /// Newly minted `(blob_id, full_presigned_url, expires_at_ms)` tuples for local cache warming.
+    pub(crate) presigned: Vec<(String, String, i64)>,
+}
+
+struct UploadWorkerJob {
+    seq: u64,
+    attempt_gen: u64,
+    canonical_path: PathBuf,
+    client: OMachineClient,
+    session_gen: u64,
+    session_cancel: CancelToken,
+    cancel: CancelToken,
+}
 
 impl HomieRuntime {
+    /// Returns all currently tracked staged composer attachment uploads in insertion order.
+    pub fn blob_upload_snapshot(&self) -> Vec<BlobUploadItem> {
+        self.shared.read_state().blob_upload_snapshot()
+    }
+
+    /// Validates approved local paths, registers them immediately in `RuntimeState.blob_uploads`,
+    /// emits `HomieEvent::BlobUploadsChanged`, and launches concurrent background image
+    /// compression + streaming upload workers.
+    pub async fn stage_blob_uploads(
+        &self,
+        input: &BlobStageUploadsInput,
+    ) -> Result<Vec<BlobUploadItem>> {
+        let validated = self.validate_approved_upload_paths(&input.paths).await?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let active_session = self
+            .active_session()
+            .ok()
+            .filter(|_| self.shared.read_state().connection == ConnectionState::Connected);
+        let prepared_entries = inspect_staged_files(validated, active_session.is_some()).await;
+
+        let mut created_items = Vec::with_capacity(prepared_entries.len());
+        let mut jobs = Vec::with_capacity(prepared_entries.len());
+        let snapshot = {
+            let mut guard = self.shared.write_state();
+            let current_session_gen = self
+                .shared
+                .session_gen
+                .load(std::sync::atomic::Ordering::Acquire);
+            for inspected in prepared_entries {
+                let seq = self.shared.next_upload_seq();
+                let cancel = CancelToken::new();
+                let (stage, error) = match inspected.immediate_error {
+                    Some(msg) => (BlobUploadStage::Failed, Some(msg)),
+                    None => (BlobUploadStage::Preparing, None),
+                };
+                let item = BlobUploadItem {
+                    upload_id: format!("upl_{seq}"),
+                    local_path: inspected.raw_path,
+                    name: inspected.display_name,
+                    mime: inspected.initial_mime,
+                    is_image: inspected.is_image,
+                    stage,
+                    progress: 0.0,
+                    original_bytes: inspected.original_bytes,
+                    uploaded_bytes: None,
+                    blob_id: None,
+                    presigned_url: None,
+                    error,
+                };
+                let session_gen = active_session
+                    .as_ref()
+                    .map_or(current_session_gen, |s| s.generation);
+                if stage == BlobUploadStage::Preparing
+                    && let Some(ref session) = active_session
+                {
+                    jobs.push(UploadWorkerJob {
+                        seq,
+                        attempt_gen: 1,
+                        canonical_path: inspected.canonical.clone(),
+                        client: session.client.clone(),
+                        session_gen: session.generation,
+                        session_cancel: session.cancel.clone(),
+                        cancel: cancel.clone(),
+                    });
+                }
+                created_items.push(item.clone());
+                guard.blob_uploads.insert(
+                    seq,
+                    StagedBlobUpload {
+                        item,
+                        canonical_path: inspected.canonical,
+                        session_gen,
+                        presigned_expires_at_ms: None,
+                        attempt_gen: 1,
+                        cancel,
+                    },
+                );
+            }
+            guard.blob_upload_snapshot()
+        };
+
+        self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+        for job in jobs {
+            spawn_staged_upload_worker(Arc::clone(&self.shared), job);
+        }
+        Ok(created_items)
+    }
+
+    async fn validate_approved_upload_paths(
+        &self,
+        raw_paths: &[String],
+    ) -> Result<Vec<(String, PathBuf)>> {
+        let mut validated = Vec::with_capacity(raw_paths.len());
+        for raw_path in raw_paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canonical = tokio::fs::canonicalize(Path::new(trimmed))
+                .await
+                .map_err(|_| {
+                    HomieError::InvalidArgument(
+                        "attachment file is unavailable or was not approved by user selection"
+                            .to_owned(),
+                    )
+                })?;
+            if !self.shared.is_attachment_path_approved(&canonical) {
+                return Err(HomieError::InvalidArgument(
+                    "attachment path was not approved via native file picker or drag-and-drop"
+                        .to_owned(),
+                ));
+            }
+            validated.push((trimmed.to_owned(), canonical));
+        }
+        Ok(validated)
+    }
+
+    /// Immediately cancels an in-flight or staged attachment upload and removes it from staging.
+    pub fn cancel_blob_upload(&self, upload_id: &str) {
+        let Some(seq) = parse_upload_seq(upload_id) else {
+            return;
+        };
+        let removed_and_snap = {
+            let mut guard = self.shared.write_state();
+            guard
+                .blob_uploads
+                .remove(&seq)
+                .map(|entry| (entry.cancel, guard.blob_upload_snapshot()))
+        };
+        if let Some((cancel, snapshot)) = removed_and_snap {
+            cancel.cancel();
+            self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+        }
+    }
+
+    /// Retries a failed staged attachment upload in place, preserving its `upload_id` and order.
+    pub fn retry_blob_upload(&self, upload_id: &str) -> Result<BlobUploadItem> {
+        let seq = parse_upload_seq(upload_id).ok_or_else(|| {
+            HomieError::InvalidArgument("invalid attachment upload ID".to_owned())
+        })?;
+        let active_session = self
+            .active_session()
+            .ok()
+            .filter(|_| self.shared.read_state().connection == ConnectionState::Connected);
+
+        let Some(session) = active_session else {
+            let (item, snapshot) = {
+                let mut guard = self.shared.write_state();
+                let Some(entry) = guard.blob_uploads.get_mut(&seq) else {
+                    return Err(HomieError::InvalidArgument(
+                        "attachment upload was not found or already removed".to_owned(),
+                    ));
+                };
+                entry.item.stage = BlobUploadStage::Failed;
+                entry.item.progress = 0.0;
+                entry.item.error = Some("当前未连接到 O-Machine，连接后可点击重试".to_owned());
+                (entry.item.clone(), guard.blob_upload_snapshot())
+            };
+            self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+            return Ok(item);
+        };
+
+        let (item, snapshot, prev_cancel, job) = {
+            let mut guard = self.shared.write_state();
+            let Some(entry) = guard.blob_uploads.get_mut(&seq) else {
+                return Err(HomieError::InvalidArgument(
+                    "attachment upload was not found or already removed".to_owned(),
+                ));
+            };
+            let old_cancel = std::mem::replace(&mut entry.cancel, CancelToken::new());
+            entry.attempt_gen = entry.attempt_gen.saturating_add(1);
+            entry.session_gen = session.generation;
+            entry.presigned_expires_at_ms = None;
+            entry.item.stage = BlobUploadStage::Preparing;
+            entry.item.progress = 0.0;
+            entry.item.uploaded_bytes = None;
+            entry.item.blob_id = None;
+            entry.item.presigned_url = None;
+            entry.item.error = None;
+
+            let job = UploadWorkerJob {
+                seq,
+                attempt_gen: entry.attempt_gen,
+                canonical_path: entry.canonical_path.clone(),
+                client: session.client.clone(),
+                session_gen: session.generation,
+                session_cancel: session.cancel.clone(),
+                cancel: entry.cancel.clone(),
+            };
+            let item = entry.item.clone();
+            let snap = guard.blob_upload_snapshot();
+            (item, snap, old_cancel, job)
+        };
+
+        prev_cancel.cancel();
+        self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+        spawn_staged_upload_worker(Arc::clone(&self.shared), job);
+        Ok(item)
+    }
+
     /// Reads a bounded UTF-8 text slice of a server blob over the authenticated Blob Plane for
     /// in-app document/code/CSV preview, stripping an optional UTF-8 BOM (`\u{feff}`) and cleanly
     /// avoiding mid-codepoint truncation at the range boundary.
@@ -145,6 +391,465 @@ impl HomieRuntime {
             opened_path: written_path.display().to_string(),
         })
     }
+
+    /// Non-destructively validates that every `upload_id` exists in the active session and is in
+    /// [`BlobUploadStage::Ready`], returning ready protocol and UI attachment parts.
+    pub(crate) fn resolve_ready_uploads(
+        &self,
+        session_gen: u64,
+        upload_ids: &[String],
+    ) -> Result<ResolvedReadyUploads> {
+        if upload_ids.is_empty() {
+            return Ok(ResolvedReadyUploads::default());
+        }
+        let guard = self.shared.read_state();
+        let mut out = ResolvedReadyUploads::default();
+        for raw_id in upload_ids {
+            let seq = parse_upload_seq(raw_id).ok_or_else(|| {
+                HomieError::InvalidArgument(
+                    "attachment upload ID is invalid or expired; please re-attach".to_owned(),
+                )
+            })?;
+            let Some(entry) = guard.blob_uploads.get(&seq) else {
+                return Err(HomieError::InvalidArgument(
+                    "attachment upload is missing or expired; please re-attach".to_owned(),
+                ));
+            };
+            if entry.session_gen != session_gen {
+                return Err(HomieError::InvalidArgument(
+                    "attachment belongs to a previous server session; please re-attach".to_owned(),
+                ));
+            }
+            match entry.item.stage {
+                BlobUploadStage::Preparing | BlobUploadStage::Uploading => {
+                    return Err(HomieError::InvalidArgument(
+                        "wait until all attachments finish uploading before sending".to_owned(),
+                    ));
+                }
+                BlobUploadStage::Failed => {
+                    return Err(HomieError::InvalidArgument(
+                        "remove or retry failed attachments before sending".to_owned(),
+                    ));
+                }
+                BlobUploadStage::Ready => {
+                    let raw_blob_id = entry.item.blob_id.as_deref().ok_or_else(|| {
+                        HomieError::InvalidArgument("ready attachment missing blob ID".to_owned())
+                    })?;
+                    let blob_id = parse_blob_id(raw_blob_id)?;
+                    let name = Some(entry.item.name.clone()).filter(|s| !s.is_empty());
+                    if let (Some(url), Some(exp)) = (
+                        entry.item.presigned_url.as_ref(),
+                        entry.presigned_expires_at_ms,
+                    ) {
+                        out.presigned
+                            .push((blob_id.as_str().to_owned(), url.clone(), exp));
+                    }
+                    out.proto_parts.push(Part::Blob {
+                        id: blob_id.clone(),
+                        mime: entry.item.mime.clone(),
+                        name: name.clone(),
+                    });
+                    out.ui_parts.push(ChatPart::Attachment {
+                        blob_id: blob_id.as_str().to_owned(),
+                        mime: entry.item.mime.clone(),
+                        name,
+                        presigned_url: entry.item.presigned_url.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes successfully dispatched staged uploads from `RuntimeState.blob_uploads` and emits
+    /// the updated snapshot.
+    pub(crate) fn consume_ready_uploads(&self, upload_ids: &[String]) {
+        if upload_ids.is_empty() {
+            return;
+        }
+        let mut removed_cancels = Vec::new();
+        let maybe_snapshot = {
+            let mut guard = self.shared.write_state();
+            let mut changed = false;
+            for raw_id in upload_ids {
+                if let Some(seq) = parse_upload_seq(raw_id)
+                    && let Some(entry) = guard.blob_uploads.remove(&seq)
+                {
+                    removed_cancels.push(entry.cancel);
+                    changed = true;
+                }
+            }
+            changed.then(|| guard.blob_upload_snapshot())
+        };
+        for cancel in removed_cancels {
+            cancel.cancel();
+        }
+        if let Some(snapshot) = maybe_snapshot {
+            self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+        }
+    }
+}
+
+struct InspectedStagedFile {
+    raw_path: String,
+    canonical: PathBuf,
+    display_name: String,
+    initial_mime: String,
+    is_image: bool,
+    original_bytes: u64,
+    immediate_error: Option<String>,
+}
+
+async fn inspect_staged_files(
+    validated: Vec<(String, PathBuf)>,
+    connected: bool,
+) -> Vec<InspectedStagedFile> {
+    let max_bytes = DEFAULT_MAX_BLOB_UPLOAD_BYTES;
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut out = Vec::with_capacity(validated.len());
+    for (raw_path, canonical) in validated {
+        let meta = tokio::fs::metadata(&canonical).await.ok();
+        let is_file = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
+        let original_bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
+        let display_name = canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| "attachment".to_owned(), str::to_owned);
+        let initial_mime = detect_attachment_mime(&canonical, &[]);
+        let is_image = is_compressible_raster_mime(&initial_mime);
+        let immediate_error = if !is_file {
+            Some("仅支持上传常规文件".to_owned())
+        } else if original_bytes > max_bytes_u64 {
+            Some(format!("附件超过 {} MiB 上限", max_bytes / (1024 * 1024)))
+        } else if !connected {
+            Some("当前未连接到 O-Machine，连接后可点击重试".to_owned())
+        } else {
+            None
+        };
+        out.push(InspectedStagedFile {
+            raw_path,
+            canonical,
+            display_name,
+            initial_mime,
+            is_image,
+            original_bytes,
+            immediate_error,
+        });
+    }
+    out
+}
+
+fn spawn_staged_upload_worker(shared: Arc<SharedRuntime>, job: UploadWorkerJob) {
+    tokio::spawn(async move {
+        let permit = tokio::select! {
+            () = job.cancel.cancelled() => return,
+            () = job.session_cancel.cancelled() => return,
+            res = Arc::clone(&shared.blob_upload_sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let _permit = permit;
+        run_staged_upload_pipeline(shared, job).await;
+    });
+}
+
+async fn run_staged_upload_pipeline(shared: Arc<SharedRuntime>, job: UploadWorkerJob) {
+    if is_job_stale(&shared, &job) {
+        return;
+    }
+
+    let max_bytes = DEFAULT_MAX_BLOB_UPLOAD_BYTES;
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let prepared =
+        match prepare_local_file(&job.canonical_path, max_bytes, max_bytes_u64, &job).await {
+            Ok(Some(payload)) if !is_job_stale(&shared, &job) => payload,
+            Ok(_) => return,
+            Err(err) => {
+                if !is_job_stale(&shared, &job) {
+                    mark_upload_failed(&shared, &job, err);
+                }
+                return;
+            }
+        };
+
+    let upload_byte_len = u64::try_from(prepared.bytes.len()).unwrap_or(u64::MAX);
+    let prepared_mime = prepared.mime.clone();
+    let prepared_name = prepared.name.clone();
+    update_upload_if_current(&shared, &job, |entry| {
+        entry.item.stage = BlobUploadStage::Uploading;
+        entry.item.progress = 0.0;
+        entry.item.mime.clone_from(&prepared_mime);
+        if let Some(ref next_name) = prepared_name {
+            entry.item.name.clone_from(next_name);
+        }
+        entry.item.uploaded_bytes = Some(upload_byte_len);
+        entry.item.error = None;
+    });
+
+    let Some(receipt) = stream_upload_payload(&shared, &job, prepared).await else {
+        return;
+    };
+    finalize_staged_upload(&shared, &job, receipt).await;
+}
+
+async fn stream_upload_payload(
+    shared: &Arc<SharedRuntime>,
+    job: &UploadWorkerJob,
+    prepared: crate::runtime::image_compress::PreparedBlobPayload,
+) -> Option<sdk::BlobUploadReceipt> {
+    let throttle = Arc::new(Mutex::new((
+        Instant::now()
+            .checked_sub(PROGRESS_EMIT_MIN_INTERVAL)
+            .unwrap_or_else(Instant::now),
+        -1.0_f32,
+    )));
+    let cb_shared = Arc::clone(shared);
+    let cb_seq = job.seq;
+    let cb_attempt = job.attempt_gen;
+    let cb_session = job.session_gen;
+    let cb_cancel = job.cancel.clone();
+    let cb_session_cancel = job.session_cancel.clone();
+
+    let blobs = job.client.blobs();
+    let upload_fut = blobs.upload_with_progress(
+        BlobData::new(prepared.mime, prepared.name, prepared.bytes),
+        move |sent, total| {
+            if cb_cancel.is_cancelled()
+                || cb_session_cancel.is_cancelled()
+                || !cb_shared.is_current_session(cb_session)
+            {
+                return;
+            }
+            let mapped = compute_stream_progress(sent, total);
+            let should_emit = {
+                let mut state = throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = Instant::now();
+                if sent == total
+                    || state.1 < 0.0
+                    || (mapped - state.1) >= PROGRESS_EMIT_MIN_DELTA
+                    || now.duration_since(state.0) >= PROGRESS_EMIT_MIN_INTERVAL
+                {
+                    *state = (now, mapped);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_emit {
+                let snapshot = {
+                    let mut guard = cb_shared.write_state();
+                    if let Some(entry) = guard.blob_uploads.get_mut(&cb_seq)
+                        && entry.attempt_gen == cb_attempt
+                        && entry.item.stage == BlobUploadStage::Uploading
+                    {
+                        entry.item.progress = mapped.max(entry.item.progress);
+                        Some(guard.blob_upload_snapshot())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snapshot {
+                    cb_shared.emit(HomieEvent::BlobUploadsChanged(snap));
+                }
+            }
+        },
+    );
+
+    let outcome = tokio::select! {
+        () = job.cancel.cancelled() => return None,
+        () = job.session_cancel.cancelled() => return None,
+        res = upload_fut => res,
+    };
+    if is_job_stale(shared, job) {
+        return None;
+    }
+    match outcome {
+        Ok(receipt) => Some(receipt),
+        Err(err) => {
+            mark_upload_failed(shared, job, err.to_string());
+            None
+        }
+    }
+}
+
+async fn finalize_staged_upload(
+    shared: &Arc<SharedRuntime>,
+    job: &UploadWorkerJob,
+    receipt: sdk::BlobUploadReceipt,
+) {
+    update_upload_if_current(shared, job, |entry| {
+        entry.item.progress = PRESIGN_PROGRESS_MARK;
+    });
+
+    let blobs = job.client.blobs();
+    let presign_fut = blobs.presign(
+        &receipt.id,
+        Some(DEFAULT_PRESIGN_TTL_SECS),
+        BlobDisposition::Inline,
+    );
+    let presigned = tokio::select! {
+        () = job.cancel.cancelled() => return,
+        () = job.session_cancel.cancelled() => return,
+        res = presign_fut => match res {
+            Ok(ticket) => Some((
+                resolve_presigned_url(&job.client.active_endpoint(), &ticket.url_path),
+                ticket.expires_at_ms,
+            )),
+            Err(err) => {
+                tracing::debug!(error = %err, blob_id = %receipt.id, "staged upload presign skipped");
+                None
+            }
+        },
+    };
+    if is_job_stale(shared, job) {
+        return;
+    }
+
+    update_upload_if_current(shared, job, |entry| {
+        entry.item.stage = BlobUploadStage::Ready;
+        entry.item.progress = 1.0;
+        entry.item.blob_id = Some(receipt.id.as_str().to_owned());
+        entry.item.mime.clone_from(&receipt.mime);
+        if let Some(ref receipt_name) = receipt.name {
+            entry.item.name.clone_from(receipt_name);
+        }
+        entry.item.uploaded_bytes = Some(receipt.size_bytes);
+        if let Some((ref url, exp)) = presigned {
+            entry.item.presigned_url = Some(url.clone());
+            entry.presigned_expires_at_ms = Some(exp);
+        }
+        entry.item.error = None;
+    });
+}
+
+fn compute_stream_progress(sent: u64, total: u64) -> f32 {
+    if total == 0 {
+        return STREAM_PROGRESS_CEILING;
+    }
+    let permille = u128::from(sent.min(total))
+        .saturating_mul(1_000)
+        .checked_div(u128::from(total))
+        .unwrap_or(1_000);
+    let clamped = u16::try_from(permille).unwrap_or(1_000).min(1_000);
+    (f32::from(clamped) / 1_000.0) * STREAM_PROGRESS_CEILING
+}
+
+async fn prepare_local_file(
+    canonical_path: &Path,
+    max_bytes: usize,
+    max_bytes_u64: u64,
+    job: &UploadWorkerJob,
+) -> std::result::Result<Option<crate::runtime::image_compress::PreparedBlobPayload>, String> {
+    let meta = tokio::fs::metadata(canonical_path)
+        .await
+        .map_err(|err| format!("无法读取文件：{err}"))?;
+    if !meta.is_file() {
+        return Err("仅支持上传常规文件".to_owned());
+    }
+    if meta.len() > max_bytes_u64 {
+        return Err(format!("附件超过 {} MiB 上限", max_bytes / (1024 * 1024)));
+    }
+
+    let read_fut = async {
+        let file = tokio::fs::File::open(canonical_path)
+            .await
+            .map_err(|err| format!("无法打开文件：{err}"))?;
+        let mut raw_bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(max_bytes_u64.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+            .await
+            .map_err(|err| format!("读取文件失败：{err}"))?;
+        if raw_bytes.len() > max_bytes {
+            return Err(format!("附件超过 {} MiB 上限", max_bytes / (1024 * 1024)));
+        }
+        Ok(raw_bytes)
+    };
+    let raw_bytes = tokio::select! {
+        () = job.cancel.cancelled() => return Ok(None),
+        () = job.session_cancel.cancelled() => return Ok(None),
+        res = read_fut => res?,
+    };
+
+    let detected_mime = detect_attachment_mime(canonical_path, &raw_bytes);
+    let file_name = canonical_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+
+    let bytes = Bytes::from(raw_bytes);
+    if !is_compressible_raster_mime(&detected_mime) {
+        return Ok(Some(crate::runtime::image_compress::PreparedBlobPayload {
+            bytes,
+            mime: detected_mime,
+            name: file_name,
+            compressed: false,
+        }));
+    }
+
+    let compress_task = tokio::task::spawn_blocking(move || {
+        optimize_image_for_upload(bytes, &detected_mime, file_name)
+    });
+    tokio::select! {
+        () = job.cancel.cancelled() => Ok(None),
+        () = job.session_cancel.cancelled() => Ok(None),
+        res = compress_task => res
+            .map(Some)
+            .map_err(|err| format!("图片压缩任务异常：{err}")),
+    }
+}
+
+fn is_job_stale(shared: &SharedRuntime, job: &UploadWorkerJob) -> bool {
+    if job.cancel.is_cancelled()
+        || job.session_cancel.is_cancelled()
+        || !shared.is_current_session(job.session_gen)
+    {
+        return true;
+    }
+    let guard = shared.read_state();
+    !is_current_attempt(&guard, job.seq, job.attempt_gen)
+}
+
+fn is_current_attempt(state: &RuntimeState, seq: u64, attempt_gen: u64) -> bool {
+    state
+        .blob_uploads
+        .get(&seq)
+        .is_some_and(|entry| entry.attempt_gen == attempt_gen)
+}
+
+fn update_upload_if_current(
+    shared: &SharedRuntime,
+    job: &UploadWorkerJob,
+    mutate: impl FnOnce(&mut StagedBlobUpload),
+) {
+    let snapshot = {
+        let mut guard = shared.write_state();
+        if let Some(entry) = guard.blob_uploads.get_mut(&job.seq)
+            && entry.attempt_gen == job.attempt_gen
+        {
+            mutate(entry);
+            Some(guard.blob_upload_snapshot())
+        } else {
+            None
+        }
+    };
+    if let Some(snap) = snapshot {
+        shared.emit(HomieEvent::BlobUploadsChanged(snap));
+    }
+}
+
+fn mark_upload_failed(shared: &SharedRuntime, job: &UploadWorkerJob, message: String) {
+    update_upload_if_current(shared, job, |entry| {
+        entry.item.stage = BlobUploadStage::Failed;
+        entry.item.progress = 0.0;
+        entry.item.error = Some(message);
+    });
+}
+
+fn parse_upload_seq(upload_id: &str) -> Option<u64> {
+    upload_id.trim().strip_prefix("upl_")?.parse::<u64>().ok()
 }
 
 /// Sanitizes an attachment filename into a safe single path component across macOS, Linux, and
@@ -350,111 +1055,4 @@ fn extension_for_mime(raw_mime: &str) -> Option<&'static str> {
         "audio/ogg" => Some("ogg"),
         _ => None,
     }
-}
-
-/// Single-source uploaded attachment batch ready for protocol transmission and optimistic UI state.
-#[derive(Debug, Default)]
-pub(crate) struct UploadedAttachments {
-    /// Protocol `Part::Blob` references to transmit to `oms`.
-    pub(crate) proto_parts: Vec<Part>,
-    /// Optimistic UI `ChatPart::Attachment` items (with presigned URLs when available).
-    pub(crate) ui_parts: Vec<ChatPart>,
-    /// Newly minted `(blob_id, full_presigned_url, expires_at_ms)` tuples for local cache warming.
-    pub(crate) presigned: Vec<(String, String, i64)>,
-}
-
-/// Reads user-approved local files at `attachment_paths`, enforces size bounds, detects MIME
-/// types (including OOXML ZIP/media sniffing), uploads via `POST /v1/blobs`, and eagerly mints
-/// short-lived inline presigned URLs.
-pub(crate) async fn upload_attachment_parts(
-    shared: &SharedRuntime,
-    client: &OMachineClient,
-    attachment_paths: &[String],
-) -> Result<UploadedAttachments> {
-    let mut out = UploadedAttachments::default();
-    let max_bytes = DEFAULT_MAX_BLOB_UPLOAD_BYTES;
-    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-
-    for raw_path in attachment_paths {
-        let canonical = tokio::fs::canonicalize(Path::new(raw_path))
-            .await
-            .map_err(|_| {
-                HomieError::InvalidArgument(
-                    "attachment file is unavailable or was not approved by user selection"
-                        .to_owned(),
-                )
-            })?;
-        if !shared.is_attachment_path_approved(&canonical) {
-            return Err(HomieError::InvalidArgument(
-                "attachment path was not approved via native file picker or drag-and-drop"
-                    .to_owned(),
-            ));
-        }
-        let meta = tokio::fs::metadata(&canonical).await?;
-        if !meta.is_file() {
-            return Err(HomieError::InvalidArgument(
-                "attachment path must refer to a regular file".to_owned(),
-            ));
-        }
-        if meta.len() > max_bytes_u64 {
-            return Err(HomieError::InvalidArgument(format!(
-                "attachment exceeds maximum allowed upload size of {} MiB",
-                max_bytes / (1024 * 1024)
-            )));
-        }
-
-        let file = tokio::fs::File::open(&canonical).await?;
-        let mut raw_bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.take(max_bytes_u64.saturating_add(1))
-            .read_to_end(&mut raw_bytes)
-            .await?;
-        if raw_bytes.len() > max_bytes {
-            return Err(HomieError::InvalidArgument(format!(
-                "attachment exceeds maximum allowed upload size of {} MiB",
-                max_bytes / (1024 * 1024)
-            )));
-        }
-
-        let mime = detect_attachment_mime(&canonical, &raw_bytes);
-        let name = canonical
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_owned);
-        let receipt = client
-            .blobs()
-            .upload(BlobData::new(mime, name, Bytes::from(raw_bytes)))
-            .await?;
-        let presigned_url = match client
-            .blobs()
-            .presign(
-                &receipt.id,
-                Some(DEFAULT_PRESIGN_TTL_SECS),
-                BlobDisposition::Inline,
-            )
-            .await
-        {
-            Ok(ticket) => {
-                let full = resolve_presigned_url(&client.active_endpoint(), &ticket.url_path);
-                out.presigned.push((
-                    receipt.id.as_str().to_owned(),
-                    full.clone(),
-                    ticket.expires_at_ms,
-                ));
-                Some(full)
-            }
-            Err(_) => None,
-        };
-        out.proto_parts.push(Part::Blob {
-            id: receipt.id.clone(),
-            mime: receipt.mime.clone(),
-            name: receipt.name.clone(),
-        });
-        out.ui_parts.push(ChatPart::Attachment {
-            blob_id: receipt.id.as_str().to_owned(),
-            mime: receipt.mime,
-            name: receipt.name,
-            presigned_url,
-        });
-    }
-    Ok(out)
 }

@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
-    AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobReadTextInput, ChatDeliveryState,
-    ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput, ExtensionPresignBlobInput,
-    HomieEvent, SendMessageInput, SettingsPatchInput,
+    AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobReadTextInput, BlobStageUploadsInput,
+    BlobUploadStage, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart,
+    ChatSearchInput, ExtensionPresignBlobInput, HomieEvent, SendMessageInput, SettingsPatchInput,
 };
 use proto::event::BlobData;
 use serde_json::json;
@@ -17,7 +17,8 @@ use tokio::sync::Notify;
 
 use crate::TestResult;
 use crate::harness::{
-    HomieTestRig, ScriptedStep, call_turn, text_turn, timeout_op, wait_for_event,
+    HomieTestRig, ScriptedStep, call_turn, stage_and_wait_ready, text_turn, timeout_op,
+    wait_for_event,
 };
 
 /// Minimal valid 1x1 PNG header so `infer` detects `image/png`.
@@ -26,6 +27,28 @@ const TINY_PNG: &[u8] = &[
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
     0xDE,
 ];
+
+fn assert_uploaded_png_attachment(parts: &[ChatPart]) -> TestResult {
+    let attachment = parts.iter().find_map(|p| match p {
+        ChatPart::Attachment {
+            blob_id,
+            mime,
+            name,
+            presigned_url,
+        } => Some((blob_id, mime, name, presigned_url)),
+        ChatPart::Text { .. } => None,
+    });
+    let (blob_id, mime, name, presigned_url) =
+        attachment.ok_or("expected uploaded PNG attachment part")?;
+    assert!(blob_id.starts_with("sha256:"));
+    assert_eq!(mime, "image/png");
+    assert_eq!(name.as_deref(), Some("sketch.png"));
+    let url = presigned_url
+        .as_deref()
+        .ok_or("expected presigned URL to be hydrated")?;
+    assert!(url.contains("?ticket="), "unexpected presigned url: {url}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> TestResult {
@@ -52,15 +75,21 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
     let png_path = dir.path().join("sketch.png");
     fs::write(&png_path, TINY_PNG)?;
     runtime.approve_attachment_paths([png_path.clone()]);
+    let upload_ids =
+        stage_and_wait_ready(&runtime, &mut rx, vec![png_path.display().to_string()]).await?;
 
     let _ = runtime
         .send_message(&SendMessageInput {
             text: "Look at this sketch".to_owned(),
-            attachment_paths: vec![png_path.display().to_string()],
+            upload_ids,
             urgent: false,
             reply_to: None,
         })
         .await?;
+    assert!(
+        runtime.blob_upload_snapshot().is_empty(),
+        "sent upload_ids must be consumed from staging"
+    );
 
     // Wait until the assistant reply arrives AND the Foreground turn finishes streaming.
     wait_for_event(&mut rx, "assistant ChatChanged and turn end", |ev| {
@@ -92,25 +121,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
     assert!(user_msgs[0].event_id.is_some());
     assert_eq!(user_msgs[0].delivery, ChatDeliveryState::Settled);
 
-    // Verify PNG attachment was uploaded with `image/png` and hydrated with a presigned ticket URL.
-    let attachment = user_msgs[0].parts.iter().find_map(|p| match p {
-        ChatPart::Attachment {
-            blob_id,
-            mime,
-            name,
-            presigned_url,
-        } => Some((blob_id, mime, name, presigned_url)),
-        ChatPart::Text { .. } => None,
-    });
-    let (blob_id, mime, name, presigned_url) =
-        attachment.ok_or("expected uploaded PNG attachment part")?;
-    assert!(blob_id.starts_with("sha256:"));
-    assert_eq!(mime, "image/png");
-    assert_eq!(name.as_deref(), Some("sketch.png"));
-    let url = presigned_url
-        .as_deref()
-        .ok_or("expected presigned URL to be hydrated")?;
-    assert!(url.contains("?ticket="), "unexpected presigned url: {url}");
+    assert_uploaded_png_attachment(&user_msgs[0].parts)?;
 
     // Verify incoming assistant message raised a PetBubble stack entry and incremented unread_count.
     let avatar = runtime.avatar_snapshot();
@@ -159,7 +170,7 @@ async fn cancel_turn_aborts_in_flight_foreground_oracle() -> TestResult {
     let _ = runtime
         .send_message(&SendMessageInput {
             text: "start a long turn".to_owned(),
-            attachment_paths: Vec::new(),
+            upload_ids: Vec::new(),
             urgent: false,
             reply_to: None,
         })
@@ -194,7 +205,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
     let _ = runtime
         .send_message(&SendMessageInput {
             text: "turn 1".to_owned(),
-            attachment_paths: Vec::new(),
+            upload_ids: Vec::new(),
             urgent: false,
             reply_to: None,
         })
@@ -243,7 +254,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
     let sent_snap = runtime
         .send_message(&SendMessageInput {
             text: "turn 2".to_owned(),
-            attachment_paths: Vec::new(),
+            upload_ids: Vec::new(),
             urgent: false,
             reply_to: Some(first_user_id),
         })
@@ -303,7 +314,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
     let _ = runtime
         .send_message(&SendMessageInput {
             text: "before panel".to_owned(),
-            attachment_paths: Vec::new(),
+            upload_ids: Vec::new(),
             urgent: false,
             reply_to: None,
         })
@@ -330,6 +341,8 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
     let utf8_file = dir.path().join("中文报告.docx");
     std::fs::write(&utf8_file, b"PK\x03\x04\x14\x00\x00\x00\x00\x00test-docx")?;
     runtime.approve_attachment_paths([utf8_file.clone()]);
+    let upload_ids =
+        stage_and_wait_ready(&runtime, &mut rx, vec![utf8_file.display().to_string()]).await?;
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "call-send-suppressed",
         "send",
@@ -340,7 +353,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
     let _ = runtime
         .send_message(&SendMessageInput {
             text: "panel chat with utf8 docx".to_owned(),
-            attachment_paths: vec![utf8_file.display().to_string()],
+            upload_ids,
             urgent: false,
             reply_to: None,
         })
@@ -392,25 +405,21 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
 }
 
 #[tokio::test]
-async fn send_message_rejects_unapproved_local_attachment_path_without_leaking_path() -> TestResult
+async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_retry() -> TestResult
 {
     let rig = HomieTestRig::start().await?;
-    let (dir, runtime, _rx) = rig.pair_fresh_homie("unapproved-attach-mac").await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("staged-upload-mac").await?;
 
+    // 1. Unapproved local filesystem path must be rejected immediately without echoing the path.
     let secret_file = dir.path().join("id_ed25519_private_key");
     fs::write(&secret_file, b"super-secret-material")?;
-
     let err = runtime
-        .send_message(&SendMessageInput {
-            text: "attempt arbitrary read".to_owned(),
-            attachment_paths: vec![secret_file.display().to_string()],
-            urgent: false,
-            reply_to: None,
+        .stage_blob_uploads(&BlobStageUploadsInput {
+            paths: vec![secret_file.display().to_string()],
         })
         .await
         .err()
         .ok_or("expected unapproved attachment path to be rejected")?;
-
     match err {
         HomieError::InvalidArgument(msg) => {
             assert!(
@@ -420,6 +429,74 @@ async fn send_message_rejects_unapproved_local_attachment_path_without_leaking_p
         }
         other => return Err(format!("expected InvalidArgument, got {other:?}").into()),
     }
+
+    // 2. Sending with an unknown/expired upload_id is rejected by Rust's strict send gate.
+    let missing_err = runtime
+        .send_message(&SendMessageInput {
+            text: String::new(),
+            upload_ids: vec!["upl_9999".to_owned()],
+            urgent: false,
+            reply_to: None,
+        })
+        .await
+        .err()
+        .ok_or("expected missing upload_id to be rejected")?;
+    assert!(matches!(missing_err, HomieError::InvalidArgument(_)));
+
+    // 3. Approved file stages, reaches Ready with presigned URL, and cancels cleanly on remove.
+    let ok_file = dir.path().join("notes.txt");
+    fs::write(&ok_file, b"hello staged upload")?;
+    runtime.approve_attachment_paths([ok_file.clone()]);
+    let ids = stage_and_wait_ready(&runtime, &mut rx, vec![ok_file.display().to_string()]).await?;
+    assert_eq!(ids.len(), 1);
+    let snap = runtime.blob_upload_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].stage, BlobUploadStage::Ready);
+    assert!((snap[0].progress - 1.0).abs() < f32::EPSILON);
+    assert!(
+        snap[0]
+            .blob_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("sha256:"))
+    );
+    assert!(snap[0].presigned_url.is_some());
+
+    runtime.cancel_blob_upload(&ids[0]);
+    assert!(runtime.blob_upload_snapshot().is_empty());
+
+    // 4. Retry in place recovers a failed upload once the file exists again.
+    let retry_file = dir.path().join("retry-demo.txt");
+    fs::write(&retry_file, b"retry payload")?;
+    runtime.approve_attachment_paths([retry_file.clone()]);
+    fs::remove_file(&retry_file)?;
+    let staged_missing = runtime
+        .stage_blob_uploads(&BlobStageUploadsInput {
+            paths: vec![retry_file.display().to_string()],
+        })
+        .await;
+    // Canonicalize rejects deleted file safely before staging.
+    assert!(matches!(
+        staged_missing,
+        Err(HomieError::InvalidArgument(_))
+    ));
+
+    // Re-create file, stage, then verify retry_blob_upload preserves upload_id and reaches Ready.
+    fs::write(&retry_file, b"retry payload restored")?;
+    runtime.approve_attachment_paths([retry_file.clone()]);
+    let retry_ids =
+        stage_and_wait_ready(&runtime, &mut rx, vec![retry_file.display().to_string()]).await?;
+    let retried = runtime.retry_blob_upload(&retry_ids[0])?;
+    assert_eq!(retried.upload_id, retry_ids[0]);
+    wait_for_event(&mut rx, "retried upload ready", |ev| {
+        matches!(
+            ev,
+            HomieEvent::BlobUploadsChanged(items)
+                if items
+                    .iter()
+                    .any(|it| it.upload_id == retry_ids[0] && it.stage == BlobUploadStage::Ready)
+        )
+    })
+    .await?;
 
     runtime.shutdown().await;
     Ok(())

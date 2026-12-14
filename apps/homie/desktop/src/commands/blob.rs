@@ -2,12 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! IPC commands for Domain 11 (`blob`): authenticated UTF-8 text preview, Chrome-style instant
-//! downloads into the configured downloads directory, and cached native OS attachment opening.
+//! IPC commands for Domain 11 (`blob`): eager staged attachment compression & streaming uploads,
+//! authenticated UTF-8 text preview, Chrome-style instant downloads into the configured downloads
+//! directory, and cached native OS attachment opening.
 
 use o_machine_homie_core::contract::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobReadTextInput, BlobReadTextOutput,
+    BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, State};
@@ -15,6 +16,46 @@ use tauri_plugin_opener::OpenerExt as _;
 
 use crate::app::HomieAppState;
 use crate::commands::map_err;
+
+/// Returns all currently tracked staged attachment uploads in insertion order.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_blob_upload_snapshot(state: State<'_, HomieAppState>) -> Vec<BlobUploadItem> {
+    state.runtime().blob_upload_snapshot()
+}
+
+/// Registers approved local files for immediate background compression and concurrent upload.
+#[tauri::command]
+pub(crate) async fn homie_blob_stage_uploads(
+    state: State<'_, HomieAppState>,
+    input: BlobStageUploadsInput,
+) -> Result<Vec<BlobUploadItem>, HomieErrorPayload> {
+    state
+        .runtime()
+        .stage_blob_uploads(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Immediately cancels an in-flight or staged attachment upload and removes it from staging.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_blob_cancel_upload(state: State<'_, HomieAppState>, upload_id: String) {
+    state.runtime().cancel_blob_upload(&upload_id);
+}
+
+/// Retries a failed staged attachment upload in place, preserving its `upload_id`.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_blob_retry_upload(
+    state: State<'_, HomieAppState>,
+    upload_id: String,
+) -> Result<BlobUploadItem, HomieErrorPayload> {
+    state
+        .runtime()
+        .retry_blob_upload(&upload_id)
+        .map_err(|err| map_err(&err))
+}
 
 /// Reads a bounded UTF-8 text slice of a server blob for in-app document/code/CSV preview.
 #[tauri::command]

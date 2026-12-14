@@ -21,6 +21,8 @@ import {
   type BlobOpenNativeOutput,
   type BlobReadTextInput,
   type BlobReadTextOutput,
+  type BlobStageUploadsInput,
+  type BlobUploadItem,
   type BotCapabilityGroupItem,
   type BotHistoryInput,
   type BotPatchInput,
@@ -445,14 +447,14 @@ export const homieBridge = {
     if (!isTauriRuntime()) {
       const merged = Array.from(
         new Set([
-          ...browserPetOverlay.stagedAttachments,
+          ...browserPetOverlay.stagedUploadIds,
           ...attachments.map((p) => p.trim()).filter(Boolean),
         ]),
       );
       browserPetOverlay = {
         ...browserPetOverlay,
         tray: 'composer',
-        stagedAttachments: merged,
+        stagedUploadIds: merged,
       };
       return { ...browserPetOverlay };
     }
@@ -464,18 +466,18 @@ export const homieBridge = {
     return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_PICK_PET_FILES);
   },
 
-  async clearPetAttachments(path?: string): Promise<PetOverlayState> {
+  async clearPetAttachments(uploadId?: string): Promise<PetOverlayState> {
     if (!isTauriRuntime()) {
       browserPetOverlay = {
         ...browserPetOverlay,
-        stagedAttachments: path
-          ? browserPetOverlay.stagedAttachments.filter((item) => item !== path)
+        stagedUploadIds: uploadId
+          ? browserPetOverlay.stagedUploadIds.filter((item) => item !== uploadId)
           : [],
       };
       return { ...browserPetOverlay };
     }
     return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_CLEAR_PET_ATTACHMENTS, {
-      path: path ?? null,
+      uploadId: uploadId ?? null,
     });
   },
 
@@ -592,6 +594,28 @@ export const homieBridge = {
   },
 
   // Domain 11: blob
+  async getBlobUploadSnapshot(): Promise<BlobUploadItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<BlobUploadItem[]>(HOMIE_COMMANDS.BLOB_UPLOAD_SNAPSHOT);
+  },
+
+  async stageBlobUploads(input: BlobStageUploadsInput): Promise<BlobUploadItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<BlobUploadItem[]>(HOMIE_COMMANDS.BLOB_STAGE_UPLOADS, { input });
+  },
+
+  async cancelBlobUpload(uploadId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.BLOB_CANCEL_UPLOAD, { uploadId });
+  },
+
+  async retryBlobUpload(uploadId: string): Promise<BlobUploadItem> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后重试附件上传');
+    }
+    return invoke<BlobUploadItem>(HOMIE_COMMANDS.BLOB_RETRY_UPLOAD, { uploadId });
+  },
+
   async readBlobText(input: BlobReadTextInput): Promise<BlobReadTextOutput> {
     if (!isTauriRuntime()) {
       throw new Error('请在桌面端连接 O-Machine 后预览附件内容');

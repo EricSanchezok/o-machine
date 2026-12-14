@@ -112,6 +112,10 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         oracle::homie_oracle_catalog,
         oracle::homie_oracle_probe,
         // Domain 11: blob
+        blob::homie_blob_upload_snapshot,
+        blob::homie_blob_stage_uploads,
+        blob::homie_blob_cancel_upload,
+        blob::homie_blob_retry_upload,
         blob::homie_blob_read_text,
         blob::homie_blob_download,
         blob::homie_blob_open_native,

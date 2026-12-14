@@ -7,26 +7,26 @@ use std::collections::BTreeSet;
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BlobDownloadInput,
     BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput, BlobReadTextInput,
-    BlobReadTextOutput, BotCapabilityGroupItem, BotDetail, BotPatchInput, BotProcessBlock,
-    BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput,
-    BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus, BotUsageSummary,
-    BotsSnapshot, ChatActivity, ChatDeliveryState, ChatMessageRole, ChatPart, ChatPresenceKind,
-    ChatSnapshot, DirectConnectInput, ExtensionConfigPatchInput, ExtensionsSnapshot,
-    LocalWorkspaceState, MachineSnapshot, MessageOrigin, MessageOriginKind, OAuthLoopbackCallback,
-    OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
-    OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
-    OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
-    PetBubblePlacement, PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState,
-    PetSatelliteKind, PetTrayMode, PetTrayPlacement, RenameMachineInput, SettingsSnapshot,
-    TelemetryOverview,
+    BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage,
+    BotCapabilityGroupItem, BotDetail, BotPatchInput, BotProcessBlock, BotProcessItem,
+    BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput, BotTalkInput,
+    BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot,
+    ChatActivity, ChatDeliveryState, ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot,
+    DirectConnectInput, ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState,
+    MachineSnapshot, MessageOrigin, MessageOriginKind, OAuthLoopbackCallback, OAuthLoopbackStart,
+    OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
+    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
+    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetBubblePlacement,
+    PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
+    PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
 };
 
 use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 77);
-    assert_eq!(ALL_IPC_EVENTS.len(), 13);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 81);
+    assert_eq!(ALL_IPC_EVENTS.len(), 14);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -198,7 +198,7 @@ fn default_snapshots_round_trip_json() -> TestResult {
         bubble_placement: PetBubblePlacement::Left,
         bubble_folded: true,
         bubble_visible: true,
-        staged_attachments: vec!["/tmp/demo.png".to_owned()],
+        staged_upload_ids: vec!["upl_1".to_owned()],
         tray_anchor_x_pt: 242,
         bubble_anchor_x_pt: 278,
         bubble_anchor_y_pt: 76,
@@ -324,7 +324,7 @@ fn bot_mutation_and_query_contracts_round_trip_json() -> TestResult {
         model: None,
         reasoning_effort: None,
         text: "看一下测试失败原因".to_owned(),
-        attachment_paths: vec![],
+        upload_ids: vec![],
         auto_title: true,
     };
     let decoded_spawn: BotSpawnInput = serde_json::from_str(&serde_json::to_string(&spawn)?)?;
@@ -333,7 +333,7 @@ fn bot_mutation_and_query_contracts_round_trip_json() -> TestResult {
     let talk = BotTalkInput {
         bot_id: "bot_1".to_owned(),
         text: "继续".to_owned(),
-        attachment_paths: vec!["/tmp/log.txt".to_owned()],
+        upload_ids: vec!["upl_1".to_owned()],
         urgent: true,
     };
     let decoded_talk: BotTalkInput = serde_json::from_str(&serde_json::to_string(&talk)?)?;
@@ -485,5 +485,32 @@ fn blob_domain_contracts_round_trip_json() -> TestResult {
     let decoded_open_out: BlobOpenNativeOutput =
         serde_json::from_str(&serde_json::to_string(&open_out)?)?;
     assert_eq!(decoded_open_out, open_out);
+
+    let stage_in = BlobStageUploadsInput {
+        paths: vec!["/Users/demo/Desktop/shot.png".to_owned()],
+    };
+    let decoded_stage_in: BlobStageUploadsInput =
+        serde_json::from_str(&serde_json::to_string(&stage_in)?)?;
+    assert_eq!(decoded_stage_in, stage_in);
+
+    let upload_item = BlobUploadItem {
+        upload_id: "upl_1".to_owned(),
+        local_path: "/Users/demo/Desktop/shot.png".to_owned(),
+        name: "shot.jpg".to_owned(),
+        mime: "image/jpeg".to_owned(),
+        is_image: true,
+        stage: BlobUploadStage::Ready,
+        progress: 1.0,
+        original_bytes: 3_736_455,
+        uploaded_bytes: Some(284_120),
+        blob_id: Some(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        ),
+        presigned_url: Some("https://oms.local/v1/blobs/sha256:0123?ticket=abc".to_owned()),
+        error: None,
+    };
+    let decoded_upload: BlobUploadItem =
+        serde_json::from_str(&serde_json::to_string(&upload_item)?)?;
+    assert_eq!(decoded_upload, upload_item);
     Ok(())
 }

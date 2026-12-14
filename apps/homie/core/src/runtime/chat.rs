@@ -24,7 +24,6 @@ use crate::contract::{
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
-use crate::runtime::blob::upload_attachment_parts;
 use crate::runtime::reducer::ForegroundActivity;
 use crate::runtime::session::spawn_blob_hydration;
 
@@ -1239,9 +1238,9 @@ impl HomieRuntime {
         self.shared.read_state().chat.snapshot()
     }
 
-    /// Uploads any attached local files via `BlobsApi::upload`, records an optimistic message,
-    /// and transmits an idempotent `DataClientFrame::Send` frame (with optional `reply_to`) over
-    /// the Data Plane without disturbing concurrently active Foreground trajectories.
+    /// Verifies all staged `upload_ids` are ready in the active session, records an optimistic
+    /// message with pre-warmed presigned URLs, transmits an idempotent `DataClientFrame::Send`
+    /// frame immediately over the Data Plane, and consumes the dispatched staged uploads.
     pub async fn send_message(&self, input: &SendMessageInput) -> Result<ChatSnapshot> {
         let session = self.active_session()?;
         let connection = self.shared.read_state().connection;
@@ -1253,7 +1252,7 @@ impl HomieRuntime {
             return Err(HomieError::NotConnected);
         }
         let trimmed_text = input.text.trim();
-        if trimmed_text.is_empty() && input.attachment_paths.is_empty() {
+        if trimmed_text.is_empty() && input.upload_ids.is_empty() {
             return Err(HomieError::InvalidArgument(
                 "message must contain text or at least one attachment".to_owned(),
             ));
@@ -1265,7 +1264,7 @@ impl HomieRuntime {
         }
         tracing::info!(
             text_len = trimmed_text.len(),
-            attachments = input.attachment_paths.len(),
+            attachments = input.upload_ids.len(),
             urgent = input.urgent,
             reply_to = ?input.reply_to,
             "homie chat send submitted"
@@ -1283,8 +1282,7 @@ impl HomieRuntime {
             });
         }
 
-        let uploaded =
-            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
+        let uploaded = self.resolve_ready_uploads(session.generation, &input.upload_ids)?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 
@@ -1340,6 +1338,7 @@ impl HomieRuntime {
             return Err(HomieError::NotConnected);
         }
 
+        self.consume_ready_uploads(&input.upload_ids);
         Ok(optimistic_snap)
     }
 

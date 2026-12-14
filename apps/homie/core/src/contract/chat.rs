@@ -185,11 +185,11 @@ pub struct ChatSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
-    /// UTF-8 message text (may be empty if `attachment_paths` is non-empty).
+    /// UTF-8 message text (may be empty if `upload_ids` is non-empty).
     pub text: String,
-    /// Optional local file paths to upload to `BlobStore` and attach as `Part::Blob`.
+    /// Optional staged Domain 11 upload IDs (`upl_<seq>`) that must already be in `ready` state.
     #[serde(default)]
-    pub attachment_paths: Vec<String>,
+    pub upload_ids: Vec<String>,
     /// Submit with `Priority::Urgent` preemption instead of default `Priority::High`.
     #[serde(default)]
     pub urgent: bool,

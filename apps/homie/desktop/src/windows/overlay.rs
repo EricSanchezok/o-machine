@@ -7,8 +7,9 @@
 use std::time::Duration;
 
 use o_machine_homie_core::contract::{
-    EVENT_WINDOW_PET_OVERLAY, PetBubblePlacement, PetDockSide, PetOverlayState, PetSatelliteKind,
-    PetSatellitePlacement, PetTrayMode, PetTrayPlacement, pet_tight_size_pt,
+    BlobStageUploadsInput, BlobUploadItem, EVENT_WINDOW_PET_OVERLAY, PetBubblePlacement,
+    PetDockSide, PetOverlayState, PetSatelliteKind, PetSatellitePlacement, PetTrayMode,
+    PetTrayPlacement, pet_tight_size_pt,
 };
 use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
@@ -206,30 +207,62 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     state
 }
 
-/// Opens `pet-tray` directly in `composer` mode, appending any Rust-approved file paths to
-/// `staged_attachments` (used by Finder file-drop onto `pet`, bubble reply, and file picker).
-pub(crate) fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> PetOverlayState {
+/// Opens `pet-tray` directly in `composer` mode, immediately staging any approved local file
+/// paths into Domain 11 (`blob`) so compression and streaming upload start right away.
+pub(crate) async fn open_pet_composer(
+    app: &AppHandle,
+    attachments: Vec<String>,
+) -> PetOverlayState {
     if !attachments.is_empty() {
         let app_state = app.state::<HomieAppState>();
         let runtime = app_state.runtime();
-        app_state.with_pet_overlay(|ctrl| {
-            for raw in attachments {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty()
-                    && runtime.is_attachment_path_approved(std::path::Path::new(trimmed))
-                    && !ctrl.state.staged_attachments.iter().any(|p| p == trimmed)
-                {
-                    ctrl.state.staged_attachments.push(trimmed.to_owned());
-                }
+        let existing_paths: std::collections::HashSet<String> = {
+            let staged_ids =
+                app_state.with_pet_overlay(|ctrl| ctrl.state.staged_upload_ids.clone());
+            let live = runtime.blob_upload_snapshot();
+            live.into_iter()
+                .filter(|item| staged_ids.iter().any(|id| id == &item.upload_id))
+                .map(|item| item.local_path)
+                .collect()
+        };
+
+        let mut to_stage = Vec::new();
+        for raw in attachments {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && runtime.is_attachment_path_approved(std::path::Path::new(trimmed))
+                && !existing_paths.contains(trimmed)
+                && !to_stage.iter().any(|p: &String| p == trimmed)
+            {
+                to_stage.push(trimmed.to_owned());
             }
-        });
+        }
+
+        if !to_stage.is_empty()
+            && let Ok(staged) = runtime
+                .stage_blob_uploads(&BlobStageUploadsInput { paths: to_stage })
+                .await
+        {
+            app_state.with_pet_overlay(|ctrl| {
+                for item in staged {
+                    if !ctrl
+                        .state
+                        .staged_upload_ids
+                        .iter()
+                        .any(|id| id == &item.upload_id)
+                    {
+                        ctrl.state.staged_upload_ids.push(item.upload_id);
+                    }
+                }
+            });
+        }
     }
     set_pet_tray(app, PetTrayMode::Composer)
 }
 
 /// Opens a native OS file picker for `PetMiniComposer` while temporarily suspending `pet-tray`
-/// blur auto-close, approves selected paths in Rust, stages them, and returns focus cleanly to
-/// `pet-tray`.
+/// blur auto-close, approves selected paths in Rust, immediately stages them for background
+/// compression/upload, and returns focus cleanly to `pet-tray`.
 pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
     app_state.set_tray_blur_suspended(true);
@@ -250,7 +283,7 @@ pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
-    let state = open_pet_composer(app, display_paths);
+    let state = open_pet_composer(app, display_paths).await;
     app_state.set_tray_blur_suspended(false);
     focus_webview_window(app, WINDOW_PET_TRAY);
     state
@@ -280,20 +313,54 @@ pub(crate) fn toggle_pet_composer(app: &AppHandle) {
     if revealed_pet {
         restore_pet_bubble_after_move(app);
     }
-    let _ = open_pet_composer(app, Vec::new());
+    let _ = set_pet_tray(app, PetTrayMode::Composer);
 }
 
-/// Removes one staged attachment path (`Some`) or clears all staged attachments (`None`).
-pub(crate) fn clear_pet_attachments(app: &AppHandle, path: Option<String>) -> PetOverlayState {
-    let state = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        match path {
-            Some(target) => ctrl.state.staged_attachments.retain(|item| item != &target),
-            None => ctrl.state.staged_attachments.clear(),
-        }
-        ctrl.state.clone()
+/// Removes and cancels one staged Pet upload (`Some(upload_id)`) or clears all (`None`).
+pub(crate) fn clear_pet_attachments(app: &AppHandle, upload_id: Option<String>) -> PetOverlayState {
+    let app_state = app.state::<HomieAppState>();
+    let (removed_ids, state) = app_state.with_pet_overlay(|ctrl| {
+        let removed = match upload_id {
+            Some(target) => {
+                let mut out = Vec::new();
+                ctrl.state.staged_upload_ids.retain(|item| {
+                    if item == &target {
+                        out.push(item.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                out
+            }
+            None => std::mem::take(&mut ctrl.state.staged_upload_ids),
+        };
+        (removed, ctrl.state.clone())
     });
+    for id in removed_ids {
+        app_state.runtime().cancel_blob_upload(&id);
+    }
     emit_pet_overlay(app, &state);
     state
+}
+
+/// Prunes any `staged_upload_ids` that were consumed on send or cleared during a host switch.
+pub(crate) fn reconcile_pet_staged_uploads(app: &AppHandle, live_uploads: &[BlobUploadItem]) {
+    let maybe_next = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
+        if ctrl.state.staged_upload_ids.is_empty() {
+            return None;
+        }
+        let before = ctrl.state.staged_upload_ids.len();
+        ctrl.state.staged_upload_ids.retain(|id| {
+            live_uploads
+                .iter()
+                .any(|item| item.upload_id.as_str() == id.as_str())
+        });
+        (ctrl.state.staged_upload_ids.len() != before).then(|| ctrl.state.clone())
+    });
+    if let Some(state) = maybe_next {
+        emit_pet_overlay(app, &state);
+    }
 }
 
 /// Folds (`true`) or unfolds (`false`) active replies between `pet-bubble` and Homie's unread badge.

@@ -1,0 +1,148 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::io::Cursor;
+
+use bytes::Bytes;
+use image::codecs::png::PngEncoder;
+use image::{ImageEncoder as _, ImageReader, Rgba, RgbaImage};
+use o_machine_homie_core::runtime::{
+    MAX_CLIENT_IMAGE_EDGE_PX, TARGET_CLIENT_IMAGE_BYTES, is_compressible_raster_mime,
+    optimize_image_for_upload, sync_filename_extension,
+};
+
+use crate::TestResult;
+
+fn encode_synthetic_rgba_png(width: u32, height: u32, transparent_corner: bool) -> Vec<u8> {
+    let mut img = RgbaImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let r = u8::try_from((x.wrapping_mul(37) ^ y.wrapping_mul(17)) % 256).unwrap_or(0);
+        let g =
+            u8::try_from((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(29))) % 256).unwrap_or(0);
+        let b = u8::try_from((x.wrapping_add(y.wrapping_mul(53))) % 256).unwrap_or(0);
+        let a = if transparent_corner && x < 24 && y < 24 {
+            0
+        } else {
+            255
+        };
+        *px = Rgba([r, g, b, a]);
+    }
+    let mut buf = Vec::new();
+    let encoder = PngEncoder::new(&mut buf);
+    let _ = encoder.write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8);
+    buf
+}
+
+#[test]
+fn large_opaque_retina_png_downscales_to_jpeg_and_syncs_extension() -> TestResult {
+    // Noisy 2400x1600 opaque PNG exceeds 2048px long-edge and 1 MiB target.
+    let raw = encode_synthetic_rgba_png(2_400, 1_600, false);
+    assert!(raw.len() > TARGET_CLIENT_IMAGE_BYTES);
+
+    let prepared = optimize_image_for_upload(
+        Bytes::from(raw.clone()),
+        "image/png",
+        Some("Capso Screenshot.png".to_owned()),
+    );
+    assert!(prepared.compressed);
+    assert_eq!(prepared.mime, "image/jpeg");
+    assert_eq!(prepared.name.as_deref(), Some("Capso Screenshot.jpg"));
+    assert!(prepared.bytes.len() < raw.len() / 2);
+    assert!(prepared.bytes.len() <= TARGET_CLIENT_IMAGE_BYTES);
+
+    let decoded = ImageReader::new(Cursor::new(prepared.bytes.as_ref()))
+        .with_guessed_format()?
+        .decode()?;
+    assert!(decoded.width().max(decoded.height()) <= MAX_CLIENT_IMAGE_EDGE_PX);
+    Ok(())
+}
+
+#[test]
+fn small_upright_png_passes_through_losslessly_without_reencoding() {
+    let raw = encode_synthetic_rgba_png(120, 80, false);
+    let prepared = optimize_image_for_upload(
+        Bytes::from(raw.clone()),
+        "image/png",
+        Some("tiny.png".to_owned()),
+    );
+    assert!(!prepared.compressed);
+    assert_eq!(prepared.mime, "image/png");
+    assert_eq!(prepared.name.as_deref(), Some("tiny.png"));
+    assert_eq!(prepared.bytes.as_ref(), raw.as_slice());
+}
+
+#[test]
+fn transparent_png_preserves_alpha_under_budget_and_falls_back_when_oversized() -> TestResult {
+    // Modest transparent image exceeding 2048px compresses cleanly as resized PNG under 1 MiB.
+    let mut clean_alpha = RgbaImage::from_pixel(2_200, 400, Rgba([40, 120, 200, 255]));
+    for y in 0..40 {
+        for x in 0..40 {
+            clean_alpha.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        }
+    }
+    let mut small_alpha_png = Vec::new();
+    PngEncoder::new(&mut small_alpha_png).write_image(
+        clean_alpha.as_raw(),
+        2_200,
+        400,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    let kept_png = optimize_image_for_upload(
+        Bytes::from(small_alpha_png),
+        "image/png",
+        Some("badge.png".to_owned()),
+    );
+    assert!(kept_png.compressed);
+    assert_eq!(kept_png.mime, "image/png");
+    assert_eq!(kept_png.name.as_deref(), Some("badge.png"));
+    assert!(kept_png.bytes.len() <= TARGET_CLIENT_IMAGE_BYTES);
+
+    // Noisy 2400x1600 window capture with transparent corners exceeds 1 MiB even as resized PNG,
+    // so it composites onto white and compresses to JPEG.
+    let huge_alpha = encode_synthetic_rgba_png(2_400, 1_600, true);
+    let fallback_jpg = optimize_image_for_upload(
+        Bytes::from(huge_alpha.clone()),
+        "image/png",
+        Some("window.png".to_owned()),
+    );
+    assert!(fallback_jpg.compressed);
+    assert_eq!(fallback_jpg.mime, "image/jpeg");
+    assert_eq!(fallback_jpg.name.as_deref(), Some("window.jpg"));
+    assert!(fallback_jpg.bytes.len() < huge_alpha.len() / 2);
+    Ok(())
+}
+
+#[test]
+fn non_compressible_mimes_and_extension_sync_behave_deterministically() {
+    assert!(is_compressible_raster_mime("image/png"));
+    assert!(is_compressible_raster_mime("image/jpeg"));
+    assert!(is_compressible_raster_mime("image/webp"));
+    assert!(is_compressible_raster_mime("image/bmp"));
+    assert!(!is_compressible_raster_mime("image/gif"));
+    assert!(!is_compressible_raster_mime("image/svg+xml"));
+    assert!(!is_compressible_raster_mime("application/pdf"));
+
+    let raw_gif = Bytes::from_static(b"GIF89a-demo-payload");
+    let gif_out = optimize_image_for_upload(raw_gif.clone(), "image/gif", Some("cat.gif".into()));
+    assert!(!gif_out.compressed);
+    assert_eq!(gif_out.bytes, raw_gif);
+    assert_eq!(gif_out.name.as_deref(), Some("cat.gif"));
+
+    assert_eq!(
+        sync_filename_extension("photo.PNG", "image/jpeg"),
+        "photo.jpg"
+    );
+    assert_eq!(
+        sync_filename_extension("photo.jpeg", "image/jpeg"),
+        "photo.jpeg"
+    );
+    assert_eq!(
+        sync_filename_extension("no_ext", "image/jpeg"),
+        "no_ext.jpg"
+    );
+    assert_eq!(
+        sync_filename_extension("my.v2.shot.png", "image/jpeg"),
+        "my.v2.shot.jpg"
+    );
+}

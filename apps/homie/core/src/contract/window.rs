@@ -146,8 +146,8 @@ pub struct PetOverlayState {
     pub bubble_folded: bool,
     /// `true` while `pet-bubble` is actively visible (clears immediately on drag start to prevent stale frames).
     pub bubble_visible: bool,
-    /// File paths staged via Finder drag-and-drop onto `pet`, consumed by `PetMiniComposer`.
-    pub staged_attachments: Vec<String>,
+    /// Staged Domain 11 upload IDs (`upl_<seq>`) queued for `PetMiniComposer` via Pet drop or picker.
+    pub staged_upload_ids: Vec<String>,
     /// Horizontal center of Homie's body inside `pet-tray` (`0..=PET_TRAY_WIDTH_PT`).
     pub tray_anchor_x_pt: u16,
     /// Horizontal center of Homie's body inside `pet-bubble` (`0..=PET_BUBBLE_WIDTH_PT`).
@@ -168,7 +168,7 @@ impl Default for PetOverlayState {
             bubble_placement: PetBubblePlacement::Above,
             bubble_folded: false,
             bubble_visible: false,
-            staged_attachments: Vec::new(),
+            staged_upload_ids: Vec::new(),
             tray_anchor_x_pt: PET_TRAY_WIDTH_PT / 2,
             bubble_anchor_x_pt: PET_BUBBLE_WIDTH_PT / 2,
             bubble_anchor_y_pt: PET_BUBBLE_HEIGHT_PT / 2,

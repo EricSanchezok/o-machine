@@ -1204,3 +1204,56 @@ async fn text_blobs_append_utf8_charset_without_mutating_binary_or_explicit_char
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn blob_upload_with_progress_streams_chunks_monotonically_and_matches_digest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+
+    let payload_len = 200 * 1024 + 37;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| u8::try_from((i * 31) % 251).unwrap_or(0))
+        .collect();
+    let ticks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let ticks_cb = std::sync::Arc::clone(&ticks);
+
+    let receipt = admin
+        .blobs()
+        .upload_with_progress(
+            BlobData::new(
+                "application/octet-stream",
+                Some("streamed.bin".to_owned()),
+                Bytes::from(payload.clone()),
+            ),
+            move |sent, total| {
+                ticks_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((sent, total));
+            },
+        )
+        .await?;
+
+    let expected_len = u64::try_from(payload_len)?;
+    assert_eq!(receipt.size_bytes, expected_len);
+    assert_eq!(receipt.name.as_deref(), Some("streamed.bin"));
+
+    let recorded = ticks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        recorded.len() >= 5,
+        "expected initial tick + >=4 chunks for 200KiB payload, got {recorded:?}"
+    );
+    assert_eq!(recorded.first().copied(), Some((0, expected_len)));
+    assert_eq!(recorded.last().copied(), Some((expected_len, expected_len)));
+    for pair in recorded.windows(2) {
+        assert!(pair[0].0 <= pair[1].0 && pair[0].1 == expected_len && pair[1].1 == expected_len);
+    }
+
+    let downloaded = admin.blobs().download(&receipt.id).await?;
+    assert_eq!(downloaded.bytes.as_ref(), payload.as_slice());
+    Ok(())
+}

@@ -77,6 +77,10 @@ export const HOMIE_COMMANDS = {
   ORACLE_RESET_ROUTE: 'homie_oracle_reset_route',
   ORACLE_CATALOG: 'homie_oracle_catalog',
   ORACLE_PROBE: 'homie_oracle_probe',
+  BLOB_UPLOAD_SNAPSHOT: 'homie_blob_upload_snapshot',
+  BLOB_STAGE_UPLOADS: 'homie_blob_stage_uploads',
+  BLOB_CANCEL_UPLOAD: 'homie_blob_cancel_upload',
+  BLOB_RETRY_UPLOAD: 'homie_blob_retry_upload',
   BLOB_READ_TEXT: 'homie_blob_read_text',
   BLOB_DOWNLOAD: 'homie_blob_download',
   BLOB_OPEN_NATIVE: 'homie_blob_open_native',
@@ -98,6 +102,7 @@ export const HOMIE_EVENTS = {
   WINDOW_PET_OVERLAY: 'homie://window/pet_overlay',
   WINDOW_PANEL_STATE: 'homie://window/panel_state',
   ORACLE_CHANGED: 'homie://oracle/changed',
+  BLOB_UPLOADS_CHANGED: 'homie://blob/uploads_changed',
 } as const;
 
 export type HomieEventName = (typeof HOMIE_EVENTS)[keyof typeof HOMIE_EVENTS];

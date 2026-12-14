@@ -130,7 +130,7 @@ export const DEFAULT_PET_OVERLAY: PetOverlayState = {
   bubblePlacement: 'above',
   bubbleFolded: false,
   bubbleVisible: false,
-  stagedAttachments: [],
+  stagedUploadIds: [],
   trayAnchorXPt: 156,
   bubbleAnchorXPt: 174,
   bubbleAnchorYPt: 154,

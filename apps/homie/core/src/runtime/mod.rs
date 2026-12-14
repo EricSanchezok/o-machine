@@ -11,6 +11,7 @@ mod blob;
 pub mod bot;
 pub mod chat;
 pub mod extension;
+pub mod image_compress;
 mod machine;
 mod oracle;
 pub mod reducer;
@@ -19,18 +20,18 @@ mod settings;
 mod telemetry;
 pub mod workspace;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 use crate::contract::{
-    AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, ConnectionState, HomieEvent,
-    HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES, MachineSnapshot,
-    MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
+    AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, BlobUploadItem, ConnectionState,
+    HomieEvent, HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES,
+    MachineSnapshot, MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
 };
 use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
@@ -46,12 +47,18 @@ pub use chat::{
     ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
     generate_idempotency_key, resolve_presigned_url,
 };
+pub use image_compress::{
+    MAX_CLIENT_IMAGE_EDGE_PX, PASSTHROUGH_IMAGE_BYTES, PreparedBlobPayload,
+    TARGET_CLIENT_IMAGE_BYTES, is_compressible_raster_mime, optimize_image_for_upload,
+    sync_filename_extension,
+};
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
     WORKSPACE_SIDECAR_BINARY, build_workspace_permissions, derive_workspace_extension_id,
     resolve_workspace_binary,
 };
 
+use blob::{MAX_CONCURRENT_BLOB_UPLOADS, StagedBlobUpload};
 use bot::{ActiveBotStream, BotState};
 use extension::ExtensionState;
 use session::{ActiveSession, prepare_session, start_session_tasks};
@@ -82,6 +89,7 @@ pub(crate) struct RuntimeState {
     pub(crate) unread_count: u32,
     pub(crate) bubbles: Vec<PetBubble>,
     pub(crate) bubble_suppressed: bool,
+    pub(crate) blob_uploads: BTreeMap<u64, StagedBlobUpload>,
 }
 
 impl RuntimeState {
@@ -141,6 +149,13 @@ impl RuntimeState {
         }
     }
 
+    pub(crate) fn blob_upload_snapshot(&self) -> Vec<BlobUploadItem> {
+        self.blob_uploads
+            .values()
+            .map(|entry| entry.item.clone())
+            .collect()
+    }
+
     pub(crate) fn clear_session_projections(&mut self) {
         self.chat.reset();
         self.bots.reset();
@@ -165,9 +180,11 @@ pub(crate) struct SharedRuntime {
     pub(crate) current_exe_dir: Option<PathBuf>,
     pub(crate) next_bubble_seq: AtomicU64,
     pub(crate) next_cue_seq: AtomicU64,
+    pub(crate) next_upload_seq: AtomicU64,
     pub(crate) session_gen: AtomicU64,
     pub(crate) bot_open_gen: AtomicU64,
     pub(crate) approved_attachments: RwLock<HashSet<PathBuf>>,
+    pub(crate) blob_upload_sem: Arc<Semaphore>,
 }
 
 impl SharedRuntime {
@@ -195,6 +212,26 @@ impl SharedRuntime {
     pub(crate) fn record_cue(&self, guard: &mut RuntimeState, kind: AvatarCueKind) {
         let id = self.next_cue_seq.fetch_add(1, Ordering::Relaxed) + 1;
         guard.cue = Some(AvatarCue { id, kind });
+    }
+
+    pub(crate) fn next_upload_seq(&self) -> u64 {
+        self.next_upload_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn cancel_and_clear_blob_uploads(&self) {
+        let removed: Vec<StagedBlobUpload> = {
+            let mut guard = self.write_state();
+            if guard.blob_uploads.is_empty() {
+                return;
+            }
+            std::mem::take(&mut guard.blob_uploads)
+                .into_values()
+                .collect()
+        };
+        for entry in removed {
+            entry.cancel.cancel();
+        }
+        self.emit(HomieEvent::BlobUploadsChanged(Vec::new()));
     }
 
     pub(crate) fn is_current_session(&self, generation: u64) -> bool {
@@ -340,6 +377,7 @@ impl HomieRuntime {
                 unread_count: 0,
                 bubbles: Vec::new(),
                 bubble_suppressed: false,
+                blob_uploads: BTreeMap::new(),
             }),
             session: RwLock::new(None),
             active_bot_stream: std::sync::Mutex::new(None),
@@ -349,9 +387,11 @@ impl HomieRuntime {
             current_exe_dir,
             next_bubble_seq: AtomicU64::new(0),
             next_cue_seq: AtomicU64::new(0),
+            next_upload_seq: AtomicU64::new(0),
             session_gen: AtomicU64::new(0),
             bot_open_gen: AtomicU64::new(0),
             approved_attachments: RwLock::new(HashSet::new()),
+            blob_upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_UPLOADS)),
         });
 
         Self { shared }
@@ -400,6 +440,7 @@ impl HomieRuntime {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self.shared.next_bot_open_gen();
         self.shared.clear_approved_attachments();
+        self.shared.cancel_and_clear_blob_uploads();
         self.shared.stop_active_bot_stream();
         let old = self
             .shared
@@ -485,6 +526,7 @@ impl HomieRuntime {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self.shared.next_bot_open_gen();
         self.shared.clear_approved_attachments();
+        self.shared.cancel_and_clear_blob_uploads();
         self.shared.stop_active_bot_stream();
         let old = self
             .shared

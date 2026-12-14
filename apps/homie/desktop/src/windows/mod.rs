@@ -31,8 +31,9 @@ use crate::{drag, menu};
 
 pub(crate) use overlay::{
     clear_pet_attachments, hide_pet_satellite, hide_pet_satellites_immediately, open_pet_composer,
-    pet_overlay_state, pick_pet_files, restore_pet_bubble_after_move, set_pet_bubble_folded,
-    set_pet_tray, sync_pet_bubble_from_runtime, sync_pet_size, toggle_pet_composer,
+    pet_overlay_state, pick_pet_files, reconcile_pet_staged_uploads, restore_pet_bubble_after_move,
+    set_pet_bubble_folded, set_pet_tray, sync_pet_bubble_from_runtime, sync_pet_size,
+    toggle_pet_composer,
 };
 
 /// Canonical Tauri window label for Box 1 (immutable tight desktop companion body).

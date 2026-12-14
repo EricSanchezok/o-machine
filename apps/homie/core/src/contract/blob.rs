@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain 11 (`blob`): authenticated attachment text preview, Chrome-style direct download into
-//! the configured downloads directory, and cached native OS opening.
+//! Domain 11 (`blob`): eager staged attachment compression & streaming upload lifecycle,
+//! authenticated attachment text preview, Chrome-style direct download into the configured
+//! downloads directory, and cached native OS opening.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -12,6 +13,60 @@ use ts_rs::TS;
 pub const DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Hard upper bound for in-app text preview downloads (`4 MiB`).
 pub const MAX_BLOB_TEXT_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Lifecycle stage of one staged composer attachment upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobUploadStage {
+    /// Reading approved local file and compressing raster images locally.
+    Preparing,
+    /// Streaming payload bytes to `POST /v1/blobs` (with real chunked `progress` in `0.0..=1.0`).
+    Uploading,
+    /// Uploaded and presigned on the active server; ready for instant message dispatch.
+    Ready,
+    /// Validation, compression, or network upload failed; user may retry or remove.
+    Failed,
+}
+
+/// Authoritative reactive state for one staged local attachment across Panel and Pet composers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobUploadItem {
+    /// Stable monotonic client staging identifier (`upl_<seq>`).
+    pub upload_id: String,
+    /// Original approved local filesystem path (for per-composer deduplication and retry).
+    pub local_path: String,
+    /// Human-readable display filename (extension synced when transcoded, e.g. `.png` -> `.jpg`).
+    pub name: String,
+    /// Detected or transcoded MIME type (`image/jpeg`, `application/pdf`, etc.).
+    pub mime: String,
+    /// `true` when this attachment is a raster image eligible for client-side compression.
+    pub is_image: bool,
+    /// Current pipeline stage (`preparing` | `uploading` | `ready` | `failed`).
+    pub stage: BlobUploadStage,
+    /// Normalized progress (`0.0` while preparing, `0.0..=0.95` while uploading, `1.0` when ready).
+    pub progress: f32,
+    /// Original file size on disk in bytes.
+    #[ts(type = "number")]
+    pub original_bytes: u64,
+    /// Final uploaded payload size in bytes after optional compression (`None` before upload starts).
+    #[ts(type = "number | null")]
+    pub uploaded_bytes: Option<u64>,
+    /// Content-addressed server blob ID once uploaded (`None` until `ready`).
+    pub blob_id: Option<String>,
+    /// Short-lived inline presigned URL once uploaded (powers instant chip thumbnail & optimistic bubble).
+    pub presigned_url: Option<String>,
+    /// Concise user-facing failure reason when `stage == Failed`.
+    pub error: Option<String>,
+}
+
+/// Request payload for `homie_blob_stage_uploads`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobStageUploadsInput {
+    /// Approved local file paths picked via native dialog or dropped onto a Homie window.
+    pub paths: Vec<String>,
+}
 
 /// Request payload for `homie_blob_read_text`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -196,8 +196,16 @@ pub const CMD_ORACLE_CATALOG: &str = "homie_oracle_catalog";
 pub const CMD_ORACLE_PROBE: &str = "homie_oracle_probe";
 
 // ---------------------------------------------------------------------------
-// Domain 11: blob (authenticated preview, direct Downloads save & native OS open)
+// Domain 11: blob (staged upload compression/progress, preview, download & native open)
 // ---------------------------------------------------------------------------
+/// Fetch all currently tracked staged attachment uploads (`Vec<BlobUploadItem>`).
+pub const CMD_BLOB_UPLOAD_SNAPSHOT: &str = "homie_blob_upload_snapshot";
+/// Register approved local files for immediate background compression and streaming upload.
+pub const CMD_BLOB_STAGE_UPLOADS: &str = "homie_blob_stage_uploads";
+/// Cancel an in-flight or staged attachment upload and remove it from the staging table.
+pub const CMD_BLOB_CANCEL_UPLOAD: &str = "homie_blob_cancel_upload";
+/// Retry a failed staged attachment upload in place, preserving its `upload_id`.
+pub const CMD_BLOB_RETRY_UPLOAD: &str = "homie_blob_retry_upload";
 /// Fetch a bounded UTF-8 text preview slice for a content-addressed blob (`GET /v1/blobs/{id}`).
 pub const CMD_BLOB_READ_TEXT: &str = "homie_blob_read_text";
 /// Download a content-addressed blob directly into the configured downloads directory (`~/Downloads`).
@@ -236,6 +244,8 @@ pub const EVENT_WINDOW_PET_OVERLAY: &str = "homie://window/pet_overlay";
 pub const EVENT_WINDOW_PANEL_STATE: &str = "homie://window/panel_state";
 /// Pushed whenever remote default models, providers, or failover routes change (`Signal::RuntimeChanged`).
 pub const EVENT_ORACLE_CHANGED: &str = "homie://oracle/changed";
+/// Pushed whenever staged composer attachment upload progress, readiness, or cancellation changes.
+pub const EVENT_BLOB_UPLOADS_CHANGED: &str = "homie://blob/uploads_changed";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
@@ -331,6 +341,10 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("ORACLE_RESET_ROUTE", CMD_ORACLE_RESET_ROUTE),
     ("ORACLE_CATALOG", CMD_ORACLE_CATALOG),
     ("ORACLE_PROBE", CMD_ORACLE_PROBE),
+    ("BLOB_UPLOAD_SNAPSHOT", CMD_BLOB_UPLOAD_SNAPSHOT),
+    ("BLOB_STAGE_UPLOADS", CMD_BLOB_STAGE_UPLOADS),
+    ("BLOB_CANCEL_UPLOAD", CMD_BLOB_CANCEL_UPLOAD),
+    ("BLOB_RETRY_UPLOAD", CMD_BLOB_RETRY_UPLOAD),
     ("BLOB_READ_TEXT", CMD_BLOB_READ_TEXT),
     ("BLOB_DOWNLOAD", CMD_BLOB_DOWNLOAD),
     ("BLOB_OPEN_NATIVE", CMD_BLOB_OPEN_NATIVE),
@@ -351,4 +365,5 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("WINDOW_PET_OVERLAY", EVENT_WINDOW_PET_OVERLAY),
     ("WINDOW_PANEL_STATE", EVENT_WINDOW_PANEL_STATE),
     ("ORACLE_CHANGED", EVENT_ORACLE_CHANGED),
+    ("BLOB_UPLOADS_CHANGED", EVENT_BLOB_UPLOADS_CHANGED),
 ];

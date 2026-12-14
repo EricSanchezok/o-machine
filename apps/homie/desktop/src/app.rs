@@ -415,6 +415,9 @@ impl HomieAppState {
                             HomieEvent::AvatarChanged(_) | HomieEvent::ChatChanged(_)
                         );
                         emit_homie_event(&emit_app, &event);
+                        if let HomieEvent::BlobUploadsChanged(ref uploads) = event {
+                            crate::windows::reconcile_pet_staged_uploads(&emit_app, uploads);
+                        }
                         if sync_bubble {
                             crate::windows::sync_pet_bubble_from_runtime(&emit_app);
                         }
@@ -459,6 +462,7 @@ fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
         HomieEvent::AvatarChanged(payload) => app.emit(channel, payload),
         HomieEvent::SettingsChanged(payload) => app.emit(channel, payload),
         HomieEvent::OracleChanged(payload) => app.emit(channel, payload),
+        HomieEvent::BlobUploadsChanged(payload) => app.emit(channel, payload),
     };
     if let Err(err) = res {
         tracing::warn!(channel, error = %err, "failed to emit runtime event to webviews");

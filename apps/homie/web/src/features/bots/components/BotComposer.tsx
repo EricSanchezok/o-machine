@@ -2,6 +2,7 @@ import { motion } from 'motion/react';
 import {
   type FormEvent,
   type KeyboardEvent,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,7 +23,11 @@ import {
   StopIcon,
   UrgentIcon,
 } from '@/design/icons';
-import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
+import {
+  ComposerAttachmentStrip,
+  evaluateStagedAttachments,
+  resolveStagedUploads,
+} from '@/design/MessageAttachments';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, Popover } from '@/design/primitives';
 import {
@@ -52,7 +57,7 @@ function compactModelLabel(model: string | null, fallbackLabel: string): string 
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
-const EMPTY_ATTACHMENTS: string[] = [];
+const EMPTY_UPLOAD_IDS: string[] = [];
 
 /**
  * IME-safe multimodal composer for specialist Bots (instant draft spawn & live thread talk)
@@ -62,6 +67,10 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
   const connection = useHomieStore((s) => s.machine.connection);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const oracle = useHomieStore((s) => s.oracle);
+  const blobUploads = useHomieStore((s) => s.blobUploads);
+  const stageBlobUploads = useHomieStore((s) => s.stageBlobUploads);
+  const cancelBlobUpload = useHomieStore((s) => s.cancelBlobUpload);
+  const retryBlobUpload = useHomieStore((s) => s.retryBlobUpload);
   const spawnBot = useHomieStore((s) => s.spawnBot);
   const talkBot = useHomieStore((s) => s.talkBot);
   const patchBot = useHomieStore((s) => s.patchBot);
@@ -78,16 +87,20 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
   const draftReasoningEffort = useBotWorkspaceStore((s) => s.draftReasoningEffort);
   const draftFocusSeq = useBotWorkspaceStore((s) => s.draftFocusSeq);
   const draft = useBotWorkspaceStore((s) => s.draftTexts[draftKey] ?? '');
-  const attachments = useBotWorkspaceStore(
-    (s) => s.draftAttachments[draftKey] ?? EMPTY_ATTACHMENTS,
-  );
+  const uploadIds = useBotWorkspaceStore((s) => s.draftUploadIds[draftKey] ?? EMPTY_UPLOAD_IDS);
   const setDraftProject = useBotWorkspaceStore((s) => s.setDraftProject);
   const setDraftModel = useBotWorkspaceStore((s) => s.setDraftModel);
   const setDraftReasoningEffort = useBotWorkspaceStore((s) => s.setDraftReasoningEffort);
   const setDraftText = useBotWorkspaceStore((s) => s.setDraftText);
-  const setDraftAttachments = useBotWorkspaceStore((s) => s.setDraftAttachments);
+  const setDraftUploadIds = useBotWorkspaceStore((s) => s.setDraftUploadIds);
   const clearDraft = useBotWorkspaceStore((s) => s.clearDraft);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
+
+  const stagedItems = useMemo(
+    () => resolveStagedUploads(uploadIds, blobUploads),
+    [uploadIds, blobUploads],
+  );
+  const attachmentGate = useMemo(() => evaluateStagedAttachments(stagedItems), [stagedItems]);
 
   const [urgent, setUrgent] = useState(false);
   const [dragHover, setDragHover] = useState(false);
@@ -142,6 +155,31 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     textareaRef.current?.focus();
   }, [isDraft, draftFocusSeq]);
 
+  const stageIncomingPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const curIds = useBotWorkspaceStore.getState().draftUploadIds[draftKey] ?? [];
+      const liveMap = useHomieStore.getState().blobUploads;
+      const existingPaths = new Set(
+        resolveStagedUploads(curIds, liveMap).map((it) => it.localPath),
+      );
+      const fresh = Array.from(
+        new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0 && !existingPaths.has(p))),
+      );
+      if (fresh.length === 0) return;
+      try {
+        const created = await stageBlobUploads(fresh);
+        if (created.length > 0) {
+          const latestIds = useBotWorkspaceStore.getState().draftUploadIds[draftKey] ?? [];
+          setDraftUploadIds(draftKey, [...latestIds, ...created.map((it) => it.uploadId)]);
+        }
+      } catch (err) {
+        toast.error(formatBridgeError(err));
+      }
+    },
+    [draftKey, setDraftUploadIds, stageBlobUploads],
+  );
+
   useEffect(() => {
     if (isArchived || loadingThread) return;
     let disposed = false;
@@ -149,8 +187,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     void homieBridge
       .onFileDrop(
         (paths) => {
-          const prev = useBotWorkspaceStore.getState().draftAttachments[draftKey] ?? [];
-          setDraftAttachments(draftKey, Array.from(new Set([...prev, ...paths])));
+          void stageIncomingPaths(paths);
         },
         (hovering) => setDragHover(hovering),
       )
@@ -165,18 +202,30 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
       disposed = true;
       cleanup?.();
     };
-  }, [draftKey, isArchived, loadingThread, setDraftAttachments]);
+  }, [isArchived, loadingThread, stageIncomingPaths]);
 
   async function handlePickFiles() {
     if (loadingThread) return;
     try {
       const picked = await homieBridge.pickFiles();
       if (picked.length > 0) {
-        setDraftAttachments(draftKey, Array.from(new Set([...attachments, ...picked])));
+        await stageIncomingPaths(picked);
       }
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
+  }
+
+  function handleRemoveUpload(uploadId: string) {
+    setDraftUploadIds(
+      draftKey,
+      uploadIds.filter((id) => id !== uploadId),
+    );
+    void cancelBlobUpload(uploadId);
+  }
+
+  function handleRetryUpload(uploadId: string) {
+    void retryBlobUpload(uploadId).catch((err) => toast.error(formatBridgeError(err)));
   }
 
   async function handleSelectModel(nextModel: string | null) {
@@ -240,9 +289,18 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
 
   async function submitDraft() {
     const text = draft.trim();
-    if ((!text && attachments.length === 0) || sending || isArchived || loadingThread) return;
+    if (
+      (!text && stagedItems.length === 0) ||
+      !attachmentGate.allReady ||
+      sending ||
+      isArchived ||
+      loadingThread
+    ) {
+      return;
+    }
     setSending(true);
     try {
+      const readyUploadIds = stagedItems.map((it) => it.uploadId);
       if (isDraft) {
         const created = await spawnBot({
           name: null,
@@ -253,7 +311,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
           model: draftModel,
           reasoningEffort: showEffort ? draftReasoningEffort : null,
           text: draft,
-          attachmentPaths: attachments,
+          uploadIds: readyUploadIds,
           autoTitle: true,
         });
         selectBot(created.detail.id);
@@ -261,7 +319,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
         await talkBot({
           botId: detail.id,
           text: draft,
-          attachmentPaths: attachments,
+          uploadIds: readyUploadIds,
           urgent: running && urgent,
         });
       }
@@ -279,7 +337,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
 
   function handleFormSubmit(ev: FormEvent) {
     ev.preventDefault();
-    if (running && !draft.trim() && attachments.length === 0 && detail) {
+    if (running && !draft.trim() && stagedItems.length === 0 && detail) {
       void stopBot(detail.id).catch((err) => toast.error(formatBridgeError(err)));
       return;
     }
@@ -307,9 +365,11 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     );
   }
 
-  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const hasContent = draft.trim().length > 0 || stagedItems.length > 0;
   const showStop = Boolean(running && !hasContent);
   const disabled = connection === 'unpaired' || loadingThread;
+  const canSend = !disabled && hasContent && attachmentGate.allReady && !sending;
+  const submitLabel = showStop ? '停止' : (attachmentGate.blockingReason ?? '发送');
   const effortLabel =
     REASONING_EFFORT_OPTIONS.find((opt) => opt.value === (currentEffort ?? 'auto'))?.label ??
     '自动';
@@ -329,13 +389,9 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
   return (
     <div className="shrink-0 px-5 pt-1 pb-5">
       <ComposerAttachmentStrip
-        paths={attachments}
-        onRemove={(filePath) =>
-          setDraftAttachments(
-            draftKey,
-            attachments.filter((p) => p !== filePath),
-          )
-        }
+        items={stagedItems}
+        onRemove={handleRemoveUpload}
+        onRetry={handleRetryUpload}
       />
 
       <form
@@ -554,16 +610,16 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
 
             <motion.button
               type="submit"
-              disabled={disabled || (!showStop && (!hasContent || sending))}
+              disabled={disabled || (!showStop && !canSend)}
               whileTap={{ scale: 0.9 }}
               transition={SPRING_SNAPPY}
-              title={showStop ? '停止' : '发送'}
-              aria-label={showStop ? '停止' : '发送'}
+              title={submitLabel}
+              aria-label={submitLabel}
               className={cn(
                 'flex h-7.5 w-7.5 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
                 showStop
                   ? 'bg-err text-accent-fg shadow-float'
-                  : !disabled && hasContent && !sending
+                  : canSend
                     ? 'homie-tactile-accent text-accent-fg'
                     : 'bg-wash-hover text-muted',
               )}
