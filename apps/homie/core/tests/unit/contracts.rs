@@ -16,8 +16,9 @@ use o_machine_homie_core::contract::{
     OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
     OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
     OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
-    PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
-    PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
+    PetBubblePlacement, PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState,
+    PetSatelliteKind, PetTrayMode, PetTrayPlacement, RenameMachineInput, SettingsSnapshot,
+    TelemetryOverview,
 };
 
 use crate::TestResult;
@@ -194,11 +195,13 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let overlay = PetOverlayState {
         tray: PetTrayMode::Actions,
         tray_placement: PetTrayPlacement::Above,
+        bubble_placement: PetBubblePlacement::Left,
         bubble_folded: true,
         bubble_visible: true,
         staged_attachments: vec!["/tmp/demo.png".to_owned()],
         tray_anchor_x_pt: 242,
         bubble_anchor_x_pt: 278,
+        bubble_anchor_y_pt: 76,
         tray_align: PetOverlayAlign::Right,
         bubble_align: PetOverlayAlign::Right,
     };

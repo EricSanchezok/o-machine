@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use o_machine_homie_core::contract::{
-    EVENT_WINDOW_PET_OVERLAY, PetDockSide, PetOverlayState, PetSatelliteKind,
-    PetSatellitePlacement, PetTrayMode, pet_tight_size_pt,
+    EVENT_WINDOW_PET_OVERLAY, PetBubblePlacement, PetDockSide, PetOverlayState, PetSatelliteKind,
+    PetSatellitePlacement, PetTrayMode, PetTrayPlacement, pet_tight_size_pt,
 };
 use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
@@ -26,7 +26,7 @@ enum BubbleSyncAction {
     None,
     Show {
         state: PetOverlayState,
-        place: Option<PetSatellitePlacement>,
+        place: Option<PetSatellitePlacement<PetBubblePlacement>>,
         force_show: bool,
     },
     Hide {
@@ -35,9 +35,31 @@ enum BubbleSyncAction {
     },
 }
 
+fn apply_tray_placement(
+    state: &mut PetOverlayState,
+    place: PetSatellitePlacement<PetTrayPlacement>,
+) {
+    state.tray_placement = place.placement;
+    state.tray_anchor_x_pt = place.anchor_x_pt;
+    state.tray_align = place.align;
+}
+
+fn apply_bubble_placement(
+    state: &mut PetOverlayState,
+    place: PetSatellitePlacement<PetBubblePlacement>,
+) {
+    state.bubble_placement = place.placement;
+    state.bubble_anchor_x_pt = place.anchor_x_pt;
+    state.bubble_anchor_y_pt = place.anchor_y_pt;
+    state.bubble_align = place.align;
+}
+
 fn compute_satellite_placements(
     app: &AppHandle,
-) -> Option<(PetSatellitePlacement, PetSatellitePlacement)> {
+) -> Option<(
+    PetSatellitePlacement<PetTrayPlacement>,
+    PetSatellitePlacement<PetBubblePlacement>,
+)> {
     let pet = app.get_webview_window(WINDOW_PET)?;
     let (rect, area) = pet_body_and_area(&pet)?;
     let dock_side = app
@@ -121,11 +143,8 @@ pub(crate) fn refresh_overlay_anchors(app: &AppHandle) {
         return;
     };
     app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        ctrl.state.tray_placement = tray_place.placement;
-        ctrl.state.tray_anchor_x_pt = tray_place.anchor_x_pt;
-        ctrl.state.tray_align = tray_place.align;
-        ctrl.state.bubble_anchor_x_pt = bubble_place.anchor_x_pt;
-        ctrl.state.bubble_align = bubble_place.align;
+        apply_tray_placement(&mut ctrl.state, tray_place);
+        apply_bubble_placement(&mut ctrl.state, bubble_place);
     });
 }
 
@@ -163,9 +182,7 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     let state = app_state.with_pet_overlay(|ctrl| {
         ctrl.state.tray = mode;
         if let Some(place) = tray_place {
-            ctrl.state.tray_placement = place.placement;
-            ctrl.state.tray_anchor_x_pt = place.anchor_x_pt;
-            ctrl.state.tray_align = place.align;
+            apply_tray_placement(&mut ctrl.state, place);
         }
         ctrl.tray_gen = ctrl.tray_gen.wrapping_add(1);
         ctrl.state.clone()
@@ -349,8 +366,7 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
             && (streaming || (!avatar.bubbles.is_empty() && !ctrl.state.bubble_folded));
 
         if let Some(place) = bubble_place {
-            ctrl.state.bubble_anchor_x_pt = place.anchor_x_pt;
-            ctrl.state.bubble_align = place.align;
+            apply_bubble_placement(&mut ctrl.state, place);
         }
 
         if should_show {
@@ -475,11 +491,8 @@ pub(crate) fn sync_pet_size(app: &AppHandle) {
         return;
     };
     let (state, tray_open, bubble_open) = app_state.with_pet_overlay(|ctrl| {
-        ctrl.state.tray_placement = tray_place.placement;
-        ctrl.state.tray_anchor_x_pt = tray_place.anchor_x_pt;
-        ctrl.state.tray_align = tray_place.align;
-        ctrl.state.bubble_anchor_x_pt = bubble_place.anchor_x_pt;
-        ctrl.state.bubble_align = bubble_place.align;
+        apply_tray_placement(&mut ctrl.state, tray_place);
+        apply_bubble_placement(&mut ctrl.state, bubble_place);
         (
             ctrl.state.clone(),
             ctrl.state.tray != PetTrayMode::Closed,

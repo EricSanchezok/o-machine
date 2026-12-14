@@ -105,8 +105,8 @@ pub use telemetry::{
 pub use window::{
     DesktopWorkArea, PET_AVATAR_HEIGHT_PAD_PT, PET_AVATAR_WIDTH_PAD_PT, PET_BUBBLE_HEIGHT_PT,
     PET_BUBBLE_WIDTH_PT, PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT, PanelWindowState, PetBodyRect,
-    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetSatellitePlacement,
-    PetTrayMode, PetTrayPlacement, WindowDragOutcome, pet_tight_size_pt,
+    PetBubblePlacement, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind,
+    PetSatellitePlacement, PetTrayMode, PetTrayPlacement, WindowDragOutcome, pet_tight_size_pt,
 };
 pub use workspace::{LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput};
 
@@ -287,6 +287,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<PetTrayMode>(&mut out, cfg);
     push_decl::<PetOverlayAlign>(&mut out, cfg);
     push_decl::<PetTrayPlacement>(&mut out, cfg);
+    push_decl::<PetBubblePlacement>(&mut out, cfg);
     push_decl::<PetSatelliteKind>(&mut out, cfg);
     push_decl::<PetOverlayState>(&mut out, cfg);
 

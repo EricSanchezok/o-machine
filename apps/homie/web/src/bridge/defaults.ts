@@ -127,11 +127,13 @@ export const DEFAULT_SETTINGS: SettingsSnapshot = {
 export const DEFAULT_PET_OVERLAY: PetOverlayState = {
   tray: 'closed',
   trayPlacement: 'below',
+  bubblePlacement: 'above',
   bubbleFolded: false,
   bubbleVisible: false,
   stagedAttachments: [],
   trayAnchorXPt: 156,
   bubbleAnchorXPt: 174,
+  bubbleAnchorYPt: 154,
   trayAlign: 'center',
   bubbleAlign: 'center',
 };

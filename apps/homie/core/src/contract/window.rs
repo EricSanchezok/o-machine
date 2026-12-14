@@ -106,6 +106,21 @@ pub enum PetTrayPlacement {
     Above,
 }
 
+/// Adaptive quadrant-aware placement of `pet-bubble` relative to Homie's stationary body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PetBubblePlacement {
+    /// Default placement directly above Homie's head (pointer beads point down to antenna).
+    #[default]
+    Above,
+    /// Wing placement on Homie's left when headroom above is insufficient (pointer beads point right).
+    Left,
+    /// Wing placement on Homie's right when headroom above is insufficient (pointer beads point left).
+    Right,
+    /// Ultra-narrow fallback directly beneath Homie when neither above nor either wing fits.
+    Below,
+}
+
 /// Companion overlay satellite window identifier managed by the desktop host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +140,8 @@ pub struct PetOverlayState {
     pub tray: PetTrayMode,
     /// Vertical placement of `pet-tray` (`below` normally, `above` when pinned to bottom edge).
     pub tray_placement: PetTrayPlacement,
+    /// Adaptive placement side of `pet-bubble` (`above` normally, `left`/`right` near top, `below` fallback).
+    pub bubble_placement: PetBubblePlacement,
     /// `true` when incoming bubbles have folded into Homie's shoulder unread badge (`15s` SMS rule).
     pub bubble_folded: bool,
     /// `true` while `pet-bubble` is actively visible (clears immediately on drag start to prevent stale frames).
@@ -135,6 +152,8 @@ pub struct PetOverlayState {
     pub tray_anchor_x_pt: u16,
     /// Horizontal center of Homie's body inside `pet-bubble` (`0..=PET_BUBBLE_WIDTH_PT`).
     pub bubble_anchor_x_pt: u16,
+    /// Vertical center of Homie's face inside `pet-bubble` (`0..=PET_BUBBLE_HEIGHT_PT`, used in wing mode).
+    pub bubble_anchor_y_pt: u16,
     /// Horizontal alignment of `PetActionBar` / `PetMiniComposer` inside `pet-tray`.
     pub tray_align: PetOverlayAlign,
     /// Horizontal alignment of `PetBubble` card stack inside `pet-bubble`.
@@ -146,11 +165,13 @@ impl Default for PetOverlayState {
         Self {
             tray: PetTrayMode::Closed,
             tray_placement: PetTrayPlacement::Below,
+            bubble_placement: PetBubblePlacement::Above,
             bubble_folded: false,
             bubble_visible: false,
             staged_attachments: Vec::new(),
             tray_anchor_x_pt: PET_TRAY_WIDTH_PT / 2,
             bubble_anchor_x_pt: PET_BUBBLE_WIDTH_PT / 2,
+            bubble_anchor_y_pt: PET_BUBBLE_HEIGHT_PT / 2,
             tray_align: PetOverlayAlign::Center,
             bubble_align: PetOverlayAlign::Center,
         }
@@ -185,17 +206,19 @@ pub struct PetBodyRect {
 
 /// Deterministic desktop placement for one companion satellite window (`pet-tray` or `pet-bubble`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PetSatellitePlacement {
+pub struct PetSatellitePlacement<P = PetTrayPlacement> {
     /// Target top-left logical X coordinate of the satellite window.
     pub x: f64,
     /// Target top-left logical Y coordinate of the satellite window.
     pub y: f64,
     /// Horizontal offset of Homie's avatar center inside the satellite window (`0..=sat_w`).
     pub anchor_x_pt: u16,
+    /// Vertical offset of Homie's avatar center inside the satellite window (`0..=sat_h`).
+    pub anchor_y_pt: u16,
     /// Derived inward horizontal alignment (`left` / `center` / `right`).
     pub align: PetOverlayAlign,
-    /// Vertical placement (meaningful for `pet-tray`; always `Above` for `pet-bubble`).
-    pub placement: PetTrayPlacement,
+    /// Resolved placement side (`PetTrayPlacement` for `pet-tray`, `PetBubblePlacement` for `pet-bubble`).
+    pub placement: P,
 }
 
 fn compute_horizontal_satellite_anchor(
@@ -231,7 +254,7 @@ fn compute_horizontal_satellite_anchor(
     (x.round(), anchor_x_pt, align)
 }
 
-impl PetSatellitePlacement {
+impl PetSatellitePlacement<PetTrayPlacement> {
     /// Computes `pet-tray`'s desktop position directly below `pet` (flipping cleanly above `pet`
     /// when fewer than [`PET_TRAY_HEIGHT_PT`] points remain above the bottom monitor edge).
     #[must_use]
@@ -253,25 +276,99 @@ impl PetSatellitePlacement {
             x,
             y: y.round(),
             anchor_x_pt,
+            anchor_y_pt: PET_TRAY_HEIGHT_PT / 2,
             align,
             placement,
         }
     }
+}
 
-    /// Computes `pet-bubble`'s desktop position directly above `pet`, clamped inside `area`.
+impl PetSatellitePlacement<PetBubblePlacement> {
+    /// Computes `pet-bubble`'s quadrant-aware desktop position so it never covers `pet`:
+    /// - Keeps classic [`PetBubblePlacement::Above`] whenever `pet.y - area.top >= PET_BUBBLE_HEIGHT_PT`.
+    /// - Near the top edge, switches cleanly to comic-style wing placement ([`PetBubblePlacement::Left`]
+    ///   or [`PetBubblePlacement::Right`]) on whichever horizontal side has room (respecting dock side),
+    ///   forming a non-overlapping L-shape with `pet-tray`.
+    /// - Falls back to [`PetBubblePlacement::Below`] only on ultra-narrow displays where neither wing fits.
     #[must_use]
     pub fn compute_bubble(pet: PetBodyRect, area: DesktopWorkArea, dock_side: PetDockSide) -> Self {
+        let bubble_w = f64::from(PET_BUBBLE_WIDTH_PT);
+        let bubble_h = f64::from(PET_BUBBLE_HEIGHT_PT);
+        let max_x = (area.right - bubble_w).max(area.left);
+        let max_y = (area.bottom - bubble_h).max(area.top);
+        let space_above = pet.y - area.top;
+
+        if space_above >= bubble_h {
+            let (x, anchor_x_pt, align) =
+                compute_horizontal_satellite_anchor(pet, area, dock_side, PET_BUBBLE_WIDTH_PT);
+            let y = (pet.y - bubble_h).clamp(area.top, max_y);
+            return Self {
+                x,
+                y: y.round(),
+                anchor_x_pt,
+                anchor_y_pt: PET_BUBBLE_HEIGHT_PT / 2,
+                align,
+                placement: PetBubblePlacement::Above,
+            };
+        }
+
+        let space_left = (pet.x - area.left).max(0.0);
+        let space_right = (area.right - (pet.x + pet.width)).max(0.0);
+        let can_left = space_left >= bubble_w;
+        let can_right = space_right >= bubble_w;
+
+        let wing = match dock_side {
+            PetDockSide::Right if can_left => Some(PetBubblePlacement::Left),
+            PetDockSide::Left if can_right => Some(PetBubblePlacement::Right),
+            _ if can_left && can_right => Some(if space_left >= space_right {
+                PetBubblePlacement::Left
+            } else {
+                PetBubblePlacement::Right
+            }),
+            _ if can_left => Some(PetBubblePlacement::Left),
+            _ if can_right => Some(PetBubblePlacement::Right),
+            _ => None,
+        };
+
+        if let Some(side) = wing {
+            let (x, align) = match side {
+                PetBubblePlacement::Left => (
+                    (pet.x - bubble_w).clamp(area.left, max_x),
+                    PetOverlayAlign::Right,
+                ),
+                PetBubblePlacement::Right => (
+                    (pet.x + pet.width).clamp(area.left, max_x),
+                    PetOverlayAlign::Left,
+                ),
+                PetBubblePlacement::Above | PetBubblePlacement::Below => {
+                    (area.left, PetOverlayAlign::Center)
+                }
+            };
+            let y = (pet.y - 8.0).clamp(area.top, max_y);
+            let pet_cy = pet.y + pet.height * 0.5;
+            let raw_anchor_y = (pet_cy - y).clamp(36.0, (bubble_h - 36.0).max(36.0));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let anchor_y_pt = raw_anchor_y.round() as u16;
+            return Self {
+                x: x.round(),
+                y: y.round(),
+                anchor_x_pt: PET_BUBBLE_WIDTH_PT / 2,
+                anchor_y_pt,
+                align,
+                placement: side,
+            };
+        }
+
         let (x, anchor_x_pt, align) =
             compute_horizontal_satellite_anchor(pet, area, dock_side, PET_BUBBLE_WIDTH_PT);
-        let bubble_h = f64::from(PET_BUBBLE_HEIGHT_PT);
-        let max_y = (area.bottom - bubble_h).max(area.top);
-        let y = (pet.y - bubble_h).clamp(area.top, max_y);
+        let y = (pet.y + pet.height).clamp(area.top, max_y);
         Self {
             x,
             y: y.round(),
             anchor_x_pt,
+            anchor_y_pt: PET_BUBBLE_HEIGHT_PT / 2,
             align,
-            placement: PetTrayPlacement::Above,
+            placement: PetBubblePlacement::Below,
         }
     }
 }

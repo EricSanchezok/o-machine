@@ -1,7 +1,11 @@
 import { MotionConfig } from 'motion/react';
 import { useMemo, useState } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
-import type { PetBubble as PetBubbleData, PetOverlayAlign } from '@/bridge/generated';
+import type {
+  PetBubble as PetBubbleData,
+  PetBubblePlacement,
+  PetOverlayAlign,
+} from '@/bridge/generated';
 import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
@@ -34,22 +38,31 @@ const QA_DEMO_BUBBLES: PetBubbleData[] = [
 function readBrowserBubblePreview(): {
   demo: 'stack' | 'single' | null;
   align: PetOverlayAlign | null;
+  placement: PetBubblePlacement | null;
 } {
   if (isTauriRuntime() || typeof window === 'undefined') {
-    return { demo: null, align: null };
+    return { demo: null, align: null, placement: null };
   }
   const params = new URLSearchParams(window.location.search);
   const rawDemo = params.get('demo');
   const rawAlign = params.get('align');
+  const rawPlacement = params.get('placement');
   return {
     demo: rawDemo === 'single' ? 'single' : rawDemo === 'none' ? null : 'stack',
     align: rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right' ? rawAlign : null,
+    placement:
+      rawPlacement === 'above' ||
+      rawPlacement === 'left' ||
+      rawPlacement === 'right' ||
+      rawPlacement === 'below'
+        ? rawPlacement
+        : null,
   };
 }
 
 /**
  * Companion satellite window (`pet-bubble`, fixed `348×308 pt`, non-focusable, zero WebGL)
- * hosting the live thinking pill and 5-card paper speech stack above Homie.
+ * hosting the live thinking pill and 5-card paper speech stack with quadrant-aware placement.
  */
 export function PetBubbleSurface() {
   useHomieSurfaceSync({ notifications: false });
@@ -73,13 +86,17 @@ export function PetBubbleSurface() {
 
   const usingPreview = !isTauriRuntime() && storeBubbles.length === 0 && demoBubbles.length > 0;
   const bubbles = usingPreview ? demoBubbles : storeBubbles;
-  const align = preview.align ?? petOverlay.bubbleAlign;
+  const placement = preview.placement ?? petOverlay.bubblePlacement;
+  const align =
+    preview.align ??
+    (placement === 'left' ? 'right' : placement === 'right' ? 'left' : petOverlay.bubbleAlign);
   const anchorXPt =
     preview.align === 'left'
       ? 70
       : preview.align === 'right'
         ? PET_BUBBLE_WIDTH_PT - 70
         : petOverlay.bubbleAnchorXPt;
+  const anchorYPt = preview.placement ? 76 : petOverlay.bubbleAnchorYPt;
 
   function handleDismissOne(bubbleId: string) {
     if (usingPreview) {
@@ -105,6 +122,7 @@ export function PetBubbleSurface() {
         <section
           aria-label="Homie 桌宠消息气泡"
           data-bubble-align={align}
+          data-bubble-placement={placement}
           style={
             isTauriRuntime()
               ? undefined
@@ -121,7 +139,9 @@ export function PetBubbleSurface() {
             hostVisible={!isTauriRuntime() || petOverlay.bubbleVisible}
             stageWidthPx={PET_BUBBLE_WIDTH_PT}
             avatarCenterXPt={anchorXPt}
+            avatarCenterYPt={anchorYPt}
             align={align}
+            placement={placement}
             composerOpen={petOverlay.tray === 'composer'}
             foldedToBadge={petOverlay.bubbleFolded}
             onFoldToBadge={() => void setPetBubbleFolded(true)}

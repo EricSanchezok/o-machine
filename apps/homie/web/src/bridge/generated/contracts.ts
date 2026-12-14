@@ -1282,6 +1282,8 @@ export type PetOverlayAlign = "left" | "center" | "right";
 
 export type PetTrayPlacement = "below" | "above";
 
+export type PetBubblePlacement = "above" | "left" | "right" | "below";
+
 export type PetSatelliteKind = "tray" | "bubble";
 
 export type PetOverlayState = {
@@ -1293,6 +1295,10 @@ tray: PetTrayMode,
  * Vertical placement of `pet-tray` (`below` normally, `above` when pinned to bottom edge).
  */
 trayPlacement: PetTrayPlacement,
+/**
+ * Adaptive placement side of `pet-bubble` (`above` normally, `left`/`right` near top, `below` fallback).
+ */
+bubblePlacement: PetBubblePlacement,
 /**
  * `true` when incoming bubbles have folded into Homie's shoulder unread badge (`15s` SMS rule).
  */
@@ -1313,6 +1319,10 @@ trayAnchorXPt: number,
  * Horizontal center of Homie's body inside `pet-bubble` (`0..=PET_BUBBLE_WIDTH_PT`).
  */
 bubbleAnchorXPt: number,
+/**
+ * Vertical center of Homie's face inside `pet-bubble` (`0..=PET_BUBBLE_HEIGHT_PT`, used in wing mode).
+ */
+bubbleAnchorYPt: number,
 /**
  * Horizontal alignment of `PetActionBar` / `PetMiniComposer` inside `pet-tray`.
  */
