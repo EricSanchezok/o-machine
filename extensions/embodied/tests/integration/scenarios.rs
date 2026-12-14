@@ -8550,3 +8550,214 @@ async fn steady_state_decision_continuation_and_wakeup() -> TestResult {
     harness.shutdown().await;
     Ok(())
 }
+
+/// Scenario 34: Explicit Brain stage directive (`ttl_secs`) expiring on a Body with
+/// `default_activity` MUST smoothly resume `default_activity` (never freezing the body) AND
+/// dispatch a non-halting `directive_expired` wakeup to the bound Brain Bot, while surfacing
+/// `directive_mode=default` in `BeforeInfer`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+    let cfg = MockCerebellumConfig::default();
+    let server = MockCerebellumServer::start(cfg.clone()).await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "openrouter_ttl".to_owned(),
+            display_name: Some("TTL OpenRouter".to_owned()),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", server.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("or_test_key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "ttl_bot".to_owned(),
+            display_name: Some("TTL Stage Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("openrouter_ttl".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(50),
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness.admin.embodied_body_token_create("ttl_bot").await?;
+
+    let mut hs = make_handshake(
+        "ttl_bot",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.supports_projection_context = true;
+    hs.default_activity = Some("Enjoy life freely while awaiting guidance.".to_owned());
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            harness
+                .admin
+                .embodied_body_get("ttl_bot")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_directive = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("ttl_att", cap_attach, json!({ "body_id": "ttl_bot" })),
+        CapabilityCall::new(
+            "ttl_dir",
+            cap_directive,
+            json!({
+                "body_id": "ttl_bot",
+                "intent": "Stay inside shelter and sort chests for 1s stage.",
+                "ttl_secs": 1
+            }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("ttl-brain", "Test stage directive TTL wakeup")
+                .with_parts(vec![Part::text("Attach and run a 1s stage directive.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let _ = harness.oracle.take_seen();
+
+    let before_snap = harness.admin.embodied_session_inspect("ttl_bot").await?;
+    assert_eq!(before_snap.state, SessionState::CerebellumActive);
+    let stage_rev = before_snap.directive_revision;
+
+    // Wait past the 1s stage TTL and emit a perception frame to trigger expiration evaluation.
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    body.send_perception(BodyPerceptionFrame {
+        projection: Some(om_ext_embodied::BodyProjection {
+            directive_revision: stage_rev,
+            decision_axes: Vec::new(),
+            topics: BTreeMap::new(),
+            suppress_confidence_escalation: true,
+        }),
+        control_revision: 0,
+        sequence: 1,
+        timestamp_ms: 1_796_741_000_000,
+        summary_text: "MC night pos=(10,64,10) hp=20/20 food=20/20 | no exposed hostiles"
+            .to_owned(),
+        state: json!({ "connected": true }),
+        tensors: Vec::new(),
+        frames: Vec::new(),
+        cues: Vec::new(),
+        active_execution: None,
+        options: vec![
+            DiscreteOption {
+                id: "opt_hold".to_owned(),
+                label: "Stay here".to_owned(),
+                tags: vec!["rest".to_owned()],
+                target_ref: None,
+                interruptible: true,
+                preempt_hysteresis: false,
+                estimated_duration_ms: None,
+            },
+            DiscreteOption {
+                id: "opt_walk".to_owned(),
+                label: "Walk east".to_owned(),
+                tags: vec!["move".to_owned()],
+                target_ref: None,
+                interruptible: true,
+                preempt_hysteresis: false,
+                estimated_duration_ms: None,
+            },
+        ],
+    })
+    .await?;
+
+    // 1. Session must advance revision, stay CerebellumActive (smooth fallback to default_activity),
+    //    and record the non-halting `directive_expired` escalation.
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("ttl_bot")
+                .await
+                .is_ok_and(|s| {
+                    s.directive_revision > stage_rev
+                        && s.state == SessionState::CerebellumActive
+                        && s.total_escalations >= 1
+                })
+        })
+        .await,
+        "expired stage directive must smoothly resume default_activity and dispatch directive_expired"
+    );
+
+    // 2. Bound Brain Bot must wake up with a non-halting `directive_expired` [Body update].
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let Ok(events) = harness.wait_bot_idle(&bot.id).await else {
+                return false;
+            };
+            events.iter().any(|e| {
+                if let EventKind::User { parts } = &e.kind {
+                    parts.iter().any(|p| {
+                        matches!(
+                            p,
+                            Part::Text { text }
+                                if text.contains("[Body update]")
+                                    && text.contains("code: directive_expired")
+                                    && text.contains("motion_paused: false")
+                        )
+                    })
+                } else {
+                    false
+                }
+            })
+        })
+        .await,
+        "Brain Bot must receive non-halting directive_expired wakeup even when default_activity resumes"
+    );
+
+    // 3. BeforeInfer on the wakeup turn must expose `directive_mode=default`.
+    let seen = harness.oracle.take_seen();
+    let saw_default_mode = seen.iter().any(|(_, items, _)| {
+        items.contains("<embodied_session body=\"ttl_bot\">")
+            && items.contains("directive_mode=default")
+    });
+    assert!(
+        saw_default_mode,
+        "BeforeInfer must surface directive_mode=default after stage fallback"
+    );
+
+    body.disconnect().await;
+    server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}

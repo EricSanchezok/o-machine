@@ -214,6 +214,7 @@ impl SessionCoordinator {
             }
 
             let online = self.bodies.is_online(body_id);
+            let now_ms = self.now_ms();
             let safe_id = sanitize_group_segment(body_id);
             let mut session_lines = format!(
                 "online={} state={} safety_locked={}",
@@ -222,6 +223,16 @@ impl SessionCoordinator {
                 session.is_safety_locked()
             );
             if let Some(ref dir) = session.directive {
+                let mode = if session.is_default_activity {
+                    "default"
+                } else {
+                    "directive"
+                };
+                let _ = write!(session_lines, " directive_mode={mode}");
+                if let Some(exp_ms) = dir.expires_at_ms {
+                    let remaining_s = (exp_ms - now_ms).max(0) / 1_000;
+                    let _ = write!(session_lines, " ttl_remaining_s={remaining_s}");
+                }
                 let _ = write!(
                     session_lines,
                     "\ndirective_intent={}",

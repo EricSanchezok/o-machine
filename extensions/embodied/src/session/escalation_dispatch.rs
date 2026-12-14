@@ -27,67 +27,134 @@ use crate::session::escalation::EscalationDecision;
 
 static NEXT_ESCALATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn format_stage_expiry_reason(ttl_secs: Option<u64>, intent: Option<&str>) -> String {
+    match (ttl_secs, intent) {
+        (Some(secs), Some(intent)) => format!(
+            "stage timer expired after {secs}s (previous goal: '{intent}'); body smoothly resumed free-roam/standby while awaiting your next stage directive"
+        ),
+        (Some(secs), None) => format!(
+            "stage timer expired after {secs}s; body smoothly resumed free-roam/standby while awaiting your next stage directive"
+        ),
+        (None, Some(intent)) => format!(
+            "stage timer expired (previous goal: '{intent}'); body smoothly resumed free-roam/standby while awaiting your next stage directive"
+        ),
+        (None, None) => {
+            "stage timer expired; body smoothly resumed free-roam/standby while awaiting your next stage directive".to_owned()
+        }
+    }
+}
+
+struct ExpiredDirectiveTransition {
+    rev: u64,
+    resumed_default: bool,
+    expired_was_brain_directive: bool,
+    expired_ttl_secs: Option<u64>,
+    expired_intent: Option<String>,
+    reset_pair: Option<(String, String)>,
+    slot: std::sync::Arc<crate::session::control_loop::LatestPerceptionSlot>,
+}
+
 impl SessionCoordinator {
+    fn transition_expired_directive(
+        &self,
+        body_id: &str,
+        revision: u64,
+        default_intent: Option<&str>,
+        can_resolve_cerebellum: bool,
+    ) -> Option<ExpiredDirectiveTransition> {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = sessions.get_mut(body_id)?;
+        if s.directive_revision != revision {
+            return None;
+        }
+        let expired_was_brain_directive = !s.is_default_activity;
+        let expired_ttl_secs = s.directive.as_ref().and_then(|d| d.ttl_secs);
+        let expired_intent = s
+            .directive
+            .as_ref()
+            .map(|d| sanitize_untrusted_text(&d.intent, 120));
+        let can_run_default =
+            default_intent.is_some() && !s.is_safety_locked() && can_resolve_cerebellum;
+        let next_state = s.idle_or_locked_state();
+        let rev = s.halt_actuation(next_state, false, true, None);
+        let resumed_default = if can_run_default && let Some(intent) = default_intent {
+            s.start_default_activity(intent, self.now_ms())
+        } else {
+            false
+        };
+        let reset_pair = (!resumed_default)
+            .then(|| {
+                s.last_used_cerebellum_id
+                    .clone()
+                    .map(|cid| (cid, s.remote_session_id.clone()))
+            })
+            .flatten();
+        Some(ExpiredDirectiveTransition {
+            rev,
+            resumed_default,
+            expired_was_brain_directive,
+            expired_ttl_secs,
+            expired_intent,
+            reset_pair,
+            slot: std::sync::Arc::clone(&s.perception_slot),
+        })
+    }
+
     pub(crate) async fn handle_directive_expired(&self, body_id: &str, revision: u64) {
         let body_spec = self.bodies.get_spec(body_id);
         let handshake = self.bodies.handshake(body_id);
         let default_intent = handshake.as_ref().and_then(|h| h.default_activity.clone());
+        let can_resolve_cerebellum =
+            body_spec
+                .as_ref()
+                .zip(handshake.as_ref())
+                .is_some_and(|(spec, hs)| {
+                    !spec.cerebellum_disabled
+                        && self
+                            .cerebellums
+                            .resolve_for_session(spec, hs)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                });
 
-        let (rev, resumed_default, reset_pair, slot) = {
-            let mut sessions = self
-                .sessions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(s) = sessions.get_mut(body_id) else {
-                return;
-            };
-            if s.directive_revision != revision {
-                return;
-            }
-            let can_run_default = default_intent.is_some()
-                && !s.is_safety_locked()
-                && body_spec
-                    .as_ref()
-                    .zip(handshake.as_ref())
-                    .is_some_and(|(spec, hs)| {
-                        !spec.cerebellum_disabled
-                            && self
-                                .cerebellums
-                                .resolve_for_session(spec, hs)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                    });
-            let next_state = s.idle_or_locked_state();
-            let new_rev = s.halt_actuation(next_state, false, true, None);
-            let resumed = if can_run_default && let Some(intent) = default_intent.as_deref() {
-                s.start_default_activity(intent, self.now_ms())
-            } else {
-                false
-            };
-            let reset = (!resumed)
-                .then(|| {
-                    s.last_used_cerebellum_id
-                        .clone()
-                        .map(|cid| (cid, s.remote_session_id.clone()))
-                })
-                .flatten();
-            (
-                new_rev,
-                resumed,
-                reset,
-                std::sync::Arc::clone(&s.perception_slot),
-            )
+        let Some(tx) = self.transition_expired_directive(
+            body_id,
+            revision,
+            default_intent.as_deref(),
+            can_resolve_cerebellum,
+        ) else {
+            return;
         };
 
-        if resumed_default {
+        if tx.resumed_default {
             self.clear_saved_work(body_id).await;
             if let Err(err) = self.publish_projection_context(body_id).await {
                 warn!(body_id, error = %err, "failed to publish default activity");
             }
-            slot.wake();
+            tx.slot.wake();
             self.emit_session_changed(body_id, EmbodiedSessionChangeKind::DirectiveUpdated)
                 .await;
+            if tx.expired_was_brain_directive {
+                let stage_note =
+                    format_stage_expiry_reason(tx.expired_ttl_secs, tx.expired_intent.as_deref());
+                self.dispatch_escalation(
+                    body_id,
+                    EscalationDecision {
+                        code: "directive_expired".to_owned(),
+                        urgency: EscalationUrgency::Normal,
+                        halt_cerebellum: false,
+                        reason: stage_note,
+                        frame_id: None,
+                        frame: None,
+                    },
+                    EmbodiedEmergencySource::Escalation,
+                )
+                .await;
+            }
             return;
         }
 
@@ -95,10 +162,10 @@ impl SessionCoordinator {
             body_id,
             Some(BodyControlCommand {
                 mode: BodyControlMode::SoftPause,
-                directive_revision: rev,
+                directive_revision: tx.rev,
                 reason: "directive ttl expired".to_owned(),
             }),
-            reset_pair,
+            tx.reset_pair,
         )
         .await;
         self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
