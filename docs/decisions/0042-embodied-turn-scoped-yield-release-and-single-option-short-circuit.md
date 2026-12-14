@@ -51,8 +51,8 @@ Chosen option: **Option 1** — Turn-Scoped Yield, `BodyControlMode::Release` pa
 - **`extensions/embodied/src/session/mod.rs` & `reconnect.rs`**:
   - `stop(emergency=false)` clears a Brain-initiated `EmergencyHold` back to `ReadyIdle` and sends `BodyControlMode::Release`; it strictly rejects attempts to clear `operator_emergency_stop`, `is_safety_locked()`, or `PausedByHuman`.
   - `sync_control_hold` sends `BodyControlMode::Release` on `attach` / reconnect when OMS is in `ReadyIdle` or `CerebellumActive` so stale Body `remoteHold` flags can never persist across sessions.
-- **`extensions/embodied/src/session/control_loop.rs`**:
-  - When `ActionMode::DiscreteChoice` and `frame.options.len() == 1`, OMS builds a deterministic `CerebellumStepResponse` (`top1_probability = 1.0`, `normalized_entropy = 0.0`, `latency_ms = 0`, first valid choice per axis) and skips the remote Cerebellum HTTP call.
+- **`extensions/embodied/src/cerebellum/driver/decision/mod.rs`**:
+  - Inside `DecisionDriver::step` (covering all 5 decision protocols: OpenRouter Decisions, TypeSafe SystemOne, Gemini Decisions, OpenAI Decisions, and Decision Evaluate), every prepared question (`action`, hierarchical `group*`, `axis:*`, `escalation`) with `choices.len() == 1` is deterministically resolved locally (`p = 1.0`, `entropy = 0.0`, `candidate_mass = 1.0`) and omitted from the remote HTTP payload. If other questions still have `>= 2` choices, only those are sent remotely and merged with the local deterministic answers; if all questions are single-option, the HTTP round-trip is skipped entirely (`latency_ms = 0`, 0 tokens).
 
 ## Pros and Cons of the Options
 

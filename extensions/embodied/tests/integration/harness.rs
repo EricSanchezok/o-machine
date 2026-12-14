@@ -628,15 +628,17 @@ async fn handle_typesafe_systemone(
     };
 
     let mut answers = serde_json::Map::new();
-    answers.insert(
-        "action".to_owned(),
-        json!({
-            "type": "choice",
-            "choice": choice,
-            "confidence": 0.96,
-            "probabilities": effective_probs,
-        }),
-    );
+    if payload.pointer("/questions/action").is_some() {
+        answers.insert(
+            "action".to_owned(),
+            json!({
+                "type": "choice",
+                "choice": choice,
+                "confidence": 0.96,
+                "probabilities": effective_probs,
+            }),
+        );
+    }
     if let Some(questions) = payload.get("questions").and_then(Value::as_object) {
         for (name, q) in questions {
             if (name.starts_with("axis:") || name.starts_with("group"))
@@ -675,6 +677,28 @@ async fn handle_openrouter_decisions(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    // Mirror real OpenRouter / Liquid Decisions schema enforcement: every choice question must
+    // carry >= 2 options (`A Choice needs at least 2 options.`), otherwise HTTP 422.
+    if let Some(questions) = payload.get("questions").and_then(Value::as_object) {
+        for (q_name, q_val) in questions {
+            let count = q_val
+                .get("criteria")
+                .and_then(Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            if count < 2 {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": {
+                            "message": "A Choice needs at least 2 options.",
+                            "type": "invalid_request_error",
+                            "param": format!("questions.{q_name}.criteria")
+                        }
+                    })),
+                );
+            }
+        }
+    }
     let (status, Json(mut body)) =
         handle_typesafe_systemone(State(cfg), headers, Json(payload)).await;
     if let Some(answers) = body.as_object_mut().and_then(|o| o.remove("answers")) {

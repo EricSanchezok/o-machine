@@ -7378,11 +7378,11 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
     harness
         .admin
         .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
-            id: "djev_s21".to_owned(),
+            id: "openrouter_s21".to_owned(),
             display_name: None,
-            protocol: CerebellumProtocol::DecisionEvaluate,
-            endpoint: Some(djev_server.base_url.clone()),
-            model: None,
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", djev_server.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
             supported_action_modes: vec![ActionMode::DiscreteChoice],
             supports_vision: false,
             action_space_id: None,
@@ -7391,7 +7391,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
             max_tokens: None,
             reasoning_effort: None,
             fallback_id: None,
-            api_key: None,
+            api_key: Some("or_test_key".to_owned()),
             clear_api_key: false,
             auth_header_name: None,
             extra: Map::new(),
@@ -7405,7 +7405,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
             body_id: "coord_bot".to_owned(),
             display_name: Some("Coordination Test Body".to_owned()),
             transport: BodyTransportSpec::ReverseWs,
-            default_cerebellum_id: Some("djev_s21".to_owned()),
+            default_cerebellum_id: Some("openrouter_s21".to_owned()),
             cerebellum_disabled: false,
             force_require_safety_unlock: false,
             hysteresis_override: None,
@@ -7464,6 +7464,9 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         vec![ActionMode::DiscreteChoice],
         vec![inspect_tool, speak_tool, act_tool],
     );
+    hs.supports_projection_context = true;
+    hs.decision_axes = Vec::new();
+    hs.escalation_codes = Vec::new();
     hs.non_actuating_tools = vec!["speak_note".to_owned()];
 
     let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
@@ -7529,8 +7532,21 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         "attach on unlocked body must send BodyControlMode::Release"
     );
 
-    // 2. Single-option deterministic short-circuit: 0 remote Cerebellum calls, latency_ms == 0.
+    // 2a. Full single-option short-circuit (1 action, 0 multi-choice axes/topics):
+    //     0 remote OpenRouter HTTP calls, latency_ms == 0.
+    let active_rev = harness
+        .admin
+        .embodied_body_get("coord_bot")
+        .await?
+        .session
+        .directive_revision;
     let mut sole_frame = simple_perception(1, "sole option state", None);
+    sole_frame.projection = Some(om_ext_embodied::BodyProjection {
+        directive_revision: active_rev,
+        decision_axes: Vec::new(),
+        topics: BTreeMap::new(),
+        suppress_confidence_escalation: true,
+    });
     sole_frame.options = vec![DiscreteOption {
         id: "only_hold".to_owned(),
         label: "Hold position".to_owned(),
@@ -7556,7 +7572,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
     assert_eq!(
         djev_cfg.step_requests.lock().await.len(),
         0,
-        "single-option short-circuit must bypass remote Cerebellum HTTP call"
+        "all-single-option frame must bypass remote OpenRouter HTTP call"
     );
     let trace_sole = harness
         .admin
@@ -7571,8 +7587,99 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
             .entries
             .iter()
             .any(|e| e.selected_option_id.as_deref() == Some("only_hold") && e.latency_ms == 0),
-        "single-option short-circuit trace must record latency_ms=0"
+        "all-single-option short-circuit trace must record latency_ms=0"
     );
+
+    // 2b. Mixed per-question short-circuit against strict OpenRouter HTTP 422 validation:
+    //     1 action (`only_hold`) + 1-choice `locked_axis` + 2-choice `speed_mode` axis.
+    //     Remote payload must contain ONLY `axis:speed_mode` (avoiding 422), while `only_hold`
+    //     and `locked_axis = "sole_val"` merge cleanly from local deterministic answers!
+    let execs_before_mixed = body.executes.lock().await.len();
+    let mut mixed_frame = simple_perception(2, "mixed single+multi choice", None);
+    mixed_frame.projection = Some(om_ext_embodied::BodyProjection {
+        directive_revision: active_rev,
+        decision_axes: vec![
+            om_ext_embodied::DecisionAxisSpec {
+                name: "speed_mode".to_owned(),
+                instructions: "Select speed".to_owned(),
+                choices: BTreeMap::from([
+                    ("careful".to_owned(), "Careful".to_owned()),
+                    ("fast".to_owned(), "Fast".to_owned()),
+                ]),
+                min_hold_ms: None,
+                switch_margin: None,
+            },
+            om_ext_embodied::DecisionAxisSpec {
+                name: "locked_axis".to_owned(),
+                instructions: "Single-choice axis".to_owned(),
+                choices: BTreeMap::from([("sole_val".to_owned(), "Only valid mode".to_owned())]),
+                min_hold_ms: None,
+                switch_margin: None,
+            },
+        ],
+        topics: BTreeMap::new(),
+        suppress_confidence_escalation: true,
+    });
+    mixed_frame.options = vec![DiscreteOption {
+        id: "only_hold".to_owned(),
+        label: "Hold position".to_owned(),
+        tags: Vec::new(),
+        target_ref: None,
+        interruptible: true,
+        preempt_hysteresis: false,
+        estimated_duration_ms: Some(500),
+    }];
+    body.send_perception(mixed_frame).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.len() > execs_before_mixed
+        })
+        .await,
+        "mixed single-option action + multi-option axis must succeed without OpenRouter 422"
+    );
+    {
+        let reqs = djev_cfg.step_requests.lock().await;
+        assert_eq!(
+            reqs.len(),
+            1,
+            "mixed frame must issue exactly 1 remote call"
+        );
+        let q_obj = reqs[0]
+            .get("questions")
+            .and_then(serde_json::Value::as_object)
+            .ok_or("missing questions object in OpenRouter request")?;
+        assert!(
+            !q_obj.contains_key("action"),
+            "1-option action must be omitted from remote questions"
+        );
+        assert!(
+            !q_obj.contains_key("axis:locked_axis"),
+            "1-option axis must be omitted from remote questions"
+        );
+        assert!(
+            q_obj.contains_key("axis:speed_mode"),
+            "2-option axis must still be evaluated remotely"
+        );
+        let last_exec = body.executes.lock().await;
+        let last = last_exec.last().ok_or("missing execute")?;
+        match &last.payload {
+            BodyExecutePayload::Discrete {
+                option_id,
+                axis_choices,
+                ..
+            } => {
+                assert_eq!(option_id, "only_hold");
+                assert_eq!(
+                    axis_choices.get("locked_axis").map(String::as_str),
+                    Some("sole_val")
+                );
+                assert!(axis_choices.contains_key("speed_mode"));
+            }
+            other @ BodyExecutePayload::ActionChunk { .. } => {
+                return Err(format!("unexpected execute payload: {other:?}").into());
+            }
+        }
+    }
 
     // 3. Non-actuating tool (`speak_note`) must NOT suspend S1 (`CerebellumActive`).
     body.tool_delay_ms.store(220, Ordering::Relaxed);
@@ -7648,8 +7755,14 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
     tokio::time::sleep(Duration::from_millis(260)).await;
     let execs_before_yield_probe = body.executes.lock().await.len();
     let reqs_before_yield_probe = djev_cfg.step_requests.lock().await.len();
-    body.send_perception(simple_perception(2, "mid-turn yield check", None))
-        .await?;
+    let mut yield_frame = simple_perception(3, "mid-turn yield check", None);
+    yield_frame.projection = Some(om_ext_embodied::BodyProjection {
+        directive_revision: active_rev,
+        decision_axes: Vec::new(),
+        topics: BTreeMap::new(),
+        suppress_confidence_escalation: true,
+    });
+    body.send_perception(yield_frame).await?;
     tokio::time::sleep(Duration::from_millis(160)).await;
     let mid_turn_summary = harness.admin.embodied_body_get("coord_bot").await?;
     assert_eq!(

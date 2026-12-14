@@ -225,7 +225,7 @@ impl<W: DecisionWire> CerebellumDriver for DecisionDriver<W> {
 
         let started = Instant::now();
         let url = self.wire.resolve_url(&spec.endpoint);
-        let prompt = build_prompt_sections(req);
+        let mut prompt = build_prompt_sections(req);
         if prompt
             .questions
             .iter()
@@ -236,25 +236,71 @@ impl<W: DecisionWire> CerebellumDriver for DecisionDriver<W> {
             ));
         }
 
-        let encoded = self.wire.encode_request(spec, req, &prompt)?;
-        let mut builder =
-            apply_auth_header(self.http.post(&url).json(&encoded.payload), spec, api_key);
-        for (k, v) in encoded.extra_headers {
-            builder = builder.header(k, v);
+        // Per-question deterministic short-circuit for every 1-choice question (`action`,
+        // hierarchical `group*`, `axis:*`, `escalation`): guarantees providers enforcing
+        // `choices.len() >= 2` (e.g. OpenRouter Decisions / `liquid/d1.3-ultra`) never HTTP 422,
+        // preserves multi-choice axes/escalation when only one question is trivial, and skips the
+        // HTTP round-trip completely (`0ms`, 0 tokens) when every question is deterministic.
+        let mut local_answers: BTreeMap<String, NormalizedChoiceAnswer> = BTreeMap::new();
+        let mut remote_questions: Vec<PreparedQuestion> =
+            Vec::with_capacity(prompt.questions.len());
+        for question in prompt.questions {
+            if question.choices.len() == 1
+                && let Some(sole_key) = question.choices.keys().next()
+            {
+                local_answers.insert(
+                    question.name,
+                    NormalizedChoiceAnswer {
+                        choice: Some(sole_key.clone()),
+                        selected: None,
+                        probabilities: BTreeMap::from([(sole_key.clone(), 1.0)]),
+                        candidate_mass: Some(1.0),
+                        confidence: Some(1.0),
+                    },
+                );
+            } else if question.choices.len() >= 2 {
+                remote_questions.push(question);
+            }
         }
+        prompt.questions = remote_questions;
 
-        let resp = run_bounded(builder.send(), timeout, cancel, proto_label).await?;
-        let status = resp.status();
-        let body_text = run_bounded(resp.text(), timeout, cancel, proto_label).await?;
-        if !status.is_success() {
-            return Err(EmbodiedError::Transport(format!(
-                "{proto_label} HTTP {status}: {}",
-                truncate_diag(&body_text)
-            )));
+        let local_only = prompt.questions.is_empty();
+        let decoded = if local_only {
+            NormalizedDecisionResponse {
+                model: None,
+                input_tokens: None,
+                answers: local_answers,
+            }
+        } else {
+            let encoded = self.wire.encode_request(spec, req, &prompt)?;
+            let mut builder =
+                apply_auth_header(self.http.post(&url).json(&encoded.payload), spec, api_key);
+            for (k, v) in encoded.extra_headers {
+                builder = builder.header(k, v);
+            }
+
+            let resp = run_bounded(builder.send(), timeout, cancel, proto_label).await?;
+            let status = resp.status();
+            let body_text = run_bounded(resp.text(), timeout, cancel, proto_label).await?;
+            if !status.is_success() {
+                return Err(EmbodiedError::Transport(format!(
+                    "{proto_label} HTTP {status}: {}",
+                    truncate_diag(&body_text)
+                )));
+            }
+
+            let mut remote = self.wire.decode_response(&body_text)?;
+            for (name, answer) in local_answers {
+                remote.answers.insert(name, answer);
+            }
+            remote
+        };
+
+        let mut step_response = build_step_response::<W>(spec, &self.wire, req, started, decoded)?;
+        if local_only {
+            step_response.latency_ms = 0;
         }
-
-        let decoded = self.wire.decode_response(&body_text)?;
-        build_step_response::<W>(spec, &self.wire, req, started, decoded)
+        Ok(step_response)
     }
 
     async fn probe(
