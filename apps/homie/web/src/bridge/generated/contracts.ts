@@ -912,6 +912,26 @@ op: string,
  */
 payloadJson: string, };
 
+export type ExtensionPresignBlobInput = {
+/**
+ * Content-addressed `BlobId` returned by an extension Control RPC (e.g. `embodied.body.sense`).
+ */
+blobId: string, };
+
+export type ExtensionPresignBlobOutput = {
+/**
+ * Canonical `BlobId`.
+ */
+blobId: string,
+/**
+ * Full server URL carrying a short-lived `?ticket=` query token.
+ */
+presignedUrl: string,
+/**
+ * Server-reported expiration timestamp (Unix ms).
+ */
+expiresAtMs: number, };
+
 export type ExtensionConfigPatchInput = {
 /**
  * Target mounted `ExtensionId`.

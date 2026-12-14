@@ -63,6 +63,7 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         extension::homie_extension_config_patch,
         extension::homie_extension_config_test,
         extension::homie_extension_control_call,
+        extension::homie_extension_presign_blob,
         extension::homie_extension_oauth_start_loopback,
         extension::homie_extension_oauth_wait_loopback,
         extension::homie_extension_oauth_cancel_loopback,

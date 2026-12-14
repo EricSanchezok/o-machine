@@ -36,6 +36,7 @@ export const HOMIE_COMMANDS = {
   EXTENSION_CONFIG_PATCH: 'homie_extension_config_patch',
   EXTENSION_CONFIG_TEST: 'homie_extension_config_test',
   EXTENSION_CONTROL_CALL: 'homie_extension_control_call',
+  EXTENSION_PRESIGN_BLOB: 'homie_extension_presign_blob',
   EXTENSION_OAUTH_START_LOOPBACK: 'homie_extension_oauth_start_loopback',
   EXTENSION_OAUTH_WAIT_LOOPBACK: 'homie_extension_oauth_wait_loopback',
   EXTENSION_OAUTH_CANCEL_LOOPBACK: 'homie_extension_oauth_cancel_loopback',

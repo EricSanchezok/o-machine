@@ -7,7 +7,8 @@
 
 use o_machine_homie_core::contract::{
     ExtensionConfigPatchInput, ExtensionControlCallInput, ExtensionControlCallOutput,
-    ExtensionToggleInput, ExtensionsSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart,
+    ExtensionPresignBlobInput, ExtensionPresignBlobOutput, ExtensionToggleInput,
+    ExtensionsSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -134,6 +135,19 @@ pub(crate) async fn homie_extension_control_call(
     state
         .runtime()
         .extension_control_call(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Mints a short-lived inline presigned download URL for an extension-uploaded blob.
+#[tauri::command]
+pub(crate) async fn homie_extension_presign_blob(
+    state: State<'_, HomieAppState>,
+    input: ExtensionPresignBlobInput,
+) -> Result<ExtensionPresignBlobOutput, HomieErrorPayload> {
+    state
+        .runtime()
+        .extension_presign_blob(&input)
         .await
         .map_err(|err| map_err(&err))
 }

@@ -3,25 +3,27 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Universal extension catalog (`ext.list`, `control.list`, `signal.list`) and live
-//! `Signal::Custom` ring buffer supporting `memory@1.0`, `scheduler@1.0`, `todo@1.0`, and any
-//! future third-party extension with zero compile-time coupling.
+//! `Signal::Custom` ring buffer supporting `memory@1.0`, `scheduler@1.0`, `todo@1.0`,
+//! `embodied@1.0`, and any future third-party extension with zero compile-time coupling.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
-use proto::control::ControlServiceSummary;
+use proto::control::{BlobDisposition, ControlServiceSummary};
 use proto::extension::{
     ExtensionConfigPatchRequest, ExtensionManagement, ExtensionRuntimeState, ExtensionSummary,
 };
 use proto::signal::{CustomSignal, SignalSummary};
-use proto::{ExtensionId, Value};
+use proto::{BlobId, ExtensionId, Value};
 
 use crate::contract::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
     ExtensionControlCallOutput, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
-    ExtensionSignalEvent, ExtensionToggleInput, ExtensionsSnapshot, SignalDescriptor,
+    ExtensionPresignBlobInput, ExtensionPresignBlobOutput, ExtensionSignalEvent,
+    ExtensionToggleInput, ExtensionsSnapshot, SignalDescriptor,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
+use crate::runtime::chat::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
 use crate::runtime::session::refresh_extensions_catalog;
 
 /// Maximum number of recent custom extension signals retained in memory.
@@ -426,6 +428,45 @@ impl HomieRuntime {
             HomieError::InvalidArgument(format!("encode control output failed: {err}"))
         })?;
         Ok(ExtensionControlCallOutput { op, payload_json })
+    }
+
+    /// Mints a short-lived inline presigned download URL for a content-addressed `BlobId`
+    /// returned by an extension Control RPC (e.g. `embodied.body.sense` visual frames).
+    pub async fn extension_presign_blob(
+        &self,
+        input: &ExtensionPresignBlobInput,
+    ) -> Result<ExtensionPresignBlobOutput> {
+        let session = self.active_session()?;
+        let trimmed = input.blob_id.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+        {
+            return Err(HomieError::InvalidArgument(format!(
+                "invalid blob_id '{}'",
+                input.blob_id
+            )));
+        }
+        let blob_id = BlobId::new(trimmed).map_err(|err| {
+            HomieError::InvalidArgument(format!("invalid blob_id '{}': {err}", input.blob_id))
+        })?;
+        let receipt = session
+            .client
+            .blobs()
+            .presign(
+                &blob_id,
+                Some(DEFAULT_PRESIGN_TTL_SECS),
+                BlobDisposition::Inline,
+            )
+            .await?;
+        let presigned_url =
+            resolve_presigned_url(&session.client.active_endpoint(), &receipt.url_path);
+        Ok(ExtensionPresignBlobOutput {
+            blob_id: blob_id.as_str().to_owned(),
+            presigned_url,
+            expires_at_ms: receipt.expires_at_ms,
+        })
     }
 }
 

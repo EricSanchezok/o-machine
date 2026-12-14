@@ -32,6 +32,8 @@ import {
   type ExtensionConfigPatchInput,
   type ExtensionControlCallInput,
   type ExtensionControlCallOutput,
+  type ExtensionPresignBlobInput,
+  type ExtensionPresignBlobOutput,
   type ExtensionsSnapshot,
   type ExtensionToggleInput,
   HOMIE_COMMANDS,
@@ -274,6 +276,15 @@ export const homieBridge = {
       throw new Error('请在桌面端运行以调用扩展接口');
     }
     return invoke<ExtensionControlCallOutput>(HOMIE_COMMANDS.EXTENSION_CONTROL_CALL, { input });
+  },
+
+  async presignExtensionBlob(
+    input: ExtensionPresignBlobInput,
+  ): Promise<ExtensionPresignBlobOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端运行以预览媒体文件');
+    }
+    return invoke<ExtensionPresignBlobOutput>(HOMIE_COMMANDS.EXTENSION_PRESIGN_BLOB, { input });
   },
 
   async startExtensionOAuthLoopback(): Promise<OAuthLoopbackStart> {

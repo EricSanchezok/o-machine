@@ -86,6 +86,8 @@ pub const CMD_EXTENSION_CONFIG_PATCH: &str = "homie_extension_config_patch";
 pub const CMD_EXTENSION_CONFIG_TEST: &str = "homie_extension_config_test";
 /// Invoke any live Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`, `todo.list`).
 pub const CMD_EXTENSION_CONTROL_CALL: &str = "homie_extension_control_call";
+/// Mint a short-lived inline presigned download URL for a blob uploaded by an extension.
+pub const CMD_EXTENSION_PRESIGN_BLOB: &str = "homie_extension_presign_blob";
 /// Bind an ephemeral local `127.0.0.1` loopback listener for headless extension OAuth 2.1 PKCE.
 pub const CMD_EXTENSION_OAUTH_START_LOOPBACK: &str = "homie_extension_oauth_start_loopback";
 /// Await the single redirected callback URL captured by an active local loopback OAuth listener.
@@ -258,6 +260,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("EXTENSION_CONFIG_PATCH", CMD_EXTENSION_CONFIG_PATCH),
     ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
     ("EXTENSION_CONTROL_CALL", CMD_EXTENSION_CONTROL_CALL),
+    ("EXTENSION_PRESIGN_BLOB", CMD_EXTENSION_PRESIGN_BLOB),
     (
         "EXTENSION_OAUTH_START_LOOPBACK",
         CMD_EXTENSION_OAUTH_START_LOOPBACK,

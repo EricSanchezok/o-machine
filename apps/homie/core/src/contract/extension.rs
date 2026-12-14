@@ -7,7 +7,7 @@
 //! `Signal::Custom` streaming contracts.
 //!
 //! Enables Homie to work dynamically with `memory@1.0`, `scheduler@1.0`, `todo@1.0`,
-//! `realtime@1.0`, or any future third-party extension with zero compile-time coupling.
+//! `embodied@1.0`, `realtime@1.0`, or any future third-party extension with zero compile-time coupling.
 
 use std::fmt;
 
@@ -193,6 +193,27 @@ pub struct ExtensionToggleInput {
     pub id: String,
     /// `true` to enable (`ext.enable`), `false` to disable (`ext.disable`).
     pub enabled: bool,
+}
+
+/// Request payload for minting a short-lived inline presigned URL for an extension-uploaded blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPresignBlobInput {
+    /// Content-addressed `BlobId` returned by an extension Control RPC (e.g. `embodied.body.sense`).
+    pub blob_id: String,
+}
+
+/// Short-lived inline presigned download URL returned for an extension-owned blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPresignBlobOutput {
+    /// Canonical `BlobId`.
+    pub blob_id: String,
+    /// Full server URL carrying a short-lived `?ticket=` query token.
+    pub presigned_url: String,
+    /// Server-reported expiration timestamp (Unix ms).
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
 }
 
 /// Result returned when starting a one-shot local `127.0.0.1` loopback OAuth 2.1 callback listener.

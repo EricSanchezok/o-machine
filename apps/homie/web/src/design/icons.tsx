@@ -17,6 +17,7 @@ import {
   DownloadSimple as PhosphorDownloadSimple,
   type Icon as PhosphorIcon,
   type IconProps as PhosphorIconProps,
+  LinkBreak as PhosphorLinkBreak,
   LinkSimple as PhosphorLinkSimple,
   Minus as PhosphorMinus,
   Plus as PhosphorPlus,
@@ -45,6 +46,7 @@ export const PlusIcon = withStrokeWeight(PhosphorPlus, 'bold');
 export const MinusIcon = withStrokeWeight(PhosphorMinus, 'bold');
 export const CloseIcon = withStrokeWeight(PhosphorX, 'bold');
 export const PairIcon = withStrokeWeight(PhosphorLinkSimple, 'bold');
+export const UnlinkIcon = withStrokeWeight(PhosphorLinkBreak, 'bold');
 export const PulseIcon = withStrokeWeight(PhosphorPulse, 'bold');
 export const ExportIcon = withStrokeWeight(PhosphorDownloadSimple, 'bold');
 export const HistoryClockIcon = withStrokeWeight(PhosphorClockCounterClockwise, 'bold');
@@ -133,6 +135,7 @@ export {
   BookOpenText as ProfileDocIcon,
   Broadcast as SignalIcon,
   CalendarDots as CalendarIcon,
+  Camera as CameraIcon,
   CaretDown as CaretDownIcon,
   CaretRight as CaretRightIcon,
   CaretUp as CaretUpIcon,
@@ -144,8 +147,10 @@ export {
   Compass as DiscoverIcon,
   Copy as CopyIcon,
   Cpu as ModelsIcon,
+  Cube as EmbodiedIcon,
   Database as MemoryIcon,
   DotsThree as MoreIcon,
+  Eye as EyeIcon,
   File as FileIcon,
   FileArchive as FileArchiveIcon,
   FileAudio as FileAudioIcon,
@@ -162,6 +167,7 @@ export {
   Folder as FolderIcon,
   FolderOpen as FolderOpenIcon,
   Graph as GraphNetworkIcon,
+  HandPalm as HandStopIcon,
   HardDrives as ServerIcon,
   Heartbeat as HeartbeatIcon,
   IconContext,

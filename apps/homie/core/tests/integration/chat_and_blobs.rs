@@ -8,8 +8,9 @@ use std::sync::Arc;
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
     AvatarPhase, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput,
-    HomieEvent, SendMessageInput,
+    ExtensionPresignBlobInput, HomieEvent, SendMessageInput,
 };
+use proto::event::BlobData;
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -418,6 +419,52 @@ async fn send_message_rejects_unapproved_local_attachment_path_without_leaking_p
         }
         other => return Err(format!("expected InvalidArgument, got {other:?}").into()),
     }
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_presign_blob_mints_ticket_and_rejects_malformed_id() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("ext-blob-mac").await?;
+
+    let admin = rig.admin_client()?;
+    let receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "image/png",
+            Some("sense_frame.png".to_owned()),
+            TINY_PNG.to_vec(),
+        ))
+        .await?;
+
+    let output = runtime
+        .extension_presign_blob(&ExtensionPresignBlobInput {
+            blob_id: receipt.id.as_str().to_owned(),
+        })
+        .await?;
+    assert_eq!(output.blob_id, receipt.id.as_str());
+    assert!(
+        output.presigned_url.starts_with(&rig.base_url),
+        "expected full server origin in presigned URL: {}",
+        output.presigned_url
+    );
+    assert!(
+        output.presigned_url.contains("?ticket="),
+        "expected short-lived ticket query parameter: {}",
+        output.presigned_url
+    );
+    assert!(output.expires_at_ms > 0);
+
+    let err = runtime
+        .extension_presign_blob(&ExtensionPresignBlobInput {
+            blob_id: "../invalid/blob id".to_owned(),
+        })
+        .await
+        .err()
+        .ok_or("expected malformed blob_id to be rejected")?;
+    assert!(matches!(err, HomieError::InvalidArgument(_)));
 
     runtime.shutdown().await;
     Ok(())
