@@ -595,19 +595,10 @@ export function EmbodiedBodiesTab({
         }}
         title={
           confirmTarget?.kind === 'unlock'
-            ? `解除「${confirmTarget.title}」安全锁？`
+            ? '解除安全锁'
             : confirmTarget?.kind === 'detach'
-              ? `断开「${confirmTarget.title}」的分身控制？`
-              : confirmTarget
-                ? `删除身体「${confirmTarget.title}」？`
-                : ''
-        }
-        description={
-          confirmTarget?.kind === 'unlock'
-            ? '解除后分身与小脑将恢复对该身体的动作控制权限。'
-            : confirmTarget?.kind === 'detach'
-              ? '将立即回收当前分身的独占租约并停止小脑循环。'
-              : '将永久移除该身体配置、反向 WS 凭证及关联加密环境变量。'
+              ? '断开分身控制'
+              : '删除身体'
         }
         confirmLabel={
           confirmTarget?.kind === 'unlock'
@@ -619,7 +610,28 @@ export function EmbodiedBodiesTab({
         tone={confirmTarget?.kind === 'unlock' ? 'primary' : 'danger'}
         busy={confirmBusy}
         onConfirm={handleConfirmAction}
-      />
+      >
+        {confirmTarget ? (
+          <p className="text-xs leading-relaxed text-secondary">
+            {confirmTarget.kind === 'unlock' ? (
+              <>
+                确定解除 <span className="font-medium text-primary">{confirmTarget.title}</span>{' '}
+                的安全锁？解除后分身与小脑将恢复对该身体的动作控制权限。
+              </>
+            ) : confirmTarget.kind === 'detach' ? (
+              <>
+                确定断开 <span className="font-medium text-primary">{confirmTarget.title}</span>{' '}
+                的分身控制？将立即回收当前独占租约并停止小脑循环。
+              </>
+            ) : (
+              <>
+                确定删除身体 <span className="font-medium text-primary">{confirmTarget.title}</span>
+                ？将永久移除该身体配置、反向 WS 凭证及关联加密环境变量。
+              </>
+            )}
+          </p>
+        ) : null}
+      </ConfirmDialog>
     </div>
   );
 }

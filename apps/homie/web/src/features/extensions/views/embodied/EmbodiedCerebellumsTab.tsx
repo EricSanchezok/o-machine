@@ -162,8 +162,8 @@ export function EmbodiedCerebellumsTab({
     }
   }
 
-  const deleteImpactDescription = useMemo(() => {
-    if (!deleteTarget) return '';
+  const deleteImpactNote = useMemo(() => {
+    if (!deleteTarget) return null;
     const id = deleteTarget.spec.id;
     const boundBodies = bodies
       .filter((b) => b.spec.default_cerebellum_id === id || b.session.active_cerebellum_id === id)
@@ -178,10 +178,7 @@ export function EmbodiedCerebellumsTab({
     if (affectedModes.length > 0) {
       notes.push(`正作为「${affectedModes.join('、')}」默认小脑`);
     }
-    if (notes.length > 0) {
-      return `该小脑${notes.join('，且')}。删除后对应绑定将回退或清空，并移除已存储的密钥。`;
-    }
-    return '将永久删除该小脑配置及其在 Vault 中存储的 API 密钥。';
+    return notes.length > 0 ? `当前${notes.join('，且')}，删除后对应绑定将回退或清空。` : null;
   }, [bodies, deleteTarget, modeDefaults]);
 
   if (loading) {
@@ -384,13 +381,25 @@ export function EmbodiedCerebellumsTab({
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null);
         }}
-        title={deleteTarget ? `删除小脑「${resolveCerebellumDisplayName(deleteTarget)}」？` : ''}
-        description={deleteImpactDescription}
+        title="删除小脑"
         confirmLabel="确认删除"
         tone="danger"
         busy={deleteBusy}
         onConfirm={handleConfirmDelete}
-      />
+      >
+        {deleteTarget ? (
+          <div className="space-y-2 text-xs leading-relaxed text-secondary">
+            <p>
+              确定删除小脑{' '}
+              <span className="font-medium text-primary">
+                {resolveCerebellumDisplayName(deleteTarget)}
+              </span>
+              ？将永久移除该小脑配置及其在 Vault 中存储的 API 密钥。
+            </p>
+            {deleteImpactNote ? <p className="text-err">{deleteImpactNote}</p> : null}
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </div>
   );
 }

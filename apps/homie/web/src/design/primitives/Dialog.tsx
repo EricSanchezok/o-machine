@@ -11,7 +11,7 @@ export interface DialogProps {
   description?: string;
   /** Optional pinned sub-header content (e.g. sheet tabs) rendered inside the sticky header. */
   headerExtra?: ReactNode;
-  children: ReactNode;
+  children?: ReactNode;
   footer?: ReactNode;
   /** `modal` renders centered; `sheet` slides cleanly from the right edge of Panel. */
   variant?: 'modal' | 'sheet';
@@ -36,6 +36,9 @@ export function Dialog({
   layer = 'default',
   className,
 }: DialogProps) {
+  const hasBody =
+    children !== null && children !== undefined && children !== false && children !== '';
+
   return (
     <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
       <BaseDialog.Portal>
@@ -55,7 +58,7 @@ export function Dialog({
             className,
           )}
         >
-          <div className="shrink-0 border-b border-hairline px-5 py-3.5">
+          <div className={cn('shrink-0 px-5 py-3.5', hasBody && 'border-b border-hairline')}>
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <BaseDialog.Title className="truncate text-sm font-semibold text-primary">
@@ -79,7 +82,9 @@ export function Dialog({
             {headerExtra ? <div className="mt-3">{headerExtra}</div> : null}
           </div>
 
-          <div className="homie-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+          {hasBody ? (
+            <div className="homie-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+          ) : null}
 
           {footer ? (
             <div className="flex shrink-0 items-center justify-end gap-2 border-t border-hairline px-5 py-3">
