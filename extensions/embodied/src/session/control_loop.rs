@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::contract::{
-    ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyPerceptionFrame,
+    ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyExecuteStatus, BodyPerceptionFrame,
     CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
     CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
     EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SensoryCue, SessionState,
@@ -29,6 +29,9 @@ use crate::contract::{
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
 use crate::session::hysteresis::{evaluate_axis_hysteresis, evaluate_discrete_hysteresis};
+use crate::session::steady_state::{
+    CommittedDecision, STEADY_STATE_THRESHOLD, SteadyStateAction, compute_substantive_fingerprint,
+};
 
 const MAX_CARRIED_CUES: usize = 16;
 const MAX_MERGED_CUES: usize = 12;
@@ -371,8 +374,8 @@ async fn process_single_tick(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let step_req = CerebellumStepRequest {
-        request_id: format!("req_{}_{}", body_id, ctx.step_sequence),
+    let mut step_req = CerebellumStepRequest {
+        request_id: String::new(),
         session_id: ctx
             .resolved
             .spec
@@ -380,7 +383,7 @@ async fn process_single_tick(
             .then_some(ctx.remote_session_id.clone()),
         body_id: body_id.to_owned(),
         directive_revision: ctx.directive.directive_revision,
-        step_sequence: ctx.step_sequence,
+        step_sequence: 0,
         prefix_cache_key: compute_prefix_cache_key(
             body_id,
             body_guidance.as_deref(),
@@ -424,6 +427,129 @@ async fn process_single_tick(
         recent_steps: ctx.recent_steps.clone(),
     };
 
+    // Domain-agnostic steady-state continuation: after STEADY_STATE_THRESHOLD unchanged ticks with
+    // the exact same committed decision, hold that decision locally (0ms, 0 tokens) and send a
+    // periodic local `body.execute` keepalive to satisfy Body System-0 deadman watchdogs.
+    let substantive_fp =
+        compute_substantive_fingerprint(&step_req, frame.control_revision, &ctx.resolved.spec.id);
+    match coordinator.try_steady_state_continuation(
+        body_id,
+        step_req.action_request.mode,
+        ctx.directive.directive_revision,
+        frame.control_revision,
+        &ctx.resolved.spec.id,
+        substantive_fp,
+        &frame.options,
+        &step_req.action_request.decision_axes,
+        frame.active_execution.as_ref(),
+    ) {
+        SteadyStateAction::CoastSilent => return,
+        SteadyStateAction::CoastWithKeepalive {
+            step_sequence: entry_step_seq,
+            record_entry_trace,
+            decision,
+        } => {
+            let mut execute_sequence: Option<u64> = None;
+            let mut execute_status: Option<BodyExecuteStatus> = None;
+            if let Some(exec_seq) = coordinator.claim_execute_sequence_if_active(
+                body_id,
+                ctx.directive.directive_revision,
+                frame.control_revision,
+            ) {
+                let now_ms = coordinator.now_ms();
+                let valid_until_ms = now_ms.saturating_add(
+                    i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
+                );
+                let cmd = BodyExecuteCommand {
+                    control_revision: frame.control_revision,
+                    source_perception_sequence: frame.sequence,
+                    directive_revision: ctx.directive.directive_revision,
+                    sequence: exec_seq,
+                    valid_until_ms,
+                    payload: BodyExecutePayload::Discrete {
+                        option_id: decision.option_id.clone(),
+                        axis_choices: decision.axis_choices.clone(),
+                        params: decision.params.clone(),
+                    },
+                };
+                let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
+                if let Err(err) = ctx.handle.execute(cmd).await {
+                    warn!(body_id = %body_id, error = %err, "steady-state keepalive body.execute failed");
+                    coordinator.reset_steady_state(body_id);
+                } else {
+                    execute_sequence = Some(exec_seq);
+                    let ack_wait_ms = budget_ms.clamp(250, 1_500);
+                    if let Some(Ok(Ok(ack))) = ctx
+                        .step_cancel
+                        .run_until_cancelled(tokio::time::timeout(
+                            Duration::from_millis(ack_wait_ms),
+                            ack_rx,
+                        ))
+                        .await
+                    {
+                        execute_status = Some(ack.status);
+                    }
+                    if execute_status != Some(BodyExecuteStatus::Accepted) {
+                        coordinator.reset_steady_state(body_id);
+                    }
+                }
+                if execute_status.is_none() {
+                    coordinator
+                        .cancel_pending_execute_ack(body_id, exec_seq)
+                        .await;
+                }
+            } else {
+                coordinator.reset_steady_state(body_id);
+            }
+
+            if record_entry_trace && let Some(step_seq) = entry_step_seq {
+                coordinator.record_trace(
+                    body_id,
+                    SessionTraceEntry {
+                        usage: None,
+                        axis_choices: decision.axis_choices,
+                        frame_age_ms: Some(
+                            coordinator
+                                .now_ms()
+                                .saturating_sub(frame.timestamp_ms)
+                                .max(0),
+                        ),
+                        timestamp_ms: coordinator.now_ms(),
+                        body_id: body_id.to_owned(),
+                        directive_revision: ctx.directive.directive_revision,
+                        step_sequence: step_seq,
+                        perception_sequence: frame.sequence,
+                        cerebellum_id: decision.cerebellum_id,
+                        latency_ms: 0,
+                        option_count: frame.options.len(),
+                        selected_option_id: Some(decision.option_id),
+                        top1_probability: None,
+                        normalized_entropy: None,
+                        disposition: HysteresisDecisionKind::SteadyStateContinued,
+                        execute_status,
+                        execute_sequence,
+                        escalation_code: None,
+                        note: Some(format!(
+                            "steady-state continuation active after {STEADY_STATE_THRESHOLD} unchanged ticks"
+                        )),
+                    },
+                );
+            }
+            return;
+        }
+        SteadyStateAction::EvaluateRemote => {}
+    }
+
+    let Some(step_sequence) = coordinator.commit_cerebellum_step_sequence(
+        body_id,
+        ctx.directive.directive_revision,
+        &ctx.resolved.spec.id,
+    ) else {
+        return;
+    };
+    step_req.step_sequence = step_sequence;
+    step_req.request_id = format!("req_{body_id}_{step_sequence}");
+
     let response = match coordinator
         .execute_cerebellum_step(
             &ctx.resolved,
@@ -438,6 +564,7 @@ async fn process_single_tick(
         Ok(resp) => resp,
         Err(EmbodiedError::Cancelled) => return,
         Err(err) => {
+            coordinator.reset_steady_state(body_id);
             warn!(
                 body_id = %body_id,
                 cerebellum_id = %ctx.resolved.spec.id,
@@ -448,7 +575,7 @@ async fn process_single_tick(
                 .record_failed_step(
                     body_id,
                     ctx.directive.directive_revision,
-                    ctx.step_sequence,
+                    step_sequence,
                     frame.sequence,
                     &ctx.resolved.spec.id,
                     frame.options.len(),
@@ -490,7 +617,7 @@ async fn process_single_tick(
                 timestamp_ms: coordinator.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision: response.directive_revision,
-                step_sequence: ctx.step_sequence,
+                step_sequence,
                 perception_sequence: frame.sequence,
                 cerebellum_id: response.cerebellum_id.clone(),
                 latency_ms: response.latency_ms,
@@ -543,7 +670,7 @@ async fn process_single_tick(
                 timestamp_ms: coordinator.now_ms(),
                 body_id: body_id.to_owned(),
                 directive_revision: response.directive_revision,
-                step_sequence: ctx.step_sequence,
+                step_sequence,
                 perception_sequence: frame.sequence,
                 cerebellum_id: response.cerebellum_id.clone(),
                 latency_ms: response.latency_ms,
@@ -762,6 +889,33 @@ async fn process_single_tick(
         }
     };
 
+    let steady_decision = (matches!(
+        response.decision.mode,
+        ActionMode::DiscreteChoice | ActionMode::StructuredCommand
+    ) && matches!(
+        disposition,
+        HysteresisDecisionKind::Executed
+            | HysteresisDecisionKind::HeldByCommitWindow
+            | HysteresisDecisionKind::HeldByNonInterruptible
+    ) && escalation_decision.is_none()
+        && !frame.active_execution.as_ref().is_some_and(|a| a.stalled)
+        && execute_status.is_none_or(|s| s == BodyExecuteStatus::Accepted))
+    .then(|| {
+        response
+            .decision
+            .selected_option_id
+            .as_ref()
+            .map(|option_id| CommittedDecision {
+                directive_revision: current_rev,
+                control_revision: frame.control_revision,
+                cerebellum_id: response.cerebellum_id.clone(),
+                option_id: option_id.clone(),
+                axis_choices: effective_axis_choices.clone(),
+                params: response.decision.params.clone(),
+            })
+    })
+    .flatten();
+
     coordinator.record_trace(
         body_id,
         SessionTraceEntry {
@@ -776,7 +930,7 @@ async fn process_single_tick(
             timestamp_ms: coordinator.now_ms(),
             body_id: body_id.to_owned(),
             directive_revision: response.directive_revision,
-            step_sequence: ctx.step_sequence,
+            step_sequence,
             perception_sequence: frame.sequence,
             cerebellum_id: response.cerebellum_id.clone(),
             latency_ms: response.latency_ms,
@@ -791,6 +945,12 @@ async fn process_single_tick(
             note: trace_note,
         },
     );
+
+    if let Some(committed) = steady_decision {
+        coordinator.record_steady_state_sample(body_id, substantive_fp, committed);
+    } else {
+        coordinator.reset_steady_state(body_id);
+    }
 
     if let Some(decision) = escalation_decision {
         coordinator

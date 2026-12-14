@@ -98,6 +98,9 @@ pub enum HysteresisDecisionKind {
     DroppedStaleRevision,
     /// Remote Cerebellum invocation failed (timeout, transport error, or invalid output).
     StepFailed,
+    /// Continued holding the committed decision without invoking the remote Cerebellum after
+    /// consecutive identical substantive perception ticks.
+    SteadyStateContinued,
 }
 
 impl HysteresisDecisionKind {
@@ -114,6 +117,7 @@ impl HysteresisDecisionKind {
             Self::SuppressedByBrainTool => "suppressed_by_brain_tool",
             Self::DroppedStaleRevision => "dropped_stale_revision",
             Self::StepFailed => "step_failed",
+            Self::SteadyStateContinued => "steady_state_continued",
         }
     }
 }
@@ -232,6 +236,9 @@ pub struct SessionSnapshot {
     pub last_summary_preview: Option<String>,
     /// Total Cerebellum steps evaluated in this session.
     pub total_steps: u64,
+    /// Total perception ticks continued locally in steady state without remote Cerebellum calls.
+    #[serde(default)]
+    pub steady_state_continued_ticks: u64,
     /// Total stale responses dropped due to `directive_revision` or `control_revision` mismatch.
     pub stale_dropped_steps: u64,
     /// Total escalations dispatched to the bound Bot.

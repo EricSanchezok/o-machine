@@ -1099,6 +1099,14 @@ fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResul
         serde_json::to_string(&HysteresisDecisionKind::HaltedByEscalation)?,
         "\"halted_by_escalation\""
     );
+    assert_eq!(
+        serde_json::to_string(&HysteresisDecisionKind::SteadyStateContinued)?,
+        "\"steady_state_continued\""
+    );
+    assert_eq!(
+        HysteresisDecisionKind::SteadyStateContinued.as_str(),
+        "steady_state_continued"
+    );
     Ok(())
 }
 

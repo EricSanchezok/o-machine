@@ -68,6 +68,13 @@ impl EscalationGate {
         self.last_emitted_ms.clear();
     }
 
+    /// Returns `true` when either Gate 1 or Gate 2 has a multi-tick confirmation in progress.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_pending(&self) -> bool {
+        self.pending_code_ticks > 0 || self.uncertain_ticks > 0
+    }
+
     /// Evaluates Gate 1 (explicit Cerebellum escalation) and Gate 2 (confidence / entropy / stalled).
     #[allow(clippy::too_many_lines)]
     pub(crate) fn evaluate_cerebellum_step(

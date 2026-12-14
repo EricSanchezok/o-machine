@@ -7,7 +7,7 @@
 //! - Separated operator vs Body safety locks (`SafetyLocked <-> ReadyIdle`) and emergency hold.
 //! - Monotonic `directive_revision`, single-in-flight control loop orchestration, and S1/S2
 //!   arbitration with immediate `CancelToken` preemption on `Emergency` or `PausedByHuman`.
-//! - Modularized across `state`, `reconnect`, `takeover`, `dialogue`, `observe`,
+//! - Modularized across `state`, `steady_state`, `reconnect`, `takeover`, `dialogue`, `observe`,
 //!   `escalation_dispatch`, `control_loop`, `escalation`, `hysteresis`, and `recorder`.
 
 pub(crate) mod control_loop;
@@ -19,6 +19,7 @@ mod observe;
 mod reconnect;
 pub(crate) mod recorder;
 mod state;
+pub(crate) mod steady_state;
 mod takeover;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +53,7 @@ use crate::session::state::{
     BodySession, BrainCallGuard, ControlTickContext, KnownLabel, LastDispatchedChunk,
     LoopTaskHandle, ToolLeaseGuard, bodies_bound_to_bot,
 };
+use crate::session::steady_state::{CommittedDecision, SteadyStateAction};
 
 /// Outcome of `set_directive`: either applied normally or intercepted pre-commit by newer
 /// relevant dialogue / pending dialogue tail.
@@ -226,6 +228,7 @@ impl SessionCoordinator {
             }
             if frame.control_revision > session.control_revision {
                 session.axis_commits.clear();
+                session.steady_state.reset();
             }
             session.control_revision = frame.control_revision;
             session.last_perception_sequence = frame.sequence;
@@ -701,6 +704,7 @@ impl SessionCoordinator {
             session.hold_reason = None;
             session.brain_turn_yield_until_ms = None;
             session.axis_commits.clear();
+            session.steady_state.reset();
             session.escalation_gate.reset_for_new_directive();
             session.last_used_cerebellum_id = new_cid;
             if session.active_mutating_tools.is_empty() {
@@ -914,6 +918,7 @@ impl SessionCoordinator {
                     session.pre_tool_state = Some(session.state);
                 }
                 session.state = SessionState::BrainToolActive;
+                session.steady_state.reset();
                 session.active_mutating_tools.insert(token_id);
             }
             session
@@ -1143,6 +1148,7 @@ impl SessionCoordinator {
                 last_perception_at_ms: session.last_perception_at_ms,
                 last_summary_preview: session.last_summary_preview.clone(),
                 total_steps: session.total_steps,
+                steady_state_continued_ticks: session.steady_state_continued_ticks,
                 stale_dropped_steps: session.stale_dropped_steps,
                 total_escalations: session.total_escalations,
                 hold_reason: session.hold_reason.clone(),
@@ -1169,6 +1175,7 @@ impl SessionCoordinator {
                 last_perception_at_ms: None,
                 last_summary_preview: None,
                 total_steps: 0,
+                steady_state_continued_ticks: 0,
                 stale_dropped_steps: 0,
                 total_escalations: 0,
                 hold_reason: None,
@@ -1482,26 +1489,6 @@ impl SessionCoordinator {
             return None;
         }
 
-        // Commit step counters and active cerebellum ID atomically — bail out if the session
-        // paused, locked, or switched directive_revision while resolving.
-        let step_sequence = {
-            let mut sessions = self
-                .sessions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let s = sessions.get_mut(body_id)?;
-            if s.state != SessionState::CerebellumActive
-                || s.is_safety_locked()
-                || s.directive_revision != directive.directive_revision
-            {
-                return None;
-            }
-            s.step_sequence = s.step_sequence.saturating_add(1);
-            s.total_steps = s.total_steps.saturating_add(1);
-            s.last_used_cerebellum_id = Some(resolved.spec.id.clone());
-            s.step_sequence
-        };
-
         let hysteresis = HysteresisPolicy::resolve(
             runtime_cfg.default_switch_margin,
             runtime_cfg.default_min_commit_ms,
@@ -1516,13 +1503,141 @@ impl SessionCoordinator {
             handle,
             hysteresis,
             runtime_cfg,
-            step_sequence,
             remote_session_id,
             step_cancel,
             rtc_frozen_prefix,
             recent_steps,
             axis_commits,
         })
+    }
+
+    /// Checks whether the current perception tick can continue holding the committed decision in
+    /// steady state without invoking the remote Cerebellum.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_steady_state_continuation(
+        &self,
+        body_id: &str,
+        mode: ActionMode,
+        directive_revision: u64,
+        control_revision: u64,
+        cerebellum_id: &str,
+        fingerprint: [u8; 32],
+        options: &[crate::contract::DiscreteOption],
+        decision_axes: &[crate::contract::DecisionAxisSpec],
+        active_execution: Option<&crate::contract::ActiveExecution>,
+    ) -> SteadyStateAction {
+        let now_ms = self.now_ms();
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(s) = sessions.get_mut(body_id) else {
+            return SteadyStateAction::EvaluateRemote;
+        };
+        if s.state != SessionState::CerebellumActive
+            || s.is_safety_locked()
+            || s.directive_revision != directive_revision
+            || s.control_revision != control_revision
+        {
+            s.steady_state.reset();
+            return SteadyStateAction::EvaluateRemote;
+        }
+        let action = s.steady_state.check_continuation(
+            mode,
+            directive_revision,
+            control_revision,
+            cerebellum_id,
+            fingerprint,
+            options,
+            decision_axes,
+            active_execution,
+            s.escalation_gate.has_pending(),
+            now_ms,
+        );
+        match action {
+            SteadyStateAction::EvaluateRemote => SteadyStateAction::EvaluateRemote,
+            SteadyStateAction::CoastSilent => {
+                s.steady_state_continued_ticks = s.steady_state_continued_ticks.saturating_add(1);
+                SteadyStateAction::CoastSilent
+            }
+            SteadyStateAction::CoastWithKeepalive {
+                record_entry_trace,
+                decision,
+                ..
+            } => {
+                s.steady_state_continued_ticks = s.steady_state_continued_ticks.saturating_add(1);
+                let step_sequence = record_entry_trace.then(|| {
+                    s.step_sequence = s.step_sequence.saturating_add(1);
+                    s.step_sequence
+                });
+                SteadyStateAction::CoastWithKeepalive {
+                    step_sequence,
+                    record_entry_trace,
+                    decision,
+                }
+            }
+        }
+    }
+
+    /// Atomically commits `step_sequence`, `total_steps`, and `last_used_cerebellum_id` right
+    /// before invoking the Cerebellum driver on a non-coasted tick.
+    pub(crate) fn commit_cerebellum_step_sequence(
+        &self,
+        body_id: &str,
+        directive_revision: u64,
+        cerebellum_id: &str,
+    ) -> Option<u64> {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = sessions.get_mut(body_id)?;
+        if s.state != SessionState::CerebellumActive
+            || s.is_safety_locked()
+            || s.directive_revision != directive_revision
+        {
+            return None;
+        }
+        s.step_sequence = s.step_sequence.saturating_add(1);
+        s.total_steps = s.total_steps.saturating_add(1);
+        s.last_used_cerebellum_id = Some(cerebellum_id.to_owned());
+        Some(s.step_sequence)
+    }
+
+    /// Advances or starts the steady-state streak after a clean, non-escalating Cerebellum tick.
+    pub(crate) fn record_steady_state_sample(
+        &self,
+        body_id: &str,
+        fingerprint: [u8; 32],
+        decision: CommittedDecision,
+    ) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = sessions.get_mut(body_id) {
+            if s.state == SessionState::CerebellumActive
+                && !s.is_safety_locked()
+                && s.directive_revision == decision.directive_revision
+                && s.control_revision == decision.control_revision
+                && !s.escalation_gate.has_pending()
+            {
+                s.steady_state.record_decision(fingerprint, decision);
+            } else {
+                s.steady_state.reset();
+            }
+        }
+    }
+
+    /// Clears steady-state tracking so the next perception evaluates the Cerebellum freshly.
+    pub(crate) fn reset_steady_state(&self, body_id: &str) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = sessions.get_mut(body_id) {
+            s.steady_state.reset();
+        }
     }
 
     pub(crate) fn record_action_chunk_dispatch(

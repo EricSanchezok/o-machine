@@ -23,6 +23,7 @@ use crate::session::control_loop::LatestPerceptionSlot;
 use crate::session::escalation::EscalationGate;
 use crate::session::hysteresis::{CommittedAxisValue, HysteresisPolicy};
 use crate::session::recorder::SessionRecorder;
+use crate::session::steady_state::SteadyStateTracker;
 
 /// Snapshot passed to a single control-loop tick so zero locks are held across remote HTTP RTT.
 pub(crate) struct ControlTickContext {
@@ -32,7 +33,6 @@ pub(crate) struct ControlTickContext {
     pub(crate) handle: BodyConnectionHandle,
     pub(crate) hysteresis: HysteresisPolicy,
     pub(crate) runtime_cfg: EmbodiedRuntimeConfig,
-    pub(crate) step_sequence: u64,
     pub(crate) remote_session_id: String,
     pub(crate) step_cancel: CancelToken,
     pub(crate) rtc_frozen_prefix: Vec<Vec<f32>>,
@@ -224,6 +224,7 @@ pub(super) struct BodySession {
     pub(super) last_perception_at_ms: Option<i64>,
     pub(super) last_summary_preview: Option<String>,
     pub(super) total_steps: u64,
+    pub(super) steady_state_continued_ticks: u64,
     pub(super) stale_dropped_steps: u64,
     pub(super) total_escalations: u64,
     pub(super) hold_reason: Option<String>,
@@ -244,6 +245,7 @@ pub(super) struct BodySession {
     pub(super) brain_turn_yield_until_ms: Option<i64>,
     pub(super) last_action_chunk: Option<LastDispatchedChunk>,
     pub(super) axis_commits: BTreeMap<String, CommittedAxisValue>,
+    pub(super) steady_state: SteadyStateTracker,
     pub(super) escalation_gate: EscalationGate,
     pub(super) dialogue: DialogueWatermarkState,
     pub(super) recorder: SessionRecorder,
@@ -272,6 +274,7 @@ impl BodySession {
             last_perception_at_ms: None,
             last_summary_preview: None,
             total_steps: 0,
+            steady_state_continued_ticks: 0,
             stale_dropped_steps: 0,
             total_escalations: 0,
             hold_reason: None,
@@ -285,6 +288,7 @@ impl BodySession {
             brain_turn_yield_until_ms: None,
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
+            steady_state: SteadyStateTracker::default(),
             escalation_gate: EscalationGate::default(),
             dialogue: DialogueWatermarkState::default(),
             recorder: SessionRecorder::new(trace_capacity),
@@ -349,6 +353,7 @@ impl BodySession {
         self.is_default_activity = true;
         self.state = SessionState::CerebellumActive;
         self.axis_commits.clear();
+        self.steady_state.reset();
         self.escalation_gate.reset_for_new_directive();
         true
     }
@@ -382,6 +387,7 @@ impl BodySession {
         self.state = next_state;
         self.brain_turn_yield_until_ms = None;
         self.axis_commits.clear();
+        self.steady_state.reset();
         self.human_takeover_realtime_session_id = None;
         self.human_takeover_floor_epoch = None;
         if hold_reason.is_some() {
@@ -405,6 +411,7 @@ impl BodySession {
         self.directive = None;
         self.is_default_activity = false;
         self.axis_commits.clear();
+        self.steady_state.reset();
         self.directive_revision = self.directive_revision.saturating_add(1);
         if matches!(
             self.state,
