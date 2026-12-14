@@ -16,6 +16,14 @@ export const SPRING_FLUID: Transition = {
   mass: 0.9,
 };
 
+/** Tactile IM bubble spring: brisk launch with subtle organic settle. */
+export const SPRING_BUBBLE: Transition = {
+  type: 'spring',
+  stiffness: 440,
+  damping: 28,
+  mass: 0.72,
+};
+
 /** Smooth ease for organic ambient aura opacity/scale transitions. */
 export const EASE_AURA: Transition = {
   duration: 0.5,
@@ -38,4 +46,28 @@ export const ITEM_VARIANTS = {
   initial: { opacity: 0, y: 8 },
   animate: { opacity: 1, y: 0 },
   exit: { opacity: 0, scale: 0.97 },
+} as const;
+
+/** Outgoing user bubble entrance (blooms up from bottom-right near composer). */
+export const OUTGOING_BUBBLE_VARIANTS = {
+  initial: { opacity: 0, y: 12, x: 8, scale: 0.94 },
+  animate: { opacity: 1, y: 0, x: 0, scale: 1 },
+} as const;
+
+/** Incoming O-Machine bubble entrance (blooms up from bottom-left). */
+export const INCOMING_BUBBLE_VARIANTS = {
+  initial: { opacity: 0, y: 12, x: -8, scale: 0.94 },
+  animate: { opacity: 1, y: 0, x: 0, scale: 1 },
+} as const;
+
+/** Incoming typing-dots bubble enter/exit (tucks smoothly away as reply lands). */
+export const TYPING_BUBBLE_VARIANTS = {
+  initial: { opacity: 0, y: 8, scale: 0.86 },
+  animate: { opacity: 1, y: 0, scale: 1 },
+  exit: {
+    opacity: 0,
+    y: -4,
+    scale: 0.88,
+    transition: { duration: 0.14, ease: 'easeOut' as const },
+  },
 } as const;

@@ -12,8 +12,9 @@ import { cn } from '@/design/cn';
 import { ArrowDownIcon, CheckIcon, CopyIcon } from '@/design/icons';
 import { Markdown } from '@/design/Markdown';
 import {
+  type AttachmentChatPart,
   formatTimeDivider,
-  renderAttachmentPart,
+  MessageAttachmentGroup,
   shouldShowTimeDivider,
 } from '@/design/MessageAttachments';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
@@ -73,7 +74,7 @@ function BotMessageItem({
         {originLabel ? (
           <span className="pr-0.5 text-2xs leading-none text-muted select-none">{originLabel}</span>
         ) : null}
-        <div className="flex max-w-full items-end justify-end gap-1.5">
+        <div className="flex w-full max-w-full items-end justify-end gap-1.5">
           <CopyTextButton text={copyableText} />
           <UserMessageContent msgId={message.id} parts={message.parts} />
         </div>
@@ -84,6 +85,15 @@ function BotMessageItem({
   const hasProcess = Boolean(
     message.process && (message.process.items.length > 0 || message.process.lastError),
   );
+  const attachments: AttachmentChatPart[] = [];
+  const texts: string[] = [];
+  for (const part of message.parts) {
+    if (part.type === 'attachment') {
+      attachments.push(part);
+    } else if (part.text.length > 0) {
+      texts.push(part.text);
+    }
+  }
 
   return (
     <motion.div
@@ -100,7 +110,7 @@ function BotMessageItem({
           </div>
         ) : null}
 
-        {message.parts.length > 0 ? (
+        {attachments.length > 0 || texts.length > 0 ? (
           <div className="flex max-w-full items-end gap-1.5">
             <div
               className={cn(
@@ -108,14 +118,13 @@ function BotMessageItem({
                 copyableText ? 'max-w-[calc(100%-30px)]' : 'max-w-[94%]',
               )}
             >
-              {message.parts.map((part, idx) =>
-                part.type === 'text' ? (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-                  <Markdown key={`${message.id}-p-${idx}`}>{part.text}</Markdown>
-                ) : (
-                  renderAttachmentPart(message.id, part)
-                ),
-              )}
+              {attachments.length > 0 ? (
+                <MessageAttachmentGroup msgId={message.id} parts={attachments} align="start" />
+              ) : null}
+              {texts.map((text, idx) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: message text parts are immutable positional segments
+                <Markdown key={`${message.id}-p-${idx}`}>{text}</Markdown>
+              ))}
             </div>
             {copyableText ? (
               <div className="shrink-0 pb-0.5">

@@ -6,10 +6,10 @@ import type { ChatPart } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { resolveFileMeta } from '@/design/fileMeta';
 import { fileBasename } from '@/design/format';
-import { CloseIcon, FileIcon, FileVideoIcon } from '@/design/icons';
+import { CloseIcon, FileVideoIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
 
-const TIME_DIVIDER_GAP_MS = 15 * 60 * 1000;
+const TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
 
 export type AttachmentChatPart = Extract<ChatPart, { type: 'attachment' }>;
 
@@ -43,13 +43,14 @@ export function formatTimeDivider(timestampMs: number): string {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${hm}`;
 }
 
-/** Returns `true` when a time divider should appear between two adjacent messages. */
+/** Returns `true` when a time divider should appear above a message (first message or >= 5m / day gap). */
 export function shouldShowTimeDivider(
   prevTimestampMs: number | undefined,
   currentTimestampMs: number,
 ): boolean {
-  if (prevTimestampMs === undefined) return false;
-  if (currentTimestampMs <= 0 || prevTimestampMs <= 0) return false;
+  if (currentTimestampMs <= 0) return false;
+  if (prevTimestampMs === undefined) return true;
+  if (prevTimestampMs <= 0) return false;
   if (currentTimestampMs - prevTimestampMs >= TIME_DIVIDER_GAP_MS) return true;
   return !isSameCalendarDay(new Date(prevTimestampMs), new Date(currentTimestampMs));
 }
@@ -254,19 +255,23 @@ export function ComposerAttachmentStrip({
   );
 }
 
-export interface UserAttachmentGroupProps {
+export interface MessageAttachmentGroupProps {
   msgId: string;
   parts: readonly AttachmentChatPart[];
   align?: 'start' | 'end';
 }
 
 /**
- * Renders User message attachments cleanly outside the collapsible text block:
+ * Renders message attachments cleanly outside text blocks for both User and Assistant turns:
  * - Ready images form a clean thumbnail (1 image) or compact 2-column grid (2+ images).
  * - Ready videos render inline controls with semantic video iconography.
  * - Non-media files (and hydrating blobs) render unified `AttachmentFileCard` chips.
  */
-export function UserAttachmentGroup({ msgId, parts, align = 'end' }: UserAttachmentGroupProps) {
+export function MessageAttachmentGroup({
+  msgId,
+  parts,
+  align = 'end',
+}: MessageAttachmentGroupProps) {
   if (parts.length === 0) return null;
 
   const images: (AttachmentChatPart & { presignedUrl: string })[] = [];
@@ -374,84 +379,4 @@ export function UserAttachmentGroup({ msgId, parts, align = 'end' }: UserAttachm
       ) : null}
     </div>
   );
-}
-
-/** Assistant multimodal attachment renderer (kept untouched while User attachments use `UserAttachmentGroup`). */
-export function renderAttachmentPart(msgId: string, part: AttachmentChatPart) {
-  const isImage = part.mime.startsWith('image/') && Boolean(part.presignedUrl);
-  if (isImage && part.presignedUrl) {
-    const url = part.presignedUrl;
-    return (
-      <a
-        key={`${msgId}-img-${part.blobId}`}
-        href={url}
-        target="_blank"
-        rel="noreferrer"
-        onClick={(ev) => handleExternalLinkClick(url, ev)}
-        className="block overflow-hidden rounded-md shadow-float transition-opacity hover:opacity-90"
-      >
-        <img
-          src={url}
-          alt={part.name ?? 'attachment'}
-          loading="lazy"
-          className="max-h-56 max-w-full rounded-md object-cover"
-        />
-      </a>
-    );
-  }
-
-  const isVideo = part.mime.startsWith('video/') && Boolean(part.presignedUrl);
-  if (isVideo && part.presignedUrl) {
-    const url = part.presignedUrl;
-    return (
-      <div key={`${msgId}-vid-${part.blobId}`} className="space-y-1">
-        {/* biome-ignore lint/a11y/useMediaCaption: user-uploaded personal video attachments have no caption track */}
-        <video
-          src={url}
-          controls
-          preload="metadata"
-          playsInline
-          className="max-h-56 max-w-full rounded-md bg-wash shadow-float"
-        />
-        {part.name ? (
-          <a
-            href={url}
-            target="_blank"
-            rel="noreferrer"
-            onClick={(ev) => handleExternalLinkClick(url, ev)}
-            className="inline-flex max-w-full items-center gap-1 text-2xs text-muted transition-colors hover:text-secondary"
-          >
-            <FileIcon className="h-3 w-3 shrink-0" />
-            <span className="truncate">{part.name}</span>
-          </a>
-        ) : null}
-      </div>
-    );
-  }
-
-  const label = part.name ?? part.blobId.slice(0, 14);
-  const content = (
-    <span className="inline-flex items-center gap-1.5 rounded-pill bg-wash px-3 py-1 text-xs text-secondary">
-      <FileIcon className="h-3.5 w-3.5 shrink-0 text-muted" />
-      <span className="max-w-48 truncate">{label}</span>
-    </span>
-  );
-
-  if (part.presignedUrl) {
-    const url = part.presignedUrl;
-    return (
-      <a
-        key={`${msgId}-file-${part.blobId}`}
-        href={url}
-        target="_blank"
-        rel="noreferrer"
-        onClick={(ev) => handleExternalLinkClick(url, ev)}
-        className="inline-block transition-opacity hover:opacity-80"
-      >
-        {content}
-      </a>
-    );
-  }
-
-  return <span key={`${msgId}-file-${part.blobId}`}>{content}</span>;
 }

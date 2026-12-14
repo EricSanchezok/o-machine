@@ -164,24 +164,29 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
         {replyTarget ? (
           <motion.div
             key="chat-reply-bar"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 6 }}
+            initial={{ opacity: 0, height: 0, y: 4 }}
+            animate={{ opacity: 1, height: 'auto', y: 0 }}
+            exit={{ opacity: 0, height: 0, y: 4 }}
             transition={SPRING_FLUID}
-            className="mb-2 flex items-center justify-between gap-2 rounded-md bg-wash px-3 py-1.5 text-xs"
+            className="overflow-hidden"
           >
-            <span className="flex min-w-0 items-center gap-1.5 text-secondary">
-              <ReplyIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span className="truncate">{replyTarget.preview}</span>
-            </span>
-            <button
-              type="button"
-              aria-label="取消引用"
-              onClick={onClearReplyTarget}
-              className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
-            >
-              <CloseIcon className="h-3 w-3" />
-            </button>
+            <div className="mb-2 flex items-center">
+              <div className="inline-flex max-w-[min(100%,420px)] items-center gap-1.5 rounded-pill bg-wash py-1 pr-1.5 pl-2.5 text-2xs">
+                <ReplyIcon className="h-3 w-3 shrink-0 text-muted" />
+                <span className="shrink-0 font-medium text-muted">{replyTarget.senderLabel}</span>
+                <span className="min-w-0 truncate text-secondary">{replyTarget.preview}</span>
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.86 }}
+                  transition={SPRING_SNAPPY}
+                  aria-label="取消引用"
+                  onClick={onClearReplyTarget}
+                  className="ml-0.5 flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
+                >
+                  <CloseIcon className="h-2.5 w-2.5" />
+                </motion.button>
+              </div>
+            </div>
           </motion.div>
         ) : null}
       </AnimatePresence>

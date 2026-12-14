@@ -32,7 +32,7 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
   const rawText = extractTextContent(children).replace(/\n$/, '');
 
   return (
-    <div className="my-3 overflow-hidden rounded-md bg-wash">
+    <div className="homie-code-block my-3 overflow-hidden rounded-sm bg-wash first:mt-0 last:mb-0">
       <div className="flex items-center justify-between border-b border-hairline px-3 py-1.5">
         <span className="font-mono text-2xs text-muted select-none">{lang || 'text'}</span>
         <button
@@ -110,18 +110,22 @@ const MARKDOWN_COMPONENTS: Components = {
   h4: ({ children }) => (
     <h4 className="mt-2.5 mb-1 text-sm font-medium text-primary first:mt-0">{children}</h4>
   ),
-  hr: () => <hr className="my-4 border-0 border-t border-hairline" />,
-  ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
-  ol: ({ children }) => <ol className="my-2 list-decimal space-y-1 pl-5">{children}</ol>,
+  hr: () => <hr className="my-4 border-0 border-t border-hairline first:mt-0 last:mb-0" />,
+  ul: ({ children }) => (
+    <ul className="my-2 list-disc space-y-1 pl-5 first:mt-0 last:mb-0">{children}</ul>
+  ),
+  ol: ({ children }) => (
+    <ol className="my-2 list-decimal space-y-1 pl-5 first:mt-0 last:mb-0">{children}</ol>
+  ),
   li: ({ children }) => <li className="leading-relaxed">{children}</li>,
   blockquote: ({ children }) => (
-    <blockquote className="my-2.5 border-l-2 border-hairline pl-3.5 text-secondary">
+    <blockquote className="my-2.5 border-l-2 border-hairline pl-3.5 text-secondary first:mt-0 last:mb-0">
       {children}
     </blockquote>
   ),
   pre: ({ children }) => <CodeBlockPre>{children}</CodeBlockPre>,
   table: ({ children }) => (
-    <div className="my-3 overflow-x-auto rounded-md bg-wash/45">
+    <div className="my-3 overflow-x-auto rounded-md bg-wash/45 first:mt-0 last:mb-0">
       <table className="w-full border-collapse text-left text-xs">{children}</table>
     </div>
   ),
