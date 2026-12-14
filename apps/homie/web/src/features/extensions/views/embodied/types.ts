@@ -40,7 +40,8 @@ export type HysteresisDecisionKind =
   | 'halted_by_escalation'
   | 'suppressed_by_brain_tool'
   | 'dropped_stale_revision'
-  | 'step_failed';
+  | 'step_failed'
+  | 'steady_state_continued';
 
 export type BodyExecuteStatus = 'deferred' | 'accepted' | 'stale_dropped' | 'safety_rejected';
 
@@ -150,6 +151,7 @@ export interface SessionSnapshot {
   last_perception_at_ms?: number | null;
   last_summary_preview?: string | null;
   total_steps: number;
+  steady_state_continued_ticks?: number;
   stale_dropped_steps: number;
   total_escalations: number;
   hold_reason?: string | null;
@@ -513,7 +515,24 @@ export const HYSTERESIS_DISPOSITION_META: Record<HysteresisDecisionKind, TraceDi
     showPill: true,
   },
   step_failed: { label: '步骤失败', dotTone: 'err', badgeTone: 'err', showPill: true },
+  steady_state_continued: {
+    label: '稳态续行',
+    dotTone: 'idle',
+    badgeTone: 'neutral',
+    showPill: false,
+  },
 };
+
+export function resolveTraceDispositionMeta(disposition: string): TraceDispositionMeta {
+  const known = HYSTERESIS_DISPOSITION_META[disposition as HysteresisDecisionKind];
+  if (known) return known;
+  return {
+    label: disposition || '未知',
+    dotTone: 'idle',
+    badgeTone: 'neutral',
+    showPill: true,
+  };
+}
 
 export const EXECUTE_STATUS_LABELS: Record<BodyExecuteStatus, string> = {
   accepted: '已接受',
@@ -521,6 +540,10 @@ export const EXECUTE_STATUS_LABELS: Record<BodyExecuteStatus, string> = {
   stale_dropped: '过期丢弃',
   safety_rejected: '安全拦截',
 };
+
+export function resolveExecuteStatusLabel(status: string): string {
+  return EXECUTE_STATUS_LABELS[status as BodyExecuteStatus] ?? status;
+}
 
 export function formatWsUrl(listenAddr: string | null | undefined): string | null {
   const trimmed = listenAddr?.trim();

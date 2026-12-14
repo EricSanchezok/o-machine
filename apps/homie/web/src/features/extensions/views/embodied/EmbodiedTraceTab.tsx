@@ -25,11 +25,11 @@ import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   type BodySummary,
   type CerebellumSummary,
-  EXECUTE_STATUS_LABELS,
-  HYSTERESIS_DISPOSITION_META,
   isBodyActive,
   resolveBodyDisplayName,
   resolveCerebellumDisplayName,
+  resolveExecuteStatusLabel,
+  resolveTraceDispositionMeta,
   type SessionTraceEntry,
   type SessionTraceResponse,
 } from '@/features/extensions/views/embodied/types';
@@ -327,7 +327,7 @@ export function EmbodiedTraceTab({
       ) : (
         <div className="space-y-1.5">
           {visibleEntries.map((entry) => {
-            const meta = HYSTERESIS_DISPOSITION_META[entry.disposition];
+            const meta = resolveTraceDispositionMeta(entry.disposition);
             const expanded = expandedSeq === entry.step_sequence;
             const isSwitched = switchedSeqs.has(entry.step_sequence);
             const hasEscalation = Boolean(entry.escalation_code);
@@ -425,7 +425,7 @@ export function EmbodiedTraceTab({
                       </span>
                       <span>判定 {meta.label}</span>
                       {entry.execute_status ? (
-                        <span>回执 {EXECUTE_STATUS_LABELS[entry.execute_status]}</span>
+                        <span>回执 {resolveExecuteStatusLabel(entry.execute_status)}</span>
                       ) : null}
                       {typeof entry.frame_age_ms === 'number' ? (
                         <span className="font-mono">帧龄 {entry.frame_age_ms} ms</span>
