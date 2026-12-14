@@ -38,7 +38,7 @@ pub(crate) fn compose_foreground_system(surface: &TurnSurface) -> Vec<Part> {
         && let Some(skills_part) = render_skills_section(
             "# Delegatable Bot Skills",
             Some(
-                "Use these exact names in `skills` when granting access (and include any listed required capability groups in `groups`).",
+                "Use these exact names in `skills` when granting access (include every listed required capability group in `groups`, choosing one provider whenever `one of (...)` is shown).",
             ),
             &surface.skills,
             Some(&surface.skill_required_groups),

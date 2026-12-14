@@ -99,7 +99,7 @@ pub(crate) fn render_skills_section(
     heading: &str,
     guidance: Option<&str>,
     skills: &[SkillSummary],
-    required_groups: Option<&BTreeMap<String, Vec<String>>>,
+    required_groups: Option<&BTreeMap<String, Vec<Vec<String>>>>,
 ) -> Option<Part> {
     if skills.is_empty() {
         return None;
@@ -113,11 +113,24 @@ pub(crate) fn render_skills_section(
     for item in skills {
         out.push_str("\n- ");
         out.push_str(&item.name);
-        if let Some(groups) = required_groups
+        if let Some(clauses) = required_groups
             .and_then(|map| map.get(&item.name))
-            .filter(|groups| !groups.is_empty())
+            .filter(|clauses| !clauses.is_empty())
         {
-            let _ = write!(out, " [requires groups: {}]", groups.join(", "));
+            let formatted: Vec<String> = clauses
+                .iter()
+                .filter(|clause| !clause.is_empty())
+                .map(|clause| {
+                    if clause.len() == 1 {
+                        clause[0].clone()
+                    } else {
+                        format!("one of ({})", clause.join(" | "))
+                    }
+                })
+                .collect();
+            if !formatted.is_empty() {
+                let _ = write!(out, " [requires groups: {}]", formatted.join(", "));
+            }
         }
         out.push_str(": ");
         out.push_str(&item.description);

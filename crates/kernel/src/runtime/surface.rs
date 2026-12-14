@@ -34,9 +34,10 @@ pub(crate) struct TurnSurface {
     pub(crate) bot_claims: Arc<[GroupClaim]>,
     /// Sorted skill summaries visible to this actor.
     pub(crate) skills: Vec<SkillSummary>,
-    /// Foreground-only: sorted capability group names satisfying each conditional skill's
-    /// `requires` list so Foreground can pass them in `spawn` / `patch_bot` `groups`.
-    pub(crate) skill_required_groups: BTreeMap<String, Vec<String>>,
+    /// Foreground-only: sorted CNF requirement clauses (each clause is the sorted alternative
+    /// groups satisfying one `InterfaceRequirement`) so Foreground passes one group per clause
+    /// in `spawn` / `patch_bot` `groups`.
+    pub(crate) skill_required_groups: BTreeMap<String, Vec<Vec<String>>>,
     /// Foreground-only: configured failover model route aliases and primary specs (empty for Bots).
     pub(crate) model_routes: Vec<(String, Option<ModelSpec>)>,
     /// Exposure- and policy-filtered static prompt slots for this actor.

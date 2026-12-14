@@ -187,15 +187,20 @@ impl CapabilitySurface {
         surface_supports_requirements(&self.interfaces, &self.bot_capabilities, requirements)
     }
 
-    /// Returns the sorted group names from the online Bot capability pool that satisfy
+    /// Returns the sorted CNF requirement clauses from the online Bot capability pool that satisfy
     /// `requirements` (empty when `requirements` is empty).
+    ///
+    /// Each inner `Vec<String>` is the sorted set of online groups that can satisfy one
+    /// [`proto::InterfaceRequirement`] (meaning a Bot needs **at least one** group from each
+    /// clause, not every matching provider of the same interface simultaneously).
     #[must_use]
     pub(crate) fn bot_groups_for_requirements(
         &self,
         requirements: &[proto::InterfaceRequirement],
-    ) -> Vec<String> {
-        let mut groups = std::collections::BTreeSet::new();
+    ) -> Vec<Vec<String>> {
+        let mut raw_clauses: Vec<Vec<String>> = Vec::with_capacity(requirements.len());
         for required in requirements {
+            let mut matching = std::collections::BTreeSet::new();
             for (group, provider) in self.interfaces.iter() {
                 if provider.satisfies(&required.interface)
                     && required.operations.iter().all(|op| {
@@ -205,11 +210,27 @@ impl CapabilitySurface {
                             .is_ok()
                     })
                 {
-                    groups.insert(group.clone());
+                    matching.insert(group.clone());
                 }
             }
+            if !matching.is_empty() {
+                raw_clauses.push(matching.into_iter().collect());
+            }
         }
-        groups.into_iter().collect()
+        // Sort deterministically, deduplicate identical clauses, and apply CNF absorption
+        // (`(A) AND (A OR B)` simplifies to `(A)`).
+        raw_clauses.sort();
+        raw_clauses.dedup();
+        let mut minimal: Vec<Vec<String>> = Vec::with_capacity(raw_clauses.len());
+        for clause in &raw_clauses {
+            let subsumed = raw_clauses.iter().any(|other| {
+                other.len() < clause.len() && other.iter().all(|g| clause.contains(g))
+            });
+            if !subsumed {
+                minimal.push(clause.clone());
+            }
+        }
+        minimal
     }
 }
 

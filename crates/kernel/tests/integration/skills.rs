@@ -1395,3 +1395,139 @@ async fn skill_requires_rejects_duplicate_interfaces_and_hashes_order_independen
     assert_eq!(hash_a, hash_b);
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multi_provider_interface_requirement_renders_one_of_disjunction_and_bot_needs_only_one()
+-> TestResult {
+    let h = TestHarness::new();
+    h.kernel.gateway().set_memory_token(
+        "op-multi-provider",
+        TokenPolicy::full(SourceId::new("cli:op")?),
+    )?;
+    h.kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "mc-design-multi".to_owned(),
+            description: "Design builds with any single workspace provider.".to_owned(),
+            files: Vec::new(),
+            content: Some("# Design instructions.".to_owned()),
+            requires: vec![
+                proto::InterfaceRequirement {
+                    interface: proto::InterfaceContract::parse("minecraft@1.0")?,
+                    operations: vec!["design_blueprint".to_owned()],
+                },
+                proto::InterfaceRequirement {
+                    interface: proto::InterfaceContract::parse("workspace@1.0")?,
+                    operations: vec!["exec".to_owned(), "push_blob".to_owned()],
+                },
+            ],
+        })
+        .await?;
+
+    // Mount 1 minecraft provider + 2 competing workspace providers (e.g. cloud + laptop).
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_embodied_b_minecraft".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(proto::InterfaceContract::parse("minecraft@1.0")?),
+            claim: Some("Minecraft body".to_owned()),
+            instructions: None,
+        },
+        vec![make_group_cap("design_blueprint", "ok")],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_workspace_ws".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(proto::InterfaceContract::parse("workspace@1.0")?),
+            claim: Some("Cloud workspace".to_owned()),
+            instructions: None,
+        },
+        vec![
+            make_group_cap("exec", "ok"),
+            make_group_cap("push_blob", "ok"),
+        ],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_ws_laptop_ws".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(proto::InterfaceContract::parse("workspace@1.0")?),
+            claim: Some("Laptop workspace".to_owned()),
+            instructions: None,
+        },
+        vec![
+            make_group_cap("exec", "ok"),
+            make_group_cap("push_blob", "ok"),
+        ],
+    )?;
+
+    // Foreground prompt must show `one of (ext_workspace_ws | ext_ws_laptop_ws)` instead of
+    // falsely implying all 3 groups must be mounted simultaneously!
+    let fg_resp = h
+        .control(
+            "op-multi-provider",
+            "timeline.surface",
+            json!({ "timeline": "foreground", "include_prompt": true }),
+        )
+        .await;
+    assert!(fg_resp.ok);
+    let fg: proto::TimelineSurfaceSnapshot = serde_json::from_value(fg_resp.payload)?;
+    let prompt_text = fg.static_prompt.as_deref().unwrap_or_default();
+    assert!(
+        prompt_text.contains(
+            "- mc-design-multi [requires groups: ext_embodied_b_minecraft, one of (ext_workspace_ws | ext_ws_laptop_ws)]:"
+        ),
+        "expected CNF one-of disjunction in Foreground prompt, got:\n{prompt_text}"
+    );
+
+    // A Bot granted ONLY `ext_embodied_b_minecraft` + `ext_workspace_ws` (NO laptop workspace)
+    // must satisfy `requires` and expose `mc-design-multi` on its live Bot surface!
+    let mut policy = BotPolicy::default();
+    policy.layers.insert(
+        "scope".into(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::AllowOnly {
+                allow: vec![
+                    CapabilitySelector::Group("ext_embodied_b_minecraft".into()),
+                    CapabilitySelector::Group("ext_workspace_ws".into()),
+                ],
+                deny: Vec::new(),
+            }),
+            skills: Some(PolicyRule::allow_skills(["mc-design-multi"])),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("mc-bot", "Design with cloud workspace only")
+                .with_policy(policy),
+        )
+        .await?;
+    let bot_surface_resp = h
+        .control(
+            "op-multi-provider",
+            "timeline.surface",
+            json!({ "timeline": format!("bot:{}", bot.id) }),
+        )
+        .await;
+    assert!(
+        bot_surface_resp.ok,
+        "bot surface failed: {}",
+        bot_surface_resp.payload
+    );
+    let bot_surface: proto::TimelineSurfaceSnapshot =
+        serde_json::from_value(bot_surface_resp.payload)?;
+    assert!(
+        bot_surface
+            .skills
+            .iter()
+            .any(|s| s.name == "mc-design-multi"),
+        "Bot with exactly one workspace provider must satisfy workspace@1.0 requirement"
+    );
+    Ok(())
+}
