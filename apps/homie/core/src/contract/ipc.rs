@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symmetrical 10-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
+//! Symmetrical 11-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
 //! `EVENT_<DOMAIN>_<FACT>`) shared 1:1 between `apps/homie/desktop` and `apps/homie/web`.
 
 // ---------------------------------------------------------------------------
@@ -162,6 +162,8 @@ pub const CMD_WINDOW_TRACK_DRAG: &str = "homie_window_track_drag";
 pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 /// Open a validated external `http://` or `https://` URL in the user's default OS browser.
 pub const CMD_WINDOW_OPEN_EXTERNAL_URL: &str = "homie_window_open_external_url";
+/// Reveal a sandbox-validated file or folder inside the downloads/cache directories in the OS file manager.
+pub const CMD_WINDOW_REVEAL_PATH: &str = "homie_window_reveal_path";
 
 // ---------------------------------------------------------------------------
 // Domain 9: telemetry (live OMS status gauges, usage curves & call ledger)
@@ -192,6 +194,16 @@ pub const CMD_ORACLE_RESET_ROUTE: &str = "homie_oracle_reset_route";
 pub const CMD_ORACLE_CATALOG: &str = "homie_oracle_catalog";
 /// Run a live connectivity probe against a saved route or unsaved draft provider (`oracle.probe`).
 pub const CMD_ORACLE_PROBE: &str = "homie_oracle_probe";
+
+// ---------------------------------------------------------------------------
+// Domain 11: blob (authenticated preview, direct Downloads save & native OS open)
+// ---------------------------------------------------------------------------
+/// Fetch a bounded UTF-8 text preview slice for a content-addressed blob (`GET /v1/blobs/{id}`).
+pub const CMD_BLOB_READ_TEXT: &str = "homie_blob_read_text";
+/// Download a content-addressed blob directly into the configured downloads directory (`~/Downloads`).
+pub const CMD_BLOB_DOWNLOAD: &str = "homie_blob_download";
+/// Cache a content-addressed blob locally with its real extension and open it in the default OS app.
+pub const CMD_BLOB_OPEN_NATIVE: &str = "homie_blob_open_native";
 
 // ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
@@ -307,6 +319,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
     ("WINDOW_OPEN_EXTERNAL_URL", CMD_WINDOW_OPEN_EXTERNAL_URL),
+    ("WINDOW_REVEAL_PATH", CMD_WINDOW_REVEAL_PATH),
     ("TELEMETRY_OVERVIEW", CMD_TELEMETRY_OVERVIEW),
     ("ORACLE_SNAPSHOT", CMD_ORACLE_SNAPSHOT),
     ("ORACLE_PATCH_DEFAULTS", CMD_ORACLE_PATCH_DEFAULTS),
@@ -318,6 +331,9 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("ORACLE_RESET_ROUTE", CMD_ORACLE_RESET_ROUTE),
     ("ORACLE_CATALOG", CMD_ORACLE_CATALOG),
     ("ORACLE_PROBE", CMD_ORACLE_PROBE),
+    ("BLOB_READ_TEXT", CMD_BLOB_READ_TEXT),
+    ("BLOB_DOWNLOAD", CMD_BLOB_DOWNLOAD),
+    ("BLOB_OPEN_NATIVE", CMD_BLOB_OPEN_NATIVE),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.

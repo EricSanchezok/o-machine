@@ -15,6 +15,12 @@ import {
 import {
   type AvatarIntent,
   type AvatarInteraction,
+  type BlobDownloadInput,
+  type BlobDownloadOutput,
+  type BlobOpenNativeInput,
+  type BlobOpenNativeOutput,
+  type BlobReadTextInput,
+  type BlobReadTextOutput,
   type BotCapabilityGroupItem,
   type BotHistoryInput,
   type BotPatchInput,
@@ -513,6 +519,11 @@ export const homieBridge = {
     await invoke<void>(HOMIE_COMMANDS.WINDOW_OPEN_EXTERNAL_URL, { url });
   },
 
+  async revealPath(path: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_REVEAL_PATH, { path });
+  },
+
   // Domain 9: telemetry
   async getTelemetryOverview(input: TelemetryOverviewInput): Promise<TelemetryOverview> {
     if (!isTauriRuntime()) {
@@ -578,6 +589,28 @@ export const homieBridge = {
       throw new Error('请在桌面端连接 O-Machine 后测试模型连通性');
     }
     return invoke<OracleProbeReport>(HOMIE_COMMANDS.ORACLE_PROBE, { input });
+  },
+
+  // Domain 11: blob
+  async readBlobText(input: BlobReadTextInput): Promise<BlobReadTextOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后预览附件内容');
+    }
+    return invoke<BlobReadTextOutput>(HOMIE_COMMANDS.BLOB_READ_TEXT, { input });
+  },
+
+  async downloadBlob(input: BlobDownloadInput): Promise<BlobDownloadOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后下载附件');
+    }
+    return invoke<BlobDownloadOutput>(HOMIE_COMMANDS.BLOB_DOWNLOAD, { input });
+  },
+
+  async openBlobNative(input: BlobOpenNativeInput): Promise<BlobOpenNativeOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后调用系统应用打开附件');
+    }
+    return invoke<BlobOpenNativeOutput>(HOMIE_COMMANDS.BLOB_OPEN_NATIVE, { input });
   },
 
   // Native OS plugins (strictly encapsulated in bridge/)

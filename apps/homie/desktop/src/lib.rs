@@ -27,12 +27,13 @@ use crate::app::HomieAppState;
 use crate::env::{current_exe_dir, resolve_process_env};
 
 /// Boots the Tauri v2 desktop application with Homie's official plugin suite, native vibrancy,
-/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 10-domain IPC commands.
+/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 11-domain IPC commands.
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
     logging::init_tracing(resolved_env.log_level.as_deref());
     let state = HomieAppState::new(
         resolved_env.homie_dir,
+        resolved_env.download_dir,
         resolved_env.workspace_bin,
         current_exe_dir(),
     );

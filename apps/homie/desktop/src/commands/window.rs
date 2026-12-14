@@ -148,3 +148,13 @@ pub(crate) fn homie_window_open_external_url(
 ) -> Result<(), HomieErrorPayload> {
     windows::open_external_url(&app, &url)
 }
+
+/// Reveals a validated file or opens the active downloads directory in the native OS file manager.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_window_reveal_path(
+    app: AppHandle,
+    path: String,
+) -> Result<(), HomieErrorPayload> {
+    windows::reveal_path(&app, &path)
+}

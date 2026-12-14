@@ -384,19 +384,6 @@ function AssistantMessageBubble({
         </motion.div>
       ) : null}
 
-      {attachments.length > 0 ? (
-        <motion.div
-          animate={highlighted && texts.length === 0 ? { scale: [1, 1.022, 1] } : { scale: 1 }}
-          transition={jumpTransition}
-          className={cn(
-            'max-w-full rounded-md',
-            highlighted && texts.length === 0 && 'homie-bubble-jump-highlight',
-          )}
-        >
-          <MessageAttachmentGroup msgId={msgId} parts={attachments} align="start" />
-        </motion.div>
-      ) : null}
-
       {texts.length > 0 ? (
         <motion.div
           animate={highlighted ? { scale: [1, 1.022, 1] } : { scale: 1 }}
@@ -414,6 +401,19 @@ function AssistantMessageBubble({
               <Markdown key={`${msgId}-t-${idx}`}>{text}</Markdown>
             ))}
           </div>
+        </motion.div>
+      ) : null}
+
+      {attachments.length > 0 ? (
+        <motion.div
+          animate={highlighted && texts.length === 0 ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'max-w-full rounded-md',
+            highlighted && texts.length === 0 && 'homie-bubble-jump-highlight',
+          )}
+        >
+          <MessageAttachmentGroup msgId={msgId} parts={attachments} align="start" />
         </motion.div>
       ) : null}
     </div>

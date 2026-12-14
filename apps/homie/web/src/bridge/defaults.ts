@@ -118,8 +118,10 @@ export const DEFAULT_SETTINGS: SettingsSnapshot = {
     petAlwaysOnTop: true,
     dnd: false,
     launchAtLogin: false,
+    downloadDir: null,
   },
   dataDir: '~/.o-machine-homie',
+  resolvedDownloadDir: '~/Downloads',
 };
 
 export const DEFAULT_PET_OVERLAY: PetOverlayState = {

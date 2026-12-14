@@ -6,6 +6,7 @@
 //! `GET /v1/blobs/{id}`) with `If-None-Match` (`304`), RFC 9110 `Range` (`206` / `416`),
 //! and `Cache-Control: immutable` for zero-Base64 content-addressed media transport.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 
@@ -359,13 +360,27 @@ fn stream_blob_range(
     Body::from_stream(s)
 }
 
+fn format_blob_content_type(mime: &str) -> Cow<'_, str> {
+    let trimmed = mime.trim();
+    let is_text = trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"));
+    let has_charset = trimmed.to_ascii_lowercase().contains("charset=");
+    if is_text && !has_charset {
+        Cow::Owned(format!("{trimmed}; charset=utf-8"))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
 fn apply_blob_headers(
     headers: &mut HeaderMap,
     meta: &BlobMeta,
     content_len: u64,
     ticket_disposition: Option<BlobDisposition>,
 ) {
-    if let Ok(ct) = HeaderValue::from_str(&meta.mime) {
+    let content_type = format_blob_content_type(&meta.mime);
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
         headers.insert(CONTENT_TYPE, ct);
     }
     if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {

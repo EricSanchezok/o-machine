@@ -10,6 +10,17 @@ export default defineConfig({
       '@': path.resolve(import.meta.dirname, 'src'),
     },
   },
+  // Pre-scan all 4 dynamically imported Tauri window surfaces upfront so concurrent multi-window
+  // startup in `tauri:dev` never hits mid-flight `504 Outdated Optimize Dep` races.
+  optimizeDeps: {
+    entries: [
+      'index.html',
+      'src/surfaces/pet/PetSurface.tsx',
+      'src/surfaces/pet/PetTraySurface.tsx',
+      'src/surfaces/pet/PetBubbleSurface.tsx',
+      'src/surfaces/panel/PanelSurface.tsx',
+    ],
+  },
   clearScreen: false,
   server: {
     port: 1420,

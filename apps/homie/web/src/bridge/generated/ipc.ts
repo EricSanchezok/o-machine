@@ -65,6 +65,7 @@ export const HOMIE_COMMANDS = {
   WINDOW_TRACK_DRAG: 'homie_window_track_drag',
   WINDOW_STOP_DRAG: 'homie_window_stop_drag',
   WINDOW_OPEN_EXTERNAL_URL: 'homie_window_open_external_url',
+  WINDOW_REVEAL_PATH: 'homie_window_reveal_path',
   TELEMETRY_OVERVIEW: 'homie_telemetry_overview',
   ORACLE_SNAPSHOT: 'homie_oracle_snapshot',
   ORACLE_PATCH_DEFAULTS: 'homie_oracle_patch_defaults',
@@ -76,6 +77,9 @@ export const HOMIE_COMMANDS = {
   ORACLE_RESET_ROUTE: 'homie_oracle_reset_route',
   ORACLE_CATALOG: 'homie_oracle_catalog',
   ORACLE_PROBE: 'homie_oracle_probe',
+  BLOB_READ_TEXT: 'homie_blob_read_text',
+  BLOB_DOWNLOAD: 'homie_blob_download',
+  BLOB_OPEN_NATIVE: 'homie_blob_open_native',
 } as const;
 
 export type HomieCommandName = (typeof HOMIE_COMMANDS)[keyof typeof HOMIE_COMMANDS];

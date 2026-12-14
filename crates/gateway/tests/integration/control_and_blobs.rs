@@ -1102,3 +1102,105 @@ async fn verify_client_surface_sdk_round_trips(admin: &gateway::OMachineClient) 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn text_blobs_append_utf8_charset_without_mutating_binary_or_explicit_charset() -> TestResult
+{
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    let md_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/markdown",
+            Some("brief-中文.md".to_owned()),
+            Bytes::from_static("# 焊接简报\n\n纯 UTF-8 无 BOM".as_bytes()),
+        ))
+        .await?;
+    let md_ticket = admin
+        .blobs()
+        .presign(
+            &md_receipt.id,
+            Some(60),
+            proto::control::BlobDisposition::Inline,
+        )
+        .await?;
+    let md_resp = http
+        .get(format!("{}{}", admin.active_endpoint(), md_ticket.url_path))
+        .send()
+        .await?;
+    assert_eq!(md_resp.status().as_u16(), 200);
+    assert_eq!(
+        md_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/markdown; charset=utf-8")
+    );
+
+    let txt_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain",
+            Some("notes.txt".to_owned()),
+            Bytes::from_static("无 BOM 中文纯文本".as_bytes()),
+        ))
+        .await?;
+    let txt_head = http
+        .head(format!("{}/v1/blobs/{}", rig.base_url, txt_receipt.id))
+        .header("authorization", format!("Bearer {TOKEN_CONTROL}"))
+        .send()
+        .await?;
+    assert_eq!(txt_head.status().as_u16(), 200);
+    assert_eq!(
+        txt_head
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+
+    let explicit_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain; charset=iso-8859-1",
+            Some("legacy.txt".to_owned()),
+            Bytes::from_static(b"ascii"),
+        ))
+        .await?;
+    let explicit_resp = http
+        .get(format!("{}/v1/blobs/{}", rig.base_url, explicit_receipt.id))
+        .header("authorization", format!("Bearer {TOKEN_CONTROL}"))
+        .send()
+        .await?;
+    assert_eq!(
+        explicit_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=iso-8859-1")
+    );
+
+    let bin_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/octet-stream",
+            Some("raw.bin".to_owned()),
+            Bytes::from_static(b"\x01\x02\x03"),
+        ))
+        .await?;
+    let bin_resp = http
+        .get(format!("{}/v1/blobs/{}", rig.base_url, bin_receipt.id))
+        .header("authorization", format!("Bearer {TOKEN_CONTROL}"))
+        .send()
+        .await?;
+    assert_eq!(
+        bin_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    Ok(())
+}

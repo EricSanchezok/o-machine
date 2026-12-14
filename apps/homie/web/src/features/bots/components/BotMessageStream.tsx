@@ -118,13 +118,13 @@ function BotMessageItem({
                 copyableText ? 'max-w-[calc(100%-30px)]' : 'max-w-[94%]',
               )}
             >
-              {attachments.length > 0 ? (
-                <MessageAttachmentGroup msgId={message.id} parts={attachments} align="start" />
-              ) : null}
               {texts.map((text, idx) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: message text parts are immutable positional segments
                 <Markdown key={`${message.id}-p-${idx}`}>{text}</Markdown>
               ))}
+              {attachments.length > 0 ? (
+                <MessageAttachmentGroup msgId={message.id} parts={attachments} align="start" />
+              ) : null}
             </div>
             {copyableText ? (
               <div className="shrink-0 pb-0.5">

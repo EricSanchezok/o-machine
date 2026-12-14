@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 9 core domains (`machine`,
-//! `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`, `oracle`) and
-//! reactive [`HomieEvent`] broadcast streams.
+//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 10 core runtime domains
+//! (`machine`, `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`,
+//! `oracle`, `blob`) and reactive [`HomieEvent`] broadcast streams.
 
 mod avatar;
 mod blob;
@@ -36,6 +36,7 @@ use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
+pub use blob::sanitize_download_filename;
 pub use bot::{
     LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json, format_tool_output,
     merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
@@ -128,10 +129,15 @@ impl RuntimeState {
         had
     }
 
-    pub(crate) fn settings_snapshot(&self, data_dir: String) -> SettingsSnapshot {
+    pub(crate) fn settings_snapshot(
+        &self,
+        data_dir: String,
+        resolved_download_dir: String,
+    ) -> SettingsSnapshot {
         SettingsSnapshot {
             preferences: self.preferences.clone(),
             data_dir,
+            resolved_download_dir,
         }
     }
 

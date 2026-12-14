@@ -1176,7 +1176,11 @@ dnd: boolean,
 /**
  * Launch Homie automatically at OS login.
  */
-launchAtLogin: boolean, };
+launchAtLogin: boolean,
+/**
+ * Optional user-configured attachment download directory (`None` uses OS `~/Downloads`).
+ */
+downloadDir: string | null, };
 
 export type SettingsSnapshot = {
 /**
@@ -1186,7 +1190,11 @@ preferences: HomiePreferences,
 /**
  * Resolved local Homie data directory path (`~/.o-machine-homie`).
  */
-dataDir: string, };
+dataDir: string,
+/**
+ * Effective active attachment download directory (custom override or OS `~/Downloads`).
+ */
+resolvedDownloadDir: string, };
 
 export type SettingsPatchInput = {
 /**
@@ -1224,7 +1232,11 @@ dnd: boolean | null,
 /**
  * Optional updated launch-at-login toggle.
  */
-launchAtLogin: boolean | null, };
+launchAtLogin: boolean | null,
+/**
+ * Optional updated attachment download directory (`Some("")` resets to system default).
+ */
+downloadDir: string | null, };
 
 export type WindowDragOutcome = {
 /**
@@ -1819,4 +1831,80 @@ latencyMs: number,
  * Compact trimmed visible reply preview.
  */
 replyPreview: string, };
+
+export type BlobReadTextInput = {
+/**
+ * Content-addressed blob identifier (`sha256:...`).
+ */
+blobId: string,
+/**
+ * Optional maximum byte cap (clamped to `1..=MAX_BLOB_TEXT_PREVIEW_BYTES`).
+ */
+maxBytes: number | null, };
+
+export type BlobReadTextOutput = {
+/**
+ * Content-addressed blob identifier.
+ */
+blobId: string,
+/**
+ * UTF-8 text content (optional leading UTF-8 BOM stripped cleanly).
+ */
+text: string,
+/**
+ * Total authoritative blob size in bytes reported by the server.
+ */
+totalBytes: number,
+/**
+ * `true` when the blob exceeded `max_bytes` and only a clean UTF-8 prefix was returned.
+ */
+truncated: boolean, };
+
+export type BlobDownloadInput = {
+/**
+ * Content-addressed blob identifier (`sha256:...`).
+ */
+blobId: string,
+/**
+ * Optional original filename hint from message metadata.
+ */
+suggestedName: string | null,
+/**
+ * Optional MIME hint used to derive a fallback extension when `suggested_name` lacks one.
+ */
+mime: string | null, };
+
+export type BlobDownloadOutput = {
+/**
+ * Absolute local filesystem path written inside the configured downloads directory.
+ */
+savedPath: string,
+/**
+ * Final collision-free filename written on disk (e.g. `brief.md` or `brief (1).md`).
+ */
+fileName: string,
+/**
+ * Total written payload length in bytes.
+ */
+byteLen: number, };
+
+export type BlobOpenNativeInput = {
+/**
+ * Content-addressed blob identifier (`sha256:...`).
+ */
+blobId: string,
+/**
+ * Optional original filename hint so macOS/OS selects the right default application.
+ */
+suggestedName: string | null,
+/**
+ * Optional MIME hint used to derive a fallback extension when `suggested_name` lacks one.
+ */
+mime: string | null, };
+
+export type BlobOpenNativeOutput = {
+/**
+ * Local content-addressed cache path opened by the OS default application.
+ */
+openedPath: string, };
 

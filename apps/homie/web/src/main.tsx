@@ -1,9 +1,17 @@
 import '@/design/tokens.css';
 import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { isTauriRuntime } from '@/bridge/client';
 
 type HomieWindowKind = 'pet' | 'pet-tray' | 'pet-bubble' | 'panel';
+
+declare global {
+  interface Window {
+    __HOMIE_BOOT_STATE__?: 'loading' | 'mounted' | 'failed';
+  }
+}
+
+const BOOTSTRAP_RETRY_DELAYS_MS = [250, 600, 1200] as const;
 
 function parseWindowKind(raw: string | null): HomieWindowKind {
   if (raw === 'pet' || raw === 'pet-tray' || raw === 'pet-bubble') {
@@ -20,15 +28,11 @@ async function resolveWindowKind(): Promise<HomieWindowKind> {
   return parseWindowKind(new URLSearchParams(window.location.search).get('window'));
 }
 
-async function bootstrap() {
-  const rootEl = document.getElementById('root');
-  if (!rootEl) {
-    throw new Error('Homie SPA root element #root is missing');
-  }
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
 
-  const kind = await resolveWindowKind();
-  const root = createRoot(rootEl);
-
+async function mountSurface(root: Root, kind: HomieWindowKind): Promise<void> {
   if (kind === 'pet') {
     const { PetSurface } = await import('@/surfaces/pet/PetSurface');
     root.render(
@@ -59,12 +63,77 @@ async function bootstrap() {
     return;
   }
 
-  const { PanelSurface } = await import('@/surfaces/panel/PanelSurface');
+  const [{ PanelSurface }, { ErrorBoundary }] = await Promise.all([
+    import('@/surfaces/panel/PanelSurface'),
+    import('@/design/ErrorBoundary'),
+  ]);
   root.render(
     <StrictMode>
-      <PanelSurface />
+      <ErrorBoundary scope="surface">
+        <PanelSurface />
+      </ErrorBoundary>
     </StrictMode>,
   );
+}
+
+function renderBootstrapRecovery(root: Root, err: unknown) {
+  const detail = err instanceof Error ? err.message : String(err);
+  root.render(
+    <div className="flex h-full w-full items-center justify-center bg-canvas p-6 text-primary">
+      <div className="w-full max-w-sm space-y-3 rounded-lg bg-floating p-5 text-center shadow-popover">
+        <p className="text-sm font-semibold text-primary">主面板未能完成加载</p>
+        <p className="break-words text-xs leading-relaxed text-muted">{detail}</p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="homie-tactile-accent inline-flex cursor-pointer items-center justify-center rounded-pill px-4 py-1.5 text-xs font-medium text-accent-fg outline-none"
+        >
+          重新加载
+        </button>
+      </div>
+    </div>,
+  );
+}
+
+// Recover cleanly when a dynamic chunk becomes stale across Vite dev rebuilds.
+window.addEventListener('vite:preloadError', (ev) => {
+  ev.preventDefault();
+  window.location.reload();
+});
+
+async function bootstrap() {
+  window.__HOMIE_BOOT_STATE__ = 'loading';
+  const rootEl = document.getElementById('root');
+  if (!rootEl) {
+    throw new Error('Homie SPA root element #root is missing');
+  }
+
+  const root = createRoot(rootEl);
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= BOOTSTRAP_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      const kind = await resolveWindowKind();
+      await mountSurface(root, kind);
+      window.__HOMIE_BOOT_STATE__ = 'mounted';
+      try {
+        sessionStorage.removeItem('homie_panel_auto_reload');
+      } catch {
+        // Ignore restricted storage contexts.
+      }
+      return;
+    } catch (err) {
+      lastError = err;
+      console.error(`[homie] bootstrap attempt ${attempt + 1} failed:`, err);
+      const delay = BOOTSTRAP_RETRY_DELAYS_MS[attempt];
+      if (delay !== undefined) {
+        await sleep(delay);
+      }
+    }
+  }
+
+  window.__HOMIE_BOOT_STATE__ = 'failed';
+  renderBootstrapRecovery(root, lastError);
 }
 
 void bootstrap();

@@ -4,6 +4,8 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { homieBridge } from '@/bridge/client';
 import { type PanelTabId, useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
+import { useAttachmentPreviewStore } from '@/design/attachmentPreview';
+import { ErrorBoundary } from '@/design/ErrorBoundary';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/design/primitives';
@@ -24,6 +26,7 @@ import { PanelTopBar } from '@/surfaces/panel/PanelTopBar';
 const OverviewView = lazy(() => import('@/features/overview/OverviewView'));
 const ModelsView = lazy(() => import('@/features/models/ModelsView'));
 const ExtensionsHubView = lazy(() => import('@/features/extensions/ExtensionsHubView'));
+const AttachmentPreviewHost = lazy(() => import('@/design/AttachmentPreviewHost'));
 
 const SIDEBAR_AUTO_COLLAPSE_PX = 680;
 
@@ -89,6 +92,7 @@ export function PanelSurface() {
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const dnd = useHomieStore((s) => s.settings.preferences.dnd);
   const patchSettings = useHomieStore((s) => s.patchSettings);
+  const hasAttachmentPreview = useAttachmentPreviewStore((s) => s.active !== null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < SIDEBAR_AUTO_COLLAPSE_PX : false,
@@ -114,6 +118,7 @@ export function PanelSurface() {
     if (prevMachineRef.current !== activeMachine) {
       prevMachineRef.current = activeMachine;
       useBotWorkspaceStore.getState().resetForMachineSwitch();
+      useAttachmentPreviewStore.getState().closePreview();
     }
   }, [activeMachine]);
 
@@ -251,7 +256,7 @@ export function PanelSurface() {
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
         <Tooltip.Provider delay={260}>
-          <div className="homie-panel-shell relative flex h-full w-full overflow-hidden bg-canvas text-primary backdrop-blur-3xl">
+          <div className="homie-panel-shell relative flex h-full w-full overflow-hidden bg-canvas text-primary">
             <AmbientAura />
 
             <AnimatePresence initial={false}>
@@ -293,13 +298,26 @@ export function PanelSurface() {
                     exit="exit"
                     className="h-full w-full"
                   >
-                    {renderTabView(activeTab)}
+                    <ErrorBoundary
+                      resetKey={viewMotionKey}
+                      onFallbackAction={
+                        activeTab !== 'chat' ? () => setActiveTab('chat') : undefined
+                      }
+                      fallbackActionLabel="返回对话"
+                    >
+                      {renderTabView(activeTab)}
+                    </ErrorBoundary>
                   </motion.div>
                 </AnimatePresence>
               </main>
             </div>
 
             <CommandMenu open={commandOpen} onOpenChange={setCommandOpen} items={commandItems} />
+            {hasAttachmentPreview ? (
+              <Suspense fallback={null}>
+                <AttachmentPreviewHost />
+              </Suspense>
+            ) : null}
             <HomieToaster />
           </div>
         </Tooltip.Provider>

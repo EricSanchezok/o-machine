@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symmetrical 10-domain Tauri IPC command wrappers forwarding thinly to
+//! Symmetrical 11-domain Tauri IPC command wrappers forwarding thinly to
 //! [`o_machine_homie_core::HomieRuntime`].
 
 pub(crate) mod avatar;
+pub(crate) mod blob;
 pub(crate) mod bot;
 pub(crate) mod chat;
 pub(crate) mod extension;
@@ -96,6 +97,7 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         window::homie_window_track_drag,
         window::homie_window_stop_drag,
         window::homie_window_open_external_url,
+        window::homie_window_reveal_path,
         // Domain 9: telemetry
         telemetry::homie_telemetry_overview,
         // Domain 10: oracle
@@ -109,5 +111,9 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         oracle::homie_oracle_reset_route,
         oracle::homie_oracle_catalog,
         oracle::homie_oracle_probe,
+        // Domain 11: blob
+        blob::homie_blob_read_text,
+        blob::homie_blob_download,
+        blob::homie_blob_open_native,
     ]
 }

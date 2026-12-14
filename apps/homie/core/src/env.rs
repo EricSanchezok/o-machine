@@ -51,6 +51,8 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
 pub struct ResolvedHomieEnv {
     /// Resolved Homie local data directory.
     pub homie_dir: PathBuf,
+    /// Resolved OS default download directory (`~/Downloads`, fallback `<homie_dir>/downloads`).
+    pub download_dir: PathBuf,
     /// Optional explicit path to `oms-ext-workspace`.
     pub workspace_bin: Option<PathBuf>,
     /// Optional log filter override.
@@ -69,14 +71,25 @@ pub fn default_homie_dir(lookup: &impl Fn(&str) -> Option<String>) -> PathBuf {
     PathBuf::from(DEFAULT_HOMIE_DIR_NAME)
 }
 
+/// Computes the default OS attachment download directory (`~/Downloads`) from an injectable
+/// environment lookup closure, falling back to `<homie_dir>/downloads` when no home env exists.
+pub fn default_download_dir(lookup: &impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(home) = non_empty(lookup("HOME")).or_else(|| non_empty(lookup("USERPROFILE"))) {
+        return PathBuf::from(home).join("Downloads");
+    }
+    default_homie_dir(lookup).join("downloads")
+}
+
 /// Resolves Homie environment settings from an injectable lookup closure (pure & unit-testable).
 pub fn resolve_env_from(lookup: impl Fn(&str) -> Option<String>) -> ResolvedHomieEnv {
     let homie_dir = default_homie_dir(&lookup);
+    let download_dir = default_download_dir(&lookup);
     let workspace_bin = non_empty(lookup(OMACHINE_HOMIE_WORKSPACE_BIN)).map(PathBuf::from);
     let log_level = non_empty(lookup(OMACHINE_HOMIE_LOG_LEVEL));
 
     ResolvedHomieEnv {
         homie_dir,
+        download_dir,
         workspace_bin,
         log_level,
     }

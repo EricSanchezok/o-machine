@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
-    AvatarPhase, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput,
-    ExtensionPresignBlobInput, HomieEvent, SendMessageInput,
+    AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobReadTextInput, ChatDeliveryState,
+    ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput, ExtensionPresignBlobInput,
+    HomieEvent, SendMessageInput, SettingsPatchInput,
 };
 use proto::event::BlobData;
 use serde_json::json;
@@ -465,6 +466,150 @@ async fn extension_presign_blob_mints_ticket_and_rejects_malformed_id() -> TestR
         .err()
         .ok_or("expected malformed blob_id to be rejected")?;
     assert!(matches!(err, HomieError::InvalidArgument(_)));
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("blob-read-mac").await?;
+    let admin = rig.admin_client()?;
+
+    let markdown = "# 焊接机器人简报\n\n| 维度 | 结论 |\n| --- | --- |\n| 成本 | ¥12万 |\n";
+    let md_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/markdown",
+            Some("welding-robot-brief.md".to_owned()),
+            markdown.as_bytes().to_vec(),
+        ))
+        .await?;
+
+    let full = runtime
+        .read_blob_text(&BlobReadTextInput {
+            blob_id: md_receipt.id.as_str().to_owned(),
+            max_bytes: None,
+        })
+        .await?;
+    assert_eq!(full.text, markdown);
+    assert!(!full.truncated);
+    assert_eq!(full.total_bytes, u64::try_from(markdown.len())?);
+
+    // "# 焊" = 2 ASCII bytes + 3 UTF-8 bytes; requesting 4 bytes cuts right inside '焊'.
+    let partial = runtime
+        .read_blob_text(&BlobReadTextInput {
+            blob_id: md_receipt.id.as_str().to_owned(),
+            max_bytes: Some(4),
+        })
+        .await?;
+    assert!(partial.truncated);
+    assert_eq!(partial.text, "# ");
+    assert!(!partial.text.contains('\u{FFFD}'));
+
+    let bom_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain",
+            Some("bom.txt".to_owned()),
+            "\u{feff}你好世界".as_bytes().to_vec(),
+        ))
+        .await?;
+    let bom_out = runtime
+        .read_blob_text(&BlobReadTextInput {
+            blob_id: bom_receipt.id.as_str().to_owned(),
+            max_bytes: None,
+        })
+        .await?;
+    assert_eq!(bom_out.text, "你好世界");
+
+    let empty_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain",
+            Some("empty.txt".to_owned()),
+            Vec::new(),
+        ))
+        .await?;
+    let empty_out = runtime
+        .read_blob_text(&BlobReadTextInput {
+            blob_id: empty_receipt.id.as_str().to_owned(),
+            max_bytes: None,
+        })
+        .await?;
+    assert_eq!(empty_out.text, "");
+    assert_eq!(empty_out.total_bytes, 0);
+    assert!(!empty_out.truncated);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, _rx) = rig.pair_fresh_homie("blob-dl-mac").await?;
+
+    let downloads_dir = dir.path().join("my-downloads");
+    let _ = runtime.patch_settings(&SettingsPatchInput {
+        download_dir: Some(downloads_dir.display().to_string()),
+        ..SettingsPatchInput::default()
+    })?;
+
+    let admin = rig.admin_client()?;
+    let markdown = "# 焊接机器人简报\n\n| 维度 | 结论 |\n| --- | --- |\n| 成本 | ¥12万 |\n";
+    let md_receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/markdown",
+            Some("welding-robot-brief.md".to_owned()),
+            markdown.as_bytes().to_vec(),
+        ))
+        .await?;
+
+    let first_dl = runtime
+        .download_blob(&BlobDownloadInput {
+            blob_id: md_receipt.id.as_str().to_owned(),
+            suggested_name: Some("welding-robot-brief.md".to_owned()),
+            mime: Some("text/markdown".to_owned()),
+        })
+        .await?;
+    assert_eq!(first_dl.file_name, "welding-robot-brief.md");
+    assert_eq!(first_dl.byte_len, u64::try_from(markdown.len())?);
+    assert_eq!(fs::read_to_string(&first_dl.saved_path)?, markdown);
+
+    let second_dl = runtime
+        .download_blob(&BlobDownloadInput {
+            blob_id: md_receipt.id.as_str().to_owned(),
+            suggested_name: Some("welding-robot-brief.md".to_owned()),
+            mime: Some("text/markdown".to_owned()),
+        })
+        .await?;
+    assert_eq!(second_dl.file_name, "welding-robot-brief (1).md");
+    assert_ne!(second_dl.saved_path, first_dl.saved_path);
+    assert_eq!(fs::read_to_string(&second_dl.saved_path)?, markdown);
+
+    let first_open = runtime
+        .prepare_native_blob_file(&BlobOpenNativeInput {
+            blob_id: md_receipt.id.as_str().to_owned(),
+            suggested_name: Some("welding-robot-brief.md".to_owned()),
+            mime: Some("text/markdown".to_owned()),
+        })
+        .await?;
+    assert_eq!(fs::read_to_string(&first_open.opened_path)?, markdown);
+
+    let second_open = runtime
+        .prepare_native_blob_file(&BlobOpenNativeInput {
+            blob_id: md_receipt.id.as_str().to_owned(),
+            suggested_name: Some("welding-robot-brief.md".to_owned()),
+            mime: Some("text/markdown".to_owned()),
+        })
+        .await?;
+    assert_eq!(second_open.opened_path, first_open.opened_path);
+
+    assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_dl.saved_path)));
+    assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_open.opened_path)));
 
     runtime.shutdown().await;
     Ok(())

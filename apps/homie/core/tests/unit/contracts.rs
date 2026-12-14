@@ -5,17 +5,18 @@
 use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotCapabilityGroupItem,
-    BotDetail, BotPatchInput, BotProcessBlock, BotProcessItem, BotProjectRef, BotQueryInput,
-    BotQueryPage, BotRunState, BotSpawnInput, BotTalkInput, BotThreadMessage, BotThreadSnapshot,
-    BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot, ChatActivity, ChatDeliveryState,
-    ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot, DirectConnectInput,
-    ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot,
-    MessageOrigin, MessageOriginKind, OAuthLoopbackCallback, OAuthLoopbackStart,
-    OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
-    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
-    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetDockSide,
-    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BlobDownloadInput,
+    BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput, BlobReadTextInput,
+    BlobReadTextOutput, BotCapabilityGroupItem, BotDetail, BotPatchInput, BotProcessBlock,
+    BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput,
+    BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus, BotUsageSummary,
+    BotsSnapshot, ChatActivity, ChatDeliveryState, ChatMessageRole, ChatPart, ChatPresenceKind,
+    ChatSnapshot, DirectConnectInput, ExtensionConfigPatchInput, ExtensionsSnapshot,
+    LocalWorkspaceState, MachineSnapshot, MessageOrigin, MessageOriginKind, OAuthLoopbackCallback,
+    OAuthLoopbackStart, OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch,
+    OracleModelDefaults, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
+    OracleReasoningEffort, OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState,
+    PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
     PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
 };
 
@@ -23,7 +24,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 73);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 77);
     assert_eq!(ALL_IPC_EVENTS.len(), 13);
 
     let mut cmd_names = BTreeSet::new();
@@ -425,5 +426,61 @@ fn oauth_loopback_contracts_round_trip_json() -> TestResult {
     let decoded_cb: OAuthLoopbackCallback =
         serde_json::from_str(&serde_json::to_string(&oauth_cb)?)?;
     assert_eq!(decoded_cb, oauth_cb);
+    Ok(())
+}
+
+#[test]
+fn blob_domain_contracts_round_trip_json() -> TestResult {
+    let read_in = BlobReadTextInput {
+        blob_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        max_bytes: Some(1_048_576),
+    };
+    let decoded_read_in: BlobReadTextInput =
+        serde_json::from_str(&serde_json::to_string(&read_in)?)?;
+    assert_eq!(decoded_read_in, read_in);
+
+    let read_out = BlobReadTextOutput {
+        blob_id: read_in.blob_id.clone(),
+        text: "# 简报\n内容".to_owned(),
+        total_bytes: 15,
+        truncated: false,
+    };
+    let decoded_read_out: BlobReadTextOutput =
+        serde_json::from_str(&serde_json::to_string(&read_out)?)?;
+    assert_eq!(decoded_read_out, read_out);
+
+    let dl_in = BlobDownloadInput {
+        blob_id: read_in.blob_id.clone(),
+        suggested_name: Some("report.md".to_owned()),
+        mime: Some("text/markdown".to_owned()),
+    };
+    let decoded_dl_in: BlobDownloadInput = serde_json::from_str(&serde_json::to_string(&dl_in)?)?;
+    assert_eq!(decoded_dl_in, dl_in);
+
+    let dl_out = BlobDownloadOutput {
+        saved_path: "/Users/demo/Downloads/report (1).md".to_owned(),
+        file_name: "report (1).md".to_owned(),
+        byte_len: 14_881,
+    };
+    let decoded_dl_out: BlobDownloadOutput =
+        serde_json::from_str(&serde_json::to_string(&dl_out)?)?;
+    assert_eq!(decoded_dl_out, dl_out);
+
+    let open_in = BlobOpenNativeInput {
+        blob_id: read_in.blob_id,
+        suggested_name: Some("spec.pdf".to_owned()),
+        mime: Some("application/pdf".to_owned()),
+    };
+    let decoded_open_in: BlobOpenNativeInput =
+        serde_json::from_str(&serde_json::to_string(&open_in)?)?;
+    assert_eq!(decoded_open_in, open_in);
+
+    let open_out = BlobOpenNativeOutput {
+        opened_path: "/Users/demo/.o-machine-homie/cache/blobs/01234567/spec.pdf".to_owned(),
+    };
+    let decoded_open_out: BlobOpenNativeOutput =
+        serde_json::from_str(&serde_json::to_string(&open_out)?)?;
+    assert_eq!(decoded_open_out, open_out);
     Ok(())
 }

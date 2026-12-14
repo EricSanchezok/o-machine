@@ -152,3 +152,98 @@ async fn poke_happy_boost_and_gaze_deadband_deduplicates() -> TestResult {
     assert!(snap.dock.peeking);
     Ok(())
 }
+
+#[test]
+fn download_dir_patches_resets_and_confines_reveal_allowlist() -> TestResult {
+    let dir = TempDir::new()?;
+    let default_dl = dir.path().join("os-downloads");
+    let custom_dl = dir.path().join("custom-downloads");
+    let outside_dir = dir.path().join("outside-secrets");
+    std::fs::create_dir_all(&custom_dl)?;
+    std::fs::create_dir_all(&outside_dir)?;
+    let custom_file = custom_dl.join("brief.md");
+    let outside_file = outside_dir.join("private.key");
+    std::fs::write(&custom_file, b"hello")?;
+    std::fs::write(&outside_file, b"secret")?;
+
+    let layout = HomieLayout::with_default_downloads(dir.path().join("homie"), &default_dl);
+    let runtime = HomieRuntime::with_options(layout, None, None);
+
+    // Starts at OS default downloads directory.
+    assert_eq!(
+        runtime.settings_snapshot().resolved_download_dir,
+        default_dl.display().to_string()
+    );
+    assert!(
+        runtime
+            .settings_snapshot()
+            .preferences
+            .download_dir
+            .is_none()
+    );
+
+    // Reject relative or control-character paths.
+    assert!(matches!(
+        runtime.patch_settings(&SettingsPatchInput {
+            download_dir: Some("relative/downloads".to_owned()),
+            ..SettingsPatchInput::default()
+        }),
+        Err(HomieError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        runtime.patch_settings(&SettingsPatchInput {
+            download_dir: Some("/tmp/bad\0path".to_owned()),
+            ..SettingsPatchInput::default()
+        }),
+        Err(HomieError::InvalidArgument(_))
+    ));
+
+    // Configure custom absolute download directory.
+    let updated = runtime.patch_settings(&SettingsPatchInput {
+        download_dir: Some(custom_dl.display().to_string()),
+        ..SettingsPatchInput::default()
+    })?;
+    assert_eq!(
+        updated.preferences.download_dir.as_deref(),
+        Some(custom_dl.display().to_string().as_str())
+    );
+    assert_eq!(
+        updated.resolved_download_dir,
+        custom_dl.display().to_string()
+    );
+
+    // Reveal allowlist permits files in custom download dir & cache/blobs, rejects outside files.
+    assert!(runtime.is_allowed_reveal_path(&custom_file));
+    assert!(!runtime.is_allowed_reveal_path(&outside_file));
+    assert!(runtime.validate_reveal_path(&custom_file).is_ok());
+    assert!(matches!(
+        runtime.validate_reveal_path(&outside_file),
+        Err(HomieError::InvalidArgument(_))
+    ));
+
+    let cached_dir = dir
+        .path()
+        .join("homie")
+        .join("cache")
+        .join("blobs")
+        .join("abc123");
+    std::fs::create_dir_all(&cached_dir)?;
+    let cached_file = cached_dir.join("spec.pdf");
+    std::fs::write(&cached_file, b"%PDF-1.7")?;
+    assert!(runtime.validate_reveal_path(&cached_file).is_ok());
+
+    // Empty string patch resets download_dir back to OS default and persists cleanly.
+    let reset = runtime.patch_settings(&SettingsPatchInput {
+        download_dir: Some(String::new()),
+        ..SettingsPatchInput::default()
+    })?;
+    assert!(reset.preferences.download_dir.is_none());
+    assert_eq!(
+        reset.resolved_download_dir,
+        default_dl.display().to_string()
+    );
+    // Validate reveal on uncreated default download dir materializes it safely.
+    assert!(runtime.validate_reveal_path(&default_dl).is_ok());
+    assert!(default_dl.is_dir());
+    Ok(())
+}

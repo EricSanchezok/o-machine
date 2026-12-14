@@ -531,6 +531,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       petAlwaysOnTop: partial.petAlwaysOnTop ?? null,
       dnd: partial.dnd ?? null,
       launchAtLogin: partial.launchAtLogin ?? null,
+      downloadDir: partial.downloadDir ?? null,
     };
     const settings = await homieBridge.patchSettings(patch);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);

@@ -76,6 +76,9 @@ pub struct HomiePreferences {
     pub dnd: bool,
     /// Launch Homie automatically at OS login.
     pub launch_at_login: bool,
+    /// Optional user-configured attachment download directory (`None` uses OS `~/Downloads`).
+    #[serde(default)]
+    pub download_dir: Option<String>,
 }
 
 impl Default for HomiePreferences {
@@ -90,6 +93,7 @@ impl Default for HomiePreferences {
             pet_always_on_top: true,
             dnd: false,
             launch_at_login: false,
+            download_dir: None,
         }
     }
 }
@@ -102,6 +106,8 @@ pub struct SettingsSnapshot {
     pub preferences: HomiePreferences,
     /// Resolved local Homie data directory path (`~/.o-machine-homie`).
     pub data_dir: String,
+    /// Effective active attachment download directory (custom override or OS `~/Downloads`).
+    pub resolved_download_dir: String,
 }
 
 /// Partial update patch for desktop preferences.
@@ -126,4 +132,6 @@ pub struct SettingsPatchInput {
     pub dnd: Option<bool>,
     /// Optional updated launch-at-login toggle.
     pub launch_at_login: Option<bool>,
+    /// Optional updated attachment download directory (`Some("")` resets to system default).
+    pub download_dir: Option<String>,
 }

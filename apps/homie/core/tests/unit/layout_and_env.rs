@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use o_machine_homie_core::{
     ENV_SPECS, HomieLayout, OMACHINE_HOMIE_DIR, OMACHINE_HOMIE_LOG_LEVEL,
-    OMACHINE_HOMIE_WORKSPACE_BIN, resolve_env_from,
+    OMACHINE_HOMIE_WORKSPACE_BIN, resolve_env_from, sanitize_download_filename,
 };
 
 #[test]
@@ -32,6 +32,10 @@ fn resolve_env_prefers_explicit_homie_dir_over_home() {
     });
     assert_eq!(resolved.homie_dir, PathBuf::from("/custom/homie-data"));
     assert_eq!(
+        resolved.download_dir,
+        PathBuf::from("/Users/demo/Downloads")
+    );
+    assert_eq!(
         resolved.workspace_bin,
         Some(PathBuf::from("/opt/oms-ext-workspace"))
     );
@@ -50,6 +54,10 @@ fn resolve_env_falls_back_through_home_userprofile_and_trims_whitespace() {
         from_home.homie_dir,
         PathBuf::from("/Users/alice/.o-machine-homie")
     );
+    assert_eq!(
+        from_home.download_dir,
+        PathBuf::from("/Users/alice/Downloads")
+    );
     assert!(from_home.workspace_bin.is_none());
     assert!(from_home.log_level.is_none());
 
@@ -61,14 +69,25 @@ fn resolve_env_falls_back_through_home_userprofile_and_trims_whitespace() {
         from_userprofile.homie_dir,
         PathBuf::from("C:\\Users\\alice").join(".o-machine-homie")
     );
+    assert_eq!(
+        from_userprofile.download_dir,
+        PathBuf::from("C:\\Users\\alice").join("Downloads")
+    );
 
     let fallback = resolve_env_from(|_| None);
     assert_eq!(fallback.homie_dir, PathBuf::from(".o-machine-homie"));
+    assert_eq!(
+        fallback.download_dir,
+        PathBuf::from(".o-machine-homie").join("downloads")
+    );
 }
 
 #[test]
-fn homie_layout_partitions_settings_machines_tokens_and_workspace() {
-    let layout = HomieLayout::new("/Users/demo/.o-machine-homie");
+fn homie_layout_partitions_settings_machines_tokens_cache_downloads_and_workspace() {
+    let layout = HomieLayout::with_default_downloads(
+        "/Users/demo/.o-machine-homie",
+        "/Users/demo/Downloads",
+    );
     assert_eq!(
         layout.settings_path(),
         PathBuf::from("/Users/demo/.o-machine-homie/settings.toml")
@@ -85,4 +104,47 @@ fn homie_layout_partitions_settings_machines_tokens_and_workspace() {
         layout.default_workspace_dir(),
         PathBuf::from("/Users/demo/.o-machine-homie/workspace")
     );
+    assert_eq!(
+        layout.blob_cache_dir(),
+        PathBuf::from("/Users/demo/.o-machine-homie/cache/blobs")
+    );
+    assert_eq!(
+        layout.default_download_dir(),
+        PathBuf::from("/Users/demo/Downloads")
+    );
+}
+
+#[test]
+fn sanitize_download_filename_strips_traversal_and_infers_mime_extensions() {
+    assert_eq!(
+        sanitize_download_filename(
+            Some("../../welding-robot-brief.md"),
+            Some("text/markdown; charset=utf-8")
+        ),
+        "welding-robot-brief.md"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("C:\\temp\\中文:简报?.csv"), Some("text/csv")),
+        "中文_简报_.csv"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("notes"), Some("text/markdown; charset=utf-8")),
+        "notes.md"
+    );
+    assert_eq!(
+        sanitize_download_filename(None, Some("application/pdf")),
+        "attachment.pdf"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("..."), Some("application/octet-stream")),
+        "attachment"
+    );
+    let very_long = format!("{}.md", "a".repeat(250));
+    let clamped = sanitize_download_filename(Some(&very_long), Some("text/markdown"));
+    assert!(
+        std::path::Path::new(&clamped)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    );
+    assert!(clamped.chars().count() <= 180);
 }

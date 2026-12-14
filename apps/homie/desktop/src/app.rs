@@ -327,10 +327,11 @@ impl HomieAppState {
     /// the desktop binary entrypoint.
     pub(crate) fn new(
         homie_dir: PathBuf,
+        download_dir: PathBuf,
         workspace_bin_override: Option<PathBuf>,
         current_exe_dir: Option<PathBuf>,
     ) -> Self {
-        let layout = HomieLayout::new(homie_dir);
+        let layout = HomieLayout::with_default_downloads(homie_dir, download_dir);
         let runtime = HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir);
         Self {
             runtime,

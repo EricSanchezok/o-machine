@@ -510,6 +510,7 @@ pub(crate) fn focus_panel(app: &AppHandle) {
         return;
     };
     let was_minimized = panel.is_minimized().unwrap_or(false);
+    let was_hidden = !panel.is_visible().unwrap_or(false) || was_minimized;
     let (expected_gen, transitioned) = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
         ctrl.begin_focus(
             was_minimized,
@@ -522,6 +523,9 @@ pub(crate) fn focus_panel(app: &AppHandle) {
     }
     let _ = panel.show();
     focus_webview_window(app, WINDOW_PANEL);
+    if was_hidden {
+        ensure_panel_webview_painted(&panel);
+    }
     if transitioned {
         emit_panel_open(app, true);
     }
@@ -540,6 +544,7 @@ pub(crate) fn focus_panel(app: &AppHandle) {
             };
             if let Some(win) = app_handle.get_webview_window(WINDOW_PANEL) {
                 let _ = win.show();
+                ensure_panel_webview_painted(&win);
             }
             focus_webview_window(&app_handle, WINDOW_PANEL);
             if transitioned {
@@ -547,6 +552,34 @@ pub(crate) fn focus_panel(app: &AppHandle) {
             }
         });
     }
+}
+
+/// Nudges a freshly revealed `panel` `WebView` to flush its GPU compositor layer (avoiding blank
+/// transparent `WKWebView` tiles on macOS after `visible: false` / `hide()`) and auto-reloads
+/// once (guarded against loops) if initial hidden-window navigation never mounted `#root`.
+fn ensure_panel_webview_painted(panel: &WebviewWindow) {
+    let _ = panel.eval(
+        r"(() => {
+            const root = document.getElementById('root');
+            const mounted = Boolean(root && root.childElementCount > 0);
+            if (!mounted && window.__HOMIE_BOOT_STATE__ !== 'loading') {
+                try {
+                    const retries = Number(sessionStorage.getItem('homie_panel_auto_reload') || '0');
+                    if (retries < 2) {
+                        sessionStorage.setItem('homie_panel_auto_reload', String(retries + 1));
+                        window.location.reload();
+                        return;
+                    }
+                } catch {}
+            }
+            requestAnimationFrame(() => {
+                const el = document.documentElement;
+                el.style.opacity = '0.9999';
+                void el.offsetHeight;
+                requestAnimationFrame(() => { el.style.opacity = ''; });
+            });
+        })();",
+    );
 }
 
 /// Brings Box 2 (`panel`) to the foreground: anchors beside Box 1 (`pet`) only when opening from
@@ -748,4 +781,30 @@ pub(crate) fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieE
             code: "io".to_owned(),
             message: format!("failed to open external URL: {err}"),
         })
+}
+
+/// Reveals a downloaded file or opens the configured downloads directory in the native OS file
+/// manager, strictly confined to Homie's active download directory and managed blob cache.
+pub(crate) fn reveal_path(app: &AppHandle, raw_path: &str) -> Result<(), HomieErrorPayload> {
+    let canonical = app
+        .state::<HomieAppState>()
+        .runtime()
+        .validate_reveal_path(std::path::Path::new(raw_path))
+        .map_err(|err| HomieErrorPayload::from(&err))?;
+
+    if canonical.is_dir() {
+        app.opener()
+            .open_path(canonical.display().to_string(), None::<&str>)
+            .map_err(|err| HomieErrorPayload {
+                code: "io".to_owned(),
+                message: format!("failed to open folder in file manager: {err}"),
+            })
+    } else {
+        app.opener()
+            .reveal_item_in_dir(&canonical)
+            .map_err(|err| HomieErrorPayload {
+                code: "io".to_owned(),
+                message: format!("failed to reveal file in file manager: {err}"),
+            })
+    }
 }

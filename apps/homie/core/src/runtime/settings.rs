@@ -2,8 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain 7 (`settings`) runtime operations: validated desktop preference updates and atomic
-//! persistence into `settings.toml`.
+//! Domain 7 (`settings`) runtime operations: validated desktop preference updates, download
+//! directory resolution, sandboxed path-reveal allowlist checks, and atomic persistence into
+//! `settings.toml`.
+
+use std::path::{Path, PathBuf};
 
 use crate::contract::{
     AvatarCueKind, HomieEvent, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, SettingsPatchInput,
@@ -14,10 +17,89 @@ use crate::runtime::HomieRuntime;
 use crate::store::{PersistedSettings, SETTINGS_SCHEMA_VERSION};
 
 impl HomieRuntime {
+    /// Returns the active effective directory used for Chrome-style instant attachment downloads:
+    /// the user's configured `preferences.download_dir` when set, otherwise the OS default
+    /// downloads directory from [`crate::layout::HomieLayout::default_download_dir`].
+    #[must_use]
+    pub fn resolved_download_dir(&self) -> PathBuf {
+        let guard = self.shared.read_state();
+        resolve_effective_download_dir(
+            guard.preferences.download_dir.as_deref(),
+            self.shared.store.layout().default_download_dir(),
+        )
+    }
+
+    /// Returns `true` if and only if `target` exists and its canonicalized path lies strictly
+    /// within either the active attachment download directory or Homie's managed blob cache.
+    #[must_use]
+    pub fn is_allowed_reveal_path(&self, target: &Path) -> bool {
+        let Ok(canonical_target) = std::fs::canonicalize(target) else {
+            return false;
+        };
+        let allowed_roots = [
+            self.resolved_download_dir(),
+            self.shared.store.layout().blob_cache_dir().to_path_buf(),
+        ];
+        allowed_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .is_ok_and(|canonical_root| canonical_target.starts_with(&canonical_root))
+        })
+    }
+
+    /// Validates that `raw_path` may be revealed in the OS file manager (confining strictly to the
+    /// active download directory or Homie's managed blob cache) and returns its canonical path.
+    ///
+    /// If `raw_path` refers exactly to the active download directory and that directory has not
+    /// been created yet, it is materialized on demand before canonicalization.
+    pub fn validate_reveal_path(&self, raw_path: &Path) -> Result<PathBuf> {
+        let raw_str = raw_path.to_str().ok_or_else(|| {
+            HomieError::InvalidArgument("reveal path must be valid UTF-8".to_owned())
+        })?;
+        if raw_str.trim().is_empty() || raw_str.chars().any(char::is_control) {
+            return Err(HomieError::InvalidArgument(
+                "reveal path must not be empty or contain control characters".to_owned(),
+            ));
+        }
+        if !raw_path.is_absolute() {
+            return Err(HomieError::InvalidArgument(
+                "reveal path must be an absolute path".to_owned(),
+            ));
+        }
+
+        let download_dir = self.resolved_download_dir();
+        if !raw_path.exists()
+            && host::fs::normalize_lexical(raw_path) == host::fs::normalize_lexical(&download_dir)
+        {
+            std::fs::create_dir_all(&download_dir)?;
+        }
+
+        let canonical = std::fs::canonicalize(raw_path).map_err(|_| {
+            HomieError::NotFound(format!(
+                "file or directory not found: {}",
+                raw_path.display()
+            ))
+        })?;
+        if !self.is_allowed_reveal_path(&canonical) {
+            return Err(HomieError::InvalidArgument(
+                "path is outside Homie's allowed download and attachment cache directories"
+                    .to_owned(),
+            ));
+        }
+        Ok(canonical)
+    }
+
     /// Returns the current [`SettingsSnapshot`].
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
-        let data_dir = self.shared.store.layout().root_dir().display().to_string();
-        self.shared.read_state().settings_snapshot(data_dir)
+        let layout = self.shared.store.layout();
+        let data_dir = layout.root_dir().display().to_string();
+        let guard = self.shared.read_state();
+        let resolved_download_dir = resolve_effective_download_dir(
+            guard.preferences.download_dir.as_deref(),
+            layout.default_download_dir(),
+        )
+        .display()
+        .to_string();
+        guard.settings_snapshot(data_dir, resolved_download_dir)
     }
 
     /// Returns the active clamped companion body size in logical CSS pixels (`72..=160`).
@@ -40,7 +122,12 @@ impl HomieRuntime {
             Some(raw) => Some(validate_avatar_skin_id(raw)?),
             None => None,
         };
-        let data_dir = self.shared.store.layout().root_dir().display().to_string();
+        let validated_download_dir = match patch.download_dir.as_deref() {
+            Some(raw) => Some(validate_download_dir(raw)?),
+            None => None,
+        };
+        let layout = self.shared.store.layout();
+        let data_dir = layout.root_dir().display().to_string();
         // Validate and persist to `settings.toml` BEFORE mutating in-memory state.
         let (doc, waking) = {
             let guard = self.shared.read_state();
@@ -76,6 +163,9 @@ impl HomieRuntime {
             if let Some(launch_at_login) = patch.launch_at_login {
                 next.launch_at_login = launch_at_login;
             }
+            if let Some(ref maybe_dir) = validated_download_dir {
+                next.download_dir.clone_from(maybe_dir);
+            }
             let doc = PersistedSettings {
                 schema_version: SETTINGS_SCHEMA_VERSION,
                 preferences: next,
@@ -86,13 +176,23 @@ impl HomieRuntime {
 
         self.shared.store.save_settings(&doc)?;
 
+        let resolved_download_dir = resolve_effective_download_dir(
+            doc.preferences.download_dir.as_deref(),
+            layout.default_download_dir(),
+        )
+        .display()
+        .to_string();
+
         let (settings_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
             guard.preferences = doc.preferences;
             if waking {
                 self.shared.record_cue(&mut guard, AvatarCueKind::Wake);
             }
-            (guard.settings_snapshot(data_dir), guard.avatar_intent())
+            (
+                guard.settings_snapshot(data_dir, resolved_download_dir),
+                guard.avatar_intent(),
+            )
         };
 
         self.shared
@@ -100,6 +200,38 @@ impl HomieRuntime {
         self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
         Ok(settings_snap)
     }
+}
+
+fn resolve_effective_download_dir(configured: Option<&str>, default_dir: &Path) -> PathBuf {
+    match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => default_dir.to_path_buf(),
+    }
+}
+
+fn validate_download_dir(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(HomieError::InvalidArgument(
+            "download_dir must not contain control characters".to_owned(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(HomieError::InvalidArgument(format!(
+            "download_dir '{trimmed}' must be an absolute directory path"
+        )));
+    }
+    let normalized = host::fs::normalize_lexical(path);
+    if !normalized.is_absolute() {
+        return Err(HomieError::InvalidArgument(format!(
+            "download_dir '{trimmed}' resolves outside an absolute path"
+        )));
+    }
+    Ok(Some(normalized.display().to_string()))
 }
 
 fn validate_panel_skin_id(raw: &str) -> Result<String> {
