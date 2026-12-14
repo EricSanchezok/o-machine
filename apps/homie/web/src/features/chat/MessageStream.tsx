@@ -79,7 +79,8 @@ function MessageHoverActions({
     <div
       className={cn(
         'flex shrink-0 items-center gap-0.5',
-        !visible && 'opacity-0 transition-opacity group-hover:opacity-100',
+        !visible &&
+          'pointer-events-none opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100',
       )}
     >
       {message.eventId !== null ? (
@@ -227,6 +228,7 @@ function MessageItem({
   referencedMessage,
   highlighted,
   animateEntrance,
+  spacingClass,
   onReply,
   onJumpTo,
   onCancelTurn,
@@ -236,6 +238,7 @@ function MessageItem({
   referencedMessage: ChatMessage | undefined;
   highlighted: boolean;
   animateEntrance: boolean;
+  spacingClass?: string;
   onReply: (target: ChatReplyTarget) => void;
   onJumpTo: (eventId: number) => void;
   onCancelTurn: (turnId: number) => void;
@@ -256,6 +259,7 @@ function MessageItem({
         transition={SPRING_FLUID}
         className={cn(
           'group flex flex-col items-end gap-1 rounded-lg transition-colors duration-300',
+          spacingClass,
           highlighted && 'bg-accent-wash px-2 py-1.5',
         )}
       >
@@ -308,7 +312,7 @@ function MessageItem({
         initial={motionInitial}
         animate="animate"
         transition={SPRING_FLUID}
-        className="flex justify-center"
+        className={cn('flex justify-center', spacingClass)}
       >
         <span className="rounded-pill bg-wash px-3 py-1 text-2xs text-muted">{text}</span>
       </motion.div>
@@ -324,39 +328,55 @@ function MessageItem({
       transition={SPRING_FLUID}
       className={cn(
         'group flex flex-col items-start rounded-lg transition-colors duration-300',
+        spacingClass,
         highlighted && 'bg-accent-wash px-2 py-1.5',
       )}
     >
-      <div className="w-full max-w-[94%] space-y-1.5 py-0.5">
+      <div className="w-full space-y-1.5">
         {showQuote && message.replyTo !== null ? (
-          <ReplyQuoteStrip
-            replyTo={message.replyTo}
-            referencedMessage={referencedMessage}
-            onJumpTo={onJumpTo}
-          />
+          <div className="max-w-[94%]">
+            <ReplyQuoteStrip
+              replyTo={message.replyTo}
+              referencedMessage={referencedMessage}
+              onJumpTo={onJumpTo}
+            />
+          </div>
         ) : null}
 
-        <div className="space-y-2">
-          {message.parts.map((part, idx) =>
-            part.type === 'text' ? (
-              // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-              <Markdown key={`${message.id}-p-${idx}`}>{part.text}</Markdown>
-            ) : (
-              renderAttachmentPart(message.id, part)
-            ),
-          )}
+        <div className="flex max-w-full items-end gap-1.5">
+          <div
+            className={cn(
+              'min-w-0 space-y-2',
+              message.eventId !== null || copyableText ? 'max-w-[calc(100%-58px)]' : 'max-w-[94%]',
+            )}
+          >
+            {message.parts.map((part, idx) =>
+              part.type === 'text' ? (
+                // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
+                <Markdown key={`${message.id}-p-${idx}`}>{part.text}</Markdown>
+              ) : (
+                renderAttachmentPart(message.id, part)
+              ),
+            )}
+          </div>
+          {message.eventId !== null || copyableText ? (
+            <div className="shrink-0 pb-0.5">
+              <MessageHoverActions
+                message={message}
+                copyableText={copyableText}
+                onReply={onReply}
+              />
+            </div>
+          ) : null}
         </div>
 
-        <div className="flex items-center gap-2 pt-0.5">
-          {message.interrupted ? <span className="text-2xs text-muted">已中止</span> : null}
-          <MessageHoverActions message={message} copyableText={copyableText} onReply={onReply} />
-        </div>
+        {message.interrupted ? <span className="block text-2xs text-muted">已中止</span> : null}
       </div>
     </motion.div>
   );
 }
 
-function TypingDotsBubble() {
+function TypingDotsBubble({ spacingClass }: { spacingClass?: string }) {
   return (
     <motion.div
       variants={ITEM_VARIANTS}
@@ -365,7 +385,7 @@ function TypingDotsBubble() {
       exit="exit"
       transition={SPRING_FLUID}
       aria-label="对方正在思考"
-      className="inline-flex items-center gap-1 rounded-pill bg-wash px-3 py-2"
+      className={cn('inline-flex items-center gap-1 rounded-pill bg-wash px-3 py-2', spacingClass)}
     >
       <span
         className="homie-think-dot h-1.5 w-1.5 rounded-pill bg-muted"
@@ -541,16 +561,24 @@ export function MessageStream({ onReply }: MessageStreamProps) {
         viewportRef={viewportRef}
         onScroll={handleScroll}
         className="h-full"
-        viewportClassName="px-6 pt-4 pb-8 space-y-4"
+        viewportClassName="px-6 pt-4 pb-8"
       >
         {messages.map((msg, idx) => {
           const prev = messages[idx - 1];
+          const showDivider = shouldShowTimeDivider(prev?.timestampMs, msg.timestampMs);
+          const spacingClass = showDivider
+            ? 'mt-2'
+            : idx === 0
+              ? ''
+              : prev?.role === msg.role
+                ? 'mt-2.5'
+                : 'mt-4';
           const referencedMessage =
             msg.replyTo !== null ? messagesByEventId.get(msg.replyTo) : undefined;
           return (
             <Fragment key={msg.id}>
-              {shouldShowTimeDivider(prev?.timestampMs, msg.timestampMs) ? (
-                <div className="flex justify-center py-1">
+              {showDivider ? (
+                <div className={cn('flex justify-center py-1', idx > 0 && 'mt-4')}>
                   <span className="text-2xs text-muted select-none">
                     {formatTimeDivider(msg.timestampMs)}
                   </span>
@@ -562,6 +590,7 @@ export function MessageStream({ onReply }: MessageStreamProps) {
                 referencedMessage={referencedMessage}
                 highlighted={msg.eventId !== null && highlightedEventId === msg.eventId}
                 animateEntrance={liveVisible && !settledIdsRef.current.has(msg.id)}
+                spacingClass={spacingClass}
                 onReply={onReply}
                 onJumpTo={handleJumpTo}
                 onCancelTurn={handleCancelSingleTurn}
@@ -571,11 +600,22 @@ export function MessageStream({ onReply }: MessageStreamProps) {
         })}
 
         <AnimatePresence>
-          {showTypingDots ? <TypingDotsBubble key="im-typing" /> : null}
+          {showTypingDots ? (
+            <TypingDotsBubble
+              key="im-typing"
+              spacingClass={
+                messages.length === 0
+                  ? ''
+                  : messages.at(-1)?.role === 'assistant'
+                    ? 'mt-2.5'
+                    : 'mt-4'
+              }
+            />
+          ) : null}
         </AnimatePresence>
 
         {activity.lastError ? (
-          <p className="inline-flex items-center gap-1.5 rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
+          <p className="mt-3 inline-flex items-center gap-1.5 rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
             <WarningIcon className="h-3.5 w-3.5 shrink-0" />
             <span>{activity.lastError}</span>
           </p>
