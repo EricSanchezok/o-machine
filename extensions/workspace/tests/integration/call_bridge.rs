@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tier A end-to-end integration tests verifying the full `om-call` multicall CLI, loopback
-//! bridge, `--blob-file` / `--save-blobs`, default-on `notify_on_exit` + `om-call notify`,
-//! per-process token revocation, rate limiting, workspace confinement, and real OS sandbox
-//! execution (`SandboxMode::Auto`).
+//! Tier A end-to-end integration tests verifying the full `om-call` multicall CLI, per-process
+//! `0600` UDS bridge (Unix) / auth-first TCP bridge (Windows), `-o json`, `--blob-file` /
+//! `--save-blobs`, default-on `notify_on_exit` + `om-call notify`, `proc(wait_ms)` exit dedup,
+//! immediate session revocation on exit and kill, rate limiting, workspace confinement, and real
+//! OS sandbox execution (`SandboxMode::Auto`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -190,6 +191,9 @@ if echo "$LIST_OUT" | grep -q "workspace exec"; then
   echo "UNEXPECTED_WS_EXEC" >&2
   exit 2
 fi
+GROUP_OUT=$(om-call craft)
+echo "$GROUP_OUT" | grep -q "craft query"
+echo "$GROUP_OUT" | grep -q "craft design"
 HELP_OUT=$(om-call craft design --help)
 echo "$HELP_OUT" | grep -q -- "--blueprint-blob"
 echo "$HELP_OUT" | grep -q -- "--blob-file"
@@ -205,12 +209,13 @@ import json, subprocess
 total = 0
 for i in range(3):
     raw = subprocess.check_output(
-        ["om-call", "craft", "query", "--index", str(i), "--format", "grid"],
+        ["om-call", "-o", "json", "craft", "query", "--index", str(i), "--format", "grid"],
         text=True,
     )
-    doc = json.loads(raw)
-    assert doc["format"] == "grid", doc
-    total += doc["heights"][0][0]
+    env = json.loads(raw)
+    assert env["ok"] is True, env
+    assert env["data"]["format"] == "grid", env
+    total += env["data"]["heights"][0][0]
 
 with open("plan.json", "w") as f:
     json.dump({"blocks": total}, f)
@@ -221,10 +226,16 @@ out = subprocess.check_output(
         "--name", "oak-cabin",
         "--blob-file", "blueprint_blob=./plan.json",
         "--save-blobs", "./previews",
+        "-o", "json",
     ],
     text=True,
 )
-print("DESIGN_OUT=" + out.strip())
+env = json.loads(out)
+assert env["ok"] is True, env
+assert env["data"]["blocks"] == 195, env
+assert len(env["blobs"]) == 1, env
+assert env["blobs"][0]["saved_path"] == "subdir/previews/preview.png", env
+print("DESIGN_OUT=" + json.dumps(env))
 PY
 test -s ./previews/preview.png
 echo "PIPELINE_OK"
@@ -238,12 +249,12 @@ echo "PIPELINE_OK"
         .len();
     let output = bot.call_text(&exec_cap, json!({ "cmd": script })).await?;
     assert!(
-        output.contains("PIPELINE_OK") && output.contains("\"blocks\":195"),
+        output.contains("PIPELINE_OK") && output.contains("\"blocks\": 195"),
         "expected full pipeline success with blocks=195 (64+65+66), got: {output}"
     );
     assert!(
-        output.contains("path=subdir/previews/preview.png"),
-        "expected saved preview path resolved relative to subdir cwd in om-call stdout, got: {output}"
+        output.contains("subdir/previews/preview.png"),
+        "expected saved preview path resolved relative to subdir cwd in om-call JSON stdout, got: {output}"
     );
     assert_eq!(
         query_calls.load(Ordering::Relaxed),
@@ -282,6 +293,7 @@ echo "PIPELINE_OK"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn om_call_background_notify_and_default_notify_on_exit_wake_bot() -> TestResult {
     let tmp = tempdir()?;
     let bundle = StorageBundle::in_memory();
@@ -386,12 +398,65 @@ echo "FINAL_WATCHER_RESULT=42"
         "notify_on_exit=false must suppress exit wakeup"
     );
 
+    // Verify `proc(id, wait_ms=...)` observing background exit suppresses duplicate exit wakeup.
+    let proc_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "proc");
+    let before_proc_wait = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+        .await?
+        .len();
+    let started = bot
+        .call_text(
+            &exec_cap,
+            json!({
+                "cmd": "sleep 0.15",
+                "background": true
+            }),
+        )
+        .await?;
+    let proc_id = started
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
+        .ok_or_else(|| format!("missing proc_id in {started}"))?
+        .to_owned();
+    let waited = bot
+        .call_text(&proc_cap, json!({ "id": &proc_id, "wait_ms": 3000 }))
+        .await?;
+    assert!(
+        waited.contains("state=exited"),
+        "expected proc(wait_ms) to observe exit directly, got: {waited}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_proc_wait = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+        .await?;
+    let proc_marker = format!("[background process {proc_id} ");
+    let saw_dup_wakeup = after_proc_wait
+        .iter()
+        .skip(before_proc_wait)
+        .any(|ev| match &ev.kind {
+            EventKind::User { parts } => parts
+                .iter()
+                .filter_map(Part::as_text)
+                .any(|t| t.contains(&proc_marker)),
+            _ => false,
+        });
+    assert!(
+        !saw_dup_wakeup,
+        "proc(wait_ms) observing exit must suppress duplicate notify_on_exit wakeup"
+    );
+
     h.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn om_call_security_revokes_token_on_exit_blocks_escapes_and_rate_limits() -> TestResult {
+#[allow(clippy::too_many_lines)]
+async fn om_call_security_revokes_session_on_exit_and_kill_blocks_escapes_and_rate_limits()
+-> TestResult {
     let tmp = tempdir()?;
     let bundle = StorageBundle::in_memory();
     let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
@@ -407,47 +472,84 @@ async fn om_call_security_revokes_token_on_exit_blocks_escapes_and_rate_limits()
 
     let ext_source = SourceId::new("ext:workspace")?;
     let exec_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "exec");
+    let proc_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "proc");
     let bot =
         BotToolDriver::spawn(Arc::clone(&h.kernel), bundle.clone(), Arc::clone(&oracle)).await?;
 
-    // 1. Capture child's ephemeral OMACHINE_CALL_URL & OMACHINE_CALL_TOKEN and verify they are
-    //    revoked immediately once the process exits.
-    let leak_res = bot
-        .call_text(
-            &exec_cap,
-            json!({ "cmd": "printf '%s|%s\n' \"$OMACHINE_CALL_URL\" \"$OMACHINE_CALL_TOKEN\"" }),
-        )
-        .await?;
-    let line = leak_res
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("http://127.0.0.1:"))
-        .ok_or_else(|| format!("missing url|token line in exec output: {leak_res}"))?;
-    let (bridge_url, stale_token) = line.split_once('|').ok_or("missing url|token separator")?;
-    assert!(bridge_url.starts_with("http://127.0.0.1:"));
-    assert_eq!(stale_token.len(), 64, "expected 256-bit hex token");
+    // 1. On Unix, verify child receives per-process `0600` UDS `OMACHINE_CALL_SOCKET` inside a
+    //    `0700` directory, ZERO `OMACHINE_CALL_TOKEN` / `OMACHINE_CALL_URL` env vars, and that the
+    //    socket is unlinked immediately once the child exits.
+    #[cfg(unix)]
+    {
+        let inspect_cmd = r#"python3 - <<'PY'
+import os, stat
+sock = os.environ.get("OMACHINE_CALL_SOCKET", "")
+tok = os.environ.get("OMACHINE_CALL_TOKEN", "")
+url = os.environ.get("OMACHINE_CALL_URL", "")
+assert sock, "missing OMACHINE_CALL_SOCKET"
+assert not tok and not url, f"unexpected TCP env vars: tok={bool(tok)} url={bool(url)}"
+sm = stat.S_IMODE(os.stat(sock).st_mode)
+dm = stat.S_IMODE(os.stat(os.path.dirname(sock)).st_mode)
+print(f"SOCK={sock}|MODE={sm:o}|DIRMODE={dm:o}")
+PY"#;
+        let leak_res = bot
+            .call_text(&exec_cap, json!({ "cmd": inspect_cmd }))
+            .await?;
+        let line = leak_res
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("SOCK="))
+            .ok_or_else(|| format!("missing SOCK= line in exec output: {leak_res}"))?;
+        let parts: Vec<&str> = line.split('|').collect();
+        let sock_path = parts[0].strip_prefix("SOCK=").ok_or("missing SOCK=")?;
+        assert_eq!(parts.get(1).copied(), Some("MODE=600"), "line={line}");
+        assert_eq!(parts.get(2).copied(), Some("DIRMODE=700"), "line={line}");
+        assert!(
+            !std::path::Path::new(sock_path).exists(),
+            "per-process UDS socket '{sock_path}' must be unlinked immediately on child exit"
+        );
 
-    // Reusing the exited process's token MUST fail with 401 unauthorized!
-    let http = reqwest::Client::new();
-    let stale_resp = http
-        .get(format!("{bridge_url}/v1/list"))
-        .bearer_auth(stale_token)
-        .send()
-        .await?;
-    assert_eq!(
-        stale_resp.status().as_u16(),
-        401,
-        "stale token from exited exec child must be immediately revoked"
-    );
+        // Verify `proc(kill=true)` revokes the UDS bridge immediately BEFORE `kill_grace` expires
+        // even if the child traps SIGTERM and tries to invoke `om-call` during shutdown.
+        let trap_cmd = r"
+trap 'om-call -o json craft query --index 99 > trap_call.log 2>&1; exit 0' TERM
+echo READY
+sleep 30
+";
+        let bg = bot
+            .call_text(&exec_cap, json!({ "cmd": trap_cmd, "background": true }))
+            .await?;
+        let proc_id = bg
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("proc_id="))
+            .ok_or_else(|| format!("missing proc_id in {bg}"))?
+            .to_owned();
+        let _ = bot
+            .call_text(&proc_cap, json!({ "id": &proc_id, "wait_ms": 2000 }))
+            .await?;
+        let before_kill_calls = query_calls.load(Ordering::Relaxed);
+        let _ = bot
+            .call_text(&proc_cap, json!({ "id": &proc_id, "kill": true }))
+            .await?;
+        assert_eq!(
+            query_calls.load(Ordering::Relaxed),
+            before_kill_calls,
+            "child trapping SIGTERM must not succeed in calling om-call after kill begins"
+        );
+    }
 
-    // 2. Verify invalid flag, path traversal in `--blob-file`, recursive workspace exec, and
+    // 2. Verify invalid flag, path traversal in `--blob-file`, `--save-blobs /` pre-validation
+    //    (must reject BEFORE executing the capability), recursive workspace exec, and
     //    `om-call notify` burst rate limiting all fail cleanly with exit code 1 and `[code]`.
+    let before_bad_save_calls = query_calls.load(Ordering::Relaxed);
     let guard_script = r#"
 set +e
 ERR_FLAG=$(om-call craft query --bogus-flag 1 2>&1)
 RC_FLAG=$?
 ERR_ESC=$(om-call craft design --name x --blob-file blueprint_blob=../../../etc/hosts 2>&1)
 RC_ESC=$?
+ERR_SAVE=$(om-call craft query --index 1 --save-blobs / 2>&1)
+RC_SAVE=$?
 ERR_NEST=$(om-call ext_workspace_ws__exec --cmd "echo hi" 2>&1)
 RC_NEST=$?
 
@@ -462,6 +564,7 @@ done
 
 echo "RC_FLAG=$RC_FLAG ERR_FLAG=$ERR_FLAG"
 echo "RC_ESC=$RC_ESC ERR_ESC=$ERR_ESC"
+echo "RC_SAVE=$RC_SAVE ERR_SAVE=$ERR_SAVE"
 echo "RC_NEST=$RC_NEST ERR_NEST=$ERR_NEST"
 echo "RATE_HIT=$RATE_HIT"
 "#;
@@ -475,6 +578,15 @@ echo "RATE_HIT=$RATE_HIT"
     assert!(
         guard_out.contains("RC_ESC=1"),
         "expected path traversal in --blob-file to fail with exit 1: {guard_out}"
+    );
+    assert!(
+        guard_out.contains("RC_SAVE=1"),
+        "expected --save-blobs / to fail with exit 1: {guard_out}"
+    );
+    assert_eq!(
+        query_calls.load(Ordering::Relaxed),
+        before_bad_save_calls,
+        "--save-blobs / must reject before executing the target capability"
     );
     assert!(
         guard_out.contains("RC_NEST=1"),

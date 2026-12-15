@@ -284,9 +284,21 @@ pub(super) enum CapabilityRejection {
         name: String,
         /// Exact `om-call` command fragment (e.g. `"minecraft design_blueprint"`).
         cli_command: String,
+        /// Exact mounted workspace `exec` tool name for this Bot (avoiding hardcoded bare `exec`).
+        exec_tool: Option<String>,
     },
     /// A script inside `exec` attempted to recursively invoke `workspace@1.0` `exec`/`proc` via `om-call`.
     NestedWorkspaceExec {
+        /// Encoded capability name.
+        name: String,
+    },
+    /// A script inside `exec` attempted to call `kernel.talk` via `om-call` (bypasses hop/rate limits).
+    CliBridgeTalkDisallowed {
+        /// Encoded capability name.
+        name: String,
+    },
+    /// A script inside `exec` attempted to invoke another tool owned by the calling workspace extension.
+    CliBridgeSelfReentrant {
         /// Encoded capability name.
         name: String,
     },
@@ -350,16 +362,37 @@ pub(super) fn format_resolve_rejection(rejection: &CapabilityRejection) -> Strin
             };
             format_capability_error("missing_prerequisite", &hint)
         }
-        CapabilityRejection::CliOnlyTool { name, cli_command } => format_capability_error(
-            "cli_only_capability",
-            &format!(
-                "'{name}' is not a direct tool call. Run it via `exec` with `om-call {cli_command} --help`."
-            ),
-        ),
+        CapabilityRejection::CliOnlyTool {
+            name,
+            cli_command,
+            exec_tool,
+        } => {
+            let via = exec_tool
+                .as_deref()
+                .map_or("your workspace shell tool", |tool| tool);
+            format_capability_error(
+                "cli_only_capability",
+                &format!(
+                    "'{name}' is not a direct tool call. Run it via `{via}` with `om-call {cli_command} --help`."
+                ),
+            )
+        }
         CapabilityRejection::NestedWorkspaceExec { name } => format_capability_error(
             "nested_workspace_exec",
             &format!(
                 "'{name}' cannot be invoked through `om-call`; run shell commands directly inside your script."
+            ),
+        ),
+        CapabilityRejection::CliBridgeTalkDisallowed { name } => format_capability_error(
+            "cli_bridge_disallowed",
+            &format!(
+                "'{name}' cannot be called through `om-call`. Use `om-call notify \"<message>\"` to wake your owning Bot instead."
+            ),
+        ),
+        CapabilityRejection::CliBridgeSelfReentrant { name } => format_capability_error(
+            "cli_bridge_self_reentrant",
+            &format!(
+                "'{name}' belongs to the active workspace node and cannot be invoked reentrantly via `om-call`; operate on workspace files directly or use `--blob-file` / `--save-blobs`."
             ),
         ),
     }

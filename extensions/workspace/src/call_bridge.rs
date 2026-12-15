@@ -2,19 +2,27 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Ephemeral loopback HTTP/1.1 capability bridge (`127.0.0.1:0`) backing `om-call` inside
-//! sandboxed Bot `exec` processes with per-process 256-bit tokens, token-bucket rate limiting,
-//! confined workspace blob bridging, and cross-platform `om-call` multicall binary materialization.
+//! Process-isolated capability bridge backing `om-call` inside sandboxed Bot `exec` processes.
+//!
+//! - **Unix (`#[cfg(unix)]`)**: per-process `0600` Unix Domain Socket bound inside the process's
+//!   `0700` temp directory (falling back to a `0700` `/tmp/omc-<hex>/s` dir when `sun_path` would
+//!   exceed OS bounds), verified via kernel `peer_cred().uid()` with zero secrets in child env.
+//! - **Windows (`#[cfg(not(unix))]`)**: daemon-local `127.0.0.1:0` TCP listener with an auth-first
+//!   64-byte stack-buffered token handshake executed prior to any frame allocation.
+//! - **Framing**: compact `[u32 big-endian length][UTF-8 JSON]` frames reused across `List` +
+//!   `Invoke` on a single connection, replacing hand-rolled HTTP/1.1.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(not(unix))]
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use proto::capability::{
-    InvocationSurface, decode_capability_name, derive_cli_group_aliases,
+    InvocationSurface, KERNEL_GROUP_NAME, decode_capability_name, derive_cli_group_aliases,
     format_cli_capability_command,
 };
 use proto::control::{BotCapabilityInvokeRequest, BotTalkRequest};
@@ -23,31 +31,83 @@ use proto::{BlobId, BotId, Value};
 use rand::Rng as _;
 use sdk::{CancelToken, OMachineClient};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
+#[cfg(not(unix))]
 use zeroize::Zeroizing;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{Result, WorkspaceError};
+#[cfg(unix)]
+use crate::env::OMACHINE_CALL_SOCKET;
+#[cfg(not(unix))]
+use crate::env::{OMACHINE_CALL_TOKEN, OMACHINE_CALL_URL};
 use crate::path::WorkspaceDirs;
 
-const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum incoming `om-call` request frame size (`1 MiB`).
+pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum outgoing `om-call` response frame size (`4 MiB`).
+pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Exact ASCII byte length of a 256-bit hex session token (Windows auth-first TCP handshake).
+pub const SESSION_TOKEN_HEX_LEN: usize = 64;
+
+const INITIAL_FRAME_CAP_BYTES: usize = 64 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const LIST_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_NOTIFY_TEXT_BYTES: usize = 8 * 1024;
 const MAX_RATE_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+const MAX_CONCURRENT_UDS_CONNS: usize = 32;
+#[cfg(not(unix))]
+const MAX_CONCURRENT_TCP_CONNS: usize = 64;
+
+/// Conservative `sockaddr_un.sun_path` usable byte cap (`104` on macOS, `108` on Linux minus margin).
+#[cfg(target_os = "macos")]
+const MAX_SUN_PATH_BYTES: usize = 100;
+#[cfg(all(unix, not(target_os = "macos")))]
+const MAX_SUN_PATH_BYTES: usize = 104;
 
 const INVOKE_BUCKET_CAPACITY: f64 = 20.0;
 const INVOKE_BUCKET_REFILL_PER_SEC: f64 = 5.0;
 const NOTIFY_BUCKET_CAPACITY: f64 = 3.0;
 const NOTIFY_BUCKET_REFILL_PER_SEC: f64 = 0.2;
 
-/// Resolved entry returned by `GET /v1/list` for `om-call` discovery, `--help`, and dispatch.
+/// Tagged request frame sent from `om-call` to [`CallBridge`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BridgeRequest {
+    /// Lists all active capabilities callable by this Bot (uses 5s cache unless `refresh` is set).
+    List {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Invokes one mounted Bot capability with optional workspace blob uploads/downloads.
+    Invoke(BridgeInvokeRequest),
+    /// Sends a rate-limited notification directly to the owning Bot's inbox.
+    Notify(BridgeNotifyRequest),
+}
+
+/// Tagged response frame returned by [`CallBridge`] to `om-call`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BridgeResponse {
+    /// Capability discovery payload.
+    List(BridgeListResponse),
+    /// Capability execution payload.
+    Invoke(BridgeInvokeResponse),
+    /// Notification delivery receipt.
+    Notify(BridgeNotifyResponse),
+    /// Structured bridge or upstream error.
+    Error(BridgeErrorBody),
+}
+
+/// Resolved entry returned by `BridgeRequest::List` for `om-call` discovery, `--help`, and dispatch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeCapabilityItem {
-    /// Full encoded kernel capability name (e.g. `"ext_embodied_b_minecraft__query"` or `"talk"`).
+    /// Full encoded kernel capability name (e.g. `"ext_embodied_b_minecraft__query"` or `"read_blob"`).
     pub name: String,
     /// Owning capability group name (e.g. `"ext_embodied_b_minecraft"` or `"kernel"`).
     pub group: String,
@@ -56,7 +116,7 @@ pub struct BridgeCapabilityItem {
     pub alias: Option<String>,
     /// Raw capability name inside its group (e.g. `"query"`).
     pub raw_name: String,
-    /// Canonical `om-call` command fragment (e.g. `"minecraft query"` or `"talk"`).
+    /// Canonical `om-call` command fragment (e.g. `"minecraft query"` or `"read_blob"`).
     pub command: String,
     /// Exposure surface (`direct` or `cli_only`).
     #[serde(default)]
@@ -67,7 +127,7 @@ pub struct BridgeCapabilityItem {
     pub params_schema: Value,
 }
 
-/// Response body returned by `GET /v1/list`.
+/// Response body returned by `BridgeRequest::List`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeListResponse {
     /// Target Bot owning this session.
@@ -76,8 +136,8 @@ pub struct BridgeListResponse {
     pub capabilities: Vec<BridgeCapabilityItem>,
 }
 
-/// Workspace file upload directive attached to `POST /v1/invoke` (`--blob-file field=path`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Workspace file upload directive attached to `BridgeRequest::Invoke` (`--blob-file field=path`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeBlobFileArg {
     /// Target top-level argument key inside `args`.
     pub field: String,
@@ -94,7 +154,20 @@ pub struct BridgeBlobFileArg {
     pub name: Option<String>,
 }
 
-/// Request body accepted by `POST /v1/invoke`.
+/// Workspace file attachment directive for `BridgeRequest::Notify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeNotifyBlobArg {
+    /// Workspace-relative or confined absolute file path.
+    pub path: String,
+    /// Optional explicit MIME type override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Optional filename override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Request body accepted by `BridgeRequest::Invoke`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeInvokeRequest {
     /// Exact encoded capability name resolved by `om-call`.
@@ -110,7 +183,7 @@ pub struct BridgeInvokeRequest {
 }
 
 /// Metadata for a returned `Part::Blob` downloaded into the workspace via `--save-blobs`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeSavedBlob {
     /// Source `BlobId`.
     pub blob_id: String,
@@ -123,7 +196,7 @@ pub struct BridgeSavedBlob {
     pub saved_path: String,
 }
 
-/// Response body returned by `POST /v1/invoke`.
+/// Response body returned by `BridgeRequest::Invoke`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeInvokeResponse {
     /// Multimodal output parts returned by the kernel capability.
@@ -135,7 +208,7 @@ pub struct BridgeInvokeResponse {
     pub saved_blobs: Vec<BridgeSavedBlob>,
 }
 
-/// Request body accepted by `POST /v1/notify`.
+/// Request body accepted by `BridgeRequest::Notify`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeNotifyRequest {
     /// Alert text delivered to the owning Bot's inbox.
@@ -144,25 +217,126 @@ pub struct BridgeNotifyRequest {
     /// Optional delivery priority (`low`, `normal`, `high`, `urgent`; default `normal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
-    /// Optional confined workspace file paths uploaded and attached as blobs.
+    /// Optional confined workspace files uploaded and attached as blobs.
     #[serde(default)]
-    pub blob_files: Vec<String>,
+    pub blob_files: Vec<BridgeNotifyBlobArg>,
 }
 
-/// Response body returned by `POST /v1/notify`.
+/// Response body returned by `BridgeRequest::Notify`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeNotifyResponse {
     /// `true` once accepted by the kernel inbox.
     pub delivered: bool,
 }
 
-/// Structured bridge error envelope returned on non-2xx HTTP responses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Structured bridge error envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeErrorBody {
     /// Machine-readable error code.
     pub code: String,
     /// Actionable error diagnostic.
     pub message: String,
+}
+
+/// Writes one `[u32 BE length][payload]` frame synchronously (used by `om-call` and tests).
+pub fn write_frame_sync<W: Write>(writer: &mut W, payload: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
+
+/// Reads one `[u32 BE length][payload]` frame synchronously with strict `max_bytes` enforcement.
+pub fn read_frame_sync<R: Read>(reader: &mut R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut len_buf = [0_u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+    if len == 0 || len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame length {len} outside 1..={max_bytes}"),
+        ));
+    }
+    let mut out = Vec::with_capacity(len.min(INITIAL_FRAME_CAP_BYTES));
+    let n = reader.take(len as u64).read_to_end(&mut out)?;
+    if n != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated bridge frame",
+        ));
+    }
+    Ok(out)
+}
+
+/// Writes one `[u32 BE length][payload]` frame asynchronously.
+pub async fn write_frame_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+/// Reads one `[u32 BE length][payload]` frame asynchronously, returning `Ok(None)` on clean EOF
+/// between frames and bounding heap allocation prior to reading.
+pub async fn read_frame_async<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0_u8; 4];
+    let first = reader.read(&mut len_buf[..1]).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut len_buf[1..]).await?;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+    if len == 0 || len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame length {len} outside 1..={max_bytes}"),
+        ));
+    }
+    let mut out = Vec::with_capacity(len.min(INITIAL_FRAME_CAP_BYTES));
+    let n = reader.take(len as u64).read_to_end(&mut out).await?;
+    if n != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated bridge frame",
+        ));
+    }
+    Ok(Some(out))
+}
+
+/// Reads and verifies the fixed 64-byte ASCII hex auth prefix on the stack before any frame length
+/// or heap buffer is read (used on Windows loopback TCP and cross-platform unit tests).
+pub async fn read_stack_auth_token<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::result::Result<String, BridgeErrorBody> {
+    let mut token_buf = [0_u8; SESSION_TOKEN_HEX_LEN];
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, reader.read_exact(&mut token_buf))
+        .await
+        .map_err(|_| BridgeErrorBody {
+            code: "timeout".to_owned(),
+            message: "auth handshake timed out".to_owned(),
+        })?
+        .map_err(|_| BridgeErrorBody {
+            code: "unauthorized".to_owned(),
+            message: "incomplete om-call auth handshake".to_owned(),
+        })?;
+    if !token_buf.iter().all(u8::is_ascii_hexdigit) {
+        return Err(BridgeErrorBody {
+            code: "unauthorized".to_owned(),
+            message: "malformed om-call session token".to_owned(),
+        });
+    }
+    String::from_utf8(token_buf.to_vec()).map_err(|_| BridgeErrorBody {
+        code: "unauthorized".to_owned(),
+        message: "malformed om-call session token".to_owned(),
+    })
 }
 
 /// Materialized `om-call` multicall binary paths exposed on child `PATH` and Landlock RO rules.
@@ -176,8 +350,8 @@ pub struct MaterializedCallBin {
     pub target_dir: Option<PathBuf>,
 }
 
-/// Materializes `<bin_dir>/om-call` (outside `.o-machine-server/extensions/` so macOS Seatbelt
-/// allows `process-exec*` and Linux Landlock mounts it read-only executable).
+/// Materializes `<bin_dir>/om-call` inside a private `0700` helper directory using atomic
+/// temp-symlink/temp-copy rename so concurrent `exec` launches never observe transient `ENOENT`.
 pub fn materialize_om_call_bin(bin_dir: &Path, source_exe: &Path) -> Result<MaterializedCallBin> {
     if !source_exe.is_file() {
         return Err(WorkspaceError::InvalidArgument(format!(
@@ -185,7 +359,7 @@ pub fn materialize_om_call_bin(bin_dir: &Path, source_exe: &Path) -> Result<Mate
             source_exe.display()
         )));
     }
-    std::fs::create_dir_all(bin_dir)?;
+    ensure_private_dir(bin_dir)?;
     let canonical_bin_dir =
         std::fs::canonicalize(bin_dir).unwrap_or_else(|_| bin_dir.to_path_buf());
     let canonical_src =
@@ -198,7 +372,7 @@ pub fn materialize_om_call_bin(bin_dir: &Path, source_exe: &Path) -> Result<Mate
     let bin_path = canonical_bin_dir.join(bin_name);
 
     let must_copy = cfg!(windows) || path_inside_seatbelt_denied_extensions(&canonical_src);
-    if !must_copy && try_symlink_unix(&canonical_src, &bin_path) {
+    if !must_copy && try_atomic_symlink_unix(&canonical_src, &bin_path) {
         return Ok(MaterializedCallBin {
             bin_dir: canonical_bin_dir,
             bin_path,
@@ -219,19 +393,44 @@ fn path_inside_seatbelt_denied_extensions(path: &Path) -> bool {
     text.contains(".o-machine-server/extensions") || text.contains(".o-machine-server\\extensions")
 }
 
+/// Creates `dir` and restricts Unix permissions to `0o700`.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn try_symlink_unix(target: &Path, link_path: &Path) -> bool {
+fn try_atomic_symlink_unix(target: &Path, link_path: &Path) -> bool {
     if let Ok(existing) = std::fs::read_link(link_path)
         && existing == target
     {
         return true;
     }
-    let _ = std::fs::remove_file(link_path);
-    std::os::unix::fs::symlink(target, link_path).is_ok()
+    let Some(parent) = link_path.parent() else {
+        return false;
+    };
+    let tmp = parent.join(format!(
+        ".om-call.link.{}.{:08x}",
+        std::process::id(),
+        random_u32()
+    ));
+    if std::os::unix::fs::symlink(target, &tmp).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, link_path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 #[cfg(not(unix))]
-fn try_symlink_unix(_target: &Path, _link_path: &Path) -> bool {
+fn try_atomic_symlink_unix(_target: &Path, _link_path: &Path) -> bool {
     false
 }
 
@@ -245,10 +444,19 @@ fn copy_binary_if_stale(source: &Path, dest: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::copy(source, &tmp)?;
-    set_executable_permissions(&tmp)?;
-    std::fs::rename(&tmp, dest)?;
+    let tmp = dest.with_extension(format!("tmp.{}.{:08x}", std::process::id(), random_u32()));
+    if let Err(err) = std::fs::copy(source, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = set_executable_permissions(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -262,6 +470,29 @@ fn set_executable_permissions(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_executable_permissions(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+fn random_u32() -> u32 {
+    let mut bytes = [0_u8; 4];
+    rand::rng().fill_bytes(&mut bytes);
+    u32::from_be_bytes(bytes)
+}
+
+fn random_u64() -> u64 {
+    let mut bytes = [0_u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    u64::from_be_bytes(bytes)
+}
+
+#[cfg(not(unix))]
+fn generate_session_token() -> String {
+    let mut bytes = [0_u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(SESSION_TOKEN_HEX_LEN);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 #[derive(Debug)]
@@ -306,15 +537,55 @@ struct CallSession {
     dirs: Arc<WorkspaceDirs>,
     proc_id: String,
     cancel: CancelToken,
+    max_blob_transfer_bytes: Arc<AtomicU64>,
     invoke_limiter: Mutex<TokenBucket>,
     notify_limiter: Mutex<TokenBucket>,
+    cached_list: tokio::sync::Mutex<Option<(Instant, BridgeListResponse)>>,
 }
 
+impl CallSession {
+    fn new(
+        bot_id: BotId,
+        dirs: Arc<WorkspaceDirs>,
+        proc_id: String,
+        cancel: CancelToken,
+        max_blob_transfer_bytes: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            bot_id,
+            dirs,
+            proc_id,
+            cancel,
+            max_blob_transfer_bytes,
+            invoke_limiter: Mutex::new(TokenBucket::new(
+                INVOKE_BUCKET_CAPACITY,
+                INVOKE_BUCKET_REFILL_PER_SEC,
+            )),
+            notify_limiter: Mutex::new(TokenBucket::new(
+                NOTIFY_BUCKET_CAPACITY,
+                NOTIFY_BUCKET_REFILL_PER_SEC,
+            )),
+            cached_list: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn effective_max_blob_bytes(&self) -> u64 {
+        let configured = self.max_blob_transfer_bytes.load(Ordering::Acquire);
+        if configured > 0 {
+            configured
+        } else {
+            u64::try_from(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).unwrap_or(u64::MAX)
+        }
+    }
+}
+
+#[cfg(not(unix))]
 #[derive(Default)]
 struct CallSessionRegistry {
     sessions: Mutex<HashMap<String, Arc<CallSession>>>,
 }
 
+#[cfg(not(unix))]
 impl CallSessionRegistry {
     fn insert(&self, token: String, session: Arc<CallSession>) {
         self.sessions
@@ -356,134 +627,252 @@ impl CallSessionRegistry {
     }
 }
 
-/// RAII handle binding one child process's ephemeral `OMACHINE_CALL_TOKEN` to its lifetime.
+/// RAII handle binding one child process's isolated `om-call` transport to its lifetime.
 ///
-/// Dropping this lease immediately revokes the token and cancels any in-flight loopback calls
-/// spawned by that process tree.
+/// Dropping this lease immediately revokes access, removes any per-process socket file, and
+/// cancels all in-flight capability calls spawned by that process tree.
 pub struct CallSessionLease {
-    url: String,
+    #[cfg(unix)]
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    fallback_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    cancel: CancelToken,
+    #[cfg(not(unix))]
+    addr: String,
+    #[cfg(not(unix))]
     token: Zeroizing<String>,
+    #[cfg(not(unix))]
     registry: Arc<CallSessionRegistry>,
 }
 
 impl CallSessionLease {
-    /// Loopback HTTP URL injected as `OMACHINE_CALL_URL`.
-    #[must_use]
-    pub fn url(&self) -> &str {
-        &self.url
+    /// Injects the platform-native `om-call` transport variables into a spawned child's environment.
+    pub fn inject_env(&self, env: &mut BTreeMap<String, String>) {
+        #[cfg(unix)]
+        {
+            env.insert(
+                OMACHINE_CALL_SOCKET.to_owned(),
+                self.socket_path.to_string_lossy().into_owned(),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            env.insert(OMACHINE_CALL_URL.to_owned(), self.addr.clone());
+            env.insert(
+                OMACHINE_CALL_TOKEN.to_owned(),
+                self.token.as_str().to_owned(),
+            );
+        }
     }
 
-    /// Per-process 256-bit bearer token injected as `OMACHINE_CALL_TOKEN`.
+    /// Returns the Unix Domain Socket path bound for this session (`#[cfg(unix)]`).
+    #[cfg(unix)]
     #[must_use]
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 }
 
 impl Drop for CallSessionLease {
     fn drop(&mut self) {
-        self.registry.revoke(&self.token);
+        #[cfg(unix)]
+        {
+            self.cancel.cancel();
+            let _ = std::fs::remove_file(&self.socket_path);
+            if let Some(ref dir) = self.fallback_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.registry.revoke(&self.token);
+        }
     }
 }
 
 impl std::fmt::Debug for CallSessionLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CallSessionLease")
-            .field("url", &self.url)
-            .field("token", &"[REDACTED]")
-            .finish_non_exhaustive()
+        #[cfg(unix)]
+        {
+            f.debug_struct("CallSessionLease")
+                .field("socket_path", &self.socket_path)
+                .finish_non_exhaustive()
+        }
+        #[cfg(not(unix))]
+        {
+            f.debug_struct("CallSessionLease")
+                .field("addr", &self.addr)
+                .field("token", &"[REDACTED]")
+                .finish_non_exhaustive()
+        }
     }
 }
 
-/// Process-local loopback HTTP/1.1 bridge serving `om-call` invocations for Bot `exec` children.
+/// Process-isolated bridge serving `om-call` invocations for Bot `exec` children.
 pub struct CallBridge {
-    url: String,
+    #[cfg(unix)]
+    client: OMachineClient,
+    #[cfg(not(unix))]
+    addr: String,
+    #[cfg(not(unix))]
     registry: Arc<CallSessionRegistry>,
+    max_blob_transfer_bytes: Arc<AtomicU64>,
     shutdown: CancelToken,
 }
 
 impl std::fmt::Debug for CallBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CallBridge")
-            .field("url", &self.url)
-            .finish_non_exhaustive()
+        #[cfg(unix)]
+        {
+            f.debug_struct("CallBridge")
+                .field("transport", &"unix_domain_socket")
+                .finish_non_exhaustive()
+        }
+        #[cfg(not(unix))]
+        {
+            f.debug_struct("CallBridge")
+                .field("transport", &"loopback_tcp")
+                .field("addr", &self.addr)
+                .finish_non_exhaustive()
+        }
     }
 }
 
 impl CallBridge {
-    /// Binds an ephemeral `127.0.0.1:0` loopback listener and spawns the bridge accept loop on
-    /// the current Tokio runtime.
-    pub fn start(client: OMachineClient) -> Result<Arc<Self>> {
-        let std_listener = StdTcpListener::bind(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            0,
-        ))
-        .map_err(|err| {
-            WorkspaceError::Process(format!("failed to bind om-call loopback bridge: {err}"))
-        })?;
-        let local_addr = std_listener.local_addr().map_err(|err| {
-            WorkspaceError::Process(format!("failed to read om-call bridge local_addr: {err}"))
-        })?;
-        std_listener.set_nonblocking(true).map_err(|err| {
-            WorkspaceError::Process(format!("failed to set om-call listener nonblocking: {err}"))
-        })?;
-        let listener = TcpListener::from_std(std_listener).map_err(|err| {
-            WorkspaceError::Process(format!("failed to adopt om-call tokio listener: {err}"))
-        })?;
-
-        let url = format!("http://{local_addr}");
-        let registry = Arc::new(CallSessionRegistry::default());
+    /// Initializes the `om-call` bridge (`per-process UDS` on Unix, `127.0.0.1:0` on Windows).
+    pub fn start(client: OMachineClient, max_blob_transfer_bytes: u64) -> Result<Arc<Self>> {
+        let max_blob = Arc::new(AtomicU64::new(max_blob_transfer_bytes));
         let shutdown = CancelToken::new();
-        let bridge = Arc::new(Self {
-            url,
-            registry: Arc::clone(&registry),
-            shutdown: shutdown.clone(),
-        });
 
-        tokio::spawn(run_accept_loop(listener, client, registry, shutdown));
-        Ok(bridge)
+        #[cfg(unix)]
+        {
+            Ok(Arc::new(Self {
+                client,
+                max_blob_transfer_bytes: max_blob,
+                shutdown,
+            }))
+        }
+
+        #[cfg(not(unix))]
+        {
+            use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+            use tokio::net::TcpListener;
+
+            let std_listener = StdTcpListener::bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            ))
+            .map_err(|err| {
+                WorkspaceError::Process(format!("failed to bind om-call loopback bridge: {err}"))
+            })?;
+            let local_addr = std_listener.local_addr().map_err(|err| {
+                WorkspaceError::Process(format!("failed to read om-call bridge local_addr: {err}"))
+            })?;
+            std_listener.set_nonblocking(true).map_err(|err| {
+                WorkspaceError::Process(format!(
+                    "failed to set om-call listener nonblocking: {err}"
+                ))
+            })?;
+            let listener = TcpListener::from_std(std_listener).map_err(|err| {
+                WorkspaceError::Process(format!("failed to adopt om-call tokio listener: {err}"))
+            })?;
+
+            let registry = Arc::new(CallSessionRegistry::default());
+            let bridge = Arc::new(Self {
+                addr: local_addr.to_string(),
+                registry: Arc::clone(&registry),
+                max_blob_transfer_bytes: max_blob,
+                shutdown: shutdown.clone(),
+            });
+            tokio::spawn(run_windows_tcp_accept_loop(
+                listener, client, registry, shutdown,
+            ));
+            Ok(bridge)
+        }
     }
 
-    /// Loopback HTTP base URL (e.g. `"http://127.0.0.1:54321"`).
-    #[must_use]
-    pub fn url(&self) -> &str {
-        &self.url
+    /// Hot-updates the per-blob upload/download ceiling enforced for `--blob-file` and `--save-blobs`.
+    pub fn set_max_blob_transfer_bytes(&self, limit: u64) {
+        self.max_blob_transfer_bytes.store(limit, Ordering::Release);
     }
 
-    /// Mints an isolated 256-bit ephemeral token scoped strictly to `(bot_id, dirs, proc_id)`.
-    #[must_use]
+    /// Mints an isolated per-process transport scoped strictly to `(bot_id, dirs, proc_id)`.
     pub fn mint_session(
         &self,
         bot_id: BotId,
         dirs: Arc<WorkspaceDirs>,
         proc_id: String,
-    ) -> CallSessionLease {
-        let token = generate_session_token();
-        let session = Arc::new(CallSession {
+        temp_dir: &Path,
+    ) -> Result<CallSessionLease> {
+        let cancel = self.shutdown.child();
+        let session = Arc::new(CallSession::new(
             bot_id,
             dirs,
             proc_id,
-            cancel: self.shutdown.child(),
-            invoke_limiter: Mutex::new(TokenBucket::new(
-                INVOKE_BUCKET_CAPACITY,
-                INVOKE_BUCKET_REFILL_PER_SEC,
-            )),
-            notify_limiter: Mutex::new(TokenBucket::new(
-                NOTIFY_BUCKET_CAPACITY,
-                NOTIFY_BUCKET_REFILL_PER_SEC,
-            )),
-        });
-        self.registry.insert(token.clone(), session);
-        CallSessionLease {
-            url: self.url.clone(),
-            token: Zeroizing::new(token),
-            registry: Arc::clone(&self.registry),
+            cancel.clone(),
+            Arc::clone(&self.max_blob_transfer_bytes),
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            use tokio::net::UnixListener;
+
+            let (socket_path, fallback_dir) = choose_unix_socket_path(temp_dir)?;
+            if let Some(parent) = socket_path.parent() {
+                ensure_private_dir(parent)?;
+            }
+            let _ = std::fs::remove_file(&socket_path);
+            let listener = UnixListener::bind(&socket_path).map_err(|err| {
+                if let Some(ref dir) = fallback_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                WorkspaceError::Process(format!(
+                    "failed to bind per-process om-call socket '{}': {err}",
+                    socket_path.display()
+                ))
+            })?;
+            if let Err(err) =
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&socket_path);
+                if let Some(ref dir) = fallback_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(err.into());
+            }
+            let expected_uid = std::fs::metadata(&socket_path)?.uid();
+            tokio::spawn(run_unix_session_loop(
+                listener,
+                self.client.clone(),
+                session,
+                expected_uid,
+            ));
+            Ok(CallSessionLease {
+                socket_path,
+                fallback_dir,
+                cancel,
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = temp_dir;
+            let token = generate_session_token();
+            self.registry.insert(token.clone(), session);
+            Ok(CallSessionLease {
+                addr: self.addr.clone(),
+                token: Zeroizing::new(token),
+                registry: Arc::clone(&self.registry),
+            })
         }
     }
 
-    /// Cancels all active sessions and stops accepting new loopback connections.
+    /// Cancels all active sessions and stops accepting new bridge connections.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+        #[cfg(not(unix))]
         self.registry.revoke_all();
     }
 }
@@ -494,107 +883,238 @@ impl Drop for CallBridge {
     }
 }
 
-fn generate_session_token() -> String {
-    let mut bytes = [0_u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(hex, "{b:02x}");
+#[cfg(unix)]
+fn choose_unix_socket_path(temp_dir: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let primary = temp_dir.join(format!(".om-{:08x}.s", random_u32()));
+    if primary.as_os_str().len() <= MAX_SUN_PATH_BYTES {
+        return Ok((primary, None));
     }
-    hex
+    let fallback_dir = PathBuf::from(format!("/tmp/omc-{:016x}", random_u64()));
+    ensure_private_dir(&fallback_dir)?;
+    Ok((fallback_dir.join("s"), Some(fallback_dir)))
 }
 
-async fn run_accept_loop(
-    listener: TcpListener,
+#[cfg(unix)]
+async fn run_unix_session_loop(
+    listener: tokio::net::UnixListener,
+    client: OMachineClient,
+    session: Arc<CallSession>,
+    expected_uid: u32,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDS_CONNS));
+    loop {
+        let permit = tokio::select! {
+            biased;
+            () = session.cancel.cancelled() => break,
+            res = Arc::clone(&sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+        let accepted = tokio::select! {
+            biased;
+            () = session.cancel.cancelled() => break,
+            res = listener.accept() => res,
+        };
+        let (mut stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(permit);
+                debug!(error = %err, "om-call UDS accept error");
+                tokio::select! {
+                    biased;
+                    () = session.cancel.cancelled() => break,
+                    () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                }
+                continue;
+            }
+        };
+        let uid_ok = stream
+            .peer_cred()
+            .is_ok_and(|cred| cred.uid() == expected_uid);
+        if !uid_ok {
+            warn!("rejected om-call UDS connection from mismatched peer uid");
+            drop(permit);
+            continue;
+        }
+        let client_clone = client.clone();
+        let session_clone = Arc::clone(&session);
+        tokio::spawn(async move {
+            let _permit = permit;
+            serve_framed_connection(&mut stream, &client_clone, &session_clone).await;
+        });
+    }
+}
+
+#[cfg(not(unix))]
+async fn run_windows_tcp_accept_loop(
+    listener: tokio::net::TcpListener,
     client: OMachineClient,
     registry: Arc<CallSessionRegistry>,
     shutdown: CancelToken,
 ) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     loop {
+        let permit = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            res = Arc::clone(&sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
         let accepted = tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
             res = listener.accept() => res,
         };
-        let (stream, _peer) = match accepted {
+        let (mut stream, _) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
-                debug!(error = %err, "om-call bridge accept error");
+                drop(permit);
+                debug!(error = %err, "om-call TCP accept error");
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                }
                 continue;
             }
         };
         let client_clone = client.clone();
         let reg_clone = Arc::clone(&registry);
         tokio::spawn(async move {
-            handle_connection(stream, client_clone, reg_clone).await;
+            let _permit = permit;
+            let token = match read_stack_auth_token(&mut stream).await {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = send_bridge_response(&mut stream, &BridgeResponse::Error(err)).await;
+                    return;
+                }
+            };
+            let Some(session) = reg_clone.get(&token) else {
+                let _ = send_bridge_response(
+                    &mut stream,
+                    &BridgeResponse::Error(BridgeErrorBody {
+                        code: "unauthorized".to_owned(),
+                        message: "invalid or expired om-call session token".to_owned(),
+                    }),
+                )
+                .await;
+                return;
+            };
+            serve_framed_connection(&mut stream, &client_clone, &session).await;
         });
     }
 }
 
-struct ParsedHttpRequest {
-    method: String,
-    path: String,
-    bearer_token: Option<String>,
-    body: Vec<u8>,
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
-    client: OMachineClient,
-    registry: Arc<CallSessionRegistry>,
+async fn serve_framed_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    client: &OMachineClient,
+    session: &CallSession,
 ) {
-    let req = match tokio::time::timeout(REQUEST_READ_TIMEOUT, read_http_request(&mut stream)).await
-    {
-        Ok(Ok(req)) => req,
-        Ok(Err((status, code, msg))) => {
-            let _ = write_json_error(&mut stream, status, code, &msg).await;
-            return;
-        }
-        Err(_) => {
-            let _ = write_json_error(&mut stream, 408, "timeout", "request read timed out").await;
-            return;
-        }
-    };
-
-    let Some(token) = req.bearer_token.as_deref() else {
-        let _ = write_json_error(
-            &mut stream,
-            401,
-            "unauthorized",
-            "missing Authorization bearer token",
-        )
-        .await;
-        return;
-    };
-    let Some(session) = registry.get(token) else {
-        let _ = write_json_error(
-            &mut stream,
-            401,
-            "unauthorized",
-            "invalid or expired om-call session token",
-        )
-        .await;
-        return;
-    };
-    if session.cancel.is_cancelled() {
-        let _ = write_json_error(&mut stream, 401, "cancelled", "session closed").await;
-        return;
-    }
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/list") => handle_list(&mut stream, &client, &session).await,
-        ("POST", "/v1/invoke") => handle_invoke(&mut stream, &client, &session, &req.body).await,
-        ("POST", "/v1/notify") => handle_notify(&mut stream, &client, &session, &req.body).await,
-        _ => {
-            let _ = write_json_error(
-                &mut stream,
-                404,
-                "not_found",
-                &format!("unknown bridge route '{} {}'", req.method, req.path),
+    loop {
+        if session.cancel.is_cancelled() {
+            let _ = send_bridge_response(
+                stream,
+                &BridgeResponse::Error(BridgeErrorBody {
+                    code: "cancelled".to_owned(),
+                    message: "session closed".to_owned(),
+                }),
             )
             .await;
+            return;
+        }
+        let read_res = tokio::select! {
+            biased;
+            () = session.cancel.cancelled() => return,
+            res = tokio::time::timeout(
+                REQUEST_READ_TIMEOUT,
+                read_frame_async(stream, MAX_REQUEST_FRAME_BYTES),
+            ) => res,
+        };
+        let raw = match read_res {
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                let _ = send_bridge_response(
+                    stream,
+                    &BridgeResponse::Error(BridgeErrorBody {
+                        code: "invalid_arguments".to_owned(),
+                        message: format!("invalid bridge request frame: {err}"),
+                    }),
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                let _ = send_bridge_response(
+                    stream,
+                    &BridgeResponse::Error(BridgeErrorBody {
+                        code: "timeout".to_owned(),
+                        message: "bridge request frame timed out".to_owned(),
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let request: BridgeRequest = match serde_json::from_slice(&raw) {
+            Ok(req) => req,
+            Err(err) => {
+                let _ = send_bridge_response(
+                    stream,
+                    &BridgeResponse::Error(BridgeErrorBody {
+                        code: "invalid_arguments".to_owned(),
+                        message: format!("invalid bridge request JSON: {err}"),
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let response = match request {
+            BridgeRequest::List { refresh } => handle_list(client, session, refresh).await,
+            BridgeRequest::Invoke(req) => handle_invoke(client, session, req).await,
+            BridgeRequest::Notify(req) => handle_notify(client, session, req).await,
+        };
+        if send_bridge_response(stream, &response).await.is_err() {
+            return;
         }
     }
+}
+
+async fn send_bridge_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &BridgeResponse,
+) -> std::io::Result<()> {
+    let encoded = serde_json::to_vec(resp).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("encode bridge response: {err}"),
+        )
+    })?;
+    if encoded.len() > MAX_RESPONSE_FRAME_BYTES {
+        let fallback = serde_json::to_vec(&BridgeResponse::Error(BridgeErrorBody {
+            code: "limit_exceeded".to_owned(),
+            message: format!(
+                "bridge response ({} bytes) exceeded maximum frame size ({MAX_RESPONSE_FRAME_BYTES} bytes)",
+                encoded.len()
+            ),
+        }))
+        .unwrap_or_default();
+        return write_frame_async(writer, &fallback).await;
+    }
+    write_frame_async(writer, &encoded).await
+}
+
+fn bridge_err(code: &str, message: impl Into<String>) -> BridgeResponse {
+    BridgeResponse::Error(BridgeErrorBody {
+        code: code.to_owned(),
+        message: message.into(),
+    })
 }
 
 async fn acquire_invoke_budget(session: &CallSession) -> std::result::Result<(), &'static str> {
@@ -630,41 +1150,56 @@ async fn acquire_invoke_budget(session: &CallSession) -> std::result::Result<(),
     }
 }
 
-async fn handle_list(stream: &mut TcpStream, client: &OMachineClient, session: &CallSession) {
-    if let Err(msg) = acquire_invoke_budget(session).await {
-        let _ = write_json_error(stream, 429, "rate_limited", msg).await;
-        return;
+async fn handle_list(
+    client: &OMachineClient,
+    session: &CallSession,
+    refresh: bool,
+) -> BridgeResponse {
+    if !refresh {
+        let guard = session.cached_list.lock().await;
+        if let Some((fetched_at, cached)) = guard.as_ref()
+            && fetched_at.elapsed() < LIST_CACHE_TTL
+        {
+            return BridgeResponse::List(cached.clone());
+        }
     }
+
     let resp = match session
         .cancel
         .run_until_cancelled(client.runtime().capabilities_for_bot(&session.bot_id))
         .await
     {
         Some(Ok(list)) => list,
-        Some(Err(err)) => {
-            let _ = write_json_error(stream, 502, "upstream_error", &err.to_string()).await;
-            return;
-        }
-        None => {
-            let _ = write_json_error(stream, 499, "cancelled", "session cancelled").await;
-            return;
-        }
+        Some(Err(err)) => return bridge_err("upstream_error", err.to_string()),
+        None => return bridge_err("cancelled", "session cancelled"),
     };
 
-    let mut group_ifaces: HashMap<&str, Option<&proto::InterfaceContract>> = HashMap::new();
-    for entry in &resp.capabilities {
-        group_ifaces
-            .entry(entry.group.as_str())
-            .or_insert(entry.interface.as_ref());
-    }
-    let aliases = derive_cli_group_aliases(group_ifaces);
+    // Prefer kernel-derived authoritative `entry.alias`, falling back to shared alias derivation
+    // only when an older kernel omitted it.
+    let needs_fallback = resp
+        .capabilities
+        .iter()
+        .any(|e| e.group != KERNEL_GROUP_NAME && e.alias.is_none());
+    let fallback_aliases = if needs_fallback {
+        let mut group_ifaces: HashMap<&str, Option<&proto::InterfaceContract>> = HashMap::new();
+        for entry in &resp.capabilities {
+            group_ifaces
+                .entry(entry.group.as_str())
+                .or_insert(entry.interface.as_ref());
+        }
+        derive_cli_group_aliases(group_ifaces)
+    } else {
+        BTreeMap::new()
+    };
 
     let items: Vec<BridgeCapabilityItem> = resp
         .capabilities
         .into_iter()
         .map(|entry| {
             let (_, raw_name) = decode_capability_name(&entry.name);
-            let alias = aliases.get(&entry.group).cloned();
+            let alias = entry
+                .alias
+                .or_else(|| fallback_aliases.get(&entry.group).cloned());
             let command = format_cli_capability_command(alias.as_deref(), raw_name);
             BridgeCapabilityItem {
                 raw_name: raw_name.to_owned(),
@@ -683,38 +1218,38 @@ async fn handle_list(stream: &mut TcpStream, client: &OMachineClient, session: &
         bot_id: resp.bot_id,
         capabilities: items,
     };
-    let _ = write_json_ok(stream, &body).await;
+    *session.cached_list.lock().await = Some((Instant::now(), body.clone()));
+    BridgeResponse::List(body)
 }
 
 async fn handle_invoke(
-    stream: &mut TcpStream,
     client: &OMachineClient,
     session: &CallSession,
-    raw_body: &[u8],
-) {
+    mut req: BridgeInvokeRequest,
+) -> BridgeResponse {
     if let Err(msg) = acquire_invoke_budget(session).await {
-        let _ = write_json_error(stream, 429, "rate_limited", msg).await;
-        return;
+        return bridge_err("rate_limited", msg);
     }
-    let mut req: BridgeInvokeRequest = match serde_json::from_slice(raw_body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let _ = write_json_error(
-                stream,
-                400,
-                "invalid_arguments",
-                &format!("invalid invoke request JSON: {err}"),
-            )
-            .await;
-            return;
-        }
+
+    // Pre-validate `--save-blobs` destination strictly inside WorkspaceDirs BEFORE invoking the
+    // upstream capability so `/`, `/etc`, or `../escape` fail closed immediately.
+    let validated_save_dir = match req
+        .save_blobs_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_dir) => match session.dirs.resolve_target(raw_dir, true) {
+            Ok((_, _, display_dir)) => Some(display_dir),
+            Err(err) => return bridge_err(err.code(), err.to_string()),
+        },
+        None => None,
     };
 
     if !req.blob_files.is_empty()
         && let Err(err) = inject_blob_files(session, client, &mut req.args, &req.blob_files).await
     {
-        let _ = write_json_error(stream, 400, err.code(), &err.to_string()).await;
-        return;
+        return bridge_err(err.code(), err.to_string());
     }
 
     let invoke_req = BotCapabilityInvokeRequest {
@@ -728,47 +1263,32 @@ async fn handle_invoke(
         .await
     {
         Some(Ok(resp)) => resp,
-        Some(Err(err)) => {
-            let _ = write_json_error(stream, 502, "upstream_error", &err.to_string()).await;
-            return;
-        }
-        None => {
-            let _ = write_json_error(stream, 499, "cancelled", "session cancelled").await;
-            return;
-        }
+        Some(Err(err)) => return bridge_err("upstream_error", err.to_string()),
+        None => return bridge_err("cancelled", "session cancelled"),
     };
 
     let mut saved_blobs = Vec::new();
     if !invoked.is_error
-        && let Some(save_dir) = req
-            .save_blobs_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Some(save_dir) = validated_save_dir.as_deref()
     {
         match save_response_blobs(session, client, save_dir, &invoked.parts).await {
             Ok(saved) => saved_blobs = saved,
-            Err(err) => {
-                let _ = write_json_error(stream, 400, err.code(), &err.to_string()).await;
-                return;
-            }
+            Err(err) => return bridge_err(err.code(), err.to_string()),
         }
     }
 
-    let body = BridgeInvokeResponse {
+    BridgeResponse::Invoke(BridgeInvokeResponse {
         parts: invoked.parts,
         is_error: invoked.is_error,
         saved_blobs,
-    };
-    let _ = write_json_ok(stream, &body).await;
+    })
 }
 
 async fn handle_notify(
-    stream: &mut TcpStream,
     client: &OMachineClient,
     session: &CallSession,
-    raw_body: &[u8],
-) {
+    req: BridgeNotifyRequest,
+) -> BridgeResponse {
     let limited = {
         let mut bucket = session
             .notify_limiter
@@ -777,58 +1297,29 @@ async fn handle_notify(
         bucket.try_acquire().is_some()
     };
     if limited {
-        let _ = write_json_error(
-            stream,
-            429,
+        return bridge_err(
             "rate_limited",
             "too many om-call notify alerts from this process; wait a few seconds before notifying again",
-        )
-        .await;
-        return;
+        );
     }
-
-    let req: BridgeNotifyRequest = match serde_json::from_slice(raw_body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let _ = write_json_error(
-                stream,
-                400,
-                "invalid_arguments",
-                &format!("invalid notify request JSON: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
 
     let trimmed = req.text.trim();
     if trimmed.is_empty() && req.blob_files.is_empty() {
-        let _ = write_json_error(
-            stream,
-            400,
+        return bridge_err(
             "invalid_arguments",
             "notify requires non-empty text or at least one --blob-file",
-        )
-        .await;
-        return;
+        );
     }
     if trimmed.len() > MAX_NOTIFY_TEXT_BYTES {
-        let _ = write_json_error(
-            stream,
-            400,
+        return bridge_err(
             "invalid_arguments",
-            &format!("notify text exceeds maximum of {MAX_NOTIFY_TEXT_BYTES} bytes"),
-        )
-        .await;
-        return;
+            format!("notify text exceeds maximum of {MAX_NOTIFY_TEXT_BYTES} bytes"),
+        );
     }
 
     let parts = match build_notify_parts(session, client, trimmed, &req.blob_files).await {
         Ok(parts) => parts,
-        Err((status, code, msg)) => {
-            let _ = write_json_error(stream, status, code, &msg).await;
-            return;
-        }
+        Err((code, msg)) => return bridge_err(code, msg),
     };
 
     let priority = req.priority.unwrap_or(Priority::Normal);
@@ -843,9 +1334,7 @@ async fn handle_notify(
         .run_until_cancelled(client.bots().talk(&talk_req))
         .await
     {
-        Some(Ok(_)) => {
-            let _ = write_json_ok(stream, &BridgeNotifyResponse { delivered: true }).await;
-        }
+        Some(Ok(_)) => BridgeResponse::Notify(BridgeNotifyResponse { delivered: true }),
         Some(Err(err)) => {
             warn!(
                 bot_id = %session.bot_id,
@@ -853,11 +1342,9 @@ async fn handle_notify(
                 error = %err,
                 "om-call notify bot.talk failed"
             );
-            let _ = write_json_error(stream, 502, "upstream_error", &err.to_string()).await;
+            bridge_err("upstream_error", err.to_string())
         }
-        None => {
-            let _ = write_json_error(stream, 499, "cancelled", "session cancelled").await;
-        }
+        None => bridge_err("cancelled", "session cancelled"),
     }
 }
 
@@ -865,8 +1352,8 @@ async fn build_notify_parts(
     session: &CallSession,
     client: &OMachineClient,
     trimmed: &str,
-    blob_files: &[String],
-) -> std::result::Result<Vec<Part>, (u16, &'static str, String)> {
+    blob_files: &[BridgeNotifyBlobArg],
+) -> std::result::Result<Vec<Part>, (&'static str, String)> {
     let mut parts = Vec::with_capacity(1 + blob_files.len());
     let header_text = if trimmed.is_empty() {
         format!("[background process {}] attachment", session.proc_id)
@@ -875,23 +1362,24 @@ async fn build_notify_parts(
     };
     parts.push(Part::text(header_text));
 
-    for path in blob_files {
+    let max_bytes = session.effective_max_blob_bytes();
+    for bf in blob_files {
         let pushed = push_blob(
             Arc::clone(&session.dirs),
             client,
             PushBlobRequest {
-                path: path.clone(),
-                mime: None,
-                name: None,
+                path: bf.path.clone(),
+                mime: bf.mime.clone(),
+                name: bf.name.clone(),
                 attach: false,
             },
-            u64::try_from(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).unwrap_or(u64::MAX),
+            max_bytes,
             &session.cancel,
         )
         .await
-        .map_err(|err| (400, err.code(), err.to_string()))?;
+        .map_err(|err| (err.code(), err.to_string()))?;
         let blob_id = BlobId::new(pushed.response.blob_id)
-            .map_err(|_| (500, "internal", "invalid blob_id from upload".to_owned()))?;
+            .map_err(|_| ("internal", "invalid blob_id from upload".to_owned()))?;
         parts.push(Part::blob(
             blob_id,
             pushed.response.mime,
@@ -912,6 +1400,7 @@ async fn inject_blob_files(
             "args must be a JSON object when using --blob-file".to_owned(),
         ));
     };
+    let max_bytes = session.effective_max_blob_bytes();
     for bf in blob_files {
         let pushed = push_blob(
             Arc::clone(&session.dirs),
@@ -922,7 +1411,7 @@ async fn inject_blob_files(
                 name: bf.name.clone(),
                 attach: false,
             },
-            u64::try_from(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).unwrap_or(u64::MAX),
+            max_bytes,
             &session.cancel,
         )
         .await?;
@@ -947,20 +1436,23 @@ async fn inject_blob_files(
 async fn save_response_blobs(
     session: &CallSession,
     client: &OMachineClient,
-    save_dir: &str,
+    validated_save_dir: &str,
     parts: &[Part],
 ) -> Result<Vec<BridgeSavedBlob>> {
     let mut saved = Vec::new();
     let mut used_names: HashSet<String> = HashSet::new();
-    let dir_prefix = save_dir.trim_end_matches('/');
+    let dir_prefix = validated_save_dir.trim_end_matches('/');
+    let max_bytes = session.effective_max_blob_bytes();
 
     for (idx, part) in parts.iter().enumerate() {
         let Part::Blob { id, mime, name } = part else {
             continue;
         };
         let filename = choose_unique_blob_filename(name.as_deref(), mime, idx + 1, &mut used_names);
-        let rel_path = if dir_prefix.is_empty() || dir_prefix == "." {
+        let rel_path = if validated_save_dir == "." {
             filename
+        } else if dir_prefix.is_empty() {
+            format!("/{filename}")
         } else {
             format!("{dir_prefix}/{filename}")
         };
@@ -972,7 +1464,7 @@ async fn save_response_blobs(
                 path: rel_path,
                 overwrite: true,
             },
-            u64::try_from(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).unwrap_or(u64::MAX),
+            max_bytes,
             &session.cancel,
         )
         .await?;
@@ -1037,213 +1529,32 @@ fn sanitize_filename(raw: &str) -> String {
 }
 
 fn ext_for_mime(mime: &str) -> &'static str {
-    let essence = mime.split(';').next().unwrap_or(mime).trim();
-    match essence {
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
         "image/png" => "png",
-        "image/jpeg" => "jpg",
+        "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
+        "image/svg+xml" => "svg",
         "application/pdf" => "pdf",
         "application/json" => "json",
         "text/plain" => "txt",
         "text/markdown" => "md",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/zip" => "zip",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-tar" => "tar",
         _ => "bin",
     }
-}
-
-async fn read_http_request(
-    stream: &mut TcpStream,
-) -> std::result::Result<ParsedHttpRequest, (u16, &'static str, String)> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0_u8; 1024];
-    let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err((
-                431,
-                "headers_too_large",
-                "HTTP headers exceed 16 KiB".to_owned(),
-            ));
-        }
-        let n = stream.read(&mut tmp).await.map_err(|err| {
-            (
-                400,
-                "read_error",
-                format!("failed to read HTTP request: {err}"),
-            )
-        })?;
-        if n == 0 {
-            return Err((
-                400,
-                "unexpected_eof",
-                "connection closed before headers".to_owned(),
-            ));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let header_text = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
-        (
-            400,
-            "invalid_http",
-            "HTTP headers must be valid UTF-8".to_owned(),
-        )
-    })?;
-    let headers = parse_http_header_block(header_text)?;
-
-    let body_start = header_end + 4;
-    let mut body = Vec::with_capacity(headers.content_length);
-    if body_start < buf.len() {
-        let available = &buf[body_start..];
-        let take = available.len().min(headers.content_length);
-        body.extend_from_slice(&available[..take]);
-    }
-    while body.len() < headers.content_length {
-        let remaining = headers.content_length - body.len();
-        let mut chunk = vec![0_u8; remaining.min(8192)];
-        let n = stream.read(&mut chunk).await.map_err(|err| {
-            (
-                400,
-                "read_error",
-                format!("failed to read HTTP body: {err}"),
-            )
-        })?;
-        if n == 0 {
-            return Err((
-                400,
-                "unexpected_eof",
-                "connection closed mid-body".to_owned(),
-            ));
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-
-    Ok(ParsedHttpRequest {
-        method: headers.method,
-        path: headers.path,
-        bearer_token: headers.bearer_token,
-        body,
-    })
-}
-
-struct ParsedHttpHeaders {
-    method: String,
-    path: String,
-    content_length: usize,
-    bearer_token: Option<String>,
-}
-
-fn parse_http_header_block(
-    header_text: &str,
-) -> std::result::Result<ParsedHttpHeaders, (u16, &'static str, String)> {
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| (400, "invalid_http", "empty HTTP request line".to_owned()))?;
-    let mut req_parts = request_line.split_whitespace();
-    let method = req_parts
-        .next()
-        .ok_or_else(|| (400, "invalid_http", "missing HTTP method".to_owned()))?
-        .to_owned();
-    let raw_target = req_parts
-        .next()
-        .ok_or_else(|| (400, "invalid_http", "missing HTTP target".to_owned()))?;
-    let path = raw_target
-        .split_once('?')
-        .map_or(raw_target, |(p, _)| p)
-        .to_owned();
-
-    let mut content_length: usize = 0;
-    let mut bearer_token: Option<String> = None;
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        if key.eq_ignore_ascii_case("content-length") {
-            content_length = val.parse::<usize>().map_err(|_| {
-                (
-                    400,
-                    "invalid_http",
-                    "invalid Content-Length header".to_owned(),
-                )
-            })?;
-            if content_length > MAX_BODY_BYTES {
-                return Err((
-                    413,
-                    "payload_too_large",
-                    "request body exceeds 1 MiB".to_owned(),
-                ));
-            }
-        } else if key.eq_ignore_ascii_case("authorization")
-            && let Some(tok) = val
-                .strip_prefix("Bearer ")
-                .or_else(|| val.strip_prefix("bearer "))
-        {
-            bearer_token = Some(tok.trim().to_owned());
-        }
-    }
-    Ok(ParsedHttpHeaders {
-        method,
-        path,
-        content_length,
-        bearer_token,
-    })
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-async fn write_json_ok<T: Serialize>(stream: &mut TcpStream, body: &T) -> std::io::Result<()> {
-    let payload = serde_json::to_vec(body).unwrap_or_else(|_| {
-        json!({ "code": "internal", "message": "serialize error" })
-            .to_string()
-            .into_bytes()
-    });
-    write_http_response(stream, 200, "OK", &payload).await
-}
-
-async fn write_json_error(
-    stream: &mut TcpStream,
-    status: u16,
-    code: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    let reason = match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        413 => "Payload Too Large",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        499 => "Client Closed Request",
-        502 => "Bad Gateway",
-        _ => "Internal Server Error",
-    };
-    let payload = serde_json::to_vec(&BridgeErrorBody {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    })
-    .unwrap_or_default();
-    write_http_response(stream, status, reason, &payload).await
-}
-
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await
 }

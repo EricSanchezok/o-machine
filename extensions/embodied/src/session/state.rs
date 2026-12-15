@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use proto::BotId;
+use proto::capability::InvocationChannel;
 use sdk::CancelToken;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -498,22 +499,16 @@ pub(super) struct BrainCallGuard<'a> {
 }
 
 impl<'a> BrainCallGuard<'a> {
-    pub(super) fn enter(
+    pub(super) fn from_entered(
         sessions: &'a RwLock<BTreeMap<String, BodySession>>,
         body_id: &str,
-    ) -> Option<Self> {
-        let step_seen_seq = {
-            let mut guard = sessions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let session = guard.get_mut(body_id)?;
-            session.dialogue.begin_brain_call()
-        };
-        Some(Self {
+        step_seen_seq: u64,
+    ) -> Self {
+        Self {
             sessions,
             body_id: body_id.to_owned(),
             step_seen_seq,
-        })
+        }
     }
 
     pub(super) fn record_surfaced_watermark(&self, seq: u64) {
@@ -548,6 +543,7 @@ pub(super) struct ToolLeaseGuard<'a> {
     pub(super) body_id: String,
     pub(super) tool_token_id: u64,
     pub(super) suspends_cerebellum: bool,
+    pub(super) invocation_channel: InvocationChannel,
 }
 
 impl Drop for ToolLeaseGuard<'_> {
@@ -575,10 +571,13 @@ impl Drop for ToolLeaseGuard<'_> {
                         && (session.pre_tool_state == Some(SessionState::CerebellumActive)
                             || session.last_used_cerebellum_id.is_some());
                     if should_resume_cerebellum {
-                        if session.bot_turn_active == Some(false) {
-                            // Out-of-turn actuating call (e.g. from a background `om-call` script
-                            // while the bound Bot is idle): resume System-1 immediately instead of
-                            // waiting for a `BotStatusChanged(Idle)` that will not fire.
+                        if self.invocation_channel == InvocationChannel::CliBridge
+                            || session.bot_turn_active == Some(false)
+                        {
+                            // CLI bridge or out-of-turn actuating call (e.g. `om-call` inside a
+                            // workspace script or watcher): resume System-1 immediately instead of
+                            // holding a 25s turn-scoped yield waiting for a BotStatusChanged(Idle)
+                            // that may not arrive.
                             session.pre_tool_state = None;
                             session.brain_turn_yield_until_ms = None;
                             session.state = SessionState::CerebellumActive;

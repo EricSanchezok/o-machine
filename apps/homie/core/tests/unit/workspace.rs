@@ -57,7 +57,11 @@ fn workspace_permissions_match_least_privilege_manifest() -> TestResult {
     );
     assert_eq!(
         perms.syscalls,
-        BTreeSet::from([SyscallScope::Storage, SyscallScope::Skills])
+        BTreeSet::from([
+            SyscallScope::Storage,
+            SyscallScope::Skills,
+            SyscallScope::CapabilityInvoke,
+        ])
     );
     assert!(!perms.allows_signal_transcript());
     Ok(())

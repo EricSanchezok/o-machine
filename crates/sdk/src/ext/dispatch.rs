@@ -13,7 +13,7 @@ use proto::capability::format_capability_error;
 use proto::event::Part;
 use proto::hook::HookInput;
 use proto::wire::ExtensionServerFrame;
-use proto::{Actor, Value};
+use proto::{Actor, InvocationChannel, Value};
 use tokio::sync::Semaphore;
 
 use super::ExtensionHandler;
@@ -66,6 +66,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
                 name,
                 args,
                 bot_labels,
+                invocation_channel,
             } => {
                 self.spawn_upcall_job(UpcallJob::Capability {
                     call_id,
@@ -74,6 +75,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
                     name,
                     args,
                     bot_labels,
+                    invocation_channel,
                 });
             }
             ExtensionServerFrame::HookInvoke {
@@ -133,6 +135,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
         let kind = job.kind();
         let actor = job.actor();
         let bot_labels = job.bot_labels();
+        let invocation_channel = job.invocation_channel();
         let parent_signal_id = job.parent_signal_id().map(str::to_owned);
         let cancel = self.inflight.register(&call_id);
         let call_ctx = ExtensionCallContext::new(CallContextInit {
@@ -140,6 +143,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
             kind,
             actor,
             bot_labels,
+            invocation_channel,
             parent_signal_id,
             cancel: cancel.clone(),
             sender: self.sender.clone(),
@@ -290,6 +294,7 @@ enum UpcallJob {
         name: String,
         args: Value,
         bot_labels: BTreeMap<String, String>,
+        invocation_channel: InvocationChannel,
     },
     Hook {
         call_id: String,
@@ -340,6 +345,15 @@ impl UpcallJob {
         }
     }
 
+    const fn invocation_channel(&self) -> InvocationChannel {
+        match self {
+            Self::Capability {
+                invocation_channel, ..
+            } => *invocation_channel,
+            Self::Hook { .. } | Self::Control { .. } => InvocationChannel::DirectTool,
+        }
+    }
+
     fn parent_signal_id(&self) -> Option<&str> {
         match self {
             Self::Control {
@@ -364,6 +378,7 @@ async fn execute_upcall_job<H: ExtensionHandler>(
             name,
             args,
             bot_labels: _,
+            invocation_channel: _,
         } => dispatch_capability_job(call_id, group, name, args, handler, call_ctx, sender).await,
         UpcallJob::Hook {
             call_id,

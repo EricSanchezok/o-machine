@@ -94,7 +94,6 @@ fn make_local_manager(
         host_home: None,
         darwin_temp_dirs: Vec::new(),
         limits,
-        call_bin: None,
     });
     Ok((pm, dirs))
 }

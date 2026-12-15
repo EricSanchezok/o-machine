@@ -12,7 +12,7 @@ use gateway::{
     CancelToken, ControlCallMeta, ExtensionSender, OMachineClient, Result, SignalEmitReceipt,
     SignalEmitRequest,
 };
-use proto::{Actor, BotId, ExtensionConfigSnapshot, Value};
+use proto::{Actor, BotId, ExtensionConfigSnapshot, InvocationChannel, Value};
 
 use super::config::LiveExtensionConfig;
 
@@ -28,6 +28,7 @@ pub(super) struct CallContextInit {
     pub(super) kind: CallKind,
     pub(super) actor: Option<Actor>,
     pub(super) bot_labels: BTreeMap<String, String>,
+    pub(super) invocation_channel: InvocationChannel,
     pub(super) parent_signal_id: Option<String>,
     pub(super) cancel: CancelToken,
     pub(super) sender: ExtensionSender,
@@ -42,6 +43,7 @@ pub struct ExtensionCallContext {
     kind: CallKind,
     actor: Option<Actor>,
     bot_labels: BTreeMap<String, String>,
+    invocation_channel: InvocationChannel,
     parent_signal_id: Option<String>,
     cancel: CancelToken,
     sender: ExtensionSender,
@@ -56,6 +58,7 @@ impl ExtensionCallContext {
             kind: init.kind,
             actor: init.actor,
             bot_labels: init.bot_labels,
+            invocation_channel: init.invocation_channel,
             parent_signal_id: init.parent_signal_id,
             cancel: init.cancel,
             sender: init.sender,
@@ -98,6 +101,14 @@ impl ExtensionCallContext {
     #[must_use]
     pub const fn bot_labels(&self) -> &BTreeMap<String, String> {
         &self.bot_labels
+    }
+
+    /// Returns the execution channel through which this capability invocation arrived
+    /// (`DirectTool` for LLM JSON tool calls inside a turn, or `CliBridge` for workspace `om-call`).
+    #[inline]
+    #[must_use]
+    pub const fn invocation_channel(&self) -> InvocationChannel {
+        self.invocation_channel
     }
 
     /// Returns the propagated causal custom signal ID when this Control RPC was invoked inside

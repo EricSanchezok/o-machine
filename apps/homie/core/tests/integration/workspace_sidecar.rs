@@ -132,7 +132,11 @@ async fn sidecar_mints_least_privilege_token_and_reports_early_exit_diagnostic()
     assert_eq!(perms.hook_points, BTreeSet::from([HookPoint::BeforeInfer]));
     assert_eq!(
         perms.syscalls,
-        BTreeSet::from([SyscallScope::Storage, SyscallScope::Skills])
+        BTreeSet::from([
+            SyscallScope::Storage,
+            SyscallScope::Skills,
+            SyscallScope::CapabilityInvoke,
+        ])
     );
     assert!(!perms.allows_signal_transcript());
 

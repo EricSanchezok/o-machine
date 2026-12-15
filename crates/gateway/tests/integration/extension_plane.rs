@@ -112,11 +112,13 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
         name,
         args,
         bot_labels,
+        invocation_channel,
     } = inbound?
     else {
         return Err("expected ExtensionServerFrame::CapabilityInvoke".into());
     };
     assert_eq!(actor, proto::Actor::Foreground);
+    assert_eq!(invocation_channel, proto::InvocationChannel::DirectTool);
     assert!(
         bot_labels.is_empty(),
         "foreground capability calls must carry empty bot_labels"

@@ -625,3 +625,50 @@ fn capability_group_contracts_enforce_cli_only_workspace_exec_and_bot_exposure()
     );
     Ok(())
 }
+
+#[test]
+fn derive_cli_group_aliases_is_globally_collision_free_across_passes_and_reserved_words()
+-> Result<(), Box<dyn std::error::Error>> {
+    use proto::{InterfaceContract, derive_cli_group_aliases};
+    use std::collections::HashSet;
+
+    let mc_iface = InterfaceContract::parse("minecraft@1.0")?;
+    let list_iface = InterfaceContract::parse("list@1.0")?;
+
+    // Pass 1 interface name (`minecraft`) would collide with Group A's raw group name (`minecraft`)
+    // unless guarded; Pass 2 `ext_` stripping (`ext_ext_foo` -> `ext_foo`) would collide with
+    // `ext_foo` unless guarded; reserved `list` interface must not be assigned.
+    let aliases = derive_cli_group_aliases([
+        ("minecraft", None),
+        ("ext_embodied_b_mc", Some(&mc_iface)),
+        ("ext_foo", None),
+        ("ext_ext_foo", None),
+        ("ext_reserved_list", Some(&list_iface)),
+    ]);
+
+    assert_eq!(
+        aliases.get("minecraft").map(String::as_str),
+        Some("minecraft")
+    );
+    assert_eq!(
+        aliases.get("ext_embodied_b_mc").map(String::as_str),
+        Some("embodied_b_mc")
+    );
+    assert_eq!(aliases.get("ext_foo").map(String::as_str), Some("foo"));
+    assert_eq!(
+        aliases.get("ext_ext_foo").map(String::as_str),
+        Some("ext_ext_foo")
+    );
+    assert_eq!(
+        aliases.get("ext_reserved_list").map(String::as_str),
+        Some("reserved_list")
+    );
+
+    let unique: HashSet<&str> = aliases.values().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        aliases.len(),
+        "derived aliases must be globally unique: {aliases:?}"
+    );
+    Ok(())
+}

@@ -13,11 +13,12 @@ use kernel::capability::Caller;
 use om_ext_embodied::{
     ActionDimensionSpec, ActionMode, ActionSpaceSpec, ActiveExecution, BODY_PROTOCOL_VERSION,
     BodyBindCerebellumRequest, BodyControlMode, BodyEvent, BodyExecutePayload, BodyPerceptionFrame,
-    BodySafetyLockRequest, BodySkillSpec, BodyTransportSpec, BodyUpsertRequest, CerebellumProtocol,
-    CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DiscreteOption, EmbodiedControlClient as _,
-    EmbodiedRuntimeConfig, HysteresisDecisionKind, LABEL_EMBODIED_BODY, MediaFrameHeader,
-    SessionEmergencyStopRequest, SessionState, SessionTraceRequest, TOOL_ATTACH, TOOL_DETACH,
-    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name,
+    BodySafetyLockRequest, BodySkillFileSpec, BodySkillSpec, BodyTransportSpec, BodyUpsertRequest,
+    CerebellumProtocol, CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DiscreteOption,
+    EmbodiedControlClient as _, EmbodiedRuntimeConfig, HysteresisDecisionKind, LABEL_EMBODIED_BODY,
+    MediaFrameHeader, SessionEmergencyStopRequest, SessionState, SessionTraceRequest, TOOL_ATTACH,
+    TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP,
+    body_dynamic_group_name,
 };
 use proto::capability::{
     CapabilityCall, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
@@ -765,6 +766,18 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         name: "craftbot-manual".to_owned(),
         description: "Craftbot operating guidelines".to_owned(),
         content: "# Craftbot Manual\nUse craft_item for exact crafting.".to_owned(),
+        files: vec![
+            BodySkillFileSpec {
+                path: "scripts/check.py".to_owned(),
+                content: "#!/usr/bin/env python3\nprint('ok')\n".to_owned(),
+                executable: true,
+            },
+            BodySkillFileSpec {
+                path: "references/recipes.md".to_owned(),
+                content: "# Recipes\nWood -> planks.".to_owned(),
+                executable: false,
+            },
+        ],
     });
 
     let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
@@ -799,6 +812,26 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         })
         .await,
         "Body-declared remote skill must be mounted in skill.list"
+    );
+    let skill_rec = harness
+        .admin
+        .skills()
+        .get("craftbot-manual")
+        .await?
+        .ok_or("expected craftbot-manual skill record")?;
+    let skill_paths: Vec<&str> = skill_rec.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        skill_paths,
+        vec!["SKILL.md", "references/recipes.md", "scripts/check.py"],
+        "multi-file BodySkillSpec.files must upload and sort lexicographically"
+    );
+    assert!(
+        skill_rec
+            .files
+            .iter()
+            .find(|f| f.path == "scripts/check.py")
+            .is_some_and(|f| f.executable),
+        "scripts/check.py executable bit must be preserved"
     );
 
     // Push perception containing a hostile tag-breakout attempt to test BeforeInfer wrapping!
@@ -4306,6 +4339,7 @@ async fn shared_body_manual_survives_duplicate_connections_and_disconnect() -> T
                 name: manual.into(),
                 description: format!("{manual} guide"),
                 content: format!("# {manual} guide"),
+                files: Vec::new(),
             });
         }
         bodies.push(MockWsBody::connect(harness.ws_addr, &token.bearer_token, hs).await?);
@@ -6916,6 +6950,7 @@ async fn scenario_20_body_set_enabled_and_stdio_secret_env() -> TestResult {
         name: "toggle-rev-manual".to_owned(),
         description: "Manual for toggle_rev".to_owned(),
         content: "# Toggle Rev\nOperate safely.".to_owned(),
+        files: Vec::new(),
         requires: Vec::new(),
     });
     let rev_body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs.clone()).await?;
@@ -8963,7 +8998,7 @@ async fn scenario_35_body_requires_cli_only_and_out_of_turn_s1_non_interference(
         CapabilityCall::new("c_attach", cap_attach, json!({ "body_id": "worker_bot" })),
         CapabilityCall::new(
             "c_dir",
-            cap_directive,
+            cap_directive.clone(),
             json!({ "body_id": "worker_bot", "intent": "Walk steadily north" }),
         ),
     ]);
@@ -9037,6 +9072,98 @@ async fn scenario_35_body_requires_cli_only_and_out_of_turn_s1_non_interference(
         snap_after_out_of_turn_act.state,
         SessionState::CerebellumActive,
         "out-of-turn actuating CliBridge call while Bot is Idle must resume CerebellumActive immediately"
+    );
+
+    // 5. P0-1: A `CliBridge` call arriving while the Brain is mid-inference with unread player
+    //    dialogue in its inbox MUST NOT advance `brain_seen_seq`!
+    //    Pause `Oracle::infer` -> player speaks (#77) -> background script runs `query` + `nudge`
+    //    over `CliBridge` -> release `Oracle::infer` emitting `set_directive` -> MUST still hit
+    //    `[dialogue_interrupted]` with Alex's message!
+    let release_gate = harness.oracle.arm_infer_gate().await;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "c_dir_interrupt",
+        cap_directive,
+        json!({ "body_id": "worker_bot", "intent": "Ignore Alex and walk away" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Proceed with walking.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    body.send_event(BodyEvent::Dialogue {
+        batch_id: "cli_p0_1_batch".to_owned(),
+        pending: false,
+        lines: vec![om_ext_embodied::Utterance {
+            sequence: 77,
+            received_at_ms: 1_700_000_000_077,
+            channel: om_ext_embodied::DialogueChannel::Public,
+            peer: None,
+            speaker: "Alex".to_owned(),
+            text: "Wait, stop and look here!".to_owned(),
+            relevant: true,
+            scene: json!({}),
+        }],
+    })
+    .await?;
+    // Let dialogue enqueue into Bot inbox (`enqueued_seq = 77`) while Brain is still paused in infer.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Execute BOTH a read-only (`query`) and a mutating (`nudge`) `CliBridge` call during infer!
+    let q_during_dlg = harness
+        .admin
+        .runtime()
+        .invoke_bot_capability(&proto::control::BotCapabilityInvokeRequest {
+            bot_id: bot.id.clone(),
+            capability: format!("{dyn_group}__query"),
+            args: json!({}),
+        })
+        .await?;
+    assert!(!q_during_dlg.is_error);
+    let nudge_during_dlg = harness
+        .admin
+        .runtime()
+        .invoke_bot_capability(&proto::control::BotCapabilityInvokeRequest {
+            bot_id: bot.id.clone(),
+            capability: format!("{dyn_group}__nudge"),
+            args: json!({}),
+        })
+        .await?;
+    assert!(!nudge_during_dlg.is_error);
+    // P1-5 ALSO verified mid-turn: actuating `CliBridge` call during active Bot turn immediately
+    // restores `CerebellumActive` (not stuck in `BrainToolActive` for 25s!).
+    let snap_mid_turn_cli = harness.admin.embodied_session_inspect("worker_bot").await?;
+    assert_eq!(
+        snap_mid_turn_cli.state,
+        SessionState::CerebellumActive,
+        "CliBridge actuating call must immediately resume CerebellumActive even during an active Bot turn (P1-5)"
+    );
+
+    let _ = release_gate.send(());
+    let events = harness.wait_bot_idle(&bot.id).await?;
+    let interrupted = events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            EventKind::CapabilityResult {
+                call_id,
+                is_error: true,
+                parts,
+                ..
+            } if call_id == "c_dir_interrupt"
+                && parts
+                    .iter()
+                    .filter_map(Part::as_text)
+                    .any(|t| t.contains("[dialogue_interrupted]") && t.contains("Wait, stop and look here!"))
+        )
+    });
+    assert!(
+        interrupted,
+        "Direct set_directive must still observe unread dialogue after CliBridge queries/actions (P0-1)"
     );
 
     body.disconnect().await;

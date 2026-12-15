@@ -317,8 +317,9 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
     }
 
     async fn upload_skill_blob(&self, content: &str, path_name: &str) -> Result<BlobId> {
+        let mime = skill_file_mime(path_name);
         let blob = BlobData::new(
-            "text/markdown".to_owned(),
+            mime.to_owned(),
             Some(path_name.to_owned()),
             Bytes::from(content.as_bytes().to_vec()),
         );
@@ -347,6 +348,25 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
             .sync_skills(skills)
             .await
             .map_err(|err| EmbodiedError::Transport(format!("skills_sync failed: {err}")))
+    }
+}
+
+fn skill_file_mime(path_name: &str) -> &'static str {
+    let ext = path_name
+        .rsplit('.')
+        .next()
+        .filter(|e| e.len() < path_name.len())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("md" | "markdown") => "text/markdown",
+        Some("py") => "text/x-python",
+        Some("sh" | "bash" | "zsh") => "text/x-shellscript",
+        Some("json") => "application/json",
+        Some("toml") => "application/toml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("js" | "mjs" | "cjs") => "text/javascript",
+        Some("ts" | "mts") => "text/typescript",
+        _ => "text/plain",
     }
 }
 

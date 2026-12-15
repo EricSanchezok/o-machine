@@ -860,7 +860,6 @@ async fn linux_landlock_multi_dir_and_oom_score_adj_enforced_e2e() -> TestResult
         host_home: None,
         darwin_temp_dirs: Vec::new(),
         limits: test_limits(),
-        call_bin: None,
     });
     let cancel = CancelToken::new();
     let run = |cmd: String| {
@@ -994,7 +993,6 @@ fn setup_macos_seatbelt_fixture() -> Result<MacosSeatbeltFixture, Box<dyn std::e
         host_home: Some(fake_home.clone()),
         darwin_temp_dirs: detect_host_temp_dirs(),
         limits: test_limits(),
-        call_bin: None,
     });
     Ok(MacosSeatbeltFixture {
         _tmp: tmp,

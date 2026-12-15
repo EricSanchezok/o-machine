@@ -1275,29 +1275,43 @@ fn check_mounted_group_prerequisites(
         return Ok(None);
     }
     let mut details = Vec::with_capacity(missing.len());
+    let mut has_online_fix = false;
+    let mut has_offline_provider = false;
     for (group, reqs) in missing {
         let parts: Vec<String> = reqs
             .into_iter()
             .map(|item| match item {
                 MissingGroupPrerequisite::OnlineAlternatives(alts) if alts.len() == 1 => {
+                    has_online_fix = true;
                     format!("'{}'", alts[0])
                 }
                 MissingGroupPrerequisite::OnlineAlternatives(alts) => {
+                    has_online_fix = true;
                     format!("one of ({})", alts.join(" | "))
                 }
-                MissingGroupPrerequisite::NoOnlineProvider(req) => format!(
-                    "interface '{}' ({}) (no online provider)",
-                    req.interface,
-                    req.operations.join(", ")
-                ),
+                MissingGroupPrerequisite::NoOnlineProvider(req) => {
+                    has_offline_provider = true;
+                    format!(
+                        "interface '{}' ({}) (currently offline)",
+                        req.interface,
+                        req.operations.join(", ")
+                    )
+                }
             })
             .collect();
         details.push(format!("group '{group}' requires {}", parts.join(", ")));
     }
-    let msg = format!(
-        "{}; include the required capability group(s) in 'groups'.",
-        details.join("; ")
-    );
+    let guidance = match (has_online_fix, has_offline_provider) {
+        (true, false) => "include the required capability group(s) in 'groups'.",
+        (false, true) => {
+            "the required companion service is currently offline; omit the unavailable group or wait until the service reconnects."
+        }
+        (true, true) => {
+            "include the available companion group(s) in 'groups', and wait for any offline companion service to reconnect before mounting groups that require it."
+        }
+        (false, false) => "check the required companion capability groups.",
+    };
+    let msg = format!("{}; {guidance}", details.join("; "));
     Ok(Some(CapabilityOutput::error(vec![Part::text(
         format_capability_error("missing_prerequisite", &msg),
     )])))

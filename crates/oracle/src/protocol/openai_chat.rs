@@ -150,9 +150,14 @@ fn encode_chat_tool_result(
                 name,
                 bytes,
             } => {
+                let inline_header =
+                    crate::media::format_inline_blob_header(&id, &mime, name.as_deref());
+                if text_lines.last().is_some_and(|prev| prev == &inline_header) {
+                    text_lines.pop();
+                }
                 let label = name.as_deref().unwrap_or("attachment");
                 text_lines.push(format!(
-                    "[binary attachment '{label}' ({mime}) attached in following user message]"
+                    "[binary attachment '{label}' ({mime}, blob_id={id}) attached in following user message]"
                 ));
                 pending_attachments.push(ResolvedPart::Text(format!(
                     "[tool attachment from call_id={call_id} blob_id={id} ({label}, {mime})]"

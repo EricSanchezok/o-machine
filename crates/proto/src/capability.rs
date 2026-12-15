@@ -357,6 +357,49 @@ impl std::fmt::Display for InvocationSurface {
     }
 }
 
+/// Execution channel through which a capability invocation arrives at the kernel and extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationChannel {
+    /// Direct LLM JSON tool call inside a Foreground or Bot turn.
+    #[default]
+    DirectTool,
+    /// Out-of-turn or scripted Bot capability invocation via the workspace `om-call` CLI bridge.
+    CliBridge,
+}
+
+impl InvocationChannel {
+    /// Returns `true` when this invocation arrived via [`InvocationChannel::DirectTool`].
+    #[inline]
+    #[must_use]
+    pub const fn is_direct_tool(self) -> bool {
+        matches!(self, Self::DirectTool)
+    }
+
+    /// Returns `true` when this invocation arrived via [`InvocationChannel::CliBridge`].
+    #[inline]
+    #[must_use]
+    pub const fn is_cli_bridge(self) -> bool {
+        matches!(self, Self::CliBridge)
+    }
+
+    /// Stable lowercase wire label (`"direct_tool"` or `"cli_bridge"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectTool => "direct_tool",
+            Self::CliBridge => "cli_bridge",
+        }
+    }
+}
+
+impl std::fmt::Display for InvocationChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_direct_surface(surface: &InvocationSurface) -> bool {
     surface.is_direct()
@@ -491,7 +534,7 @@ pub struct GroupInstructions {
     /// Exact encoded wire capability names from this group mounted directly as LLM JSON tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// Short CLI command aliases (e.g. `"minecraft.design_blueprint"`) for `CliOnly` entries in this group.
+    /// Short CLI command aliases (e.g. `"minecraft design_blueprint"`) for `CliOnly` entries in this group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_capabilities: Vec<String>,
     /// Link-resolved group-level operational instructions.
@@ -1165,16 +1208,16 @@ pub fn validate_capability_group_contracts(
     }
     let has_workspace_exec = requires_workspace_exec(requires);
     for entry in entries {
+        let effective = match entry.exposure {
+            Some(narrowed) => group_exposure.intersect(narrowed).ok_or_else(|| {
+                format!(
+                    "capability '{group_name}__{}' has disjoint exposure",
+                    entry.name
+                )
+            })?,
+            None => group_exposure,
+        };
         if entry.surface.is_cli_only() {
-            let effective = match entry.exposure {
-                Some(narrowed) => group_exposure.intersect(narrowed).ok_or_else(|| {
-                    format!(
-                        "capability '{group_name}__{}' has disjoint exposure",
-                        entry.name
-                    )
-                })?,
-                None => group_exposure,
-            };
             if effective != AgentExposure::Bot {
                 return Err(format!(
                     "capability '{group_name}__{}' with surface 'cli_only' must have effective Bot-only exposure (got '{effective}')",
@@ -1203,40 +1246,42 @@ fn is_reserved_cli_alias(candidate: &str) -> bool {
 /// Derives deterministic, collision-free short CLI aliases for a set of mounted non-kernel groups
 /// (`group_name -> alias`) shared identically by `kernel` prompt rendering and `om-call`.
 ///
-/// Precedence:
-/// 1. `interface.name()` when unique across all groups in `groups` and not reserved.
-/// 2. `group_name.strip_prefix("ext_")` when unique across remaining groups and not reserved.
-/// 3. Full `group_name` (guaranteed unique).
+/// Precedence (rejecting any alias colliding with reserved names or another group's raw name):
+/// 1. `interface.name()` when unique across all groups in `groups`, not reserved, and not equal to
+///    any other group's raw name.
+/// 2. `group_name.strip_prefix("ext_")` when unique across remaining groups, not reserved, not
+///    already assigned, and not equal to any other group's raw name.
+/// 3. Full `group_name` (guaranteed globally unique against all aliases and raw names).
 #[must_use]
 pub fn derive_cli_group_aliases<'a>(
     groups: impl IntoIterator<Item = (&'a str, Option<&'a crate::InterfaceContract>)>,
 ) -> std::collections::BTreeMap<String, String> {
-    let items: Vec<(&str, Option<&crate::InterfaceContract>)> = groups
+    let deduped: std::collections::BTreeMap<&str, Option<&crate::InterfaceContract>> = groups
         .into_iter()
         .filter(|(name, _)| *name != KERNEL_GROUP_NAME)
         .collect();
+    let all_raw_names: std::collections::HashSet<&str> = deduped.keys().copied().collect();
 
     let mut iface_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (_, iface) in &items {
-        if let Some(contract) = iface {
-            *iface_counts.entry(contract.name()).or_insert(0) += 1;
-        }
+    for iface in deduped.values().flatten() {
+        *iface_counts.entry(iface.name()).or_insert(0) += 1;
     }
 
-    let mut primary: Vec<(&str, Option<String>)> = Vec::with_capacity(items.len());
+    let mut primary: Vec<(&str, Option<String>)> = Vec::with_capacity(deduped.len());
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (name, iface) in &items {
+    for (&name, &iface) in &deduped {
         let chosen = iface
             .map(crate::InterfaceContract::name)
-            .filter(|iface_name| {
-                iface_counts.get(*iface_name).copied().unwrap_or(0) == 1
+            .filter(|&iface_name| {
+                iface_counts.get(iface_name).copied().unwrap_or(0) == 1
                     && !is_reserved_cli_alias(iface_name)
+                    && (iface_name == name || !all_raw_names.contains(iface_name))
             })
             .map(str::to_owned);
         if let Some(ref alias) = chosen {
             used.insert(alias.clone());
         }
-        primary.push((*name, chosen));
+        primary.push((name, chosen));
     }
 
     let mut stripped_counts: std::collections::HashMap<&str, usize> =
@@ -1257,10 +1302,12 @@ pub fn derive_cli_group_aliases<'a>(
             if stripped_counts.get(stripped).copied().unwrap_or(0) == 1
                 && !is_reserved_cli_alias(stripped)
                 && !used.contains(stripped)
+                && (stripped == name || !all_raw_names.contains(stripped))
             {
                 used.insert(stripped.to_owned());
                 stripped.to_owned()
             } else {
+                used.insert(name.to_owned());
                 name.to_owned()
             }
         };

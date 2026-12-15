@@ -25,7 +25,7 @@ mod takeover;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use proto::capability::{encode_remote_capability_name, namespace_remote_group};
+use proto::capability::{InvocationChannel, encode_remote_capability_name, namespace_remote_group};
 use proto::event::Part;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
@@ -564,6 +564,7 @@ impl SessionCoordinator {
         bot_id: &BotId,
         args: SetDirectiveToolArgs,
         label_body_id: Option<&str>,
+        invocation_channel: InvocationChannel,
     ) -> Result<DirectiveOutcome> {
         if args.intent.trim().is_empty() {
             return Err(EmbodiedError::InvalidArgument(
@@ -572,7 +573,6 @@ impl SessionCoordinator {
         }
         let body_id =
             self.resolve_target_body(Some(bot_id), args.body_id.as_deref(), label_body_id)?;
-        let call_guard = BrainCallGuard::enter(&self.sessions, &body_id);
         let body_spec = self
             .bodies
             .get_spec(&body_id)
@@ -628,7 +628,12 @@ impl SessionCoordinator {
             now_ms.saturating_add(i64::try_from(ttl.saturating_mul(1_000)).unwrap_or(i64::MAX))
         });
 
-        let (reset_old, slot, prev_snapshot) = {
+        // Validate resolved Cerebellum compatibility eagerly before entering session write lock.
+        let resolved = self
+            .cerebellums
+            .resolve_for_session(&body_spec, &handshake)?;
+
+        let (_call_guard, reset_old, slot, prev_snapshot) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -656,10 +661,13 @@ impl SessionCoordinator {
                     session.state
                 )));
             }
-            if let Some(step_seen_seq) = call_guard.as_ref().map(|g| g.step_seen_seq)
+            let entered_step_seq = (invocation_channel == InvocationChannel::DirectTool)
+                .then(|| session.dialogue.begin_brain_call());
+            if let Some(step_seen_seq) = entered_step_seq
                 && let Some(interrupt) = session.dialogue.check_gate(step_seen_seq, now_ms)
             {
                 let text = format_dialogue_interrupt(&body_id, "Directive", &interrupt);
+                session.dialogue.end_brain_call();
                 return Ok(DirectiveOutcome::Interrupted(CapabilityOutput::error(
                     vec![Part::text(text)],
                 )));
@@ -675,11 +683,6 @@ impl SessionCoordinator {
                 created_at_ms: now_ms,
                 expires_at_ms,
             };
-
-            // Validate resolved Cerebellum compatibility eagerly.
-            let resolved = self
-                .cerebellums
-                .resolve_for_session(&body_spec, &handshake)?;
 
             let prev_snapshot = (
                 session.state,
@@ -724,7 +727,10 @@ impl SessionCoordinator {
                     SessionState::ReadyIdle
                 });
             }
+            let call_guard = entered_step_seq
+                .map(|seq| BrainCallGuard::from_entered(&self.sessions, &body_id, seq));
             (
+                call_guard,
                 reset_old,
                 Arc::clone(&session.perception_slot),
                 prev_snapshot,
@@ -853,6 +859,7 @@ impl SessionCoordinator {
     /// Executes a dynamically registered Body System-2 domain tool (`ext_embodied_b_<slug>__*`),
     /// enforcing lease ownership, safety lock, S1 suspension (`BrainToolActive`), and immediate
     /// `CancelToken` preemption on `Emergency` or `PausedByHuman`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) async fn invoke_body_domain_tool(
         &self,
         bot_id: &BotId,
@@ -860,6 +867,7 @@ impl SessionCoordinator {
         tool_name: &str,
         args: Value,
         progress_tx: Option<ToolProgressSender>,
+        invocation_channel: InvocationChannel,
         caller_cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
         let handshake = self.bodies.handshake(body_id);
@@ -872,10 +880,8 @@ impl SessionCoordinator {
             .as_ref()
             .is_some_and(|h| h.non_actuating_tools.iter().any(|name| name == tool_name));
         let suspends_cerebellum = !read_only && !is_non_actuating;
-        let call_guard = BrainCallGuard::enter(&self.sessions, body_id);
-        let dialogue_watermark = call_guard.as_ref().map(|g| g.step_seen_seq);
         let tool_cancel = caller_cancel.child();
-        let (tool_token_id, control_revision) = {
+        let (call_guard, tool_token_id, control_revision) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -916,9 +922,18 @@ impl SessionCoordinator {
                     )));
                 }
             }
+            // Only direct LLM tool turns on mutating actions enter `BrainCallGuard` so CLI-bridge
+            // scripts and read-only queries can never advance `brain_seen_seq` behind the Brain's back.
+            let call_guard = if invocation_channel == InvocationChannel::DirectTool && !read_only {
+                let seq = session.dialogue.begin_brain_call();
+                Some(BrainCallGuard::from_entered(&self.sessions, body_id, seq))
+            } else {
+                None
+            };
             let token_id = session.next_tool_token_id;
             session.next_tool_token_id = session.next_tool_token_id.saturating_add(1);
             if suspends_cerebellum {
+                session.cancel_in_flight_step();
                 session.brain_turn_yield_until_ms = None;
                 if session.active_mutating_tools.is_empty()
                     && session.state != SessionState::BrainToolActive
@@ -932,8 +947,9 @@ impl SessionCoordinator {
             session
                 .active_tool_cancels
                 .insert(token_id, tool_cancel.clone());
-            (token_id, session.control_revision)
+            (call_guard, token_id, session.control_revision)
         };
+        let dialogue_watermark = call_guard.as_ref().map(|g| g.step_seen_seq);
 
         let _guard = ToolLeaseGuard {
             sessions: &self.sessions,
@@ -941,6 +957,7 @@ impl SessionCoordinator {
             body_id: body_id.to_owned(),
             tool_token_id,
             suspends_cerebellum,
+            invocation_channel,
         };
 
         let (output, body_watermark) = self

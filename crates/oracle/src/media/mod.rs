@@ -66,7 +66,12 @@ impl RequestMediaPlan {
                 Part::Data { kind, payload } => {
                     let rendered =
                         serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
-                    out.push(ResolvedPart::Text(format!("[data:{kind}] {rendered}")));
+                    if kind.starts_with("untrusted_") && is_safe_xml_tag(kind) {
+                        let safe = neutralize_closing_xml_tag(&rendered, kind);
+                        out.push(ResolvedPart::Text(format!("<{kind}>\n{safe}\n</{kind}>")));
+                    } else {
+                        out.push(ResolvedPart::Text(format!("[data:{kind}] {rendered}")));
+                    }
                 }
                 Part::Blob { id, mime, name } => {
                     if let Some(resolved) = self.slots.get(&(item_idx, part_idx)) {
@@ -466,13 +471,41 @@ fn normalize_mime_essence(mime: &str) -> String {
     }
 }
 
-fn format_inline_blob_header(id: &BlobId, mime: &str, name: Option<&str>) -> String {
+pub(crate) fn format_inline_blob_header(id: &BlobId, mime: &str, name: Option<&str>) -> String {
     match name {
         Some(filename) if !filename.trim().is_empty() => {
             format!("[attachment blob_id={id} mime={mime} name={filename}]")
         }
         _ => format!("[attachment blob_id={id} mime={mime}]"),
     }
+}
+
+fn is_safe_xml_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Neutralizes case-insensitive `</tag` sequences inside untrusted JSON payloads so external
+/// content can never break out of its `<tag>...</tag>` prompt boundary.
+fn neutralize_closing_xml_tag(text: &str, tag: &str) -> String {
+    let needle = format!("</{}", tag.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(&needle) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut cursor = 0_usize;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let hit = cursor + rel;
+        out.push_str(&text[cursor..hit]);
+        out.push_str("&lt;/");
+        out.push_str(&text[hit + 2..hit + needle.len()]);
+        cursor = hit + needle.len();
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn format_blob_placeholder(id: &BlobId, mime: &str, name: Option<&str>, reason: &str) -> String {

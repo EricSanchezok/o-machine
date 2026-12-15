@@ -353,6 +353,14 @@ async fn openai_chat_bridges_parallel_tool_media_and_coalesces_following_user_tu
     assert_eq!(coalesced[3]["type"], "file");
     assert_eq!(coalesced[4]["text"], "also check footer");
     assert_eq!(msgs[7]["content"][1]["type"], "image_url");
+
+    // Verify tool messages emit ONE deduplicated attachment pointer with `blob_id=` (no duplicate
+    // `[attachment blob_id=...]` + `[binary attachment ...]` double banner).
+    let tool_msg_1 = msgs[2]["content"].as_str().ok_or("expected tool 1 text")?;
+    assert!(
+        tool_msg_1.contains("blob_id=") && !tool_msg_1.contains("[attachment blob_id="),
+        "tool message must not emit duplicate attachment banners: {tool_msg_1}"
+    );
     Ok(())
 }
 

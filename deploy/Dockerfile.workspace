@@ -60,7 +60,7 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     && groupadd --gid 10001 omachine \
     && useradd --uid 10001 --gid 10001 --home-dir /home/omachine --shell /bin/bash --create-home omachine \
     && install -d -m 0750 -o 10001 -g 10001 /workspace \
-    && install -d -m 0700 -o 10001 -g 10001 /var/tmp/om-spool /var/lib/om-workspace /var/lib/om-workspace/skills
+    && install -d -m 0700 -o 10001 -g 10001 /var/tmp/om-spool /var/tmp/om-spool/.bin /var/lib/om-workspace /var/lib/om-workspace/skills
 
 COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-workspace
 

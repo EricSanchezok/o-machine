@@ -109,6 +109,9 @@ async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> 
         if bot.status == BotStatus::Closed {
             return Err(KernelError::BotClosed(bot.id));
         }
+        if bot.status == BotStatus::Cancelled {
+            return Err(KernelError::Cancelled);
+        }
         if !gw
             .capabilities
             .bot_mounts_extension(&bot.policy, &policy.source_id)

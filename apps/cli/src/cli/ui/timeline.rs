@@ -141,6 +141,7 @@ pub fn render_timeline_surface_string(snap: &TimelineSurfaceSnapshot, mode: Colo
                 .map_or_else(|| "default".to_owned(), |e| e.as_str().to_owned()),
         ),
         ("Capabilities", snap.capabilities.len().to_string()),
+        ("CLI Capabilities", snap.cli_capabilities.len().to_string()),
         (
             "Group Instructions",
             snap.group_instructions_count.to_string(),
@@ -176,6 +177,24 @@ pub fn render_timeline_surface_string(snap: &TimelineSurfaceSnapshot, mode: Colo
                 &format!(
                     "Tools: {}",
                     truncate_single_line(&cap_names.join(", "), 120)
+                ),
+                mode
+            )
+        );
+    }
+    if !snap.cli_capabilities.is_empty() {
+        let cli_names: Vec<&str> = snap
+            .cli_capabilities
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let _ = write!(
+            out,
+            "\n{}",
+            muted(
+                &format!(
+                    "CLI Tools (om-call): {}",
+                    truncate_single_line(&cli_names.join(", "), 120)
                 ),
                 mode
             )

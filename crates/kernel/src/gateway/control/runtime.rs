@@ -171,6 +171,9 @@ async fn resolve_mounted_bot_for_capability_invoke(
     if record.status == BotStatus::Closed {
         return Err(KernelError::BotClosed(record.id));
     }
+    if record.status == BotStatus::Cancelled {
+        return Err(KernelError::Cancelled);
+    }
     if let Some(perms) = &caller.policy.extension
         && !gw
             .capabilities
@@ -191,9 +194,14 @@ async fn handle_capability_bot_list(
 ) -> Result<Value> {
     let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
     let record = resolve_mounted_bot_for_capability_invoke(gw, caller, &bot_id).await?;
+    let caller_source = caller
+        .policy
+        .extension
+        .as_ref()
+        .map(|_| &caller.policy.source_id);
     let capabilities = gw
         .capabilities
-        .bot_callable_capabilities_for(&record.policy);
+        .bot_callable_capabilities_for(&record.policy, caller_source);
     let response = BotCapabilityListResponse {
         bot_id: record.id,
         capabilities,
@@ -223,11 +231,15 @@ async fn handle_capability_bot_invoke(
     let record = resolve_mounted_bot_for_capability_invoke(gw, caller, &req.bot_id).await?;
 
     let effective_cancel = cancel.child();
-    let session_revoked = caller
-        .policy
-        .extension
-        .as_ref()
-        .and_then(|_| gw.extension_session_revoked(&caller.policy.source_id));
+    let session_revoked = if caller.policy.extension.is_some() {
+        let Some(token) = gw.extension_session_revoked(&caller.policy.source_id) else {
+            effective_cancel.cancel();
+            return Err(KernelError::Cancelled);
+        };
+        Some(token)
+    } else {
+        None
+    };
     if caller.revoked.is_cancelled()
         || session_revoked
             .as_ref()
@@ -236,6 +248,13 @@ async fn handle_capability_bot_invoke(
         effective_cancel.cancel();
         return Err(KernelError::Cancelled);
     }
+
+    let bot_call_guard = gw.bots.register_external_call(&record.id).await?;
+    let caller_source = caller
+        .policy
+        .extension
+        .as_ref()
+        .map(|_| &caller.policy.source_id);
 
     let cfg = gw.live_config.snapshot();
     let shared_labels = Arc::new(record.labels);
@@ -261,16 +280,18 @@ async fn handle_capability_bot_invoke(
         &effective_cancel,
         &caller.revoked,
         session_revoked.as_ref(),
-        None,
+        Some(bot_call_guard.cancel_token()),
         execute_bot_capability(
             deps,
             &req.capability,
             req.args,
             &bot_caller,
+            caller_source,
             &effective_cancel,
         ),
     )
     .await;
+    drop(bot_call_guard);
     serde_json::to_value(&response)
         .map_err(|e| KernelError::InvalidArgument(format!("serialize capability.bot_invoke: {e}")))
 }

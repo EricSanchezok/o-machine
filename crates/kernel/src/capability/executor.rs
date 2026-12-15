@@ -10,12 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use proto::capability::{CapabilityCall, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
+use proto::capability::{
+    CapabilityCall, InterruptPolicy, InvocationChannel, KERNEL_CAPABILITY_READ_BLOB,
+};
 use proto::control::BotCapabilityInvokeResponse;
 use proto::event::{EventKind, Part};
 use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
 use proto::policy::BotPolicy;
-use proto::{Actor, Value};
+use proto::{Actor, SourceId, Value};
 use serde_json::json;
 use tokio::task::JoinSet;
 
@@ -23,7 +25,7 @@ use crate::cancel::CancelToken;
 use crate::capability::guard::run_with_idle_timeout;
 use crate::capability::offload::offload_oversized_parts;
 use crate::capability::registry::{
-    Caller, Capability, CapabilityRegistry, InvocationChannel, InvokeContext, ResolvedCapability,
+    Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
 };
 use crate::capability::staging::{
     ExecutionMode, ResourceAccess, StagedAction, format_staged_receipt, resolve_scoped_access,
@@ -121,6 +123,7 @@ pub(crate) async fn execute_batch(
                 caller,
                 deps.bot_policy,
                 InvocationChannel::DirectTool,
+                None,
             )
         })
         .collect();
@@ -239,6 +242,7 @@ pub(crate) async fn execute_staged_action(
         caller,
         deps.bot_policy,
         InvocationChannel::DirectTool,
+        None,
     ) {
         Ok(resolved) => {
             let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
@@ -301,6 +305,7 @@ pub(crate) async fn execute_bot_capability(
     capability_name: &str,
     args: Value,
     caller: &Caller,
+    caller_source: Option<&SourceId>,
     cancel: &CancelToken,
 ) -> BotCapabilityInvokeResponse {
     if cancel.is_cancelled() {
@@ -319,6 +324,7 @@ pub(crate) async fn execute_bot_capability(
         caller,
         deps.bot_policy,
         InvocationChannel::CliBridge,
+        caller_source,
     ) {
         Ok(resolved) => {
             let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
@@ -328,7 +334,8 @@ pub(crate) async fn execute_bot_capability(
             let invoke_ctx =
                 InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
                     .with_bot_policy(shared_policy)
-                    .with_bot_labels(shared_labels);
+                    .with_bot_labels(shared_labels)
+                    .with_invocation_channel(InvocationChannel::CliBridge);
             execute_call(
                 CallDeps {
                     registry: deps.registry,
@@ -459,9 +466,10 @@ fn prevalidate_call(
     caller: &Caller,
     bot_policy: Option<&BotPolicy>,
     channel: InvocationChannel,
+    caller_source: Option<&SourceId>,
 ) -> std::result::Result<ResolvedCapability, String> {
     let resolved = registry
-        .resolve_for_caller(&call.name, caller, bot_policy, channel)
+        .resolve_for_caller(&call.name, caller, bot_policy, channel, caller_source)
         .map_err(|rejection| format_resolve_rejection(&rejection))?;
 
     if let Some(parse_err) = call.args_parse_error.as_deref() {
@@ -547,20 +555,25 @@ async fn execute_call(
         &effective_args,
     );
     let lock_keys = resolved.capability.locks(&effective_args);
-    let lease_guard = match deps
-        .registry
-        .acquire_leases_for_epoch(
+    let lease_guard = match tokio::time::timeout(
+        deps.idle_timeout,
+        deps.registry.acquire_leases_for_epoch(
             resolved.scope.as_ref(),
             resolved.epoch,
             &lock_keys,
             &ctx.cancel,
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(guard) => guard,
-        Err(KernelError::Cancelled) => return cancelled_outcome(encoded_name),
-        Err(err) => {
+        Ok(Ok(guard)) => guard,
+        Ok(Err(KernelError::Cancelled)) => return cancelled_outcome(encoded_name),
+        Ok(Err(err)) => {
             return failed_outcome(deps.metrics, format_kernel_error(encoded_name, &err));
+        }
+        Err(_) => {
+            let timeout_ms = u64::try_from(deps.idle_timeout.as_millis()).unwrap_or(u64::MAX);
+            return failed_outcome(deps.metrics, format_timeout_error(encoded_name, timeout_ms));
         }
     };
 

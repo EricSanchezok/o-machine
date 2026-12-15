@@ -933,19 +933,24 @@ pub fn print_capability_groups_table(snapshot: &CapabilitySnapshot, verbose: boo
                 .entries
                 .iter()
                 .map(|entry| {
+                    let surface = match entry.surface {
+                        proto::InvocationSurface::Direct => "direct",
+                        proto::InvocationSurface::CliOnly => "cli_only",
+                    };
                     vec![
                         entry.name.clone(),
+                        surface.to_owned(),
                         entry.effect.kind_name().to_owned(),
-                        truncate_single_line(&entry.description, 80),
+                        truncate_single_line(&entry.description, 72),
                     ]
                 })
                 .collect();
             println!(
                 "{}",
                 render_table(
-                    &["Tool", "Effect", "Description"],
+                    &["Tool", "Surface", "Effect", "Description"],
                     &tool_rows,
-                    &[0, 1],
+                    &[0, 1, 2],
                     mode
                 )
             );
@@ -2103,6 +2108,9 @@ fn append_permission_rows(
     }
     if perms.allows_syscall(SyscallScope::IdentitySign) {
         risks.push("identity_sign (sign payloads with MachineId Ed25519 key)");
+    }
+    if perms.allows_syscall(SyscallScope::CapabilityInvoke) {
+        risks.push("capability_invoke (invoke Bot-mounted capabilities via CLI bridge)");
     }
     if perms.control_call.iter().any(|p| p == "*") {
         risks.push("control_call=* (invoke any mounted extension Control RPC)");

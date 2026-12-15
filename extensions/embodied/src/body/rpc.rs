@@ -446,7 +446,7 @@ impl BodyRegistry {
 
         let parts = self
             .render_tool_result_parts(body_id, raw_result.parts, cancel)
-            .await;
+            .await?;
 
         let output = if raw_result.is_error {
             CapabilityOutput::error(parts)
@@ -461,33 +461,69 @@ impl BodyRegistry {
         body_id: &str,
         raw_parts: Vec<BodyToolPart>,
         cancel: &CancelToken,
-    ) -> Vec<Part> {
+    ) -> Result<Vec<Part>> {
+        // Aggregate ceiling across all text + JSON parts in a single tool result (Media parts
+        // spill out-of-band into `/v1/blobs` as tiny `Part::Blob` receipts).
+        const MAX_TOOL_TOTAL_INLINE_BYTES: usize = MAX_TOOL_PART_OUTPUT_BYTES * 2;
         let mut parts = Vec::with_capacity(raw_parts.len());
         let mut text_sections: Vec<String> = Vec::new();
-        let flush_text = |sections: &mut Vec<String>, out: &mut Vec<Part>| {
+        let mut remaining_inline = MAX_TOOL_TOTAL_INLINE_BYTES;
+        let mut omitted_inline_parts = 0_usize;
+
+        let flush_text = |sections: &mut Vec<String>,
+                          out: &mut Vec<Part>,
+                          remaining: &mut usize,
+                          omitted: &mut usize| {
             if sections.is_empty() {
                 return;
             }
             let combined = sections.join("\n\n");
             sections.clear();
-            out.push(Part::text(wrap_bounded_tool_text(body_id, &combined)));
+            let cap = (*remaining).min(MAX_TOOL_PART_OUTPUT_BYTES);
+            if cap < 160 {
+                *omitted += 1;
+                return;
+            }
+            let wrapped = wrap_bounded_tool_text_with_cap(body_id, &combined, cap);
+            *remaining = remaining.saturating_sub(wrapped.len());
+            out.push(Part::text(wrapped));
         };
+
         for part in raw_parts {
+            if cancel.is_cancelled() {
+                return Err(EmbodiedError::Cancelled);
+            }
             match part {
                 BodyToolPart::Text { text } => {
                     text_sections.push(format_bounded_tool_text_section(&text));
                 }
                 BodyToolPart::Json { value } => {
-                    flush_text(&mut text_sections, &mut parts);
-                    parts.push(Part::data(
-                        "untrusted_body_json",
-                        bound_tool_json_value(&value),
-                    ));
+                    flush_text(
+                        &mut text_sections,
+                        &mut parts,
+                        &mut remaining_inline,
+                        &mut omitted_inline_parts,
+                    );
+                    let cap = remaining_inline.min(MAX_TOOL_PART_OUTPUT_BYTES);
+                    if cap < 256 {
+                        omitted_inline_parts += 1;
+                        continue;
+                    }
+                    let bounded = bound_tool_json_value_with_cap(&value, cap);
+                    let rendered_len = serde_json::to_string(&bounded).map_or(cap, |s| s.len());
+                    remaining_inline = remaining_inline.saturating_sub(rendered_len);
+                    parts.push(Part::data("untrusted_body_json", bounded));
                 }
                 BodyToolPart::Media { frame } => {
-                    flush_text(&mut text_sections, &mut parts);
+                    flush_text(
+                        &mut text_sections,
+                        &mut parts,
+                        &mut remaining_inline,
+                        &mut omitted_inline_parts,
+                    );
                     match self.upload_media_ref_to_blob(body_id, &frame, cancel).await {
                         Ok((uploaded, _, _)) => parts.push(uploaded.part),
+                        Err(EmbodiedError::Cancelled) => return Err(EmbodiedError::Cancelled),
                         Err(err) => {
                             parts.push(Part::text(format!(
                                 "[media frame '{}' unavailable: {err}]",
@@ -498,11 +534,21 @@ impl BodyRegistry {
                 }
             }
         }
-        flush_text(&mut text_sections, &mut parts);
+        flush_text(
+            &mut text_sections,
+            &mut parts,
+            &mut remaining_inline,
+            &mut omitted_inline_parts,
+        );
+        if omitted_inline_parts > 0 {
+            parts.push(Part::text(format!(
+                "[{omitted_inline_parts} additional inline output part(s) omitted due to size budget]"
+            )));
+        }
         if parts.is_empty() {
             parts.push(Part::text("ok"));
         }
-        parts
+        Ok(parts)
     }
 
     /// Relays a `body.tool_progress` heartbeat to the active caller after verifying ownership.
@@ -572,30 +618,27 @@ fn format_bounded_tool_text_section(text: &str) -> String {
     format!("{prefix}{notice}")
 }
 
-fn wrap_bounded_tool_text(body_id: &str, text: &str) -> String {
-    const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 128;
-    if text.len() <= CONTENT_CAP {
-        return wrap_untrusted_body_telemetry(body_id, text, MAX_TOOL_PART_OUTPUT_BYTES);
+fn wrap_bounded_tool_text_with_cap(body_id: &str, text: &str, max_bytes: usize) -> String {
+    let content_cap = max_bytes.saturating_sub(128);
+    if text.len() <= content_cap {
+        return wrap_untrusted_body_telemetry(body_id, text, max_bytes);
     }
     let notice = format!(
         "\n[truncated: {} bytes total; query a narrower filter or inspect specific fields]",
         text.len()
     );
-    let prefix = sanitize_untrusted_text(text, CONTENT_CAP.saturating_sub(notice.len()));
-    wrap_untrusted_body_telemetry(
-        body_id,
-        &format!("{prefix}{notice}"),
-        MAX_TOOL_PART_OUTPUT_BYTES,
-    )
+    let prefix = sanitize_untrusted_text(text, content_cap.saturating_sub(notice.len()));
+    wrap_untrusted_body_telemetry(body_id, &format!("{prefix}{notice}"), max_bytes)
 }
 
-fn bound_tool_json_value(value: &Value) -> Value {
-    const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 256;
+fn bound_tool_json_value_with_cap(value: &Value, max_bytes: usize) -> Value {
+    let content_cap = max_bytes.saturating_sub(256);
     let rendered = serde_json::to_string(value).unwrap_or_default();
-    if rendered.len() <= CONTENT_CAP {
+    if rendered.len() <= content_cap {
         return value.clone();
     }
-    // Never emit broken mid-JSON syntax: build a valid truncated JSON summary envelope.
+    // Never emit broken mid-JSON syntax: build a valid truncated JSON summary envelope and
+    // account for `omitted_keys` bytes so the resulting JSON strictly honors `content_cap`.
     let mut summary = serde_json::Map::new();
     summary.insert("truncated".to_owned(), Value::Bool(true));
     summary.insert(
@@ -605,26 +648,39 @@ fn bound_tool_json_value(value: &Value) -> Value {
     if let Some(obj) = value.as_object() {
         let mut kept = serde_json::Map::new();
         let mut omitted_keys = Vec::new();
-        let mut used = 256_usize;
+        let mut omitted_overflow = 0_u64;
+        let mut used = 160_usize;
         for (k, v) in obj {
             let entry_len = serde_json::to_string(v).map_or(usize::MAX, |s| s.len() + k.len() + 6);
-            if used.saturating_add(entry_len) <= CONTENT_CAP {
+            if used.saturating_add(entry_len) <= content_cap {
                 kept.insert(k.clone(), v.clone());
                 used += entry_len;
             } else {
-                omitted_keys.push(Value::String(k.clone()));
+                let key_len = k.len().saturating_add(4);
+                if used.saturating_add(key_len) <= content_cap {
+                    omitted_keys.push(Value::String(k.clone()));
+                    used += key_len;
+                } else {
+                    omitted_overflow += 1;
+                }
             }
         }
         summary.insert("fields".to_owned(), Value::Object(kept));
         if !omitted_keys.is_empty() {
             summary.insert("omitted_keys".to_owned(), Value::Array(omitted_keys));
         }
+        if omitted_overflow > 0 {
+            summary.insert(
+                "omitted_keys_overflow".to_owned(),
+                Value::from(omitted_overflow),
+            );
+        }
     } else if let Some(arr) = value.as_array() {
         let mut kept = Vec::new();
-        let mut used = 256_usize;
+        let mut used = 160_usize;
         for item in arr {
             let item_len = serde_json::to_string(item).map_or(usize::MAX, |s| s.len() + 2);
-            if used.saturating_add(item_len) <= CONTENT_CAP {
+            if used.saturating_add(item_len) <= content_cap {
                 kept.push(item.clone());
                 used += item_len;
             } else {
@@ -636,7 +692,7 @@ fn bound_tool_json_value(value: &Value) -> Value {
     } else {
         summary.insert(
             "preview".to_owned(),
-            Value::String(sanitize_untrusted_text(&rendered, 512)),
+            Value::String(sanitize_untrusted_text(&rendered, content_cap.min(512))),
         );
     }
     Value::Object(summary)

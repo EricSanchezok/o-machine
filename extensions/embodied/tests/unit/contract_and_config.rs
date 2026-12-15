@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 
 use om_ext_embodied::contract::{
     ActionDimensionSpec, ActionMode, ActionSpaceSpec, BODY_PROTOCOL_VERSION, BodyHandshake,
-    BodySkillSpec, CONFIG_KEY_DISCONNECT_GRACE_SECS, CONFIG_KEY_FORCE_REQUIRE_SAFETY_UNLOCK,
-    CONFIG_KEY_WS_LISTEN_ADDR, CerebellumProtocol, CerebellumSpec, MAX_CEREBELLUM_GUIDANCE_BYTES,
-    resolve_compatible_action_mode, sanitize_untrusted_text, validate_body_handshake,
-    validate_cerebellum_spec, validate_identifier, wrap_untrusted_body_telemetry,
+    BodySkillFileSpec, BodySkillSpec, CONFIG_KEY_DISCONNECT_GRACE_SECS,
+    CONFIG_KEY_FORCE_REQUIRE_SAFETY_UNLOCK, CONFIG_KEY_WS_LISTEN_ADDR, CerebellumProtocol,
+    CerebellumSpec, MAX_CEREBELLUM_GUIDANCE_BYTES, resolve_compatible_action_mode,
+    sanitize_untrusted_text, validate_body_handshake, validate_cerebellum_spec,
+    validate_identifier, wrap_untrusted_body_telemetry,
 };
 use om_ext_embodied::{EmbodiedRuntimeConfig, body_dynamic_group_name};
 use proto::capability::{
@@ -847,6 +848,7 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
             name: "generic-manual".to_owned(),
             description: "Manual for generic test body".to_owned(),
             content: "# Generic Body\nFollow standard rules.".to_owned(),
+            files: Vec::new(),
             requires: Vec::new(),
         }],
         disconnect_policy: om_ext_embodied::DisconnectPolicy::Stop,
@@ -1247,5 +1249,65 @@ fn handshake_requires_and_cli_only_domain_tool_validation_and_roundtrip() -> Tes
     let decoded_omitted: BodyHandshake = serde_json::from_value(omitted)?;
     assert!(decoded_omitted.requires.is_empty());
     validate_body_handshake(&decoded_omitted, 32)?;
+    Ok(())
+}
+
+#[test]
+fn handshake_multi_file_body_skill_spec_validation_and_roundtrip() -> TestResult {
+    let mut valid = sample_handshake("multifile_body");
+    valid.skills = vec![BodySkillSpec {
+        name: "ops-manual".to_owned(),
+        description: "Multi-file operating handbook".to_owned(),
+        content: "# Ops\nRead references.".to_owned(),
+        files: vec![
+            BodySkillFileSpec {
+                path: "references/combat.md".to_owned(),
+                content: "# Combat".to_owned(),
+                executable: false,
+            },
+            BodySkillFileSpec {
+                path: "scripts/helper.py".to_owned(),
+                content: "#!/usr/bin/env python3\nprint('ok')\n".to_owned(),
+                executable: true,
+            },
+        ],
+        requires: Vec::new(),
+    }];
+    validate_body_handshake(&valid, 32)?;
+    let roundtrip: BodyHandshake = serde_json::from_value(serde_json::to_value(&valid)?)?;
+    assert_eq!(roundtrip.skills[0].files.len(), 2);
+    assert!(roundtrip.skills[0].files[1].executable);
+
+    // Reject conflicting top-level content + files["SKILL.md"].
+    let mut conflict = valid.clone();
+    conflict.skills[0].files.push(BodySkillFileSpec {
+        path: "SKILL.md".to_owned(),
+        content: "# Duplicate".to_owned(),
+        executable: false,
+    });
+    assert!(validate_body_handshake(&conflict, 32).is_err());
+
+    // Reject duplicate file path.
+    let mut dup = valid.clone();
+    dup.skills[0].files.push(BodySkillFileSpec {
+        path: "references/combat.md".to_owned(),
+        content: "# Twice".to_owned(),
+        executable: false,
+    });
+    assert!(validate_body_handshake(&dup, 32).is_err());
+
+    // Reject path traversal.
+    let mut traversal = valid.clone();
+    traversal.skills[0].files.push(BodySkillFileSpec {
+        path: "../escape.md".to_owned(),
+        content: "nope".to_owned(),
+        executable: false,
+    });
+    assert!(validate_body_handshake(&traversal, 32).is_err());
+
+    // Reject empty content with no files["SKILL.md"].
+    let mut empty = valid;
+    empty.skills[0].content.clear();
+    assert!(validate_body_handshake(&empty, 32).is_err());
     Ok(())
 }

@@ -171,6 +171,44 @@ enum IdempotencyState {
     Accepted,
 }
 
+struct ExternalCallSlot {
+    generation: u64,
+    cancel: CancelToken,
+    active_calls: usize,
+}
+
+/// RAII registration linking an out-of-turn external call (`capability.bot_invoke`) to its owning
+/// Bot's `stop`/`close`/`shutdown` lifecycle cancellation.
+pub(crate) struct ExternalCallGuard {
+    slots: Arc<Mutex<HashMap<BotId, ExternalCallSlot>>>,
+    bot_id: BotId,
+    generation: u64,
+    cancel: CancelToken,
+}
+
+impl ExternalCallGuard {
+    pub(crate) const fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+}
+
+impl Drop for ExternalCallGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = guard.get_mut(&self.bot_id)
+            && slot.generation == self.generation
+        {
+            slot.active_calls = slot.active_calls.saturating_sub(1);
+            if slot.active_calls == 0 {
+                guard.remove(&self.bot_id);
+            }
+        }
+    }
+}
+
 /// Persistent specialist `Bot` lifecycle manager and concurrent execution pool.
 pub struct BotPool {
     live_config: Arc<LiveConfig>,
@@ -190,12 +228,14 @@ pub struct BotPool {
     shutdown: CancelToken,
     semaphore: Arc<Semaphore>,
     active: Mutex<HashMap<BotId, BotSlot>>,
+    external_call_cancels: Arc<Mutex<HashMap<BotId, ExternalCallSlot>>>,
     media_watermarks: Mutex<HashMap<BotId, u64>>,
     pending_idempotency: Mutex<HashMap<(BotId, String), IdempotencyState>>,
     roster_cache: RwLock<Arc<[BotSummary]>>,
     tasks: Mutex<JoinSet<()>>,
     next_id_seq: AtomicU64,
     next_turn_seq: AtomicU64,
+    next_external_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for BotPool {
@@ -228,12 +268,14 @@ impl BotPool {
             shutdown: init.shutdown,
             semaphore: Arc::new(Semaphore::new(permits)),
             active: Mutex::new(HashMap::new()),
+            external_call_cancels: Arc::new(Mutex::new(HashMap::new())),
             media_watermarks: Mutex::new(HashMap::new()),
             pending_idempotency: Mutex::new(HashMap::new()),
             roster_cache: RwLock::new(Arc::from([])),
             tasks: Mutex::new(JoinSet::new()),
             next_id_seq: AtomicU64::new(1),
             next_turn_seq: AtomicU64::new(1),
+            next_external_gen: AtomicU64::new(1),
         }
     }
 
@@ -925,6 +967,77 @@ impl BotPool {
         Ok(())
     }
 
+    /// Registers an out-of-turn external capability call for `bot_id`, linking it to `stop`,
+    /// `close`, and pool shutdown cancellation without TOCTOU races.
+    pub(crate) async fn register_external_call(&self, bot_id: &BotId) -> Result<ExternalCallGuard> {
+        if self.shutdown.is_cancelled() {
+            return Err(KernelError::ShuttingDown);
+        }
+        let guard = {
+            let mut slots = self
+                .external_call_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = slots.entry(bot_id.clone()).or_insert_with(|| {
+                let generation = self.next_external_gen.fetch_add(1, Ordering::Relaxed);
+                ExternalCallSlot {
+                    generation,
+                    cancel: self.shutdown.child(),
+                    active_calls: 0,
+                }
+            });
+            slot.active_calls = slot.active_calls.saturating_add(1);
+            ExternalCallGuard {
+                slots: Arc::clone(&self.external_call_cancels),
+                bot_id: bot_id.clone(),
+                generation: slot.generation,
+                cancel: slot.cancel.child(),
+            }
+        };
+
+        let is_closing = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match active.get(bot_id) {
+                Some(BotSlot::Active(h)) => h.closing.load(Ordering::Acquire),
+                Some(BotSlot::Activating { closing, .. }) => closing.load(Ordering::Acquire),
+                None => false,
+            }
+        };
+        if is_closing {
+            return Err(KernelError::BotClosed(bot_id.clone()));
+        }
+
+        let record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        if record.status.is_closed() {
+            return Err(KernelError::BotClosed(bot_id.clone()));
+        }
+        if record.status == BotStatus::Cancelled || guard.cancel_token().is_cancelled() {
+            return Err(KernelError::Cancelled);
+        }
+        Ok(guard)
+    }
+
+    fn cancel_external_calls(&self, bot_id: &BotId) -> bool {
+        let removed = self
+            .external_call_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bot_id);
+        if let Some(slot) = removed {
+            slot.cancel.cancel();
+            slot.active_calls > 0
+        } else {
+            false
+        }
+    }
+
     /// Cancels the active turn of `bot_id` (`AbortTurn`), leaving the Bot in `Cancelled` state.
     pub async fn stop(&self, bot_id: &BotId) -> Result<bool> {
         let record = self
@@ -935,6 +1048,8 @@ impl BotPool {
         if record.status.is_closed() {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
+
+        let cancelled_external = self.cancel_external_calls(bot_id);
 
         // Cancel `turn_abort` and drain pre-stop envelopes atomically under `active` lock so
         // work queued before `stop` never restarts the worker, while any `talk` arriving after
@@ -957,7 +1072,7 @@ impl BotPool {
                 .await;
             Ok(true)
         } else {
-            Ok(false)
+            Ok(cancelled_external)
         }
     }
 
@@ -990,6 +1105,7 @@ impl BotPool {
         if let Some(cancel) = token {
             cancel.cancel();
         }
+        self.cancel_external_calls(bot_id);
         self.release_pending_idempotency_for_bot(bot_id);
         self.media_watermarks
             .lock()
@@ -1059,6 +1175,18 @@ impl BotPool {
 
     /// Cancels and awaits all running Bot tasks during graceful shutdown.
     pub async fn drain(&self) {
+        {
+            let slots: Vec<ExternalCallSlot> = self
+                .external_call_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain()
+                .map(|(_, slot)| slot)
+                .collect();
+            for slot in slots {
+                slot.cancel.cancel();
+            }
+        }
         {
             let active = self
                 .active
