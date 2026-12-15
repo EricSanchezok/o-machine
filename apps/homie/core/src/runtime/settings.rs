@@ -30,15 +30,17 @@ impl HomieRuntime {
     }
 
     /// Returns `true` if and only if `target` exists and its canonicalized path lies strictly
-    /// within either the active attachment download directory or Homie's managed blob cache.
+    /// within the active download directory, Homie's managed blob cache, or Homie's logs directory.
     #[must_use]
     pub fn is_allowed_reveal_path(&self, target: &Path) -> bool {
         let Ok(canonical_target) = std::fs::canonicalize(target) else {
             return false;
         };
+        let layout = self.shared.store.layout();
         let allowed_roots = [
             self.resolved_download_dir(),
-            self.shared.store.layout().blob_cache_dir().to_path_buf(),
+            layout.blob_cache_dir().to_path_buf(),
+            layout.logs_dir().to_path_buf(),
         ];
         allowed_roots.iter().any(|root| {
             std::fs::canonicalize(root)
@@ -47,10 +49,11 @@ impl HomieRuntime {
     }
 
     /// Validates that `raw_path` may be revealed in the OS file manager (confining strictly to the
-    /// active download directory or Homie's managed blob cache) and returns its canonical path.
+    /// active download directory, Homie's managed blob cache, or Homie's logs directory) and
+    /// returns its canonical path.
     ///
-    /// If `raw_path` refers exactly to the active download directory and that directory has not
-    /// been created yet, it is materialized on demand before canonicalization.
+    /// If `raw_path` refers exactly to the active download directory or logs directory and that
+    /// directory has not been created yet, it is materialized on demand before canonicalization.
     pub fn validate_reveal_path(&self, raw_path: &Path) -> Result<PathBuf> {
         let raw_str = raw_path.to_str().ok_or_else(|| {
             HomieError::InvalidArgument("reveal path must be valid UTF-8".to_owned())
@@ -66,11 +69,17 @@ impl HomieRuntime {
             ));
         }
 
+        let normalized_raw = host::fs::normalize_lexical(raw_path);
         let download_dir = self.resolved_download_dir();
-        if !raw_path.exists()
-            && host::fs::normalize_lexical(raw_path) == host::fs::normalize_lexical(&download_dir)
-        {
-            std::fs::create_dir_all(&download_dir)?;
+        let logs_dir = self.shared.store.layout().logs_dir().to_path_buf();
+        if !raw_path.exists() {
+            if normalized_raw == host::fs::normalize_lexical(&download_dir) {
+                std::fs::create_dir_all(&download_dir)?;
+            } else if normalized_raw == host::fs::normalize_lexical(&logs_dir) {
+                host::fs::ensure_secure_dir(&logs_dir).map_err(|err| {
+                    HomieError::Store(format!("failed to prepare logs directory: {err}"))
+                })?;
+            }
         }
 
         let canonical = std::fs::canonicalize(raw_path).map_err(|_| {
@@ -81,8 +90,7 @@ impl HomieRuntime {
         })?;
         if !self.is_allowed_reveal_path(&canonical) {
             return Err(HomieError::InvalidArgument(
-                "path is outside Homie's allowed download and attachment cache directories"
-                    .to_owned(),
+                "path is outside Homie's allowed download, cache, and logs directories".to_owned(),
             ));
         }
         Ok(canonical)
@@ -92,6 +100,7 @@ impl HomieRuntime {
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
         let layout = self.shared.store.layout();
         let data_dir = layout.root_dir().display().to_string();
+        let logs_dir = layout.logs_dir().display().to_string();
         let guard = self.shared.read_state();
         let resolved_download_dir = resolve_effective_download_dir(
             guard.preferences.download_dir.as_deref(),
@@ -99,7 +108,7 @@ impl HomieRuntime {
         )
         .display()
         .to_string();
-        guard.settings_snapshot(data_dir, resolved_download_dir)
+        guard.settings_snapshot(data_dir, resolved_download_dir, logs_dir)
     }
 
     /// Returns the active clamped companion body size in logical CSS pixels (`72..=160`).
@@ -128,6 +137,7 @@ impl HomieRuntime {
         };
         let layout = self.shared.store.layout();
         let data_dir = layout.root_dir().display().to_string();
+        let logs_dir = layout.logs_dir().display().to_string();
         // Validate and persist to `settings.toml` BEFORE mutating in-memory state.
         let (doc, waking) = {
             let guard = self.shared.read_state();
@@ -190,7 +200,7 @@ impl HomieRuntime {
                 self.shared.record_cue(&mut guard, AvatarCueKind::Wake);
             }
             (
-                guard.settings_snapshot(data_dir, resolved_download_dir),
+                guard.settings_snapshot(data_dir, resolved_download_dir, logs_dir),
                 guard.avatar_intent(),
             )
         };

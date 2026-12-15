@@ -2,145 +2,375 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Low-power global cursor gaze sampler and edge-dock peek detector for Box 1 (`pet`).
+//! Low-power adaptive global cursor gaze sampler and edge-dock peek detector for Box 1 (`pet`).
+//!
+//! Batches all required OS window queries into a single asynchronous `run_on_main_thread` hop
+//! (never blocking Tokio worker threads), caches `pet` / monitor geometry between move/resize
+//! events, skips satellite hit-testing entirely when floating undocked, downclocks automatically
+//! from 20Hz (`50ms`) to 3.3Hz (`300ms`) when idle and 1Hz (`1000ms`) when hidden or sleeping,
+//! and polls `panel` OS chrome fallback (`sync_panel_state`) at most once per second.
 
 use std::time::{Duration, Instant};
 
-use o_machine_homie_core::contract::{AvatarGaze, PetDockSide, PetDockState, PetTrayMode};
+use o_machine_homie_core::contract::{
+    AvatarGaze, DesktopWorkArea, PetBodyRect, PetDockSide, PetDockState, PetTrayMode,
+};
 use tauri::{AppHandle, Manager as _};
 
-use crate::app::HomieAppState;
-use crate::windows::{self, WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY};
+use crate::app::{HomieAppState, WindowBounds};
+use crate::windows::{self, WINDOW_PANEL, WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Active cursor tracking cadence (`20Hz`) while pointer is moving or peeking out from an edge.
+pub const GAZE_ACTIVE_INTERVAL: Duration = Duration::from_millis(50);
+/// Idle floating/tucked cadence (`3.3Hz`) once pointer has been stationary beyond relax window.
+pub const GAZE_IDLE_INTERVAL: Duration = Duration::from_millis(300);
+/// Deep sleep cadence (`1Hz`) when `pet` is hidden or sleeping undocked in DND.
+pub const GAZE_SLEEP_INTERVAL: Duration = Duration::from_millis(1_000);
+
+const GEOMETRY_CACHE_TTL: Duration = Duration::from_secs(2);
+const PANEL_FALLBACK_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const GAZE_RADIUS_PT: f64 = 480.0;
 const NEAR_RADIUS_PT: f64 = 135.0;
 const CURSOR_IDLE_RELAX: Duration = Duration::from_secs(6);
 const PEEK_TUCK_DELAY: Duration = Duration::from_millis(1_100);
 const PEEK_TRIGGER_MIN_DEPTH_PT: f64 = 52.0;
 
-/// Spawns the background 20Hz global cursor gaze & edge-dock peek sampler.
+/// Pure cadence selector determining the next sleep duration for the adaptive gaze loop.
+#[must_use]
+pub const fn next_gaze_poll_interval(
+    pet_visible: bool,
+    dnd: bool,
+    dock: PetDockState,
+    cursor_idle: bool,
+) -> Duration {
+    if !pet_visible {
+        return GAZE_SLEEP_INTERVAL;
+    }
+    if !cursor_idle || dock.peeking {
+        return GAZE_ACTIVE_INTERVAL;
+    }
+    if dnd && matches!(dock.side, PetDockSide::None) {
+        return GAZE_SLEEP_INTERVAL;
+    }
+    GAZE_IDLE_INTERVAL
+}
+
+type SatellitePair = (WindowBounds, WindowBounds);
+
+struct BatchedTickSample {
+    pet_visible: bool,
+    cursor_phys: Option<(f64, f64)>,
+    refreshed_geometry: Option<RefreshedGeometry>,
+    satellites: Option<SatellitePair>,
+    pet_focused: bool,
+    panel_flags: Option<(bool, bool)>,
+}
+
+struct RefreshedGeometry {
+    pet_rect: PetBodyRect,
+    work_area: Option<DesktopWorkArea>,
+    primary_scale: f64,
+    satellites: Option<SatellitePair>,
+}
+
+struct GazeLoopState {
+    last_cursor: Option<(f64, f64)>,
+    last_move_at: Instant,
+    leave_peek_at: Option<Instant>,
+    last_panel_sync: Instant,
+}
+
+impl GazeLoopState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            last_cursor: None,
+            last_move_at: now,
+            leave_peek_at: None,
+            last_panel_sync: now.checked_sub(PANEL_FALLBACK_SYNC_INTERVAL).unwrap_or(now),
+        }
+    }
+}
+
+/// Spawns the adaptive low-power global cursor gaze & edge-dock peek sampler.
 ///
 /// Deliberately avoids toggling `NSWindow::setIgnoresMouseEvents(true/false)` at runtime: on
 /// macOS 26 (`WKWebView` inside a transparent `NSWindow`), toggling `setIgnoresMouseEvents(true)`
 /// and back to `false` permanently stalls subsequent `WebView` pointer delivery.
 pub(crate) fn spawn_gaze_sampler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(POLL_INTERVAL);
-        let mut last_cursor: Option<(f64, f64)> = None;
-        let mut last_move_at = Instant::now();
-        let mut leave_peek_at: Option<Instant> = None;
-
+        let mut loop_state = GazeLoopState::new();
+        let mut next_delay = GAZE_ACTIVE_INTERVAL;
         loop {
-            interval.tick().await;
-
-            // Keep `panelOpen` synced automatically even when OS chrome (e.g. macOS yellow
-            // minimize, Dock restore, Cmd+H) transitions `panel` without invoking our IPC.
-            windows::sync_panel_state(&app);
-
-            let Some(pet) = app.get_webview_window(WINDOW_PET) else {
-                continue;
-            };
-            if !pet.is_visible().unwrap_or(false) {
-                continue;
-            }
-
-            let Ok(cursor_phys) = app.cursor_position() else {
-                continue;
-            };
-            let Ok(pet_pos_phys) = pet.outer_position() else {
-                continue;
-            };
-            let Ok(pet_size_phys) = pet.outer_size() else {
-                continue;
-            };
-            let pet_scale = pet.scale_factor().unwrap_or(1.0).max(0.5);
-            // `tao`'s macOS `cursor_position()` converts logical desktop coordinates using the
-            // primary monitor's backing scale factor rather than the target window's scale factor.
-            let primary_scale = app
-                .primary_monitor()
-                .ok()
-                .flatten()
-                .map_or(pet_scale, |m| m.scale_factor().max(0.5));
-
-            let cx = cursor_phys.x / primary_scale;
-            let cy = cursor_phys.y / primary_scale;
-            let pet_x = f64::from(pet_pos_phys.x) / pet_scale;
-            let pet_y = f64::from(pet_pos_phys.y) / pet_scale;
-            let pet_w = f64::from(pet_size_phys.width) / pet_scale;
-            let pet_h = f64::from(pet_size_phys.height) / pet_scale;
-
-            let now = Instant::now();
-            if last_cursor.is_none_or(|(lx, ly)| (lx - cx).hypot(ly - cy) > 1.5) {
-                last_cursor = Some((cx, cy));
-                last_move_at = now;
-            }
-
-            let app_state = app.state::<HomieAppState>();
-            let runtime = app_state.runtime().clone();
-            let avatar_size = runtime.avatar_size();
-            let tray_open = app_state.pet_overlay_snapshot().tray != PetTrayMode::Closed;
-            let pet_focused = pet.is_focused().unwrap_or(false);
-            let over_satellite = cursor_in_visible_window(&app, WINDOW_PET_TRAY, cx, cy, 12.0)
-                || cursor_in_visible_window(&app, WINDOW_PET_BUBBLE, cx, cy, 12.0);
-            let snapshot = runtime.avatar_snapshot();
-
-            // Local cursor coordinates relative to the immutable tight `pet` window top-left corner.
-            let local_x = cx - pet_x;
-            let local_y = cy - pet_y;
-
-            // Compute next edge-dock peek state when docked to Left or Right edge.
-            let next_dock = evaluate_dock_peek(
-                snapshot.dock,
-                local_x,
-                local_y,
-                pet_w,
-                pet_h,
-                avatar_size,
-                pet_focused || tray_open || over_satellite,
-                now,
-                &mut leave_peek_at,
-            );
-
-            // Compute smooth normalized global gaze vector (freezes neutral in DND or after idle).
-            let gaze = if snapshot.dnd || now.duration_since(last_move_at) > CURSOR_IDLE_RELAX {
-                AvatarGaze::default()
-            } else {
-                let center_x = pet_x + pet_w * 0.5;
-                let center_y = pet_y + pet_h * 0.5;
-                let offset_x = cx - center_x;
-                let offset_y = cy - center_y;
-                let dist = offset_x.hypot(offset_y);
-                #[allow(clippy::cast_possible_truncation)]
-                AvatarGaze {
-                    dx: (offset_x / GAZE_RADIUS_PT).clamp(-1.0, 1.0) as f32,
-                    dy: (offset_y / GAZE_RADIUS_PT).clamp(-1.0, 1.0) as f32,
-                    is_near: dist <= NEAR_RADIUS_PT,
-                }
-            };
-
-            let dock_update = (next_dock != snapshot.dock).then_some(next_dock);
-            let _ = runtime.update_gaze_and_dock(gaze, dock_update);
+            tokio::time::sleep(next_delay).await;
+            next_delay = step_gaze_tick(&app, &mut loop_state).await;
         }
     });
 }
 
-fn cursor_in_visible_window(app: &AppHandle, label: &str, cx: f64, cy: f64, pad: f64) -> bool {
+async fn step_gaze_tick(app: &AppHandle, state: &mut GazeLoopState) -> Duration {
+    let now = Instant::now();
+    let app_state = app.state::<HomieAppState>();
+    let (dnd, dock, avatar_size) = app_state.runtime().gaze_context();
+    let is_peeking = dock.peeking;
+    let need_panel_sync =
+        now.saturating_duration_since(state.last_panel_sync) >= PANEL_FALLBACK_SYNC_INTERVAL;
+    let (cached_rect, cached_scale, cache_fresh) = app_state.with_geometry(|geo| {
+        (
+            geo.pet_rect,
+            geo.primary_scale,
+            geo.is_fresh(now, GEOMETRY_CACHE_TTL),
+        )
+    });
+
+    let Some(sample) = sample_desktop_tick(
+        app,
+        !cache_fresh,
+        is_peeking,
+        need_panel_sync,
+        cached_scale.unwrap_or(1.0),
+    )
+    .await
+    else {
+        return GAZE_SLEEP_INTERVAL;
+    };
+
+    if let Some((visible_unminimized, focused)) = sample.panel_flags {
+        state.last_panel_sync = now;
+        windows::apply_panel_os_flags(app, visible_unminimized, focused, now);
+    }
+
+    if !sample.pet_visible {
+        app_state.with_geometry(|geo| {
+            geo.pet_visible = false;
+        });
+        return next_gaze_poll_interval(false, dnd, dock, true);
+    }
+
+    let Some((pet_rect, primary_scale, satellites)) =
+        reconcile_tick_geometry(&app_state, &sample, cached_rect, cached_scale, now)
+    else {
+        return GAZE_IDLE_INTERVAL;
+    };
+
+    let Some((cursor_phys_x, cursor_phys_y)) = sample.cursor_phys else {
+        return GAZE_IDLE_INTERVAL;
+    };
+
+    let cx = cursor_phys_x / primary_scale;
+    let cy = cursor_phys_y / primary_scale;
+    if state
+        .last_cursor
+        .is_none_or(|(lx, ly)| (lx - cx).hypot(ly - cy) > 1.5)
+    {
+        state.last_cursor = Some((cx, cy));
+        state.last_move_at = now;
+    }
+    let cursor_idle = now.saturating_duration_since(state.last_move_at) > CURSOR_IDLE_RELAX;
+
+    let over_satellite = is_peeking
+        && satellites.is_some_and(|(tray, bubble)| {
+            tray.contains_point(cx, cy, 12.0) || bubble.contains_point(cx, cy, 12.0)
+        });
+    let next_dock = if dock.side == PetDockSide::None {
+        state.leave_peek_at = None;
+        dock
+    } else {
+        let tray_open = app_state.pet_overlay_snapshot().tray != PetTrayMode::Closed;
+        evaluate_dock_peek(
+            dock,
+            cx - pet_rect.x,
+            cy - pet_rect.y,
+            pet_rect.width,
+            pet_rect.height,
+            avatar_size,
+            sample.pet_focused || tray_open || over_satellite,
+            now,
+            &mut state.leave_peek_at,
+        )
+    };
+
+    let gaze = compute_avatar_gaze(pet_rect, cx, cy, dnd || cursor_idle);
+    let dock_update = (next_dock != dock).then_some(next_dock);
+    let _ = app_state.runtime().update_gaze_and_dock(gaze, dock_update);
+    next_gaze_poll_interval(true, dnd, next_dock, cursor_idle)
+}
+
+fn reconcile_tick_geometry(
+    app_state: &HomieAppState,
+    sample: &BatchedTickSample,
+    cached_rect: Option<PetBodyRect>,
+    cached_scale: Option<f64>,
+    now: Instant,
+) -> Option<(PetBodyRect, f64, Option<SatellitePair>)> {
+    if let Some(fresh) = sample.refreshed_geometry.as_ref() {
+        app_state.with_geometry(|geo| {
+            geo.record_pet_snapshot(
+                true,
+                Some(fresh.pet_rect),
+                fresh.work_area,
+                Some(fresh.primary_scale),
+                now,
+            );
+            if let Some((tray, bubble)) = fresh.satellites {
+                geo.tray = tray;
+                geo.bubble = bubble;
+            }
+        });
+        Some((fresh.pet_rect, fresh.primary_scale, fresh.satellites))
+    } else {
+        let rect = cached_rect?;
+        Some((rect, cached_scale.unwrap_or(1.0), sample.satellites))
+    }
+}
+
+fn compute_avatar_gaze(pet_rect: PetBodyRect, cx: f64, cy: f64, relax: bool) -> AvatarGaze {
+    if relax {
+        return AvatarGaze::default();
+    }
+    let center_x = pet_rect.x + pet_rect.width * 0.5;
+    let center_y = pet_rect.y + pet_rect.height * 0.5;
+    let offset_x = cx - center_x;
+    let offset_y = cy - center_y;
+    let dist = offset_x.hypot(offset_y);
+    #[allow(clippy::cast_possible_truncation)]
+    AvatarGaze {
+        dx: (offset_x / GAZE_RADIUS_PT).clamp(-1.0, 1.0) as f32,
+        dy: (offset_y / GAZE_RADIUS_PT).clamp(-1.0, 1.0) as f32,
+        is_near: dist <= NEAR_RADIUS_PT,
+    }
+}
+
+/// Executes all OS window/cursor getters required for one sampler tick inside a single
+/// `run_on_main_thread` closure so Tokio workers never block and `AppKit` hops collapse from
+/// `10..16` down to `1`.
+async fn sample_desktop_tick(
+    app: &AppHandle,
+    refresh_geometry: bool,
+    check_peeking_keepalive: bool,
+    read_panel_flags: bool,
+    fallback_scale: f64,
+) -> Option<BatchedTickSample> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let panel_flags = if read_panel_flags {
+                handle.get_webview_window(WINDOW_PANEL).map(|panel| {
+                    let visible_unminimized = panel.is_visible().unwrap_or(false)
+                        && !panel.is_minimized().unwrap_or(false);
+                    let focused = visible_unminimized && panel.is_focused().unwrap_or(false);
+                    (visible_unminimized, focused)
+                })
+            } else {
+                None
+            };
+
+            let Some(pet) = handle.get_webview_window(WINDOW_PET) else {
+                let _ = tx.send(BatchedTickSample {
+                    pet_visible: false,
+                    cursor_phys: None,
+                    refreshed_geometry: None,
+                    satellites: None,
+                    pet_focused: false,
+                    panel_flags,
+                });
+                return;
+            };
+            let pet_visible = pet.is_visible().unwrap_or(false);
+            if !pet_visible {
+                let _ = tx.send(BatchedTickSample {
+                    pet_visible: false,
+                    cursor_phys: None,
+                    refreshed_geometry: None,
+                    satellites: None,
+                    pet_focused: false,
+                    panel_flags,
+                });
+                return;
+            }
+
+            let cursor_phys = handle.cursor_position().ok().map(|p| (p.x, p.y));
+            let pet_focused = check_peeking_keepalive && pet.is_focused().unwrap_or(false);
+            let satellites = check_peeking_keepalive.then(|| {
+                (
+                    read_window_bounds(&handle, WINDOW_PET_TRAY),
+                    read_window_bounds(&handle, WINDOW_PET_BUBBLE),
+                )
+            });
+
+            let refreshed_geometry = if refresh_geometry {
+                read_pet_geometry(&handle, &pet, satellites, fallback_scale)
+            } else {
+                None
+            };
+
+            let _ = tx.send(BatchedTickSample {
+                pet_visible: true,
+                cursor_phys,
+                refreshed_geometry,
+                satellites,
+                pet_focused,
+                panel_flags,
+            });
+        })
+        .is_err()
+    {
+        return None;
+    }
+
+    rx.await.ok()
+}
+
+fn read_pet_geometry(
+    app: &AppHandle,
+    pet: &tauri::WebviewWindow,
+    satellites: Option<(WindowBounds, WindowBounds)>,
+    fallback_scale: f64,
+) -> Option<RefreshedGeometry> {
+    let pet_pos = pet.outer_position().ok()?;
+    let pet_size = pet.outer_size().ok()?;
+    let pet_scale = pet.scale_factor().unwrap_or(fallback_scale).max(0.5);
+    let primary_scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map_or(pet_scale, |m| m.scale_factor().max(0.5));
+    let work_area = windows::monitor_work_area_logical(pet, pet_scale);
+    let pet_rect = PetBodyRect {
+        x: f64::from(pet_pos.x) / pet_scale,
+        y: f64::from(pet_pos.y) / pet_scale,
+        width: f64::from(pet_size.width) / pet_scale,
+        height: f64::from(pet_size.height) / pet_scale,
+    };
+    Some(RefreshedGeometry {
+        pet_rect,
+        work_area,
+        primary_scale,
+        satellites,
+    })
+}
+
+fn read_window_bounds(app: &AppHandle, label: &str) -> WindowBounds {
     let Some(win) = app.get_webview_window(label) else {
-        return false;
+        return WindowBounds::default();
     };
     if !win.is_visible().unwrap_or(false) {
-        return false;
+        return WindowBounds::default();
     }
     let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
-        return false;
+        return WindowBounds::default();
     };
     let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
-    let x = f64::from(pos.x) / scale;
-    let y = f64::from(pos.y) / scale;
-    let w = f64::from(size.width) / scale;
-    let h = f64::from(size.height) / scale;
-    cx >= x - pad && cx <= x + w + pad && cy >= y - pad && cy <= y + h + pad
+    WindowBounds {
+        visible: true,
+        rect: PetBodyRect {
+            x: f64::from(pos.x) / scale,
+            y: f64::from(pos.y) / scale,
+            width: f64::from(size.width) / scale,
+            height: f64::from(size.height) / scale,
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

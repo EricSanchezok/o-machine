@@ -912,26 +912,6 @@ op: string,
  */
 payloadJson: string, };
 
-export type ExtensionPresignBlobInput = {
-/**
- * Content-addressed `BlobId` returned by an extension Control RPC (e.g. `embodied.body.sense`).
- */
-blobId: string, };
-
-export type ExtensionPresignBlobOutput = {
-/**
- * Canonical `BlobId`.
- */
-blobId: string,
-/**
- * Full server URL carrying a short-lived `?ticket=` query token.
- */
-presignedUrl: string,
-/**
- * Server-reported expiration timestamp (Unix ms).
- */
-expiresAtMs: number, };
-
 export type ExtensionConfigPatchInput = {
 /**
  * Target mounted `ExtensionId`.
@@ -1130,7 +1110,11 @@ dnd: boolean,
 /**
  * Newest-first stack of unread speech cards above Homie (capped at [`MAX_PET_BUBBLES`]).
  */
-bubbles: Array<PetBubble>, };
+bubbles: Array<PetBubble>,
+/**
+ * Lightweight active Foreground turn presence (`active_count`, `kind`) for Pet satellites.
+ */
+chatActivity: ChatActivity, };
 
 export type AvatarInteraction = { "kind": "poke" } | { "kind": "typing",
 /**
@@ -1194,7 +1178,11 @@ dataDir: string,
 /**
  * Effective active attachment download directory (custom override or OS `~/Downloads`).
  */
-resolvedDownloadDir: string, };
+resolvedDownloadDir: string,
+/**
+ * Local directory storing daily rolling redacted desktop logs (`~/.o-machine-homie/logs`).
+ */
+logsDir: string, };
 
 export type SettingsPatchInput = {
 /**
@@ -1497,6 +1485,24 @@ recentUsage: Array<TelemetryUsageItem>,
  * Sampled time-series metrics points for `window`.
  */
 series: Array<TelemetrySeriesPoint>, };
+
+export type ClientErrorReportInput = {
+/**
+ * Originating `WebView` window label (`panel` | `pet` | `pet-tray` | `pet-bubble`).
+ */
+surface: string,
+/**
+ * Error category (`error_boundary` | `window_error` | `unhandled_rejection`).
+ */
+kind: string,
+/**
+ * Concise error message (truncated safely by the desktop host).
+ */
+message: string,
+/**
+ * Optional top stack frame or component context (truncated safely by the desktop host).
+ */
+detail: string | null, };
 
 export type OracleWireProtocol = "open_ai_chat" | "open_ai_responses" | "anthropic" | "gemini";
 
@@ -1975,4 +1981,28 @@ export type BlobOpenNativeOutput = {
  * Local content-addressed cache path opened by the OS default application.
  */
 openedPath: string, };
+
+export type BlobPresignInput = {
+/**
+ * Content-addressed `BlobId` (`sha256:...`).
+ */
+blobId: string,
+/**
+ * When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
+ */
+forceRefresh: boolean, };
+
+export type BlobPresignOutput = {
+/**
+ * Canonical `BlobId`.
+ */
+blobId: string,
+/**
+ * Full server URL carrying a short-lived `?ticket=` query token.
+ */
+presignedUrl: string,
+/**
+ * Server-reported expiration timestamp (Unix ms).
+ */
+expiresAtMs: number, };
 

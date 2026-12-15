@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::contract::chat::ChatActivity;
 use crate::contract::machine::ConnectionState;
 
 /// Primary behavioral phase driving Homie's avatar animation state machine.
@@ -186,6 +187,9 @@ pub struct AvatarIntent {
     pub dnd: bool,
     /// Newest-first stack of unread speech cards above Homie (capped at [`MAX_PET_BUBBLES`]).
     pub bubbles: Vec<PetBubble>,
+    /// Lightweight active Foreground turn presence (`active_count`, `kind`) for Pet satellites.
+    #[serde(default)]
+    pub chat_activity: ChatActivity,
 }
 
 /// Local physical interactions emitted from `PetSurface` or `ChatComposer` back to `core`.

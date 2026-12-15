@@ -7,11 +7,12 @@
 //! zero-cost teardown whenever no Bot thread is open.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use proto::actor::Actor;
 use proto::cancel::CancelToken;
 use proto::control::BlobDisposition;
-use proto::event::EventStream;
+use proto::event::{EventStream, StreamFrame};
 use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::wire::SignalServerFrame;
 use proto::{BlobId, BotId};
@@ -22,6 +23,7 @@ use crate::runtime::SharedRuntime;
 use crate::runtime::chat::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
 
 const RECONNECT_REHYDRATE_LIMIT: usize = 60;
+const BOT_STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Managed handle to the single active per-Bot Signal Bus subscription task.
 #[derive(Debug)]
@@ -49,6 +51,9 @@ pub(crate) fn spawn_bot_stream(
         let filter = SignalFilter::topics([SignalTopic::Events, SignalTopic::Stream])
             .with_bot_ids([bot_id.clone()]);
         let mut conn = client.connect_signals_resilient(filter);
+        let mut pending_flush = false;
+        let flush_timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(flush_timer);
 
         loop {
             tokio::select! {
@@ -56,6 +61,19 @@ pub(crate) fn spawn_bot_stream(
                 () = task_cancel.cancelled() => {
                     conn.close();
                     break;
+                }
+                () = &mut flush_timer, if pending_flush => {
+                    pending_flush = false;
+                    if shared.is_current_session(session_gen) {
+                        let maybe_snap = shared
+                            .read_state()
+                            .bots
+                            .open_thread(bot_id.as_str())
+                            .map(super::thread::BotThreadState::snapshot);
+                        if let Some(snap) = maybe_snap {
+                            shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
+                        }
+                    }
                 }
                 maybe_event = conn.recv() => {
                     let Some(event) = maybe_event else {
@@ -65,7 +83,7 @@ pub(crate) fn spawn_bot_stream(
                         conn.close();
                         break;
                     }
-                    handle_bot_signal_event(
+                    let outcome = handle_bot_signal_event(
                         &shared,
                         &client,
                         session_gen,
@@ -73,12 +91,32 @@ pub(crate) fn spawn_bot_stream(
                         &task_cancel,
                         event,
                     );
+                    match outcome {
+                        BotSignalOutcome::Idle => {}
+                        BotSignalOutcome::FlushedImmediately => {
+                            pending_flush = false;
+                        }
+                        BotSignalOutcome::DeferFlush => {
+                            if !pending_flush {
+                                pending_flush = true;
+                                flush_timer
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + BOT_STREAM_COALESCE_INTERVAL);
+                            }
+                        }
+                    }
                 }
             }
         }
     });
 
     ActiveBotStream { cancel }
+}
+
+enum BotSignalOutcome {
+    Idle,
+    DeferFlush,
+    FlushedImmediately,
 }
 
 fn handle_bot_signal_event(
@@ -88,7 +126,7 @@ fn handle_bot_signal_event(
     bot_id: &BotId,
     cancel: &CancelToken,
     event: SignalStreamEvent,
-) {
+) -> BotSignalOutcome {
     match event {
         SignalStreamEvent::Subscribed {
             reconnected: true, ..
@@ -101,6 +139,7 @@ fn handle_bot_signal_event(
                 bot_id.clone(),
                 cancel.clone(),
             );
+            BotSignalOutcome::FlushedImmediately
         }
         SignalStreamEvent::Frame(SignalServerFrame::Signal { signal }) => match signal {
             Signal::Stream {
@@ -108,18 +147,28 @@ fn handle_bot_signal_event(
                 turn_id,
                 frame,
             } if id == bot_id => {
-                let maybe_snap = {
+                let coalescable = matches!(
+                    frame,
+                    StreamFrame::Reasoning { .. } | StreamFrame::Text { .. }
+                );
+                let (changed, immediate_snap) = {
                     let mut guard = shared.write_state();
                     if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str())
                         && thread.apply_stream_frame(turn_id, &frame)
                     {
-                        Some(thread.snapshot())
+                        let snap = (!coalescable).then(|| thread.snapshot());
+                        (true, snap)
                     } else {
-                        None
+                        (false, None)
                     }
                 };
-                if let Some(snap) = maybe_snap {
+                if let Some(snap) = immediate_snap {
                     shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
+                    BotSignalOutcome::FlushedImmediately
+                } else if changed {
+                    BotSignalOutcome::DeferFlush
+                } else {
+                    BotSignalOutcome::Idle
                 }
             }
             Signal::EventAppended { event, .. } if matches!(event.stream, EventStream::Bot(ref id) if id == bot_id) =>
@@ -144,18 +193,20 @@ fn handle_bot_signal_event(
                     uncached,
                     cancel.clone(),
                 );
+                BotSignalOutcome::FlushedImmediately
             }
-            _ => {}
+            _ => BotSignalOutcome::Idle,
         },
         SignalStreamEvent::Frame(SignalServerFrame::Error { code, message }) => {
             tracing::warn!(%code, %message, bot_id = %bot_id, "per-bot signal stream error");
+            BotSignalOutcome::Idle
         }
         SignalStreamEvent::Subscribed {
             reconnected: false, ..
         }
         | SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. })
         | SignalStreamEvent::Disconnected { .. }
-        | SignalStreamEvent::Closed => {}
+        | SignalStreamEvent::Closed => BotSignalOutcome::Idle,
     }
 }
 

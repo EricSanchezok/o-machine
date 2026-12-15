@@ -23,7 +23,7 @@ const AVATAR_HEIGHT_PAD_PT = 28;
  * `pet-bubble`), guaranteeing physically 0px displacement and 0-frame flicker on macOS.
  */
 export function PetSurface() {
-  useHomieSurfaceSync();
+  useHomieSurfaceSync('pet');
 
   const hydrated = useHomieStore((s) => s.hydrated);
   // Fine-grained non-gaze selector: 20Hz `avatar.gaze` changes are consumed imperatively inside
@@ -42,10 +42,11 @@ export function PetSurface() {
         unreadCount: s.avatar.unreadCount,
         dnd: s.avatar.dnd,
         bubbles: s.avatar.bubbles,
+        chatActivity: s.avatar.chatActivity,
       }),
     ),
   );
-  const streaming = useHomieStore((s) => s.chat.activity.activeCount > 0);
+  const streaming = storeAvatar.chatActivity.activeCount > 0;
   const bubbleFolded = useHomieStore((s) => s.petOverlay.bubbleFolded);
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const avatarSkin = useHomieStore((s) => s.settings.preferences.avatarSkin);

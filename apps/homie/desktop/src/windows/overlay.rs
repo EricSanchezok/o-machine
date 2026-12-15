@@ -57,27 +57,47 @@ fn apply_bubble_placement(
 
 fn compute_satellite_placements(
     app: &AppHandle,
+    allow_cached: bool,
 ) -> Option<(
     PetSatellitePlacement<PetTrayPlacement>,
     PetSatellitePlacement<PetBubblePlacement>,
 )> {
-    let pet = app.get_webview_window(WINDOW_PET)?;
-    let (rect, area) = pet_body_and_area(&pet)?;
-    let dock_side = app
-        .state::<HomieAppState>()
-        .runtime()
-        .avatar_snapshot()
-        .dock
-        .side;
+    let app_state = app.state::<HomieAppState>();
+    let cached = allow_cached.then(|| {
+        app_state.with_geometry(|geo| match (geo.pet_rect, geo.pet_work_area) {
+            (Some(rect), Some(area)) if geo.refreshed_at.is_some() => Some((rect, area)),
+            _ => None,
+        })
+    });
+    let (rect, area) = if let Some(pair) = cached.flatten() {
+        pair
+    } else {
+        let pet = app.get_webview_window(WINDOW_PET)?;
+        let pair = pet_body_and_area(&pet)?;
+        let pet_visible = pet.is_visible().unwrap_or(false);
+        app_state.with_geometry(|geo| {
+            geo.record_pet_snapshot(
+                pet_visible,
+                Some(pair.0),
+                Some(pair.1),
+                None,
+                std::time::Instant::now(),
+            );
+        });
+        pair
+    };
+    let (_, dock, _) = app_state.runtime().gaze_context();
     Some((
-        PetSatellitePlacement::compute_tray(rect, area, dock_side),
-        PetSatellitePlacement::compute_bubble(rect, area, dock_side),
+        PetSatellitePlacement::compute_tray(rect, area, dock.side),
+        PetSatellitePlacement::compute_bubble(rect, area, dock.side),
     ))
 }
 
 fn emit_pet_overlay(app: &AppHandle, state: &PetOverlayState) {
-    if let Err(err) = app.emit(EVENT_WINDOW_PET_OVERLAY, state) {
-        tracing::warn!(error = %err, "failed to emit pet overlay state");
+    for label in [WINDOW_PET, WINDOW_PET_TRAY, WINDOW_PET_BUBBLE] {
+        if let Err(err) = app.emit_to(label, EVENT_WINDOW_PET_OVERLAY, state.clone()) {
+            tracing::warn!(error = %err, label, "failed to emit pet overlay state");
+        }
     }
 }
 
@@ -140,7 +160,7 @@ pub(crate) fn schedule_tray_blur_check(app: &AppHandle) {
 }
 
 pub(crate) fn refresh_overlay_anchors(app: &AppHandle) {
-    let Some((tray_place, bubble_place)) = compute_satellite_placements(app) else {
+    let Some((tray_place, bubble_place)) = compute_satellite_placements(app, false) else {
         return;
     };
     app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
@@ -174,12 +194,12 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     }
 
     let runtime = app_state.runtime();
-    let dock = runtime.avatar_snapshot().dock;
+    let (_, dock, _) = runtime.gaze_context();
     if dock.side != PetDockSide::None && !dock.peeking {
         let _ = runtime.set_pet_dock(dock.side, true);
     }
 
-    let tray_place = compute_satellite_placements(app).map(|(tray, _)| tray);
+    let tray_place = compute_satellite_placements(app, false).map(|(tray, _)| tray);
     let state = app_state.with_pet_overlay(|ctrl| {
         ctrl.state.tray = mode;
         if let Some(place) = tray_place {
@@ -393,19 +413,25 @@ pub(crate) fn hide_pet_satellite(app: &AppHandle, kind: PetSatelliteKind) {
     }
 }
 
-/// Synchronizes `pet-bubble` visibility, auto-unfold, and desktop anchor from live runtime state.
+/// Synchronizes `pet-bubble` visibility, auto-unfold, and desktop anchor from live runtime state
+/// without cloning chat history or forcing redundant OS geometry queries when idle.
 pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     let app_state = app.state::<HomieAppState>();
-    let runtime = app_state.runtime();
-    let avatar = runtime.avatar_snapshot();
-    let chat = runtime.chat_snapshot();
-    let streaming = chat.activity.active_count > 0;
-    let top_bubble_id = avatar.bubbles.first().map(|b| b.id.clone());
-    let pet_visible = app
-        .get_webview_window(WINDOW_PET)
-        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let (dnd, top_bubble_id, has_bubbles, streaming) = app_state.runtime().bubble_sync_state();
     let panel_viewing_chat = is_panel_viewing_chat(app);
-    let bubble_place = compute_satellite_placements(app).map(|(_, bubble)| bubble);
+    let pet_visible = app_state
+        .with_geometry(|geo| geo.refreshed_at.map(|_| geo.pet_visible))
+        .unwrap_or_else(|| {
+            app.get_webview_window(WINDOW_PET)
+                .is_some_and(|w| w.is_visible().unwrap_or(false))
+        });
+
+    let wants_visible = !dnd && !panel_viewing_chat && pet_visible && (streaming || has_bubbles);
+    let bubble_place = if wants_visible {
+        compute_satellite_placements(app, true).map(|(_, bubble)| bubble)
+    } else {
+        None
+    };
 
     let action = app_state.with_pet_overlay(|ctrl| {
         let prev_state = ctrl.state.clone();
@@ -428,9 +454,9 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
 
         let should_show = !ctrl.dragging_hidden
             && pet_visible
-            && !avatar.dnd
+            && !dnd
             && !panel_viewing_chat
-            && (streaming || (!avatar.bubbles.is_empty() && !ctrl.state.bubble_folded));
+            && (streaming || (has_bubbles && !ctrl.state.bubble_folded));
 
         if let Some(place) = bubble_place {
             apply_bubble_placement(&mut ctrl.state, place);
@@ -553,8 +579,9 @@ pub(crate) fn sync_pet_size(app: &AppHandle) {
         let _ = pet.set_position(LogicalPosition::new(target_x.round(), target_y.round()));
     }
     let _ = pet.set_size(LogicalSize::new(next_w, next_h));
+    app_state.invalidate_geometry();
 
-    let Some((tray_place, bubble_place)) = compute_satellite_placements(app) else {
+    let Some((tray_place, bubble_place)) = compute_satellite_placements(app, false) else {
         return;
     };
     let (state, tray_open, bubble_open) = app_state.with_pet_overlay(|ctrl| {

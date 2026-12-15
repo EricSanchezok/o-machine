@@ -4,7 +4,9 @@
 
 //! IPC commands for Domain 9 (`telemetry`): live OMS status gauges, usage curves & call ledger.
 
-use o_machine_homie_core::contract::{TelemetryOverview, TelemetryOverviewInput};
+use o_machine_homie_core::contract::{
+    ClientErrorReportInput, TelemetryOverview, TelemetryOverviewInput,
+};
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
 
@@ -22,4 +24,14 @@ pub(crate) async fn homie_telemetry_overview(
         .telemetry_overview(input)
         .await
         .map_err(|err| map_err(&err))
+}
+
+/// Records a bounded, rate-limited `WebView` error report into Homie's rolling diagnostic log.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_telemetry_report_client_error(
+    state: State<'_, HomieAppState>,
+    input: ClientErrorReportInput,
+) {
+    state.record_client_error(&input);
 }

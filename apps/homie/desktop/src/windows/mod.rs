@@ -233,6 +233,11 @@ fn configure_pet_window(app: &AppHandle, is_unpaired: bool) {
             overlay::schedule_tray_blur_check(&pet_app);
             schedule_panel_blur_check(&pet_app);
         }
+        WindowEvent::Moved(_)
+        | WindowEvent::Resized(_)
+        | WindowEvent::ScaleFactorChanged { .. } => {
+            pet_app.state::<HomieAppState>().invalidate_geometry();
+        }
         WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
             pet_app
                 .state::<HomieAppState>()
@@ -406,7 +411,10 @@ fn any_homie_window_focused(app: &AppHandle) -> bool {
 }
 
 fn emit_panel_open(app: &AppHandle, open: bool) {
-    let _ = app.emit(EVENT_WINDOW_PANEL_STATE, PanelWindowState { open });
+    let payload = PanelWindowState { open };
+    for label in [WINDOW_PANEL, WINDOW_PET_TRAY] {
+        let _ = app.emit_to(label, EVENT_WINDOW_PANEL_STATE, payload);
+    }
     sync_panel_chat_suppression(app);
 }
 
@@ -493,12 +501,17 @@ pub(crate) fn panel_window_state(app: &AppHandle) -> PanelWindowState {
     PanelWindowState { open }
 }
 
-/// Synchronizes Box 2 (`panel`)'s effective OS visibility across all windows.
-pub(crate) fn sync_panel_state(app: &AppHandle) {
-    let (visible_unminimized, focused) = read_panel_os_flags(app);
-    let transitioned = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
-        ctrl.sync_os_visibility(visible_unminimized, focused, Instant::now())
-    });
+/// Applies freshly sampled OS visibility flags for Box 2 (`panel`), broadcasting
+/// [`EVENT_WINDOW_PANEL_STATE`] strictly when effective visibility transitioned.
+pub(crate) fn apply_panel_os_flags(
+    app: &AppHandle,
+    visible_unminimized: bool,
+    focused: bool,
+    now: Instant,
+) {
+    let transitioned = app
+        .state::<HomieAppState>()
+        .with_panel_ctrl(|ctrl| ctrl.sync_os_visibility(visible_unminimized, focused, now));
     if let Some(open) = transitioned {
         emit_panel_open(app, open);
     }
@@ -666,7 +679,8 @@ pub(crate) fn toggle_pet_dock(app: &AppHandle) {
 
     let app_state = app.state::<HomieAppState>();
     let runtime = app_state.runtime();
-    let current = runtime.avatar_snapshot().dock.side;
+    let (_, dock, _) = runtime.gaze_context();
+    let current = dock.side;
 
     let next_side = match current {
         PetDockSide::Left => {
@@ -700,6 +714,7 @@ pub(crate) fn toggle_pet_dock(app: &AppHandle) {
     };
 
     let _ = runtime.set_pet_dock(next_side, false);
+    app_state.invalidate_geometry();
     restore_pet_bubble_after_move(app);
 }
 
@@ -713,6 +728,7 @@ pub(crate) fn toggle_pet(app: &AppHandle) {
             let _ = pet.show();
             restore_pet_bubble_after_move(app);
         }
+        app.state::<HomieAppState>().invalidate_geometry();
     }
 }
 

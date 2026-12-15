@@ -1,7 +1,7 @@
 import '@/design/tokens.css';
 import { StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { isTauriRuntime } from '@/bridge/client';
+import { homieBridge, isTauriRuntime } from '@/bridge/client';
 
 type HomieWindowKind = 'pet' | 'pet-tray' | 'pet-bubble' | 'panel';
 
@@ -101,6 +101,50 @@ window.addEventListener('vite:preloadError', (ev) => {
   window.location.reload();
 });
 
+let activeWindowKind: HomieWindowKind = 'panel';
+
+window.addEventListener('error', (ev) => {
+  const err = ev.error;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof ev.message === 'string' && ev.message.length > 0
+        ? ev.message
+        : 'Uncaught window error';
+  const detail =
+    err instanceof Error && err.stack
+      ? err.stack.split('\n').slice(0, 3).join(' | ')
+      : ev.filename
+        ? `${ev.filename}:${ev.lineno}:${ev.colno}`
+        : null;
+  void homieBridge.reportClientError({
+    surface: activeWindowKind,
+    kind: 'window_error',
+    message,
+    detail,
+  });
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev.reason;
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === 'string'
+        ? reason
+        : 'Unhandled promise rejection';
+  const detail =
+    reason instanceof Error && reason.stack
+      ? reason.stack.split('\n').slice(0, 3).join(' | ')
+      : null;
+  void homieBridge.reportClientError({
+    surface: activeWindowKind,
+    kind: 'unhandled_rejection',
+    message,
+    detail,
+  });
+});
+
 async function bootstrap() {
   window.__HOMIE_BOOT_STATE__ = 'loading';
   const rootEl = document.getElementById('root');
@@ -114,6 +158,7 @@ async function bootstrap() {
   for (let attempt = 0; attempt <= BOOTSTRAP_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
       const kind = await resolveWindowKind();
+      activeWindowKind = kind;
       await mountSurface(root, kind);
       window.__HOMIE_BOOT_STATE__ = 'mounted';
       try {

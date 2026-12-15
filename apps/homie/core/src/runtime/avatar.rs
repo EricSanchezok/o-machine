@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::contract::{
-    AvatarGaze, AvatarIntent, AvatarInteraction, HomieEvent, PetDockSide, PetDockState,
+    AvatarGaze, AvatarIntent, AvatarInteraction, HomieEvent, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE,
+    PetDockSide, PetDockState,
 };
 use crate::runtime::HomieRuntime;
 
@@ -20,6 +21,32 @@ impl HomieRuntime {
     /// Returns the deterministic [`AvatarIntent`] derived from current runtime signals.
     pub fn avatar_snapshot(&self) -> AvatarIntent {
         self.shared.read_state().avatar_intent()
+    }
+
+    /// Zero-allocation read of the minimal fields needed by the desktop cursor gaze sampler:
+    /// `(dnd, dock, clamped_avatar_size)`.
+    #[must_use]
+    pub fn gaze_context(&self) -> (bool, PetDockState, u16) {
+        let guard = self.shared.read_state();
+        (
+            guard.preferences.dnd,
+            guard.dock,
+            guard
+                .preferences
+                .avatar_size
+                .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE),
+        )
+    }
+
+    /// Zero-chat-clone read of the minimal state needed to synchronize the `pet-bubble` window:
+    /// `(dnd, top_bubble_id, has_bubbles, streaming)`.
+    #[must_use]
+    pub fn bubble_sync_state(&self) -> (bool, Option<String>, bool, bool) {
+        let guard = self.shared.read_state();
+        let top_bubble_id = guard.bubbles.first().map(|b| b.id.clone());
+        let has_bubbles = !guard.bubbles.is_empty();
+        let streaming = guard.chat.chat_activity().active_count > 0;
+        (guard.preferences.dnd, top_bubble_id, has_bubbles, streaming)
     }
 
     /// Handles a local companion interaction (`poke` or `typing`).
@@ -46,18 +73,23 @@ impl HomieRuntime {
 
     /// Updates global cursor gaze (with deadband deduplication) and optional screen-edge dock state.
     ///
-    /// Returns `true` if a new [`HomieEvent::AvatarChanged`] snapshot was emitted.
+    /// Pure `dx`/`dy` gaze motion emits only lightweight [`HomieEvent::AvatarGazeChanged`] (routed
+    /// strictly to `pet`), avoiding `AvatarIntent` cloning and sibling-window wakeups; discrete
+    /// `dock` or `is_near` transitions additionally emit [`HomieEvent::AvatarChanged`].
+    ///
+    /// Returns `true` if any avatar or gaze event was emitted.
     pub fn update_gaze_and_dock(&self, gaze: AvatarGaze, dock: Option<PetDockState>) -> bool {
         let clamped = AvatarGaze {
             dx: gaze.dx.clamp(-1.0, 1.0),
             dy: gaze.dy.clamp(-1.0, 1.0),
             is_near: gaze.is_near,
         };
-        let next_avatar = {
+        let (emit_gaze, next_avatar) = {
             let mut guard = self.shared.write_state();
-            let gaze_changed = (guard.gaze.dx - clamped.dx).abs() >= GAZE_EPSILON
-                || (guard.gaze.dy - clamped.dy).abs() >= GAZE_EPSILON
-                || guard.gaze.is_near != clamped.is_near;
+            let near_changed = guard.gaze.is_near != clamped.is_near;
+            let gaze_changed = near_changed
+                || (guard.gaze.dx - clamped.dx).abs() >= GAZE_EPSILON
+                || (guard.gaze.dy - clamped.dy).abs() >= GAZE_EPSILON;
             let dock_changed = dock.is_some_and(|next| guard.dock != next);
             if !gaze_changed && !dock_changed {
                 return false;
@@ -68,9 +100,15 @@ impl HomieRuntime {
             if let Some(next_dock) = dock {
                 guard.dock = next_dock;
             }
-            guard.avatar_intent()
+            let avatar_snap = (dock_changed || near_changed).then(|| guard.avatar_intent());
+            (gaze_changed.then_some(clamped), avatar_snap)
         };
-        self.shared.emit(HomieEvent::AvatarChanged(next_avatar));
+        if let Some(next_gaze) = emit_gaze {
+            self.shared.emit(HomieEvent::AvatarGazeChanged(next_gaze));
+        }
+        if let Some(avatar) = next_avatar {
+            self.shared.emit(HomieEvent::AvatarChanged(avatar));
+        }
         true
     }
 

@@ -65,7 +65,7 @@ function readBrowserBubblePreview(): {
  * hosting the live thinking pill and 5-card paper speech stack with quadrant-aware placement.
  */
 export function PetBubbleSurface() {
-  useHomieSurfaceSync({ notifications: false });
+  useHomieSurfaceSync('pet-bubble');
   const preview = useMemo(() => readBrowserBubblePreview(), []);
 
   const storeBubbles = useHomieStore((s) => s.avatar.bubbles);

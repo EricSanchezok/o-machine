@@ -108,6 +108,8 @@ pub struct SettingsSnapshot {
     pub data_dir: String,
     /// Effective active attachment download directory (custom override or OS `~/Downloads`).
     pub resolved_download_dir: String,
+    /// Local directory storing daily rolling redacted desktop logs (`~/.o-machine-homie/logs`).
+    pub logs_dir: String,
 }
 
 /// Partial update patch for desktop preferences.

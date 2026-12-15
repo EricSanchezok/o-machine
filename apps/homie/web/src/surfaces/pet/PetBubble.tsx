@@ -195,8 +195,8 @@ export function PetBubble({
   onDismissOne,
   onExitComplete,
 }: PetBubbleProps) {
-  const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
-  const presenceKind = useHomieStore((s) => s.chat.activity.kind);
+  const activeCount = useHomieStore((s) => s.avatar.chatActivity.activeCount);
+  const presenceKind = useHomieStore((s) => s.avatar.chatActivity.kind);
   const streaming = activeCount > 0;
   const presenceLabel =
     activeCount > 1

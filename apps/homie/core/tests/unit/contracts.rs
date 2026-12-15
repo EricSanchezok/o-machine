@@ -6,14 +6,15 @@ use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BlobDownloadInput,
-    BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput, BlobReadTextInput,
-    BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage,
-    BotCapabilityGroupItem, BotDetail, BotPatchInput, BotProcessBlock, BotProcessItem,
-    BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput, BotTalkInput,
-    BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot,
-    ChatActivity, ChatDeliveryState, ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot,
-    DirectConnectInput, ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState,
-    MachineSnapshot, MessageOrigin, MessageOriginKind, OAuthLoopbackCallback, OAuthLoopbackStart,
+    BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput, BlobPresignInput,
+    BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput,
+    BlobUploadItem, BlobUploadStage, BotCapabilityGroupItem, BotDetail, BotPatchInput,
+    BotProcessBlock, BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState,
+    BotSpawnInput, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus,
+    BotUsageSummary, BotsSnapshot, ChatActivity, ChatDeliveryState, ChatMessageRole, ChatPart,
+    ChatPresenceKind, ChatSnapshot, ClientErrorReportInput, DirectConnectInput,
+    ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot,
+    MessageOrigin, MessageOriginKind, OAuthLoopbackCallback, OAuthLoopbackStart,
     OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
     OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
     OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetBubblePlacement,
@@ -25,8 +26,8 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 81);
-    assert_eq!(ALL_IPC_EVENTS.len(), 14);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 82);
+    assert_eq!(ALL_IPC_EVENTS.len(), 15);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -512,5 +513,33 @@ fn blob_domain_contracts_round_trip_json() -> TestResult {
     let decoded_upload: BlobUploadItem =
         serde_json::from_str(&serde_json::to_string(&upload_item)?)?;
     assert_eq!(decoded_upload, upload_item);
+
+    let presign_in = BlobPresignInput {
+        blob_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        force_refresh: true,
+    };
+    let decoded_presign_in: BlobPresignInput =
+        serde_json::from_str(&serde_json::to_string(&presign_in)?)?;
+    assert_eq!(decoded_presign_in, presign_in);
+
+    let presign_out = BlobPresignOutput {
+        blob_id: presign_in.blob_id,
+        presigned_url: "https://oms.local/v1/blobs/sha256:0123?ticket=fresh".to_owned(),
+        expires_at_ms: 1_800_000_000_000,
+    };
+    let decoded_presign_out: BlobPresignOutput =
+        serde_json::from_str(&serde_json::to_string(&presign_out)?)?;
+    assert_eq!(decoded_presign_out, presign_out);
+
+    let client_err = ClientErrorReportInput {
+        surface: "panel".to_owned(),
+        kind: "react_boundary".to_owned(),
+        message: "TypeError: cannot read property".to_owned(),
+        detail: Some("at PanelSurface.tsx:42".to_owned()),
+    };
+    let decoded_client_err: ClientErrorReportInput =
+        serde_json::from_str(&serde_json::to_string(&client_err)?)?;
+    assert_eq!(decoded_client_err, client_err);
     Ok(())
 }

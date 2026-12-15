@@ -39,15 +39,15 @@ function readBrowserTrayPreview(): {
  * droplet orbs (`PetActionBar`) and inline quick-chat capsule (`PetMiniComposer`).
  */
 export function PetTraySurface() {
-  useHomieSurfaceSync({ notifications: false });
+  useHomieSurfaceSync('pet-tray');
   const preview = useMemo(() => readBrowserTrayPreview(), []);
 
   const petOverlay = useHomieStore((s) => s.petOverlay);
   const blobUploads = useHomieStore((s) => s.blobUploads);
   const dnd = useHomieStore((s) => s.avatar.dnd);
   const docked = useHomieStore((s) => s.avatar.dock.side !== 'none');
-  const machineConnection = useHomieStore((s) => s.machine.connection);
-  const streaming = useHomieStore((s) => s.chat.activity.activeCount > 0);
+  const machineConnection = useHomieStore((s) => s.avatar.connection);
+  const streaming = useHomieStore((s) => s.avatar.chatActivity.activeCount > 0);
   const panelOpen = useHomieStore((s) => s.panelOpen);
 
   const sendMessage = useHomieStore((s) => s.sendMessage);

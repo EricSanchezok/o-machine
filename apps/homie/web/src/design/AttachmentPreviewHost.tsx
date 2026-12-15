@@ -13,6 +13,7 @@ import { resolveFileMeta } from '@/design/fileMeta';
 import { formatBytes } from '@/design/format';
 import { CheckIcon, CloseIcon, CopyIcon, ExportIcon, ExternalLinkIcon } from '@/design/icons';
 import { Markdown } from '@/design/Markdown';
+import { ResilientBlobImage } from '@/design/MessageAttachments';
 import { Button, Dialog, IconButton, SegmentedTabs, Skeleton } from '@/design/primitives';
 
 type DocumentViewMode = 'rendered' | 'source';
@@ -443,17 +444,18 @@ function ImageLightbox({
           </div>
 
           <div className="flex min-h-0 flex-1 items-center justify-center">
-            {target.presignedUrl ? (
-              <img
-                src={target.presignedUrl}
-                alt={target.name}
-                className="pointer-events-auto max-h-[calc(100vh-120px)] max-w-[calc(100vw-64px)] rounded-md object-contain shadow-popover"
-              />
-            ) : (
-              <div className="pointer-events-auto rounded-md bg-elevated px-6 py-4 text-xs text-muted shadow-popover">
-                图片预览暂不可用，请点击上方「系统打开」或「下载」查看
-              </div>
-            )}
+            <ResilientBlobImage
+              blobId={target.blobId}
+              initialSrc={target.presignedUrl}
+              alt={target.name}
+              loading="eager"
+              className="pointer-events-auto max-h-[calc(100vh-120px)] max-w-[calc(100vw-64px)] rounded-md object-contain shadow-popover"
+              fallback={
+                <div className="pointer-events-auto rounded-md bg-elevated px-6 py-4 text-xs text-muted shadow-popover">
+                  图片预览暂不可用，请点击上方「系统打开」或「下载」查看
+                </div>
+              }
+            />
           </div>
         </BaseDialog.Popup>
       </BaseDialog.Portal>

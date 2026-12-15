@@ -57,7 +57,7 @@ export function BoopFaceAvatar({
     onInteract,
   });
 
-  const remoteGazeActiveRef = useBoopFaceGaze({
+  useBoopFaceGaze({
     bridge,
     avatarSize: clampedSize,
     dock: intent.dock,
@@ -71,9 +71,9 @@ export function BoopFaceAvatar({
     intent,
     fileDropHover,
     pressActive,
+    lifting,
     tapNonce,
     dizzyNonce,
-    remoteGazeActiveRef,
   });
 
   const springTilt = useSpring(tiltDeg, LIFT_TILT_SPRING);

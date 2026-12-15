@@ -10,7 +10,7 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use proto::cancel::CancelToken;
@@ -22,9 +22,9 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::contract::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage,
-    ChatPart, ConnectionState, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent,
-    MAX_BLOB_TEXT_PREVIEW_BYTES,
+    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
+    BlobStageUploadsInput, BlobUploadItem, BlobUploadStage, ChatPart, ConnectionState,
+    DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent, MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::chat::{
@@ -37,6 +37,8 @@ pub(crate) const MAX_CONCURRENT_BLOB_UPLOADS: usize = 4;
 
 const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
 const MAX_COLLISION_ATTEMPTS: u32 = 999;
+const MAX_BLOB_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BLOB_CACHE_BUCKETS: usize = 200;
 const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_EMIT_MIN_DELTA: f32 = 0.03;
 const STREAM_PROGRESS_CEILING: f32 = 0.92;
@@ -350,12 +352,8 @@ impl HomieRuntime {
         input: &BlobOpenNativeInput,
     ) -> Result<BlobOpenNativeOutput> {
         let blob_id = parse_blob_id(&input.blob_id)?;
-        let cache_bucket = self
-            .shared
-            .store
-            .layout()
-            .blob_cache_dir()
-            .join(blob_cache_key(&blob_id));
+        let cache_root = self.shared.store.layout().blob_cache_dir().to_path_buf();
+        let cache_bucket = cache_root.join(blob_cache_key(&blob_id));
 
         if let Some(suggested) = input.suggested_name.as_deref() {
             let pre_name = sanitize_download_filename(Some(suggested), input.mime.as_deref());
@@ -382,6 +380,7 @@ impl HomieRuntime {
             std::fs::create_dir_all(&cache_bucket)?;
             host::fs::write_bytes_atomic(&target_path, &payload)
                 .map_err(|err| HomieError::Store(format!("write cached blob failed: {err}")))?;
+            prune_blob_cache_dir(&cache_root, MAX_BLOB_CACHE_BYTES, MAX_BLOB_CACHE_BUCKETS);
             Ok(target_path)
         })
         .await
@@ -389,6 +388,61 @@ impl HomieRuntime {
 
         Ok(BlobOpenNativeOutput {
             opened_path: written_path.display().to_string(),
+        })
+    }
+
+    /// Mints (or returns a fresh cached) short-lived inline presigned download URL for any
+    /// content-addressed `BlobId`, updating matching chat/Bot attachment caches in place.
+    pub async fn presign_blob(&self, input: &BlobPresignInput) -> Result<BlobPresignOutput> {
+        let session = self.active_session()?;
+        let blob_id = parse_blob_id(&input.blob_id)?;
+        let blob_id_str = blob_id.as_str();
+
+        if !input.force_refresh {
+            let cached = {
+                let guard = self.shared.read_state();
+                guard.chat.cached_presigned_url(blob_id_str).or_else(|| {
+                    guard
+                        .bots
+                        .active_open_thread()
+                        .and_then(|thread| thread.cached_presigned_url(blob_id_str))
+                })
+            };
+            if let Some((presigned_url, expires_at_ms)) = cached {
+                return Ok(BlobPresignOutput {
+                    blob_id: blob_id_str.to_owned(),
+                    presigned_url,
+                    expires_at_ms,
+                });
+            }
+        }
+
+        let receipt = session
+            .client
+            .blobs()
+            .presign(
+                &blob_id,
+                Some(DEFAULT_PRESIGN_TTL_SECS),
+                BlobDisposition::Inline,
+            )
+            .await?;
+        let presigned_url =
+            resolve_presigned_url(&session.client.active_endpoint(), &receipt.url_path);
+
+        if self.shared.is_current_session(session.generation) {
+            let mut guard = self.shared.write_state();
+            guard
+                .chat
+                .record_presigned_url(blob_id_str, &presigned_url, receipt.expires_at_ms);
+            if let Some(thread) = guard.bots.active_open_thread_mut() {
+                thread.record_presigned_url(blob_id_str, &presigned_url, receipt.expires_at_ms);
+            }
+        }
+
+        Ok(BlobPresignOutput {
+            blob_id: blob_id_str.to_owned(),
+            presigned_url,
+            expires_at_ms: receipt.expires_at_ms,
         })
     }
 
@@ -898,7 +952,75 @@ pub fn sanitize_download_filename(suggested: Option<&str>, mime: Option<&str>) -
 }
 
 fn parse_blob_id(raw: &str) -> Result<BlobId> {
-    BlobId::new(raw.trim()).map_err(|err| HomieError::InvalidArgument(err.to_string()))
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+    {
+        return Err(HomieError::InvalidArgument(format!(
+            "invalid blob_id '{raw}'"
+        )));
+    }
+    BlobId::new(trimmed).map_err(|err| HomieError::InvalidArgument(err.to_string()))
+}
+
+/// Evicts oldest-modified bucket directories inside `cache_root` until both `max_bytes` and
+/// `max_buckets` bounds are satisfied.
+pub fn prune_blob_cache_dir(cache_root: &Path, max_bytes: u64, max_buckets: usize) {
+    let Ok(entries) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    let mut buckets: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let (size, modified) = measure_cache_bucket(&path);
+        total_bytes = total_bytes.saturating_add(size);
+        buckets.push((path, size, modified));
+    }
+
+    if total_bytes <= max_bytes && buckets.len() <= max_buckets {
+        return;
+    }
+
+    buckets.sort_by_key(|(_, _, modified)| *modified);
+    let mut remaining = buckets.len();
+    for (path, size, _) in buckets {
+        if total_bytes <= max_bytes && remaining <= max_buckets {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(size);
+            remaining = remaining.saturating_sub(1);
+        }
+    }
+}
+
+fn measure_cache_bucket(bucket: &Path) -> (u64, SystemTime) {
+    let mut total: u64 = 0;
+    let mut newest = std::fs::metadata(bucket)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Ok(entries) = std::fs::read_dir(bucket) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+                if let Ok(mtime) = meta.modified()
+                    && mtime > newest
+                {
+                    newest = mtime;
+                }
+            }
+        }
+    }
+    (total, newest)
 }
 
 fn blob_cache_key(blob_id: &BlobId) -> String {

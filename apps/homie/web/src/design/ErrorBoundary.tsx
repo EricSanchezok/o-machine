@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { homieBridge } from '@/bridge/client';
 import { WarningIcon } from '@/design/icons';
 import { Button } from '@/design/primitives';
 
@@ -30,6 +31,20 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   override componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[homie] UI boundary caught render error:', error, info.componentStack);
+    const detail = info.componentStack
+      ? info.componentStack
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(0, 4)
+          .join(' <- ')
+      : (error.stack?.split('\n').slice(0, 3).join(' | ') ?? null);
+    void homieBridge.reportClientError({
+      surface: 'panel',
+      kind: 'error_boundary',
+      message: error.message || 'React render error',
+      detail,
+    });
   }
 
   override componentDidUpdate(prevProps: ErrorBoundaryProps) {

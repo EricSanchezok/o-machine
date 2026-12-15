@@ -27,3 +27,8 @@ pub fn current_exe_dir() -> Option<PathBuf> {
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
+
+/// Returns `true` when the standard `NO_COLOR` process environment flag is present.
+pub fn no_color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+}

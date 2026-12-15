@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
-    AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobReadTextInput, BlobStageUploadsInput,
-    BlobUploadStage, ChatDeliveryState, ChatHistoryInput, ChatMessageRole, ChatPart,
-    ChatSearchInput, ExtensionPresignBlobInput, HomieEvent, SendMessageInput, SettingsPatchInput,
+    AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobPresignInput, BlobReadTextInput,
+    BlobStageUploadsInput, BlobUploadStage, ChatDeliveryState, ChatHistoryInput, ChatMessageRole,
+    ChatPart, ChatSearchInput, HomieEvent, SendMessageInput, SettingsPatchInput,
 };
 use proto::event::BlobData;
 use serde_json::json;
@@ -503,7 +503,7 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
 }
 
 #[tokio::test]
-async fn extension_presign_blob_mints_ticket_and_rejects_malformed_id() -> TestResult {
+async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (_dir, runtime, _rx) = rig.pair_fresh_homie("ext-blob-mac").await?;
 
@@ -517,27 +517,49 @@ async fn extension_presign_blob_mints_ticket_and_rejects_malformed_id() -> TestR
         ))
         .await?;
 
-    let output = runtime
-        .extension_presign_blob(&ExtensionPresignBlobInput {
+    let first = runtime
+        .presign_blob(&BlobPresignInput {
             blob_id: receipt.id.as_str().to_owned(),
+            force_refresh: false,
         })
         .await?;
-    assert_eq!(output.blob_id, receipt.id.as_str());
+    assert_eq!(first.blob_id, receipt.id.as_str());
     assert!(
-        output.presigned_url.starts_with(&rig.base_url),
+        first.presigned_url.starts_with(&rig.base_url),
         "expected full server origin in presigned URL: {}",
-        output.presigned_url
+        first.presigned_url
     );
     assert!(
-        output.presigned_url.contains("?ticket="),
+        first.presigned_url.contains("?ticket="),
         "expected short-lived ticket query parameter: {}",
-        output.presigned_url
+        first.presigned_url
     );
-    assert!(output.expires_at_ms > 0);
+    assert!(first.expires_at_ms > 0);
+
+    // Without `force_refresh`, cache returns the same live presigned URL without re-minting.
+    let cached = runtime
+        .presign_blob(&BlobPresignInput {
+            blob_id: receipt.id.as_str().to_owned(),
+            force_refresh: false,
+        })
+        .await?;
+    assert_eq!(cached.presigned_url, first.presigned_url);
+    assert_eq!(cached.expires_at_ms, first.expires_at_ms);
+
+    // With `force_refresh: true`, server mints a brand-new ticket.
+    let refreshed = runtime
+        .presign_blob(&BlobPresignInput {
+            blob_id: receipt.id.as_str().to_owned(),
+            force_refresh: true,
+        })
+        .await?;
+    assert!(refreshed.presigned_url.contains("?ticket="));
+    assert_ne!(refreshed.presigned_url, first.presigned_url);
 
     let err = runtime
-        .extension_presign_blob(&ExtensionPresignBlobInput {
+        .presign_blob(&BlobPresignInput {
             blob_id: "../invalid/blob id".to_owned(),
+            force_refresh: false,
         })
         .await
         .err()

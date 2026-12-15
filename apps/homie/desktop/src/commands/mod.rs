@@ -64,7 +64,6 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         extension::homie_extension_config_patch,
         extension::homie_extension_config_test,
         extension::homie_extension_control_call,
-        extension::homie_extension_presign_blob,
         extension::homie_extension_oauth_start_loopback,
         extension::homie_extension_oauth_wait_loopback,
         extension::homie_extension_oauth_cancel_loopback,
@@ -100,6 +99,7 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         window::homie_window_reveal_path,
         // Domain 9: telemetry
         telemetry::homie_telemetry_overview,
+        telemetry::homie_telemetry_report_client_error,
         // Domain 10: oracle
         oracle::homie_oracle_snapshot,
         oracle::homie_oracle_patch_defaults,
@@ -119,5 +119,6 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         blob::homie_blob_read_text,
         blob::homie_blob_download,
         blob::homie_blob_open_native,
+        blob::homie_blob_presign,
     ]
 }

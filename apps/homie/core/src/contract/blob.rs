@@ -138,3 +138,27 @@ pub struct BlobOpenNativeOutput {
     /// Local content-addressed cache path opened by the OS default application.
     pub opened_path: String,
 }
+
+/// Request payload for `homie_blob_presign` (unified across chat media refresh and extension blobs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobPresignInput {
+    /// Content-addressed `BlobId` (`sha256:...`).
+    pub blob_id: String,
+    /// When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+/// Short-lived inline presigned download URL returned by `homie_blob_presign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobPresignOutput {
+    /// Canonical `BlobId`.
+    pub blob_id: String,
+    /// Full server URL carrying a short-lived `?ticket=` query token.
+    pub presigned_url: String,
+    /// Server-reported expiration timestamp (Unix ms).
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
+}

@@ -19,6 +19,8 @@ import {
   type BlobDownloadOutput,
   type BlobOpenNativeInput,
   type BlobOpenNativeOutput,
+  type BlobPresignInput,
+  type BlobPresignOutput,
   type BlobReadTextInput,
   type BlobReadTextOutput,
   type BlobStageUploadsInput,
@@ -36,12 +38,11 @@ import {
   type ChatSearchInput,
   type ChatSearchResult,
   type ChatSnapshot,
+  type ClientErrorReportInput,
   type DirectConnectInput,
   type ExtensionConfigPatchInput,
   type ExtensionControlCallInput,
   type ExtensionControlCallOutput,
-  type ExtensionPresignBlobInput,
-  type ExtensionPresignBlobOutput,
   type ExtensionsSnapshot,
   type ExtensionToggleInput,
   HOMIE_COMMANDS,
@@ -286,15 +287,6 @@ export const homieBridge = {
     return invoke<ExtensionControlCallOutput>(HOMIE_COMMANDS.EXTENSION_CONTROL_CALL, { input });
   },
 
-  async presignExtensionBlob(
-    input: ExtensionPresignBlobInput,
-  ): Promise<ExtensionPresignBlobOutput> {
-    if (!isTauriRuntime()) {
-      throw new Error('请在桌面端运行以预览媒体文件');
-    }
-    return invoke<ExtensionPresignBlobOutput>(HOMIE_COMMANDS.EXTENSION_PRESIGN_BLOB, { input });
-  },
-
   async startExtensionOAuthLoopback(): Promise<OAuthLoopbackStart> {
     if (!isTauriRuntime()) {
       throw new Error('请在桌面端运行以启用本地 OAuth 自动回调');
@@ -534,6 +526,15 @@ export const homieBridge = {
     return invoke<TelemetryOverview>(HOMIE_COMMANDS.TELEMETRY_OVERVIEW, { input });
   },
 
+  async reportClientError(input: ClientErrorReportInput): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke<void>(HOMIE_COMMANDS.TELEMETRY_REPORT_CLIENT_ERROR, { input });
+    } catch {
+      // Never cascade errors while logging a client error.
+    }
+  },
+
   // Domain 10: oracle
   async getOracleSnapshot(): Promise<OracleSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_ORACLE;
@@ -635,6 +636,13 @@ export const homieBridge = {
       throw new Error('请在桌面端连接 O-Machine 后调用系统应用打开附件');
     }
     return invoke<BlobOpenNativeOutput>(HOMIE_COMMANDS.BLOB_OPEN_NATIVE, { input });
+  },
+
+  async presignBlob(input: BlobPresignInput): Promise<BlobPresignOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端运行以预览媒体文件');
+    }
+    return invoke<BlobPresignOutput>(HOMIE_COMMANDS.BLOB_PRESIGN, { input });
   },
 
   // Native OS plugins (strictly encapsulated in bridge/)

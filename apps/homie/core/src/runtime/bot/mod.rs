@@ -167,6 +167,14 @@ impl BotState {
         self.open_thread.as_mut().filter(|t| t.bot_id() == bot_id)
     }
 
+    pub(crate) fn active_open_thread(&self) -> Option<&BotThreadState> {
+        self.open_thread.as_ref()
+    }
+
+    pub(crate) fn active_open_thread_mut(&mut self) -> Option<&mut BotThreadState> {
+        self.open_thread.as_mut()
+    }
+
     pub(crate) fn active_open_thread_snapshot(&self) -> Option<BotThreadSnapshot> {
         self.open_thread.as_ref().map(BotThreadState::snapshot)
     }

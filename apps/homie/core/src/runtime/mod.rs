@@ -37,7 +37,7 @@ use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
-pub use blob::sanitize_download_filename;
+pub use blob::{prune_blob_cache_dir, sanitize_download_filename};
 pub use bot::{
     LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json, format_tool_output,
     merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
@@ -108,6 +108,7 @@ impl RuntimeState {
             connection: self.connection,
             dnd: self.preferences.dnd,
             activity: self.chat.activity(),
+            chat_activity: self.chat.chat_activity(),
             active_capability: self.chat.active_capability(),
             user_typing: self.user_typing,
             awaiting_approval: self.awaiting_approval,
@@ -141,11 +142,13 @@ impl RuntimeState {
         &self,
         data_dir: String,
         resolved_download_dir: String,
+        logs_dir: String,
     ) -> SettingsSnapshot {
         SettingsSnapshot {
             preferences: self.preferences.clone(),
             data_dir,
             resolved_download_dir,
+            logs_dir,
         }
     }
 

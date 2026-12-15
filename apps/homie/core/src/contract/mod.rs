@@ -33,8 +33,9 @@ pub use avatar::{
 };
 pub use blob::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage,
-    DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, MAX_BLOB_TEXT_PREVIEW_BYTES,
+    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
+    BlobStageUploadsInput, BlobUploadItem, BlobUploadStage, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES,
+    MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 pub use bot::{
     BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProcessBlock,
@@ -50,38 +51,37 @@ pub use chat::{
 pub use extension::{
     ControlActionItem, ControlServiceItem, ExtensionConfigPatchInput, ExtensionControlCallInput,
     ExtensionControlCallOutput, ExtensionHealth, ExtensionItem, ExtensionManagementKind,
-    ExtensionPresignBlobInput, ExtensionPresignBlobOutput, ExtensionSignalEvent,
-    ExtensionToggleInput, ExtensionsSnapshot, OAuthLoopbackCallback, OAuthLoopbackStart,
-    SignalDescriptor,
+    ExtensionSignalEvent, ExtensionToggleInput, ExtensionsSnapshot, OAuthLoopbackCallback,
+    OAuthLoopbackStart, SignalDescriptor,
 };
 pub use ipc::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, CMD_AVATAR_DISMISS_BUBBLE, CMD_AVATAR_INTERACT,
     CMD_AVATAR_SNAPSHOT, CMD_BLOB_CANCEL_UPLOAD, CMD_BLOB_DOWNLOAD, CMD_BLOB_OPEN_NATIVE,
-    CMD_BLOB_READ_TEXT, CMD_BLOB_RETRY_UPLOAD, CMD_BLOB_STAGE_UPLOADS, CMD_BLOB_UPLOAD_SNAPSHOT,
-    CMD_BOT_CAPABILITY_GROUPS, CMD_BOT_CLOSE, CMD_BOT_LOAD_HISTORY, CMD_BOT_OPEN, CMD_BOT_PATCH,
-    CMD_BOT_QUERY, CMD_BOT_SNAPSHOT, CMD_BOT_SPAWN, CMD_BOT_STOP, CMD_BOT_SUMMARIZE_PROFILE,
-    CMD_BOT_TALK, CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY, CMD_CHAT_SEARCH, CMD_CHAT_SEND,
-    CMD_CHAT_SNAPSHOT, CMD_EXTENSION_CONFIG_GET, CMD_EXTENSION_CONFIG_PATCH,
-    CMD_EXTENSION_CONFIG_TEST, CMD_EXTENSION_CONTROL_CALL, CMD_EXTENSION_GET,
-    CMD_EXTENSION_OAUTH_CANCEL_LOOPBACK, CMD_EXTENSION_OAUTH_START_LOOPBACK,
-    CMD_EXTENSION_OAUTH_WAIT_LOOPBACK, CMD_EXTENSION_PRESIGN_BLOB, CMD_EXTENSION_REFRESH,
-    CMD_EXTENSION_RELOAD, CMD_EXTENSION_REMOVE, CMD_EXTENSION_SNAPSHOT, CMD_EXTENSION_TOGGLE,
-    CMD_MACHINE_CONNECT_DIRECT, CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT, CMD_MACHINE_REMOVE,
-    CMD_MACHINE_RENAME, CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_ORACLE_CATALOG,
-    CMD_ORACLE_DELETE_PROVIDER, CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS,
-    CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER, CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER,
-    CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT, CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT,
-    CMD_TELEMETRY_OVERVIEW, CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL,
+    CMD_BLOB_PRESIGN, CMD_BLOB_READ_TEXT, CMD_BLOB_RETRY_UPLOAD, CMD_BLOB_STAGE_UPLOADS,
+    CMD_BLOB_UPLOAD_SNAPSHOT, CMD_BOT_CAPABILITY_GROUPS, CMD_BOT_CLOSE, CMD_BOT_LOAD_HISTORY,
+    CMD_BOT_OPEN, CMD_BOT_PATCH, CMD_BOT_QUERY, CMD_BOT_SNAPSHOT, CMD_BOT_SPAWN, CMD_BOT_STOP,
+    CMD_BOT_SUMMARIZE_PROFILE, CMD_BOT_TALK, CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY,
+    CMD_CHAT_SEARCH, CMD_CHAT_SEND, CMD_CHAT_SNAPSHOT, CMD_EXTENSION_CONFIG_GET,
+    CMD_EXTENSION_CONFIG_PATCH, CMD_EXTENSION_CONFIG_TEST, CMD_EXTENSION_CONTROL_CALL,
+    CMD_EXTENSION_GET, CMD_EXTENSION_OAUTH_CANCEL_LOOPBACK, CMD_EXTENSION_OAUTH_START_LOOPBACK,
+    CMD_EXTENSION_OAUTH_WAIT_LOOPBACK, CMD_EXTENSION_REFRESH, CMD_EXTENSION_RELOAD,
+    CMD_EXTENSION_REMOVE, CMD_EXTENSION_SNAPSHOT, CMD_EXTENSION_TOGGLE, CMD_MACHINE_CONNECT_DIRECT,
+    CMD_MACHINE_PAIR, CMD_MACHINE_RECONNECT, CMD_MACHINE_REMOVE, CMD_MACHINE_RENAME,
+    CMD_MACHINE_SELECT, CMD_MACHINE_SNAPSHOT, CMD_ORACLE_CATALOG, CMD_ORACLE_DELETE_PROVIDER,
+    CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS, CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER,
+    CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER, CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT,
+    CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT, CMD_TELEMETRY_OVERVIEW,
+    CMD_TELEMETRY_REPORT_CLIENT_ERROR, CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL,
     CMD_WINDOW_HIDE_PET_SATELLITE, CMD_WINDOW_OPEN_EXTERNAL_URL, CMD_WINDOW_OPEN_PANEL,
     CMD_WINDOW_OPEN_PET_COMPOSER, CMD_WINDOW_PANEL_STATE, CMD_WINDOW_PET_OVERLAY_STATE,
     CMD_WINDOW_PICK_FILES, CMD_WINDOW_PICK_PET_FILES, CMD_WINDOW_REVEAL_PATH,
     CMD_WINDOW_SET_PET_BUBBLE_FOLDED, CMD_WINDOW_SET_PET_TRAY, CMD_WINDOW_SHOW_PET_MENU,
     CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL, CMD_WINDOW_TOGGLE_PET_DOCK,
     CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE, CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED,
-    EVENT_BLOB_UPLOADS_CHANGED, EVENT_BOT_CHANGED, EVENT_BOT_THREAD_CHANGED, EVENT_CHAT_CHANGED,
-    EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED,
-    EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
-    EVENT_WINDOW_PET_OVERLAY, EVENT_WORKSPACE_CHANGED,
+    EVENT_AVATAR_GAZE_CHANGED, EVENT_BLOB_UPLOADS_CHANGED, EVENT_BOT_CHANGED,
+    EVENT_BOT_THREAD_CHANGED, EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL,
+    EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED, EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE,
+    EVENT_WINDOW_PET_DRAG, EVENT_WINDOW_PET_OVERLAY, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
     ConnectionState, DirectConnectInput, MachineSnapshot, MachineSummary, PairMachineInput,
@@ -100,8 +100,8 @@ pub use settings::{
     ThemeMode,
 };
 pub use telemetry::{
-    TelemetryOverview, TelemetryOverviewInput, TelemetrySeriesPoint, TelemetryStatusGauges,
-    TelemetryUsageItem, TelemetryUsageTotals, TelemetryWindow,
+    ClientErrorReportInput, TelemetryOverview, TelemetryOverviewInput, TelemetrySeriesPoint,
+    TelemetryStatusGauges, TelemetryUsageItem, TelemetryUsageTotals, TelemetryWindow,
 };
 pub use window::{
     DesktopWorkArea, PET_AVATAR_HEIGHT_PAD_PT, PET_AVATAR_WIDTH_PAD_PT, PET_BUBBLE_HEIGHT_PT,
@@ -133,6 +133,8 @@ pub enum HomieEvent {
     WorkspaceChanged(LocalWorkspaceState),
     /// Semantic [`AvatarIntent`] snapshot changed.
     AvatarChanged(AvatarIntent),
+    /// High-frequency global pointer [`AvatarGaze`] vector changed (routed strictly to `pet`).
+    AvatarGazeChanged(AvatarGaze),
     /// Persisted desktop preferences changed.
     SettingsChanged(SettingsSnapshot),
     /// Remote default models, providers, or failover routes changed.
@@ -154,6 +156,7 @@ impl HomieEvent {
             Self::ExtensionSignal(_) => EVENT_EXTENSION_SIGNAL,
             Self::WorkspaceChanged(_) => EVENT_WORKSPACE_CHANGED,
             Self::AvatarChanged(_) => EVENT_AVATAR_CHANGED,
+            Self::AvatarGazeChanged(_) => EVENT_AVATAR_GAZE_CHANGED,
             Self::SettingsChanged(_) => EVENT_SETTINGS_CHANGED,
             Self::OracleChanged(_) => EVENT_ORACLE_CHANGED,
             Self::BlobUploadsChanged(_) => EVENT_BLOB_UPLOADS_CHANGED,
@@ -252,8 +255,6 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<ExtensionsSnapshot>(&mut out, cfg);
     push_decl::<ExtensionControlCallInput>(&mut out, cfg);
     push_decl::<ExtensionControlCallOutput>(&mut out, cfg);
-    push_decl::<ExtensionPresignBlobInput>(&mut out, cfg);
-    push_decl::<ExtensionPresignBlobOutput>(&mut out, cfg);
     push_decl::<ExtensionConfigPatchInput>(&mut out, cfg);
     push_decl::<ExtensionToggleInput>(&mut out, cfg);
     push_decl::<OAuthLoopbackStart>(&mut out, cfg);
@@ -303,6 +304,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<TelemetryUsageItem>(&mut out, cfg);
     push_decl::<TelemetrySeriesPoint>(&mut out, cfg);
     push_decl::<TelemetryOverview>(&mut out, cfg);
+    push_decl::<ClientErrorReportInput>(&mut out, cfg);
 
     // Domain 10: oracle
     push_oracle_contracts(&mut out, cfg);
@@ -317,6 +319,8 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<BlobDownloadOutput>(&mut out, cfg);
     push_decl::<BlobOpenNativeInput>(&mut out, cfg);
     push_decl::<BlobOpenNativeOutput>(&mut out, cfg);
+    push_decl::<BlobPresignInput>(&mut out, cfg);
+    push_decl::<BlobPresignOutput>(&mut out, cfg);
 
     out
 }

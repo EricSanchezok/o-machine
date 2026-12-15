@@ -79,7 +79,7 @@ function renderTabView(tab: PanelTabId) {
 }
 
 export function PanelSurface() {
-  useHomieSurfaceSync();
+  useHomieSurfaceSync('panel');
 
   const activeTab = useHomieStore((s) => s.activeTab);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);

@@ -36,7 +36,6 @@ export const HOMIE_COMMANDS = {
   EXTENSION_CONFIG_PATCH: 'homie_extension_config_patch',
   EXTENSION_CONFIG_TEST: 'homie_extension_config_test',
   EXTENSION_CONTROL_CALL: 'homie_extension_control_call',
-  EXTENSION_PRESIGN_BLOB: 'homie_extension_presign_blob',
   EXTENSION_OAUTH_START_LOOPBACK: 'homie_extension_oauth_start_loopback',
   EXTENSION_OAUTH_WAIT_LOOPBACK: 'homie_extension_oauth_wait_loopback',
   EXTENSION_OAUTH_CANCEL_LOOPBACK: 'homie_extension_oauth_cancel_loopback',
@@ -67,6 +66,7 @@ export const HOMIE_COMMANDS = {
   WINDOW_OPEN_EXTERNAL_URL: 'homie_window_open_external_url',
   WINDOW_REVEAL_PATH: 'homie_window_reveal_path',
   TELEMETRY_OVERVIEW: 'homie_telemetry_overview',
+  TELEMETRY_REPORT_CLIENT_ERROR: 'homie_telemetry_report_client_error',
   ORACLE_SNAPSHOT: 'homie_oracle_snapshot',
   ORACLE_PATCH_DEFAULTS: 'homie_oracle_patch_defaults',
   ORACLE_PUT_PROVIDER: 'homie_oracle_put_provider',
@@ -84,6 +84,7 @@ export const HOMIE_COMMANDS = {
   BLOB_READ_TEXT: 'homie_blob_read_text',
   BLOB_DOWNLOAD: 'homie_blob_download',
   BLOB_OPEN_NATIVE: 'homie_blob_open_native',
+  BLOB_PRESIGN: 'homie_blob_presign',
 } as const;
 
 export type HomieCommandName = (typeof HOMIE_COMMANDS)[keyof typeof HOMIE_COMMANDS];
@@ -97,6 +98,7 @@ export const HOMIE_EVENTS = {
   EXTENSION_SIGNAL: 'homie://extension/signal',
   WORKSPACE_CHANGED: 'homie://workspace/changed',
   AVATAR_CHANGED: 'homie://avatar/changed',
+  AVATAR_GAZE_CHANGED: 'homie://avatar/gaze',
   SETTINGS_CHANGED: 'homie://settings/changed',
   WINDOW_PET_DRAG: 'homie://window/pet_drag',
   WINDOW_PET_OVERLAY: 'homie://window/pet_overlay',

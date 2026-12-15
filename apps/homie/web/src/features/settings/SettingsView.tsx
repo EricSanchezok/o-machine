@@ -130,6 +130,14 @@ export function SettingsView() {
     }
   }
 
+  async function handleOpenLogsDir() {
+    try {
+      await homieBridge.revealPath(settings.logsDir);
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
   return (
     <ScrollArea className="h-full" viewportClassName="px-6 py-5">
       <div className="mx-auto max-w-2xl space-y-6 pb-4">
@@ -303,6 +311,17 @@ export function SettingsView() {
                 <FolderOpenIcon className="h-3.5 w-3.5" />
               </IconButton>
             </div>
+          </SettingRow>
+
+          <SettingRow
+            icon={<FolderOpenIcon className="h-4 w-4" />}
+            label="运行日志目录"
+            description={settings.logsDir}
+          >
+            <Button size="sm" variant="soft" onClick={() => void handleOpenLogsDir()}>
+              <FolderOpenIcon className="h-3.5 w-3.5" />
+              <span>打开目录</span>
+            </Button>
           </SettingRow>
 
           <SettingRow

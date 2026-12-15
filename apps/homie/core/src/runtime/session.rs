@@ -304,81 +304,31 @@ fn handle_data_frame(
             event_id,
         } => {
             tracing::info!(event_id, "oms data ack received");
-            let chat_snap = {
+            let (chat_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
+                let prev_chat_activity = guard.chat.chat_activity();
                 guard.chat.apply_ack(&idempotency_key, event_id);
-                guard.chat.snapshot()
+                let avatar = (guard.chat.chat_activity() != prev_chat_activity)
+                    .then(|| guard.avatar_intent());
+                (guard.chat.snapshot(), avatar)
             };
             shared.emit(HomieEvent::ChatChanged(chat_snap));
+            if let Some(avatar) = avatar_snap {
+                shared.emit(HomieEvent::AvatarChanged(avatar));
+            }
         }
         DataServerFrame::Sync { events, .. } => {
             // `DataServerFrame::Sync.has_more` tracks forward catch-up pagination from `since_id`,
             // NEVER backward history pagination before `oldest_event_id`. Pass `None` so reconnects
             // never wipe `ChatState.has_more_history`.
-            let (chat_snap, uncached_blobs) = {
+            let (chat_snap, avatar_snap, uncached_blobs) = {
                 let mut guard = shared.write_state();
+                let prev_chat_activity = guard.chat.chat_activity();
                 let uncached = guard.chat.ingest_events(&events, None);
-                (guard.chat.snapshot(), uncached)
+                let avatar = (guard.chat.chat_activity() != prev_chat_activity)
+                    .then(|| guard.avatar_intent());
+                (guard.chat.snapshot(), avatar, uncached)
             };
-            shared.emit(HomieEvent::ChatChanged(chat_snap));
-            spawn_blob_hydration(
-                Arc::clone(shared),
-                client.clone(),
-                generation,
-                uncached_blobs,
-                cancel.clone(),
-            );
-        }
-        DataServerFrame::Stream { turn_id, frame } => {
-            handle_stream_frame(shared, turn_id, &frame);
-        }
-        DataServerFrame::Event { event } => {
-            let is_assistant = matches!(event.kind, EventKind::Assistant(_));
-            let is_user = matches!(event.kind, EventKind::User { .. });
-            let bubble_preview = if is_assistant {
-                extract_bubble_preview(&event)
-            } else {
-                None
-            };
-            let (chat_snap, avatar_snap, uncached_blobs, dnd, bubble_shown) = {
-                let mut guard = shared.write_state();
-                let reply_preview = if is_assistant {
-                    guard.chat.non_adjacent_reply_preview(&event)
-                } else {
-                    None
-                };
-                let uncached = guard.chat.ingest_live_event(&event);
-                let dnd = guard.preferences.dnd;
-                let suppressed = guard.bubble_suppressed;
-                let avatar = if is_assistant {
-                    if !suppressed {
-                        if !dnd && let Some((text, truncated)) = bubble_preview {
-                            let seq = shared.next_bubble_id();
-                            guard.push_bubble(PetBubble {
-                                id: seq,
-                                text,
-                                truncated,
-                                reply_preview,
-                            });
-                        } else {
-                            guard.unread_count = guard.unread_count.saturating_add(1);
-                        }
-                    }
-                    Some(guard.avatar_intent())
-                } else {
-                    None
-                };
-                let bubble_shown = !guard.bubbles.is_empty();
-                (guard.chat.snapshot(), avatar, uncached, dnd, bubble_shown)
-            };
-            tracing::info!(
-                event_id = event.id,
-                is_assistant,
-                is_user,
-                dnd,
-                bubble_shown,
-                "oms channel event received"
-            );
             shared.emit(HomieEvent::ChatChanged(chat_snap));
             if let Some(avatar) = avatar_snap {
                 shared.emit(HomieEvent::AvatarChanged(avatar));
@@ -391,7 +341,82 @@ fn handle_data_frame(
                 cancel.clone(),
             );
         }
+        DataServerFrame::Stream { turn_id, frame } => {
+            handle_stream_frame(shared, turn_id, &frame);
+        }
+        DataServerFrame::Event { event } => {
+            handle_live_channel_event(shared, client, generation, cancel, &event);
+        }
     }
+}
+
+fn handle_live_channel_event(
+    shared: &Arc<SharedRuntime>,
+    client: &OMachineClient,
+    generation: u64,
+    cancel: &CancelToken,
+    event: &proto::event::Event,
+) {
+    let is_assistant = matches!(event.kind, EventKind::Assistant(_));
+    let is_user = matches!(event.kind, EventKind::User { .. });
+    let bubble_preview = if is_assistant {
+        extract_bubble_preview(event)
+    } else {
+        None
+    };
+    let (chat_snap, avatar_snap, uncached_blobs, dnd, bubble_shown) = {
+        let mut guard = shared.write_state();
+        let reply_preview = if is_assistant {
+            guard.chat.non_adjacent_reply_preview(event)
+        } else {
+            None
+        };
+        let prev_chat_activity = guard.chat.chat_activity();
+        let uncached = guard.chat.ingest_live_event(event);
+        let dnd = guard.preferences.dnd;
+        let suppressed = guard.bubble_suppressed;
+        let avatar = if is_assistant {
+            if !suppressed {
+                if !dnd && let Some((text, truncated)) = bubble_preview {
+                    let seq = shared.next_bubble_id();
+                    guard.push_bubble(PetBubble {
+                        id: seq,
+                        text,
+                        truncated,
+                        reply_preview,
+                    });
+                } else {
+                    guard.unread_count = guard.unread_count.saturating_add(1);
+                }
+            }
+            Some(guard.avatar_intent())
+        } else if guard.chat.chat_activity() != prev_chat_activity {
+            Some(guard.avatar_intent())
+        } else {
+            None
+        };
+        let bubble_shown = !guard.bubbles.is_empty();
+        (guard.chat.snapshot(), avatar, uncached, dnd, bubble_shown)
+    };
+    tracing::info!(
+        event_id = event.id,
+        is_assistant,
+        is_user,
+        dnd,
+        bubble_shown,
+        "oms channel event received"
+    );
+    shared.emit(HomieEvent::ChatChanged(chat_snap));
+    if let Some(avatar) = avatar_snap {
+        shared.emit(HomieEvent::AvatarChanged(avatar));
+    }
+    spawn_blob_hydration(
+        Arc::clone(shared),
+        client.clone(),
+        generation,
+        uncached_blobs,
+        cancel.clone(),
+    );
 }
 
 fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &StreamFrame) {
@@ -445,9 +470,11 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
         let started_turn =
             guard.chat.is_new_turn(turn_id) && !matches!(frame, StreamFrame::End { .. });
         let prev_activity = guard.chat.activity();
+        let prev_chat_activity = guard.chat.chat_activity();
         let prev_capability = guard.chat.active_capability();
         let chat_changed = guard.chat.apply_stream_frame(turn_id, frame);
         let mut avatar_changed = guard.chat.activity() != prev_activity
+            || guard.chat.chat_activity() != prev_chat_activity
             || guard.chat.active_capability() != prev_capability;
         if let Some(err_msg) = stream_error {
             shared.record_cue(&mut guard, AvatarCueKind::Error);
@@ -687,7 +714,7 @@ fn handle_runtime_changed(
 }
 
 fn handle_custom_signal(shared: &Arc<SharedRuntime>, custom: &CustomSignal) {
-    let (sig_event, ext_snap, avatar_snap) = {
+    let (sig_event, avatar_snap) = {
         let mut guard = shared.write_state();
         let ev = guard.extensions.record_custom_signal(custom);
         let mut avatar_changed = false;
@@ -705,14 +732,9 @@ fn handle_custom_signal(shared: &Arc<SharedRuntime>, custom: &CustomSignal) {
             guard.awaiting_approval = false;
             avatar_changed = true;
         }
-        (
-            ev,
-            guard.extensions.snapshot(),
-            avatar_changed.then(|| guard.avatar_intent()),
-        )
+        (ev, avatar_changed.then(|| guard.avatar_intent()))
     };
     shared.emit(HomieEvent::ExtensionSignal(sig_event));
-    shared.emit(HomieEvent::ExtensionChanged(ext_snap));
     if let Some(avatar) = avatar_snap {
         shared.emit(HomieEvent::AvatarChanged(avatar));
     }

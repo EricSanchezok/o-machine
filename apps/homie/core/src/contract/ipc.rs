@@ -86,8 +86,6 @@ pub const CMD_EXTENSION_CONFIG_PATCH: &str = "homie_extension_config_patch";
 pub const CMD_EXTENSION_CONFIG_TEST: &str = "homie_extension_config_test";
 /// Invoke any live Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`, `todo.list`).
 pub const CMD_EXTENSION_CONTROL_CALL: &str = "homie_extension_control_call";
-/// Mint a short-lived inline presigned download URL for a blob uploaded by an extension.
-pub const CMD_EXTENSION_PRESIGN_BLOB: &str = "homie_extension_presign_blob";
 /// Bind an ephemeral local `127.0.0.1` loopback listener for headless extension OAuth 2.1 PKCE.
 pub const CMD_EXTENSION_OAUTH_START_LOOPBACK: &str = "homie_extension_oauth_start_loopback";
 /// Await the single redirected callback URL captured by an active local loopback OAuth listener.
@@ -170,6 +168,8 @@ pub const CMD_WINDOW_REVEAL_PATH: &str = "homie_window_reveal_path";
 // ---------------------------------------------------------------------------
 /// Fetch combined live OMS status, aggregated usage, recent calls, and metrics curve.
 pub const CMD_TELEMETRY_OVERVIEW: &str = "homie_telemetry_overview";
+/// Forward a rate-limited `WebView` uncaught error or `ErrorBoundary` crash into Homie's rolling log.
+pub const CMD_TELEMETRY_REPORT_CLIENT_ERROR: &str = "homie_telemetry_report_client_error";
 
 // ---------------------------------------------------------------------------
 // Domain 10: oracle (default models, LLM providers, failover routes, catalog & probe)
@@ -212,6 +212,8 @@ pub const CMD_BLOB_READ_TEXT: &str = "homie_blob_read_text";
 pub const CMD_BLOB_DOWNLOAD: &str = "homie_blob_download";
 /// Cache a content-addressed blob locally with its real extension and open it in the default OS app.
 pub const CMD_BLOB_OPEN_NATIVE: &str = "homie_blob_open_native";
+/// Mint (or refresh) a short-lived inline presigned download URL for any content-addressed server blob.
+pub const CMD_BLOB_PRESIGN: &str = "homie_blob_presign";
 
 // ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
@@ -234,6 +236,8 @@ pub const EVENT_EXTENSION_SIGNAL: &str = "homie://extension/signal";
 pub const EVENT_WORKSPACE_CHANGED: &str = "homie://workspace/changed";
 /// Pushed whenever [`super::AvatarIntent`] changes.
 pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar/changed";
+/// Pushed at up to 20Hz strictly to `pet` whenever global cursor [`super::AvatarGaze`] changes.
+pub const EVENT_AVATAR_GAZE_CHANGED: &str = "homie://avatar/gaze";
 /// Pushed whenever [`super::SettingsSnapshot`] changes.
 pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
 /// Pushed live while Box 1 (`pet`) is being dragged for 60fps lift tilt & magnetic edge preview.
@@ -282,7 +286,6 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("EXTENSION_CONFIG_PATCH", CMD_EXTENSION_CONFIG_PATCH),
     ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
     ("EXTENSION_CONTROL_CALL", CMD_EXTENSION_CONTROL_CALL),
-    ("EXTENSION_PRESIGN_BLOB", CMD_EXTENSION_PRESIGN_BLOB),
     (
         "EXTENSION_OAUTH_START_LOOPBACK",
         CMD_EXTENSION_OAUTH_START_LOOPBACK,
@@ -331,6 +334,10 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_OPEN_EXTERNAL_URL", CMD_WINDOW_OPEN_EXTERNAL_URL),
     ("WINDOW_REVEAL_PATH", CMD_WINDOW_REVEAL_PATH),
     ("TELEMETRY_OVERVIEW", CMD_TELEMETRY_OVERVIEW),
+    (
+        "TELEMETRY_REPORT_CLIENT_ERROR",
+        CMD_TELEMETRY_REPORT_CLIENT_ERROR,
+    ),
     ("ORACLE_SNAPSHOT", CMD_ORACLE_SNAPSHOT),
     ("ORACLE_PATCH_DEFAULTS", CMD_ORACLE_PATCH_DEFAULTS),
     ("ORACLE_PUT_PROVIDER", CMD_ORACLE_PUT_PROVIDER),
@@ -348,6 +355,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("BLOB_READ_TEXT", CMD_BLOB_READ_TEXT),
     ("BLOB_DOWNLOAD", CMD_BLOB_DOWNLOAD),
     ("BLOB_OPEN_NATIVE", CMD_BLOB_OPEN_NATIVE),
+    ("BLOB_PRESIGN", CMD_BLOB_PRESIGN),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.
@@ -360,6 +368,7 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("EXTENSION_SIGNAL", EVENT_EXTENSION_SIGNAL),
     ("WORKSPACE_CHANGED", EVENT_WORKSPACE_CHANGED),
     ("AVATAR_CHANGED", EVENT_AVATAR_CHANGED),
+    ("AVATAR_GAZE_CHANGED", EVENT_AVATAR_GAZE_CHANGED),
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
     ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
     ("WINDOW_PET_OVERLAY", EVENT_WINDOW_PET_OVERLAY),

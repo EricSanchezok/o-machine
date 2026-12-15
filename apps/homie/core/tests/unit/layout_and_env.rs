@@ -3,11 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
+use o_machine_homie_core::runtime::prune_blob_cache_dir;
 use o_machine_homie_core::{
     ENV_SPECS, HomieLayout, OMACHINE_HOMIE_DIR, OMACHINE_HOMIE_LOG_LEVEL,
     OMACHINE_HOMIE_WORKSPACE_BIN, resolve_env_from, sanitize_download_filename,
 };
+use tempfile::TempDir;
 
 #[test]
 fn env_specs_enforce_canonical_omachine_homie_prefix() {
@@ -109,9 +112,44 @@ fn homie_layout_partitions_settings_machines_tokens_cache_downloads_and_workspac
         PathBuf::from("/Users/demo/.o-machine-homie/cache/blobs")
     );
     assert_eq!(
+        layout.logs_dir(),
+        PathBuf::from("/Users/demo/.o-machine-homie/logs")
+    );
+    assert_eq!(
         layout.default_download_dir(),
         PathBuf::from("/Users/demo/Downloads")
     );
+}
+
+#[test]
+fn prune_blob_cache_dir_evicts_oldest_buckets_by_count_and_bytes() -> crate::TestResult {
+    let dir = TempDir::new()?;
+    let b1 = dir.path().join("bucket_old");
+    let b2 = dir.path().join("bucket_mid");
+    let b3 = dir.path().join("bucket_new");
+    std::fs::create_dir_all(&b1)?;
+    std::fs::write(b1.join("a.bin"), vec![1u8; 64])?;
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::create_dir_all(&b2)?;
+    std::fs::write(b2.join("b.bin"), vec![2u8; 64])?;
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::create_dir_all(&b3)?;
+    std::fs::write(b3.join("c.bin"), vec![3u8; 64])?;
+
+    // Evict down to max 2 buckets (oldest `bucket_old` removed first).
+    prune_blob_cache_dir(dir.path(), 1024, 2);
+    assert!(!b1.exists(), "oldest bucket should be evicted");
+    assert!(b2.exists());
+    assert!(b3.exists());
+
+    // Evict down to max 80 bytes (leaves only newest `bucket_new` at 64 bytes).
+    prune_blob_cache_dir(dir.path(), 80, 10);
+    assert!(
+        !b2.exists(),
+        "second-oldest bucket should be evicted by byte cap"
+    );
+    assert!(b3.exists(), "newest bucket should remain under byte cap");
+    Ok(())
 }
 
 #[test]

@@ -111,7 +111,10 @@ export function EmbodiedBodyLiveTab({
         const hydrated = await Promise.all(
           frames.map(async (frame): Promise<ResolvedFrame> => {
             try {
-              const signed = await homieBridge.presignExtensionBlob({ blobId: frame.blob_id });
+              const signed = await homieBridge.presignBlob({
+                blobId: frame.blob_id,
+                forceRefresh: false,
+              });
               return { frame, url: signed.presignedUrl, error: false };
             } catch {
               return { frame, url: null, error: true };

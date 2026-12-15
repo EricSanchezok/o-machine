@@ -8,7 +8,8 @@
 
 use o_machine_homie_core::contract::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem,
+    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
+    BlobStageUploadsInput, BlobUploadItem,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, State};
@@ -104,4 +105,17 @@ pub(crate) async fn homie_blob_open_native(
             message: format!("failed to open attachment in system app: {err}"),
         })?;
     Ok(out)
+}
+
+/// Mints (or returns a cached) short-lived inline presigned download URL for any server blob.
+#[tauri::command]
+pub(crate) async fn homie_blob_presign(
+    state: State<'_, HomieAppState>,
+    input: BlobPresignInput,
+) -> Result<BlobPresignOutput, HomieErrorPayload> {
+    state
+        .runtime()
+        .presign_blob(&input)
+        .await
+        .map_err(|err| map_err(&err))
 }

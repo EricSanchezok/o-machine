@@ -44,6 +44,8 @@ import type {
 } from '@/bridge/generated';
 import { resolveSkinId } from '@/design/skins';
 
+export type HomieSurfaceKind = 'panel' | 'pet' | 'pet-tray' | 'pet-bubble';
+
 export type PanelTabId =
   | 'chat'
   | 'bots'
@@ -54,7 +56,10 @@ export type PanelTabId =
   | 'settings'
   | `ext:${string}`;
 
+const MAX_RECENT_EXTENSION_SIGNALS = 64;
+
 interface HomieStoreState {
+  surface: HomieSurfaceKind;
   hydrated: boolean;
   panelOpen: boolean;
   petOverlay: PetOverlayState;
@@ -77,8 +82,8 @@ interface HomieStoreState {
   setActiveTab: (tab: PanelTabId) => void;
   exitBotsWorkspace: () => void;
   setCommandOpen: (open: boolean) => void;
-  hydrate: () => Promise<void>;
-  subscribe: (options?: { notifications?: boolean }) => Promise<() => void>;
+  hydrate: (surface?: HomieSurfaceKind) => Promise<void>;
+  subscribe: (surface?: HomieSurfaceKind) => Promise<() => void>;
 
   pairMachine: (input: PairMachineInput) => Promise<MachineSnapshot>;
   connectDirect: (input: DirectConnectInput) => Promise<MachineSnapshot>;
@@ -236,6 +241,13 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
     });
   const activeBots = activeBotsSame ? prev.activeBots : next.activeBots;
 
+  const chatActivity =
+    prev.chatActivity.activeCount === next.chatActivity.activeCount &&
+    prev.chatActivity.kind === next.chatActivity.kind &&
+    prev.chatActivity.lastError === next.chatActivity.lastError
+      ? prev.chatActivity
+      : next.chatActivity;
+
   if (
     prev.connection === next.connection &&
     prev.phase === next.phase &&
@@ -248,7 +260,8 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
     dock === prev.dock &&
     cue === prev.cue &&
     bubbles === prev.bubbles &&
-    activeBots === prev.activeBots
+    activeBots === prev.activeBots &&
+    chatActivity === prev.chatActivity
   ) {
     return prev;
   }
@@ -260,10 +273,32 @@ function stabilizeAvatarIntent(prev: AvatarIntent, next: AvatarIntent): AvatarIn
     cue,
     bubbles,
     activeBots,
+    chatActivity,
+  };
+}
+
+function appendExtensionSignal(
+  prev: ExtensionsSnapshot,
+  incoming: ExtensionSignalEvent,
+): ExtensionsSnapshot {
+  if (prev.recentSignals.some((sig) => sig.id === incoming.id)) {
+    return prev;
+  }
+  const nextSignals =
+    prev.recentSignals.length >= MAX_RECENT_EXTENSION_SIGNALS
+      ? [
+          ...prev.recentSignals.slice(prev.recentSignals.length - MAX_RECENT_EXTENSION_SIGNALS + 1),
+          incoming,
+        ]
+      : [...prev.recentSignals, incoming];
+  return {
+    ...prev,
+    recentSignals: nextSignals,
   };
 }
 
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
+  surface: 'panel',
   hydrated: false,
   panelOpen: false,
   petOverlay: DEFAULT_PET_OVERLAY,
@@ -299,35 +334,62 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
-  hydrate: async () => {
-    const [
-      machine,
-      avatar,
-      chat,
-      bots,
-      extensions,
-      workspace,
-      settings,
-      panelState,
-      petOverlay,
-      uploads,
-    ] = await Promise.all([
-      homieBridge.getMachineSnapshot(),
-      homieBridge.getAvatarSnapshot(),
-      homieBridge.getChatSnapshot(),
-      homieBridge.getBotsSnapshot(),
-      homieBridge.getExtensionsSnapshot(),
-      homieBridge.getWorkspaceSnapshot(),
-      homieBridge.getSettingsSnapshot(),
-      homieBridge.getPanelWindowState(),
-      homieBridge.getPetOverlayState(),
-      homieBridge.getBlobUploadSnapshot(),
-    ]);
+  hydrate: async (surface = 'panel') => {
+    if (surface === 'pet' || surface === 'pet-bubble') {
+      const [avatar, settings, petOverlay] = await Promise.all([
+        homieBridge.getAvatarSnapshot(),
+        homieBridge.getSettingsSnapshot(),
+        homieBridge.getPetOverlayState(),
+      ]);
+      applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
+      set({
+        surface,
+        hydrated: true,
+        avatar,
+        settings,
+        petOverlay,
+      });
+      return;
+    }
+
+    if (surface === 'pet-tray') {
+      const [avatar, settings, petOverlay, panelState, uploads] = await Promise.all([
+        homieBridge.getAvatarSnapshot(),
+        homieBridge.getSettingsSnapshot(),
+        homieBridge.getPetOverlayState(),
+        homieBridge.getPanelWindowState(),
+        homieBridge.getBlobUploadSnapshot(),
+      ]);
+      applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
+      set({
+        surface,
+        hydrated: true,
+        avatar,
+        settings,
+        petOverlay,
+        panelOpen: panelState.open,
+        blobUploads: indexBlobUploads(uploads),
+      });
+      return;
+    }
+
+    const [machine, avatar, chat, bots, extensions, workspace, settings, panelState, uploads] =
+      await Promise.all([
+        homieBridge.getMachineSnapshot(),
+        homieBridge.getAvatarSnapshot(),
+        homieBridge.getChatSnapshot(),
+        homieBridge.getBotsSnapshot(),
+        homieBridge.getExtensionsSnapshot(),
+        homieBridge.getWorkspaceSnapshot(),
+        homieBridge.getSettingsSnapshot(),
+        homieBridge.getPanelWindowState(),
+        homieBridge.getBlobUploadSnapshot(),
+      ]);
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
     set({
+      surface,
       hydrated: true,
       panelOpen: panelState.open,
-      petOverlay,
       machine,
       avatar,
       chat,
@@ -339,76 +401,98 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     });
   },
 
-  subscribe: async (options) => {
-    const allowNotifications = options?.notifications ?? true;
-
-    const unlisteners = await Promise.all([
-      homieBridge.onEvent<MachineSnapshot>(HOMIE_EVENTS.MACHINE_CHANGED, (machine) => {
-        set((prev) => applyMachineUpdate(prev, machine));
-      }),
+  subscribe: async (surface = 'panel') => {
+    set({ surface });
+    const listenerPromises: Array<Promise<() => void>> = [
       homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
-        const prevTopId = get().avatar.bubbles[0]?.id;
-        const nextTop = avatar.bubbles[0];
-        if (allowNotifications && nextTop && nextTop.id !== prevTopId && !avatar.dnd) {
-          void homieBridge.notifyIfHidden('Homie', nextTop.text);
+        if (surface === 'panel') {
+          const prevTopId = get().avatar.bubbles[0]?.id;
+          const nextTop = avatar.bubbles[0];
+          if (nextTop && nextTop.id !== prevTopId && !avatar.dnd) {
+            void homieBridge.notifyIfHidden('Homie', nextTop.text);
+          }
         }
         set((prev) => ({ avatar: stabilizeAvatarIntent(prev.avatar, avatar) }));
-      }),
-      homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
-        set({ chat });
-      }),
-      homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
-        const prevFailedIds = new Set(
-          get()
-            .bots.bots.filter((b) => b.status === 'failed')
-            .map((b) => b.id),
-        );
-        const newlyFailed = bots.bots.find(
-          (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
-        );
-        if (allowNotifications && newlyFailed && !get().settings.preferences.dnd) {
-          void homieBridge.notifyIfHidden(
-            newlyFailed.name,
-            newlyFailed.statusNote ?? '任务执行异常',
-          );
-        }
-        set({ bots });
-      }),
-      homieBridge.onEvent<BotThreadSnapshot | null>(
-        HOMIE_EVENTS.BOT_THREAD_CHANGED,
-        (botThread) => {
-          set({ botThread });
-        },
-      ),
-      homieBridge.onEvent<OracleSnapshot>(HOMIE_EVENTS.ORACLE_CHANGED, (oracle) => {
-        set({ oracle });
-      }),
-      homieBridge.onEvent<ExtensionsSnapshot>(HOMIE_EVENTS.EXTENSION_CHANGED, (extensions) => {
-        set({ extensions });
-      }),
-      homieBridge.onEvent<ExtensionSignalEvent>(HOMIE_EVENTS.EXTENSION_SIGNAL, () => {
-        const cur = get().activeTab;
-        if (cur !== 'extensions' && !cur.startsWith('ext:')) {
-          set({ hasUnreadSignal: true });
-        }
-      }),
-      homieBridge.onEvent<LocalWorkspaceState>(HOMIE_EVENTS.WORKSPACE_CHANGED, (workspace) => {
-        set({ workspace });
       }),
       homieBridge.onEvent<SettingsSnapshot>(HOMIE_EVENTS.SETTINGS_CHANGED, (settings) => {
         applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
         set({ settings });
       }),
-      homieBridge.onEvent<PanelWindowState>(HOMIE_EVENTS.WINDOW_PANEL_STATE, (state) => {
-        set({ panelOpen: state.open });
-      }),
-      homieBridge.onEvent<PetOverlayState>(HOMIE_EVENTS.WINDOW_PET_OVERLAY, (petOverlay) => {
-        set({ petOverlay });
-      }),
-      homieBridge.onEvent<BlobUploadItem[]>(HOMIE_EVENTS.BLOB_UPLOADS_CHANGED, (uploads) => {
-        set({ blobUploads: indexBlobUploads(uploads) });
-      }),
-    ]);
+    ];
+
+    if (surface === 'pet' || surface === 'pet-tray' || surface === 'pet-bubble') {
+      listenerPromises.push(
+        homieBridge.onEvent<PetOverlayState>(HOMIE_EVENTS.WINDOW_PET_OVERLAY, (petOverlay) => {
+          set({ petOverlay });
+        }),
+      );
+    }
+
+    if (surface === 'panel' || surface === 'pet-tray') {
+      listenerPromises.push(
+        homieBridge.onEvent<PanelWindowState>(HOMIE_EVENTS.WINDOW_PANEL_STATE, (state) => {
+          set({ panelOpen: state.open });
+        }),
+        homieBridge.onEvent<BlobUploadItem[]>(HOMIE_EVENTS.BLOB_UPLOADS_CHANGED, (uploads) => {
+          set({ blobUploads: indexBlobUploads(uploads) });
+        }),
+      );
+    }
+
+    if (surface === 'panel') {
+      listenerPromises.push(
+        homieBridge.onEvent<MachineSnapshot>(HOMIE_EVENTS.MACHINE_CHANGED, (machine) => {
+          set((prev) => applyMachineUpdate(prev, machine));
+        }),
+        homieBridge.onEvent<ChatSnapshot>(HOMIE_EVENTS.CHAT_CHANGED, (chat) => {
+          set({ chat });
+        }),
+        homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
+          const prevFailedIds = new Set(
+            get()
+              .bots.bots.filter((b) => b.status === 'failed')
+              .map((b) => b.id),
+          );
+          const newlyFailed = bots.bots.find(
+            (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
+          );
+          if (newlyFailed && !get().settings.preferences.dnd) {
+            void homieBridge.notifyIfHidden(
+              newlyFailed.name,
+              newlyFailed.statusNote ?? '任务执行异常',
+            );
+          }
+          set({ bots });
+        }),
+        homieBridge.onEvent<BotThreadSnapshot | null>(
+          HOMIE_EVENTS.BOT_THREAD_CHANGED,
+          (botThread) => {
+            set({ botThread });
+          },
+        ),
+        homieBridge.onEvent<OracleSnapshot>(HOMIE_EVENTS.ORACLE_CHANGED, (oracle) => {
+          set({ oracle });
+        }),
+        homieBridge.onEvent<ExtensionsSnapshot>(HOMIE_EVENTS.EXTENSION_CHANGED, (extensions) => {
+          set({ extensions });
+        }),
+        homieBridge.onEvent<ExtensionSignalEvent>(HOMIE_EVENTS.EXTENSION_SIGNAL, (signal) => {
+          set((prev) => {
+            const cur = prev.activeTab;
+            const markUnread = cur !== 'extensions' && !cur.startsWith('ext:');
+            return {
+              extensions: appendExtensionSignal(prev.extensions, signal),
+              hasUnreadSignal: markUnread ? true : prev.hasUnreadSignal,
+            };
+          });
+        }),
+        homieBridge.onEvent<LocalWorkspaceState>(HOMIE_EVENTS.WORKSPACE_CHANGED, (workspace) => {
+          set({ workspace });
+        }),
+      );
+    }
+
+    const unlisteners = await Promise.all(listenerPromises);
     return () => {
       for (const unlisten of unlisteners) unlisten();
     };
@@ -452,14 +536,16 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   sendMessage: async (input) => {
     const chat = await homieBridge.sendMessage(input);
-    set((prev) => {
-      const prevMaxId = prev.chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
-      const nextMaxId = chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
-      if (prevMaxId > nextMaxId || prev.chat.messages.length > chat.messages.length) {
-        return prev;
-      }
-      return { chat };
-    });
+    if (get().surface === 'panel') {
+      set((prev) => {
+        const prevMaxId = prev.chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
+        const nextMaxId = chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
+        if (prevMaxId > nextMaxId || prev.chat.messages.length > chat.messages.length) {
+          return prev;
+        }
+        return { chat };
+      });
+    }
     return chat;
   },
 
@@ -668,28 +754,28 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 }));
 
 /**
- * Shared window-surface store bootstrap: attaches live event listeners BEFORE hydrating snapshots
- * so fast events emitted mid-hydration are never overwritten by stale snapshots.
+ * Declarative per-surface store bootstrap: attaches strictly the live event listeners required by
+ * `surface` BEFORE hydrating its minimal snapshot slice, keeping Pet satellite WebViews lean and
+ * guaranteeing `panel` is the sole OS notification dispatcher.
  */
-export function useHomieSurfaceSync(options?: { notifications?: boolean }): void {
-  const notifications = options?.notifications ?? true;
+export function useHomieSurfaceSync(surface: HomieSurfaceKind): void {
   const hydrate = useHomieStore((s) => s.hydrate);
   const subscribe = useHomieStore((s) => s.subscribe);
 
   useEffect(() => {
     let disposed = false;
     let cleanup: (() => void) | undefined;
-    void subscribe({ notifications }).then((unlisten) => {
+    void subscribe(surface).then((unlisten) => {
       if (disposed) {
         unlisten();
         return;
       }
       cleanup = unlisten;
-      void hydrate();
+      void hydrate(surface);
     });
     return () => {
       disposed = true;
       cleanup?.();
     };
-  }, [hydrate, notifications, subscribe]);
+  }, [hydrate, subscribe, surface]);
 }

@@ -1,6 +1,7 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, motion } from 'motion/react';
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { BlobUploadItem, ChatPart } from '@/bridge/generated';
 import {
   isTextPreviewableAttachment,
@@ -17,6 +18,145 @@ import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
 const RING_RADIUS = 7.2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+const inFlightPresignRefresh = new Map<string, Promise<string | null>>();
+
+/**
+ * Deduplicated one-shot presigned URL refresher for expired inline media (`TTL = 240s`).
+ * Concurrent `<img>`/`<video>` elements pointing at the same `blobId` share one IPC call.
+ */
+export function refreshPresignedBlobUrl(blobId: string): Promise<string | null> {
+  if (!isTauriRuntime() || !blobId) {
+    return Promise.resolve(null);
+  }
+  const existing = inFlightPresignRefresh.get(blobId);
+  if (existing) {
+    return existing;
+  }
+  const req = homieBridge
+    .presignBlob({ blobId, forceRefresh: true })
+    .then((res) => res.presignedUrl)
+    .catch(() => null)
+    .finally(() => {
+      inFlightPresignRefresh.delete(blobId);
+    });
+  inFlightPresignRefresh.set(blobId, req);
+  return req;
+}
+
+export interface ResilientBlobImageProps {
+  blobId: string;
+  initialSrc?: string | null;
+  alt: string;
+  className?: string;
+  loading?: 'eager' | 'lazy';
+  onResolvedSrc?: (url: string) => void;
+  fallback?: ReactNode;
+}
+
+/**
+ * Resilient `<img>` that transparently re-mints an expired short-lived `blob.presign` URL once
+ * on load error (or on mount when opened without a pre-warmed URL).
+ */
+export function ResilientBlobImage({
+  blobId,
+  initialSrc,
+  alt,
+  className,
+  loading = 'lazy',
+  onResolvedSrc,
+  fallback = null,
+}: ResilientBlobImageProps) {
+  const sourceKey = `${blobId}:${initialSrc ?? ''}`;
+  const [override, setOverride] = useState<{
+    key: string;
+    src: string | null;
+    failed: boolean;
+  } | null>(null);
+  const retriedKeyRef = useRef<string | null>(null);
+  const onResolvedRef = useRef(onResolvedSrc);
+  onResolvedRef.current = onResolvedSrc;
+
+  const activeOverride = override?.key === sourceKey ? override : null;
+  const src = activeOverride ? activeOverride.src : (initialSrc ?? null);
+  const failed = activeOverride ? activeOverride.failed : false;
+
+  useEffect(() => {
+    if (src || !blobId || failed || retriedKeyRef.current === sourceKey) return;
+    retriedKeyRef.current = sourceKey;
+    let cancelled = false;
+    void refreshPresignedBlobUrl(blobId).then((fresh) => {
+      if (cancelled) return;
+      setOverride({ key: sourceKey, src: fresh, failed: !fresh });
+      if (fresh) {
+        onResolvedRef.current?.(fresh);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [blobId, failed, sourceKey, src]);
+
+  function handleError() {
+    if (retriedKeyRef.current === sourceKey) {
+      setOverride({ key: sourceKey, src: null, failed: true });
+      return;
+    }
+    retriedKeyRef.current = sourceKey;
+    void refreshPresignedBlobUrl(blobId).then((fresh) => {
+      setOverride({ key: sourceKey, src: fresh, failed: !fresh });
+      if (fresh) {
+        onResolvedRef.current?.(fresh);
+      }
+    });
+  }
+
+  if (failed || !blobId) {
+    return <>{fallback}</>;
+  }
+  if (!src) {
+    return null;
+  }
+
+  return <img src={src} alt={alt} loading={loading} onError={handleError} className={className} />;
+}
+
+function ResilientBlobVideo({
+  blobId,
+  initialSrc,
+  className,
+}: {
+  blobId: string;
+  initialSrc: string;
+  className?: string;
+}) {
+  const sourceKey = `${blobId}:${initialSrc}`;
+  const [override, setOverride] = useState<{ key: string; src: string } | null>(null);
+  const retriedKeyRef = useRef<string | null>(null);
+  const src = override?.key === sourceKey ? override.src : initialSrc;
+
+  function handleError() {
+    if (retriedKeyRef.current === sourceKey) return;
+    retriedKeyRef.current = sourceKey;
+    void refreshPresignedBlobUrl(blobId).then((fresh) => {
+      if (fresh) {
+        setOverride({ key: sourceKey, src: fresh });
+      }
+    });
+  }
+
+  return (
+    // biome-ignore lint/a11y/useMediaCaption: user-uploaded personal video attachments have no caption track
+    <video
+      src={src}
+      controls
+      preload="metadata"
+      playsInline
+      onError={handleError}
+      className={className}
+    />
+  );
+}
 
 export type AttachmentChatPart = Extract<ChatPart, { type: 'attachment' }>;
 
@@ -624,8 +764,9 @@ export function MessageAttachmentGroup({
           }
           className="block cursor-pointer overflow-hidden rounded-md shadow-float transition-opacity outline-none hover:opacity-92"
         >
-          <img
-            src={singleImage.presignedUrl}
+          <ResilientBlobImage
+            blobId={singleImage.blobId}
+            initialSrc={singleImage.presignedUrl}
             alt={singleImage.name ?? 'attachment'}
             loading="lazy"
             className="max-h-56 max-w-64 rounded-md object-cover"
@@ -651,8 +792,9 @@ export function MessageAttachmentGroup({
               }
               className="block cursor-pointer overflow-hidden rounded-md shadow-float transition-opacity outline-none hover:opacity-92"
             >
-              <img
-                src={img.presignedUrl}
+              <ResilientBlobImage
+                blobId={img.blobId}
+                initialSrc={img.presignedUrl}
                 alt={img.name ?? 'attachment'}
                 loading="lazy"
                 className="h-32 w-32 rounded-md object-cover"
@@ -667,12 +809,9 @@ export function MessageAttachmentGroup({
           key={`${msgId}-vid-${vid.blobId}`}
           className={cn('flex max-w-full flex-col gap-1', align === 'end' && 'items-end')}
         >
-          {/* biome-ignore lint/a11y/useMediaCaption: user-uploaded personal video attachments have no caption track */}
-          <video
-            src={vid.presignedUrl}
-            controls
-            preload="metadata"
-            playsInline
+          <ResilientBlobVideo
+            blobId={vid.blobId}
+            initialSrc={vid.presignedUrl}
             className="max-h-56 max-w-full rounded-md bg-wash shadow-float"
           />
           <button

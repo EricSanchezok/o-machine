@@ -144,6 +144,11 @@ impl ChatState {
         self.aggregate_activity().1
     }
 
+    /// Returns the lightweight active Foreground presence snapshot without cloning messages.
+    pub fn chat_activity(&self) -> ChatActivity {
+        self.aggregate_activity().0
+    }
+
     /// Name of the capability/tool currently executing across active trajectories, if any.
     pub fn active_capability(&self) -> Option<String> {
         self.aggregate_activity().2
@@ -627,8 +632,21 @@ impl ChatState {
         (!compact.is_empty()).then_some(compact)
     }
 
-    /// Records a newly minted presigned URL and patches any referencing messages in place.
+    /// Returns a fresh cached presigned URL `(url, expires_at_ms)` if still safely before expiry.
+    pub fn cached_presigned_url(&self, blob_id: &str) -> Option<(String, i64)> {
+        let now_ms = now_epoch_ms();
+        self.presign_cache
+            .get(blob_id)
+            .filter(|entry| entry.expires_at_ms - now_ms > PRESIGN_REFRESH_MARGIN_MS)
+            .map(|entry| (entry.url.clone(), entry.expires_at_ms))
+    }
+
+    /// Records a newly minted presigned URL, prunes expired tickets, and patches any referencing
+    /// messages in place.
     pub fn record_presigned_url(&mut self, blob_id: &str, url: &str, expires_at_ms: i64) {
+        let now_ms = now_epoch_ms();
+        self.presign_cache
+            .retain(|_, entry| entry.expires_at_ms > now_ms);
         self.presign_cache.insert(
             blob_id.to_owned(),
             CachedPresign {
@@ -877,16 +895,28 @@ impl ChatState {
 
     fn trim_history_if_needed(&mut self) {
         if self.event_to_turn.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.event_to_turn.clear();
+            let active_turns = &self.active_turns;
+            let live_delivery = &self.live_delivery;
+            self.event_to_turn.retain(|ev_id, turn_id| {
+                live_delivery.contains_key(ev_id) || active_turns.contains_key(turn_id)
+            });
         }
         if self.coalesced_into.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.coalesced_into.clear();
+            let active_turns = &self.active_turns;
+            let mut referenced_turns: HashSet<u64> = self.event_to_turn.values().copied().collect();
+            referenced_turns.extend(active_turns.keys().copied());
+            self.coalesced_into.retain(|from_id, to_id| {
+                referenced_turns.contains(from_id) || active_turns.contains_key(to_id)
+            });
         }
         if self.ended_turns.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.ended_turns.clear();
+            let referenced: HashSet<u64> = self.event_to_turn.values().copied().collect();
+            self.ended_turns.retain(|tid| referenced.contains(tid));
         }
         if self.ended_turn_errors.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.ended_turn_errors.clear();
+            let referenced: HashSet<u64> = self.event_to_turn.values().copied().collect();
+            self.ended_turn_errors
+                .retain(|tid, _| referenced.contains(tid));
         }
     }
 }

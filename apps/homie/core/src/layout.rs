@@ -9,6 +9,8 @@
 //! ~/.o-machine-homie/         (0700)
 //! ├── settings.toml           Non-secret UI, hotkey, theme, and local-workspace preferences
 //! ├── machines.toml           Non-secret paired O-Machine server profiles
+//! ├── logs/                   (0700) Daily rolling redacted desktop logs (7-day retention)
+//! ├── cache/blobs/            Bounded content-addressed native-preview attachment cache
 //! ├── tokens/                 (0700)
 //! │   └── <name>.token        (0600) Per-machine & sidecar bearer secrets
 //! └── workspace/              Default sandboxed directory for optional local workspace sidecar
@@ -26,6 +28,8 @@ pub const MACHINES_CONFIG_FILE: &str = "machines.toml";
 pub const TOKENS_DIR_NAME: &str = "tokens";
 /// Default isolated directory for Homie's opt-in local `oms-ext-workspace` sidecar.
 pub const WORKSPACE_DIR_NAME: &str = "workspace";
+/// Subdirectory storing daily rolling redacted desktop diagnostic logs (`0700`).
+pub const LOGS_DIR_NAME: &str = "logs";
 /// Subdirectory caching content-addressed attachment blobs opened with native OS apps.
 pub const CACHE_DIR_NAME: &str = "cache";
 /// Leaf subdirectory inside `cache/` holding content-addressed blob copies.
@@ -36,6 +40,7 @@ pub const BLOBS_CACHE_SUBDIR: &str = "blobs";
 pub struct HomieLayout {
     root: PathBuf,
     tokens: PathBuf,
+    logs: PathBuf,
     workspace: PathBuf,
     blob_cache: PathBuf,
     default_downloads: PathBuf,
@@ -58,12 +63,14 @@ impl HomieLayout {
     ) -> Self {
         let root = normalize_lexical(&root_dir.into());
         let tokens = root.join(TOKENS_DIR_NAME);
+        let logs = root.join(LOGS_DIR_NAME);
         let workspace = root.join(WORKSPACE_DIR_NAME);
         let blob_cache = root.join(CACHE_DIR_NAME).join(BLOBS_CACHE_SUBDIR);
         let default_downloads = normalize_lexical(&default_downloads.into());
         Self {
             root,
             tokens,
+            logs,
             workspace,
             blob_cache,
             default_downloads,
@@ -92,6 +99,12 @@ impl HomieLayout {
     #[inline]
     pub fn tokens_dir(&self) -> &Path {
         &self.tokens
+    }
+
+    /// Directory containing daily rolling redacted desktop logs (`logs/`).
+    #[inline]
+    pub fn logs_dir(&self) -> &Path {
+        &self.logs
     }
 
     /// Default sandboxed working directory for the optional bundled workspace sidecar.

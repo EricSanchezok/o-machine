@@ -24,8 +24,8 @@ pub use env::{
 };
 pub use error::{HomieError, HomieErrorPayload, Result};
 pub use layout::{
-    BLOBS_CACHE_SUBDIR, CACHE_DIR_NAME, HomieLayout, MACHINES_CONFIG_FILE, SETTINGS_FILE_NAME,
-    TOKENS_DIR_NAME, WORKSPACE_DIR_NAME,
+    BLOBS_CACHE_SUBDIR, CACHE_DIR_NAME, HomieLayout, LOGS_DIR_NAME, MACHINES_CONFIG_FILE,
+    SETTINGS_FILE_NAME, TOKENS_DIR_NAME, WORKSPACE_DIR_NAME,
 };
 pub use runtime::{
     ForegroundActivity, HomieRuntime, RuntimeSignals, reduce_avatar_intent,

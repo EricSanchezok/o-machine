@@ -32,6 +32,11 @@ export const DEFAULT_AVATAR: AvatarIntent = {
   unreadCount: 0,
   dnd: false,
   bubbles: [],
+  chatActivity: {
+    activeCount: 0,
+    kind: 'idle',
+    lastError: null,
+  },
 };
 
 export const DEFAULT_CHAT: ChatSnapshot = {
@@ -122,6 +127,7 @@ export const DEFAULT_SETTINGS: SettingsSnapshot = {
   },
   dataDir: '~/.o-machine-homie',
   resolvedDownloadDir: '~/Downloads',
+  logsDir: '~/.o-machine-homie/logs',
 };
 
 export const DEFAULT_PET_OVERLAY: PetOverlayState = {

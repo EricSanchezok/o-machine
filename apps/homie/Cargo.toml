@@ -30,6 +30,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time", "macros", "fs", "process", "io-util", "net"] }
 toml = "1.2"
 tracing = "0.1"
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
 ts-rs = { version = "12.0.1", features = ["serde-compat"] }
 zeroize = { version = "1.9", features = ["derive"] }

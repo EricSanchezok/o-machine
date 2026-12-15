@@ -6,7 +6,8 @@
 
 use crate::contract::{
     AvatarBotIndicator, AvatarBotStatus, AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent,
-    AvatarMood, AvatarPhase, BotRunState, BotSummary, ConnectionState, PetBubble, PetDockState,
+    AvatarMood, AvatarPhase, BotRunState, BotSummary, ChatActivity, ConnectionState, PetBubble,
+    PetDockState,
 };
 
 /// Orthogonal Foreground conversational activity state.
@@ -35,6 +36,8 @@ pub struct RuntimeSignals {
     pub dnd: bool,
     /// Active Foreground conversational phase.
     pub activity: ForegroundActivity,
+    /// Lightweight active Foreground turn presence mirrored onto [`AvatarIntent`].
+    pub chat_activity: ChatActivity,
     /// Name of the capability/tool currently executing, if any.
     pub active_capability: Option<String>,
     /// Whether the user is actively typing inside Box 2 (`panel`)'s chat composer.
@@ -145,5 +148,6 @@ pub fn reduce_avatar_intent(signals: &RuntimeSignals) -> AvatarIntent {
         unread_count: signals.unread_count,
         dnd: signals.dnd,
         bubbles,
+        chat_activity: signals.chat_activity.clone(),
     }
 }
