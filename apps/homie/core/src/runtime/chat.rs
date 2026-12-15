@@ -753,6 +753,7 @@ impl ChatState {
 
     fn aggregate_activity(&self) -> (ChatActivity, ForegroundActivity, Option<String>) {
         let mut active_turn_count: usize = 0;
+        let mut unseen_bound_turns: usize = 0;
         let mut best_fg = ForegroundActivity::Idle;
         let mut best_cap: Option<String> = None;
 
@@ -761,6 +762,13 @@ impl ChatState {
                 continue;
             }
             active_turn_count += 1;
+            if !turn.trigger_event_ids.is_empty()
+                && turn.trigger_event_ids.iter().all(|ev_id| {
+                    !self.committed.contains_key(ev_id) && !self.live_delivery.contains_key(ev_id)
+                })
+            {
+                unseen_bound_turns += 1;
+            }
             if activity_rank(turn.activity) > activity_rank(best_fg) {
                 best_fg = turn.activity;
                 best_cap.clone_from(&turn.active_capability);
@@ -774,7 +782,8 @@ impl ChatState {
                 p.acked_event_id.is_none()
                     && matches!(p.message.delivery, ChatDeliveryState::Sending)
             })
-            .count();
+            .count()
+            .saturating_sub(unseen_bound_turns);
         let delivered_waiting_count = self
             .live_delivery
             .values()

@@ -527,3 +527,32 @@ fn trim_history_preserves_active_turn_mappings_across_high_turn_volume() {
         ChatDeliveryState::Settled
     );
 }
+
+#[test]
+fn trajectory_bound_before_ack_keeps_active_count_monotonic_without_blip() {
+    let mut chat = ChatState::default();
+    chat.record_pending(
+        "k-race".to_owned(),
+        vec![ChatPart::Text {
+            text: "hello".to_owned(),
+        }],
+        None,
+    );
+    assert_eq!(chat.chat_activity().active_count, 1);
+
+    // `TrajectoryBound` arrives before `Ack` and before `Event`: must stay 1, never blip to 2.
+    let _ = chat.apply_stream_frame(
+        77,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(501))],
+            base_version: 1,
+        },
+    );
+    assert_eq!(chat.chat_activity().active_count, 1);
+
+    chat.apply_ack("k-race", 501);
+    assert_eq!(chat.chat_activity().active_count, 1);
+
+    let _ = chat.ingest_live_event(&sample_user_event(501, "hello", Some("k-race"), None));
+    assert_eq!(chat.chat_activity().active_count, 1);
+}
