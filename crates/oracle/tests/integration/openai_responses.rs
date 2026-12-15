@@ -217,16 +217,28 @@ async fn openai_responses_encodes_multimodal_function_call_output_arrays_and_tex
     assert_eq!(fco_media["call_id"], "c_media");
     assert_eq!(fco_media["output"][0]["type"], "input_text");
     assert_eq!(fco_media["output"][0]["text"], "loaded");
-    assert_eq!(fco_media["output"][1]["type"], "input_image");
+    assert_eq!(fco_media["output"][1]["type"], "input_text");
     assert!(
-        fco_media["output"][1]["image_url"]
+        fco_media["output"][1]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[attachment blob_id=") && t.contains("image/png"))
+    );
+    assert_eq!(fco_media["output"][2]["type"], "input_image");
+    assert!(
+        fco_media["output"][2]["image_url"]
             .as_str()
             .is_some_and(|u| u.starts_with("data:image/png;base64,"))
     );
-    assert_eq!(fco_media["output"][2]["type"], "input_file");
-    assert_eq!(fco_media["output"][2]["filename"], "report.pdf");
+    assert_eq!(fco_media["output"][3]["type"], "input_text");
     assert!(
-        fco_media["output"][2]["file_data"]
+        fco_media["output"][3]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[attachment blob_id=") && t.contains("report.pdf"))
+    );
+    assert_eq!(fco_media["output"][4]["type"], "input_file");
+    assert_eq!(fco_media["output"][4]["filename"], "report.pdf");
+    assert!(
+        fco_media["output"][4]["file_data"]
             .as_str()
             .is_some_and(|u| u.starts_with("data:application/pdf;base64,"))
     );
@@ -235,7 +247,13 @@ async fn openai_responses_encodes_multimodal_function_call_output_arrays_and_tex
     assert_eq!(input[5]["output"], "pong");
     assert_eq!(input[6]["call_id"], "c_err_img");
     assert_eq!(input[6]["output"][0]["text"], "[tool_error]");
-    assert_eq!(input[6]["output"][1]["type"], "input_image");
+    assert_eq!(input[6]["output"][1]["type"], "input_text");
+    assert!(
+        input[6]["output"][1]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[attachment blob_id="))
+    );
+    assert_eq!(input[6]["output"][2]["type"], "input_image");
     Ok(())
 }
 

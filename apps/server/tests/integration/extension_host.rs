@@ -287,7 +287,9 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::default(),
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 }],
+                requires: Vec::new(),
             }])
             .with_control_services([proto::ControlServiceSpec::new("probe")]);
     let probe_connector = AutoExtConnector::spawn(ext_data_dir.clone(), probe_reg);

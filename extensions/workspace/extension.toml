@@ -22,7 +22,7 @@ upcalls = ["capability", "hook", "control", "signal"]
 hook_points = ["before_infer"]
 control_provide = ["$self"]
 signal_emit = ["$self"]
-syscalls = ["storage", "skills"]
+syscalls = ["storage", "skills", "capability_invoke"]
 
 [config]
 schema_version = 1

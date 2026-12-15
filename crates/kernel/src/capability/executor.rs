@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use proto::capability::{CapabilityCall, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
+use proto::control::BotCapabilityInvokeResponse;
 use proto::event::{EventKind, Part};
 use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
 use proto::policy::BotPolicy;
@@ -21,7 +23,7 @@ use crate::cancel::CancelToken;
 use crate::capability::guard::run_with_idle_timeout;
 use crate::capability::offload::offload_oversized_parts;
 use crate::capability::registry::{
-    Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
+    Caller, Capability, CapabilityRegistry, InvocationChannel, InvokeContext, ResolvedCapability,
 };
 use crate::capability::staging::{
     ExecutionMode, ResourceAccess, StagedAction, format_staged_receipt, resolve_scoped_access,
@@ -112,7 +114,15 @@ pub(crate) async fn execute_batch(
 
     let prevalidated: Vec<std::result::Result<ResolvedCapability, String>> = calls
         .iter()
-        .map(|call| prevalidate_call(deps.registry, call, caller, deps.bot_policy))
+        .map(|call| {
+            prevalidate_call(
+                deps.registry,
+                call,
+                caller,
+                deps.bot_policy,
+                InvocationChannel::DirectTool,
+            )
+        })
         .collect();
 
     if mode == ExecutionMode::Speculative {
@@ -223,7 +233,13 @@ pub(crate) async fn execute_staged_action(
         action.name.clone(),
         action.args.clone(),
     );
-    let outcome = match prevalidate_call(deps.registry, &call, caller, deps.bot_policy) {
+    let outcome = match prevalidate_call(
+        deps.registry,
+        &call,
+        caller,
+        deps.bot_policy,
+        InvocationChannel::DirectTool,
+    ) {
         Ok(resolved) => {
             let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
             let shared_labels = deps
@@ -265,6 +281,78 @@ pub(crate) async fn execute_staged_action(
         staged: false,
         access: outcome.access,
         staged_action: None,
+    }
+}
+
+/// Monotonic synthetic `call_id` counter for out-of-turn `CliBridge` invocations so hooks and
+/// telemetry receive a unique non-empty correlation ID without touching `EventStore`.
+static NEXT_BRIDGE_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Hard inline-payload ceiling (`1 MiB`) for `CliBridge` (`capability.bot_invoke`) responses so
+/// structured script outputs (such as terrain height grids) stream raw to `stdout` without
+/// premature blob offloading while remaining well inside the `2 MiB` Control Plane frame limit.
+pub(crate) const MAX_CLI_BRIDGE_INLINE_BYTES: usize = 1024 * 1024;
+
+/// Executes one Bot capability directly through the canonical
+/// `prevalidate_call(CliBridge)` → `BeforeCapability` → lease → `invoke` → `AfterCapability`
+/// pipeline without appending polling noise onto `Timeline::Bot`.
+pub(crate) async fn execute_bot_capability(
+    deps: BatchDeps<'_>,
+    capability_name: &str,
+    args: Value,
+    caller: &Caller,
+    cancel: &CancelToken,
+) -> BotCapabilityInvokeResponse {
+    if cancel.is_cancelled() {
+        return BotCapabilityInvokeResponse {
+            parts: vec![Part::text(format_cancelled(capability_name))],
+            is_error: true,
+        };
+    }
+
+    let seq = NEXT_BRIDGE_CALL_ID.fetch_add(1, Ordering::Relaxed);
+    let call_id = format!("cli_bridge_{seq}");
+    let call = CapabilityCall::new(call_id.clone(), capability_name.to_owned(), args);
+    let outcome = match prevalidate_call(
+        deps.registry,
+        &call,
+        caller,
+        deps.bot_policy,
+        InvocationChannel::CliBridge,
+    ) {
+        Ok(resolved) => {
+            let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
+            let shared_labels = deps
+                .bot_labels
+                .map_or_else(|| Arc::clone(empty_bot_labels()), Arc::clone);
+            let invoke_ctx =
+                InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+                    .with_bot_policy(shared_policy)
+                    .with_bot_labels(shared_labels);
+            execute_call(
+                CallDeps {
+                    registry: deps.registry,
+                    hooks: deps.hooks,
+                    telemetry: deps.telemetry,
+                    clock: deps.clock,
+                    metrics: deps.metrics,
+                    idle_timeout: deps.idle_timeout,
+                    max_inline_bytes: deps.max_inline_bytes.max(MAX_CLI_BRIDGE_INLINE_BYTES),
+                },
+                &call_id,
+                capability_name,
+                resolved,
+                call.args,
+                invoke_ctx,
+            )
+            .await
+        }
+        Err(diagnostic) => failed_outcome(deps.metrics, diagnostic),
+    };
+
+    BotCapabilityInvokeResponse {
+        parts: outcome.parts,
+        is_error: outcome.is_error,
     }
 }
 
@@ -362,16 +450,18 @@ fn assemble_batch_outcomes(
     results
 }
 
-/// Runs the single pre-execution choke point: caller resolution (exposure + `BotPolicy`),
-/// honest JSON-object parse error short-circuit, and precompiled JSON Schema validation.
+/// Runs the single pre-execution choke point: caller resolution (exposure + `BotPolicy` +
+/// prerequisites + invocation channel), honest JSON-object parse error short-circuit, and
+/// precompiled JSON Schema validation.
 fn prevalidate_call(
     registry: &CapabilityRegistry,
     call: &CapabilityCall,
     caller: &Caller,
     bot_policy: Option<&BotPolicy>,
+    channel: InvocationChannel,
 ) -> std::result::Result<ResolvedCapability, String> {
     let resolved = registry
-        .resolve_for_caller(&call.name, caller, bot_policy)
+        .resolve_for_caller(&call.name, caller, bot_policy, channel)
         .map_err(|rejection| format_resolve_rejection(&rejection))?;
 
     if let Some(parse_err) = call.args_parse_error.as_deref() {

@@ -215,11 +215,14 @@ fn encode_function_response(
     let mut attachment_refs = Vec::new();
     let mut used_names = HashSet::new();
 
-    for (idx, part) in resolved.iter().enumerate() {
+    for part in resolved {
         match part {
             ResolvedPart::Text(text) => text_lines.push(text.as_str()),
-            ResolvedPart::Binary { mime, name, bytes } => {
-                let display_name = unique_display_name(name.as_deref(), idx, &mut used_names);
+            ResolvedPart::Binary {
+                mime, name, bytes, ..
+            } => {
+                let display_name =
+                    unique_display_name(name.as_deref(), nested_parts.len() + 1, &mut used_names);
                 attachment_refs.push(json!({ "$ref": display_name }));
                 nested_parts.push(json!({
                     "inlineData": {

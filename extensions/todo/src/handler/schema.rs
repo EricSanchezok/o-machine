@@ -46,6 +46,7 @@ pub(super) fn build_capability_groups() -> Vec<CapabilityGroup> {
              - On delegated tasks, close the final step with `{{{{tool:{TOOL_UPDATE}}}}}` in the same step as `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}` rather than leaving completed work open."
         )),
         entries: vec![build_set_spec(), build_update_spec()],
+requires: Vec::new(),
     }]
 }
 
@@ -186,6 +187,7 @@ fn build_set_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Atomic,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -219,6 +221,7 @@ fn build_update_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Atomic,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 

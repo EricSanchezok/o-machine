@@ -36,17 +36,30 @@ pub(crate) fn render_capability_group_instructions(
     for item in group_instructions {
         out.push_str("\n\n## Group: ");
         out.push_str(&item.group);
+        let mut qualifiers = Vec::with_capacity(2);
         if !item.capabilities.is_empty() {
             if item.capabilities.len() <= MAX_INLINE_GROUP_CAPABILITIES {
-                let _ = write!(out, " (capabilities: {})", item.capabilities.join(", "));
+                qualifiers.push(format!("capabilities: {}", item.capabilities.join(", ")));
             } else {
-                let _ = write!(
-                    out,
-                    " (prefix: {}__*, {} capabilities)",
+                qualifiers.push(format!(
+                    "prefix: {}__*, {} capabilities",
                     item.group,
                     item.capabilities.len()
-                );
+                ));
             }
+        }
+        if !item.cli_capabilities.is_empty() {
+            if item.cli_capabilities.len() <= MAX_INLINE_GROUP_CAPABILITIES {
+                qualifiers.push(format!("via om-call: {}", item.cli_capabilities.join(", ")));
+            } else {
+                qualifiers.push(format!(
+                    "via om-call: {} commands (run `om-call list`)",
+                    item.cli_capabilities.len()
+                ));
+            }
+        }
+        if !qualifiers.is_empty() {
+            let _ = write!(out, " ({})", qualifiers.join("; "));
         }
         out.push('\n');
         out.push_str(&item.instructions);
@@ -87,6 +100,13 @@ pub(crate) fn render_delegatable_capability_groups(
         if surface.has_group(&item.group) {
             out.push_str(" [also mounted directly]");
         }
+        if let Some(clauses) = surface
+            .group_required_groups
+            .get(&item.group)
+            .filter(|clauses| !clauses.is_empty())
+        {
+            append_required_groups_tag(&mut out, clauses);
+        }
         out.push_str(": ");
         out.push_str(&item.claim);
     }
@@ -117,25 +137,29 @@ pub(crate) fn render_skills_section(
             .and_then(|map| map.get(&item.name))
             .filter(|clauses| !clauses.is_empty())
         {
-            let formatted: Vec<String> = clauses
-                .iter()
-                .filter(|clause| !clause.is_empty())
-                .map(|clause| {
-                    if clause.len() == 1 {
-                        clause[0].clone()
-                    } else {
-                        format!("one of ({})", clause.join(" | "))
-                    }
-                })
-                .collect();
-            if !formatted.is_empty() {
-                let _ = write!(out, " [requires groups: {}]", formatted.join(", "));
-            }
+            append_required_groups_tag(&mut out, clauses);
         }
         out.push_str(": ");
         out.push_str(&item.description);
     }
     Some(Part::text(out))
+}
+
+fn append_required_groups_tag(out: &mut String, clauses: &[Vec<String>]) {
+    let formatted: Vec<String> = clauses
+        .iter()
+        .filter(|clause| !clause.is_empty())
+        .map(|clause| {
+            if clause.len() == 1 {
+                clause[0].clone()
+            } else {
+                format!("one of ({})", clause.join(" | "))
+            }
+        })
+        .collect();
+    if !formatted.is_empty() {
+        let _ = write!(out, " [requires groups: {}]", formatted.join(", "));
+    }
 }
 
 /// Renders `# Available Bot Model Routes` for Foreground when logical route aliases are configured

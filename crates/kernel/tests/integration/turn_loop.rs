@@ -90,6 +90,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(GatedCapability {
             spec: CapabilitySpec {
@@ -100,6 +101,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             started: Arc::clone(&started),
             release: Arc::clone(&release),
@@ -153,6 +155,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(GatedCapability {
             spec: CapabilitySpec {
@@ -163,6 +166,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             started: Arc::clone(&tool_started),
             release: tool_release,
@@ -243,6 +247,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(FailingCapability {
             spec: CapabilitySpec {
@@ -253,6 +258,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
         })],
     )?;
@@ -374,6 +380,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
             interface: None,
             claim: Some("Long heartbeating jobs".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(HeartbeatingTool {
             spec: CapabilitySpec {
@@ -384,6 +391,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
         })],
     )?;
@@ -703,6 +711,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(SequenceCapability {
@@ -714,6 +723,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 },
                 outputs: std::sync::Mutex::new(streaming_outputs),
             }),
@@ -726,6 +736,7 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 },
                 outputs: std::sync::Mutex::new(hung_outputs),
             }),

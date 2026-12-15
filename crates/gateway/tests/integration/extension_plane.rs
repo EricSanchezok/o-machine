@@ -48,7 +48,9 @@ fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
             locks: vec!["mac:shell".to_owned()],
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         }],
+        requires: Vec::new(),
     }]
 }
 

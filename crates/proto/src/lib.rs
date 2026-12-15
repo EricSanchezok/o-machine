@@ -37,7 +37,12 @@ pub use actor::Actor;
 pub use bytes::Bytes;
 #[cfg(feature = "cancel")]
 pub use cancel::{CancelGuard, CancelToken};
-pub use capability::{AgentExposure, CapabilityEffect, validate_interface_requirements};
+pub use capability::{
+    AgentExposure, CapabilityEffect, InvocationSurface, WORKSPACE_EXEC_OPERATION,
+    WORKSPACE_INTERFACE_NAME, WORKSPACE_PROC_OPERATION, derive_cli_group_aliases,
+    format_cli_capability_command, is_workspace_shell_capability, requires_workspace_exec,
+    validate_capability_group_contracts, validate_interface_requirements,
+};
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,
@@ -46,14 +51,15 @@ pub use contract::{
     is_valid_signal_contract_family,
 };
 pub use control::{
-    BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BotTalkReceipt, ChannelLedgerSummary,
-    ControlActionSpec, ControlListRequest, ControlListScope, ControlServiceSpec,
-    ControlServiceSummary, DEFAULT_BLOB_PRESIGN_TTL_SECS, DEFAULT_MAX_BLOB_UPLOAD_BYTES,
-    DoctorCheck, DoctorReport, DoctorStatus, EventAppendReceipt, EventAppendRequest,
-    EventAppendRole, EventGetRequest, EventGetResponse, EventSearchPage, EventSearchRequest,
-    MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS, SurfaceCapabilitySummary,
-    SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest, TimelineContextSnapshot,
-    TimelineSurfaceSnapshot, TokenWhoami,
+    BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BotCapabilityEntry,
+    BotCapabilityInvokeRequest, BotCapabilityInvokeResponse, BotCapabilityListResponse,
+    BotTalkReceipt, ChannelLedgerSummary, ControlActionSpec, ControlListRequest, ControlListScope,
+    ControlServiceSpec, ControlServiceSummary, DEFAULT_BLOB_PRESIGN_TTL_SECS,
+    DEFAULT_MAX_BLOB_UPLOAD_BYTES, DoctorCheck, DoctorReport, DoctorStatus, EventAppendReceipt,
+    EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse, EventSearchPage,
+    EventSearchRequest, MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS,
+    SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest,
+    TimelineContextSnapshot, TimelineSurfaceSnapshot, TokenWhoami,
 };
 pub use event::{CapabilityOutput, Priority, StreamFrame, TrajectoryTrigger};
 pub use extension::{

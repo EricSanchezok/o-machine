@@ -16,8 +16,8 @@ use tracing::{info, warn};
 
 use crate::body::registry::{BodyRegistry, CachedBodySkills};
 use crate::contract::{
-    BodyHandshake, BodyTransportSpec, DEFAULT_EMBODIED_GROUP, EmbodiedError, Result, TOOL_OBSERVE,
-    TOOL_SET_DIRECTIVE, sanitize_untrusted_text, validate_env_map,
+    BodyHandshake, BodyTransportSpec, DEFAULT_EMBODIED_GROUP, EmbodiedError, Result, TOOL_ATTACH,
+    TOOL_OBSERVE, TOOL_SET_DIRECTIVE, sanitize_untrusted_text, validate_env_map,
 };
 
 const MAX_DYNAMIC_INSTRUCTIONS_BYTES: usize = 1_536;
@@ -201,7 +201,7 @@ pub(super) fn build_dynamic_body_group(
     let directive_tool =
         encode_remote_capability_name(source_id, DEFAULT_EMBODIED_GROUP, TOOL_SET_DIRECTIVE);
     let mut instructions = format!(
-        "Direct actions for body '{body_id}'. Use them only while you control the body and it is unlocked. Ongoing autonomous work may resume after a single direct action."
+        "Actions for body '{body_id}'. Use them only while you control the body and it is unlocked. Ongoing autonomous work resumes after an actuating action."
     );
     if !handshake.media_streams.is_empty() {
         let streams: Vec<String> = handshake
@@ -227,6 +227,19 @@ pub(super) fn build_dynamic_body_group(
             );
         }
     }
+    let mut requires = handshake.requires.clone();
+    if let Ok(embodied_iface) = proto::InterfaceContract::parse("embodied@1.0") {
+        if let Some(existing) = requires.iter_mut().find(|r| r.interface == embodied_iface) {
+            if !existing.operations.iter().any(|op| op == TOOL_ATTACH) {
+                existing.operations.push(TOOL_ATTACH.to_owned());
+            }
+        } else {
+            requires.push(proto::InterfaceRequirement {
+                interface: embodied_iface,
+                operations: vec![TOOL_ATTACH.to_owned()],
+            });
+        }
+    }
     CapabilityGroup {
         name: raw_group_name.to_owned(),
         exposure: AgentExposure::Bot,
@@ -234,6 +247,7 @@ pub(super) fn build_dynamic_body_group(
         claim: Some(claim),
         instructions: Some(instructions),
         entries: handshake.domain_tools.clone(),
+        requires,
     }
 }
 

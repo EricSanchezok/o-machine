@@ -146,6 +146,7 @@ fn handshake_and_cerebellum_compatibility_validation() -> TestResult {
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     });
     assert!(validate_body_handshake(&hs, 32).is_err());
 
@@ -819,6 +820,7 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
         kind_label: Some("generic".to_owned()),
         description: Some("Test body".to_owned()),
         domain_interface: None,
+        requires: Vec::new(),
         supported_action_modes: vec![ActionMode::DiscreteChoice],
         supports_projection_context: false,
         default_activity: None,
@@ -949,6 +951,7 @@ fn handshake_validation_enforces_blob_inputs_schema_and_interface_requirements()
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     });
     hs.tool_blob_inputs.push(ToolBlobInputSpec {
         tool_name: "load_plan".to_owned(),
@@ -991,6 +994,7 @@ fn projection_context_dto_omits_internal_directive_fields_and_preserves_created_
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResult {
     use om_ext_embodied::{
         ActionDimensionSpec, ActionMode, ActionSpaceSpec, BodyProjectionTopic, DecisionAxisSpec,
@@ -1013,6 +1017,7 @@ fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResul
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     });
     hs.tool_blob_inputs.push(ToolBlobInputSpec {
         tool_name: "upload_plan".to_owned(),
@@ -1125,6 +1130,7 @@ fn handshake_non_actuating_tools_roundtrip_and_validation() -> TestResult {
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }];
     with_non_actuating.non_actuating_tools = vec!["chat".to_owned()];
     validate_body_handshake(&with_non_actuating, 32)?;
@@ -1184,5 +1190,62 @@ fn handshake_cerebellum_guidance_roundtrip_and_validation() -> TestResult {
     let mut huge = sample_handshake("huge_guidance");
     huge.cerebellum_guidance = Some("a".repeat(MAX_CEREBELLUM_GUIDANCE_BYTES + 1));
     assert!(validate_body_handshake(&huge, 32).is_err());
+    Ok(())
+}
+
+#[test]
+fn handshake_requires_and_cli_only_domain_tool_validation_and_roundtrip() -> TestResult {
+    let cli_tool = CapabilitySpec {
+        name: "design_plan".to_owned(),
+        description: "Generate structured plan via CLI.".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        exposure: None,
+        effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::CliOnly,
+    };
+
+    // Fail-closed: CliOnly domain_tool without `workspace@1.0 (exec)` in `requires` must be rejected.
+    let mut missing_req = sample_handshake("cli_body");
+    missing_req.domain_tools = vec![cli_tool.clone()];
+    let Err(err) = validate_body_handshake(&missing_req, 32) else {
+        panic!("CliOnly domain_tool without workspace@1.0 (exec) must fail handshake");
+    };
+    assert!(
+        err.to_string().contains("workspace@1.0"),
+        "expected workspace@1.0 diagnostic, got: {err}"
+    );
+
+    // Valid: declaring `workspace@1.0 (exec)` permits CliOnly domain_tools and round-trips cleanly.
+    let mut valid = sample_handshake("cli_body");
+    valid.domain_interface = Some(proto::InterfaceContract::parse("craft@1.0")?);
+    valid.requires = vec![proto::InterfaceRequirement {
+        interface: proto::InterfaceContract::parse("workspace@1.0")?,
+        operations: vec!["exec".to_owned()],
+    }];
+    valid.domain_tools = vec![cli_tool];
+    validate_body_handshake(&valid, 32)?;
+
+    let encoded = serde_json::to_value(&valid)?;
+    let decoded: BodyHandshake = serde_json::from_value(encoded)?;
+    assert_eq!(decoded.requires, valid.requires);
+    assert_eq!(
+        decoded.domain_tools[0].surface,
+        proto::InvocationSurface::CliOnly
+    );
+
+    // Legacy handshakes omitting `requires` default to empty.
+    let mut omitted = serde_json::to_value(sample_handshake("no_requires"))?;
+    if let Some(obj) = omitted.as_object_mut() {
+        obj.remove("requires");
+    }
+    let decoded_omitted: BodyHandshake = serde_json::from_value(omitted)?;
+    assert!(decoded_omitted.requires.is_empty());
+    validate_body_handshake(&decoded_omitted, 32)?;
     Ok(())
 }

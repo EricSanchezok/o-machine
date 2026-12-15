@@ -392,6 +392,7 @@ fn register_barrier_capability(
             interface: None,
             claim: Some("barrier test".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(BarrierCapability {
             spec: CapabilitySpec {
@@ -402,6 +403,7 @@ fn register_barrier_capability(
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             entered: Arc::clone(entered),
             release: Arc::clone(release),

@@ -757,6 +757,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
             interrupt_policy: InterruptPolicy::Cancel,
             exposure: None,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         }],
     );
     hs.skills.push(BodySkillSpec {
@@ -1937,6 +1938,7 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     };
     let hs_a = make_handshake(
         "tool_resume_body",
@@ -4403,6 +4405,7 @@ async fn generic_tool_blob_inputs_preserve_args_and_attach_verified_blobs() -> T
             interrupt_policy: InterruptPolicy::Cancel,
             exposure: None,
             effect: proto::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         }],
     );
     hs.domain_interface = Some(proto::InterfaceContract::parse("minecraft@1.0")?);
@@ -6070,6 +6073,7 @@ async fn scenario_18_whisper_isolation_and_precommit_dialogue_watermark_guard() 
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     });
     harness
         .admin
@@ -6522,6 +6526,7 @@ async fn scenario_19_agent_native_surface_auto_attach_and_static_body_context() 
             interrupt_policy: InterruptPolicy::Cancel,
             exposure: None,
             effect: proto::capability::CapabilityEffect::read_only(vec!["body:ping".to_owned()]),
+            surface: proto::InvocationSurface::Direct,
         }],
     );
     hs1.media_streams = vec![
@@ -6905,6 +6910,7 @@ async fn scenario_20_body_set_enabled_and_stdio_secret_env() -> TestResult {
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     });
     hs.skills.push(BodySkillSpec {
         name: "toggle-rev-manual".to_owned(),
@@ -7430,6 +7436,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::ReadOnly { reads: Vec::new() },
+        surface: proto::InvocationSurface::Direct,
     };
     let speak_tool = CapabilitySpec {
         name: "speak_note".to_owned(),
@@ -7443,6 +7450,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     };
     let act_tool = CapabilitySpec {
         name: "act_phys".to_owned(),
@@ -7456,6 +7464,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         interrupt_policy: InterruptPolicy::Cancel,
         exposure: None,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     };
 
     let mut hs = make_handshake(
@@ -8754,6 +8763,280 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
     assert!(
         saw_default_mode,
         "BeforeInfer must surface directive_mode=default after stage fallback"
+    );
+
+    body.disconnect().await;
+    server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 35: `BodyHandshake` `requires` + `CliOnly` Forwarding & Out-of-Turn S1 Non-Interference.
+/// Verifies:
+/// 1. A Body declaring `requires: [workspace@1.0 (exec)]` with `Direct` + `CliOnly` domain tools
+///    forwards both `requires` and `surface: CliOnly` verbatim to its dynamic `ext_embodied_b_*`
+///    capability group on the kernel.
+/// 2. While S1 (`CerebellumActive`) is running and the bound Bot is `Idle`:
+///    - Out-of-turn `read_only` and `non_actuating_tools` calls via `capability.bot_invoke`
+///      (mirroring background `om-call` scripts) NEVER suspend S1.
+///    - Out-of-turn actuating calls via `capability.bot_invoke` immediately resume
+///      `CerebellumActive` upon completion instead of holding `BRAIN_TURN_YIELD_CAP_MS` waiting
+///      for a `BotStatusChanged(Idle)` that will not fire.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_35_body_requires_cli_only_and_out_of_turn_s1_non_interference() -> TestResult {
+    struct DummyExecCap(CapabilitySpec);
+    #[async_trait::async_trait]
+    impl kernel::capability::Capability for DummyExecCap {
+        fn spec(&self) -> &CapabilitySpec {
+            &self.0
+        }
+        async fn invoke(
+            &self,
+            _args: proto::Value,
+            _ctx: kernel::capability::InvokeContext,
+        ) -> kernel::Result<proto::CapabilityOutput> {
+            Ok(proto::CapabilityOutput::text("ok"))
+        }
+    }
+
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    // Register a mock `workspace@1.0` group on the kernel so the Body's dynamic group prerequisite
+    // is satisfiable and testable end-to-end.
+    harness.kernel.capabilities().register_group(
+        kernel::capability::CapabilityGroupMeta {
+            name: "ext_ws_mock".to_owned(),
+            exposure: proto::capability::AgentExposure::Bot,
+            interface: Some(proto::InterfaceContract::parse("workspace@1.0")?),
+            requires: Vec::new(),
+            claim: Some("Mock workspace shell".to_owned()),
+            instructions: None,
+        },
+        vec![std::sync::Arc::new(DummyExecCap(CapabilitySpec::new(
+            "exec",
+            "Run shell command",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        )))],
+    )?;
+
+    let cfg = MockCerebellumConfig::default();
+    let server = MockCerebellumServer::start(cfg).await?;
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "fast_s1".to_owned(),
+            display_name: Some("Fast S1".to_owned()),
+            protocol: CerebellumProtocol::OpenRouterDecisions,
+            endpoint: Some(format!("{}/api/alpha/decisions", server.base_url)),
+            model: Some("liquid/d1.3-ultra".to_owned()),
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: Some("or_test_key".to_owned()),
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    let _ = harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "worker_bot".to_owned(),
+            display_name: Some("Worker Bot".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("fast_s1".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("worker_bot")
+        .await?;
+
+    let mut hs = make_handshake(
+        "worker_bot",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        vec![
+            CapabilitySpec {
+                name: "query".to_owned(),
+                description: "Read-only sensor snapshot.".to_owned(),
+                params_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+                exposure: None,
+                effect: proto::capability::CapabilityEffect::read_only(Vec::new()),
+                surface: proto::InvocationSurface::Direct,
+            },
+            CapabilitySpec {
+                name: "status".to_owned(),
+                description: "Non-actuating CLI-only inspection.".to_owned(),
+                params_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+                exposure: None,
+                effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::CliOnly,
+            },
+            CapabilitySpec {
+                name: "nudge".to_owned(),
+                description: "Actuating nudge.".to_owned(),
+                params_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+                exposure: None,
+                effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
+            },
+        ],
+    );
+    hs.domain_interface = Some(proto::InterfaceContract::parse("worker@1.0")?);
+    hs.requires = vec![proto::InterfaceRequirement {
+        interface: proto::InterfaceContract::parse("workspace@1.0")?,
+        operations: vec!["exec".to_owned()],
+    }];
+    hs.non_actuating_tools = vec!["status".to_owned()];
+
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    let dyn_group = "ext_embodied_b_worker_bot";
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .runtime()
+                .capabilities()
+                .await
+                .is_ok_and(|snap| snap.groups.iter().any(|g| g.name == dyn_group))
+        })
+        .await,
+        "dynamic body group must register with forwarded requires and CliOnly surface"
+    );
+
+    // 1. Verify forwarded `requires` (Body-declared `workspace@1.0 (exec)` + automatic
+    //    `embodied@1.0 (attach)`) and `surface: CliOnly` on the registered group.
+    let cap_snap = harness.admin.runtime().capabilities().await?;
+    let group_summary = cap_snap
+        .groups
+        .into_iter()
+        .find(|g| g.name == dyn_group)
+        .ok_or("missing dynamic body group")?;
+    assert_eq!(group_summary.requires.len(), 2);
+    assert!(
+        group_summary.requires.iter().any(|r| {
+            r.interface.to_string() == "workspace@1.0" && r.operations == vec!["exec"]
+        })
+    );
+    assert!(
+        group_summary.requires.iter().any(|r| {
+            r.interface.to_string() == "embodied@1.0" && r.operations == vec!["attach"]
+        })
+    );
+    let status_entry = group_summary
+        .entries
+        .iter()
+        .find(|e| e.name.ends_with("__status"))
+        .ok_or("missing status entry")?;
+    assert_eq!(status_entry.surface, proto::InvocationSurface::CliOnly);
+
+    // 2. Spawn Bot with embodied + dynamic group + workspace prerequisite, attach, and start S1.
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_directive = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("c_attach", cap_attach, json!({ "body_id": "worker_bot" })),
+        CapabilityCall::new(
+            "c_dir",
+            cap_directive,
+            json!({ "body_id": "worker_bot", "intent": "Walk steadily north" }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("worker-brain", "Worker specialist")
+                .with_parts(vec![Part::text("Attach and start walking north.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("worker_bot")
+                .await
+                .is_ok_and(|s| s.state == SessionState::CerebellumActive)
+        })
+        .await,
+        "session must enter CerebellumActive after set_directive"
+    );
+    // Allow `BotStatusChanged(Idle)` signal to propagate to `oms-ext-embodied`.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 3. Out-of-turn `read_only` (`query`) and `non_actuating_tools` (`status`, CliOnly) calls
+    //    via `capability.bot_invoke` NEVER suspend S1.
+    let q_out = harness
+        .admin
+        .runtime()
+        .invoke_bot_capability(&proto::control::BotCapabilityInvokeRequest {
+            bot_id: bot.id.clone(),
+            capability: format!("{dyn_group}__query"),
+            args: json!({}),
+        })
+        .await?;
+    assert!(!q_out.is_error);
+    let s_out = harness
+        .admin
+        .runtime()
+        .invoke_bot_capability(&proto::control::BotCapabilityInvokeRequest {
+            bot_id: bot.id.clone(),
+            capability: format!("{dyn_group}__status"),
+            args: json!({}),
+        })
+        .await?;
+    assert!(!s_out.is_error);
+    let snap_after_non_act = harness.admin.embodied_session_inspect("worker_bot").await?;
+    assert_eq!(
+        snap_after_non_act.state,
+        SessionState::CerebellumActive,
+        "read_only and non_actuating CliBridge calls must never interrupt CerebellumActive"
+    );
+
+    // 4. Out-of-turn actuating call (`nudge`) while Bot is Idle MUST immediately resume
+    //    `CerebellumActive` on completion (not sit stuck in `BrainToolActive` for 25s!).
+    let nudge_out = harness
+        .admin
+        .runtime()
+        .invoke_bot_capability(&proto::control::BotCapabilityInvokeRequest {
+            bot_id: bot.id.clone(),
+            capability: format!("{dyn_group}__nudge"),
+            args: json!({}),
+        })
+        .await?;
+    assert!(!nudge_out.is_error);
+    let snap_after_out_of_turn_act = harness.admin.embodied_session_inspect("worker_bot").await?;
+    assert_eq!(
+        snap_after_out_of_turn_act.state,
+        SessionState::CerebellumActive,
+        "out-of-turn actuating CliBridge call while Bot is Idle must resume CerebellumActive immediately"
     );
 
     body.disconnect().await;

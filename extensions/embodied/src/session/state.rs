@@ -243,6 +243,10 @@ pub(super) struct BodySession {
     /// control mid-turn between consecutive Brain tool calls, while automatically resuming on
     /// `BotStatusChanged(Idle|Failed|Cancelled)`, `set_directive`, or deadline expiry.
     pub(super) brain_turn_yield_until_ms: Option<i64>,
+    /// Tracks whether the bound specialist Bot is currently inside an active inference turn
+    /// (`Some(true)` on `BotStatus::Running` / `BeforeInfer`, `Some(false)` on
+    /// `BotStatus::Idle | Failed | Cancelled`, `None` before status signals are observed).
+    pub(super) bot_turn_active: Option<bool>,
     pub(super) last_action_chunk: Option<LastDispatchedChunk>,
     pub(super) axis_commits: BTreeMap<String, CommittedAxisValue>,
     pub(super) steady_state: SteadyStateTracker,
@@ -286,6 +290,7 @@ impl BodySession {
             active_mutating_tools: BTreeSet::new(),
             pre_tool_state: None,
             brain_turn_yield_until_ms: None,
+            bot_turn_active: None,
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
             steady_state: SteadyStateTracker::default(),
@@ -570,12 +575,22 @@ impl Drop for ToolLeaseGuard<'_> {
                         && (session.pre_tool_state == Some(SessionState::CerebellumActive)
                             || session.last_used_cerebellum_id.is_some());
                     if should_resume_cerebellum {
-                        // Hold a Turn-Scoped Yield until `BotStatusChanged(Idle|Failed|Cancelled)`,
-                        // a fresh `set_directive`, or the safety cap elapses so S1 never hijacks
-                        // control mid-turn while always resuming automatically once Brain finishes.
-                        session.brain_turn_yield_until_ms =
-                            Some(now_ms.saturating_add(BRAIN_TURN_YIELD_CAP_MS));
-                        session.perception_slot.wake();
+                        if session.bot_turn_active == Some(false) {
+                            // Out-of-turn actuating call (e.g. from a background `om-call` script
+                            // while the bound Bot is idle): resume System-1 immediately instead of
+                            // waiting for a `BotStatusChanged(Idle)` that will not fire.
+                            session.pre_tool_state = None;
+                            session.brain_turn_yield_until_ms = None;
+                            session.state = SessionState::CerebellumActive;
+                            session.perception_slot.wake();
+                        } else {
+                            // Hold a Turn-Scoped Yield until `BotStatusChanged(Idle|Failed|Cancelled)`,
+                            // a fresh `set_directive`, or the safety cap elapses so S1 never hijacks
+                            // control mid-turn while always resuming automatically once Brain finishes.
+                            session.brain_turn_yield_until_ms =
+                                Some(now_ms.saturating_add(BRAIN_TURN_YIELD_CAP_MS));
+                            session.perception_slot.wake();
+                        }
                     } else {
                         session.pre_tool_state = None;
                         session.brain_turn_yield_until_ms = None;

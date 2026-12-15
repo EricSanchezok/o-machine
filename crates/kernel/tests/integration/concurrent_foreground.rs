@@ -321,6 +321,7 @@ fn make_spec(name: &str, effect: CapabilityEffect) -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect,
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -332,6 +333,7 @@ fn register_mail_group(h: &ConcurrentHarness, mail_calls: &Arc<AtomicUsize>) -> 
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(CountingCapability {
             spec: make_spec(
@@ -355,6 +357,7 @@ fn register_doc_group(h: &ConcurrentHarness) -> TestResult {
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(CountingCapability {
@@ -881,6 +884,7 @@ async fn early_semantic_barrier_acquires_lease_flushes_staged_fifo_before_immedi
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(CountingCapability {
@@ -971,6 +975,7 @@ async fn partial_external_flush_failure_runs_leased_recovery_without_replaying_s
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(CountingCapability {
@@ -1284,6 +1289,7 @@ impl HoldCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::immediate(Vec::new(), vec!["hold:lock".to_owned()]),
+                surface: proto::InvocationSurface::Direct,
             },
             entered,
             release,
@@ -1394,6 +1400,7 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(HoldCapability::new(
             Arc::clone(&hold_entered),

@@ -128,11 +128,22 @@ pub(super) async fn dispatch_control_op(
     authorize::authorize_control_op(gw, policy, op)?;
 
     match op {
-        "status" | "config.get" | "config.patch" | "model.list" | "capability.list"
-        | "control.list" | "hook.list" | "metrics.series" | "usage.list" | "usage.summary"
-        | "trace.list" | "blob.head" | "blob.presign" | "blob.sweep" => {
-            runtime::dispatch(gw, caller, op, payload).await
-        }
+        "status"
+        | "config.get"
+        | "config.patch"
+        | "model.list"
+        | "capability.list"
+        | "capability.bot_list"
+        | "capability.bot_invoke"
+        | "control.list"
+        | "hook.list"
+        | "metrics.series"
+        | "usage.list"
+        | "usage.summary"
+        | "trace.list"
+        | "blob.head"
+        | "blob.presign"
+        | "blob.sweep" => runtime::dispatch(gw, caller, cancel, op, payload).await,
 
         "slot.list" | "slot.put" | "slot.delete" => slot::dispatch(gw, policy, op, &payload).await,
 
@@ -464,7 +475,7 @@ fn merge_parent_signal_ids(
 
 /// Drives `fut` while cascading cancellation from `token_revoked`, optional `session_revoked`,
 /// and optional `parent_cancel` into `effective_cancel` with zero background task spawns.
-async fn run_with_linked_cancel<T>(
+pub(super) async fn run_with_linked_cancel<T>(
     effective_cancel: &CancelToken,
     token_revoked: &CancelToken,
     session_revoked: Option<&CancelToken>,

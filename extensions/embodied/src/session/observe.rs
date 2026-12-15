@@ -183,6 +183,7 @@ impl SessionCoordinator {
         }
         for body_id in &body_ids {
             if let Some(session) = sessions.get_mut(body_id) {
+                session.bot_turn_active = Some(true);
                 session.dialogue.on_before_infer();
             }
         }

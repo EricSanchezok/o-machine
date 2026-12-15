@@ -38,6 +38,7 @@ fn simple_spec(name: &str) -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -49,6 +50,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: simple_spec("theme"),
@@ -62,6 +64,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
             interface: None,
             claim: Some("3D voxel building and mining".to_owned()),
             instructions: Some("Always check inventory before mining.".to_owned()),
+            requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: simple_spec("mine"),
@@ -224,6 +227,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
         claim: Some("Remote lab shell".to_owned()),
         instructions: None,
         entries: vec![simple_spec("exec")],
+        requires: Vec::new(),
     };
     let (stale_sess, _stale_rx, _) = h
         .kernel
@@ -413,6 +417,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
         claim: None,
         instructions: None,
         entries: vec![detach_spec],
+        requires: Vec::new(),
     };
     let (cap_sess, mut cap_rx, _) = h
         .kernel
@@ -524,6 +529,7 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(GatedLocalCap {
@@ -615,6 +621,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(GatedLocalCap {
@@ -695,6 +702,7 @@ fn register_local_static_group(
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         entries,
     )
@@ -726,6 +734,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
         claim: Some("Shell".to_owned()),
         instructions: None,
         entries: vec![simple_spec("exec")],
+        requires: Vec::new(),
     };
     let (_sa, _rxa, _) = h
         .kernel
@@ -823,6 +832,7 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(DataPayloadCap {
             spec: simple_spec("fetch"),
@@ -984,6 +994,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         claim: None,
         instructions: None,
         entries: vec![locked_spec],
+        requires: Vec::new(),
     };
 
     // Epoch 1 connects and registers.
@@ -1397,6 +1408,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
                 "Use `{{tool:create}}` in `{{group}}` and call `{{builtin:send}}` when firing."
                     .to_owned(),
             ),
+requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: CapabilitySpec {
@@ -1412,6 +1424,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
             },
             output: "created".to_owned(),
         })],
@@ -1425,6 +1438,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
             instructions: Some(
                 "Recall with `{{tool:recall}}`; keep foreign `{{user.name}}` intact.".to_owned(),
             ),
+            requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: simple_spec("recall"),
@@ -1438,6 +1452,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
             interface: None,
             claim: Some("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR".to_owned()),
             instructions: Some("EMPTY_PACK_INST_SHOULD_NOT_APPEAR".to_owned()),
+            requires: Vec::new(),
         },
         Vec::new(),
     )?;
@@ -1456,6 +1471,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
             interface: None,
             claim: None,
             instructions: Some("Large group manual for `{{group}}`.".to_owned()),
+            requires: Vec::new(),
         },
         large_entries,
     )?;
@@ -1556,9 +1572,11 @@ pub(super) fn sample_remote_ws_group() -> CapabilityGroup {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             simple_spec("proc"),
         ],
+        requires: Vec::new(),
     }
 }
 
@@ -1756,6 +1774,7 @@ async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_r
             interface: None,
             claim: Some("Memory access".to_owned()),
             instructions: Some("Use {{tool:recall}} to search.".to_owned()),
+            requires: Vec::new(),
         },
         vec![shared_tool, fg_only_tool],
     )?;
@@ -1964,6 +1983,7 @@ fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
                 interface: None,
                 claim: None,
                 instructions: None,
+                requires: Vec::new(),
             },
             vec![bad_tool],
         )
@@ -1999,6 +2019,7 @@ async fn invalid_capability_effect_patterns_fail_local_and_remote_registration()
                 interface: None,
                 claim: None,
                 instructions: None,
+                requires: Vec::new(),
             },
             vec![bad_local],
         )
@@ -2034,6 +2055,7 @@ async fn invalid_capability_effect_patterns_fail_local_and_remote_registration()
                                     vec!["job:{unclosed".to_owned()],
                                 )),
                         ],
+                        requires: Vec::new(),
                     }]),
             )
             .await
@@ -2227,5 +2249,272 @@ async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> Tes
     );
     assert!(bot_sys.contains("Forward media or file blobs in `talk` via `blobs`"));
     assert!(!bot_sys.contains("read_blob"));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn group_requires_and_cli_only_surface_enforce_prerequisites_prompt_and_direct_rejection()
+-> TestResult {
+    use kernel::store::BlobStore as _;
+    use proto::{InterfaceContract, InterfaceRequirement, InvocationSurface};
+
+    let h = TestHarness::new();
+    let ws_req = InterfaceRequirement {
+        interface: InterfaceContract::parse("workspace@1.0")?,
+        operations: vec!["exec".to_owned()],
+    };
+
+    // Fail-closed registration: CliOnly without workspace@1.0(exec) prerequisite must fail.
+    let bad_cli_only = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("design", "Design blueprint", json!({ "type": "object" }))
+            .with_surface(InvocationSurface::CliOnly),
+        output: "ok".to_owned(),
+    });
+    assert!(
+        h.kernel
+            .capabilities()
+            .register_group(
+                CapabilityGroupMeta {
+                    name: "bad_cli".to_owned(),
+                    exposure: AgentExposure::Bot,
+                    interface: Some(InterfaceContract::parse("craft@1.0")?),
+                    requires: Vec::new(),
+                    claim: Some("Broken CLI-only group".to_owned()),
+                    instructions: None,
+                },
+                vec![bad_cli_only.clone()],
+            )
+            .is_err()
+    );
+
+    // Fail-closed registration: CliOnly on Foreground/Both exposure must fail.
+    assert!(
+        h.kernel
+            .capabilities()
+            .register_group(
+                CapabilityGroupMeta {
+                    name: "bad_fg_cli".to_owned(),
+                    exposure: AgentExposure::Both,
+                    interface: Some(InterfaceContract::parse("craft@1.0")?),
+                    requires: vec![ws_req.clone()],
+                    claim: None,
+                    instructions: None,
+                },
+                vec![bad_cli_only],
+            )
+            .is_err()
+    );
+
+    // Register workspace@1.0 provider + dependent craft@1.0 group with 1 Direct + 1 CliOnly tool.
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ws_local".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(InterfaceContract::parse("workspace@1.0")?),
+            requires: Vec::new(),
+            claim: Some("Shell workspace".to_owned()),
+            instructions: Some("Use exec for scripts.".to_owned()),
+        },
+        vec![
+            Arc::new(StaticCapability {
+                spec: CapabilitySpec::new("exec", "Run command", json!({ "type": "object" })),
+                output: "ran".to_owned(),
+            }),
+            Arc::new(StaticCapability {
+                spec: CapabilitySpec::new("proc", "Manage procs", json!({ "type": "object" })),
+                output: "procs".to_owned(),
+            }),
+        ],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "craft_tools".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: Some(InterfaceContract::parse("craft@1.0")?),
+            requires: vec![ws_req],
+            claim: Some("Craft and build tools".to_owned()),
+            instructions: Some("Use act directly and design via om-call.".to_owned()),
+        },
+        vec![
+            Arc::new(StaticCapability {
+                spec: CapabilitySpec::new("act", "Immediate action", json!({ "type": "object" })),
+                output: "acted".to_owned(),
+            }),
+            Arc::new(StaticCapability {
+                spec: CapabilitySpec::new(
+                    "design",
+                    "Design complex blueprint",
+                    json!({ "type": "object" }),
+                )
+                .with_surface(InvocationSurface::CliOnly),
+                output: "designed".to_owned(),
+            }),
+        ],
+    )?;
+
+    // Register a skill depending on the CliOnly operation `craft@1.0 (design)`.
+    let skill_blob = h
+        .blobs
+        .put(proto::event::BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            bytes::Bytes::from_static(b"# Craft Design\nUse om-call craft design."),
+        ))
+        .await?;
+    h.kernel
+        .skills()
+        .put(proto::skill::SkillPutRequest {
+            name: "craft-design".to_owned(),
+            description: "Blueprint guide".to_owned(),
+            files: vec![proto::skill::SkillPutFile {
+                path: "SKILL.md".to_owned(),
+                blob_id: skill_blob,
+                executable: false,
+            }],
+            requires: vec![InterfaceRequirement {
+                interface: InterfaceContract::parse("craft@1.0")?,
+                operations: vec!["design".to_owned()],
+            }],
+            content: None,
+        })
+        .await?;
+
+    // 1. Foreground sees `[requires groups: ws_local]` on craft_tools, fails closed on
+    //    `spawn(groups: ["craft_tools"])`, and succeeds when adding `ws_local`.
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "c_bad_spawn",
+            "spawn",
+            json!({
+                "name": "builder",
+                "role": "Builds structures",
+                "groups": ["craft_tools"],
+            }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "c_good_spawn",
+            "spawn",
+            json!({
+                "name": "builder",
+                "role": "Builds structures",
+                "groups": ["craft_tools", "ws_local"],
+                "text": "try calling craft_tools__design directly",
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("spawned")));
+
+    // Bot tries calling CliOnly tool directly -> must get actionable `[cli_only_capability]`.
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("b_cli", "craft_tools__design", json!({}))),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("got hint")));
+
+    let (session, _rx) = h.connect_channel("cli:local", "cli", "tok-cli-local")?;
+    send_text_frame(&h, &session, "req-cli-only-1", "spawn a builder").await?;
+    let _ = h.kernel.step().await?;
+    h.wait_until_bots_idle().await;
+
+    let reqs = h.oracle.recorded_requests();
+    let fg_first = reqs
+        .iter()
+        .find(|r| r.model == "foreground")
+        .ok_or("missing fg req")?;
+    let fg_sys = concat_parts_text(&fg_first.system);
+    assert!(
+        fg_sys.contains("- craft_tools [requires groups: ws_local]: Craft and build tools"),
+        "Foreground must see [requires groups: ws_local]: {fg_sys}"
+    );
+
+    let fg_second = reqs
+        .iter()
+        .filter(|r| r.model == "foreground")
+        .nth(1)
+        .ok_or("missing second fg req")?;
+    let bad_spawn_res = fg_second
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+            } if call_id == "c_bad_spawn" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing c_bad_spawn error")?;
+    assert!(
+        bad_spawn_res.contains("[missing_prerequisite]") && bad_spawn_res.contains("'ws_local'"),
+        "expected [missing_prerequisite] naming ws_local, got: {bad_spawn_res}"
+    );
+
+    let bot_reqs: Vec<_> = reqs.iter().filter(|r| r.model == "bot").collect();
+    assert!(bot_reqs.len() >= 2, "expected 2 bot inference steps");
+    let bot_cap_names: Vec<&str> = bot_reqs[0]
+        .capability_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert!(bot_cap_names.contains(&"craft_tools__act"));
+    assert!(
+        !bot_cap_names.contains(&"craft_tools__design"),
+        "CliOnly tool must be omitted from LLM JSON schemas: {bot_cap_names:?}"
+    );
+    let bot_sys = concat_parts_text(&bot_reqs[0].system);
+    assert!(
+        bot_sys.contains(
+            "## Group: craft_tools (capabilities: craft_tools__act; via om-call: craft design)"
+        ),
+        "Bot prompt must list direct and via om-call tools cleanly: {bot_sys}"
+    );
+    assert!(
+        bot_sys.contains("- craft-design: Blueprint guide"),
+        "Skill requiring CliOnly operation must still be visible to Bot: {bot_sys}"
+    );
+
+    let cli_reject = bot_reqs[1]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+            } if call_id == "b_cli" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing b_cli rejection")?;
+    assert!(
+        cli_reject.contains("[cli_only_capability]")
+            && cli_reject.contains("om-call craft design --help"),
+        "expected actionable om-call hint, got: {cli_reject}"
+    );
+
+    // 2. Unregistering ws_local prunes craft_tools from Foreground claims and Bot surface.
+    assert!(h.kernel.capabilities().unregister_group("ws_local"));
+    assert!(
+        !h.kernel
+            .capabilities()
+            .bot_group_claims()
+            .iter()
+            .any(|c| c.group == "craft_tools"),
+        "craft_tools claim must vanish when workspace@1.0 goes offline"
+    );
+    assert!(
+        !h.kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|s| s.name.starts_with("craft_tools__")),
+        "craft_tools capabilities must be pruned when workspace@1.0 goes offline"
+    );
     Ok(())
 }

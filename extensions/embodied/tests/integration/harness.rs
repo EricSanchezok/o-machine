@@ -1283,6 +1283,7 @@ pub(crate) fn make_handshake(
         kind_label: Some("synthetic".to_owned()),
         description: Some("Synthetic test body".to_owned()),
         domain_interface: None,
+        requires: Vec::new(),
         supported_action_modes: modes,
         supports_projection_context: false,
         default_activity: None,

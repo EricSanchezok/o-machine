@@ -389,6 +389,14 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
         }
     }
     validate_tool_blob_inputs(&handshake.domain_tools, &handshake.tool_blob_inputs)?;
+    proto::validate_capability_group_contracts(
+        &handshake.body_id,
+        handshake.domain_interface.as_ref(),
+        &handshake.requires,
+        &handshake.domain_tools,
+        proto::capability::AgentExposure::Bot,
+    )
+    .map_err(EmbodiedError::InvalidArgument)?;
     let mut seen_non_actuating = BTreeSet::new();
     for tool_name in &handshake.non_actuating_tools {
         if !seen_tools.contains(tool_name.as_str()) {

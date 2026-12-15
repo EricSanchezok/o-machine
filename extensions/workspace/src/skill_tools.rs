@@ -99,6 +99,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         },
         CapabilitySpec {
             name: TOOL_DELETE_SKILL.to_owned(),
@@ -117,6 +118,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         },
     ]
 }

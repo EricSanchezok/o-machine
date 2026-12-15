@@ -26,8 +26,9 @@ pub use staging::{
 };
 
 pub(crate) use executor::{
-    BatchCallOutcome, BatchDeps, BatchOutcome, execute_batch, execute_staged_action,
+    BatchCallOutcome, BatchDeps, BatchOutcome, execute_batch, execute_bot_capability,
+    execute_staged_action,
 };
 pub(crate) use guard::BudgetTracker;
 pub(crate) use offload::ReadBlobCapability;
-pub(crate) use registry::RemoteCapabilityGroup;
+pub(crate) use registry::{MissingGroupPrerequisite, RemoteCapabilityGroup};

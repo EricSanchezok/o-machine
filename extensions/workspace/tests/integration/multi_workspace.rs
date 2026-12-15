@@ -860,6 +860,7 @@ async fn linux_landlock_multi_dir_and_oom_score_adj_enforced_e2e() -> TestResult
         host_home: None,
         darwin_temp_dirs: Vec::new(),
         limits: test_limits(),
+        call_bin: None,
     });
     let cancel = CancelToken::new();
     let run = |cmd: String| {
@@ -876,6 +877,7 @@ async fn linux_landlock_multi_dir_and_oom_score_adj_enforced_e2e() -> TestResult
                     yield_ms: Some(5_000),
                     background: false,
                     interactive: false,
+                    notify_on_exit: None,
                 },
                 proto::Actor::Foreground,
                 cancel,
@@ -992,6 +994,7 @@ fn setup_macos_seatbelt_fixture() -> Result<MacosSeatbeltFixture, Box<dyn std::e
         host_home: Some(fake_home.clone()),
         darwin_temp_dirs: detect_host_temp_dirs(),
         limits: test_limits(),
+        call_bin: None,
     });
     Ok(MacosSeatbeltFixture {
         _tmp: tmp,
@@ -1023,6 +1026,7 @@ async fn run_macos_seatbelt_cmd(
                 yield_ms: Some(10_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             proto::Actor::Foreground,
             cancel,
@@ -1211,6 +1215,7 @@ async fn macos_seatbelt_write_boundary_toolchains_and_redline_denies_e2e() -> Te
                 yield_ms: None,
                 background: true,
                 interactive: false,
+                notify_on_exit: None,
             },
             proto::Actor::Foreground,
             &cancel,

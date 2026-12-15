@@ -210,7 +210,9 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         }],
+        requires: Vec::new(),
     }];
 
     let ext_client = rig.client_with(TOKEN_EXTENSION, |cfg| {
@@ -403,7 +405,9 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 }],
+                requires: Vec::new(),
             }]),
     );
 

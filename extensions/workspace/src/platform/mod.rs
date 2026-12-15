@@ -45,6 +45,10 @@ pub struct LaunchSpec {
     pub spool_logs_dir: Option<PathBuf>,
     /// Optional read-only synced skills root exposed as `$OMACHINE_SKILLS_DIR` and confined RO in Landlock.
     pub skills_dir: Option<PathBuf>,
+    /// Optional runtime helper directory containing `om-call` (Landlock RO).
+    pub call_bin_dir: Option<PathBuf>,
+    /// Optional symlink-target directory for `om-call` when symlinked (Landlock RO).
+    pub call_bin_target_dir: Option<PathBuf>,
     /// Sanitized environment variables (already stripped of `OMACHINE_*` and secrets).
     pub env: BTreeMap<String, String>,
     /// When `true`, keeps `stdin` piped for `proc(input=...)`; otherwise binds `Stdio::null()`.
@@ -174,6 +178,12 @@ pub fn build_linux_sandbox_plan(spec: &LaunchSpec) -> LinuxSandboxPlan {
         push_unique_path(&mut read_only_paths, dir.clone());
     }
     if let Some(dir) = &spec.spool_logs_dir {
+        push_unique_path(&mut read_only_paths, dir.clone());
+    }
+    if let Some(dir) = &spec.call_bin_dir {
+        push_unique_path(&mut read_only_paths, dir.clone());
+    }
+    if let Some(dir) = &spec.call_bin_target_dir {
         push_unique_path(&mut read_only_paths, dir.clone());
     }
 

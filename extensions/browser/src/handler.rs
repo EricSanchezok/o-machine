@@ -185,6 +185,7 @@ impl BrowserManager {
                 inspect_capability_spec(self.config.allow_eval),
                 handoff_capability_spec(),
             ],
+            requires: Vec::new(),
         }]
     }
 
@@ -770,6 +771,7 @@ fn open_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -817,6 +819,7 @@ fn snapshot_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -887,6 +890,7 @@ fn act_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -919,6 +923,7 @@ fn download_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -984,6 +989,7 @@ fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -1024,6 +1030,7 @@ fn handoff_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 

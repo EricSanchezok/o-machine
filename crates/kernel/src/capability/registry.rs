@@ -10,10 +10,13 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
-    decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
-    link_capability_template, link_schema_descriptions, namespace_remote_group, resolve_lock_keys,
+    AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, InvocationSurface,
+    KERNEL_GROUP_NAME, decode_capability_name, derive_cli_group_aliases, encode_capability_name,
+    format_cli_capability_command, is_valid_capability_name, is_valid_group_name,
+    is_workspace_shell_capability, link_capability_template, link_schema_descriptions,
+    namespace_remote_group, resolve_lock_keys, validate_capability_group_contracts,
 };
+use proto::control::BotCapabilityEntry;
 use proto::policy::BotPolicy;
 use proto::{Actor, BotId, CapabilityOutput, SourceId, Value};
 use tracing::warn;
@@ -151,6 +154,8 @@ pub struct CapabilityGroupMeta {
     pub exposure: AgentExposure,
     /// Optional portable [`proto::InterfaceContract`] advertised by this group.
     pub interface: Option<proto::InterfaceContract>,
+    /// Optional portable interface prerequisites required on the same actor for this group to be active.
+    pub requires: Vec<proto::InterfaceRequirement>,
     /// Concise capability claim surfaced in Foreground's delegatable-groups section when
     /// `exposure.allows_bot()`.
     pub claim: Option<String>,
@@ -161,23 +166,55 @@ pub struct CapabilityGroupMeta {
 
 pub use proto::capability::{GroupClaim, GroupInstructions};
 
+/// Channel through which a capability invocation arrives at the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvocationChannel {
+    /// Direct LLM JSON tool call inside a Foreground or Bot turn.
+    DirectTool,
+    /// Out-of-turn Bot capability invocation via the workspace `om-call` CLI bridge.
+    CliBridge,
+}
+
+/// Unsatisfied companion prerequisite for an explicitly requested Bot capability group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MissingGroupPrerequisite {
+    /// At least one online Bot group in `alternatives` satisfies the required interface.
+    OnlineAlternatives(Vec<String>),
+    /// No currently online Bot group provides this required interface and operations.
+    NoOnlineProvider(proto::InterfaceRequirement),
+}
+
+/// Default group instructions synthesized when a group exposes `CliOnly` capabilities without
+/// custom group instructions so the Bot always knows how to invoke them via `om-call`.
+const DEFAULT_CLI_ONLY_INSTRUCTIONS: &str =
+    "Run `om-call <command> --help` inside `exec` to inspect arguments and invoke these commands.";
+
 /// Single-lock capability surface resolved once at the start of an actor turn.
 #[derive(Debug, Clone)]
 pub(crate) struct CapabilitySurface {
     interfaces: Arc<BTreeMap<String, proto::InterfaceContract>>,
-    /// Exact encoded specs passed to `Oracle::infer` (`TurnDeps.capability_specs`).
+    /// Exact encoded `Direct` specs passed to `Oracle::infer` (`TurnDeps.capability_specs`).
     pub(crate) capabilities: Arc<[CapabilitySpec]>,
-    /// Foreground-only: unrestricted online Bot capability pool for atomic skill filtering.
+    /// Sorted encoded `CliOnly` specs mounted on this actor (empty for Foreground).
+    pub(crate) cli_capabilities: Arc<[CapabilitySpec]>,
+    /// All mounted capabilities (`Direct` + `CliOnly`, sorted by encoded name) used for
+    /// `Skill.requires` matching.
+    all_capabilities: Arc<[CapabilitySpec]>,
+    /// Foreground-only: unrestricted online Bot capability pool (`Direct` + `CliOnly`, post-pruning)
+    /// for atomic skill and group prerequisite resolution.
     bot_capabilities: Arc<[CapabilitySpec]>,
-    /// Sorted instructions for every group with >= 1 mounted capability and non-empty instructions.
+    /// Sorted instructions for every group with >= 1 mounted capability (direct or `CliOnly`).
     pub(crate) group_instructions: Arc<[GroupInstructions]>,
     /// Foreground-only: Bot-delegatable capability group claims (empty for Bots).
     pub(crate) bot_claims: Arc<[GroupClaim]>,
+    /// Foreground-only: minimal CNF requirement clauses for each Bot-delegatable group whose
+    /// `requires` is non-empty.
+    pub(crate) group_required_groups: Arc<BTreeMap<String, Vec<Vec<String>>>>,
 }
 
 impl CapabilitySurface {
     pub(crate) fn supports(&self, requirements: &[proto::InterfaceRequirement]) -> bool {
-        surface_supports_requirements(&self.interfaces, &self.capabilities, requirements)
+        surface_supports_requirements(&self.interfaces, &self.all_capabilities, requirements)
     }
 
     pub(crate) fn supports_bot_requirements(
@@ -198,40 +235,48 @@ impl CapabilitySurface {
         &self,
         requirements: &[proto::InterfaceRequirement],
     ) -> Vec<Vec<String>> {
-        let mut raw_clauses: Vec<Vec<String>> = Vec::with_capacity(requirements.len());
-        for required in requirements {
-            let mut matching = std::collections::BTreeSet::new();
-            for (group, provider) in self.interfaces.iter() {
-                if provider.satisfies(&required.interface)
-                    && required.operations.iter().all(|op| {
-                        let name = encode_capability_name(group, op);
-                        self.bot_capabilities
-                            .binary_search_by(|spec| spec.name.cmp(&name))
-                            .is_ok()
-                    })
-                {
-                    matching.insert(group.clone());
-                }
-            }
-            if !matching.is_empty() {
-                raw_clauses.push(matching.into_iter().collect());
-            }
-        }
-        // Sort deterministically, deduplicate identical clauses, and apply CNF absorption
-        // (`(A) AND (A OR B)` simplifies to `(A)`).
-        raw_clauses.sort();
-        raw_clauses.dedup();
-        let mut minimal: Vec<Vec<String>> = Vec::with_capacity(raw_clauses.len());
-        for clause in &raw_clauses {
-            let subsumed = raw_clauses.iter().any(|other| {
-                other.len() < clause.len() && other.iter().all(|g| clause.contains(g))
-            });
-            if !subsumed {
-                minimal.push(clause.clone());
-            }
-        }
-        minimal
+        groups_for_requirements_in_pool(&self.interfaces, &self.bot_capabilities, requirements)
     }
+}
+
+fn groups_for_requirements_in_pool(
+    interfaces: &BTreeMap<String, proto::InterfaceContract>,
+    sorted_capabilities: &[CapabilitySpec],
+    requirements: &[proto::InterfaceRequirement],
+) -> Vec<Vec<String>> {
+    let mut raw_clauses: Vec<Vec<String>> = Vec::with_capacity(requirements.len());
+    for required in requirements {
+        let mut matching = std::collections::BTreeSet::new();
+        for (group, provider) in interfaces {
+            if provider.satisfies(&required.interface)
+                && required.operations.iter().all(|op| {
+                    let name = encode_capability_name(group, op);
+                    sorted_capabilities
+                        .binary_search_by(|spec| spec.name.cmp(&name))
+                        .is_ok()
+                })
+            {
+                matching.insert(group.clone());
+            }
+        }
+        if !matching.is_empty() {
+            raw_clauses.push(matching.into_iter().collect());
+        }
+    }
+    // Sort deterministically, deduplicate identical clauses, and apply CNF absorption
+    // (`(A) AND (A OR B)` simplifies to `(A)`).
+    raw_clauses.sort();
+    raw_clauses.dedup();
+    let mut minimal: Vec<Vec<String>> = Vec::with_capacity(raw_clauses.len());
+    for clause in &raw_clauses {
+        let subsumed = raw_clauses
+            .iter()
+            .any(|other| other.len() < clause.len() && other.iter().all(|g| clause.contains(g)));
+        if !subsumed {
+            minimal.push(clause.clone());
+        }
+    }
+    minimal
 }
 
 fn surface_supports_requirements(
@@ -279,6 +324,7 @@ struct RegisteredCapability {
 
 struct RegisteredGroupRecord {
     interface: Option<proto::InterfaceContract>,
+    requires: Vec<proto::InterfaceRequirement>,
     exposure: AgentExposure,
     claim: Option<String>,
     instructions: Option<String>,
@@ -290,13 +336,17 @@ struct RegistryState {
     groups: BTreeMap<String, RegisteredGroupRecord>,
     by_encoded_name: HashMap<String, (AgentExposure, ResolvedCapability)>,
     group_interfaces: Arc<BTreeMap<String, proto::InterfaceContract>>,
+    foreground_active_groups: HashSet<String>,
     foreground_specs: Arc<[CapabilitySpec]>,
     foreground_instructions: Arc<[GroupInstructions]>,
-    bot_specs: Arc<[CapabilitySpec]>,
+    bot_direct_specs: Arc<[CapabilitySpec]>,
+    bot_cli_specs: Arc<[CapabilitySpec]>,
+    bot_all_specs: Arc<[CapabilitySpec]>,
     all_specs: Arc<[CapabilitySpec]>,
     group_summaries: Arc<[CapabilityGroupSummary]>,
     bot_claims: Arc<[GroupClaim]>,
     bot_instructions: Arc<[GroupInstructions]>,
+    bot_group_required_groups: Arc<BTreeMap<String, Vec<Vec<String>>>>,
 }
 
 impl Default for RegistryState {
@@ -305,14 +355,194 @@ impl Default for RegistryState {
             groups: BTreeMap::new(),
             by_encoded_name: HashMap::new(),
             group_interfaces: Arc::new(BTreeMap::new()),
+            foreground_active_groups: HashSet::new(),
             foreground_specs: Arc::from([]),
             foreground_instructions: Arc::from([]),
-            bot_specs: Arc::from([]),
+            bot_direct_specs: Arc::from([]),
+            bot_cli_specs: Arc::from([]),
+            bot_all_specs: Arc::from([]),
             all_specs: Arc::from([]),
             group_summaries: Arc::from([]),
             bot_claims: Arc::from([]),
             bot_instructions: Arc::from([]),
+            bot_group_required_groups: Arc::new(BTreeMap::new()),
         }
+    }
+}
+
+struct ProjectedBotSurface {
+    direct_specs: Vec<CapabilitySpec>,
+    cli_specs: Vec<CapabilitySpec>,
+    all_specs: Vec<CapabilitySpec>,
+    group_instructions: Vec<GroupInstructions>,
+    claims: Vec<GroupClaim>,
+}
+
+fn clean_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn active_entries_satisfy_requirement(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+    active: &BTreeMap<&str, Vec<&RegisteredCapability>>,
+    excluding_group: Option<&str>,
+    req: &proto::InterfaceRequirement,
+) -> bool {
+    !req.operations.is_empty()
+        && active.iter().any(|(cand_name, cand_entries)| {
+            if excluding_group == Some(*cand_name) {
+                return false;
+            }
+            groups
+                .get(*cand_name)
+                .and_then(|g| g.interface.as_ref())
+                .is_some_and(|iface| iface.satisfies(&req.interface))
+                && req.operations.iter().all(|op| {
+                    let encoded = encode_capability_name(cand_name, op);
+                    cand_entries
+                        .iter()
+                        .any(|entry| entry.encoded_spec.name == encoded)
+                })
+        })
+}
+
+fn prune_groups_fixed_point(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+    active: &mut BTreeMap<&str, Vec<&RegisteredCapability>>,
+) {
+    loop {
+        let to_remove: Vec<&str> = active
+            .keys()
+            .copied()
+            .filter(|group_name| {
+                groups.get(*group_name).is_some_and(|group| {
+                    !group.requires.is_empty()
+                        && !group.requires.iter().all(|req| {
+                            active_entries_satisfy_requirement(
+                                groups,
+                                active,
+                                Some(group_name),
+                                req,
+                            )
+                        })
+                })
+            })
+            .collect();
+        if to_remove.is_empty() {
+            break;
+        }
+        for name in to_remove {
+            active.remove(name);
+        }
+    }
+}
+
+fn collect_permitted_bot_groups<'a>(
+    groups: &'a BTreeMap<String, RegisteredGroupRecord>,
+    policy: Option<&BotPolicy>,
+) -> BTreeMap<&'a str, Vec<&'a RegisteredCapability>> {
+    let unrestricted = policy.is_none_or(BotPolicy::is_unrestricted_capabilities);
+    let mut active: BTreeMap<&'a str, Vec<&'a RegisteredCapability>> = BTreeMap::new();
+    for (group_name, group) in groups {
+        let mut allowed = Vec::new();
+        for entry in &group.entries {
+            if entry.exposure.allows_bot()
+                && (unrestricted
+                    || policy.is_some_and(|p| {
+                        p.allows_capability(
+                            &entry.encoded_spec.name,
+                            group_name,
+                            entry.scope.as_ref(),
+                        )
+                    }))
+            {
+                allowed.push(entry);
+            }
+        }
+        if !allowed.is_empty() {
+            active.insert(group_name.as_str(), allowed);
+        }
+    }
+    active
+}
+
+fn resolve_active_bot_groups<'a>(
+    groups: &'a BTreeMap<String, RegisteredGroupRecord>,
+    policy: Option<&BotPolicy>,
+) -> BTreeMap<&'a str, Vec<&'a RegisteredCapability>> {
+    let mut active = collect_permitted_bot_groups(groups, policy);
+    prune_groups_fixed_point(groups, &mut active);
+    active
+}
+
+fn project_bot_surface(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+    active: &BTreeMap<&str, Vec<&RegisteredCapability>>,
+) -> ProjectedBotSurface {
+    let aliases = derive_cli_group_aliases(active.keys().map(|group_name| {
+        (
+            *group_name,
+            groups.get(*group_name).and_then(|g| g.interface.as_ref()),
+        )
+    }));
+
+    let mut direct_specs = Vec::new();
+    let mut cli_specs = Vec::new();
+    let mut all_specs = Vec::new();
+    let mut group_instructions = Vec::new();
+    let mut claims = Vec::new();
+
+    for (group_name, entries) in active {
+        let Some(group) = groups.get(*group_name) else {
+            continue;
+        };
+        let group_alias = aliases.get(*group_name).map(String::as_str);
+        let mut direct_names = Vec::new();
+        let mut cli_commands = Vec::new();
+        for entry in entries {
+            all_specs.push(entry.encoded_spec.clone());
+            if entry.encoded_spec.surface.is_cli_only() {
+                cli_specs.push(entry.encoded_spec.clone());
+                let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
+                cli_commands.push(format_cli_capability_command(group_alias, raw_tool));
+            } else {
+                direct_specs.push(entry.encoded_spec.clone());
+                direct_names.push(entry.encoded_spec.name.clone());
+            }
+        }
+        direct_names.sort();
+        cli_commands.sort();
+
+        if let Some(claim) = clean_optional_text(group.claim.as_deref()) {
+            claims.push(GroupClaim {
+                group: (*group_name).to_owned(),
+                claim,
+            });
+        }
+        let clean_inst = clean_optional_text(group.instructions.as_deref());
+        if clean_inst.is_some() || !cli_commands.is_empty() {
+            group_instructions.push(GroupInstructions {
+                group: (*group_name).to_owned(),
+                capabilities: direct_names,
+                cli_capabilities: cli_commands,
+                instructions: clean_inst
+                    .unwrap_or_else(|| DEFAULT_CLI_ONLY_INSTRUCTIONS.to_owned()),
+            });
+        }
+    }
+
+    direct_specs.sort_by(|a, b| a.name.cmp(&b.name));
+    cli_specs.sort_by(|a, b| a.name.cmp(&b.name));
+    all_specs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    ProjectedBotSurface {
+        direct_specs,
+        cli_specs,
+        all_specs,
+        group_instructions,
+        claims,
     }
 }
 
@@ -320,34 +550,17 @@ impl RegistryState {
     fn rebuild_snapshots(&mut self) {
         self.by_encoded_name.clear();
         let mut group_interfaces = BTreeMap::new();
-        let mut foreground_specs = Vec::new();
-        let mut foreground_instructions = Vec::new();
-        let mut bot_specs = Vec::new();
         let mut all_specs = Vec::new();
         let mut group_summaries = Vec::with_capacity(self.groups.len());
-        let mut claims = Vec::new();
-        let mut bot_instructions = Vec::new();
 
         for (group_name, group) in &self.groups {
             if let Some(iface) = &group.interface {
                 group_interfaces.insert(group_name.clone(), iface.clone());
             }
-            let clean_claim = group
-                .claim
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let clean_instructions = group
-                .instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let clean_claim = clean_optional_text(group.claim.as_deref());
+            let clean_instructions = clean_optional_text(group.instructions.as_deref());
 
             let mut group_entries = Vec::with_capacity(group.entries.len());
-            let mut fg_cap_names = Vec::new();
-            let mut bot_cap_names = Vec::new();
             for entry in &group.entries {
                 self.by_encoded_name.insert(
                     entry.encoded_spec.name.clone(),
@@ -363,69 +576,113 @@ impl RegistryState {
                 );
                 all_specs.push(entry.encoded_spec.clone());
                 group_entries.push(entry.encoded_spec.clone());
-                if entry.exposure.allows_foreground() {
-                    fg_cap_names.push(entry.encoded_spec.name.clone());
-                    foreground_specs.push(entry.encoded_spec.clone());
-                }
-                if entry.exposure.allows_bot() {
-                    bot_cap_names.push(entry.encoded_spec.name.clone());
-                    bot_specs.push(entry.encoded_spec.clone());
-                }
             }
             group_entries.sort_by(|a, b| a.name.cmp(&b.name));
-            fg_cap_names.sort();
-            bot_cap_names.sort();
-
-            if !fg_cap_names.is_empty()
-                && let Some(inst) = &clean_instructions
-            {
-                foreground_instructions.push(GroupInstructions {
-                    group: group_name.clone(),
-                    capabilities: fg_cap_names,
-                    instructions: inst.clone(),
-                });
-            }
-
-            if !bot_cap_names.is_empty() {
-                if let Some(claim) = &clean_claim {
-                    claims.push(GroupClaim {
-                        group: group_name.clone(),
-                        claim: claim.clone(),
-                    });
-                }
-                if let Some(inst) = &clean_instructions {
-                    bot_instructions.push(GroupInstructions {
-                        group: group_name.clone(),
-                        capabilities: bot_cap_names,
-                        instructions: inst.clone(),
-                    });
-                }
-            }
 
             group_summaries.push(CapabilityGroupSummary {
                 name: group_name.clone(),
                 owner: group.owner_node.as_ref().map(|(src, _)| src.clone()),
                 exposure: group.exposure,
                 interface: group.interface.clone(),
+                requires: group.requires.clone(),
                 claim: clean_claim,
                 instructions: clean_instructions,
                 entries: group_entries,
             });
         }
 
-        foreground_specs.sort_by(|a, b| a.name.cmp(&b.name));
-        bot_specs.sort_by(|a, b| a.name.cmp(&b.name));
+        // Resolve Foreground active groups via fixed-point prerequisite pruning.
+        let (foreground_active_groups, foreground_specs, foreground_instructions) =
+            project_foreground_surface(&self.groups);
+
+        // Resolve unrestricted online Bot pool via fixed-point prerequisite pruning.
+        let bot_active = resolve_active_bot_groups(&self.groups, None);
+        let projected_bot = project_bot_surface(&self.groups, &bot_active);
+        let bot_group_required_groups = collect_bot_group_required_groups(
+            &self.groups,
+            &bot_active,
+            &group_interfaces,
+            &projected_bot.all_specs,
+        );
+
         all_specs.sort_by(|a, b| a.name.cmp(&b.name));
 
         self.group_interfaces = Arc::new(group_interfaces);
+        self.foreground_active_groups = foreground_active_groups;
         self.foreground_specs = Arc::from(foreground_specs);
         self.foreground_instructions = Arc::from(foreground_instructions);
-        self.bot_specs = Arc::from(bot_specs);
+        self.bot_direct_specs = Arc::from(projected_bot.direct_specs);
+        self.bot_cli_specs = Arc::from(projected_bot.cli_specs);
+        self.bot_all_specs = Arc::from(projected_bot.all_specs);
         self.all_specs = Arc::from(all_specs);
         self.group_summaries = Arc::from(group_summaries);
-        self.bot_claims = Arc::from(claims);
-        self.bot_instructions = Arc::from(bot_instructions);
+        self.bot_claims = Arc::from(projected_bot.claims);
+        self.bot_instructions = Arc::from(projected_bot.group_instructions);
+        self.bot_group_required_groups = Arc::new(bot_group_required_groups);
     }
+}
+
+fn project_foreground_surface(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+) -> (HashSet<String>, Vec<CapabilitySpec>, Vec<GroupInstructions>) {
+    let mut fg_active: BTreeMap<&str, Vec<&RegisteredCapability>> = BTreeMap::new();
+    for (group_name, group) in groups {
+        let allowed: Vec<&RegisteredCapability> = group
+            .entries
+            .iter()
+            .filter(|entry| entry.exposure.allows_foreground())
+            .collect();
+        if !allowed.is_empty() {
+            fg_active.insert(group_name.as_str(), allowed);
+        }
+    }
+    prune_groups_fixed_point(groups, &mut fg_active);
+
+    let mut active_groups = HashSet::with_capacity(fg_active.len());
+    let mut specs = Vec::new();
+    let mut instructions = Vec::new();
+    for (group_name, entries) in &fg_active {
+        active_groups.insert((*group_name).to_owned());
+        let mut fg_cap_names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            fg_cap_names.push(entry.encoded_spec.name.clone());
+            specs.push(entry.encoded_spec.clone());
+        }
+        fg_cap_names.sort();
+        if let Some(group) = groups.get(*group_name)
+            && let Some(inst) = clean_optional_text(group.instructions.as_deref())
+        {
+            instructions.push(GroupInstructions {
+                group: (*group_name).to_owned(),
+                capabilities: fg_cap_names,
+                cli_capabilities: Vec::new(),
+                instructions: inst,
+            });
+        }
+    }
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
+    (active_groups, specs, instructions)
+}
+
+fn collect_bot_group_required_groups(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+    bot_active: &BTreeMap<&str, Vec<&RegisteredCapability>>,
+    group_interfaces: &BTreeMap<String, proto::InterfaceContract>,
+    bot_all_specs: &[CapabilitySpec],
+) -> BTreeMap<String, Vec<Vec<String>>> {
+    let mut out = BTreeMap::new();
+    for group_name in bot_active.keys() {
+        if let Some(group) = groups.get(*group_name)
+            && !group.requires.is_empty()
+        {
+            let clauses =
+                groups_for_requirements_in_pool(group_interfaces, bot_all_specs, &group.requires);
+            if !clauses.is_empty() {
+                out.insert((*group_name).to_owned(), clauses);
+            }
+        }
+    }
+    out
 }
 
 /// Copy-on-write [`CapabilityGroup`] directory, Stage-1 exposure gate, and `Resource` lease coordinator.
@@ -516,21 +773,26 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns the Stage-1 filtered `Bot | Both` [`CapabilitySpec`] set sorted by name.
+    /// Returns the Stage-1 filtered `Bot | Both` direct [`CapabilitySpec`] set sorted by name.
     pub fn bot_capabilities(&self) -> Arc<[CapabilitySpec]> {
         Arc::clone(
             &self
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .bot_specs,
+                .bot_direct_specs,
         )
     }
 
-    /// Returns the sorted `Bot | Both` [`CapabilitySpec`] set permitted by `policy`
-    /// (`AgentExposure::allows_bot()` intersected with every layer in `policy.layers`).
+    /// Returns the sorted `Bot | Both` direct [`CapabilitySpec`] set permitted by `policy`
+    /// (`AgentExposure::allows_bot()` intersected with every layer in `policy.layers`, post-pruning).
     pub fn bot_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
         self.bot_surface_for(policy).capabilities
+    }
+
+    /// Returns the sorted `Bot | Both` `CliOnly` [`CapabilitySpec`] set permitted by `policy`.
+    pub fn bot_cli_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
+        self.bot_surface_for(policy).cli_capabilities
     }
 
     /// Returns sorted `(group, claim)` declarations of online `Bot | Both` groups for Foreground.
@@ -544,7 +806,8 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns sorted `(group, capabilities, instructions)` manuals of online `Bot | Both` groups.
+    /// Returns sorted `(group, capabilities, cli_capabilities, instructions)` manuals of online
+    /// `Bot | Both` groups.
     pub fn bot_group_instructions(&self) -> Arc<[GroupInstructions]> {
         Arc::clone(
             &self
@@ -555,8 +818,7 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns sorted `(group, capabilities, instructions)` manuals restricted to groups that have
-    /// at least one capability permitted by `policy` (listing only permitted capabilities per group).
+    /// Returns sorted group manuals restricted to groups active under `policy` (post-pruning).
     pub fn bot_group_instructions_for(&self, policy: &BotPolicy) -> Arc<[GroupInstructions]> {
         self.bot_surface_for(policy).group_instructions
     }
@@ -571,14 +833,17 @@ impl CapabilityRegistry {
         CapabilitySurface {
             interfaces: Arc::clone(&state.group_interfaces),
             capabilities: Arc::clone(&state.foreground_specs),
-            bot_capabilities: Arc::clone(&state.bot_specs),
+            cli_capabilities: Arc::from([]),
+            all_capabilities: Arc::clone(&state.foreground_specs),
+            bot_capabilities: Arc::clone(&state.bot_all_specs),
             group_instructions: Arc::clone(&state.foreground_instructions),
             bot_claims: Arc::clone(&state.bot_claims),
+            group_required_groups: Arc::clone(&state.bot_group_required_groups),
         }
     }
 
-    /// Returns the subset of `requirements` not satisfied by `policy`'s mounted `Bot | Both`
-    /// capabilities, evaluated directly under one read lock without cloning full capability specs.
+    /// Returns the subset of `requirements` not satisfied by `policy`'s active (post-pruning)
+    /// `Bot | Both` capabilities (`Direct` + `CliOnly`).
     pub(crate) fn missing_requirements_for_bot(
         &self,
         policy: &BotPolicy,
@@ -591,34 +856,148 @@ impl CapabilityRegistry {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let unrestricted = policy.is_unrestricted_capabilities();
-        let mut missing = Vec::new();
-        for required in requirements {
-            let satisfied = !required.operations.is_empty()
-                && state.groups.iter().any(|(group_name, group)| {
-                    group
-                        .interface
-                        .as_ref()
-                        .is_some_and(|provider| provider.satisfies(&required.interface))
-                        && required.operations.iter().all(|op| {
-                            let encoded = encode_capability_name(group_name, op);
-                            group.entries.iter().any(|entry| {
-                                entry.encoded_spec.name == encoded
-                                    && entry.exposure.allows_bot()
-                                    && (unrestricted
-                                        || policy.allows_capability(
-                                            &entry.encoded_spec.name,
-                                            group_name,
-                                            entry.scope.as_ref(),
-                                        ))
-                            })
-                        })
+        let active = resolve_active_bot_groups(&state.groups, Some(policy));
+        requirements
+            .iter()
+            .filter(|req| !active_entries_satisfy_requirement(&state.groups, &active, None, req))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns `true` when `policy` actively mounts at least one Bot capability owned by
+    /// `ext_source` (evaluated post-pruning under a single read lock).
+    pub(crate) fn bot_mounts_extension(&self, policy: &BotPolicy, ext_source: &SourceId) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = resolve_active_bot_groups(&state.groups, Some(policy));
+        active
+            .values()
+            .flatten()
+            .any(|entry| entry.scope.as_ref() == Some(ext_source))
+    }
+
+    /// Lists every active (`Direct` + `CliOnly`) capability callable by a Bot through the
+    /// workspace `om-call` bridge (`capability.bot_list`), excluding `workspace@1.x` `exec`/`proc`.
+    pub(crate) fn bot_callable_capabilities_for(
+        &self,
+        policy: &BotPolicy,
+    ) -> Vec<BotCapabilityEntry> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = resolve_active_bot_groups(&state.groups, Some(policy));
+        let mut out = Vec::new();
+        for (group_name, entries) in active {
+            let iface = state
+                .groups
+                .get(group_name)
+                .and_then(|group| group.interface.clone());
+            for entry in entries {
+                let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
+                if is_workspace_shell_capability(iface.as_ref(), raw_tool) {
+                    continue;
+                }
+                out.push(BotCapabilityEntry {
+                    name: entry.encoded_spec.name.clone(),
+                    group: group_name.to_owned(),
+                    interface: iface.clone(),
+                    description: entry.encoded_spec.description.clone(),
+                    params_schema: entry.encoded_spec.params_schema.clone(),
+                    surface: entry.encoded_spec.surface,
                 });
-            if !satisfied {
-                missing.push(required.clone());
             }
         }
-        missing
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Identifies explicitly permitted Bot groups dropped during fixed-point prerequisite pruning
+    /// along with exact online alternative groups (or missing interface providers) needed to mount
+    /// them.
+    pub(crate) fn missing_group_prerequisites_for_bot(
+        &self,
+        policy: &BotPolicy,
+    ) -> Vec<(String, Vec<MissingGroupPrerequisite>)> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let initial = collect_permitted_bot_groups(&state.groups, Some(policy));
+        let mut surviving = initial.clone();
+        prune_groups_fixed_point(&state.groups, &mut surviving);
+
+        let mut report = Vec::new();
+        for group_name in initial.keys() {
+            if surviving.contains_key(*group_name) {
+                continue;
+            }
+            let Some(group) = state.groups.get(*group_name) else {
+                continue;
+            };
+            // Prefer reporting direct prerequisites absent from `initial` (root causes); fall back
+            // to `surviving` only if all direct deps were present in `initial` (e.g. a dependency
+            // cycle).
+            let direct_missing: Vec<&proto::InterfaceRequirement> = group
+                .requires
+                .iter()
+                .filter(|req| {
+                    !active_entries_satisfy_requirement(
+                        &state.groups,
+                        &initial,
+                        Some(group_name),
+                        req,
+                    )
+                })
+                .collect();
+            let effective_missing = if direct_missing.is_empty() {
+                group
+                    .requires
+                    .iter()
+                    .filter(|req| {
+                        !active_entries_satisfy_requirement(
+                            &state.groups,
+                            &surviving,
+                            Some(group_name),
+                            req,
+                        )
+                    })
+                    .collect()
+            } else {
+                direct_missing
+            };
+            if effective_missing.is_empty() {
+                continue;
+            }
+
+            let mut online_reqs = Vec::new();
+            let mut missing_items = Vec::new();
+            for req in effective_missing {
+                let candidates = groups_for_requirements_in_pool(
+                    &state.group_interfaces,
+                    &state.bot_all_specs,
+                    std::slice::from_ref(req),
+                );
+                if candidates.is_empty() {
+                    missing_items.push(MissingGroupPrerequisite::NoOnlineProvider(req.clone()));
+                } else {
+                    online_reqs.push(req.clone());
+                }
+            }
+            for clause in groups_for_requirements_in_pool(
+                &state.group_interfaces,
+                &state.bot_all_specs,
+                &online_reqs,
+            ) {
+                missing_items.push(MissingGroupPrerequisite::OnlineAlternatives(clause));
+            }
+            if !missing_items.is_empty() {
+                report.push(((*group_name).to_owned(), missing_items));
+            }
+        }
+        report
     }
 
     /// Atomically snapshots a `Bot`'s policy-filtered capabilities and group instructions under a
@@ -631,51 +1010,27 @@ impl CapabilityRegistry {
         if policy.is_unrestricted_capabilities() {
             return CapabilitySurface {
                 interfaces: Arc::clone(&state.group_interfaces),
-                capabilities: Arc::clone(&state.bot_specs),
+                capabilities: Arc::clone(&state.bot_direct_specs),
+                cli_capabilities: Arc::clone(&state.bot_cli_specs),
+                all_capabilities: Arc::clone(&state.bot_all_specs),
                 bot_capabilities: Arc::from([]),
                 group_instructions: Arc::clone(&state.bot_instructions),
                 bot_claims: Arc::from([]),
+                group_required_groups: Arc::new(BTreeMap::new()),
             };
         }
 
-        let mut specs = Vec::new();
-        let mut group_instructions = Vec::new();
-        for (group_name, group) in &state.groups {
-            let mut allowed_in_group = Vec::new();
-            for entry in &group.entries {
-                if entry.exposure.allows_bot()
-                    && policy.allows_capability(
-                        &entry.encoded_spec.name,
-                        group_name,
-                        entry.scope.as_ref(),
-                    )
-                {
-                    allowed_in_group.push(entry.encoded_spec.name.clone());
-                    specs.push(entry.encoded_spec.clone());
-                }
-            }
-            if !allowed_in_group.is_empty()
-                && let Some(inst) = group
-                    .instructions
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                allowed_in_group.sort();
-                group_instructions.push(GroupInstructions {
-                    group: group_name.clone(),
-                    capabilities: allowed_in_group,
-                    instructions: inst.to_owned(),
-                });
-            }
-        }
-        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        let active = resolve_active_bot_groups(&state.groups, Some(policy));
+        let projected = project_bot_surface(&state.groups, &active);
         CapabilitySurface {
             interfaces: Arc::clone(&state.group_interfaces),
-            capabilities: Arc::from(specs),
+            capabilities: Arc::from(projected.direct_specs),
+            cli_capabilities: Arc::from(projected.cli_specs),
+            all_capabilities: Arc::from(projected.all_specs),
             bot_capabilities: Arc::from([]),
-            group_instructions: Arc::from(group_instructions),
+            group_instructions: Arc::from(projected.group_instructions),
             bot_claims: Arc::from([]),
+            group_required_groups: Arc::new(BTreeMap::new()),
         }
     }
 
@@ -703,6 +1058,7 @@ impl CapabilityRegistry {
             KERNEL_GROUP_NAME.to_owned(),
             RegisteredGroupRecord {
                 interface: None,
+                requires: Vec::new(),
                 exposure: AgentExposure::Both,
                 claim: None,
                 instructions: None,
@@ -727,6 +1083,7 @@ impl CapabilityRegistry {
         }
 
         let mut seen_names = HashSet::with_capacity(entries.len());
+        let mut raw_specs = Vec::with_capacity(entries.len());
         let mut resolved_entries = Vec::with_capacity(entries.len());
         for capability in entries {
             let raw_spec = capability.spec();
@@ -744,8 +1101,17 @@ impl CapabilityRegistry {
             }
             let effective_exposure = resolve_entry_exposure(&meta.name, meta.exposure, raw_spec)?;
             validate_capability_effect(&meta.name, raw_spec)?;
+            raw_specs.push(raw_spec.clone());
             resolved_entries.push((effective_exposure, capability));
         }
+        validate_capability_group_contracts(
+            &meta.name,
+            meta.interface.as_ref(),
+            &meta.requires,
+            &raw_specs,
+            meta.exposure,
+        )
+        .map_err(KernelError::InvalidArgument)?;
 
         let linked = compile_linked_entries(
             &meta.name,
@@ -774,6 +1140,7 @@ impl CapabilityRegistry {
             meta.name,
             RegisteredGroupRecord {
                 interface: meta.interface,
+                requires: meta.requires,
                 exposure: meta.exposure,
                 claim: linked.claim,
                 instructions: linked.instructions,
@@ -860,6 +1227,7 @@ impl CapabilityRegistry {
                 namespaced_name,
                 RegisteredGroupRecord {
                     interface: raw_group.interface,
+                    requires: raw_group.requires,
                     exposure,
                     claim: linked.claim,
                     instructions: linked.instructions,
@@ -928,25 +1296,26 @@ impl CapabilityRegistry {
         self.leases.release_remote_epoch(source_id, epoch);
     }
 
-    /// Resolves `encoded_name` while strictly enforcing Stage-1 exposure isolation and any
-    /// active per-Bot [`BotPolicy`] capability filter layers for `caller`, returning visibility-safe
-    /// semantic rejection details on mismatch.
+    /// Resolves `encoded_name` while strictly enforcing Stage-1 exposure isolation, any active
+    /// per-Bot [`BotPolicy`] capability filter layers, group `requires` prerequisites, and
+    /// `DirectTool` vs `CliBridge` surface rules.
     pub(super) fn resolve_for_caller(
         &self,
         encoded_name: &str,
         caller: &Caller,
         policy: Option<&BotPolicy>,
+        channel: InvocationChannel,
     ) -> std::result::Result<ResolvedCapability, CapabilityRejection> {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((exposure, resolved)) = state.by_encoded_name.get(encoded_name) else {
-            let visible_names = collect_visible_names(&state, caller, policy);
+            let visible_names = collect_visible_names(&state, caller, policy, channel);
             return Err(build_not_found_rejection(encoded_name, &visible_names));
         };
 
-        let (group_name, _) = decode_capability_name(encoded_name);
+        let (group_name, raw_tool_name) = decode_capability_name(encoded_name);
         match caller {
             Caller::Foreground if !exposure.allows_foreground() => {
                 return Err(CapabilityRejection::NotExposedToForeground {
@@ -968,6 +1337,57 @@ impl CapabilityRegistry {
             return Err(CapabilityRejection::DeniedByBotPolicy {
                 name: encoded_name.to_owned(),
             });
+        }
+
+        match caller {
+            Caller::Foreground => {
+                if !state.foreground_active_groups.contains(group_name) {
+                    return Err(CapabilityRejection::MissingPrerequisite {
+                        name: encoded_name.to_owned(),
+                        group: group_name.to_owned(),
+                        is_bot: false,
+                    });
+                }
+            }
+            Caller::Bot { .. } => {
+                let active = resolve_active_bot_groups(&state.groups, policy);
+                if !active.contains_key(group_name) {
+                    return Err(CapabilityRejection::MissingPrerequisite {
+                        name: encoded_name.to_owned(),
+                        group: group_name.to_owned(),
+                        is_bot: true,
+                    });
+                }
+                if channel == InvocationChannel::DirectTool
+                    && resolved.capability.spec().surface == InvocationSurface::CliOnly
+                {
+                    let aliases = derive_cli_group_aliases(active.keys().map(|g| {
+                        (
+                            *g,
+                            state.groups.get(*g).and_then(|rec| rec.interface.as_ref()),
+                        )
+                    }));
+                    let cli_command = format_cli_capability_command(
+                        aliases.get(group_name).map(String::as_str),
+                        raw_tool_name,
+                    );
+                    return Err(CapabilityRejection::CliOnlyTool {
+                        name: encoded_name.to_owned(),
+                        cli_command,
+                    });
+                }
+                if channel == InvocationChannel::CliBridge {
+                    let group_iface = state
+                        .groups
+                        .get(group_name)
+                        .and_then(|rec| rec.interface.as_ref());
+                    if is_workspace_shell_capability(group_iface, raw_tool_name) {
+                        return Err(CapabilityRejection::NestedWorkspaceExec {
+                            name: encoded_name.to_owned(),
+                        });
+                    }
+                }
+            }
         }
 
         Ok(resolved.clone())
@@ -1154,6 +1574,14 @@ fn prepare_remote_groups(
             resolve_entry_exposure(&group.name, group.exposure, entry)?;
             validate_capability_effect(&group.name, entry)?;
         }
+        validate_capability_group_contracts(
+            &group.name,
+            group.interface.as_ref(),
+            &group.requires,
+            &group.entries,
+            group.exposure,
+        )
+        .map_err(KernelError::InvalidArgument)?;
         let namespaced = namespace_remote_group(source_id, &group.name);
         if !seen_groups.insert(namespaced.clone()) {
             return Err(KernelError::InvalidArgument(format!(
@@ -1189,6 +1617,7 @@ fn collect_visible_names<'a>(
     state: &'a RegistryState,
     caller: &Caller,
     policy: Option<&BotPolicy>,
+    channel: InvocationChannel,
 ) -> Vec<&'a str> {
     match caller {
         Caller::Foreground => state
@@ -1197,26 +1626,23 @@ fn collect_visible_names<'a>(
             .map(|spec| spec.name.as_str())
             .collect(),
         Caller::Bot { .. } => {
-            if policy.is_none_or(BotPolicy::is_unrestricted_capabilities) {
-                return state
-                    .bot_specs
-                    .iter()
-                    .map(|spec| spec.name.as_str())
-                    .collect();
-            }
+            let active = resolve_active_bot_groups(&state.groups, policy);
             let mut names = Vec::new();
-            if let Some(bot_policy) = policy {
-                for (group_name, group) in &state.groups {
-                    for entry in &group.entries {
-                        if entry.exposure.allows_bot()
-                            && bot_policy.allows_capability(
-                                &entry.encoded_spec.name,
-                                group_name,
-                                entry.scope.as_ref(),
-                            )
-                        {
-                            names.push(entry.encoded_spec.name.as_str());
+            for (group_name, entries) in active {
+                let iface = state
+                    .groups
+                    .get(group_name)
+                    .and_then(|rec| rec.interface.as_ref());
+                for entry in entries {
+                    let include = match channel {
+                        InvocationChannel::DirectTool => entry.encoded_spec.surface.is_direct(),
+                        InvocationChannel::CliBridge => {
+                            let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
+                            !is_workspace_shell_capability(iface, raw_tool)
                         }
+                    };
+                    if include {
+                        names.push(entry.encoded_spec.name.as_str());
                     }
                 }
             }

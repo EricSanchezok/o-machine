@@ -49,7 +49,17 @@ fn sample_anthropic_context(pdf_id: proto::BlobId) -> Context {
     }
 }
 
+fn assert_inline_attachment_header(block: &serde_json::Value, expected_mime: &str) {
+    assert_eq!(block["type"], "text");
+    assert!(
+        block["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[attachment blob_id=") && t.contains(expected_mime))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thinking_signature()
 -> TestResult {
     let server = MockServer::start(vec![MockResponse::sse(&[
@@ -92,6 +102,7 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }];
     let cancel = CancelToken::new();
 
@@ -134,9 +145,10 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
     );
     assert!(req_json["messages"][0]["content"][0]["cache_control"].is_null());
     assert!(req_json["messages"][0]["content"][1]["cache_control"].is_null());
-    assert_eq!(req_json["messages"][0]["content"][1]["type"], "document");
+    assert_inline_attachment_header(&req_json["messages"][0]["content"][1], "application/pdf");
+    assert_eq!(req_json["messages"][0]["content"][2]["type"], "document");
     assert_eq!(
-        req_json["messages"][0]["content"][1]["source"]["media_type"],
+        req_json["messages"][0]["content"][2]["source"]["media_type"],
         "application/pdf"
     );
     assert_eq!(
@@ -330,8 +342,12 @@ async fn anthropic_live_media_policy_enforces_reverse_order_budget_across_user_a
             .as_str()
             .is_some_and(|t| t.contains("old.pdf") && t.contains("count limit (1)"))
     );
+    assert_inline_attachment_header(
+        &body["messages"][2]["content"][0]["content"][0],
+        "image/png",
+    );
     assert_eq!(
-        body["messages"][2]["content"][0]["content"][0]["type"],
+        body["messages"][2]["content"][0]["content"][1]["type"],
         "image"
     );
     Ok(())
@@ -494,6 +510,7 @@ async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_break
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }];
 
     // Case 1: Penultimate assistant contains ONLY thinking (not cacheable); rolling breakpoint

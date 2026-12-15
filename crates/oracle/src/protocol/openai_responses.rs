@@ -149,7 +149,9 @@ fn encode_input_parts(parts: &[ResolvedPart]) -> Vec<Value> {
         .iter()
         .map(|part| match part {
             ResolvedPart::Text(text) => json!({ "type": "input_text", "text": text }),
-            ResolvedPart::Binary { mime, name, bytes } => {
+            ResolvedPart::Binary {
+                mime, name, bytes, ..
+            } => {
                 let b64 = encode_base64(bytes);
                 if mime.starts_with("image/") {
                     json!({

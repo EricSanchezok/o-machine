@@ -154,7 +154,9 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             }],
+            requires: Vec::new(),
         }])
         .with_hooks(vec![
             HookMeta::new("rewrite_args", HookPoint::BeforeCapability),
@@ -1511,6 +1513,7 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     };
     let group = CapabilityGroup {
         interface: None,
@@ -1525,6 +1528,7 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
             empty_spec("timed_out"),
             empty_spec("boom"),
         ],
+        requires: Vec::new(),
     };
 
     let shutdown = CancelToken::new();
@@ -1707,6 +1711,7 @@ impl ExtensionHandler for BotLabelsSdkHandler {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hook() -> TestResult {
     let rig = SdkTestRig::start().await?;
     let admin = rig.client(TOKEN_CONTROL)?;
@@ -1743,7 +1748,9 @@ async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hoo
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             }],
+            requires: Vec::new(),
         }])
         .with_hooks(vec![
             HookMeta::new("bi", HookPoint::BeforeInfer),

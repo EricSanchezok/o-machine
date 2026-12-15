@@ -264,6 +264,7 @@ impl SchedulerManager {
                             Vec::new(),
                             vec!["job:{key}".to_owned()],
                         ),
+surface: proto::InvocationSurface::Direct,
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_LIST.to_owned(),
@@ -283,6 +284,7 @@ impl SchedulerManager {
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
                         effect: CapabilityEffect::read_only(vec!["job:*".to_owned()]),
+surface: proto::InvocationSurface::Direct,
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_UPDATE.to_owned(),
@@ -299,6 +301,7 @@ impl SchedulerManager {
                             vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
                             vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
                         ),
+surface: proto::InvocationSurface::Direct,
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_CANCEL.to_owned(),
@@ -318,8 +321,10 @@ impl SchedulerManager {
                             vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
                             vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
                         ),
+surface: proto::InvocationSurface::Direct,
                     },
                 ],
+requires: Vec::new(),
             },
             CapabilityGroup {
                 name: SCHEDULER_WAKE_GROUP.to_owned(),
@@ -363,6 +368,7 @@ impl SchedulerManager {
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
                     },
                     CapabilitySpec {
                         name: TOOL_WAKE_LIST.to_owned(),
@@ -376,6 +382,7 @@ impl SchedulerManager {
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
                         effect: CapabilityEffect::read_only(vec!["job:*".to_owned()]),
+surface: proto::InvocationSurface::Direct,
                     },
                     CapabilitySpec {
                         name: TOOL_WAKE_CANCEL.to_owned(),
@@ -392,8 +399,10 @@ impl SchedulerManager {
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
                     },
                 ],
+requires: Vec::new(),
             },
         ]
     }

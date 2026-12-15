@@ -578,11 +578,14 @@ pub enum SyscallScope {
     IdentitySign,
     /// Cloud-authoritative Skill catalog mutations (`skill.{put,delete}`).
     Skills,
+    /// Scoped Bot capability delegation (`capability.bot_list`, `capability.bot_invoke`, and
+    /// wakeup `bot.talk`) strictly restricted to non-Closed Bots mounting the calling extension.
+    CapabilityInvoke,
 }
 
 impl SyscallScope {
     /// All canonical Syscall scopes in deterministic display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Storage,
         Self::TimelineSubmit,
         Self::TimelineRead,
@@ -593,6 +596,7 @@ impl SyscallScope {
         Self::Secrets,
         Self::IdentitySign,
         Self::Skills,
+        Self::CapabilityInvoke,
     ];
 
     /// Stable lowercase label matching serde and `extension.toml`.
@@ -610,6 +614,7 @@ impl SyscallScope {
             Self::Secrets => "secrets",
             Self::IdentitySign => "identity_sign",
             Self::Skills => "skills",
+            Self::CapabilityInvoke => "capability_invoke",
         }
     }
 }

@@ -5,19 +5,28 @@
 //! Runtime status, hot configuration, capability/hook/model introspection, telemetry queries, and
 //! blob inspection/GC Control Plane RPC handlers.
 
-use proto::control::{BlobPresignRequest, ControlListRequest};
-use proto::{BlobId, Value};
+use std::sync::Arc;
+
+use proto::control::{
+    BlobPresignRequest, BotCapabilityInvokeRequest, BotCapabilityListResponse, ControlListRequest,
+};
+use proto::{BlobId, BotId, Value};
 use serde_json::json;
 
-use super::{parse_limit, parse_time_window, required_str};
+use super::{parse_limit, parse_time_window, required_str, run_with_linked_cancel};
+use crate::bot::BotPool;
+use crate::cancel::CancelToken;
+use crate::capability::{BatchDeps, Caller, execute_bot_capability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::AuthenticatedToken;
 use crate::runtime::RuntimeConfigPatch;
+use crate::store::{BotRecord, BotStatus};
 
 pub(super) async fn dispatch(
     gw: &Gateway,
     caller: &AuthenticatedToken,
+    cancel: &CancelToken,
     op: &str,
     payload: Value,
 ) -> Result<Value> {
@@ -45,6 +54,8 @@ pub(super) async fn dispatch(
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "groups": gw.capabilities.online_groups().as_ref(),
         })),
+        "capability.bot_list" => handle_capability_bot_list(gw, caller, &payload).await,
+        "capability.bot_invoke" => handle_capability_bot_invoke(gw, caller, cancel, payload).await,
         "control.list" => handle_control_list(gw, payload),
         "hook.list" => Ok(json!({ "hooks": gw.hooks.list() })),
         "metrics.series" => handle_metrics_series(gw, &payload).await,
@@ -145,4 +156,121 @@ async fn handle_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
     let cutoff_ms = gw.clock.now_ms().saturating_sub(ttl_ms);
     let removed = gw.blobs.sweep_expired(cutoff_ms).await?;
     Ok(json!({ "removed": removed, "cutoff_ms": cutoff_ms }))
+}
+
+async fn resolve_mounted_bot_for_capability_invoke(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    bot_id: &BotId,
+) -> Result<BotRecord> {
+    let record = gw
+        .bots
+        .get(bot_id)
+        .await?
+        .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+    if record.status == BotStatus::Closed {
+        return Err(KernelError::BotClosed(record.id));
+    }
+    if let Some(perms) = &caller.policy.extension
+        && !gw
+            .capabilities
+            .bot_mounts_extension(&record.policy, &caller.policy.source_id)
+    {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{}' is not mounted on bot '{}'",
+            perms.extension_id, record.id
+        )));
+    }
+    Ok(record)
+}
+
+async fn handle_capability_bot_list(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    payload: &Value,
+) -> Result<Value> {
+    let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
+    let record = resolve_mounted_bot_for_capability_invoke(gw, caller, &bot_id).await?;
+    let capabilities = gw
+        .capabilities
+        .bot_callable_capabilities_for(&record.policy);
+    let response = BotCapabilityListResponse {
+        bot_id: record.id,
+        capabilities,
+    };
+    serde_json::to_value(&response)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize capability.bot_list: {e}")))
+}
+
+async fn handle_capability_bot_invoke(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    cancel: &CancelToken,
+    mut payload: Value,
+) -> Result<Value> {
+    if let Some(raw_id) = payload
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        let canonical = BotPool::parse_bot_id(&raw_id)?;
+        obj.insert("bot_id".to_owned(), Value::String(canonical.to_string()));
+    }
+    let req: BotCapabilityInvokeRequest = serde_json::from_value(payload).map_err(|e| {
+        KernelError::InvalidArgument(format!("invalid capability.bot_invoke payload: {e}"))
+    })?;
+    let record = resolve_mounted_bot_for_capability_invoke(gw, caller, &req.bot_id).await?;
+
+    let effective_cancel = cancel.child();
+    let session_revoked = caller
+        .policy
+        .extension
+        .as_ref()
+        .and_then(|_| gw.extension_session_revoked(&caller.policy.source_id));
+    if caller.revoked.is_cancelled()
+        || session_revoked
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    {
+        effective_cancel.cancel();
+        return Err(KernelError::Cancelled);
+    }
+
+    let cfg = gw.live_config.snapshot();
+    let shared_labels = Arc::new(record.labels);
+    let bot_caller = Caller::Bot {
+        id: record.id,
+        name: record.name,
+        hop: 0,
+    };
+    let deps = BatchDeps {
+        registry: &gw.capabilities,
+        hooks: &gw.hooks,
+        blobs: &gw.blobs,
+        telemetry: &gw.telemetry,
+        clock: &gw.clock,
+        metrics: &gw.metrics,
+        bot_policy: Some(&record.policy),
+        bot_labels: Some(&shared_labels),
+        idle_timeout: cfg.capability_idle_timeout,
+        max_inline_bytes: cfg.max_inline_result_bytes,
+    };
+
+    let response = run_with_linked_cancel(
+        &effective_cancel,
+        &caller.revoked,
+        session_revoked.as_ref(),
+        None,
+        execute_bot_capability(
+            deps,
+            &req.capability,
+            req.args,
+            &bot_caller,
+            &effective_cancel,
+        ),
+    )
+    .await;
+    serde_json::to_value(&response)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize capability.bot_invoke: {e}")))
 }

@@ -104,14 +104,7 @@ fn runtime_services() -> Vec<ControlServiceSummary> {
                     .with_input_schema(empty_schema()),
             ],
         ),
-        kernel_service(
-            "capability",
-            "Inspect mounted capabilities, groups, and delegatable Bot claims",
-            vec![
-                ControlActionSpec::new("list", "List online capabilities, groups, and Bot claims")
-                    .with_input_schema(empty_schema()),
-            ],
-        ),
+        capability_service(),
         kernel_service(
             "control",
             "Self-describing reflection over kernel, host, and extension Control Plane services",
@@ -174,6 +167,41 @@ fn runtime_services() -> Vec<ControlServiceSummary> {
             ],
         ),
     ]
+}
+
+fn capability_service() -> ControlServiceSummary {
+    kernel_service(
+        "capability",
+        "Inspect mounted capabilities, groups, and delegatable Bot claims, or invoke Bot-mounted capabilities",
+        vec![
+            ControlActionSpec::new("list", "List online capabilities, groups, and Bot claims")
+                .with_input_schema(empty_schema()),
+            ControlActionSpec::new(
+                "bot_list",
+                "List capabilities callable by a specific Bot via the workspace CLI bridge",
+            )
+            .with_input_schema(json!({
+                "type": "object",
+                "properties": { "bot_id": { "type": "string" } },
+                "required": ["bot_id"],
+                "additionalProperties": false
+            })),
+            ControlActionSpec::new(
+                "bot_invoke",
+                "Invoke one capability mounted on a specific Bot without appending to Timeline::Bot",
+            )
+            .with_input_schema(json!({
+                "type": "object",
+                "properties": {
+                    "bot_id": { "type": "string" },
+                    "capability": { "type": "string" },
+                    "args": { "type": "object" }
+                },
+                "required": ["bot_id", "capability", "args"],
+                "additionalProperties": false
+            })),
+        ],
+    )
 }
 
 fn blob_service() -> ControlServiceSummary {

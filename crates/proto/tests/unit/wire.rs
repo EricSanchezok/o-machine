@@ -386,6 +386,7 @@ fn verify_timeline_event_and_doctor_dtos() -> TestResult {
             group: "kernel".to_owned(),
             description: "Send a reply".to_owned(),
         }],
+        cli_capabilities: Vec::new(),
         group_instructions_count: 1,
         bot_claims: Vec::new(),
         skills: Vec::new(),

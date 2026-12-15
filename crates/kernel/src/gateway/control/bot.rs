@@ -4,9 +4,9 @@
 
 //! `bot.{roster,get,query,spawn,patch,talk,stop,close}` Control Plane RPC handlers.
 
-use proto::Value;
 use proto::control::{BotSpawnRequest, BotTalkReceipt, BotTalkRequest};
 use proto::event::Source;
+use proto::{SyscallScope, Value};
 use serde_json::json;
 
 use super::required_str;
@@ -15,7 +15,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::gateway::data::RESERVED_SOURCE_LABEL_KEY;
-use crate::store::{BotPatch, BotQuery};
+use crate::store::{BotPatch, BotQuery, BotStatus};
 
 pub(super) async fn dispatch(
     gw: &Gateway,
@@ -98,6 +98,27 @@ async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> 
     }
     let req: BotTalkRequest = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.talk payload: {e}")))?;
+    if let Some(perms) = &policy.extension
+        && !perms.allows_syscall(SyscallScope::BotControl)
+    {
+        let bot = gw
+            .bots
+            .get(&req.bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(req.bot_id.clone()))?;
+        if bot.status == BotStatus::Closed {
+            return Err(KernelError::BotClosed(bot.id));
+        }
+        if !gw
+            .capabilities
+            .bot_mounts_extension(&bot.policy, &policy.source_id)
+        {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{}' is not mounted on bot '{}'",
+                perms.extension_id, req.bot_id
+            )));
+        }
+    }
     let sender = bot_sender_from_policy(policy);
     let created = gw
         .bots

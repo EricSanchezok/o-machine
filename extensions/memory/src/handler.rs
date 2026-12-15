@@ -320,6 +320,7 @@ impl MemoryManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: CapabilityEffect::read_only(vec!["bank:{bank}".to_owned()]),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_DRILL_DOWN.to_owned(),
@@ -340,6 +341,7 @@ impl MemoryManager {
                         "memory:{memory_id}".to_owned(),
                         "episode:{episode_id}".to_owned(),
                     ]),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_REMEMBER.to_owned(),
@@ -361,6 +363,7 @@ impl MemoryManager {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                     effect: CapabilityEffect::deferrable(Vec::new(), vec!["bank:{bank}".to_owned()]),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_FORGET.to_owned(),
@@ -382,8 +385,10 @@ impl MemoryManager {
                         vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
                         vec!["bank:{bank}".to_owned(), "memory:{memory_id}".to_owned()],
                     ),
+surface: proto::InvocationSurface::Direct,
                 },
             ],
+requires: Vec::new(),
         }]
     }
 

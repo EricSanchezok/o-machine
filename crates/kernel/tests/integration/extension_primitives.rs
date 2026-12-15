@@ -53,6 +53,7 @@ impl EchoTool {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             invocations,
         }
@@ -230,6 +231,7 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(EchoTool::new("run", Arc::clone(&invocations)))],
     )?;
@@ -357,6 +359,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(EchoTool::new("deploy", Arc::clone(&invocations)))],
     )?;
@@ -932,6 +935,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(EchoTool::new("run", Arc::clone(&inv)))],
     )?;
@@ -1041,7 +1045,9 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 }],
+                requires: Vec::new(),
             }])
             .with_control_services(
                 namespaces

@@ -413,6 +413,7 @@ impl EmbodiedManager {
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
                     effect: CapabilityEffect::read_only(vec!["body:*".to_owned()]),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_ATTACH.to_owned(),
@@ -430,6 +431,7 @@ impl EmbodiedManager {
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
                     effect: CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_DETACH.to_owned(),
@@ -445,6 +447,7 @@ impl EmbodiedManager {
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
                     effect: CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_SET_DIRECTIVE.to_owned(),
@@ -467,6 +470,7 @@ impl EmbodiedManager {
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
                     effect: CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_STOP.to_owned(),
@@ -484,6 +488,7 @@ impl EmbodiedManager {
                     interrupt_policy: InterruptPolicy::Atomic,
                     exposure: None,
                     effect: CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
                 },
                 CapabilitySpec {
                     name: TOOL_OBSERVE.to_owned(),
@@ -501,8 +506,10 @@ impl EmbodiedManager {
                     interrupt_policy: InterruptPolicy::Cancel,
                     exposure: None,
                     effect: CapabilityEffect::read_only(vec!["body:{body_id}".to_owned()]),
+surface: proto::InvocationSurface::Direct,
                 },
             ],
+requires: Vec::new(),
         }
     }
 
@@ -1186,6 +1193,13 @@ impl ExtensionHandler for EmbodiedManager {
                 ..
             } => {
                 self.sessions.on_bot_closed(&bot_id).await;
+            }
+            Signal::BotStatusChanged {
+                bot_id,
+                status: BotStatus::Running,
+                ..
+            } => {
+                self.sessions.on_bot_turn_started(&bot_id);
             }
             Signal::BotStatusChanged {
                 bot_id,

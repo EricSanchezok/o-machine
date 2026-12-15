@@ -288,6 +288,80 @@ impl CapabilityEffect {
     }
 }
 
+/// Canonical portable interface family name for workspace shell providers (`workspace@1.0`).
+pub const WORKSPACE_INTERFACE_NAME: &str = "workspace";
+
+/// Canonical operation name required on `workspace@1.0` to guarantee `om-call` CLI availability.
+pub const WORKSPACE_EXEC_OPERATION: &str = "exec";
+
+/// Canonical background process management operation on `workspace@1.0`.
+pub const WORKSPACE_PROC_OPERATION: &str = "proc";
+
+/// Returns `true` when `(interface, raw_capability_name)` refers to a `workspace@1.x` shell
+/// execution or process-management primitive (`exec` / `proc`) that must not be invoked
+/// recursively via `om-call`.
+#[must_use]
+pub fn is_workspace_shell_capability(
+    interface: Option<&crate::InterfaceContract>,
+    raw_capability_name: &str,
+) -> bool {
+    interface
+        .is_some_and(|iface| iface.name() == WORKSPACE_INTERFACE_NAME && iface.version().major == 1)
+        && matches!(
+            raw_capability_name,
+            WORKSPACE_EXEC_OPERATION | WORKSPACE_PROC_OPERATION
+        )
+}
+
+/// Declares how a mounted capability is exposed to an LLM actor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationSurface {
+    /// Mounted directly in the LLM JSON tool schema list and callable via workspace `om-call`.
+    #[default]
+    Direct,
+    /// Omitted from LLM JSON tool schemas and invoked via workspace `om-call` CLI.
+    /// Valid only inside `Bot`-exposed groups requiring `workspace@1.0` (`exec`).
+    CliOnly,
+}
+
+impl InvocationSurface {
+    /// Returns `true` when this surface is [`InvocationSurface::Direct`].
+    #[inline]
+    #[must_use]
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    /// Returns `true` when this surface is [`InvocationSurface::CliOnly`].
+    #[inline]
+    #[must_use]
+    pub const fn is_cli_only(self) -> bool {
+        matches!(self, Self::CliOnly)
+    }
+
+    /// Stable lowercase wire label (`"direct"` or `"cli_only"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::CliOnly => "cli_only",
+        }
+    }
+}
+
+impl std::fmt::Display for InvocationSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_direct_surface(surface: &InvocationSurface) -> bool {
+    surface.is_direct()
+}
+
 /// Declarative specification of a single callable tool inside a [`CapabilityGroup`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySpec {
@@ -313,11 +387,14 @@ pub struct CapabilitySpec {
     /// Defaults to fail-closed [`CapabilityEffect::Immediate`] with empty resource sets.
     #[serde(default, skip_serializing_if = "CapabilityEffect::is_default")]
     pub effect: CapabilityEffect,
+    /// Exposure surface (`Direct` in LLM JSON tool schemas or `CliOnly` via workspace `om-call`).
+    #[serde(default, skip_serializing_if = "is_direct_surface")]
+    pub surface: InvocationSurface,
 }
 
 impl CapabilitySpec {
-    /// Constructs a lock-free, group-inheriting [`CapabilitySpec`] with default cancel policy
-    /// and fail-closed [`CapabilityEffect::Immediate`].
+    /// Constructs a lock-free, group-inheriting [`CapabilitySpec`] with default cancel policy,
+    /// fail-closed [`CapabilityEffect::Immediate`], and [`InvocationSurface::Direct`].
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -332,6 +409,7 @@ impl CapabilitySpec {
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: CapabilityEffect::default(),
+            surface: InvocationSurface::Direct,
         }
     }
 
@@ -362,6 +440,13 @@ impl CapabilitySpec {
         self.effect = effect;
         self
     }
+
+    /// Sets the invocation surface (`Direct` vs `CliOnly`).
+    #[must_use]
+    pub const fn with_surface(mut self, surface: InvocationSurface) -> Self {
+        self.surface = surface;
+        self
+    }
 }
 
 /// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.
@@ -375,6 +460,9 @@ pub struct CapabilityGroup {
     /// Optional portable [`crate::InterfaceContract`] provided by this group, independent of its routing name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<crate::InterfaceContract>,
+    /// Optional portable interface prerequisites required on the same actor for this group to be active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::InterfaceRequirement>,
     /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -395,14 +483,17 @@ pub struct GroupClaim {
     pub claim: String,
 }
 
-/// Sorted `(group, capabilities, instructions)` manual rendered into an actor's static system zone.
+/// Sorted `(group, capabilities, cli_capabilities, instructions)` manual rendered into an actor's static system zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupInstructions {
     /// Registered namespaced group name (e.g. `"ext_workspace_ws"`, `"ext_scheduler_jobs"`).
     pub group: String,
-    /// Exact encoded wire capability names from this group currently mounted for the actor.
+    /// Exact encoded wire capability names from this group mounted directly as LLM JSON tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Short CLI command aliases (e.g. `"minecraft.design_blueprint"`) for `CliOnly` entries in this group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_capabilities: Vec<String>,
     /// Link-resolved group-level operational instructions.
     pub instructions: String,
 }
@@ -420,6 +511,9 @@ pub struct CapabilityGroupSummary {
     /// Optional portable [`crate::InterfaceContract`] advertised by this group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<crate::InterfaceContract>,
+    /// Optional portable interface prerequisites required on the same actor for this group to be active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::InterfaceRequirement>,
     /// Optional concise capability claim surfaced for Bot-delegatable groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -1034,6 +1128,155 @@ pub fn validate_interface_requirements(
         }
     }
     Ok(())
+}
+
+/// Returns `true` when `requirements` explicitly requires a `workspace@1.x` provider exposing `"exec"`.
+#[must_use]
+pub fn requires_workspace_exec(requirements: &[crate::InterfaceRequirement]) -> bool {
+    requirements.iter().any(|req| {
+        req.interface.name() == WORKSPACE_INTERFACE_NAME
+            && req.interface.version().major == 1
+            && req
+                .operations
+                .iter()
+                .any(|op| op == WORKSPACE_EXEC_OPERATION)
+    })
+}
+
+/// Validates group-level `requires` prerequisites and `CliOnly` entry invariants shared by
+/// `kernel::capability::CapabilityRegistry` and out-of-process adapters (such as `extensions/embodied`).
+pub fn validate_capability_group_contracts(
+    group_name: &str,
+    interface: Option<&crate::InterfaceContract>,
+    requires: &[crate::InterfaceRequirement],
+    entries: &[CapabilitySpec],
+    group_exposure: AgentExposure,
+) -> Result<(), String> {
+    validate_interface_requirements(requires)?;
+    if let Some(provided) = interface {
+        for req in requires {
+            if provided.satisfies(&req.interface) {
+                return Err(format!(
+                    "capability group '{group_name}' cannot require its own interface '{}'",
+                    req.interface
+                ));
+            }
+        }
+    }
+    let has_workspace_exec = requires_workspace_exec(requires);
+    for entry in entries {
+        if entry.surface.is_cli_only() {
+            let effective = match entry.exposure {
+                Some(narrowed) => group_exposure.intersect(narrowed).ok_or_else(|| {
+                    format!(
+                        "capability '{group_name}__{}' has disjoint exposure",
+                        entry.name
+                    )
+                })?,
+                None => group_exposure,
+            };
+            if effective != AgentExposure::Bot {
+                return Err(format!(
+                    "capability '{group_name}__{}' with surface 'cli_only' must have effective Bot-only exposure (got '{effective}')",
+                    entry.name
+                ));
+            }
+            if !has_workspace_exec {
+                return Err(format!(
+                    "capability '{group_name}__{}' with surface 'cli_only' requires group.requires to include 'workspace@1.0' with operation 'exec'",
+                    entry.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reserved top-level `om-call` subcommand names that no group alias may collide with.
+const RESERVED_CLI_GROUP_ALIASES: &[&str] = &["list", "notify", "help", KERNEL_GROUP_NAME];
+
+fn is_reserved_cli_alias(candidate: &str) -> bool {
+    RESERVED_CLI_GROUP_ALIASES.contains(&candidate)
+        || KERNEL_BUILTIN_CAPABILITIES.contains(&candidate)
+}
+
+/// Derives deterministic, collision-free short CLI aliases for a set of mounted non-kernel groups
+/// (`group_name -> alias`) shared identically by `kernel` prompt rendering and `om-call`.
+///
+/// Precedence:
+/// 1. `interface.name()` when unique across all groups in `groups` and not reserved.
+/// 2. `group_name.strip_prefix("ext_")` when unique across remaining groups and not reserved.
+/// 3. Full `group_name` (guaranteed unique).
+#[must_use]
+pub fn derive_cli_group_aliases<'a>(
+    groups: impl IntoIterator<Item = (&'a str, Option<&'a crate::InterfaceContract>)>,
+) -> std::collections::BTreeMap<String, String> {
+    let items: Vec<(&str, Option<&crate::InterfaceContract>)> = groups
+        .into_iter()
+        .filter(|(name, _)| *name != KERNEL_GROUP_NAME)
+        .collect();
+
+    let mut iface_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (_, iface) in &items {
+        if let Some(contract) = iface {
+            *iface_counts.entry(contract.name()).or_insert(0) += 1;
+        }
+    }
+
+    let mut primary: Vec<(&str, Option<String>)> = Vec::with_capacity(items.len());
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, iface) in &items {
+        let chosen = iface
+            .map(crate::InterfaceContract::name)
+            .filter(|iface_name| {
+                iface_counts.get(*iface_name).copied().unwrap_or(0) == 1
+                    && !is_reserved_cli_alias(iface_name)
+            })
+            .map(str::to_owned);
+        if let Some(ref alias) = chosen {
+            used.insert(alias.clone());
+        }
+        primary.push((*name, chosen));
+    }
+
+    let mut stripped_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (name, chosen) in &primary {
+        if chosen.is_none() {
+            let stripped = name.strip_prefix("ext_").unwrap_or(name);
+            *stripped_counts.entry(stripped).or_insert(0) += 1;
+        }
+    }
+
+    let mut aliases = std::collections::BTreeMap::new();
+    for (name, chosen) in primary {
+        let alias = if let Some(a) = chosen {
+            a
+        } else {
+            let stripped = name.strip_prefix("ext_").unwrap_or(name);
+            if stripped_counts.get(stripped).copied().unwrap_or(0) == 1
+                && !is_reserved_cli_alias(stripped)
+                && !used.contains(stripped)
+            {
+                used.insert(stripped.to_owned());
+                stripped.to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        aliases.insert(name.to_owned(), alias);
+    }
+    aliases
+}
+
+/// Formats a Bot capability invocation command fragment for `om-call` (e.g. `"minecraft query"`
+/// for an external group or `"talk"` for a kernel built-in).
+#[must_use]
+pub fn format_cli_capability_command(group_alias: Option<&str>, raw_tool_name: &str) -> String {
+    match group_alias.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(alias) => format!("{alias} {raw_tool_name}"),
+        None => raw_tool_name.to_owned(),
+    }
 }
 
 fn format_scalar_arg(val: &Value) -> Option<String> {

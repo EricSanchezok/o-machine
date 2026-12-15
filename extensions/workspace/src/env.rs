@@ -60,6 +60,12 @@ pub const OMACHINE_WORKSPACE_MIRROR: &str = "OMACHINE_WORKSPACE_MIRROR";
 pub const OMACHINE_WORKSPACE_PASS_ENV: &str = "OMACHINE_WORKSPACE_PASS_ENV";
 /// Optional Control Plane namespace override for `oms-ext-workspace` or target namespace for `om-workspace`.
 pub const OMACHINE_WORKSPACE_CONTROL_NAMESPACE: &str = "OMACHINE_WORKSPACE_CONTROL_NAMESPACE";
+/// Ephemeral loopback URL injected into Bot `exec` children for `om-call`.
+pub const OMACHINE_CALL_URL: &str = "OMACHINE_CALL_URL";
+/// Per-process ephemeral 256-bit bearer secret injected into Bot `exec` children for `om-call`.
+pub const OMACHINE_CALL_TOKEN: &str = "OMACHINE_CALL_TOKEN";
+/// Optional path override to the `oms-ext-workspace` / `om-call` executable materialized onto child `PATH`.
+pub const OMACHINE_WORKSPACE_CALL_BIN: &str = "OMACHINE_WORKSPACE_CALL_BIN";
 
 /// Non-secret package registry and mirror environment variables forwarded automatically to child
 /// workspace commands alongside [`SAFE_CHILD_BASELINE_ENV_KEYS`] (subject to the same secret and
@@ -181,6 +187,27 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<unset>",
         sensitive: false,
         description: "Comma-separated non-secret env var names forwarded to child commands",
+    },
+    EnvVarSpec {
+        name: OMACHINE_CALL_URL,
+        scope: "workspace.call_cli",
+        default_hint: "<injected per exec child>",
+        sensitive: false,
+        description: "Ephemeral loopback HTTP bridge URL injected into Bot exec child processes for om-call",
+    },
+    EnvVarSpec {
+        name: OMACHINE_CALL_TOKEN,
+        scope: "workspace.call_cli",
+        default_hint: "<injected per exec child>",
+        sensitive: true,
+        description: "Per-process ephemeral 256-bit bearer token authenticating om-call requests to the local bridge",
+    },
+    EnvVarSpec {
+        name: OMACHINE_WORKSPACE_CALL_BIN,
+        scope: "workspace.sidecar",
+        default_hint: "<current oms-ext-workspace executable>",
+        sensitive: false,
+        description: "Optional executable path override materialized as om-call onto child PATH",
     },
     WORKSPACE_CONTROL_NAMESPACE_ENV_SPEC,
 ];
@@ -443,6 +470,111 @@ where
 #[must_use]
 pub fn default_skills_dir() -> PathBuf {
     resolve_default_skills_dir_from(|key| std::env::var(key).ok(), &std::env::temp_dir())
+}
+
+/// Pure resolver for the runtime helper binary directory (`om-call`), placed outside
+/// `.o-machine-server/extensions/` as a sibling to `spools/` and `skills/`.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn resolve_default_bin_dir_from<F>(lookup: F, fallback_temp_dir: &std::path::Path) -> PathBuf
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    resolve_default_subdir_from(lookup, fallback_temp_dir, "bin")
+}
+
+/// Resolves the default runtime helper binary directory for `om-call`.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn default_bin_dir() -> PathBuf {
+    resolve_default_bin_dir_from(|key| std::env::var(key).ok(), &std::env::temp_dir())
+}
+
+/// Returns `true` when this binary was invoked via an `om-call` (or `om-call.exe`) multicall alias.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn is_om_call_argv0() -> bool {
+    let Some(arg0) = std::env::args_os().next() else {
+        return false;
+    };
+    let Some(file_name) = std::path::Path::new(&arg0)
+        .file_name()
+        .and_then(|s| s.to_str())
+    else {
+        return false;
+    };
+    file_name.eq_ignore_ascii_case("om-call") || file_name.eq_ignore_ascii_case("om-call.exe")
+}
+
+/// Returns raw UTF-8 CLI arguments following `argv[0]` for multicall `om-call` dispatch.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn om_call_cli_args() -> Vec<String> {
+    std::env::args().skip(1).collect()
+}
+
+/// Loads `(OMACHINE_CALL_URL, OMACHINE_CALL_TOKEN)` for `om-call` inside a Bot `exec` child.
+#[cfg(feature = "host")]
+pub fn load_om_call_env() -> std::result::Result<(String, zeroize::Zeroizing<String>), String> {
+    let url = std::env::var(OMACHINE_CALL_URL)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "om-call requires an active workspace exec environment (OMACHINE_CALL_URL is not set)"
+                .to_owned()
+        })?;
+    let token = std::env::var(OMACHINE_CALL_TOKEN)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "om-call requires an active workspace exec environment (OMACHINE_CALL_TOKEN is not set)"
+                .to_owned()
+        })?;
+    Ok((url, zeroize::Zeroizing::new(token)))
+}
+
+/// Returns an explicit executable path override for `om-call` materialization, if set.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn workspace_call_bin_override() -> Option<PathBuf> {
+    std::env::var(OMACHINE_WORKSPACE_CALL_BIN)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns the current working directory of the `om-call` process, if available.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn om_call_current_dir() -> Option<PathBuf> {
+    std::env::current_dir().ok()
+}
+
+/// Prepends `dir` to a platform `PATH` string without duplicating `dir` if already first.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn prepend_path_dir(current_path: Option<&str>, dir: &std::path::Path) -> String {
+    let mut entries = vec![dir.to_path_buf()];
+    if let Some(raw) = current_path {
+        for existing in std::env::split_paths(raw) {
+            if !existing.as_os_str().is_empty() && existing != dir {
+                entries.push(existing);
+            }
+        }
+    }
+    std::env::join_paths(&entries)
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_else(|| {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            match current_path {
+                Some(raw) if !raw.is_empty() => format!("{}{sep}{raw}", dir.display()),
+                _ => dir.display().to_string(),
+            }
+        })
 }
 
 /// Auto-detects [`ColorMode`] for `om-workspace` from `stdout` TTY state and `NO_COLOR`.

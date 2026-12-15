@@ -32,7 +32,7 @@ use crate::contract::{
 const MAX_CACHED_MEDIA_FRAMES_PER_BODY: usize = 32;
 const DEFAULT_SENSE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
-const MAX_TOOL_PART_OUTPUT_BYTES: usize = 16_384;
+const MAX_TOOL_PART_OUTPUT_BYTES: usize = 512 * 1024;
 
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -478,7 +478,11 @@ impl BodyRegistry {
                     text_sections.push(format_bounded_tool_text_section(&text));
                 }
                 BodyToolPart::Json { value } => {
-                    text_sections.push(format_bounded_tool_json_section(&value));
+                    flush_text(&mut text_sections, &mut parts);
+                    parts.push(Part::data(
+                        "untrusted_body_json",
+                        bound_tool_json_value(&value),
+                    ));
                 }
                 BodyToolPart::Media { frame } => {
                     flush_text(&mut text_sections, &mut parts);
@@ -585,11 +589,11 @@ fn wrap_bounded_tool_text(body_id: &str, text: &str) -> String {
     )
 }
 
-fn format_bounded_tool_json_section(value: &Value) -> String {
+fn bound_tool_json_value(value: &Value) -> Value {
     const CONTENT_CAP: usize = MAX_TOOL_PART_OUTPUT_BYTES - 256;
     let rendered = serde_json::to_string(value).unwrap_or_default();
     if rendered.len() <= CONTENT_CAP {
-        return rendered;
+        return value.clone();
     }
     // Never emit broken mid-JSON syntax: build a valid truncated JSON summary envelope.
     let mut summary = serde_json::Map::new();
@@ -635,7 +639,7 @@ fn format_bounded_tool_json_section(value: &Value) -> String {
             Value::String(sanitize_untrusted_text(&rendered, 512)),
         );
     }
-    serde_json::to_string(&Value::Object(summary)).unwrap_or_default()
+    Value::Object(summary)
 }
 
 fn mime_extension(mime: &str) -> &'static str {

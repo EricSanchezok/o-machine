@@ -1712,7 +1712,9 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::default(),
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         }],
+        requires: Vec::new(),
     }];
     Ok(reg)
 }
@@ -3207,5 +3209,337 @@ async fn recover_pending_channel_inputs_skips_already_committed_and_ledger_track
         h.kernel.foreground_inbox().is_empty(),
         "recover() must not re-enqueue already-committed channel input"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn capability_invoke_scope_enforces_mounted_bot_proof_and_executes_without_tape_pollution()
+-> TestResult {
+    use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec};
+    use proto::control::{
+        BotCapabilityInvokeRequest, BotCapabilityInvokeResponse, BotCapabilityListResponse,
+    };
+    use proto::policy::{BotPolicy, BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
+    use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame};
+    use proto::{
+        ExtensionId, ExtensionPermissions, InterfaceContract, InterfaceRequirement,
+        InvocationSurface, SyscallScope, UpcallKind, Value,
+    };
+
+    use crate::harness::concat_parts_text;
+
+    let h = TestHarness::new();
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-admin", TokenPolicy::full(SourceId::new("cli:admin")?))?;
+
+    // Extension 1: workspace provider holding ONLY `CapabilityInvoke` (no `BotControl`).
+    let ws_id = ExtensionId::new("ws")?;
+    let mut ws_perms = ExtensionPermissions::minimal(ws_id.clone());
+    ws_perms.upcalls.insert(UpcallKind::Capability);
+    ws_perms.syscalls.insert(SyscallScope::CapabilityInvoke);
+    gw.set_memory_token("tok-ws", TokenPolicy::extension(ws_perms))?;
+
+    let mut ws_reg = ExtensionRegistration::new(Source::new(ws_id.source_id(), "extension"));
+    ws_reg.capability_groups = vec![CapabilityGroup {
+        name: "ws".to_owned(),
+        exposure: AgentExposure::Bot,
+        interface: Some(InterfaceContract::parse("workspace@1.0")?),
+        requires: Vec::new(),
+        claim: Some("Workspace shell".to_owned()),
+        instructions: None,
+        entries: vec![
+            CapabilitySpec::new("exec", "Run command", json!({ "type": "object" })),
+            CapabilitySpec::new("proc", "Manage procs", json!({ "type": "object" })),
+        ],
+    }];
+    let (_ws_sess, mut ws_upcalls, _ws_obs) = gw.connect_extension("tok-ws", ws_reg).await?;
+
+    // Extension 2: domain provider requiring workspace@1.0(exec) with 1 Direct + 1 CliOnly tool.
+    let craft_id = ExtensionId::new("craft")?;
+    let mut craft_perms = ExtensionPermissions::minimal(craft_id.clone());
+    craft_perms.upcalls.insert(UpcallKind::Capability);
+    gw.set_memory_token("tok-craft", TokenPolicy::extension(craft_perms))?;
+
+    let mut craft_reg = ExtensionRegistration::new(Source::new(craft_id.source_id(), "extension"));
+    craft_reg.capability_groups = vec![CapabilityGroup {
+        name: "tools".to_owned(),
+        exposure: AgentExposure::Bot,
+        interface: Some(InterfaceContract::parse("craft@1.0")?),
+        requires: vec![InterfaceRequirement {
+            interface: InterfaceContract::parse("workspace@1.0")?,
+            operations: vec!["exec".to_owned()],
+        }],
+        claim: Some("Craft tools".to_owned()),
+        instructions: None,
+        entries: vec![
+            CapabilitySpec::new("act", "Act directly", json!({ "type": "object" })),
+            CapabilitySpec::new(
+                "design",
+                "Design via CLI",
+                json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": { "name": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+            )
+            .with_surface(InvocationSurface::CliOnly),
+        ],
+    }];
+    let (craft_sess, mut craft_upcalls, _craft_obs) =
+        gw.connect_extension("tok-craft", craft_reg).await?;
+
+    // Responder task for `ext:craft` remote capability upcalls.
+    let gw_for_craft = Arc::clone(&gw);
+    let craft_responder = tokio::spawn(async move {
+        while let Some(frame) = craft_upcalls.recv().await {
+            if let ExtensionServerFrame::CapabilityInvoke {
+                call_id,
+                name,
+                args,
+                ..
+            } = frame
+            {
+                let label = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unnamed");
+                let _ = gw_for_craft
+                    .handle_extension_frame(
+                        &craft_sess,
+                        ExtensionClientFrame::CapabilityResult {
+                            call_id,
+                            parts: vec![Part::text(format!("built:{name}:{label}"))],
+                            is_error: false,
+                        },
+                    )
+                    .await;
+            }
+        }
+    });
+    // Drain ws_upcalls cleanly if anything touches it (nothing should).
+    let ws_drain = tokio::spawn(async move { while ws_upcalls.recv().await.is_some() {} });
+
+    // Spawn Bot A mounting both `ext_ws_ws` and `ext_craft_tools`, and Bot B mounting ONLY `kernel`.
+    let make_policy = |groups: Vec<&str>| {
+        let mut layers = std::collections::BTreeMap::new();
+        layers.insert(
+            MOUNT_POLICY_LAYER.to_owned(),
+            BotPolicyLayer {
+                capabilities: Some(PolicyRule::allow_groups_with_kernel(
+                    groups.into_iter().map(str::to_owned),
+                )),
+                ..BotPolicyLayer::default()
+            },
+        );
+        BotPolicy {
+            layers,
+            ..BotPolicy::default()
+        }
+    };
+    let bot_a = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("bot-a", "Mounted workspace bot")
+                .with_policy(make_policy(vec!["ext_ws_ws", "ext_craft_tools"])),
+        )
+        .await?;
+    let bot_b = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("bot-b", "Unmounted bot")
+                .with_policy(make_policy(vec![])),
+        )
+        .await?;
+
+    // 1. CapabilityInvoke NEVER grants bot lifecycle mutation ops.
+    for forbidden in ["bot.spawn", "bot.patch", "bot.stop", "bot.close"] {
+        let resp = h.control("tok-ws", forbidden, json!({})).await;
+        assert!(!resp.ok, "{forbidden} must be denied for CapabilityInvoke");
+        assert_eq!(resp.payload["code"].as_str(), Some("unauthorized"));
+    }
+
+    // 2. Anti-impersonation: ext:ws is rejected on Bot B (which does NOT mount ext:ws).
+    let list_b = h
+        .control(
+            "tok-ws",
+            "capability.bot_list",
+            json!({ "bot_id": bot_b.id }),
+        )
+        .await;
+    assert!(!list_b.ok);
+    assert_eq!(list_b.payload["code"].as_str(), Some("unauthorized"));
+    let invoke_b = h
+        .control(
+            "tok-ws",
+            "capability.bot_invoke",
+            json!({
+                "bot_id": bot_b.id,
+                "capability": "query_bots",
+                "args": {}
+            }),
+        )
+        .await;
+    assert!(!invoke_b.ok);
+    assert_eq!(invoke_b.payload["code"].as_str(), Some("unauthorized"));
+    let talk_b = h
+        .control(
+            "tok-ws",
+            "bot.talk",
+            json!({
+                "bot_id": bot_b.id,
+                "parts": [{ "type": "text", "text": "spoof" }]
+            }),
+        )
+        .await;
+    assert!(!talk_b.ok);
+    assert_eq!(talk_b.payload["code"].as_str(), Some("unauthorized"));
+
+    // 3. Mounted Bot A: `capability.bot_list` returns Direct + CliOnly and excludes ws exec/proc.
+    let list_a_resp = h
+        .control(
+            "tok-ws",
+            "capability.bot_list",
+            json!({ "bot_id": bot_a.id }),
+        )
+        .await;
+    assert!(list_a_resp.ok, "expected ok: {:?}", list_a_resp.payload);
+    let list_a: BotCapabilityListResponse = serde_json::from_value(list_a_resp.payload)?;
+    let listed_names: Vec<&str> = list_a
+        .capabilities
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert!(listed_names.contains(&"ext_craft_tools__act"));
+    assert!(listed_names.contains(&"ext_craft_tools__design"));
+    assert!(!listed_names.contains(&"ext_ws_ws__exec"));
+    assert!(!listed_names.contains(&"ext_ws_ws__proc"));
+    let design_entry = list_a
+        .capabilities
+        .iter()
+        .find(|c| c.name == "ext_craft_tools__design")
+        .ok_or("missing design entry")?;
+    assert_eq!(design_entry.surface, InvocationSurface::CliOnly);
+
+    // 4. `capability.bot_invoke` executes CliOnly tool via remote extension, validates schema,
+    //    blocks nested workspace exec, and appends ZERO events to Timeline::Bot(bot_a).
+    let before_events = h
+        .events
+        .list_since(Timeline::Bot(&bot_a.id), 0, 100)
+        .await?
+        .len();
+    let invoke_ok_resp = h
+        .control(
+            "tok-ws",
+            "capability.bot_invoke",
+            serde_json::to_value(BotCapabilityInvokeRequest {
+                bot_id: bot_a.id.clone(),
+                capability: "ext_craft_tools__design".to_owned(),
+                args: json!({ "name": "cabin" }),
+            })?,
+        )
+        .await;
+    assert!(
+        invoke_ok_resp.ok,
+        "expected ok: {:?}",
+        invoke_ok_resp.payload
+    );
+    let invoke_ok: BotCapabilityInvokeResponse = serde_json::from_value(invoke_ok_resp.payload)?;
+    assert!(!invoke_ok.is_error);
+    assert_eq!(concat_parts_text(&invoke_ok.parts), "built:design:cabin");
+
+    // Schema violation returns clean `[invalid_arguments]` error with `is_error = true`.
+    let invoke_bad_args: BotCapabilityInvokeResponse = serde_json::from_value(
+        h.control(
+            "tok-ws",
+            "capability.bot_invoke",
+            json!({
+                "bot_id": bot_a.id,
+                "capability": "ext_craft_tools__design",
+                "args": {}
+            }),
+        )
+        .await
+        .payload,
+    )?;
+    assert!(invoke_bad_args.is_error);
+    assert!(concat_parts_text(&invoke_bad_args.parts).contains("[invalid_arguments]"));
+
+    // Recursive workspace exec via CliBridge is rejected fail-closed.
+    let invoke_nested: BotCapabilityInvokeResponse = serde_json::from_value(
+        h.control(
+            "tok-ws",
+            "capability.bot_invoke",
+            json!({
+                "bot_id": bot_a.id,
+                "capability": "ext_ws_ws__exec",
+                "args": {}
+            }),
+        )
+        .await
+        .payload,
+    )?;
+    assert!(invoke_nested.is_error);
+    assert!(concat_parts_text(&invoke_nested.parts).contains("[nested_workspace_exec]"));
+
+    let after_events = h
+        .events
+        .list_since(Timeline::Bot(&bot_a.id), 0, 100)
+        .await?
+        .len();
+    assert_eq!(
+        before_events, after_events,
+        "capability.bot_invoke must never pollute Timeline::Bot"
+    );
+
+    // 5. Mounted Bot A can be woken via `bot.talk` under CapabilityInvoke.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("woke up")));
+    let talk_a = h
+        .control(
+            "tok-ws",
+            "bot.talk",
+            json!({
+                "bot_id": bot_a.id,
+                "parts": [{ "type": "text", "text": "[background process p1] done" }],
+                "idempotency_key": "ws:proc_exit:p1"
+            }),
+        )
+        .await;
+    assert!(talk_a.ok, "mounted bot.talk failed: {:?}", talk_a.payload);
+    h.wait_until_bots_idle().await;
+
+    // 6. Closing Bot A immediately blocks capability.bot_list, capability.bot_invoke, and bot.talk.
+    let _ = h.kernel.bots().close(&bot_a.id).await?;
+    for (op, body) in [
+        ("capability.bot_list", json!({ "bot_id": bot_a.id })),
+        (
+            "capability.bot_invoke",
+            json!({
+                "bot_id": bot_a.id,
+                "capability": "ext_craft_tools__act",
+                "args": {}
+            }),
+        ),
+        (
+            "bot.talk",
+            json!({
+                "bot_id": bot_a.id,
+                "parts": [{ "type": "text", "text": "after close" }]
+            }),
+        ),
+    ] {
+        let resp = h.control("tok-ws", op, body).await;
+        assert!(!resp.ok, "{op} must fail after bot close");
+        assert_eq!(resp.payload["code"].as_str(), Some("bot_closed"));
+    }
+
+    craft_responder.abort();
+    ws_drain.abort();
     Ok(())
 }

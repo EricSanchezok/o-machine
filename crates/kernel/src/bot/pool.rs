@@ -357,6 +357,7 @@ impl BotPool {
         let static_prompt_bytes = prompt_text.len();
         let estimated_static_tokens = estimate_parts_tokens(&system);
         let capabilities = surface.summarize_capabilities();
+        let cli_capabilities = surface.summarize_cli_capabilities();
         let static_slots = surface.summarize_slots();
         let hooks = self.hooks.list_for_actor(Some(&record.policy));
         Ok(TimelineSurfaceSnapshot {
@@ -365,6 +366,7 @@ impl BotPool {
             model,
             reasoning_effort,
             capabilities,
+            cli_capabilities,
             group_instructions_count: surface.group_instructions.len(),
             bot_claims: Vec::new(),
             skills: surface.skills,

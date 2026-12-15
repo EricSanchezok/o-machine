@@ -268,6 +268,28 @@ pub(super) enum CapabilityRejection {
         /// Encoded capability name.
         name: String,
     },
+    /// The capability's enclosing group requires a companion interface not currently mounted on
+    /// this caller.
+    MissingPrerequisite {
+        /// Encoded capability name.
+        name: String,
+        /// Owning capability group name.
+        group: String,
+        /// Whether the caller is a `Bot` (`true`) or `Foreground` (`false`).
+        is_bot: bool,
+    },
+    /// A `Bot` attempted a direct JSON tool call for a capability exposed exclusively via `om-call`.
+    CliOnlyTool {
+        /// Encoded capability name.
+        name: String,
+        /// Exact `om-call` command fragment (e.g. `"minecraft design_blueprint"`).
+        cli_command: String,
+    },
+    /// A script inside `exec` attempted to recursively invoke `workspace@1.0` `exec`/`proc` via `om-call`.
+    NestedWorkspaceExec {
+        /// Encoded capability name.
+        name: String,
+    },
 }
 
 /// Formats a [`CapabilityRejection`] into a concise, actionable `[<code>] <message>` diagnostic.
@@ -310,6 +332,34 @@ pub(super) fn format_resolve_rejection(rejection: &CapabilityRejection) -> Strin
             "unauthorized",
             &format!(
                 "capability '{name}' is not permitted by this bot's policy. Do not retry; inform `foreground` via `{KERNEL_CAPABILITY_TALK}` if you need this capability mounted."
+            ),
+        ),
+        CapabilityRejection::MissingPrerequisite {
+            name,
+            group,
+            is_bot,
+        } => {
+            let hint = if *is_bot {
+                format!(
+                    "capability '{name}' (group '{group}') is unavailable because a required companion capability group is not mounted on this bot. Inform `foreground` via `{KERNEL_CAPABILITY_TALK}` if you need it mounted."
+                )
+            } else {
+                format!(
+                    "capability '{name}' (group '{group}') is unavailable because a required companion capability group is not mounted."
+                )
+            };
+            format_capability_error("missing_prerequisite", &hint)
+        }
+        CapabilityRejection::CliOnlyTool { name, cli_command } => format_capability_error(
+            "cli_only_capability",
+            &format!(
+                "'{name}' is not a direct tool call. Run it via `exec` with `om-call {cli_command} --help`."
+            ),
+        ),
+        CapabilityRejection::NestedWorkspaceExec { name } => format_capability_error(
+            "nested_workspace_exec",
+            &format!(
+                "'{name}' cannot be invoked through `om-call`; run shell commands directly inside your script."
             ),
         ),
     }

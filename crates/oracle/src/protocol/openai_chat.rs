@@ -144,15 +144,25 @@ fn encode_chat_tool_result(
     for part in resolved {
         match part {
             ResolvedPart::Text(text) => text_lines.push(text),
-            ResolvedPart::Binary { mime, name, bytes } => {
+            ResolvedPart::Binary {
+                id,
+                mime,
+                name,
+                bytes,
+            } => {
                 let label = name.as_deref().unwrap_or("attachment");
                 text_lines.push(format!(
                     "[binary attachment '{label}' ({mime}) attached in following user message]"
                 ));
                 pending_attachments.push(ResolvedPart::Text(format!(
-                    "[tool attachment from call_id={call_id} ({label}, {mime})]"
+                    "[tool attachment from call_id={call_id} blob_id={id} ({label}, {mime})]"
                 )));
-                pending_attachments.push(ResolvedPart::Binary { mime, name, bytes });
+                pending_attachments.push(ResolvedPart::Binary {
+                    id,
+                    mime,
+                    name,
+                    bytes,
+                });
             }
         }
     }
@@ -188,9 +198,9 @@ fn encode_user_content(parts: &[ResolvedPart]) -> Value {
         .iter()
         .map(|part| match part {
             ResolvedPart::Text(text) => json!({ "type": "text", "text": text }),
-            ResolvedPart::Binary { mime, name, bytes } => {
-                encode_binary_block(mime, name.as_deref(), bytes)
-            }
+            ResolvedPart::Binary {
+                mime, name, bytes, ..
+            } => encode_binary_block(mime, name.as_deref(), bytes),
         })
         .collect();
     Value::Array(blocks)

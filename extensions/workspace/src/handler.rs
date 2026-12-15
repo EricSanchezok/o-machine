@@ -41,6 +41,7 @@ use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
+use crate::call_bridge::{CallBridge, materialize_om_call_bin};
 use crate::config::WorkspaceRuntimeConfig;
 use crate::contract::{
     CONTROL_FS_EXPORT_BLOB, CONTROL_FS_LIST, CONTROL_FS_READ, CONTROL_KILL, CONTROL_PROC_GET,
@@ -66,7 +67,7 @@ use crate::contract::{
     WorkspaceRemoveRequest, WorkspaceRemoveResponse, WorkspaceStatus, WorkspaceStatusReport,
     WorkspaceUpsertRequest, WorkspaceUpsertResponse, is_valid_workspace_id,
 };
-use crate::env::OMACHINE_SKILLS_DIR;
+use crate::env::{OMACHINE_SKILLS_DIR, default_bin_dir, workspace_call_bin_override};
 use crate::network::{apply_mirror_defaults, resolve_mirror_profile};
 use crate::path::WorkspaceDirs;
 use crate::platform::{active_shell, detect_host_temp_dirs, probe_sandbox};
@@ -120,6 +121,7 @@ pub struct WorkspaceManager {
     mutate_lock: tokio::sync::Mutex<()>,
     state_loaded: AtomicBool,
     procs: ProcessManager,
+    call_bridge: Option<Arc<CallBridge>>,
     omachine: Option<OMachineClient>,
     spool_dir: PathBuf,
     skills_dir: Option<PathBuf>,
@@ -202,27 +204,14 @@ impl WorkspaceManager {
             exited_ttl_secs: config.limits.exited_ttl_secs,
         };
 
-        let default_dirs = Arc::new(WorkspaceDirs::open_default(&config.default_workdir, &[])?);
-        let default_root = default_dirs.canonical_root().to_path_buf();
-        let default_probe = probe_workspace(&default_root, &effective_child_env);
-        let now_ms = system_now_ms();
-        let default_ws = Arc::new(LogicalWorkspace {
-            record: WorkspaceRecord {
-                workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
-                name: None,
-                root: default_root.clone(),
-                extra_dirs: Vec::new(),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            },
-            is_default: true,
-            runtime: WorkspaceRuntime::Ready {
-                dirs: default_dirs,
-                probe: default_probe,
-            },
-        });
-        let mut workspaces = BTreeMap::new();
-        workspaces.insert(DEFAULT_WORKSPACE_ID.to_owned(), default_ws);
+        let (default_root, workspaces) =
+            open_default_workspace_map(&config.default_workdir, &effective_child_env)?;
+
+        let (call_bin, call_bridge) = init_call_bridge_and_bin(
+            &spool_dir,
+            config.self_exe.as_deref(),
+            config.omachine.as_ref(),
+        );
 
         let procs = ProcessManager::new(ProcessManagerConfig {
             spool_dir: spool_dir.clone(),
@@ -232,9 +221,11 @@ impl WorkspaceManager {
             self_exe: config.self_exe,
             host_home: crate::env::host_home_dir(),
             darwin_temp_dirs: detect_host_temp_dirs(),
+            call_bin,
             limits: config.limits.clone(),
         })
-        .with_signal_client(config.omachine.clone(), control_namespace.clone());
+        .with_signal_client(config.omachine.clone(), control_namespace.clone())
+        .with_call_bridge(call_bridge.clone());
 
         let node_id = derive_node_id(&config.source_id);
         let live = WorkspaceLiveState {
@@ -255,6 +246,7 @@ impl WorkspaceManager {
             mutate_lock: tokio::sync::Mutex::new(()),
             state_loaded: AtomicBool::new(false),
             procs,
+            call_bridge,
             omachine: config.omachine,
             spool_dir,
             skills_dir,
@@ -1287,10 +1279,14 @@ impl WorkspaceManager {
         self.procs.kill_by_bot(bot_id, None).await
     }
 
-    /// Gracefully terminates all running processes, stops skill syncing, and cleans up spool files.
+    /// Gracefully terminates all running processes, stops the `om-call` bridge and skill syncing,
+    /// and cleans up spool files.
     pub async fn shutdown(&self) {
         if let Some(syncer) = &self.skill_sync {
             syncer.shutdown().await;
+        }
+        if let Some(bridge) = &self.call_bridge {
+            bridge.shutdown();
         }
         self.procs.shutdown().await;
     }
@@ -2494,7 +2490,12 @@ fn render_node_instructions(
 
     let _ = write!(
         out,
-        "\n- Workflow: `{{{{tool:{TOOL_EXEC}}}}}` spawns a fresh shell per call (`cwd` does not persist; pass a path relative to workspace root or an absolute path inside the workspace). Fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{{{{tool:{TOOL_PROC}}}}}`, never re-run; `{{{{tool:{TOOL_PROC}}}}}` only lists and controls processes you spawned). Use `{{{{tool:{TOOL_PULL_BLOB}}}}}` / `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to transfer files between stored blobs and the workspace (pass `attach: true` on `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to also inspect a workspace image, PDF, audio, or video directly in context)."
+        "\n- Workflow: `{{{{tool:{TOOL_EXEC}}}}}` spawns a fresh shell per call (`cwd` does not persist; pass a path relative to workspace root or an absolute path inside the workspace). Fast commands return immediately; long commands or `background: true` hand off returning `proc_id` and notify you automatically when they exit (pass `notify_on_exit: false` to mute, or run `om-call notify \"<message>\"` inside a script to send interim alerts without exiting; follow up via `{{{{tool:{TOOL_PROC}}}}}` rather than re-running). Use `{{{{tool:{TOOL_PULL_BLOB}}}}}` / `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to transfer files between stored blobs and the workspace (pass `attach: true` on `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to inspect a workspace image, PDF, audio, or video directly)."
+    );
+
+    let _ = write!(
+        out,
+        "\n- Capability CLI (`om-call`): `om-call` is on `PATH` inside `{{{{tool:{TOOL_EXEC}}}}}` to invoke any of your mounted capabilities from shell or Python scripts (`om-call list`, `om-call <group> <tool> --help`, `--blob-file field=path`, `--save-blobs dir`). Use direct tools for quick single-step actions; use `{{{{tool:{TOOL_EXEC}}}}}` + `om-call` for multi-step scripts, data processing, or background watchers."
     );
 
     if allow_skill_write {
@@ -2517,8 +2518,8 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
          Stdout and stderr are merged; output exceeding {inline_budget} is head+tail truncated with the full log saved to `spool_path` \
          (readable via `rg`, `sed`, or `tail`). Stdin defaults to `/dev/null` with non-interactive defaults (`CI=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`); \
          pass `interactive: true` only when sending stdin via `{{{{tool:{TOOL_PROC}}}}}`. Fast commands return immediately on exit; \
-         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state=running` and `proc_id` — \
-         follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running."
+         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state=running` and `proc_id` and notify you automatically on exit (unless `notify_on_exit: false`; call `om-call notify \"<text>\"` for interim alerts; follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running). \
+         Mounted capabilities are callable from scripts via `om-call` on PATH (`om-call list`, `om-call <group> <tool> --help`)."
     );
     if sandbox.os == "windows" {
         description.push_str(
@@ -2553,6 +2554,10 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
                 "interactive": {
                     "type": "boolean",
                     "description": format!("Keep stdin pipe open so subsequent {{{{tool:{TOOL_PROC}}}}}(id=..., input=...) calls can write to the process.")
+                },
+                "notify_on_exit": {
+                    "type": "boolean",
+                    "description": "Notify you automatically when a backgrounded command exits (default true; ignored when the command finishes synchronously)."
                 }
             },
             "additionalProperties": false
@@ -2561,6 +2566,7 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -2604,6 +2610,7 @@ fn proc_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -2638,6 +2645,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
         },
         CapabilitySpec {
             name: TOOL_PUSH_BLOB.to_owned(),
@@ -2673,6 +2681,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+surface: proto::InvocationSurface::Direct,
         },
     ]
 }
@@ -2711,7 +2720,76 @@ fn build_node_capability_group(
         claim: Some(claim),
         instructions: Some(instructions),
         entries,
+        requires: Vec::new(),
     }
+}
+
+fn open_default_workspace_map(
+    default_workdir: &Path,
+    effective_child_env: &BTreeMap<String, String>,
+) -> Result<(PathBuf, BTreeMap<String, Arc<LogicalWorkspace>>)> {
+    let default_dirs = Arc::new(WorkspaceDirs::open_default(default_workdir, &[])?);
+    let default_root = default_dirs.canonical_root().to_path_buf();
+    let default_probe = probe_workspace(&default_root, effective_child_env);
+    let now_ms = system_now_ms();
+    let default_ws = Arc::new(LogicalWorkspace {
+        record: WorkspaceRecord {
+            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
+            name: None,
+            root: default_root.clone(),
+            extra_dirs: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        },
+        is_default: true,
+        runtime: WorkspaceRuntime::Ready {
+            dirs: default_dirs,
+            probe: default_probe,
+        },
+    });
+    let mut workspaces = BTreeMap::new();
+    workspaces.insert(DEFAULT_WORKSPACE_ID.to_owned(), default_ws);
+    Ok((default_root, workspaces))
+}
+
+fn init_call_bridge_and_bin(
+    spool_dir: &Path,
+    self_exe: Option<&Path>,
+    omachine: Option<&OMachineClient>,
+) -> (
+    Option<crate::call_bridge::MaterializedCallBin>,
+    Option<Arc<CallBridge>>,
+) {
+    let call_bin_source = workspace_call_bin_override().or_else(|| self_exe.map(Path::to_path_buf));
+    let call_bin = match call_bin_source {
+        Some(src) if src.is_file() => {
+            let bin_dir = spool_dir
+                .parent()
+                .map_or_else(default_bin_dir, |parent| parent.join("bin"));
+            match materialize_om_call_bin(&bin_dir, &src) {
+                Ok(bin) => Some(bin),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to materialize om-call helper binary; continuing without PATH helper"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let call_bridge = omachine.and_then(|client| match CallBridge::start(client.clone()) {
+        Ok(bridge) => Some(bridge),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to start om-call loopback bridge; continuing without bridge"
+            );
+            None
+        }
+    });
+    (call_bin, call_bridge)
 }
 
 fn map_handler_err(err: &WorkspaceError) -> ExtensionHandlerError {

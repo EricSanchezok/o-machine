@@ -328,6 +328,7 @@ pub(crate) fn inspect_foreground_surface(
     let static_prompt_bytes = prompt_text.len();
     let estimated_static_tokens = estimate_parts_tokens(&system);
     let capabilities = surface.summarize_capabilities();
+    let cli_capabilities = surface.summarize_cli_capabilities();
     let static_slots = surface.summarize_slots();
     let model_routes = surface
         .model_routes
@@ -342,6 +343,7 @@ pub(crate) fn inspect_foreground_surface(
         model: default_model.to_owned(),
         reasoning_effort: default_effort,
         capabilities,
+        cli_capabilities,
         group_instructions_count: surface.group_instructions.len(),
         bot_claims: surface.bot_claims.to_vec(),
         skills: surface.skills,

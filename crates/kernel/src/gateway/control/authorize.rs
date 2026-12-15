@@ -92,9 +92,12 @@ fn required_syscall_for_op(op: &str) -> Option<(SyscallScope, Option<SyscallScop
         "bot.roster" | "bot.get" | "bot.query" => {
             (SyscallScope::BotControl, Some(SyscallScope::TimelineRead))
         }
-        "bot.spawn" | "bot.patch" | "bot.talk" | "bot.stop" | "bot.close" => {
-            (SyscallScope::BotControl, None)
-        }
+        "bot.talk" => (
+            SyscallScope::BotControl,
+            Some(SyscallScope::CapabilityInvoke),
+        ),
+        "bot.spawn" | "bot.patch" | "bot.stop" | "bot.close" => (SyscallScope::BotControl, None),
+        "capability.bot_list" | "capability.bot_invoke" => (SyscallScope::CapabilityInvoke, None),
         "slot.list" | "slot.put" | "slot.delete" => (SyscallScope::Prompt, None),
         "inference.generate" => (SyscallScope::Inference, None),
         "secret.get" | "secret.set" | "secret.cas" | "secret.delete" | "secret.list_keys" => {

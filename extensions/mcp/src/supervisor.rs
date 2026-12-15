@@ -1224,6 +1224,7 @@ impl ServerActor {
                 claim: effective_claim,
                 instructions: effective_instructions,
                 entries,
+                requires: Vec::new(),
             };
             self.deps
                 .mounted
@@ -1629,6 +1630,7 @@ fn build_tool_bundle(
             locks: Vec::new(),
             interrupt_policy: proto::capability::InterruptPolicy::Cancel,
             effect: effect.clone(),
+            surface: proto::InvocationSurface::Direct,
         };
         manifest_entries.push(ToolManifestEntry {
             raw_name: raw_name.clone(),

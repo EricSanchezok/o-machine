@@ -14,10 +14,11 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilityEffect, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
-    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB,
-    KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
-    KERNEL_CAPABILITY_STOP, KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, is_valid_group_name,
+    AgentExposure, CapabilityEffect, CapabilitySpec, InterruptPolicy, InvocationSurface,
+    KERNEL_CAPABILITY_CLOSE, KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS,
+    KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_SEND,
+    KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_STOP, KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME,
+    format_capability_error, is_valid_group_name,
 };
 use proto::control::BotSpawnRequest;
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
@@ -32,7 +33,8 @@ use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
 use crate::capability::{
-    Caller, Capability, CapabilityRegistry, InvokeContext, ReadBlobCapability,
+    Caller, Capability, CapabilityRegistry, InvokeContext, MissingGroupPrerequisite,
+    ReadBlobCapability,
 };
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
@@ -60,11 +62,17 @@ pub(crate) fn build_kernel_builtins(
     vec![
         (
             AgentExposure::Foreground,
-            Arc::new(SpawnCapability::new(Arc::downgrade(bots))),
+            Arc::new(SpawnCapability::new(
+                Arc::downgrade(bots),
+                Arc::downgrade(capabilities),
+            )),
         ),
         (
             AgentExposure::Foreground,
-            Arc::new(PatchBotCapability::new(Arc::downgrade(bots))),
+            Arc::new(PatchBotCapability::new(
+                Arc::downgrade(bots),
+                Arc::downgrade(capabilities),
+            )),
         ),
         (
             AgentExposure::Foreground,
@@ -122,10 +130,11 @@ fn upgrade_gateway(weak: &Weak<Gateway>) -> Result<Arc<Gateway>> {
 struct SpawnCapability {
     spec: CapabilitySpec,
     bots: Weak<BotPool>,
+    capabilities: Weak<CapabilityRegistry>,
 }
 
 impl SpawnCapability {
-    fn new(bots: Weak<BotPool>) -> Self {
+    fn new(bots: Weak<BotPool>, capabilities: Weak<CapabilityRegistry>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SPAWN.to_owned(),
@@ -170,8 +179,10 @@ impl SpawnCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::immediate(Vec::new(), vec!["bot:*".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             bots,
+            capabilities,
         }
     }
 }
@@ -210,6 +221,7 @@ impl Capability for SpawnCapability {
         let labels = parse_optional_labels_map(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
+        let has_explicit_groups = mount_groups.is_some();
         let policy = if mount_groups.is_some() || mount_skills.is_some() {
             let mut layer = BotPolicyLayer::default();
             if let Some(groups) = mount_groups {
@@ -227,6 +239,13 @@ impl Capability for SpawnCapability {
         } else {
             None
         };
+        if has_explicit_groups
+            && let Some(bot_policy) = policy.as_ref()
+            && let Some(err_output) =
+                check_mounted_group_prerequisites(&self.capabilities, bot_policy)?
+        {
+            return Ok(err_output);
+        }
 
         let bots = upgrade_bots(&self.bots)?;
         let sender = BotSender::Agent(ctx.caller);
@@ -269,10 +288,11 @@ impl Capability for SpawnCapability {
 struct PatchBotCapability {
     spec: CapabilitySpec,
     bots: Weak<BotPool>,
+    capabilities: Weak<CapabilityRegistry>,
 }
 
 impl PatchBotCapability {
-    fn new(bots: Weak<BotPool>) -> Self {
+    fn new(bots: Weak<BotPool>, capabilities: Weak<CapabilityRegistry>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_PATCH_BOT.to_owned(),
@@ -322,8 +342,10 @@ impl PatchBotCapability {
                     vec!["bot:{bot_id}".to_owned()],
                     vec!["bot:{bot_id}".to_owned()],
                 ),
+                surface: InvocationSurface::Direct,
             },
             bots,
+            capabilities,
         }
     }
 }
@@ -378,7 +400,16 @@ impl Capability for PatchBotCapability {
             updated_fields.push("skills");
         }
         let bots = upgrade_bots(&self.bots)?;
-        let policy = build_mount_policy_patch(&bots, &bot_id, groups_patch, skills_patch).await?;
+        let sets_explicit_groups = matches!(groups_patch, MountFieldPatch::Set(_));
+        let (policy, preview_policy) =
+            build_mount_policy_patch(&bots, &bot_id, groups_patch, skills_patch).await?;
+        if sets_explicit_groups
+            && let Some(preview) = preview_policy.as_ref()
+            && let Some(err_output) =
+                check_mounted_group_prerequisites(&self.capabilities, preview)?
+        {
+            return Ok(err_output);
+        }
 
         let patch = BotPatch {
             name,
@@ -433,6 +464,7 @@ impl StopCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             bots,
         }
@@ -482,6 +514,7 @@ impl CloseCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             bots,
         }
@@ -543,6 +576,7 @@ impl SendCapability {
                 // the same channel while still staging `send` in `B_u` and routing intervening
                 // commits through strict Tier-2 semantic validation (`D_val`).
                 effect: CapabilityEffect::deferrable(Vec::new(), Vec::new()),
+                surface: InvocationSurface::Direct,
             },
             events,
             gateway,
@@ -653,6 +687,7 @@ impl TalkCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{to}".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             bots,
             foreground_inbox,
@@ -752,6 +787,7 @@ impl QueryBotsCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::read_only(vec!["bot:{bot_id}".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             bots,
         }
@@ -927,6 +963,7 @@ impl ReadSkillCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::read_only(vec!["skill:{name}".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             skills,
             max_inline_bytes,
@@ -1228,16 +1265,54 @@ fn parse_mount_field_patch(
     }
 }
 
+fn check_mounted_group_prerequisites(
+    capabilities: &Weak<CapabilityRegistry>,
+    policy: &BotPolicy,
+) -> Result<Option<CapabilityOutput>> {
+    let registry = capabilities.upgrade().ok_or(KernelError::ShuttingDown)?;
+    let missing = registry.missing_group_prerequisites_for_bot(policy);
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let mut details = Vec::with_capacity(missing.len());
+    for (group, reqs) in missing {
+        let parts: Vec<String> = reqs
+            .into_iter()
+            .map(|item| match item {
+                MissingGroupPrerequisite::OnlineAlternatives(alts) if alts.len() == 1 => {
+                    format!("'{}'", alts[0])
+                }
+                MissingGroupPrerequisite::OnlineAlternatives(alts) => {
+                    format!("one of ({})", alts.join(" | "))
+                }
+                MissingGroupPrerequisite::NoOnlineProvider(req) => format!(
+                    "interface '{}' ({}) (no online provider)",
+                    req.interface,
+                    req.operations.join(", ")
+                ),
+            })
+            .collect();
+        details.push(format!("group '{group}' requires {}", parts.join(", ")));
+    }
+    let msg = format!(
+        "{}; include the required capability group(s) in 'groups'.",
+        details.join("; ")
+    );
+    Ok(Some(CapabilityOutput::error(vec![Part::text(
+        format_capability_error("missing_prerequisite", &msg),
+    )])))
+}
+
 async fn build_mount_policy_patch(
     bots: &BotPool,
     bot_id: &proto::BotId,
     groups_patch: MountFieldPatch,
     skills_patch: MountFieldPatch,
-) -> Result<Option<BotPolicyPatch>> {
+) -> Result<(Option<BotPolicyPatch>, Option<BotPolicy>)> {
     if matches!(groups_patch, MountFieldPatch::Keep)
         && matches!(skills_patch, MountFieldPatch::Keep)
     {
-        return Ok(None);
+        return Ok((None, None));
     }
     let existing = bots
         .get(bot_id)
@@ -1270,10 +1345,13 @@ async fn build_mount_policy_patch(
         MOUNT_POLICY_LAYER.to_owned(),
         (!layer.is_empty()).then_some(layer),
     );
-    Ok(Some(BotPolicyPatch {
+    let patch = BotPolicyPatch {
         layers,
         ..BotPolicyPatch::default()
-    }))
+    };
+    let mut preview = existing.policy;
+    preview.apply_patch(&patch);
+    Ok((Some(patch), Some(preview)))
 }
 
 fn parse_optional_mount_groups(args: &Value) -> Result<Option<Vec<String>>> {

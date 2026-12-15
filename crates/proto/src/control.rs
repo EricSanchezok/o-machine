@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
-use crate::capability::{AgentExposure, CapabilityGroupSummary, CapabilitySpec, GroupClaim};
+use crate::capability::{
+    AgentExposure, CapabilityGroupSummary, CapabilitySpec, GroupClaim, InvocationSurface,
+};
 use crate::contract::InterfaceContract;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::HookMeta;
@@ -528,8 +530,11 @@ pub struct TimelineSurfaceSnapshot {
     /// Effective reasoning effort default, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Mounted callable capabilities visible to this actor.
+    /// Mounted direct LLM JSON tool capabilities visible to this actor.
     pub capabilities: Vec<SurfaceCapabilitySummary>,
+    /// Mounted CLI-only capabilities accessible to this actor via workspace `om-call`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_capabilities: Vec<SurfaceCapabilitySummary>,
     /// Number of mounted group instruction blocks rendered in the static system prompt.
     pub group_instructions_count: usize,
     /// Foreground-only delegatable Bot group claims (empty for Bots).
@@ -800,4 +805,55 @@ pub struct BotTalkReceipt {
 
 const fn default_true() -> bool {
     true
+}
+
+/// One mounted capability entry returned by Control Plane `"capability.bot_list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCapabilityEntry {
+    /// Canonical encoded wire name (e.g. `"talk"`, `"ext_embodied_b_minecraft__query"`).
+    pub name: String,
+    /// Owning group identifier (e.g. `"kernel"`, `"ext_embodied_b_minecraft"`).
+    pub group: String,
+    /// Optional portable [`InterfaceContract`] advertised by `group` (used for short CLI aliases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<InterfaceContract>,
+    /// Concise model-facing description.
+    pub description: String,
+    /// JSON Schema describing expected `args`.
+    pub params_schema: Value,
+    /// Exposure surface (`Direct` or `CliOnly`).
+    #[serde(default)]
+    pub surface: InvocationSurface,
+}
+
+/// Response returned by Control Plane `"capability.bot_list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCapabilityListResponse {
+    /// Target Bot identifier whose policy-filtered surface is reported.
+    pub bot_id: BotId,
+    /// Policy-filtered capabilities invocable on behalf of `bot_id` via `om-call`.
+    pub capabilities: Vec<BotCapabilityEntry>,
+}
+
+/// Request payload for Control Plane `"capability.bot_invoke"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotCapabilityInvokeRequest {
+    /// Target Bot identifier on whose behalf the capability is executed.
+    pub bot_id: BotId,
+    /// Canonical encoded capability name (e.g. `"ext_embodied_b_minecraft__query"`).
+    pub capability: String,
+    /// JSON object arguments validated against `CapabilitySpec::params_schema`.
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// Response returned by Control Plane `"capability.bot_invoke"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCapabilityInvokeResponse {
+    /// Multimodal output parts returned by the invoked capability.
+    pub parts: Vec<Part>,
+    /// `true` when the capability returned a domain or validation error.
+    #[serde(default)]
+    pub is_error: bool,
 }

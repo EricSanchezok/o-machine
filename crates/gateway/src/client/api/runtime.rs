@@ -5,7 +5,9 @@
 //! Hot configuration (`config.*`) and runtime inventory (`model.*`, `capability.*`, `hook.*`)
 //! domain sub-clients.
 
+use proto::BotId;
 use proto::control::{
+    BotCapabilityInvokeRequest, BotCapabilityInvokeResponse, BotCapabilityListResponse,
     CapabilitySnapshot, ControlListRequest, ControlListScope, ControlServiceSummary, ModelSnapshot,
 };
 use proto::hook::HookSummary;
@@ -52,6 +54,31 @@ impl RuntimeApi<'_> {
     pub async fn capabilities(&self) -> Result<CapabilitySnapshot> {
         let payload = self.0.control_ok("capability.list", json!({})).await?;
         decode_value("capability.list", payload)
+    }
+
+    /// Lists capabilities callable by `bot_id` through the workspace `om-call` bridge
+    /// (`"capability.bot_list"`).
+    pub async fn capabilities_for_bot(&self, bot_id: &BotId) -> Result<BotCapabilityListResponse> {
+        let payload = self
+            .0
+            .control_ok("capability.bot_list", json!({ "bot_id": bot_id }))
+            .await?;
+        decode_value("capability.bot_list", payload)
+    }
+
+    /// Invokes one capability mounted on a Bot through the kernel's `CliBridge` pipeline
+    /// (`"capability.bot_invoke"`).
+    pub async fn invoke_bot_capability(
+        &self,
+        req: &BotCapabilityInvokeRequest,
+    ) -> Result<BotCapabilityInvokeResponse> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!(
+                "serialize BotCapabilityInvokeRequest failed: {err}"
+            ))
+        })?;
+        let payload = self.0.control_ok("capability.bot_invoke", body).await?;
+        decode_value("capability.bot_invoke", payload)
     }
 
     /// Lists all Control Plane services and declared action schemas (`"control.list"`).

@@ -80,7 +80,7 @@ process-wrap = { workspace = true, optional = true, features = ["tokio1", "proce
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 strip-ansi-escapes = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["fs", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, optional = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 

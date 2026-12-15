@@ -530,6 +530,7 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn linux_sandbox_plan_includes_extra_dirs_rw_and_keeps_logs_skills_ro() {
     let spec = LaunchSpec {
         command: "python3 app.py".to_owned(),
@@ -550,6 +551,8 @@ fn linux_sandbox_plan_includes_extra_dirs_rw_and_keeps_logs_skills_ro() {
         self_exe: None,
         host_home: None,
         darwin_temp_dirs: Vec::new(),
+        call_bin_dir: None,
+        call_bin_target_dir: None,
     };
     let plan = build_linux_sandbox_plan(&spec);
     assert!(plan.enable_landlock);
@@ -626,6 +629,8 @@ fn linux_sandbox_plan_includes_extra_dirs_rw_and_keeps_logs_skills_ro() {
         self_exe: None,
         host_home: None,
         darwin_temp_dirs: Vec::new(),
+        call_bin_dir: None,
+        call_bin_target_dir: None,
     });
     assert!(!disabled.enable_landlock);
     assert!(disabled.raise_oom_score_adj);
@@ -663,6 +668,8 @@ fn macos_sandbox_plan_enforces_strict_write_allowlist_and_shadow_guarded_redline
         self_exe: None,
         host_home: Some(host_home.clone()),
         darwin_temp_dirs: vec![darwin_t.clone(), darwin_c.clone(), darwin_t.clone()],
+        call_bin_dir: None,
+        call_bin_target_dir: None,
     };
 
     let plan = build_macos_sandbox_plan(&spec);
@@ -2267,6 +2274,8 @@ fn workspace_signals_contracts_and_seatbelt_redline_invariants() -> TestResult {
             self_exe: None,
             host_home: Some(host_home.clone()),
             darwin_temp_dirs: Vec::new(),
+            call_bin_dir: None,
+            call_bin_target_dir: None,
         },
     );
     assert!(

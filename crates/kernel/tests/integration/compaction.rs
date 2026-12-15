@@ -139,6 +139,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
             interface: None,
             claim: Some("Indexing & UI snapshots".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(StaticCapability {
@@ -150,6 +151,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 },
                 output: "step-ok".to_owned(),
             }),
@@ -162,6 +164,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                     effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
                 },
             }),
         ],
@@ -639,6 +642,7 @@ fn register_phase_hook_and_tool(
             interface: None,
             claim: Some("Stateful phase tool".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(MutatePhaseCapability {
             spec: CapabilitySpec {
@@ -649,6 +653,7 @@ fn register_phase_hook_and_tool(
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             phase,
             clock_advance_ms,

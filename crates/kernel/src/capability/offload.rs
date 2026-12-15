@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use bytes::Bytes;
 use proto::capability::{
-    CapabilityEffect, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB,
+    CapabilityEffect, CapabilitySpec, InterruptPolicy, InvocationSurface,
+    KERNEL_CAPABILITY_READ_BLOB,
 };
 use proto::event::{BlobData, Part};
 use proto::{BlobId, CapabilityOutput, Value};
@@ -50,6 +51,7 @@ impl ReadBlobCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::read_only(vec!["blob:{id}".to_owned()]),
+                surface: InvocationSurface::Direct,
             },
             max_slice_bytes,
         }

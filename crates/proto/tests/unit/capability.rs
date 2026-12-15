@@ -272,6 +272,7 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
     let gi = GroupInstructions {
         group: "ext_scheduler_jobs".to_owned(),
         capabilities: vec!["ext_scheduler_jobs__create".to_owned()],
+        cli_capabilities: Vec::new(),
         instructions: "Use ext_scheduler_jobs__create".to_owned(),
     };
     let encoded = serde_json::to_value(&gi)?;
@@ -542,4 +543,85 @@ fn capability_effect_kind_name_and_validate_patterns() {
     let bad_write =
         CapabilityEffect::deferrable(vec!["job:*".to_owned()], vec!["job:{}".to_owned()]);
     assert_eq!(bad_write.validate_patterns(), Err(("writes", "job:{}")));
+}
+
+#[test]
+fn capability_group_contracts_enforce_cli_only_workspace_exec_and_bot_exposure()
+-> Result<(), Box<dyn std::error::Error>> {
+    use proto::capability::{
+        AgentExposure, CapabilitySpec, InvocationSurface, requires_workspace_exec,
+        validate_capability_group_contracts,
+    };
+    use proto::{InterfaceContract, InterfaceRequirement, SyscallScope};
+
+    let ws_req = InterfaceRequirement {
+        interface: InterfaceContract::parse("workspace@1.0")?,
+        operations: vec!["exec".to_owned()],
+    };
+    let domain_iface = InterfaceContract::parse("minecraft@1.0")?;
+    assert!(requires_workspace_exec(std::slice::from_ref(&ws_req)));
+
+    let cli_spec = CapabilitySpec::new("design", "Design plan", json!({"type": "object"}))
+        .with_surface(InvocationSurface::CliOnly);
+    let direct_spec = CapabilitySpec::new("chat", "Send chat", json!({"type": "object"}));
+
+    // Valid: Bot-only group with workspace@1.0 (exec) prerequisite and mixed Direct + CliOnly entries.
+    validate_capability_group_contracts(
+        "b_minecraft",
+        Some(&domain_iface),
+        std::slice::from_ref(&ws_req),
+        &[direct_spec.clone(), cli_spec.clone()],
+        AgentExposure::Bot,
+    )?;
+
+    // Rejected: CliOnly without workspace@1.0 (exec) prerequisite.
+    assert!(
+        validate_capability_group_contracts(
+            "b_minecraft",
+            Some(&domain_iface),
+            &[],
+            std::slice::from_ref(&cli_spec),
+            AgentExposure::Bot,
+        )
+        .is_err()
+    );
+
+    // Rejected: CliOnly exposed to Foreground or Both.
+    assert!(
+        validate_capability_group_contracts(
+            "b_minecraft",
+            Some(&domain_iface),
+            std::slice::from_ref(&ws_req),
+            std::slice::from_ref(&cli_spec),
+            AgentExposure::Both,
+        )
+        .is_err()
+    );
+
+    // Rejected: self-requiring own interface.
+    let self_req = InterfaceRequirement {
+        interface: domain_iface.clone(),
+        operations: vec!["chat".to_owned()],
+    };
+    assert!(
+        validate_capability_group_contracts(
+            "b_minecraft",
+            Some(&domain_iface),
+            &[self_req],
+            &[direct_spec],
+            AgentExposure::Bot,
+        )
+        .is_err()
+    );
+
+    // SyscallScope::CapabilityInvoke round-trips cleanly.
+    assert_eq!(SyscallScope::CapabilityInvoke.as_str(), "capability_invoke");
+    assert!(SyscallScope::ALL.contains(&SyscallScope::CapabilityInvoke));
+    let wire = serde_json::to_string(&SyscallScope::CapabilityInvoke)?;
+    assert_eq!(wire, "\"capability_invoke\"");
+    assert_eq!(
+        serde_json::from_str::<SyscallScope>(&wire)?,
+        SyscallScope::CapabilityInvoke
+    );
+    Ok(())
 }

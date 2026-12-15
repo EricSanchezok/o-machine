@@ -410,6 +410,7 @@ impl SessionCoordinator {
                 session.directive_revision = session.directive_revision.saturating_add(1);
                 session.escalation_gate.reset_for_new_directive();
                 session.dialogue.reset_for_new_lease();
+                session.bot_turn_active = None;
                 session.remote_session_id = format!("sess_{body_id}_{}", self.now_ms());
                 if let Some(activity) = handshake.default_activity.as_deref()
                     && default_resolved.is_some()
@@ -445,6 +446,7 @@ impl SessionCoordinator {
             {
                 session.halt_actuation(SessionState::Detached, true, true, None);
                 session.bound_bot_id = None;
+                session.bot_turn_active = None;
                 session.lease_epoch = session.lease_epoch.saturating_add(1);
             }
             return Err(err);
@@ -514,6 +516,7 @@ impl SessionCoordinator {
             session.human_takeover_floor_epoch = None;
             session.escalation_gate.reset_for_new_directive();
             session.dialogue.reset_for_new_lease();
+            session.bot_turn_active = None;
             let prev = session.bound_bot_id.take();
             let reset = session
                 .last_used_cerebellum_id
@@ -877,7 +880,7 @@ impl SessionCoordinator {
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let session = sessions.get_mut(body_id).ok_or_else(|| {
+            let attach_hint = || {
                 let attach_tool = encode_remote_capability_name(
                     self.host.source_id(),
                     DEFAULT_EMBODIED_GROUP,
@@ -886,11 +889,16 @@ impl SessionCoordinator {
                 EmbodiedError::Conflict(format!(
                     "body '{body_id}' is not attached; call {attach_tool} first"
                 ))
-            })?;
-            if session.bound_bot_id.as_ref() != Some(bot_id) {
-                return Err(EmbodiedError::Unauthorized(format!(
-                    "bot '{bot_id}' does not own lease on body '{body_id}'"
-                )));
+            };
+            let session = sessions.get_mut(body_id).ok_or_else(attach_hint)?;
+            match session.bound_bot_id.as_ref() {
+                None => return Err(attach_hint()),
+                Some(owner) if owner != bot_id => {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "bot '{bot_id}' does not own lease on body '{body_id}'"
+                    )));
+                }
+                Some(_) => {}
             }
             if !read_only {
                 if session.state == SessionState::SafetyLocked || session.is_safety_locked() {
@@ -1722,6 +1730,20 @@ impl SessionCoordinator {
             .is_some_and(|s| s.state == SessionState::CerebellumActive && !s.is_safety_locked())
     }
 
+    /// Marks the bound specialist Bot as actively inside an inference turn so Turn-Scoped Brain
+    /// Yield applies to actuating domain tools invoked during this turn.
+    pub(crate) fn on_bot_turn_started(&self, bot_id: &BotId) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for session in sessions.values_mut() {
+            if session.bound_bot_id.as_ref() == Some(bot_id) {
+                session.bot_turn_active = Some(true);
+            }
+        }
+    }
+
     /// Releases Turn-Scoped Brain Yield immediately when the bound specialist Bot finishes its
     /// turn (`Idle`, `Failed`, or `Cancelled`) so System-1 resumes seamlessly without ever getting
     /// stuck paused.
@@ -1736,6 +1758,7 @@ impl SessionCoordinator {
                 .values_mut()
                 .filter(|s| s.bound_bot_id.as_ref() == Some(bot_id))
                 .filter_map(|s| {
+                    s.bot_turn_active = Some(false);
                     s.release_brain_turn_yield_if_ready(now_ms, true)
                         .then(|| Arc::clone(&s.perception_slot))
                 })

@@ -44,6 +44,7 @@ fn make_group_cap(name: &str, out: &str) -> Arc<dyn Capability> {
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         },
         output: out.to_owned(),
     })
@@ -251,6 +252,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
             interface: None,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CAL_MANUAL".to_owned()),
+            requires: Vec::new(),
         },
         vec![make_group_cap("free_slots", "ok")],
     )?;
@@ -261,6 +263,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
             interface: None,
             claim: Some("Repo A tools".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
+            requires: Vec::new(),
         },
         vec![make_group_cap("exec", "ok")],
     )?;
@@ -1331,6 +1334,7 @@ async fn cloud_skill_put_requires_and_local_group_interface_drive_visibility_and
             interface: Some(proto::InterfaceContract::parse("localtool@1.2")?),
             claim: Some("Local runner".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![make_group_cap("run", "ok")],
     )?;
@@ -1433,6 +1437,7 @@ async fn multi_provider_interface_requirement_renders_one_of_disjunction_and_bot
             interface: Some(proto::InterfaceContract::parse("minecraft@1.0")?),
             claim: Some("Minecraft body".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![make_group_cap("design_blueprint", "ok")],
     )?;
@@ -1443,6 +1448,7 @@ async fn multi_provider_interface_requirement_renders_one_of_disjunction_and_bot
             interface: Some(proto::InterfaceContract::parse("workspace@1.0")?),
             claim: Some("Cloud workspace".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             make_group_cap("exec", "ok"),
@@ -1456,6 +1462,7 @@ async fn multi_provider_interface_requirement_renders_one_of_disjunction_and_bot
             interface: Some(proto::InterfaceContract::parse("workspace@1.0")?),
             claim: Some("Laptop workspace".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             make_group_cap("exec", "ok"),

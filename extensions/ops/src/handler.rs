@@ -101,6 +101,7 @@ impl OpsHandler {
                 reads: Vec::new(),
                 writes: Vec::new(),
             },
+            surface: proto::InvocationSurface::Direct,
         };
 
         Ok(CapabilityGroup {
@@ -110,6 +111,7 @@ impl OpsHandler {
             claim: Some(CONTROL_GROUP_CLAIM.to_owned()),
             instructions: Some(CONTROL_GROUP_INSTRUCTIONS.to_owned()),
             entries: vec![om_tool],
+            requires: Vec::new(),
         })
     }
 

@@ -145,6 +145,7 @@ fn open_spec(name: &str) -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -161,6 +162,7 @@ async fn args_parse_error_short_circuits_before_hooks_even_for_all_optional_tool
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(CountingCapability {
             spec: open_spec("ping"),
@@ -222,6 +224,7 @@ async fn not_found_fuzzy_suggestions_respect_prefix_priority_and_caller_visibili
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(StaticCapability {
@@ -241,6 +244,7 @@ async fn not_found_fuzzy_suggestions_respect_prefix_priority_and_caller_visibili
             interface: None,
             claim: Some("Workspace shell".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(StaticCapability {
@@ -375,6 +379,7 @@ async fn exposure_and_policy_denials_provide_actionable_remediation_hints() -> T
             interface: None,
             claim: Some("Workspace".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![
             Arc::new(StaticCapability {
@@ -538,6 +543,7 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
         locks: vec!["job:{cmd}".to_owned()],
         interrupt_policy: InterruptPolicy::Cancel,
         effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
     };
 
     h.kernel.capabilities().register_group(
@@ -547,6 +553,7 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(CountingCapability {
             spec: new_tool_spec,
@@ -729,6 +736,7 @@ async fn uncompilable_third_party_schema_registers_gracefully_and_executes() -> 
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(CountingCapability {
             spec: CapabilitySpec {
@@ -739,6 +747,7 @@ async fn uncompilable_third_party_schema_registers_gracefully_and_executes() -> 
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             invocations: Arc::clone(&invocations),
         })],
@@ -772,6 +781,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
             interface: None,
             claim: None,
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: CapabilitySpec {
@@ -786,6 +796,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             output: "allowed".to_owned(),
         })],
@@ -881,6 +892,7 @@ async fn remote_errors_preserve_multimodal_parts_and_disconnect_or_timeout_avoid
             open_spec("hang"),
             open_spec("drop_conn"),
         ],
+        requires: Vec::new(),
     };
     let (ext_sess, mut ext_rx, _) = h
         .kernel

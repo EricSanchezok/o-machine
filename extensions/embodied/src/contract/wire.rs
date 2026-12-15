@@ -232,6 +232,11 @@ pub struct BodyHandshake {
     /// capability group (e.g. `"minecraft@1.0"`). Omitted by default so unrelated Bodies never collide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_interface: Option<proto::InterfaceContract>,
+    /// Optional portable capability interface prerequisites required on the same Bot for this
+    /// Body's dynamic domain-tool group to be active (for example `workspace@1.0` `exec` when any
+    /// domain tool uses `InvocationSurface::CliOnly`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<proto::InterfaceRequirement>,
     /// Action modes supported by this Body.
     pub supported_action_modes: Vec<ActionMode>,
     /// Whether this Body accepts `body.projection_context` frames and tags `body.perception.projection`

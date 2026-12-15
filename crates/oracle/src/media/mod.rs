@@ -38,6 +38,8 @@ pub enum ResolvedPart {
     Text(String),
     /// Inlined binary asset validated against `ModelSpec`, protocol limits, and [`MediaPolicy`].
     Binary {
+        /// Content-addressed [`BlobId`] preserved for downstream forwarding (`blobs: [...]`).
+        id: BlobId,
         /// Normalized MIME essence (e.g. `"image/jpeg"`, `"image/png"`, `"application/pdf"`).
         mime: String,
         /// Optional original filename.
@@ -68,6 +70,19 @@ impl RequestMediaPlan {
                 }
                 Part::Blob { id, mime, name } => {
                     if let Some(resolved) = self.slots.get(&(item_idx, part_idx)) {
+                        if let ResolvedPart::Binary {
+                            id: resolved_id,
+                            mime: resolved_mime,
+                            name: resolved_name,
+                            ..
+                        } = resolved
+                        {
+                            out.push(ResolvedPart::Text(format_inline_blob_header(
+                                resolved_id,
+                                resolved_mime,
+                                resolved_name.as_deref().or(name.as_deref()),
+                            )));
+                        }
                         out.push(resolved.clone());
                     } else {
                         out.push(ResolvedPart::Text(format_blob_placeholder(
@@ -328,6 +343,7 @@ async fn compile_single_blob(
             *remaining_blobs = remaining_blobs.saturating_sub(1);
             *remaining_bytes = remaining_bytes.saturating_sub(bytes.len());
             Ok(ResolvedPart::Binary {
+                id: input.id.clone(),
                 mime,
                 name: effective_name.map(str::to_owned),
                 bytes,
@@ -447,6 +463,15 @@ fn normalize_mime_essence(mime: &str) -> String {
         "image/jpeg".to_owned()
     } else {
         lower
+    }
+}
+
+fn format_inline_blob_header(id: &BlobId, mime: &str, name: Option<&str>) -> String {
+    match name {
+        Some(filename) if !filename.trim().is_empty() => {
+            format!("[attachment blob_id={id} mime={mime} name={filename}]")
+        }
+        _ => format!("[attachment blob_id={id} mime={mime}]"),
     }
 }
 

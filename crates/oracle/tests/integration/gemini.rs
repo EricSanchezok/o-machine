@@ -99,8 +99,13 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
     assert_eq!(recorded[0].header("x-goog-api-key"), Some("gm-header-key"));
 
     let req_json = recorded[0].json_body()?;
+    assert!(
+        req_json["contents"][0]["parts"][1]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[attachment blob_id=") && t.contains("image/png"))
+    );
     assert_eq!(
-        req_json["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+        req_json["contents"][0]["parts"][2]["inlineData"]["mimeType"],
         "image/png"
     );
     assert_eq!(
@@ -318,7 +323,11 @@ async fn gemini_nests_multimodal_function_response_parts_with_unique_refs_and_1t
 
     let fn1 = &tool_parts[0]["functionResponse"];
     assert_eq!(fn1["name"], "capture");
-    assert_eq!(fn1["response"]["result"], "two images");
+    let fn1_result = fn1["response"]["result"]
+        .as_str()
+        .ok_or("missing capture result string")?;
+    assert!(fn1_result.starts_with("two images\n[attachment blob_id="));
+    assert_eq!(fn1_result.matches("[attachment blob_id=").count(), 2);
     assert_eq!(fn1["response"]["attachments"][0]["$ref"], "shot.png");
     assert_eq!(fn1["response"]["attachments"][1]["$ref"], "2_shot.png");
     assert_eq!(fn1["parts"][0]["inlineData"]["displayName"], "shot.png");

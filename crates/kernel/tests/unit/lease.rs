@@ -47,6 +47,7 @@ fn capability_interpolates_lock_templates_from_json_args() {
             ],
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         },
     };
     let args = json!({ "path": "/srv/omachine", "port": 8080 });

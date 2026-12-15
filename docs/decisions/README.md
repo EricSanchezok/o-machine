@@ -113,3 +113,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0043 — Body-Declared Static Cerebellum Guidance and Bounded `ControlAck` Halt Barrier](0043-body-declared-cerebellum-guidance-and-control-ack-barrier.md)
 - [0044 — Domain-Agnostic Steady-State Decision Continuation](0044-embodied-steady-state-decision-continuation.md)
 - [0045 — Host-Managed Self-Administration Extension (`extensions/ops`)](0045-host-managed-self-ops-extension.md)
+- [0046 — CLI-First Capability Bridge (`om-call`), Group Prerequisites & Standalone-CLI Boundary](0046-cli-first-capability-bridge-and-group-prerequisites.md)

@@ -39,6 +39,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
             interface: None,
             claim: Some("SQLite query engine".to_owned()),
             instructions: Some("Run read-only SQL.".to_owned()),
+            requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: CapabilitySpec {
@@ -49,6 +50,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             output: "rows=42".to_owned(),
         })],
@@ -1212,6 +1214,7 @@ fn static_bot_cap(name: &str, output: &str) -> Arc<dyn kernel::capability::Capab
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
             effect: proto::capability::CapabilityEffect::default(),
+            surface: proto::InvocationSurface::Direct,
         },
         output: output.to_owned(),
     })
@@ -1225,6 +1228,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
             interface: None,
             claim: Some("Workspace repo A".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
+            requires: Vec::new(),
         },
         vec![static_bot_cap("exec", "repo-a-ok")],
     )?;
@@ -1235,6 +1239,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
             interface: None,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CALENDAR_MANUAL".to_owned()),
+            requires: Vec::new(),
         },
         vec![
             static_bot_cap("free_slots", "Thu 14:00"),
@@ -2343,6 +2348,7 @@ async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> 
             interface: None,
             claim: Some("Work".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(StaticCapability {
             spec: proto::capability::CapabilitySpec::new(
@@ -2620,6 +2626,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
             interface: None,
             claim: Some("Probe".to_owned()),
             instructions: None,
+            requires: Vec::new(),
         },
         vec![Arc::new(LabelsRecorderCapability {
             spec: proto::capability::CapabilitySpec {
@@ -2630,6 +2637,7 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
                 locks: Vec::new(),
                 interrupt_policy: proto::capability::InterruptPolicy::Cancel,
                 effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
             },
             seen: Arc::clone(&cap_seen),
         })],

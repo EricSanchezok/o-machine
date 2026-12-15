@@ -14,6 +14,8 @@
 //!   namespaces, 13 Control Plane RPCs, 4 custom `SignalSpec`s, and hot declarative `[config]` reload.
 
 #[cfg(unix)]
+mod call_bridge;
+#[cfg(unix)]
 mod multi_workspace;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -92,6 +94,7 @@ fn make_local_manager(
         host_home: None,
         darwin_temp_dirs: Vec::new(),
         limits,
+        call_bin: None,
     });
     Ok((pm, dirs))
 }
@@ -134,6 +137,7 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
                 yield_ms: Some(15_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -163,6 +167,7 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
                 yield_ms: Some(15_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -202,6 +207,7 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
                 yield_ms: Some(30),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             owner.clone(),
             &cancel,
@@ -280,6 +286,7 @@ async fn sync_exec_does_not_hang_on_grandchild_inheriting_stdout_and_cleans_up()
                 yield_ms: Some(5_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -331,6 +338,7 @@ async fn output_flood_stays_bounded_and_never_deadlocks_child() -> TestResult {
                 yield_ms: Some(15_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -367,6 +375,7 @@ async fn interactive_newline_free_prompt_stdin_and_eof_work_cleanly() -> TestRes
                 yield_ms: Some(150),
                 background: false,
                 interactive: true,
+                notify_on_exit: None,
             },
             owner.clone(),
             &cancel,
@@ -447,6 +456,7 @@ async fn cancelling_sync_exec_terminates_process_tree() -> TestResult {
                     yield_ms: Some(15_000),
                     background: false,
                     interactive: false,
+                    notify_on_exit: None,
                 },
                 Actor::Foreground,
                 &cancel_bg,
@@ -680,6 +690,7 @@ fn build_sidecar_extension_permissions(ext_id: ExtensionId) -> ExtensionPermissi
         .signal_emit
         .insert(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned());
     perms.syscalls.insert(SyscallScope::Storage);
+    perms.syscalls.insert(SyscallScope::CapabilityInvoke);
     perms
 }
 
@@ -734,7 +745,9 @@ impl SidecarE2eHarness {
             child_env: capture_sanitized_child_env(&[]),
             mirror_profile: MirrorProfile::Global,
             sandbox_mode: SandboxMode::Auto,
-            self_exe: None,
+            self_exe: Some(std::path::PathBuf::from(env!(
+                "CARGO_BIN_EXE_oms-ext-workspace"
+            ))),
             reap_on_bot_close: true,
             control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
             limits: test_limits(),
@@ -1128,6 +1141,7 @@ async fn child_home_persists_per_workspace_outside_workspace_while_tmpdir_is_eph
                 yield_ms: Some(5_000),
                 background: false,
                 interactive: false,
+notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -1158,6 +1172,7 @@ async fn child_home_persists_per_workspace_outside_workspace_while_tmpdir_is_eph
                 yield_ms: Some(5_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -1182,6 +1197,7 @@ async fn child_home_persists_per_workspace_outside_workspace_while_tmpdir_is_eph
                 yield_ms: Some(5_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -1220,6 +1236,7 @@ async fn truncated_spool_path_lives_under_workspace_logs_dir_and_gc_is_per_works
                 yield_ms: Some(10_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -1245,6 +1262,7 @@ async fn truncated_spool_path_lives_under_workspace_logs_dir_and_gc_is_per_works
                 yield_ms: Some(5_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
@@ -1267,6 +1285,7 @@ async fn truncated_spool_path_lives_under_workspace_logs_dir_and_gc_is_per_works
                 yield_ms: Some(5_000),
                 background: false,
                 interactive: false,
+                notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,

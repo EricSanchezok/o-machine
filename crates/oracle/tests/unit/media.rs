@@ -263,32 +263,37 @@ async fn fast_paths_valid_png_and_degrades_missing_unsupported_or_corrupt_assets
         return Err("expected User".into());
     };
     let resolved = plan.resolve_parts(0, parts);
-    assert_eq!(resolved.len(), 6);
+    assert_eq!(resolved.len(), 7);
     assert_eq!(resolved[0], ResolvedPart::Text("inspect these".to_owned()));
     assert!(matches!(
         &resolved[1],
-        ResolvedPart::Binary { mime, bytes, .. } if mime == "image/png" && bytes.as_ref() == valid_png.as_slice()
+        ResolvedPart::Text(msg)
+            if msg.contains("[attachment blob_id=") && msg.contains("mime=image/png") && msg.contains("name=screen.png")
     ));
     assert!(matches!(
         &resolved[2],
-        ResolvedPart::Text(msg) if msg.contains("broken.png") && msg.contains("corrupted")
+        ResolvedPart::Binary { mime, bytes, .. } if mime == "image/png" && bytes.as_ref() == valid_png.as_slice()
     ));
     assert!(matches!(
         &resolved[3],
+        ResolvedPart::Text(msg) if msg.contains("broken.png") && msg.contains("corrupted")
+    ));
+    assert!(matches!(
+        &resolved[4],
         ResolvedPart::Text(msg)
             if msg.contains("gone.png")
                 && msg.contains("expired or no longer stored")
                 && !msg.contains("BlobStore")
     ));
     assert!(matches!(
-        &resolved[4],
+        &resolved[5],
         ResolvedPart::Text(msg)
             if msg.contains("clip.mp4")
                 && msg.contains("not directly viewable")
                 && !msg.contains("read_blob")
     ));
     assert!(matches!(
-        &resolved[5],
+        &resolved[6],
         ResolvedPart::Text(msg) if msg.contains("[data:card]") && msg.contains("\"ok\":true")
     ));
     Ok(())
@@ -351,8 +356,12 @@ async fn compresses_large_opaque_png_preserves_alpha_and_applies_exif_orientatio
     let resolved = plan.resolve_parts(0, parts);
 
     // 1. Opaque 2000x1200 RGBA PNG resized to Anthropic 1568px and compressed to JPEG.
-    let ResolvedPart::Binary { mime, bytes, .. } = &resolved[0] else {
-        return Err(format!("expected Binary for opaque PNG, got {:?}", resolved[0]).into());
+    assert!(matches!(
+        &resolved[0],
+        ResolvedPart::Text(msg) if msg.contains("[attachment blob_id=") && msg.contains("4k.png")
+    ));
+    let ResolvedPart::Binary { mime, bytes, .. } = &resolved[1] else {
+        return Err(format!("expected Binary for opaque PNG, got {:?}", resolved[1]).into());
     };
     assert_eq!(mime, "image/jpeg");
     assert!(bytes.len() <= policy.max_image_bytes);
@@ -363,13 +372,21 @@ async fn compresses_large_opaque_png_preserves_alpha_and_applies_exif_orientatio
 
     // 2. Non-opaque transparent PNG stays PNG to preserve alpha transparency.
     assert!(matches!(
-        &resolved[1],
+        &resolved[2],
+        ResolvedPart::Text(msg) if msg.contains("[attachment blob_id=") && msg.contains("logo.png")
+    ));
+    assert!(matches!(
+        &resolved[3],
         ResolvedPart::Binary { mime, .. } if mime == "image/png"
     ));
 
     // 3. EXIF Orientation=6 (60x20 rotated 90° CW) becomes upright 20x60!
-    let ResolvedPart::Binary { mime, bytes, .. } = &resolved[2] else {
-        return Err(format!("expected Binary for EXIF JPEG, got {:?}", resolved[2]).into());
+    assert!(matches!(
+        &resolved[4],
+        ResolvedPart::Text(msg) if msg.contains("[attachment blob_id=") && msg.contains("photo.jpg")
+    ));
+    let ResolvedPart::Binary { mime, bytes, .. } = &resolved[5] else {
+        return Err(format!("expected Binary for EXIF JPEG, got {:?}", resolved[5]).into());
     };
     assert_eq!(mime, "image/jpeg");
     let decoded_exif = ImageReader::new(Cursor::new(bytes.as_ref()))
@@ -476,17 +493,25 @@ async fn validates_pdf_pages_encryption_and_enforces_reverse_order_request_budge
     );
     // Reverse order: new.png (slot 1) -> locked.pdf (rejected, 0 slots) -> sec.pdf (rejected) ->
     // book.pdf (rejected) -> ok.pdf (slot 2) -> old.png (count limit reached!).
-    assert!(matches!(&r2[0], ResolvedPart::Binary { mime, .. } if mime == "image/png"));
+    assert!(matches!(
+        &r2[0],
+        ResolvedPart::Text(m) if m.contains("[attachment blob_id=") && m.contains("new.png")
+    ));
+    assert!(matches!(&r2[1], ResolvedPart::Binary { mime, .. } if mime == "image/png"));
     assert!(
-        matches!(&r1[3], ResolvedPart::Text(m) if m.contains("locked.pdf") && m.contains("encrypted"))
+        matches!(&r1[4], ResolvedPart::Text(m) if m.contains("locked.pdf") && m.contains("encrypted"))
     );
     assert!(
-        matches!(&r1[2], ResolvedPart::Text(m) if m.contains("sec.pdf") && m.contains("encrypted"))
+        matches!(&r1[3], ResolvedPart::Text(m) if m.contains("sec.pdf") && m.contains("encrypted"))
     );
     assert!(
-        matches!(&r1[1], ResolvedPart::Text(m) if m.contains("book.pdf") && m.contains("5 pages"))
+        matches!(&r1[2], ResolvedPart::Text(m) if m.contains("book.pdf") && m.contains("5 pages"))
     );
-    assert!(matches!(&r1[0], ResolvedPart::Binary { mime, .. } if mime == "application/pdf"));
+    assert!(matches!(
+        &r1[0],
+        ResolvedPart::Text(m) if m.contains("[attachment blob_id=") && m.contains("ok.pdf")
+    ));
+    assert!(matches!(&r1[1], ResolvedPart::Binary { mime, .. } if mime == "application/pdf"));
     assert!(
         matches!(&r0[0], ResolvedPart::Text(m) if m.contains("old.png") && m.contains("count limit (2)"))
     );
@@ -546,8 +571,16 @@ async fn normalizes_image_jpg_alias_and_isolates_cache_entries_across_media_kind
         return Err("expected User".into());
     };
     let resolved = ok_plan.resolve_parts(0, ok_parts);
-    assert!(matches!(&resolved[0], ResolvedPart::Binary { mime, .. } if mime == "image/png"));
-    assert!(matches!(&resolved[1], ResolvedPart::Binary { mime, .. } if mime == "image/jpeg"));
+    assert!(matches!(
+        &resolved[0],
+        ResolvedPart::Text(m) if m.contains("[attachment blob_id=") && m.contains("ok.png")
+    ));
+    assert!(matches!(&resolved[1], ResolvedPart::Binary { mime, .. } if mime == "image/png"));
+    assert!(matches!(
+        &resolved[2],
+        ResolvedPart::Text(m) if m.contains("[attachment blob_id=") && m.contains("alias.jpg")
+    ));
+    assert!(matches!(&resolved[3], ResolvedPart::Binary { mime, .. } if mime == "image/jpeg"));
     Ok(())
 }
 

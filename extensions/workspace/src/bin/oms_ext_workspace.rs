@@ -207,6 +207,9 @@ impl fmt::Debug for ServeArgs {
 }
 
 fn main() -> ExitCode {
+    if om_ext_workspace::env::is_om_call_argv0() {
+        return om_ext_workspace::call_cli::run_from_env_and_args();
+    }
     let cli = DaemonCli::parse();
     if let Some(DaemonCommand::ExecChild(args)) = cli.command {
         return run_exec_child_dispatch(&args.plan_json);

@@ -14,11 +14,13 @@
 //!   cursor reads with zero-busy-poll `wait_ms` wakeups, and graceful process-tree termination.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use proto::event::{Part, Priority};
 use proto::{Actor, BotId};
 use sdk::{CancelToken, ExtensionCallContext, OMachineClient};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::call_bridge::{CallBridge, CallSessionLease, MaterializedCallBin};
 use crate::contract::{
     DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_PROC_LOGS_TAIL_BYTES, MAX_CLIENT_READ_BYTES,
     MAX_PROC_LOGS_WAIT_MS, ProcessCounts, ProcessState, ProcessSummary, Result,
@@ -36,6 +39,7 @@ use crate::contract::{
     WorkspaceLimits, WorkspaceProcDetail, WorkspaceProcInputResponse, WorkspaceProcLogsRequest,
     WorkspaceProcLogsResponse,
 };
+use crate::env::{OMACHINE_CALL_TOKEN, OMACHINE_CALL_URL, prepend_path_dir};
 use crate::path::WorkspaceDirs;
 use crate::platform::{
     ExitDiagnostics, LaunchSpec, cleanup_residual_tree, diagnose_exit, spawn_child, terminate_tree,
@@ -59,6 +63,8 @@ pub struct ProcessManagerConfig {
     pub host_home: Option<PathBuf>,
     /// Optional per-user macOS Darwin temp/cache directories captured once at startup.
     pub darwin_temp_dirs: Vec<PathBuf>,
+    /// Optional materialized `om-call` helper directory prepended to child `PATH` and Landlock RO.
+    pub call_bin: Option<MaterializedCallBin>,
     /// Operational limits (`0` / `None` = unlimited by default).
     pub limits: WorkspaceLimits,
 }
@@ -80,6 +86,10 @@ pub struct ExecRequest {
     /// When `true`, keeps `stdin` open as a writable pipe (automatically enabled if `background` is `true`).
     #[serde(default)]
     pub interactive: bool,
+    /// When `Some(false)`, disables automatic exit wakeup to the owning Bot on background completion
+    /// (defaults to `true` when handed off to background; ignored for synchronous completions).
+    #[serde(default)]
+    pub notify_on_exit: Option<bool>,
 }
 
 /// Structured output returned by `exec`.
@@ -188,6 +198,7 @@ pub struct ProcResponse {
 }
 
 const MAX_FULL_COMMAND_CHARS: usize = 4_096;
+const EXIT_NOTIFY_TAIL_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy)]
 struct ProcessSnapshot {
@@ -197,6 +208,8 @@ struct ProcessSnapshot {
     oom_killed: bool,
     finished_at: Option<Instant>,
     finished_at_ms: Option<i64>,
+    handed_off_to_background: bool,
+    exit_notified: bool,
 }
 
 struct ProcessEntry {
@@ -213,6 +226,8 @@ struct ProcessEntry {
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     stdin_open: Arc<AtomicBool>,
     detached_background: Arc<AtomicBool>,
+    notify_on_exit: bool,
+    killed_by_caller: AtomicBool,
     state: Arc<Mutex<ProcessSnapshot>>,
     exit_notify: Arc<Notify>,
     kill_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -326,6 +341,8 @@ pub struct ProcessManager {
     self_exe: Option<PathBuf>,
     host_home: Option<PathBuf>,
     darwin_temp_dirs: Vec<PathBuf>,
+    call_bin: Option<MaterializedCallBin>,
+    call_bridge: Option<Arc<CallBridge>>,
     policy: RwLock<ProcessRuntimePolicy>,
     signal_client: Option<OMachineClient>,
     signal_namespace: Option<String>,
@@ -353,6 +370,8 @@ impl ProcessManager {
             self_exe: config.self_exe,
             host_home: config.host_home,
             darwin_temp_dirs: config.darwin_temp_dirs,
+            call_bin: config.call_bin,
+            call_bridge: None,
             policy: RwLock::new(ProcessRuntimePolicy {
                 child_env: config.child_env,
                 sandbox_mode: config.sandbox_mode,
@@ -366,7 +385,8 @@ impl ProcessManager {
     }
 
     /// Attaches an authenticated [`OMachineClient`] and signal namespace (e.g. `"workspace"` or
-    /// `"workspace-macbook"`) for best-effort `<ns>.proc.*` Signal Bus broadcasts.
+    /// `"workspace-macbook"`) for best-effort `<ns>.proc.*` Signal Bus broadcasts and `notify_on_exit`
+    /// Bot wakeups.
     #[must_use]
     pub fn with_signal_client(
         mut self,
@@ -375,6 +395,14 @@ impl ProcessManager {
     ) -> Self {
         self.signal_client = client;
         self.signal_namespace = namespace;
+        self
+    }
+
+    /// Attaches the process-local [`CallBridge`] supplying ephemeral per-process `OMACHINE_CALL_*`
+    /// credentials to Bot `exec` children.
+    #[must_use]
+    pub fn with_call_bridge(mut self, bridge: Option<Arc<CallBridge>>) -> Self {
+        self.call_bridge = bridge;
         self
     }
 
@@ -666,6 +694,26 @@ impl ProcessManager {
                 ))
             }
             SyncWaitOutcome::Yielded => {
+                let already_exited = {
+                    let mut st = entry
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if st.state == ProcessState::Running {
+                        st.handed_off_to_background = true;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if already_exited {
+                    self.gc_exited();
+                    return Ok(build_exited_exec_response(
+                        &entry,
+                        &spool_path,
+                        &policy.limits,
+                    ));
+                }
                 entry.detached_background.store(true, Ordering::Release);
                 Ok(build_running_exec_response(
                     &entry,
@@ -857,7 +905,7 @@ impl ProcessManager {
     async fn spawn_managed_entry(
         &self,
         workspace_id: &str,
-        dirs: &WorkspaceDirs,
+        dirs: &Arc<WorkspaceDirs>,
         req: &ExecRequest,
         owner: Actor,
         policy: &ProcessRuntimePolicy,
@@ -872,6 +920,9 @@ impl ProcessManager {
         let temp_dir = runtime_dirs.proc_temp_dir(&proc_id);
         let spool_path = runtime_dirs.proc_log_path(&proc_id);
 
+        let (child_env, call_session) =
+            self.prepare_child_env_and_session(policy, &owner, dirs, &proc_id);
+
         let pipe_stdin = req.interactive || req.background;
         let spawned = spawn_child(&LaunchSpec {
             command: req.cmd.clone(),
@@ -882,7 +933,9 @@ impl ProcessManager {
             temp_dir: temp_dir.clone(),
             spool_logs_dir: Some(runtime_dirs.logs_dir.clone()),
             skills_dir: self.skills_dir.clone(),
-            env: policy.child_env.clone(),
+            call_bin_dir: self.call_bin.as_ref().map(|b| b.bin_dir.clone()),
+            call_bin_target_dir: self.call_bin.as_ref().and_then(|b| b.target_dir.clone()),
+            env: child_env,
             pipe_stdin,
             sandbox_mode: policy.sandbox_mode,
             self_exe: self.self_exe.clone(),
@@ -912,6 +965,7 @@ impl ProcessManager {
             stdin: spawned.stdin,
             pipe_stdin,
             background: req.background,
+            notify_on_exit: req.notify_on_exit.unwrap_or(true),
             kill_tx,
             temp_dir,
         });
@@ -935,6 +989,7 @@ impl ProcessManager {
             stdout_task,
             stderr_task,
             kill_rx,
+            call_session,
             self.signal_client.clone(),
             self.signal_namespace.clone(),
             SupervisorConfig {
@@ -955,6 +1010,32 @@ impl ProcessManager {
             "workspace process spawned"
         );
         Ok((entry, spool_path))
+    }
+
+    fn prepare_child_env_and_session(
+        &self,
+        policy: &ProcessRuntimePolicy,
+        owner: &Actor,
+        dirs: &Arc<WorkspaceDirs>,
+        proc_id: &str,
+    ) -> (BTreeMap<String, String>, Option<CallSessionLease>) {
+        let mut child_env = policy.child_env.clone();
+        if let Some(ref call_bin) = self.call_bin {
+            let next_path =
+                prepend_path_dir(child_env.get("PATH").map(String::as_str), &call_bin.bin_dir);
+            child_env.insert("PATH".to_owned(), next_path);
+        }
+        let call_session = match (&self.call_bridge, owner.bot_id()) {
+            (Some(bridge), Some(bot_id)) => {
+                let lease =
+                    bridge.mint_session(bot_id.clone(), Arc::clone(dirs), proc_id.to_owned());
+                child_env.insert(OMACHINE_CALL_URL.to_owned(), lease.url().to_owned());
+                child_env.insert(OMACHINE_CALL_TOKEN.to_owned(), lease.token().to_owned());
+                Some(lease)
+            }
+            _ => None,
+        };
+        (child_env, call_session)
     }
 
     async fn await_sync_completion(
@@ -1024,6 +1105,7 @@ impl ProcessManager {
     }
 
     async fn kill_entry(&self, entry: &Arc<ProcessEntry>) -> bool {
+        entry.killed_by_caller.store(true, Ordering::Release);
         close_entry_stdin(entry).await;
         let mut notified = std::pin::pin!(entry.exit_notify.notified());
         notified.as_mut().enable();
@@ -1241,6 +1323,7 @@ async fn run_child_supervisor(
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     mut kill_rx: oneshot::Receiver<()>,
+    call_session: Option<CallSessionLease>,
     signal_client: Option<OMachineClient>,
     signal_namespace: Option<String>,
     cfg: SupervisorConfig,
@@ -1267,6 +1350,8 @@ async fn run_child_supervisor(
         }
     };
 
+    // Revoke the process's ephemeral `om-call` session token immediately once the child ends.
+    drop(call_session);
     close_entry_stdin(&entry).await;
 
     let pipes_finished = drain_pipe_tasks(stdout_task, stderr_task, cfg.pipe_drain_grace).await;
@@ -1288,19 +1373,7 @@ async fn run_child_supervisor(
     } else {
         ProcessState::Exited
     };
-    let finished_at_ms = system_now_ms();
-    {
-        let mut st = entry
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.state = final_state;
-        st.exit_code = diag.exit_code;
-        st.signal = diag.signal;
-        st.oom_killed = diag.oom_killed;
-        st.finished_at = Some(Instant::now());
-        st.finished_at_ms = Some(finished_at_ms);
-    }
+    let (finished_at_ms, should_notify_exit) = record_child_exit(&entry, final_state, diag);
 
     let _ = std::fs::remove_dir_all(&entry.temp_dir);
     entry.exit_notify.notify_waiters();
@@ -1325,6 +1398,13 @@ async fn run_child_supervisor(
                 "finished_at_ms": finished_at_ms,
             }),
         );
+    }
+
+    if should_notify_exit
+        && let (Actor::Bot { id: bot_id, .. }, Some(client)) =
+            (&entry.owner, signal_client.as_ref())
+    {
+        notify_bot_of_proc_exit(client, bot_id, &entry, final_state, diag).await;
     }
 
     info!(
@@ -1495,6 +1575,7 @@ struct ProcessEntryInit<'a> {
     stdin: Option<tokio::process::ChildStdin>,
     pipe_stdin: bool,
     background: bool,
+    notify_on_exit: bool,
     kill_tx: oneshot::Sender<()>,
     temp_dir: PathBuf,
 }
@@ -1514,6 +1595,8 @@ fn build_process_entry(init: ProcessEntryInit<'_>) -> Arc<ProcessEntry> {
         stdin: Arc::new(tokio::sync::Mutex::new(init.stdin)),
         stdin_open: Arc::new(AtomicBool::new(init.pipe_stdin)),
         detached_background: Arc::new(AtomicBool::new(init.background)),
+        notify_on_exit: init.notify_on_exit,
+        killed_by_caller: AtomicBool::new(false),
         state: Arc::new(Mutex::new(ProcessSnapshot {
             state: ProcessState::Running,
             exit_code: None,
@@ -1521,11 +1604,92 @@ fn build_process_entry(init: ProcessEntryInit<'_>) -> Arc<ProcessEntry> {
             oom_killed: false,
             finished_at: None,
             finished_at_ms: None,
+            handed_off_to_background: init.background,
+            exit_notified: false,
         })),
         exit_notify: Arc::new(Notify::new()),
         kill_tx: Mutex::new(Some(init.kill_tx)),
         temp_dir: init.temp_dir,
     })
+}
+
+fn record_child_exit(
+    entry: &ProcessEntry,
+    final_state: ProcessState,
+    diag: ExitDiagnostics,
+) -> (i64, bool) {
+    let finished_at_ms = system_now_ms();
+    let mut st = entry
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.state = final_state;
+    st.exit_code = diag.exit_code;
+    st.signal = diag.signal;
+    st.oom_killed = diag.oom_killed;
+    st.finished_at = Some(Instant::now());
+    st.finished_at_ms = Some(finished_at_ms);
+    let notify = st.handed_off_to_background
+        && entry.notify_on_exit
+        && !st.exit_notified
+        && !entry.killed_by_caller.load(Ordering::Acquire);
+    if notify {
+        st.exit_notified = true;
+    }
+    (finished_at_ms, notify)
+}
+
+async fn notify_bot_of_proc_exit(
+    client: &OMachineClient,
+    bot_id: &BotId,
+    entry: &ProcessEntry,
+    final_state: ProcessState,
+    diag: ExitDiagnostics,
+) {
+    let tail = entry.spool.read_tail_readonly(EXIT_NOTIFY_TAIL_BYTES);
+    let mut msg = format!(
+        "[background process {} {}] workspace={} elapsed_ms={}",
+        entry.proc_id,
+        match final_state {
+            ProcessState::Exited => "exited",
+            ProcessState::Killed => "killed",
+            ProcessState::Running => "running",
+        },
+        entry.workspace_id,
+        entry.elapsed_ms(),
+    );
+    if let Some(code) = diag.exit_code {
+        let _ = write!(msg, " exit_code={code}");
+    }
+    if let Some(sig) = diag.signal {
+        let _ = write!(msg, " signal={sig}");
+    }
+    if diag.oom_killed {
+        msg.push_str(" oom_killed=true");
+    }
+    if tail.start_offset > 0
+        && let Some(spool_path) = entry.spool.spool_path()
+    {
+        let _ = write!(msg, " spool_path={}", spool_path.display());
+    }
+    if !tail.text.trim().is_empty() {
+        msg.push('\n');
+        msg.push_str(tail.text.trim_end());
+    }
+    let talk_req = proto::control::BotTalkRequest {
+        bot_id: bot_id.clone(),
+        parts: vec![Part::text(msg)],
+        priority: Priority::Normal,
+        idempotency_key: Some(format!("ws:proc_exit:{}", entry.proc_id)),
+    };
+    if let Err(err) = client.bots().talk(&talk_req).await {
+        debug!(
+            bot_id = %bot_id,
+            proc_id = %entry.proc_id,
+            error = %err,
+            "background process exit wakeup skipped"
+        );
+    }
 }
 
 fn cleanup_entry_files(entry: &ProcessEntry) {
