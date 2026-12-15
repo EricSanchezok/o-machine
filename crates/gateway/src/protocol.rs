@@ -33,6 +33,12 @@ pub const PATH_READYZ: &str = "/readyz";
 pub const PATH_IDENTITY: &str = "/v1/identity";
 /// Single-use pairing ticket redemption endpoint (`POST`).
 pub const PATH_PAIR_REDEEM: &str = "/v1/pair/redeem";
+/// Signed federated message ingress owned by the Contact extension.
+pub const PATH_CONTACT_INBOX: &str = "/v1/contact/inbox";
+/// Narrow local Contact CLI client route authenticated by a Contact profile credential.
+pub const PATH_CONTACT_CLIENT: &str = "/v1/contact/client";
+/// One-time invitation redemption route owned by the Contact extension.
+pub const PATH_CONTACT_INVITATION_REDEEM: &str = "/v1/contact/invitations/redeem";
 
 /// Default human-readable JSON WebSocket subprotocol identifier.
 pub const SUBPROTOCOL_JSON: &str = "o-machine.v1";

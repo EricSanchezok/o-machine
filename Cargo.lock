@@ -3171,6 +3171,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-ext-contact"
+version = "0.1.0-alpha.7"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "gateway",
+ "host",
+ "kernel",
+ "proto",
+ "rand 0.10.4",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "sdk",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rusqlite",
+ "toml",
+ "tower",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "om-ext-embodied"
 version = "0.1.0-alpha.7"
 dependencies = [

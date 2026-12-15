@@ -8,6 +8,7 @@
 
 mod auth;
 mod blobs;
+mod contact;
 mod control;
 mod data;
 mod extension;
@@ -47,7 +48,8 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
     HEADER_BLOB_NAME, HEADER_BLOB_PINNED, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, IpNet,
-    PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_LIVEZ,
+    PATH_BLOBS, PATH_CONTACT_CLIENT, PATH_CONTACT_INBOX, PATH_CONTACT_INVITATION_REDEEM,
+    PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_LIVEZ,
     PATH_PAIR_REDEEM, PATH_READYZ, PATH_SIGNAL, resolve_client_ip_from_xff_bytes,
 };
 
@@ -262,6 +264,9 @@ impl GatewayServer {
             .max_control_body_bytes
             .saturating_add(1024);
         let pair_limit = identity::MAX_PAIR_REDEEM_BODY_BYTES.saturating_add(1024);
+        let contact_limit = proto::CONTACT_MAX_ENVELOPE_BYTES.saturating_add(1024);
+        let contact_client_limit = proto::CONTACT_MAX_ENVELOPE_BYTES + 32 * 1024;
+        let contact_invitation_limit = 512 * 1024;
         let mut router = Router::new()
             .route(PATH_HEALTHZ, get(control::handle_healthz))
             .route(PATH_LIVEZ, get(control::handle_livez))
@@ -270,6 +275,19 @@ impl GatewayServer {
             .route(
                 PATH_PAIR_REDEEM,
                 post(identity::handle_pair_redeem).layer(DefaultBodyLimit::max(pair_limit)),
+            )
+            .route(
+                PATH_CONTACT_INBOX,
+                post(contact::handle_inbox).layer(DefaultBodyLimit::max(contact_limit)),
+            )
+            .route(
+                PATH_CONTACT_CLIENT,
+                post(contact::handle_client).layer(DefaultBodyLimit::max(contact_client_limit)),
+            )
+            .route(
+                PATH_CONTACT_INVITATION_REDEEM,
+                post(contact::handle_invitation_redeem)
+                    .layer(DefaultBodyLimit::max(contact_invitation_limit)),
             )
             .route(
                 PATH_CONTROL,

@@ -14,6 +14,7 @@ pub mod actor;
 pub mod cancel;
 pub mod capability;
 pub mod compat;
+pub mod contact;
 pub mod contract;
 pub mod control;
 pub mod event;
@@ -44,6 +45,14 @@ pub use capability::{
     requires_workspace_exec, validate_capability_group_contracts, validate_interface_requirements,
 };
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
+pub use contact::{
+    CONTACT_ENVELOPE_VERSION, CONTACT_MAX_ATTACHMENT_BYTES, CONTACT_MAX_ENVELOPE_BYTES,
+    CONTACT_MAX_MESSAGE_PARTS, CONTACT_MAX_TEXT_BYTES, CONTACT_MESSAGE_TTL_SECS, ContactAttachment,
+    ContactClientRequest, ContactEnvelope, ContactGatewayIngress, ContactGatewayReceipt,
+    ContactInvitation, ContactInvitationRedemption, ContactInvitationRedemptionReceipt,
+    ContactMessagePart, ContactRelationship, ContactUnsignedEnvelope, ContactUnsignedInvitation,
+    ContactUnsignedInvitationRedemption, valid_profile_id, validate_contact_envelope,
+};
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,
     InterfaceRequirement, MAX_INTERFACE_REQUIREMENTS, MAX_REQUIREMENT_OPERATIONS,

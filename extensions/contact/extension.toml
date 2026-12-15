@@ -1,0 +1,54 @@
+schema_version = 2
+
+[extension]
+package = "omachine/contact"
+version = "0.1.0-alpha.7"
+name = "Contact"
+description = "Federated O-Machine messaging with locally governed relationships and isolated contact Bots"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["contact@1.0", "signal:contact@1.0"]
+
+[runtime]
+command = "bin/oms-ext-contact"
+args = []
+cli_command = "bin/om-contact"
+pass_env = []
+
+[permissions]
+upcalls = ["capability", "control", "signal"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
+syscalls = ["identity_sign", "bot_control"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "$self.test_config"
+
+[[config.fields]]
+key = "accept_strangers"
+type = "boolean"
+title = "Accept Messages From Unknown Machines"
+description = "Persist verified unknown senders as pending and process under the stranger relationship policy"
+default = false
+
+[[config.fields]]
+key = "max_inbox_messages"
+type = "integer"
+title = "Maximum Durable Inbox Messages"
+description = "Maximum retained inbound messages across contacts before oldest completed messages are pruned"
+default = 10000
+min = 100
+max = 100000
+
+[[config.fields]]
+key = "message_retention_days"
+type = "integer"
+title = "Message Retention Days"
+description = "Retention window for accepted and processed message bodies"
+default = 90
+min = 1
+max = 3650

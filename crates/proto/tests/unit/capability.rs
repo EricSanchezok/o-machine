@@ -338,8 +338,8 @@ fn capability_effect_serde_fail_closed_and_algebraic_invariants() -> TestResult 
     assert!(default_spec.effect.is_immediate());
     assert!(!default_spec.effect.is_read_only());
     assert!(!default_spec.effect.is_deferrable());
-    assert!(default_spec.effect.reads().is_empty());
-    assert!(default_spec.effect.writes().is_empty());
+    assert_eq!(default_spec.effect.reads(), &[] as &[String]);
+    assert_eq!(default_spec.effect.writes(), &[] as &[String]);
     let default_json = serde_json::to_value(&default_spec)?;
     assert!(default_json.get("effect").is_none());
     assert_eq!(
@@ -352,7 +352,7 @@ fn capability_effect_serde_fail_closed_and_algebraic_invariants() -> TestResult 
         .with_effect(CapabilityEffect::read_only(vec!["bot:*".to_owned()]));
     assert!(read_spec.effect.is_read_only());
     assert_eq!(read_spec.effect.reads(), &["bot:*".to_owned()]);
-    assert!(read_spec.effect.writes().is_empty());
+    assert_eq!(read_spec.effect.writes(), &[] as &[String]);
     let read_json = serde_json::to_value(&read_spec)?;
     assert_eq!(
         read_json["effect"],

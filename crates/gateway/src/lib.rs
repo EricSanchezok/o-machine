@@ -26,7 +26,8 @@ pub mod client;
 pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
 pub use protocol::{
-    IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
+    IpNet, PATH_CONTACT_CLIENT, PATH_CONTACT_INBOX, PATH_CONTACT_INVITATION_REDEEM,
+    is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
     resolve_client_ip_from_xff_bytes,
 };
 

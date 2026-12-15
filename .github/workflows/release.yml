@@ -177,16 +177,16 @@ jobs:
           cargo build --release --locked \
             -p o-machine-server -p o-machine-cli -p om-ext-ops --bins
 
-          # 2. All 8 lean `host`-only extension daemons (`oms-ext-*`)
+          # 2. All 9 lean `host`-only extension daemons (`oms-ext-*`)
           cargo build --release --locked --no-default-features --features host \
             -p om-ext-mcp -p om-ext-workspace -p om-ext-memory -p om-ext-browser \
-            -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied \
+            -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied -p om-ext-contact \
             --bins
 
-          # 3. All 8 lean `client`-only companion CLIs (`om-*`)
+          # 3. All 9 lean `client`-only companion CLIs (`om-*`)
           cargo build --release --locked --no-default-features --features client \
             -p om-ext-mcp -p om-ext-workspace -p om-ext-memory -p om-ext-browser \
-            -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied \
+            -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied -p om-ext-contact \
             --bins
 
       - name: Package core binaries and official extensions
@@ -213,7 +213,7 @@ jobs:
           rm -rf "${CORE_STAGE}"
 
           # 2. Official extension bundles + standalone companion CLIs + registry metadata
-          for ext in mcp workspace memory browser scheduler todo realtime embodied; do
+          for ext in mcp workspace memory browser scheduler todo realtime embodied contact; do
             node scripts/build-extension-bundle.mjs pack \
               --ext-dir "extensions/${ext}" \
               --platform "${PLATFORM}" \
@@ -314,7 +314,7 @@ jobs:
             --dir release-files \
             --key-id "${OFFICIAL_KEY_ID}" \
             --public-key "${OFFICIAL_PUBLIC_KEY}" \
-            --expected-extensions 8
+            --expected-extensions 9
 
           SMOKE_DIR="$(mktemp -d)"
           tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
@@ -326,7 +326,7 @@ jobs:
           [[ "${OM_VER}" == *"${VERSION}"* ]] || { echo "om --version mismatch: ${OM_VER}" >&2; exit 1; }
           [[ "${OPS_VER}" == *"${VERSION}"* ]] || { echo "oms-ext-ops --version mismatch: ${OPS_VER}" >&2; exit 1; }
 
-          for ext in mcp workspace memory browser scheduler todo realtime embodied; do
+          for ext in mcp workspace memory browser scheduler todo realtime embodied contact; do
             EXT_DIR="${SMOKE_DIR}/ext-${ext}"
             mkdir -p "${EXT_DIR}"
             tar -xzf "release-files/om-ext-${ext}-${VERSION}-linux-x86_64.tar.gz" -C "${EXT_DIR}"
@@ -419,7 +419,7 @@ jobs:
             --dir release-files \
             --key-id "dryrun-ephemeral-v1" \
             --public-key "${EPHEMERAL_PUB}" \
-            --expected-extensions 8
+            --expected-extensions 9
 
           SMOKE_DIR="$(mktemp -d)"
           tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
@@ -427,7 +427,7 @@ jobs:
           "${SMOKE_DIR}/om" --version
           "${SMOKE_DIR}/oms-ext-ops" --version
           EXT_VER="$(node -e 'const fs=require("node:fs");const m=fs.readFileSync("Cargo.toml","utf8").match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);console.log(m[1]);')"
-          for ext in mcp workspace memory browser scheduler todo realtime embodied; do
+          for ext in mcp workspace memory browser scheduler todo realtime embodied contact; do
             EXT_DIR="${SMOKE_DIR}/ext-${ext}"
             mkdir -p "${EXT_DIR}"
             tar -xzf "release-files/om-ext-${ext}-${EXT_VER}-linux-x86_64.tar.gz" -C "${EXT_DIR}"
