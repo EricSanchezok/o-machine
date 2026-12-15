@@ -405,7 +405,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     set({ surface });
     const listenerPromises: Array<Promise<() => void>> = [
       homieBridge.onEvent<AvatarIntent>(HOMIE_EVENTS.AVATAR_CHANGED, (avatar) => {
-        if (surface === 'panel') {
+        if (surface === 'panel' && get().hydrated) {
           const prevTopId = get().avatar.bubbles[0]?.id;
           const nextTop = avatar.bubbles[0];
           if (nextTop && nextTop.id !== prevTopId && !avatar.dnd) {
@@ -456,7 +456,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
           const newlyFailed = bots.bots.find(
             (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
           );
-          if (newlyFailed && !get().settings.preferences.dnd) {
+          if (get().hydrated && newlyFailed && !get().settings.preferences.dnd) {
             void homieBridge.notifyIfHidden(
               newlyFailed.name,
               newlyFailed.statusNote ?? '任务执行异常',
@@ -492,7 +492,20 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       );
     }
 
-    const unlisteners = await Promise.all(listenerPromises);
+    const settled = await Promise.allSettled(listenerPromises);
+    const unlisteners: Array<() => void> = [];
+    let firstError: unknown;
+    for (const res of settled) {
+      if (res.status === 'fulfilled') {
+        unlisteners.push(res.value);
+      } else if (firstError === undefined) {
+        firstError = res.reason;
+      }
+    }
+    if (firstError !== undefined) {
+      for (const unlisten of unlisteners) unlisten();
+      throw firstError;
+    }
     return () => {
       for (const unlisten of unlisteners) unlisten();
     };

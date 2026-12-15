@@ -80,7 +80,7 @@ pub fn optimize_image_for_upload(
     else {
         return passthrough(raw, detected_mime, name);
     };
-    if format == ImageFormat::Gif {
+    if format == ImageFormat::Gif || is_animated_image(format, raw.as_ref()) {
         return passthrough(raw, detected_mime, name);
     }
 
@@ -112,7 +112,8 @@ pub fn optimize_image_for_upload(
         return passthrough(raw, detected_mime, name);
     };
 
-    img.apply_orientation(orientation);
+    // Downscale BEFORE applying EXIF orientation so rotated huge images never allocate a second
+    // full-resolution buffer during rotation/flip.
     if img.width().max(img.height()) > MAX_CLIENT_IMAGE_EDGE_PX {
         img = img.resize(
             MAX_CLIENT_IMAGE_EDGE_PX,
@@ -120,9 +121,16 @@ pub fn optimize_image_for_upload(
             FilterType::CatmullRom,
         );
     }
+    img.apply_orientation(orientation);
 
-    let encoded = if has_non_opaque_alpha(&img) {
-        encode_alpha_aware(&img)
+    let encoded = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        if rgba.pixels().any(|px| px[3] < u8::MAX) {
+            encode_alpha_aware(&rgba)
+        } else {
+            let rgb = img.to_rgb8();
+            encode_jpeg_ladder(&rgb).map(|bytes| ("image/jpeg", bytes))
+        }
     } else {
         let rgb = img.to_rgb8();
         encode_jpeg_ladder(&rgb).map(|bytes| ("image/jpeg", bytes))
@@ -175,15 +183,76 @@ fn decode_limits() -> Limits {
     limits
 }
 
-fn has_non_opaque_alpha(img: &DynamicImage) -> bool {
-    if !img.color().has_alpha() {
-        return false;
+fn is_animated_image(format: ImageFormat, raw: &[u8]) -> bool {
+    match format {
+        ImageFormat::WebP => is_animated_webp(raw),
+        ImageFormat::Png => is_animated_png(raw),
+        _ => false,
     }
-    img.to_rgba8().pixels().any(|px| px[3] < u8::MAX)
 }
 
-fn composite_rgba_on_white(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
+/// Detects animated WebP containers via RIFF `VP8X` animation flag (`0x02`) or `ANIM` chunk.
+fn is_animated_webp(raw: &[u8]) -> bool {
+    if raw.len() < 12 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut offset = 12_usize;
+    while offset.saturating_add(8) <= raw.len() {
+        let fourcc = &raw[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            raw[offset + 4],
+            raw[offset + 5],
+            raw[offset + 6],
+            raw[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        if fourcc == b"VP8X" && payload_start < raw.len() {
+            return (raw[payload_start] & 0x02) != 0;
+        }
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        offset = match payload_start.checked_add(padded) {
+            Some(next) if next > offset => next,
+            _ => break,
+        };
+    }
+    false
+}
+
+/// Detects APNG containers by scanning PNG chunk headers before `IDAT` for an `acTL` chunk.
+fn is_animated_png(raw: &[u8]) -> bool {
+    if raw.len() < 8 || &raw[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let mut offset = 8_usize;
+    while offset.saturating_add(12) <= raw.len() {
+        let chunk_len = u32::from_be_bytes([
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+        ]) as usize;
+        let kind = &raw[offset + 4..offset + 8];
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        offset = match offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(chunk_len))
+        {
+            Some(next) if next > offset => next,
+            _ => break,
+        };
+    }
+    false
+}
+
+fn composite_rgba_on_white(rgba: &image::RgbaImage) -> RgbImage {
     let (width, height) = rgba.dimensions();
     RgbImage::from_fn(width, height, |px, py| {
         let [red, green, blue, alpha_byte] = rgba.get_pixel(px, py).0;
@@ -197,15 +266,15 @@ fn composite_rgba_on_white(img: &DynamicImage) -> RgbImage {
     })
 }
 
-fn encode_alpha_aware(img: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
-    let png_attempt = encode_png(img).ok();
+fn encode_alpha_aware(rgba: &image::RgbaImage) -> Option<(&'static str, Vec<u8>)> {
+    let png_attempt = encode_png(rgba).ok();
     if let Some(ref png) = png_attempt
         && png.len() <= TARGET_CLIENT_IMAGE_BYTES
     {
         return png_attempt.map(|bytes| ("image/png", bytes));
     }
 
-    let flattened = composite_rgba_on_white(img);
+    let flattened = composite_rgba_on_white(rgba);
     let jpeg_attempt = encode_jpeg_ladder(&flattened);
     match (png_attempt, jpeg_attempt) {
         (Some(png), Some(jpg)) => {
@@ -221,8 +290,7 @@ fn encode_alpha_aware(img: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
     }
 }
 
-fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, image::ImageError> {
-    let rgba = img.to_rgba8();
+fn encode_png(rgba: &image::RgbaImage) -> Result<Vec<u8>, image::ImageError> {
     let (w, h) = rgba.dimensions();
     let mut buf = Vec::new();
     let encoder =

@@ -221,23 +221,31 @@ fn download_dir_patches_resets_and_confines_reveal_allowlist() -> TestResult {
             .is_none()
     );
 
-    // Reject relative or control-character paths.
+    // Reject relative, control-character, unapproved, and homie-enclosing paths.
+    for bad in [
+        "relative/downloads".to_owned(),
+        "/tmp/bad\0path".to_owned(),
+        custom_dl.display().to_string(),
+    ] {
+        assert!(matches!(
+            runtime.patch_settings(&SettingsPatchInput {
+                download_dir: Some(bad),
+                ..SettingsPatchInput::default()
+            }),
+            Err(HomieError::InvalidArgument(_))
+        ));
+    }
+    runtime.approve_download_directory(dir.path());
     assert!(matches!(
         runtime.patch_settings(&SettingsPatchInput {
-            download_dir: Some("relative/downloads".to_owned()),
-            ..SettingsPatchInput::default()
-        }),
-        Err(HomieError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        runtime.patch_settings(&SettingsPatchInput {
-            download_dir: Some("/tmp/bad\0path".to_owned()),
+            download_dir: Some(dir.path().display().to_string()),
             ..SettingsPatchInput::default()
         }),
         Err(HomieError::InvalidArgument(_))
     ));
 
-    // Configure custom absolute download directory.
+    // Configure Rust-approved custom absolute download directory.
+    runtime.approve_download_directory(&custom_dl);
     let updated = runtime.patch_settings(&SettingsPatchInput {
         download_dir: Some(custom_dl.display().to_string()),
         ..SettingsPatchInput::default()

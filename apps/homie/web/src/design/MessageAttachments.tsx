@@ -182,9 +182,13 @@ export function resolveStagedUploads(
 }
 
 /** Evaluates whether all staged attachments have finished uploading and may be dispatched. */
-export function evaluateStagedAttachments(items: readonly BlobUploadItem[]): StagedAttachmentGate {
-  const hasAttachments = items.length > 0;
-  let hasPending = false;
+export function evaluateStagedAttachments(
+  items: readonly BlobUploadItem[],
+  expectedCount?: number,
+): StagedAttachmentGate {
+  const unresolvedCount = Math.max(0, (expectedCount ?? items.length) - items.length);
+  const hasAttachments = items.length > 0 || unresolvedCount > 0;
+  let hasPending = unresolvedCount > 0;
   let hasFailed = false;
   for (const item of items) {
     if (item.stage === 'preparing' || item.stage === 'uploading') {

@@ -44,6 +44,7 @@ import {
   CEREBELLUM_BRAIN_ONLY,
   CEREBELLUM_FOLLOW_DEFAULT,
   type CerebellumSummary,
+  canUnlockBody,
   type EmbodiedStatusReport,
   formatWsUrl,
   isBodyActive,
@@ -351,7 +352,7 @@ export function EmbodiedBodiesTab({
             const title = resolveBodyDisplayName(body);
             const visual = resolveBodyVisualStatus(body);
             const active = isBodyActive(body);
-            const locked = body.online && body.session.safety_locked;
+            const unlockable = canUnlockBody(body);
             const busy = busyBodyId === body.spec.id;
             const boundBotId = body.session.bound_bot_id ?? null;
             const boundBotLabel = boundBotId ? (botNames.get(boundBotId) ?? boundBotId) : null;
@@ -429,7 +430,7 @@ export function EmbodiedBodiesTab({
                         <StopIcon className="h-3.5 w-3.5" />
                         <span>急停</span>
                       </Button>
-                    ) : locked ? (
+                    ) : unlockable ? (
                       <Button
                         size="sm"
                         variant="soft"

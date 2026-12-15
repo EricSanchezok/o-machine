@@ -74,12 +74,16 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
   // Overlays
   const [inspectBodyId, setInspectBodyId] = useState<string | null>(null);
   const [inspectTab, setInspectTab] = useState<BodySheetTab>('live');
-  const [autoSenseNonce, setAutoSenseNonce] = useState(0);
+  const [autoSenseRequest, setAutoSenseRequest] = useState<{
+    bodyId: string;
+    nonce: number;
+  } | null>(null);
   const [bodyDialogOpen, setBodyDialogOpen] = useState(false);
   const [cerebellumDialogOpen, setCerebellumDialogOpen] = useState(false);
   const [editingCerebellum, setEditingCerebellum] = useState<CerebellumSummary | null>(null);
 
   const reqIdRef = useRef(0);
+  const autoSenseSeqRef = useRef(0);
   const catalogLoadedNsRef = useRef<string | null>(null);
   const lastEmergencySigRef = useRef<string | null>(latestSignal?.id ?? null);
 
@@ -207,10 +211,12 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
   function handleInspectBody(bodyId: string, initialTab: BodySheetTab, autoSense = false) {
     setInspectBodyId(bodyId);
     setInspectTab(initialTab);
-    if (autoSense) {
-      setAutoSenseNonce((n) => n + 1);
-    }
+    setAutoSenseRequest(autoSense ? { bodyId, nonce: ++autoSenseSeqRef.current } : null);
   }
+
+  const handleConsumeAutoSense = useCallback(() => {
+    setAutoSenseRequest(null);
+  }, []);
 
   function handleOpenTraceForBody(bodyId: string) {
     setTraceBodyId(bodyId);
@@ -362,10 +368,14 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
         status={status}
         bodyId={inspectBodyId}
         initialTab={inspectTab}
-        autoSenseNonce={autoSenseNonce}
+        autoSenseRequest={autoSenseRequest}
+        onConsumeAutoSense={handleConsumeAutoSense}
         cerebellums={cerebellums}
         refreshTick={refreshTick}
-        onClose={() => setInspectBodyId(null)}
+        onClose={() => {
+          setInspectBodyId(null);
+          setAutoSenseRequest(null);
+        }}
         onOpenTraceForBody={handleOpenTraceForBody}
         onMutated={triggerSilentRefresh}
       />

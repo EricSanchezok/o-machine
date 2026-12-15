@@ -7,6 +7,7 @@
 
 use o_machine_homie_core::contract::{
     PanelWindowState, PetOverlayState, PetSatelliteKind, PetTrayMode, WindowDragOutcome,
+    WindowPickDirectoryInput,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, WebviewWindow};
@@ -84,6 +85,15 @@ pub(crate) async fn homie_window_open_pet_composer(
 #[tauri::command]
 pub(crate) async fn homie_window_pick_files(app: AppHandle) -> Vec<String> {
     windows::pick_panel_files(&app).await
+}
+
+/// Opens a native OS directory picker and registers the selected directory in Rust's download allowlist.
+#[tauri::command]
+pub(crate) async fn homie_window_pick_directory(
+    app: AppHandle,
+    input: Option<WindowPickDirectoryInput>,
+) -> Option<String> {
+    windows::pick_directory(&app, input.unwrap_or_default()).await
 }
 
 /// Opens a native OS file picker for `PetMiniComposer` while suspending `pet-tray` blur auto-close.

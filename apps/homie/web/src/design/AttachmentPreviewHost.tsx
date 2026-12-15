@@ -19,6 +19,9 @@ import { Button, Dialog, IconButton, SegmentedTabs, Skeleton } from '@/design/pr
 type DocumentViewMode = 'rendered' | 'source';
 
 const MAX_TABLE_PREVIEW_ROWS = 500;
+const MAX_TABLE_PREVIEW_COLS = 64;
+const MAX_TABLE_CELL_CHARS = 500;
+const MAX_RICH_RENDER_BYTES = 256 * 1024;
 
 interface ParsedTableHeader {
   key: string;
@@ -33,29 +36,56 @@ interface ParsedTableRow {
 interface ParsedDelimitedTable {
   headers: ParsedTableHeader[];
   rows: ParsedTableRow[];
-  totalRowCount: number;
   clipped: boolean;
+  colsClipped: boolean;
 }
 
-/** RFC-4180 compliant CSV/TSV parser supporting quoted fields, escaped quotes, and multiline cells. */
+function appendBoundedCell(cell: string, ch: string): string {
+  if (cell.length < MAX_TABLE_CELL_CHARS) {
+    return cell + ch;
+  }
+  if (cell.length === MAX_TABLE_CELL_CHARS) {
+    return `${cell}…`;
+  }
+  return cell;
+}
+
+/**
+ * Bounded RFC-4180 CSV/TSV parser supporting quoted fields, escaped quotes, and multiline cells.
+ * Stops scanning as soon as `MAX_TABLE_PREVIEW_ROWS + 1` data rows are parsed and caps column
+ * count and per-cell display length so multi-megabyte files never stall the WebView main thread.
+ */
 function parseDelimitedTable(raw: string, delimiter: ',' | '\t'): ParsedDelimitedTable {
+  const maxScannedRows = MAX_TABLE_PREVIEW_ROWS + 2; // 1 header + visible rows + 1 overflow sentinel
   const allRows: string[][] = [];
   let row: string[] = [];
   let cell = '';
   let inQuotes = false;
+  let colsClipped = false;
+  let stoppedEarly = false;
+
+  const pushCell = () => {
+    if (row.length < MAX_TABLE_PREVIEW_COLS) {
+      row.push(cell);
+    } else {
+      colsClipped = true;
+    }
+    cell = '';
+  };
 
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
+    if (ch === undefined) break;
     if (inQuotes) {
       if (ch === '"') {
         if (raw[i + 1] === '"') {
-          cell += '"';
+          cell = appendBoundedCell(cell, '"');
           i += 1;
         } else {
           inQuotes = false;
         }
       } else {
-        cell += ch;
+        cell = appendBoundedCell(cell, ch);
       }
       continue;
     }
@@ -63,28 +93,32 @@ function parseDelimitedTable(raw: string, delimiter: ',' | '\t'): ParsedDelimite
     if (ch === '"' && cell.length === 0) {
       inQuotes = true;
     } else if (ch === delimiter) {
-      row.push(cell);
-      cell = '';
+      pushCell();
     } else if (ch === '\r' || ch === '\n') {
       if (ch === '\r' && raw[i + 1] === '\n') {
         i += 1;
       }
-      row.push(cell);
+      pushCell();
       allRows.push(row);
       row = [];
-      cell = '';
+      if (allRows.length >= maxScannedRows) {
+        stoppedEarly = true;
+        break;
+      }
     } else {
-      cell += ch;
+      cell = appendBoundedCell(cell, ch);
     }
   }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
+  if (!stoppedEarly && (cell.length > 0 || row.length > 0)) {
+    pushCell();
     allRows.push(row);
   }
 
-  // Drop trailing blank lines that commonly end CSV files.
-  while (allRows.length > 0 && allRows.at(-1)?.every((c) => c.trim() === '')) {
-    allRows.pop();
+  // Drop trailing blank lines when the full input was scanned.
+  if (!stoppedEarly) {
+    while (allRows.length > 0 && allRows.at(-1)?.every((c) => c.trim() === '')) {
+      allRows.pop();
+    }
   }
 
   const rawHeaders = allRows[0] ?? [];
@@ -93,7 +127,7 @@ function parseDelimitedTable(raw: string, delimiter: ',' | '\t'): ParsedDelimite
     label: label || `列 ${colIdx + 1}`,
   }));
   const dataRows = allRows.slice(1);
-  const clipped = dataRows.length > MAX_TABLE_PREVIEW_ROWS;
+  const clipped = stoppedEarly || dataRows.length > MAX_TABLE_PREVIEW_ROWS;
   const visibleRows = clipped ? dataRows.slice(0, MAX_TABLE_PREVIEW_ROWS) : dataRows;
   const rows: ParsedTableRow[] = visibleRows.map((cells, rowIdx) => ({
     key: `r-${rowIdx}`,
@@ -105,8 +139,8 @@ function parseDelimitedTable(raw: string, delimiter: ',' | '\t'): ParsedDelimite
   return {
     headers,
     rows,
-    totalRowCount: dataRows.length,
     clipped,
+    colsClipped,
   };
 }
 
@@ -185,13 +219,19 @@ function TextPreviewSheet({
     };
   }, [target.blobId, reloadTick]);
 
+  const previewBytes = useMemo(
+    () => (data ? new TextEncoder().encode(data.text).byteLength : 0),
+    [data],
+  );
+  const tooLargeForRichRender = previewBytes > MAX_RICH_RENDER_BYTES;
+
   const formattedSource = useMemo(() => {
     if (!data) return '';
-    if (!data.truncated && isJsonAttachment(target.name, target.mime)) {
+    if (!data.truncated && !tooLargeForRichRender && isJsonAttachment(target.name, target.mime)) {
       return formatPrettyJson(data.text);
     }
     return data.text;
-  }, [data, target.mime, target.name]);
+  }, [data, target.mime, target.name, tooLargeForRichRender]);
 
   const parsedTable = useMemo(() => {
     if (!data || meta.category !== 'csv') return null;
@@ -207,10 +247,10 @@ function TextPreviewSheet({
       parts.push(`${lineCount} 行`);
     }
     if (data.truncated) {
-      parts.push('仅预览前 2 MB');
+      parts.push(`仅预览前 ${formatBytes(previewBytes)}`);
     }
     return parts.join(' · ');
-  }, [data, meta.extLabel]);
+  }, [data, meta.extLabel, previewBytes]);
 
   const handleDownload = useCallback(async () => {
     if (downloading) return;
@@ -325,7 +365,19 @@ function TextPreviewSheet({
           </div>
         </div>
       ) : data && meta.category === 'markdown' && viewMode === 'rendered' ? (
-        <Markdown>{data.text}</Markdown>
+        tooLargeForRichRender ? (
+          <div className="space-y-2.5">
+            <p className="rounded-sm bg-wash px-3 py-2 text-2xs text-secondary">
+              文件内容超过 {formatBytes(MAX_RICH_RENDER_BYTES)}
+              ，已自动切换为纯文本源码预览以保持流畅；可点击右上角下载或系统打开查看完整渲染。
+            </p>
+            <pre className="homie-scroll m-0 overflow-x-auto rounded-md bg-wash/60 p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-primary">
+              {formattedSource || '（空文件）'}
+            </pre>
+          </div>
+        ) : (
+          <Markdown>{data.text}</Markdown>
+        )
       ) : data && meta.category === 'csv' && viewMode === 'rendered' && parsedTable ? (
         <div className="space-y-2.5">
           {parsedTable.headers.length === 0 ? (
@@ -356,10 +408,15 @@ function TextPreviewSheet({
               </table>
             </div>
           )}
-          {parsedTable.clipped ? (
+          {parsedTable.clipped || parsedTable.colsClipped ? (
             <p className="text-2xs text-muted">
-              仅预览前 {MAX_TABLE_PREVIEW_ROWS} 行（共 {parsedTable.totalRowCount}{' '}
-              行），可点击右上角下载查看完整数据
+              {[
+                parsedTable.clipped ? `仅预览前 ${MAX_TABLE_PREVIEW_ROWS} 行` : null,
+                parsedTable.colsClipped ? `仅预览前 ${MAX_TABLE_PREVIEW_COLS} 列` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+              ，可点击右上角下载查看完整数据
             </p>
           ) : null}
         </div>

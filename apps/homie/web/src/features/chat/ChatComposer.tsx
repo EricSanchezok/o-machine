@@ -57,7 +57,10 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
     () => resolveStagedUploads(uploadIds, blobUploads),
     [uploadIds, blobUploads],
   );
-  const attachmentGate = useMemo(() => evaluateStagedAttachments(stagedItems), [stagedItems]);
+  const attachmentGate = useMemo(
+    () => evaluateStagedAttachments(stagedItems, uploadIds.length),
+    [stagedItems, uploadIds.length],
+  );
 
   const stageIncomingPaths = useCallback(
     async (paths: string[]) => {

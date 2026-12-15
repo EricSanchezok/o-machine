@@ -35,7 +35,8 @@ use crate::runtime::{HomieRuntime, RuntimeState, SharedRuntime};
 
 pub(crate) const MAX_CONCURRENT_BLOB_UPLOADS: usize = 4;
 
-const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
+const MAX_DOWNLOAD_FILENAME_BYTES: usize = 180;
+const MAX_STAGED_BLOB_UPLOADS: usize = 128;
 const MAX_COLLISION_ATTEMPTS: u32 = 999;
 const MAX_BLOB_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BLOB_CACHE_BUCKETS: usize = 200;
@@ -157,6 +158,7 @@ impl HomieRuntime {
                     },
                 );
             }
+            evict_excess_staged_uploads(&mut guard.blob_uploads, MAX_STAGED_BLOB_UPLOADS);
             guard.blob_upload_snapshot()
         };
 
@@ -358,9 +360,9 @@ impl HomieRuntime {
         if let Some(suggested) = input.suggested_name.as_deref() {
             let pre_name = sanitize_download_filename(Some(suggested), input.mime.as_deref());
             let cached_path = cache_bucket.join(&pre_name);
-            if tokio::fs::metadata(&cached_path)
+            if tokio::fs::symlink_metadata(&cached_path)
                 .await
-                .is_ok_and(|meta| meta.is_file())
+                .is_ok_and(|meta| meta.file_type().is_file())
             {
                 return Ok(BlobOpenNativeOutput {
                     opened_path: cached_path.display().to_string(),
@@ -491,13 +493,24 @@ impl HomieRuntime {
                     })?;
                     let blob_id = parse_blob_id(raw_blob_id)?;
                     let name = Some(entry.item.name.clone()).filter(|s| !s.is_empty());
-                    if let (Some(url), Some(exp)) = (
+                    let now_ms = i64::try_from(
+                        SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    )
+                    .unwrap_or(i64::MAX);
+                    let fresh_url = match (
                         entry.item.presigned_url.as_ref(),
                         entry.presigned_expires_at_ms,
                     ) {
-                        out.presigned
-                            .push((blob_id.as_str().to_owned(), url.clone(), exp));
-                    }
+                        (Some(url), Some(exp)) if exp > now_ms => {
+                            out.presigned
+                                .push((blob_id.as_str().to_owned(), url.clone(), exp));
+                            Some(url.clone())
+                        }
+                        _ => None,
+                    };
                     out.proto_parts.push(Part::Blob {
                         id: blob_id.clone(),
                         mime: entry.item.mime.clone(),
@@ -507,7 +520,7 @@ impl HomieRuntime {
                         blob_id: blob_id.as_str().to_owned(),
                         mime: entry.item.mime.clone(),
                         name,
-                        presigned_url: entry.item.presigned_url.clone(),
+                        presigned_url: fresh_url,
                     });
                 }
             }
@@ -797,10 +810,10 @@ async fn prepare_local_file(
     max_bytes_u64: u64,
     job: &UploadWorkerJob,
 ) -> std::result::Result<Option<crate::runtime::image_compress::PreparedBlobPayload>, String> {
-    let meta = tokio::fs::metadata(canonical_path)
+    let meta = tokio::fs::symlink_metadata(canonical_path)
         .await
         .map_err(|err| format!("无法读取文件：{err}"))?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err("仅支持上传常规文件".to_owned());
     }
     if meta.len() > max_bytes_u64 {
@@ -906,8 +919,175 @@ fn parse_upload_seq(upload_id: &str) -> Option<u64> {
     upload_id.trim().strip_prefix("upl_")?.parse::<u64>().ok()
 }
 
+fn evict_excess_staged_uploads(
+    uploads: &mut std::collections::BTreeMap<u64, StagedBlobUpload>,
+    max_entries: usize,
+) {
+    while uploads.len() > max_entries {
+        let victim = uploads
+            .iter()
+            .find(|(_, entry)| {
+                matches!(
+                    entry.item.stage,
+                    BlobUploadStage::Ready | BlobUploadStage::Failed
+                )
+            })
+            .map(|(seq, _)| *seq)
+            .or_else(|| uploads.keys().next().copied());
+        let Some(seq) = victim else {
+            break;
+        };
+        if let Some(removed) = uploads.remove(&seq) {
+            removed.cancel.cancel();
+        }
+    }
+}
+
+/// Returns `true` when `path` carries a macOS executable/application package bundle suffix
+/// (such as `.app`, `.workflow`, `.action`, `.pkg`, or `.bundle`).
+#[must_use]
+pub fn is_macos_package_bundle(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "workflow"
+            | "action"
+            | "pkg"
+            | "mpkg"
+            | "bundle"
+            | "prefpane"
+            | "qlgenerator"
+            | "mdimporter"
+            | "framework"
+            | "plugin"
+            | "xpc"
+            | "kext"
+            | "saver"
+            | "wdgt"
+            | "osax"
+            | "appex"
+            | "inetloc"
+            | "webloc"
+    )
+}
+
+/// Returns `true` when `path` has an extension on Homie's safe non-executable preview allowlist
+/// (documents, PDF, media, plain text, or archives). Scripts, executables, shortcuts, HTML/SVG,
+/// and macOS bundles return `false` so callers reveal them in the file manager instead of running
+/// OS `open`/`ShellExecute`.
+#[must_use]
+pub fn is_safe_native_open_extension(path: &Path) -> bool {
+    if is_macos_package_bundle(path) {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "m4a"
+            | "flac"
+            | "aac"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "avi"
+            | "pdf"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "log"
+            | "rtf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "epub"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+    )
+}
+
+const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.trim_end_matches(['.', ' ']).to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitizes an attachment filename into a safe single path component across macOS, Linux, and
-/// Windows, deriving a clean fallback name and extension from `mime` when absent.
+/// Windows, stripping `BiDi` overrides, escaping Windows reserved device names, clamping by UTF-8
+/// byte length (leaving headroom for atomic temp and dedup suffixes), and deriving a fallback
+/// name/extension from `mime` when absent.
 #[must_use]
 pub fn sanitize_download_filename(suggested: Option<&str>, mime: Option<&str>) -> String {
     let raw_leaf = suggested
@@ -918,6 +1098,7 @@ pub fn sanitize_download_filename(suggested: Option<&str>, mime: Option<&str>) -
 
     let mut cleaned: String = raw_leaf
         .chars()
+        .filter(|ch| !is_bidi_format_char(*ch))
         .map(|ch| {
             if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
@@ -948,7 +1129,15 @@ pub fn sanitize_download_filename(suggested: Option<&str>, mime: Option<&str>) -
         cleaned.push_str(ext);
     }
 
-    clamp_filename_chars(&cleaned, MAX_DOWNLOAD_FILENAME_CHARS)
+    let mut clamped = clamp_filename_bytes(&cleaned, MAX_DOWNLOAD_FILENAME_BYTES);
+    let (stem, ext) = split_filename_stem_ext(&clamped);
+    if is_windows_reserved_stem(stem) {
+        let prefixed = format!("_{clamped}");
+        clamped = clamp_filename_bytes(&prefixed, MAX_DOWNLOAD_FILENAME_BYTES);
+    } else if ext.is_none() && is_windows_reserved_stem(&clamped) {
+        clamped = format!("_{clamped}");
+    }
+    clamped
 }
 
 fn parse_blob_id(raw: &str) -> Result<BlobId> {
@@ -975,10 +1164,10 @@ pub fn prune_blob_cache_dir(cache_root: &Path, max_bytes: u64, max_buckets: usiz
     let mut total_bytes: u64 = 0;
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
+        let path = entry.path();
         let (size, modified) = measure_cache_bucket(&path);
         total_bytes = total_bytes.saturating_add(size);
         buckets.push((path, size, modified));
@@ -1008,8 +1197,11 @@ fn measure_cache_bucket(bucket: &Path) -> (u64, SystemTime) {
         .unwrap_or(SystemTime::UNIX_EPOCH);
     if let Ok(entries) = std::fs::read_dir(bucket) {
         for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                if meta.file_type().is_file() {
                     total = total.saturating_add(meta.len());
                 }
                 if let Ok(mtime) = meta.modified()
@@ -1124,18 +1316,40 @@ fn split_filename_stem_ext(filename: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn clamp_filename_chars(filename: &str, max_chars: usize) -> String {
-    if filename.chars().count() <= max_chars {
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn clamp_filename_bytes(filename: &str, max_bytes: usize) -> String {
+    if filename.len() <= max_bytes {
         return filename.to_owned();
     }
     let (stem, ext) = split_filename_stem_ext(filename);
     let ext_str = ext.unwrap_or("");
-    let ext_chars = ext_str.chars().count();
-    if ext_chars > 0 && ext_chars < max_chars {
-        let keep_stem: String = stem.chars().take(max_chars - ext_chars).collect();
-        format!("{keep_stem}{ext_str}")
+    if !ext_str.is_empty() && ext_str.len() < max_bytes {
+        let budget = max_bytes - ext_str.len();
+        let kept_stem = truncate_utf8_bytes(stem, budget)
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if kept_stem.is_empty() {
+            format!("attachment{ext_str}")
+        } else {
+            format!("{kept_stem}{ext_str}")
+        }
     } else {
-        filename.chars().take(max_chars).collect()
+        let kept = truncate_utf8_bytes(filename, max_bytes)
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if kept.is_empty() {
+            "attachment".to_owned()
+        } else {
+            kept.to_owned()
+        }
     }
 }
 

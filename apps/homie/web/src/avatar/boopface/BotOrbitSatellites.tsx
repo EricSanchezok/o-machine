@@ -282,10 +282,12 @@ export function BotOrbitSatellites({
     const incoming = bots.slice(0, MAX_ORBIT_TRACKS);
     const incomingMap = new Map(incoming.map((b) => [b.id, b]));
     const particles = particlesRef.current;
+    const reducedMotion = prefersReducedMotion();
 
     // Assign stable track & distinct jewel palette indices to newly added Bots.
     const usedTracks = new Set<number>();
     const usedColors = new Set<number>();
+    const removedInReducedMotion: string[] = [];
     for (const [id, p] of particles) {
       const fresh = incomingMap.get(id);
       if (fresh) {
@@ -294,9 +296,16 @@ export function BotOrbitSatellites({
         if (fresh.status !== 'failed') {
           usedColors.add(p.colorIndex);
         }
+      } else if (reducedMotion) {
+        removedInReducedMotion.push(id);
       } else {
         p.leaving = true;
       }
+    }
+    for (const id of removedInReducedMotion) {
+      particles.delete(id);
+      orbNodeRefs.current.delete(id);
+      wakeNodeRefs.current.delete(id);
     }
 
     for (const bot of incoming) {
@@ -324,7 +333,7 @@ export function BotOrbitSatellites({
           trackIndex,
           colorIndex,
           theta: preset.initialAngle + ((hashBotId(bot.id) % 100) / 100) * 0.8,
-          enterProgress: 0.02,
+          enterProgress: reducedMotion ? 1 : 0.02,
           leaving: false,
           hoverBoost: 0,
           lastX: 0,
@@ -335,6 +344,9 @@ export function BotOrbitSatellites({
     }
 
     setEntries((prev) => {
+      if (reducedMotion) {
+        return incoming.map((bot) => ({ bot, leaving: false }));
+      }
       const next: RenderEntry[] = [];
       const seen = new Set<string>();
       for (const item of prev) {
@@ -394,17 +406,45 @@ export function BotOrbitSatellites({
   }, []);
 
   // Measure pill immediately on hover change so its very first paint is clamped with 0px jump,
-  // and update static orb emphasis immediately when reduced-motion is enabled.
+  // and recompute static satellite positions immediately when reduced-motion is enabled (even when
+  // entries, status, or avatarSize change while the rAF loop is idle).
   useLayoutEffect(() => {
     if (prefersReducedMotion()) {
-      for (const [id, p] of particlesRef.current) {
-        const orbEl = orbNodeRefs.current.get(id);
-        if (!orbEl) continue;
-        const isHovered = !lifting && hoveredId === id;
-        const baseScale = 0.72 + 0.38 * ((p.lastZ + 1) * 0.5);
-        const finalScale = baseScale * (isHovered ? 1.28 : 1);
-        orbEl.style.transform = `translate3d(${p.lastX.toFixed(2)}px, ${p.lastY.toFixed(2)}px, 0) scale(${finalScale.toFixed(3)})`;
-        orbEl.style.zIndex = isHovered ? '28' : p.lastZ >= 0 ? '20' : '5';
+      const rx = Math.min(avatarSize * 0.54, stageWidth * 0.5 - 11);
+      const ry = avatarSize * 0.17;
+      const centerY = avatarSize * 0.08;
+      let failedIdx = 0;
+
+      for (const entry of entries) {
+        const p = particlesRef.current.get(entry.bot.id);
+        if (!p) continue;
+        p.enterProgress = 1;
+        const preset = resolveTrackPreset(p.trackIndex);
+        const pt =
+          entry.bot.status === 'failed'
+            ? projectFailedPoint(0, failedIdx++, rx, ry, centerY, 1)
+            : projectOrbitPoint(p.theta, rx, ry * preset.ryFactor, centerY, preset.tiltRad, 1);
+        p.lastX = pt.x;
+        p.lastY = pt.y;
+        p.lastZ = pt.z;
+
+        const orbEl = orbNodeRefs.current.get(p.id);
+        if (orbEl) {
+          const isHovered = !lifting && hoveredId === p.id;
+          const finalScale = pt.scale * (isHovered ? 1.28 : 1);
+          const finalOpacity = isHovered ? 1 : pt.opacity;
+          orbEl.style.transform = `translate3d(${pt.x.toFixed(2)}px, ${pt.y.toFixed(2)}px, 0) scale(${finalScale.toFixed(3)})`;
+          orbEl.style.opacity = finalOpacity.toFixed(3);
+          orbEl.style.zIndex = isHovered ? '28' : pt.z >= 0 ? '20' : '5';
+          const canHit = !lifting && (pt.z >= -0.22 || isHovered);
+          orbEl.style.pointerEvents = canHit ? 'auto' : 'none';
+        }
+        const wakeEls = wakeNodeRefs.current.get(p.id);
+        if (wakeEls) {
+          for (const wakeEl of wakeEls) {
+            if (wakeEl) wakeEl.style.opacity = '0';
+          }
+        }
       }
     }
     if (!hoveredId) return;
@@ -412,7 +452,7 @@ export function BotOrbitSatellites({
     if (p) {
       placePillClamped(p.lastX, p.lastY);
     }
-  }, [hoveredId, lifting, placePillClamped]);
+  }, [avatarSize, entries, hoveredId, lifting, placePillClamped, stageWidth]);
 
   // Imperative 60fps 3D orbital physics loop (stops completely when `entries.length === 0`).
   const activeEntryCount = entries.length;
@@ -602,9 +642,19 @@ export function BotOrbitSatellites({
                 key={`${bot.id}-w-${wakeIdx}`}
                 aria-hidden="true"
                 ref={(el) => {
-                  const arr = wakeNodeRefs.current.get(bot.id) ?? [null, null, null];
-                  arr[wakeIdx] = el;
-                  wakeNodeRefs.current.set(bot.id, arr);
+                  if (el) {
+                    const arr = wakeNodeRefs.current.get(bot.id) ?? [null, null, null];
+                    arr[wakeIdx] = el;
+                    wakeNodeRefs.current.set(bot.id, arr);
+                  } else {
+                    const arr = wakeNodeRefs.current.get(bot.id);
+                    if (arr) {
+                      arr[wakeIdx] = null;
+                      if (arr.every((node) => node === null)) {
+                        wakeNodeRefs.current.delete(bot.id);
+                      }
+                    }
+                  }
                 }}
                 style={{
                   width: orbDiameter,

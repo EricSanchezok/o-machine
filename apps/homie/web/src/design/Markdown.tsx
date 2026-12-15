@@ -97,6 +97,28 @@ function ExternalLink({ href, children }: { href?: string; children?: ReactNode 
   );
 }
 
+function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const safeHref = parseSafeExternalHref(src);
+  const trimmedAlt = alt?.trim();
+  const label = trimmedAlt && trimmedAlt.length > 0 ? trimmedAlt : '查看外部图片';
+
+  if (!safeHref) {
+    return (
+      <span className="inline-flex items-center rounded-sm bg-wash px-1.5 py-0.5 text-xs text-muted">
+        {trimmedAlt ? `[图片：${trimmedAlt}]` : '[图片已拦截]'}
+      </span>
+    );
+  }
+
+  return (
+    <ExternalLink href={safeHref}>
+      <span className="inline-flex items-center rounded-sm bg-wash px-1.5 py-0.5 text-xs">
+        [图片：{label}]
+      </span>
+    </ExternalLink>
+  );
+}
+
 const MARKDOWN_COMPONENTS: Components = {
   h1: ({ children }) => (
     <h1 className="mt-4 mb-2 text-md font-semibold text-primary first:mt-0">{children}</h1>
@@ -139,6 +161,9 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
   td: ({ children }) => <td className="px-3 py-2 align-top text-primary">{children}</td>,
   a: ({ href, children }) => <ExternalLink href={href}>{children}</ExternalLink>,
+  img: ({ src, alt }) => (
+    <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} />
+  ),
 };
 
 export interface MarkdownProps {

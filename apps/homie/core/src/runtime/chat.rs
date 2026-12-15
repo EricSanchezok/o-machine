@@ -637,7 +637,7 @@ impl ChatState {
         let now_ms = now_epoch_ms();
         self.presign_cache
             .get(blob_id)
-            .filter(|entry| entry.expires_at_ms - now_ms > PRESIGN_REFRESH_MARGIN_MS)
+            .filter(|entry| entry.expires_at_ms.saturating_sub(now_ms) > PRESIGN_REFRESH_MARGIN_MS)
             .map(|entry| (entry.url.clone(), entry.expires_at_ms))
     }
 
@@ -647,6 +647,16 @@ impl ChatState {
         let now_ms = now_epoch_ms();
         self.presign_cache
             .retain(|_, entry| entry.expires_at_ms > now_ms);
+        if self.presign_cache.len() >= MAX_TRACKED_STREAM_HISTORY
+            && !self.presign_cache.contains_key(blob_id)
+            && let Some(oldest_key) = self
+                .presign_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at_ms)
+                .map(|(key, _)| key.clone())
+        {
+            self.presign_cache.remove(&oldest_key);
+        }
         self.presign_cache.insert(
             blob_id.to_owned(),
             CachedPresign {
@@ -904,28 +914,54 @@ impl ChatState {
 
     fn trim_history_if_needed(&mut self) {
         if self.event_to_turn.len() > MAX_TRACKED_STREAM_HISTORY {
+            let keep_recent = MAX_TRACKED_STREAM_HISTORY / 2;
+            let mut sorted_ids: Vec<u64> = self.event_to_turn.keys().copied().collect();
+            sorted_ids.sort_unstable();
+            let cutoff_id = sorted_ids
+                .len()
+                .checked_sub(keep_recent)
+                .and_then(|idx| sorted_ids.get(idx).copied())
+                .unwrap_or(0);
             let active_turns = &self.active_turns;
             let live_delivery = &self.live_delivery;
             self.event_to_turn.retain(|ev_id, turn_id| {
-                live_delivery.contains_key(ev_id) || active_turns.contains_key(turn_id)
+                *ev_id >= cutoff_id
+                    || live_delivery.contains_key(ev_id)
+                    || active_turns.contains_key(turn_id)
             });
         }
+
+        let needs_turn_prune = self.coalesced_into.len() > MAX_TRACKED_STREAM_HISTORY
+            || self.ended_turns.len() > MAX_TRACKED_STREAM_HISTORY
+            || self.ended_turn_errors.len() > MAX_TRACKED_STREAM_HISTORY;
+        if !needs_turn_prune {
+            return;
+        }
+
+        // Compute the full transitive closure of turns reachable from retained `event_to_turn`
+        // mappings and `active_turns` through `coalesced_into` so multi-hop chains (`T1 -> T2 -> T3`)
+        // never lose intermediate hops or terminal `ended_turns`/`ended_turn_errors` outcomes.
+        let mut reachable: HashSet<u64> = self.event_to_turn.values().copied().collect();
+        reachable.extend(self.active_turns.keys().copied());
+        let mut frontier: Vec<u64> = reachable.iter().copied().collect();
+        while let Some(tid) = frontier.pop() {
+            if let Some(&next) = self.coalesced_into.get(&tid)
+                && reachable.insert(next)
+            {
+                frontier.push(next);
+            }
+        }
+
         if self.coalesced_into.len() > MAX_TRACKED_STREAM_HISTORY {
-            let active_turns = &self.active_turns;
-            let mut referenced_turns: HashSet<u64> = self.event_to_turn.values().copied().collect();
-            referenced_turns.extend(active_turns.keys().copied());
-            self.coalesced_into.retain(|from_id, to_id| {
-                referenced_turns.contains(from_id) || active_turns.contains_key(to_id)
-            });
+            self.coalesced_into
+                .retain(|from_id, to_id| reachable.contains(from_id) || reachable.contains(to_id));
         }
         if self.ended_turns.len() > MAX_TRACKED_STREAM_HISTORY {
-            let referenced: HashSet<u64> = self.event_to_turn.values().copied().collect();
-            self.ended_turns.retain(|tid| referenced.contains(tid));
+            self.ended_turns.retain(|tid| reachable.contains(tid));
         }
         if self.ended_turn_errors.len() > MAX_TRACKED_STREAM_HISTORY {
-            let referenced: HashSet<u64> = self.event_to_turn.values().copied().collect();
             self.ended_turn_errors
-                .retain(|tid, _| referenced.contains(tid));
+                .retain(|tid, _| reachable.contains(tid));
         }
     }
 }

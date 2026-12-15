@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -455,20 +455,30 @@ pub(crate) struct HomieAppState {
     pet_overlay: Arc<Mutex<PetOverlayController>>,
     geometry: Arc<Mutex<DesktopGeometryCache>>,
     client_errors: Arc<Mutex<ClientErrorRateLimiter>>,
-    tray_blur_suspended: Arc<AtomicBool>,
+    tray_blur_suspend_count: Arc<AtomicUsize>,
+    shutdown_flag: Arc<AtomicBool>,
     oauth_loopback: Arc<OAuthLoopbackRegistry>,
 }
 
+/// RAII guard keeping `pet-tray` auto-close on blur suspended while an OS modal dialog is open.
+pub(crate) struct TrayBlurSuspendGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for TrayBlurSuspendGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl HomieAppState {
-    /// Initializes a new [`HomieAppState`] with explicit environment-resolved paths injected by
-    /// the desktop binary entrypoint.
+    /// Initializes a new [`HomieAppState`] with a pre-built [`HomieLayout`] and optional sidecar
+    /// paths injected by the desktop binary entrypoint.
     pub(crate) fn new(
-        homie_dir: PathBuf,
-        download_dir: PathBuf,
+        layout: HomieLayout,
         workspace_bin_override: Option<PathBuf>,
         current_exe_dir: Option<PathBuf>,
     ) -> Self {
-        let layout = HomieLayout::with_default_downloads(homie_dir, download_dir);
         let runtime = HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir);
         Self {
             runtime,
@@ -477,7 +487,8 @@ impl HomieAppState {
             pet_overlay: Arc::new(Mutex::new(PetOverlayController::default())),
             geometry: Arc::new(Mutex::new(DesktopGeometryCache::default())),
             client_errors: Arc::new(Mutex::new(ClientErrorRateLimiter::default())),
-            tray_blur_suspended: Arc::new(AtomicBool::new(false)),
+            tray_blur_suspend_count: Arc::new(AtomicUsize::new(0)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             oauth_loopback: Arc::new(OAuthLoopbackRegistry::default()),
         }
     }
@@ -579,16 +590,24 @@ impl HomieAppState {
         }
     }
 
-    /// Suspends or resumes `pet-tray` auto-close on blur (e.g. while an OS file dialog is open).
-    #[inline]
-    pub(crate) fn set_tray_blur_suspended(&self, suspended: bool) {
-        self.tray_blur_suspended.store(suspended, Ordering::Release);
+    /// Suspends `pet-tray` auto-close on blur until the returned RAII guard is dropped.
+    pub(crate) fn suspend_tray_blur(&self) -> TrayBlurSuspendGuard {
+        self.tray_blur_suspend_count.fetch_add(1, Ordering::AcqRel);
+        TrayBlurSuspendGuard {
+            counter: Arc::clone(&self.tray_blur_suspend_count),
+        }
     }
 
     /// Returns `true` while `pet-tray` auto-close on blur is temporarily suspended.
     #[inline]
     pub(crate) fn is_tray_blur_suspended(&self) -> bool {
-        self.tray_blur_suspended.load(Ordering::Acquire)
+        self.tray_blur_suspend_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns `true` once desktop shutdown has begun so background samplers exit cleanly.
+    #[inline]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
     }
 
     /// Subscribes to [`HomieRuntime::subscribe`] and spawns the single event-bridge task that
@@ -629,6 +648,7 @@ impl HomieAppState {
     /// Synchronously cancels active OAuth loopback listeners and shuts down [`HomieRuntime`]
     /// during application exit so WebSocket sessions and any bundled sidecar terminate cleanly.
     pub(crate) fn shutdown_blocking(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         self.oauth_loopback.cancel_all();
         let runtime = self.runtime.clone();
         tauri::async_runtime::block_on(async move {

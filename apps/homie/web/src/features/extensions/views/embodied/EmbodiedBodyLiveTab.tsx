@@ -11,17 +11,28 @@ import {
   CaretDownIcon,
   CaretRightIcon,
   ExpandDetailIcon,
+  LockOpenIcon,
   WarningIcon,
 } from '@/design/icons';
-import { Badge, Button, EmptyState, SectionGroup, Skeleton, Switch } from '@/design/primitives';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  InlineConfirm,
+  SectionGroup,
+  Skeleton,
+  Switch,
+} from '@/design/primitives';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   type BodySenseRpcResponse,
   type BodySummary,
   type CerebellumSummary,
+  canUnlockBody,
   type EmbodiedSenseFrame,
   formatDurationMs,
+  resolveBodyDisplayName,
   resolveBodyVisualStatus,
   resolveCerebellumDisplayName,
 } from '@/features/extensions/views/embodied/types';
@@ -35,9 +46,11 @@ export interface EmbodiedBodyLiveTabProps {
   namespace: string;
   body: BodySummary;
   cerebellums: CerebellumSummary[];
-  autoSenseNonce: number;
+  autoSenseNonce: number | null;
+  onConsumeAutoSense: () => void;
   onZoomFrame: (frame: ZoomedSenseFrame) => void;
   onCloseSheet: () => void;
+  onMutated: () => void;
 }
 
 interface ResolvedFrame {
@@ -57,8 +70,10 @@ export function EmbodiedBodyLiveTab({
   body,
   cerebellums,
   autoSenseNonce,
+  onConsumeAutoSense,
   onZoomFrame,
   onCloseSheet,
+  onMutated,
 }: EmbodiedBodyLiveTabProps) {
   const bots = useHomieStore((s) => s.bots.bots);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
@@ -79,6 +94,7 @@ export function EmbodiedBodyLiveTab({
   const [presigning, setPresigning] = useState(false);
   const [paramsOpen, setParamsOpen] = useState(false);
   const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
 
   const senseReqRef = useRef(0);
   const lastAutoNonceRef = useRef(0);
@@ -141,11 +157,33 @@ export function EmbodiedBodyLiveTab({
   );
 
   useEffect(() => {
-    if (autoSenseNonce > 0 && autoSenseNonce !== lastAutoNonceRef.current && body.online) {
+    if (
+      autoSenseNonce !== null &&
+      autoSenseNonce > 0 &&
+      autoSenseNonce !== lastAutoNonceRef.current &&
+      body.online
+    ) {
       lastAutoNonceRef.current = autoSenseNonce;
+      onConsumeAutoSense();
       void runSense(hasMediaStreams);
     }
-  }, [autoSenseNonce, body.online, hasMediaStreams, runSense]);
+  }, [autoSenseNonce, body.online, hasMediaStreams, onConsumeAutoSense, runSense]);
+
+  async function handleUnlockBody() {
+    setUnlocking(true);
+    try {
+      await callExtensionJson(namespace, 'body.unlock', {
+        body_id: body.spec.id,
+        reason: 'Homie 操作员解锁',
+      });
+      toast.success(`已解锁 ${resolveBodyDisplayName(body)}`);
+      onMutated();
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    } finally {
+      setUnlocking(false);
+    }
+  }
 
   const visual = resolveBodyVisualStatus(body);
   const boundBotId = body.session.bound_bot_id ?? null;
@@ -171,24 +209,52 @@ export function EmbodiedBodyLiveTab({
     setActiveTab('bots');
   }
 
+  const unlockable = canUnlockBody(body);
+
   return (
     <div className="space-y-4">
-      {/* Hold / Emergency notice when present */}
-      {body.session.hold_reason &&
-      (body.session.state === 'emergency_hold' || body.session.state === 'paused_by_human') ? (
+      {/* Safety lock / Emergency hold / Human-pause recovery notice */}
+      {unlockable ? (
         <div
           className={cn(
-            'flex items-start gap-2 rounded-md px-3.5 py-2.5 text-xs',
+            'flex items-start justify-between gap-3 rounded-md px-3.5 py-2.5 text-xs',
             body.session.state === 'emergency_hold'
               ? 'bg-err-wash text-err'
               : 'bg-warn-wash text-warn',
           )}
         >
-          <WarningIcon className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="min-w-0">
-            <p className="font-medium">{visual.label}</p>
-            <p className="mt-0.5 opacity-90">{body.session.hold_reason}</p>
+          <div className="flex min-w-0 items-start gap-2">
+            <WarningIcon className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              <p className="font-medium">{visual.label}</p>
+              <p className="mt-0.5 opacity-90">
+                {body.session.hold_reason ||
+                  (body.session.state === 'emergency_hold'
+                    ? '当前处于急停保持状态，解锁后可恢复分身与小脑动作控制。'
+                    : body.session.state === 'paused_by_human'
+                      ? '当前处于人工接管暂停状态，解锁后可交还分身与小脑控制。'
+                      : '当前已启用安全锁，解锁后可允许分身与小脑控制此身体。')}
+              </p>
+            </div>
           </div>
+          <InlineConfirm
+            resetKey={`${body.spec.id}:${body.session.state}`}
+            confirmLabel="确认解锁"
+            busy={unlocking}
+            onConfirm={handleUnlockBody}
+            trigger={(arm) => (
+              <Button
+                size="sm"
+                variant="soft"
+                disabled={unlocking}
+                onClick={arm}
+                className="shrink-0"
+              >
+                <LockOpenIcon className="h-3.5 w-3.5" />
+                <span>安全解锁</span>
+              </Button>
+            )}
+          />
         </div>
       ) : null}
 

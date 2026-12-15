@@ -26,7 +26,7 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 82);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 83);
     assert_eq!(ALL_IPC_EVENTS.len(), 15);
 
     let mut cmd_names = BTreeSet::new();
@@ -123,6 +123,33 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
     let oauth_cb_dbg = format!("{oauth_cb:?}");
     assert!(!oauth_cb_dbg.contains("pkce_secret_code"));
     assert!(oauth_cb_dbg.contains("[REDACTED]"));
+
+    let blob_presign = BlobPresignOutput {
+        blob_id: "b_1".to_owned(),
+        presigned_url: "https://host/v1/blobs/b_1?ticket=secret_ticket_xyz".to_owned(),
+        expires_at_ms: 1_700_000_000_000,
+    };
+    let blob_presign_dbg = format!("{blob_presign:?}");
+    assert!(!blob_presign_dbg.contains("secret_ticket_xyz"));
+    assert!(blob_presign_dbg.contains("[REDACTED]"));
+
+    let blob_upload = BlobUploadItem {
+        upload_id: "u_1".to_owned(),
+        local_path: "/tmp/file.png".to_owned(),
+        name: "file.png".to_owned(),
+        mime: "image/png".to_owned(),
+        is_image: true,
+        original_bytes: 1024,
+        uploaded_bytes: Some(512),
+        stage: BlobUploadStage::Ready,
+        progress: 1.0,
+        blob_id: Some("b_1".to_owned()),
+        presigned_url: Some("https://host/v1/blobs/b_1?ticket=upload_ticket_secret".to_owned()),
+        error: None,
+    };
+    let blob_upload_dbg = format!("{blob_upload:?}");
+    assert!(!blob_upload_dbg.contains("upload_ticket_secret"));
+    assert!(blob_upload_dbg.contains("[REDACTED]"));
 }
 
 #[test]

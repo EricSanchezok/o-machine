@@ -6,7 +6,7 @@ import type { PetOverlayAlign, PetTrayMode, PetTrayPlacement } from '@/bridge/ge
 import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
-import { resolveStagedUploads } from '@/design/MessageAttachments';
+import { evaluateStagedAttachments, resolveStagedUploads } from '@/design/MessageAttachments';
 import { PetActionBar } from '@/surfaces/pet/PetActionBar';
 import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
 
@@ -167,6 +167,10 @@ export function PetTraySurface() {
   }
 
   async function handleComposerSubmit() {
+    const gate = evaluateStagedAttachments(stagedItems, petOverlay.stagedUploadIds.length);
+    if (!gate.allReady || stagedItems.length !== petOverlay.stagedUploadIds.length) {
+      return;
+    }
     if (dnd) {
       await patchSettings({ dnd: false });
     }
@@ -249,6 +253,7 @@ export function PetTraySurface() {
                   placement={placement}
                   draft={draft}
                   attachments={stagedItems}
+                  expectedAttachmentCount={petOverlay.stagedUploadIds.length}
                   className={itemSlotClass}
                   onDraftChange={setDraft}
                   onRemoveAttachment={(uploadId) => void clearPetAttachments(uploadId)}

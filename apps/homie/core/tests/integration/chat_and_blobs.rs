@@ -650,7 +650,41 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (dir, runtime, _rx) = rig.pair_fresh_homie("blob-dl-mac").await?;
 
-    let downloads_dir = dir.path().join("my-downloads");
+    // Unapproved path, filesystem root, and Homie's own data directory must all be rejected.
+    let external_dl_dir = tempfile::TempDir::new()?;
+    let downloads_dir = external_dl_dir.path().join("my-downloads");
+    let unapproved_err = runtime
+        .patch_settings(&SettingsPatchInput {
+            download_dir: Some(downloads_dir.display().to_string()),
+            ..SettingsPatchInput::default()
+        })
+        .err()
+        .ok_or("expected unapproved download_dir to fail")?;
+    assert!(matches!(unapproved_err, HomieError::InvalidArgument(_)));
+
+    runtime.approve_download_directory(std::path::Path::new("/"));
+    let root_err = runtime
+        .patch_settings(&SettingsPatchInput {
+            download_dir: Some("/".to_owned()),
+            ..SettingsPatchInput::default()
+        })
+        .err()
+        .ok_or("expected filesystem root download_dir to fail")?;
+    assert!(matches!(root_err, HomieError::InvalidArgument(_)));
+
+    let tokens_dir = dir.path().join("tokens");
+    runtime.approve_download_directory(&tokens_dir);
+    let inside_homie_err = runtime
+        .patch_settings(&SettingsPatchInput {
+            download_dir: Some(tokens_dir.display().to_string()),
+            ..SettingsPatchInput::default()
+        })
+        .err()
+        .ok_or("expected download_dir inside homie_dir to fail")?;
+    assert!(matches!(inside_homie_err, HomieError::InvalidArgument(_)));
+
+    // Approving a valid external user directory succeeds cleanly.
+    runtime.approve_download_directory(&downloads_dir);
     let _ = runtime.patch_settings(&SettingsPatchInput {
         download_dir: Some(downloads_dir.display().to_string()),
         ..SettingsPatchInput::default()
@@ -709,6 +743,23 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
 
     assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_dl.saved_path)));
     assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_open.opened_path)));
+    assert!(runtime.is_exact_allowed_reveal_root(&std::fs::canonicalize(&downloads_dir)?));
+    assert!(!runtime.is_exact_allowed_reveal_root(std::path::Path::new(&first_dl.saved_path)));
+
+    // Reconnecting must transition prior-session staged uploads to Failed (retryable) rather than
+    // leaving them stuck in Ready/Preparing for an obsolete session_gen.
+    let re_file = external_dl_dir.path().join("reconnect-note.txt");
+    fs::write(&re_file, b"hello reconnect")?;
+    runtime.approve_attachment_paths([re_file.clone()]);
+    let mut rx2 = runtime.subscribe();
+    let staged_ids =
+        stage_and_wait_ready(&runtime, &mut rx2, vec![re_file.display().to_string()]).await?;
+    assert_eq!(staged_ids.len(), 1);
+    let _ = runtime.reconnect_machine()?;
+    let after_reconnect = runtime.blob_upload_snapshot();
+    assert_eq!(after_reconnect.len(), 1);
+    assert_eq!(after_reconnect[0].stage, BlobUploadStage::Failed);
+    assert!(after_reconnect[0].error.is_some());
 
     runtime.shutdown().await;
     Ok(())

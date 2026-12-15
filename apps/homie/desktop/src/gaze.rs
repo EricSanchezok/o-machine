@@ -103,6 +103,9 @@ pub(crate) fn spawn_gaze_sampler(app: AppHandle) {
         let mut next_delay = GAZE_ACTIVE_INTERVAL;
         loop {
             tokio::time::sleep(next_delay).await;
+            if app.state::<HomieAppState>().is_shutting_down() {
+                break;
+            }
             next_delay = step_gaze_tick(&app, &mut loop_state).await;
         }
     });
@@ -220,6 +223,9 @@ fn reconcile_tick_geometry(
         Some((fresh.pet_rect, fresh.primary_scale, fresh.satellites))
     } else {
         let rect = cached_rect?;
+        app_state.with_geometry(|geo| {
+            geo.pet_visible = true;
+        });
         Some((rect, cached_scale.unwrap_or(1.0), sample.satellites))
     }
 }

@@ -70,6 +70,7 @@ export function EmbodiedTraceTab({
 
   const reqIdRef = useRef(0);
   const latestSeqRef = useRef(0);
+  const loadedBodyIdRef = useRef<string | null>(null);
 
   // Order active & online bodies first for quick selection
   const sortedBodies = useMemo(() => {
@@ -128,29 +129,43 @@ export function EmbodiedTraceTab({
     [namespace],
   );
 
-  // Initial & explicit-refresh load when target body changes
+  // Initial & explicit-refresh load when target body changes; preserve expanded row on same-body refreshTick
   useEffect(() => {
     if (!effectiveBodyId) {
       setEntries([]);
       setLoading(false);
       latestSeqRef.current = 0;
+      loadedBodyIdRef.current = null;
       return;
     }
-    setExpandedSeq(null);
+    const isSameBody = loadedBodyIdRef.current === effectiveBodyId;
+    loadedBodyIdRef.current = effectiveBodyId;
+    if (!isSameBody) {
+      setExpandedSeq(null);
+    }
     void refreshTick;
-    void loadFullTrace(effectiveBodyId, false);
+    void loadFullTrace(effectiveBodyId, isSameBody);
     return () => {
       reqIdRef.current += 1;
     };
   }, [effectiveBodyId, loadFullTrace, refreshTick]);
 
-  // Incremental cursor follow when enabled & body is online
+  // Incremental cursor follow via chained setTimeout (zero overlap, pauses when hidden)
   useEffect(() => {
     if (!following || !effectiveBodyId || !selectedBody?.online) return;
     let cancelled = false;
+    let timerId: number | null = null;
 
-    const timer = window.setInterval(async () => {
-      if (cancelled) return;
+    const scheduleNext = () => {
+      if (cancelled || document.hidden) return;
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void pollOnce();
+      }, FOLLOW_INTERVAL_MS);
+    };
+
+    const pollOnce = async () => {
+      if (cancelled || document.hidden) return;
       try {
         const afterSeq = latestSeqRef.current;
         const payload: Record<string, unknown> = {
@@ -164,24 +179,44 @@ export function EmbodiedTraceTab({
           'session.trace',
           payload,
         );
-        if (cancelled || res.entries.length === 0) return;
-
-        latestSeqRef.current = Math.max(latestSeqRef.current, res.latest_step_sequence);
-        const incomingNewestFirst = [...res.entries].reverse();
-        setEntries((prev) => {
-          const seen = new Set(prev.map((e) => e.step_sequence));
-          const fresh = incomingNewestFirst.filter((e) => !seen.has(e.step_sequence));
-          if (fresh.length === 0) return prev;
-          return [...fresh, ...prev].slice(0, MAX_TRACE_ENTRIES);
-        });
+        if (cancelled) return;
+        if (res.entries.length > 0) {
+          latestSeqRef.current = Math.max(latestSeqRef.current, res.latest_step_sequence);
+          const incomingNewestFirst = [...res.entries].reverse();
+          setEntries((prev) => {
+            const seen = new Set(prev.map((e) => e.step_sequence));
+            const fresh = incomingNewestFirst.filter((e) => !seen.has(e.step_sequence));
+            if (fresh.length === 0) return prev;
+            return [...fresh, ...prev].slice(0, MAX_TRACE_ENTRIES);
+          });
+        }
       } catch {
         // Silent during background follow ticks; user sees explicit errors on manual refresh
+      } finally {
+        scheduleNext();
       }
-    }, FOLLOW_INTERVAL_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+      } else if (timerId === null && !cancelled) {
+        scheduleNext();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    scheduleNext();
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
     };
   }, [effectiveBodyId, following, namespace, selectedBody?.online]);
 

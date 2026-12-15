@@ -375,7 +375,17 @@ export const homieBridge = {
           ...(input.petAlwaysOnTop !== null ? { petAlwaysOnTop: input.petAlwaysOnTop } : {}),
           ...(input.dnd !== null ? { dnd: input.dnd } : {}),
           ...(input.launchAtLogin !== null ? { launchAtLogin: input.launchAtLogin } : {}),
+          ...(input.downloadDir !== null
+            ? { downloadDir: input.downloadDir.trim() ? input.downloadDir.trim() : null }
+            : {}),
         },
+        ...(input.downloadDir !== null
+          ? {
+              resolvedDownloadDir: input.downloadDir.trim()
+                ? input.downloadDir.trim()
+                : DEFAULT_SETTINGS.resolvedDownloadDir,
+            }
+          : {}),
       };
       return browserSettings;
     }
@@ -653,15 +663,12 @@ export const homieBridge = {
 
   async pickDirectory(options?: { title?: string; defaultPath?: string }): Promise<string | null> {
     if (!isTauriRuntime()) return null;
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({
-      multiple: false,
-      directory: true,
-      title: options?.title,
-      defaultPath: options?.defaultPath,
+    return invoke<string | null>(HOMIE_COMMANDS.WINDOW_PICK_DIRECTORY, {
+      input: {
+        title: options?.title ?? null,
+        defaultPath: options?.defaultPath ?? null,
+      },
     });
-    if (!selected || Array.isArray(selected)) return null;
-    return selected;
   },
 
   async onFileDrop(

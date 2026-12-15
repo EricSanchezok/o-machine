@@ -6,6 +6,8 @@
 //! authenticated attachment text preview, Chrome-style direct download into the configured
 //! downloads directory, and cached native OS opening.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -29,7 +31,7 @@ pub enum BlobUploadStage {
 }
 
 /// Authoritative reactive state for one staged local attachment across Panel and Pet composers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobUploadItem {
     /// Stable monotonic client staging identifier (`upl_<seq>`).
@@ -58,6 +60,28 @@ pub struct BlobUploadItem {
     pub presigned_url: Option<String>,
     /// Concise user-facing failure reason when `stage == Failed`.
     pub error: Option<String>,
+}
+
+impl fmt::Debug for BlobUploadItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlobUploadItem")
+            .field("upload_id", &self.upload_id)
+            .field("local_path", &self.local_path)
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("is_image", &self.is_image)
+            .field("stage", &self.stage)
+            .field("progress", &self.progress)
+            .field("original_bytes", &self.original_bytes)
+            .field("uploaded_bytes", &self.uploaded_bytes)
+            .field("blob_id", &self.blob_id)
+            .field(
+                "presigned_url",
+                &self.presigned_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// Request payload for `homie_blob_stage_uploads`.
@@ -151,7 +175,7 @@ pub struct BlobPresignInput {
 }
 
 /// Short-lived inline presigned download URL returned by `homie_blob_presign`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobPresignOutput {
     /// Canonical `BlobId`.
@@ -161,4 +185,14 @@ pub struct BlobPresignOutput {
     /// Server-reported expiration timestamp (Unix ms).
     #[ts(type = "number")]
     pub expires_at_ms: i64,
+}
+
+impl fmt::Debug for BlobPresignOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlobPresignOutput")
+            .field("blob_id", &self.blob_id)
+            .field("presigned_url", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }

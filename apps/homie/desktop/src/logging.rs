@@ -27,15 +27,21 @@ pub const LOG_FILE_PREFIX: &str = "homie";
 pub const LOG_RETENTION_DAYS: usize = 7;
 
 const MAX_BUFFERED_PARTIAL_LINE_BYTES: usize = 64 * 1024;
+const PARTIAL_LINE_OVERLAP_BYTES: usize = 128;
 const REDACTED_MARKER: &str = "[REDACTED]";
-const SECRET_QUERY_KEYS: &[&str] = &[
-    "ticket=",
-    "access_token=",
-    "refresh_token=",
-    "token=",
-    "code=",
-    "state=",
+const SECRET_KV_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "x-api-key",
+    "x_api_key",
+    "password",
+    "api_key",
+    "ticket",
+    "secret",
+    "token",
 ];
+const SECRET_QUERY_ONLY_KEYS: &[&str] = &["code", "state"];
 const SECRET_TOKEN_PREFIXES: &[&str] = &["omt_", "omp_"];
 
 /// RAII flush guard keeping the background non-blocking log writer alive until process shutdown.
@@ -58,7 +64,7 @@ pub fn init_tracing(log_level: Option<&str>, logs_dir: &Path, no_color: bool) ->
     let ansi = io::stderr().is_terminal() && !no_color;
     let stderr_layer = fmt::layer()
         .compact()
-        .with_writer(io::stderr)
+        .with_writer(|| RedactingWriter::new(io::stderr()))
         .with_target(false)
         .with_ansi(ansi);
 
@@ -135,6 +141,18 @@ impl<W: Write> RedactingWriter<W> {
         let buf = std::mem::take(&mut self.pending);
         self.flush_line(&buf)
     }
+    fn flush_oversized_partial(&mut self) -> io::Result<()> {
+        if self.pending.len() <= PARTIAL_LINE_OVERLAP_BYTES {
+            return self.flush_pending();
+        }
+        let target_split = self.pending.len() - PARTIAL_LINE_OVERLAP_BYTES;
+        let split_at = self.pending[..target_split]
+            .iter()
+            .rposition(|&b| b.is_ascii_whitespace())
+            .map_or(target_split, |ws| ws + 1);
+        let chunk: Vec<u8> = self.pending.drain(..split_at).collect();
+        self.flush_line(&chunk)
+    }
 }
 
 impl<W: Write> Write for RedactingWriter<W> {
@@ -145,13 +163,14 @@ impl<W: Write> Write for RedactingWriter<W> {
             self.flush_line(&line)?;
         }
         if self.pending.len() >= MAX_BUFFERED_PARTIAL_LINE_BYTES {
-            self.flush_pending()?;
+            self.flush_oversized_partial()?;
         }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.flush_pending()?;
+        // Defer partial (non-newline-terminated) buffers until `\n` or `Drop` so secrets split
+        // across flush boundaries are never emitted unredacted.
         self.inner.flush()
     }
 }
@@ -177,14 +196,20 @@ pub fn redact_log_line(input: &str) -> Cow<'_, str> {
     let mut i = 0;
 
     while i < len {
-        if let Some((prefix_len, secret_end)) = match_bearer_secret(input, i) {
+        if let Some((prefix_len, secret_end)) = match_auth_scheme_secret(input, i) {
             out.push_str(&input[i..i + prefix_len]);
             out.push_str(REDACTED_MARKER);
             i = secret_end;
             continue;
         }
-        if let Some((key_len, secret_end)) = match_query_secret(input, i) {
-            out.push_str(&input[i..i + key_len]);
+        if let Some((prefix_len, secret_end)) = match_url_userinfo_secret(input, i) {
+            out.push_str(&input[i..i + prefix_len]);
+            out.push_str(REDACTED_MARKER);
+            i = secret_end;
+            continue;
+        }
+        if let Some((prefix_len, secret_end)) = match_kv_secret(input, i) {
+            out.push_str(&input[i..i + prefix_len]);
             out.push_str(REDACTED_MARKER);
             i = secret_end;
             continue;
@@ -208,54 +233,177 @@ pub fn redact_log_line(input: &str) -> Cow<'_, str> {
 fn might_contain_secret(input: &str) -> bool {
     let lower = input.to_ascii_lowercase();
     lower.contains("bearer ")
-        || SECRET_QUERY_KEYS.iter().any(|k| lower.contains(k))
+        || lower.contains("basic ")
+        || lower.contains("://")
+        || SECRET_KV_KEYS.iter().any(|k| lower.contains(k))
+        || SECRET_QUERY_ONLY_KEYS.iter().any(|k| lower.contains(k))
         || SECRET_TOKEN_PREFIXES.iter().any(|p| lower.contains(p))
 }
 
-fn match_bearer_secret(input: &str, start: usize) -> Option<(usize, usize)> {
-    const BEARER: &str = "bearer ";
-    let rest = input.get(start..)?;
-    if rest.len() <= BEARER.len() || !rest.is_char_boundary(BEARER.len()) {
-        return None;
-    }
-    if !rest[..BEARER.len()].eq_ignore_ascii_case(BEARER) {
-        return None;
-    }
+fn match_auth_scheme_secret(input: &str, start: usize) -> Option<(usize, usize)> {
+    const SCHEMES: &[&str] = &["bearer ", "basic "];
     if start > 0 && is_ident_byte(input.as_bytes()[start - 1]) {
         return None;
     }
-    let val_start = start + BEARER.len();
-    let val_end = scan_secret_value(input.as_bytes(), val_start, false);
-    if val_end == val_start {
-        return None;
-    }
-    Some((BEARER.len(), val_end))
-}
-
-fn match_query_secret(input: &str, start: usize) -> Option<(usize, usize)> {
-    if start > 0 {
-        let prev = input.as_bytes()[start - 1];
-        if !matches!(
-            prev,
-            b'?' | b'&' | b' ' | b'\t' | b'"' | b'\'' | b'(' | b'[' | b'{' | b','
-        ) {
-            return None;
-        }
-    }
     let rest = input.get(start..)?;
-    for key in SECRET_QUERY_KEYS {
-        if rest.len() > key.len()
-            && rest.is_char_boundary(key.len())
-            && rest[..key.len()].eq_ignore_ascii_case(key)
+    let bytes = input.as_bytes();
+    for scheme in SCHEMES {
+        if rest.len() > scheme.len()
+            && rest.is_char_boundary(scheme.len())
+            && rest[..scheme.len()].eq_ignore_ascii_case(scheme)
         {
-            let val_start = start + key.len();
-            let val_end = scan_secret_value(input.as_bytes(), val_start, true);
+            let mut prefix_len = scheme.len();
+            let mut quote: Option<u8> = None;
+            if let Some(&q @ (b'"' | b'\'')) = bytes.get(start + prefix_len) {
+                quote = Some(q);
+                prefix_len += 1;
+            }
+            let val_start = start + prefix_len;
+            let val_end = scan_secret_value(bytes, val_start, quote, false);
             if val_end > val_start {
-                return Some((key.len(), val_end));
+                return Some((prefix_len, val_end));
             }
         }
     }
     None
+}
+
+/// Scrubs credentials embedded in URL userinfo (`https://user:pass@host/path` -> `https://user:[REDACTED]@host/path`).
+fn match_url_userinfo_secret(input: &str, start: usize) -> Option<(usize, usize)> {
+    let rest = input.get(start..)?;
+    if !rest.starts_with("://") {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let authority_start = start + 3;
+    let mut cursor = authority_start;
+    let mut colon_pos: Option<usize> = None;
+    while cursor < bytes.len() {
+        let b = bytes[cursor];
+        if b == b'@' {
+            let colon = colon_pos?;
+            let val_start = colon + 1;
+            if cursor > val_start {
+                return Some((val_start - start, cursor));
+            }
+            return None;
+        }
+        if b == b':' && colon_pos.is_none() {
+            colon_pos = Some(cursor);
+        } else if b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'/' | b'?' | b'#' | b'"' | b'\'' | b'>' | b')' | b']' | b'}'
+            )
+        {
+            return None;
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn is_url_query_boundary(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let prev = bytes[start - 1];
+    if matches!(prev, b'?' | b'&') {
+        return true;
+    }
+    prev == b';' && start >= 5 && bytes[start - 5..start].eq_ignore_ascii_case(b"&amp;")
+}
+
+fn is_kv_key_boundary(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    if is_url_query_boundary(bytes, start) {
+        return true;
+    }
+    matches!(
+        bytes[start - 1],
+        b' ' | b'\t' | b'"' | b'\'' | b'(' | b'[' | b'{' | b',' | b';'
+    )
+}
+
+fn match_kv_secret(input: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    if !is_kv_key_boundary(bytes, start) {
+        return None;
+    }
+    let rest = input.get(start..)?;
+    let in_query = is_url_query_boundary(bytes, start);
+
+    // 1. Always-sensitive keys: support `key=val`, `key="val"`, `"key":"val"`, `key: val`.
+    for key in SECRET_KV_KEYS {
+        if rest.len() > key.len()
+            && rest.is_char_boundary(key.len())
+            && rest[..key.len()].eq_ignore_ascii_case(key)
+            && let Some(hit) = match_kv_value_after_key(bytes, start, key.len(), in_query)
+        {
+            return Some(hit);
+        }
+    }
+
+    // 2. Ambiguous OAuth query keys (`code=`, `state=`): redact strictly inside URL query strings
+    //    so benign structured log fields like `code=404` or `state="idle"` stay readable.
+    if in_query {
+        for key in SECRET_QUERY_ONLY_KEYS {
+            if rest.len() > key.len()
+                && rest.is_char_boundary(key.len())
+                && rest[..key.len()].eq_ignore_ascii_case(key)
+                && bytes.get(start + key.len()) == Some(&b'=')
+            {
+                let prefix_len = key.len() + 1;
+                let val_start = start + prefix_len;
+                let val_end = scan_secret_value(bytes, val_start, None, true);
+                if val_end > val_start {
+                    return Some((prefix_len, val_end));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_kv_value_after_key(
+    bytes: &[u8],
+    start: usize,
+    key_len: usize,
+    in_query: bool,
+) -> Option<(usize, usize)> {
+    let mut cursor = start + key_len;
+    // Allow closing quote of a JSON/Debug key (`"access_token": "..."` or `'token': '...'`).
+    if start > 0
+        && let q @ (b'"' | b'\'') = bytes[start - 1]
+        && bytes.get(cursor) == Some(&q)
+    {
+        cursor += 1;
+    }
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor += 1;
+    }
+    let delim = *bytes.get(cursor)?;
+    if !matches!(delim, b'=' | b':') {
+        return None;
+    }
+    cursor += 1;
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor += 1;
+    }
+    let mut quote: Option<u8> = None;
+    if let Some(&q @ (b'"' | b'\'')) = bytes.get(cursor) {
+        quote = Some(q);
+        cursor += 1;
+    }
+    let val_start = cursor;
+    let val_end = scan_secret_value(bytes, val_start, quote, in_query || delim == b'=');
+    if val_end > val_start {
+        Some((val_start - start, val_end))
+    } else {
+        None
+    }
 }
 
 fn match_prefixed_token(input: &str, start: usize) -> Option<usize> {
@@ -268,7 +416,7 @@ fn match_prefixed_token(input: &str, start: usize) -> Option<usize> {
             && rest.is_char_boundary(prefix.len())
             && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
         {
-            let val_end = scan_secret_value(input.as_bytes(), start + prefix.len(), true);
+            let val_end = scan_secret_value(input.as_bytes(), start + prefix.len(), None, true);
             if val_end > start + prefix.len() {
                 return Some(val_end);
             }
@@ -277,13 +425,29 @@ fn match_prefixed_token(input: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn scan_secret_value(bytes: &[u8], start: usize, stop_at_query_delims: bool) -> usize {
+fn scan_secret_value(
+    bytes: &[u8],
+    start: usize,
+    closing_quote: Option<u8>,
+    stop_at_query_delims: bool,
+) -> usize {
     let mut end = start;
     while end < bytes.len() {
         let b = bytes[end];
+        if let Some(q) = closing_quote {
+            if b == b'\\' && end + 1 < bytes.len() {
+                end += 2;
+                continue;
+            }
+            if b == q || b == b'\n' || b == b'\r' {
+                break;
+            }
+            end += 1;
+            continue;
+        }
         let stop = b.is_ascii_whitespace()
             || matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}' | b'>' | b';')
-            || (stop_at_query_delims && matches!(b, b'&' | b'#' | b'/'));
+            || (stop_at_query_delims && matches!(b, b'&' | b'#'));
         if stop {
             break;
         }

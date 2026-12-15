@@ -144,6 +144,9 @@ pub const CMD_WINDOW_OPEN_PET_COMPOSER: &str = "homie_window_open_pet_composer";
 /// Open a native OS file picker for Panel composers (`ChatView` / `BotsView`) and approve
 /// selected local paths in Rust so attachment uploads can never read arbitrary unpicked files.
 pub const CMD_WINDOW_PICK_FILES: &str = "homie_window_pick_files";
+/// Open a native OS directory picker and approve the selected folder in Rust so settings updates
+/// can never point `download_dir` at arbitrary unpicked or sensitive system paths.
+pub const CMD_WINDOW_PICK_DIRECTORY: &str = "homie_window_pick_directory";
 /// Open a native file picker for `PetMiniComposer` while suspending tray blur auto-close.
 pub const CMD_WINDOW_PICK_PET_FILES: &str = "homie_window_pick_pet_files";
 /// Remove one staged attachment path (`Some`) or clear all staged attachments (`None`).
@@ -160,7 +163,7 @@ pub const CMD_WINDOW_TRACK_DRAG: &str = "homie_window_track_drag";
 pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 /// Open a validated external `http://` or `https://` URL in the user's default OS browser.
 pub const CMD_WINDOW_OPEN_EXTERNAL_URL: &str = "homie_window_open_external_url";
-/// Reveal a sandbox-validated file or folder inside the downloads/cache directories in the OS file manager.
+/// Reveal a sandbox-validated file or folder inside the downloads, blob cache, or logs directories in the OS file manager.
 pub const CMD_WINDOW_REVEAL_PATH: &str = "homie_window_reveal_path";
 
 // ---------------------------------------------------------------------------
@@ -318,6 +321,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
     ("WINDOW_OPEN_PET_COMPOSER", CMD_WINDOW_OPEN_PET_COMPOSER),
     ("WINDOW_PICK_FILES", CMD_WINDOW_PICK_FILES),
+    ("WINDOW_PICK_DIRECTORY", CMD_WINDOW_PICK_DIRECTORY),
     ("WINDOW_PICK_PET_FILES", CMD_WINDOW_PICK_PET_FILES),
     (
         "WINDOW_CLEAR_PET_ATTACHMENTS",

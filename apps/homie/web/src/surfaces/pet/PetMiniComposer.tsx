@@ -22,6 +22,7 @@ export interface PetMiniComposerProps {
   placement?: PetTrayPlacement;
   draft: string;
   attachments: readonly BlobUploadItem[];
+  expectedAttachmentCount?: number;
   className?: string;
   onDraftChange: (value: string) => void;
   onRemoveAttachment: (uploadId: string) => void;
@@ -47,6 +48,7 @@ export function PetMiniComposer({
   placement = 'below',
   draft,
   attachments,
+  expectedAttachmentCount,
   className,
   onDraftChange,
   onRemoveAttachment,
@@ -65,7 +67,10 @@ export function PetMiniComposer({
 
   const [sending, setSending] = useState(false);
   const [errorNote, setErrorNote] = useState<string | null>(null);
-  const attachmentGate = useMemo(() => evaluateStagedAttachments(attachments), [attachments]);
+  const attachmentGate = useMemo(
+    () => evaluateStagedAttachments(attachments, expectedAttachmentCount),
+    [attachments, expectedAttachmentCount],
+  );
 
   useEffect(() => {
     const focusInput = () => {
@@ -90,7 +95,7 @@ export function PetMiniComposer({
 
   async function handleFormSubmit(ev: FormEvent) {
     ev.preventDefault();
-    const hasContent = draft.trim().length > 0 || attachments.length > 0;
+    const hasContent = draft.trim().length > 0 || attachmentGate.hasAttachments;
     if (streaming && !hasContent) {
       onCancelTurn();
       return;
@@ -162,7 +167,7 @@ export function PetMiniComposer({
     );
   }
 
-  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const hasContent = draft.trim().length > 0 || attachmentGate.hasAttachments;
   const showStop = streaming && !hasContent;
   const canSend = hasContent && attachmentGate.allReady && !sending;
   const submitLabel = showStop ? '停止' : (attachmentGate.blockingReason ?? '发送');

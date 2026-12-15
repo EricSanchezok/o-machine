@@ -757,6 +757,44 @@ pub(crate) async fn pick_panel_files(app: &AppHandle) -> Vec<String> {
         .collect()
 }
 
+/// Opens a native OS directory picker, registers the selected folder in `HomieRuntime`'s
+/// download-directory allowlist, and returns its display path.
+pub(crate) async fn pick_directory(
+    app: &AppHandle,
+    input: o_machine_homie_core::contract::WindowPickDirectoryInput,
+) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file();
+    if let Some(title) = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        builder = builder.set_title(title);
+    }
+    if let Some(default_path) = input
+        .default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let dir_path = std::path::Path::new(default_path);
+        if dir_path.is_dir() {
+            builder = builder.set_directory(dir_path);
+        }
+    }
+    builder.pick_folder(move |picked| {
+        let path = picked.and_then(|fp| fp.into_path().ok());
+        let _ = tx.send(path);
+    });
+    let picked = rx.await.ok().flatten()?;
+    app.state::<HomieAppState>()
+        .runtime()
+        .approve_download_directory(&picked);
+    Some(picked.display().to_string())
+}
+
 /// Validates and canonicalizes an external URL before handing it to the OS browser launcher.
 ///
 /// Only well-formed `http://` and `https://` URLs with a non-empty host and zero ASCII control
@@ -800,16 +838,17 @@ pub(crate) fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieE
         })
 }
 
-/// Reveals a downloaded file or opens the configured downloads directory in the native OS file
-/// manager, strictly confined to Homie's active download directory and managed blob cache.
+/// Reveals a downloaded/cached/log file or opens an exact top-level allowed folder (`download_dir`
+/// or `logs_dir`) in the native OS file manager, strictly confined to Homie's allowed directories
+/// and never launching macOS `.app`/`.workflow` package bundles.
 pub(crate) fn reveal_path(app: &AppHandle, raw_path: &str) -> Result<(), HomieErrorPayload> {
-    let canonical = app
-        .state::<HomieAppState>()
-        .runtime()
+    let state = app.state::<HomieAppState>();
+    let runtime = state.runtime();
+    let canonical = runtime
         .validate_reveal_path(std::path::Path::new(raw_path))
         .map_err(|err| HomieErrorPayload::from(&err))?;
 
-    if canonical.is_dir() {
+    if runtime.is_exact_allowed_reveal_root(&canonical) {
         app.opener()
             .open_path(canonical.display().to_string(), None::<&str>)
             .map_err(|err| HomieErrorPayload {

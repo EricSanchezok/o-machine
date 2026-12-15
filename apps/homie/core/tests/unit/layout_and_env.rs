@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use o_machine_homie_core::runtime::prune_blob_cache_dir;
+use o_machine_homie_core::runtime::{
+    is_macos_package_bundle, is_safe_native_open_extension, prune_blob_cache_dir,
+};
 use o_machine_homie_core::{
     ENV_SPECS, HomieLayout, OMACHINE_HOMIE_DIR, OMACHINE_HOMIE_LOG_LEVEL,
     OMACHINE_HOMIE_WORKSPACE_BIN, resolve_env_from, sanitize_download_filename,
@@ -184,5 +186,77 @@ fn sanitize_download_filename_strips_traversal_and_infers_mime_extensions() {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
     );
-    assert!(clamped.chars().count() <= 180);
+    assert!(clamped.len() <= 180);
+
+    // 100 CJK chars = 300 UTF-8 bytes; must clamp by UTF-8 bytes (<= 180) so APFS/ext4 atomic
+    // temp suffixes (+38 bytes) never hit ENAMETOOLONG.
+    let long_cjk = format!("{}.md", "测".repeat(100));
+    let clamped_cjk = sanitize_download_filename(Some(&long_cjk), Some("text/markdown"));
+    assert!(
+        clamped_cjk.len() <= 180,
+        "expected <= 180 UTF-8 bytes, got {} bytes",
+        clamped_cjk.len()
+    );
+    assert!(
+        std::path::Path::new(&clamped_cjk)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    );
+
+    // BiDi override spoofing (`\u{202e}`) is stripped and Windows reserved device names are escaped.
+    assert_eq!(
+        sanitize_download_filename(Some("report\u{202e}fdp.exe"), None),
+        "reportfdp.exe"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("CON.txt"), Some("text/plain")),
+        "_CON.txt"
+    );
+    assert_eq!(sanitize_download_filename(Some("nul"), None), "_nul");
+}
+
+#[test]
+fn native_open_extension_allowlist_and_macos_bundle_guards_block_executables() {
+    for safe in [
+        "brief.md",
+        "photo.PNG",
+        "report.pdf",
+        "archive.zip",
+        "clip.mp4",
+        "data.csv",
+    ] {
+        assert!(
+            is_safe_native_open_extension(std::path::Path::new(safe)),
+            "expected safe preview extension for {safe}"
+        );
+        assert!(!is_macos_package_bundle(std::path::Path::new(safe)));
+    }
+    for dangerous in [
+        "run.command",
+        "exploit.sh",
+        "payload.bat",
+        "tool.exe",
+        "script.ps1",
+        "macro.vbs",
+        "page.html",
+        "vector.svg",
+        "Evil.app",
+        "Auto.workflow",
+        "Install.pkg",
+        "noext",
+    ] {
+        assert!(
+            !is_safe_native_open_extension(std::path::Path::new(dangerous)),
+            "expected unsafe native-open extension to be blocked: {dangerous}"
+        );
+    }
+    assert!(is_macos_package_bundle(std::path::Path::new(
+        "/tmp/Evil.app"
+    )));
+    assert!(is_macos_package_bundle(std::path::Path::new(
+        "/tmp/Auto.workflow"
+    )));
+    assert!(is_macos_package_bundle(std::path::Path::new(
+        "/tmp/Install.pkg"
+    )));
 }

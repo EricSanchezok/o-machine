@@ -85,8 +85,9 @@ pub(crate) async fn homie_blob_download(
         .map_err(|err| map_err(&err))
 }
 
-/// Materializes a server blob in Homie's local content-addressed cache and opens it with the
-/// user's default native OS application.
+/// Materializes a server blob in Homie's local content-addressed cache and opens safe
+/// non-executable preview types with the default OS app (revealing scripts, executables,
+/// HTML/SVG, and package bundles in the file manager instead of executing them).
 #[tauri::command]
 pub(crate) async fn homie_blob_open_native(
     app: AppHandle,
@@ -98,12 +99,22 @@ pub(crate) async fn homie_blob_open_native(
         .prepare_native_blob_file(&input)
         .await
         .map_err(|err| map_err(&err))?;
-    app.opener()
-        .open_path(&out.opened_path, None::<&str>)
-        .map_err(|err| HomieErrorPayload {
-            code: "io".to_owned(),
-            message: format!("failed to open attachment in system app: {err}"),
-        })?;
+    let target_path = std::path::Path::new(&out.opened_path);
+    if o_machine_homie_core::runtime::is_safe_native_open_extension(target_path) {
+        app.opener()
+            .open_path(&out.opened_path, None::<&str>)
+            .map_err(|err| HomieErrorPayload {
+                code: "io".to_owned(),
+                message: format!("failed to open attachment in system app: {err}"),
+            })?;
+    } else {
+        app.opener()
+            .reveal_item_in_dir(target_path)
+            .map_err(|err| HomieErrorPayload {
+                code: "io".to_owned(),
+                message: format!("failed to reveal attachment in file manager: {err}"),
+            })?;
+    }
     Ok(out)
 }
 

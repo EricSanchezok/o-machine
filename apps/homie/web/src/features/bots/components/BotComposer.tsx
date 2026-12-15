@@ -100,7 +100,10 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     () => resolveStagedUploads(uploadIds, blobUploads),
     [uploadIds, blobUploads],
   );
-  const attachmentGate = useMemo(() => evaluateStagedAttachments(stagedItems), [stagedItems]);
+  const attachmentGate = useMemo(
+    () => evaluateStagedAttachments(stagedItems, uploadIds.length),
+    [stagedItems, uploadIds.length],
+  );
 
   const [urgent, setUrgent] = useState(false);
   const [dragHover, setDragHover] = useState(false);

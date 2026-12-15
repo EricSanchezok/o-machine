@@ -56,6 +56,7 @@ export const HOMIE_COMMANDS = {
   WINDOW_SET_PET_TRAY: 'homie_window_set_pet_tray',
   WINDOW_OPEN_PET_COMPOSER: 'homie_window_open_pet_composer',
   WINDOW_PICK_FILES: 'homie_window_pick_files',
+  WINDOW_PICK_DIRECTORY: 'homie_window_pick_directory',
   WINDOW_PICK_PET_FILES: 'homie_window_pick_pet_files',
   WINDOW_CLEAR_PET_ATTACHMENTS: 'homie_window_clear_pet_attachments',
   WINDOW_SET_PET_BUBBLE_FOLDED: 'homie_window_set_pet_bubble_folded',

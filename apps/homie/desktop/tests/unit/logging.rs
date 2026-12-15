@@ -104,3 +104,58 @@ fn rolling_file_writer_creates_secure_dir_and_writes_redacted_daily_log() -> Tes
     assert!(contents.contains("Bearer [REDACTED]"));
     Ok(())
 }
+
+#[test]
+fn redact_log_line_scrubs_quoted_json_userinfo_basic_and_preserves_benign_fields() {
+    let input = concat!(
+        r#"tracing token="quoted_secret_1" ticket='single_q_2' "#,
+        r#"json={"access_token":"at_json_3","refresh_token":"rt_json_4","api_key":"sk_json_5"} "#,
+        r#"auth=Authorization: Basic dXNlcjpwYXNz header=Authorization: Bearer "quoted_jwt_6" "#,
+        r#"html=https://oms.local/b?a=1&amp;ticket=html_tkt_7 "#,
+        r#"userinfo=https://alice:hunter2@oms.local/v1/blobs "#,
+        r#"slash_code=https://127.0.0.1/cb?code=abc/def&state=xyz/123 "#,
+        r#"benign code=404 state="idle" ok=true"#
+    );
+    let scrubbed = redact_log_line(input);
+
+    for secret in [
+        "quoted_secret_1",
+        "single_q_2",
+        "at_json_3",
+        "rt_json_4",
+        "sk_json_5",
+        "dXNlcjpwYXNz",
+        "quoted_jwt_6",
+        "html_tkt_7",
+        "hunter2",
+        "abc/def",
+        "xyz/123",
+    ] {
+        assert!(
+            !scrubbed.contains(secret),
+            "secret '{secret}' leaked into scrubbed log: {scrubbed}"
+        );
+    }
+
+    assert!(scrubbed.contains(r#"token="[REDACTED]""#));
+    assert!(scrubbed.contains("ticket='[REDACTED]'"));
+    assert!(scrubbed.contains(r#""access_token":"[REDACTED]""#));
+    assert!(scrubbed.contains("https://alice:[REDACTED]@oms.local/v1/blobs"));
+    assert!(scrubbed.contains(r#"benign code=404 state="idle" ok=true"#));
+}
+
+#[test]
+fn redacting_writer_does_not_leak_tokens_across_explicit_flush() -> TestResult {
+    let mut output = Vec::new();
+    {
+        let mut writer = RedactingWriter::new(&mut output);
+        writer.write_all(b"Authorization: Bear")?;
+        writer.flush()?;
+        writer.write_all(b"er split_across_flush_999\n")?;
+        writer.flush()?;
+    }
+    let text = String::from_utf8(output)?;
+    assert!(!text.contains("split_across_flush_999"));
+    assert_eq!(text, "Authorization: Bearer [REDACTED]\n");
+    Ok(())
+}

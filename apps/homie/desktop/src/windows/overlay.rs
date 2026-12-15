@@ -63,9 +63,12 @@ fn compute_satellite_placements(
     PetSatellitePlacement<PetBubblePlacement>,
 )> {
     let app_state = app.state::<HomieAppState>();
+    let now = std::time::Instant::now();
     let cached = allow_cached.then(|| {
         app_state.with_geometry(|geo| match (geo.pet_rect, geo.pet_work_area) {
-            (Some(rect), Some(area)) if geo.refreshed_at.is_some() => Some((rect, area)),
+            (Some(rect), Some(area)) if geo.is_fresh(now, Duration::from_secs(2)) => {
+                Some((rect, area))
+            }
             _ => None,
         })
     });
@@ -285,7 +288,7 @@ pub(crate) async fn open_pet_composer(
 /// compression/upload, and returns focus cleanly to `pet-tray`.
 pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
-    app_state.set_tray_blur_suspended(true);
+    let blur_guard = app_state.suspend_tray_blur();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_files(move |picked| {
         let paths: Vec<std::path::PathBuf> = picked
@@ -304,7 +307,7 @@ pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
         .map(|p| p.display().to_string())
         .collect();
     let state = open_pet_composer(app, display_paths).await;
-    app_state.set_tray_blur_suspended(false);
+    drop(blur_guard);
     focus_webview_window(app, WINDOW_PET_TRAY);
     state
 }
@@ -419,8 +422,12 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     let app_state = app.state::<HomieAppState>();
     let (dnd, top_bubble_id, has_bubbles, streaming) = app_state.runtime().bubble_sync_state();
     let panel_viewing_chat = is_panel_viewing_chat(app);
+    let now = std::time::Instant::now();
     let pet_visible = app_state
-        .with_geometry(|geo| geo.refreshed_at.map(|_| geo.pet_visible))
+        .with_geometry(|geo| {
+            geo.is_fresh(now, Duration::from_secs(2))
+                .then_some(geo.pet_visible)
+        })
         .unwrap_or_else(|| {
             app.get_webview_window(WINDOW_PET)
                 .is_some_and(|w| w.is_visible().unwrap_or(false))

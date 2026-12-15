@@ -34,20 +34,16 @@ use crate::env::{current_exe_dir, no_color_enabled, resolve_process_env};
 /// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 11-domain IPC commands.
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
-    let logs_dir = resolved_env
-        .homie_dir
-        .join(o_machine_homie_core::LOGS_DIR_NAME);
-    let _log_guard = logging::init_tracing(
-        resolved_env.log_level.as_deref(),
-        &logs_dir,
-        no_color_enabled(),
-    );
-    let state = HomieAppState::new(
+    let layout = o_machine_homie_core::HomieLayout::with_default_downloads(
         resolved_env.homie_dir,
         resolved_env.download_dir,
-        resolved_env.workspace_bin,
-        current_exe_dir(),
     );
+    let _log_guard = logging::init_tracing(
+        resolved_env.log_level.as_deref(),
+        layout.logs_dir(),
+        no_color_enabled(),
+    );
+    let state = HomieAppState::new(layout, resolved_env.workspace_bin, current_exe_dir());
 
     let builder = tauri::Builder::default()
         .manage(state)

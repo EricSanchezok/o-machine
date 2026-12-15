@@ -13,7 +13,7 @@ use crate::contract::{
     SettingsSnapshot,
 };
 use crate::error::{HomieError, Result};
-use crate::runtime::HomieRuntime;
+use crate::runtime::{HomieRuntime, is_macos_package_bundle};
 use crate::store::{PersistedSettings, SETTINGS_SCHEMA_VERSION};
 
 impl HomieRuntime {
@@ -45,6 +45,23 @@ impl HomieRuntime {
         allowed_roots.iter().any(|root| {
             std::fs::canonicalize(root)
                 .is_ok_and(|canonical_root| canonical_target.starts_with(&canonical_root))
+        })
+    }
+
+    /// Returns `true` when `canonical` equals one of Homie's exact top-level managed directory
+    /// roots (`resolved_download_dir` or `logs_dir`) and is not a macOS executable package bundle.
+    #[must_use]
+    pub fn is_exact_allowed_reveal_root(&self, canonical: &Path) -> bool {
+        if !canonical.is_dir() || is_macos_package_bundle(canonical) {
+            return false;
+        }
+        let layout = self.shared.store.layout();
+        let exact_roots = [
+            self.resolved_download_dir(),
+            layout.logs_dir().to_path_buf(),
+        ];
+        exact_roots.iter().any(|root| {
+            std::fs::canonicalize(root).is_ok_and(|canonical_root| canonical == canonical_root)
         })
     }
 
@@ -121,6 +138,27 @@ impl HomieRuntime {
             .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE)
     }
 
+    fn validate_download_dir_patch(&self, raw: &str, homie_root: &Path) -> Result<Option<String>> {
+        let parsed = validate_download_dir(raw, homie_root)?;
+        if let Some(ref next_dir) = parsed {
+            let current_dir = self
+                .shared
+                .read_state()
+                .preferences
+                .download_dir
+                .as_deref()
+                .map(|p| host::fs::normalize_lexical(Path::new(p)));
+            let next_path = Path::new(next_dir);
+            let unchanged = current_dir.as_deref() == Some(next_path);
+            if !unchanged && !self.shared.is_download_directory_approved(next_path) {
+                return Err(HomieError::InvalidArgument(
+                    "download_dir must be chosen via the native directory picker".to_owned(),
+                ));
+            }
+        }
+        Ok(parsed)
+    }
+
     /// Applies and atomically persists partial desktop preference updates into `settings.toml`.
     pub fn patch_settings(&self, patch: &SettingsPatchInput) -> Result<SettingsSnapshot> {
         let validated_panel_skin = match patch.panel_skin.as_deref() {
@@ -131,11 +169,11 @@ impl HomieRuntime {
             Some(raw) => Some(validate_avatar_skin_id(raw)?),
             None => None,
         };
+        let layout = self.shared.store.layout();
         let validated_download_dir = match patch.download_dir.as_deref() {
-            Some(raw) => Some(validate_download_dir(raw)?),
+            Some(raw) => Some(self.validate_download_dir_patch(raw, layout.root_dir())?),
             None => None,
         };
-        let layout = self.shared.store.layout();
         let data_dir = layout.root_dir().display().to_string();
         let logs_dir = layout.logs_dir().display().to_string();
         // Validate and persist to `settings.toml` BEFORE mutating in-memory state.
@@ -219,7 +257,7 @@ fn resolve_effective_download_dir(configured: Option<&str>, default_dir: &Path) 
     }
 }
 
-fn validate_download_dir(raw: &str) -> Result<Option<String>> {
+fn validate_download_dir(raw: &str, homie_root: &Path) -> Result<Option<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -236,10 +274,30 @@ fn validate_download_dir(raw: &str) -> Result<Option<String>> {
         )));
     }
     let normalized = host::fs::normalize_lexical(path);
-    if !normalized.is_absolute() {
+    if !normalized.is_absolute() || normalized.parent().is_none() {
         return Err(HomieError::InvalidArgument(format!(
-            "download_dir '{trimmed}' resolves outside an absolute path"
+            "download_dir '{trimmed}' cannot be a filesystem root"
         )));
+    }
+    if is_macos_package_bundle(&normalized) {
+        return Err(HomieError::InvalidArgument(format!(
+            "download_dir '{trimmed}' cannot be an application or package bundle"
+        )));
+    }
+    let norm_homie = host::fs::normalize_lexical(homie_root);
+    let canon_target = std::fs::canonicalize(&normalized).ok();
+    let canon_homie = std::fs::canonicalize(&norm_homie).ok();
+    let overlaps_homie = normalized.starts_with(&norm_homie)
+        || norm_homie.starts_with(&normalized)
+        || canon_target
+            .as_ref()
+            .zip(canon_homie.as_ref())
+            .is_some_and(|(t, h)| t.starts_with(h) || h.starts_with(t));
+    if overlaps_homie {
+        return Err(HomieError::InvalidArgument(
+            "download_dir cannot be inside or enclose Homie's application data directory"
+                .to_owned(),
+        ));
     }
     Ok(Some(normalized.display().to_string()))
 }

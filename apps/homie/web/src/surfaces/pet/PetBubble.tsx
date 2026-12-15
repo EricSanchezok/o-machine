@@ -247,12 +247,14 @@ export function PetBubble({
   // Unified 15-second SMS-style auto-fold into micro unread badge (pauses on hover, fan-out,
   // active composer, or live streaming; resets whenever a newer bubble arrives or re-opens).
   useEffect(() => {
-    if (!hasCards || !topCardId || hovered || fanned || composerOpen || streaming) return;
+    if (!hostVisible || !hasCards || !topCardId || hovered || fanned || composerOpen || streaming) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       onFoldRef.current();
     }, BUBBLE_FOLD_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [composerOpen, fanned, hasCards, hovered, streaming, topCardId]);
+  }, [composerOpen, fanned, hasCards, hostVisible, hovered, streaming, topCardId]);
 
   const isWing = placement === 'left' || placement === 'right';
   const alignClass =

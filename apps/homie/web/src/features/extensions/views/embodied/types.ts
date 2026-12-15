@@ -19,7 +19,7 @@ export type CerebellumProtocol =
 
 export type CerebellumProtocolCategory = 'decision' | 'generative' | 'action_chunk' | 'custom';
 
-export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
+export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high' | 'max';
 
 export type EscalationUrgency = 'normal' | 'high' | 'urgent';
 
@@ -411,7 +411,6 @@ export const TRANSPORT_LABELS: Record<BodyTransportSpec['kind'], string> = {
 
 export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {
   off: '关闭',
-  minimal: '极简',
   low: '低',
   medium: '中',
   high: '高',
@@ -455,12 +454,17 @@ export function isBodyActive(body: BodySummary): boolean {
   );
 }
 
-export function isBodyAttentionNeeded(body: BodySummary): boolean {
+export function canUnlockBody(body: BodySummary): boolean {
   return (
-    body.spec.enabled &&
     body.online &&
-    (body.session.state === 'emergency_hold' || body.session.state === 'safety_locked')
+    (body.session.safety_locked ||
+      body.session.state === 'emergency_hold' ||
+      body.session.state === 'paused_by_human')
   );
+}
+
+export function isBodyAttentionNeeded(body: BodySummary): boolean {
+  return body.spec.enabled && canUnlockBody(body);
 }
 
 export function resolveBodyDisplayName(body: BodySummary): string {

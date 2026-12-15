@@ -35,6 +35,16 @@ pub fn pet_tight_size_pt(avatar_size: u16) -> (u16, u16) {
     )
 }
 
+/// Request options for opening a native OS directory picker (`homie_window_pick_directory`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPickDirectoryInput {
+    /// Optional native dialog window title.
+    pub title: Option<String>,
+    /// Optional starting directory hint when the folder exists.
+    pub default_path: Option<String>,
+}
+
 /// Outcome returned when a native OS-cursor window drag/press interaction completes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

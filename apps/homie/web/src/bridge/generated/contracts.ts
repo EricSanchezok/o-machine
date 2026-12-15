@@ -1226,6 +1226,16 @@ launchAtLogin: boolean | null,
  */
 downloadDir: string | null, };
 
+export type WindowPickDirectoryInput = {
+/**
+ * Optional native dialog window title.
+ */
+title: string | null,
+/**
+ * Optional starting directory hint when the folder exists.
+ */
+defaultPath: string | null, };
+
 export type WindowDragOutcome = {
 /**
  * Whether the pointer moved past the drag threshold and repositioned the OS window.

@@ -88,6 +88,7 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         window::homie_window_set_pet_tray,
         window::homie_window_open_pet_composer,
         window::homie_window_pick_files,
+        window::homie_window_pick_directory,
         window::homie_window_pick_pet_files,
         window::homie_window_clear_pet_attachments,
         window::homie_window_set_pet_bubble_folded,

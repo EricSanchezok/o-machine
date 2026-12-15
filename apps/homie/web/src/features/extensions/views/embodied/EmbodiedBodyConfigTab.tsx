@@ -144,12 +144,14 @@ export function buildBodyPatchPayload(
     payload.transport = nextTransport;
   }
 
-  // Write-only stdio Vault secrets
-  if (Object.keys(draft.pendingSecrets).length > 0) {
-    payload.secret_env = draft.pendingSecrets;
-  }
-  if (draft.unsetSecrets.length > 0) {
-    payload.unset_secret_env = draft.unsetSecrets;
+  // Write-only stdio Vault secrets (strictly valid only when target transport is `stdio`)
+  if (draft.transportKind === 'stdio') {
+    if (Object.keys(draft.pendingSecrets).length > 0) {
+      payload.secret_env = draft.pendingSecrets;
+    }
+    if (draft.unsetSecrets.length > 0) {
+      payload.unset_secret_env = draft.unsetSecrets;
+    }
   }
 
   // Cerebellum binding
@@ -363,7 +365,17 @@ export function EmbodiedBodyConfigTab({
         <div className="space-y-3.5 p-4">
           <SegmentedTabs
             value={draft.transportKind}
-            onValueChange={(next) => onChangeDraft((prev) => ({ ...prev, transportKind: next }))}
+            onValueChange={(next) => {
+              if (next !== 'stdio') {
+                setNewSecretKey('');
+                setNewSecretVal('');
+              }
+              onChangeDraft((prev) => ({
+                ...prev,
+                transportKind: next,
+                ...(next !== 'stdio' ? { pendingSecrets: {}, unsetSecrets: [] } : {}),
+              }));
+            }}
             options={[
               { value: 'reverse_ws', label: '反向 WS' },
               { value: 'stdio', label: '本地子进程' },

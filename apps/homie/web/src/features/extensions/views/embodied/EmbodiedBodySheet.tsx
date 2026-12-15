@@ -30,7 +30,8 @@ export interface EmbodiedBodySheetProps {
   status: EmbodiedStatusReport | null;
   bodyId: string | null;
   initialTab: BodySheetTab;
-  autoSenseNonce: number;
+  autoSenseRequest: { bodyId: string; nonce: number } | null;
+  onConsumeAutoSense: () => void;
   cerebellums: CerebellumSummary[];
   refreshTick: number;
   onClose: () => void;
@@ -47,7 +48,8 @@ export function EmbodiedBodySheet({
   status,
   bodyId,
   initialTab,
-  autoSenseNonce,
+  autoSenseRequest,
+  onConsumeAutoSense,
   cerebellums,
   refreshTick,
   onClose,
@@ -255,9 +257,15 @@ export function EmbodiedBodySheet({
               namespace={namespace}
               body={body}
               cerebellums={cerebellums}
-              autoSenseNonce={autoSenseNonce}
+              autoSenseNonce={
+                autoSenseRequest && autoSenseRequest.bodyId === body.spec.id
+                  ? autoSenseRequest.nonce
+                  : null
+              }
+              onConsumeAutoSense={onConsumeAutoSense}
               onZoomFrame={setZoomedFrame}
               onCloseSheet={onClose}
+              onMutated={onMutated}
             />
           ) : draft ? (
             <EmbodiedBodyConfigTab

@@ -145,4 +145,41 @@ fn non_compressible_mimes_and_extension_sync_behave_deterministically() {
         sync_filename_extension("my.v2.shot.png", "image/jpeg"),
         "my.v2.shot.jpg"
     );
+
+    // Corrupted image bytes must fail soft and pass through untouched without panicking.
+    let corrupt = Bytes::from_static(b"\x89PNG\r\n\x1a\nnot-a-valid-png-body");
+    let corrupt_out =
+        optimize_image_for_upload(corrupt.clone(), "image/png", Some("broken.png".to_owned()));
+    assert!(!corrupt_out.compressed);
+    assert_eq!(corrupt_out.bytes, corrupt);
+
+    // Animated WebP (`VP8X` with animation flag 0x02) must pass through untouched.
+    let mut anim_webp = Vec::new();
+    anim_webp.extend_from_slice(b"RIFF");
+    anim_webp.extend_from_slice(&22u32.to_le_bytes());
+    anim_webp.extend_from_slice(b"WEBP");
+    anim_webp.extend_from_slice(b"VP8X");
+    anim_webp.extend_from_slice(&10u32.to_le_bytes());
+    anim_webp.push(0x02); // animation flag
+    anim_webp.extend_from_slice(&[0u8; 9]);
+    let anim_webp_bytes = Bytes::from(anim_webp);
+    let anim_out = optimize_image_for_upload(
+        anim_webp_bytes.clone(),
+        "image/webp",
+        Some("anim.webp".to_owned()),
+    );
+    assert!(!anim_out.compressed);
+    assert_eq!(anim_out.bytes, anim_webp_bytes);
+
+    // APNG (`acTL` chunk before `IDAT`) must pass through untouched.
+    let mut apng = Vec::new();
+    apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    apng.extend_from_slice(&0u32.to_be_bytes());
+    apng.extend_from_slice(b"acTL");
+    apng.extend_from_slice(&0u32.to_be_bytes());
+    let apng_bytes = Bytes::from(apng);
+    let apng_out =
+        optimize_image_for_upload(apng_bytes.clone(), "image/png", Some("anim.png".to_owned()));
+    assert!(!apng_out.compressed);
+    assert_eq!(apng_out.bytes, apng_bytes);
 }
