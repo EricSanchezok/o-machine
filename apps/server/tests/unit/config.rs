@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use o_machine_server::ServerError;
 use o_machine_server::assembly::run_preflight_with_env;
@@ -336,6 +336,7 @@ api_key = "${ANTHROPIC_API_KEY}"
             workspace_dir: Some(PathBuf::from("cli-workspace")),
             log_format: Some(LogFormat::Compact),
             log_file_enabled: None,
+            self_ops_enabled: None,
             external_extensions: Vec::new(),
         },
     )?;
@@ -788,5 +789,62 @@ validation_conflict_threshold = 0.08
         "[kernel.foreground_concurrency]\nvalidation_conflict_threshold = 0.0\n",
     )?;
     assert!(matches!(bad.validate(), Err(ServerError::Validation(_))));
+    Ok(())
+}
+
+#[test]
+fn self_ops_section_defaults_env_cli_validation_and_layout_isolation() -> TestResult {
+    let default_cfg = DaemonConfig::default();
+    assert!(default_cfg.self_ops.enabled);
+    assert!(default_cfg.self_ops.ops_bin.is_none());
+    assert!(default_cfg.self_ops.om_bin.is_none());
+    assert!(
+        !default_cfg.render_redacted_toml()?.contains("[self_ops]"),
+        "default [self_ops] must stay omitted from clean starter config"
+    );
+
+    let from_env = DaemonConfig::resolve_with_env(
+        DaemonConfig::default(),
+        |k| match k {
+            o_machine_server::env::OMACHINE_SELF_OPS => Some("false".to_owned()),
+            o_machine_server::env::OMACHINE_SELF_OPS_BIN => Some("/opt/bin/oms-ext-ops".to_owned()),
+            o_machine_server::env::OMACHINE_SELF_OPS_OM_BIN => Some("/opt/bin/om".to_owned()),
+            _ => None,
+        },
+        &CliConfigOverrides::default(),
+    )?;
+    assert!(!from_env.self_ops.enabled);
+    assert_eq!(
+        from_env.self_ops.ops_bin.as_deref(),
+        Some(Path::new("/opt/bin/oms-ext-ops"))
+    );
+    assert_eq!(
+        from_env.self_ops.om_bin.as_deref(),
+        Some(Path::new("/opt/bin/om"))
+    );
+
+    // CLI `--self-ops` overrides `OMACHINE_SELF_OPS=false`.
+    let cli_override = DaemonConfig::resolve_with_env(
+        DaemonConfig::default(),
+        |k| match k {
+            o_machine_server::env::OMACHINE_SELF_OPS => Some("false".to_owned()),
+            _ => None,
+        },
+        &CliConfigOverrides {
+            self_ops_enabled: Some(true),
+            ..CliConfigOverrides::default()
+        },
+    )?;
+    assert!(cli_override.self_ops.enabled);
+
+    // Empty explicit binary paths fail validation.
+    let bad = DaemonConfig::parse_toml("[self_ops]\nops_bin = \"\"\n")?;
+    assert!(matches!(bad.validate(), Err(ServerError::Validation(_))));
+
+    // Workspace directory cannot overlap the reserved `self-ops` host directory.
+    let tmp = tempfile::tempdir()?;
+    let mut overlap_cfg = DaemonConfig::default();
+    overlap_cfg.workspace.dir = PathBuf::from(o_machine_server::SELF_OPS_DIR_NAME);
+    assert!(o_machine_server::ServerLayout::from_config(tmp.path(), &overlap_cfg).is_err());
     Ok(())
 }

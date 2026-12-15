@@ -173,9 +173,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 1. Core server + CLI (`oms`, `om`)
+          # 1. Core server + CLI + host-managed self-ops daemon (`oms`, `om`, `oms-ext-ops`)
           cargo build --release --locked \
-            -p o-machine-server -p o-machine-cli --bins
+            -p o-machine-server -p o-machine-cli -p om-ext-ops --bins
 
           # 2. All 8 lean `host`-only extension daemons (`oms-ext-*`)
           cargo build --release --locked --no-default-features --features host \
@@ -200,14 +200,15 @@ jobs:
           set -euo pipefail
           mkdir -p dist/core dist/extensions
 
-          # 1. Core server + CLI bundle (`oms` + `om`)
+          # 1. Core server + CLI + host-managed self-ops bundle (`oms`, `om`, `oms-ext-ops`)
           CORE_STAGE="$(mktemp -d)"
           cp "target/release/oms${EXE_EXT}" "${CORE_STAGE}/"
           cp "target/release/om${EXE_EXT}" "${CORE_STAGE}/"
+          cp "target/release/oms-ext-ops${EXE_EXT}" "${CORE_STAGE}/"
           if [ "${ARCHIVE_EXT}" = "zip" ]; then
             (cd "${CORE_STAGE}" && 7z a -tzip "${GITHUB_WORKSPACE}/dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.zip" .)
           else
-            COPYFILE_DISABLE=1 tar -czf "dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.tar.gz" -C "${CORE_STAGE}" "oms${EXE_EXT}" "om${EXE_EXT}"
+            COPYFILE_DISABLE=1 tar -czf "dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.tar.gz" -C "${CORE_STAGE}" "oms${EXE_EXT}" "om${EXE_EXT}" "oms-ext-ops${EXE_EXT}"
           fi
           rm -rf "${CORE_STAGE}"
 
@@ -223,7 +224,7 @@ jobs:
           # 3. Stage Linux daemon binaries for zero-recompile container packaging
           if [[ "${PLATFORM}" == linux-* ]]; then
             mkdir -p linux-container-bins
-            cp target/release/oms target/release/oms-ext-workspace target/release/oms-ext-browser linux-container-bins/
+            cp target/release/oms target/release/om target/release/oms-ext-ops target/release/oms-ext-workspace target/release/oms-ext-browser linux-container-bins/
           fi
 
       - name: Upload platform release artifacts
@@ -319,9 +320,11 @@ jobs:
           tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
           OMS_VER="$("${SMOKE_DIR}/oms" --version)"
           OM_VER="$("${SMOKE_DIR}/om" --version)"
-          echo "Verified core binaries: ${OMS_VER} | ${OM_VER}"
+          OPS_VER="$("${SMOKE_DIR}/oms-ext-ops" --version)"
+          echo "Verified core binaries: ${OMS_VER} | ${OM_VER} | ${OPS_VER}"
           [[ "${OMS_VER}" == *"${VERSION}"* ]] || { echo "oms --version mismatch: ${OMS_VER}" >&2; exit 1; }
           [[ "${OM_VER}" == *"${VERSION}"* ]] || { echo "om --version mismatch: ${OM_VER}" >&2; exit 1; }
+          [[ "${OPS_VER}" == *"${VERSION}"* ]] || { echo "oms-ext-ops --version mismatch: ${OPS_VER}" >&2; exit 1; }
 
           for ext in mcp workspace memory browser scheduler todo realtime embodied; do
             EXT_DIR="${SMOKE_DIR}/ext-${ext}"
@@ -422,6 +425,7 @@ jobs:
           tar -xzf "release-files/o-machine-core-${RELEASE_TAG}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
           "${SMOKE_DIR}/oms" --version
           "${SMOKE_DIR}/om" --version
+          "${SMOKE_DIR}/oms-ext-ops" --version
           EXT_VER="$(node -e 'const fs=require("node:fs");const m=fs.readFileSync("Cargo.toml","utf8").match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);console.log(m[1]);')"
           for ext in mcp workspace memory browser scheduler todo realtime embodied; do
             EXT_DIR="${SMOKE_DIR}/ext-${ext}"
@@ -455,7 +459,7 @@ jobs:
             dockerfile: deploy/Dockerfile.oms
             target: runtime
             tag_suffix: ""
-            binary: oms
+            binaries: "oms om oms-ext-ops"
             arch: amd64
             artifact_platform: linux-x86_64
             platform: linux/amd64
@@ -464,7 +468,7 @@ jobs:
             dockerfile: deploy/Dockerfile.oms
             target: runtime
             tag_suffix: ""
-            binary: oms
+            binaries: "oms om oms-ext-ops"
             arch: arm64
             artifact_platform: linux-aarch64
             platform: linux/arm64
@@ -473,7 +477,7 @@ jobs:
             dockerfile: deploy/Dockerfile.workspace
             target: runtime
             tag_suffix: ""
-            binary: oms-ext-workspace
+            binaries: "oms-ext-workspace"
             arch: amd64
             artifact_platform: linux-x86_64
             platform: linux/amd64
@@ -482,7 +486,7 @@ jobs:
             dockerfile: deploy/Dockerfile.workspace
             target: runtime
             tag_suffix: ""
-            binary: oms-ext-workspace
+            binaries: "oms-ext-workspace"
             arch: arm64
             artifact_platform: linux-aarch64
             platform: linux/arm64
@@ -491,7 +495,7 @@ jobs:
             dockerfile: deploy/Dockerfile.workspace
             target: slim
             tag_suffix: "-slim"
-            binary: oms-ext-workspace
+            binaries: "oms-ext-workspace"
             arch: amd64
             artifact_platform: linux-x86_64
             platform: linux/amd64
@@ -500,7 +504,7 @@ jobs:
             dockerfile: deploy/Dockerfile.workspace
             target: slim
             tag_suffix: "-slim"
-            binary: oms-ext-workspace
+            binaries: "oms-ext-workspace"
             arch: arm64
             artifact_platform: linux-aarch64
             platform: linux/arm64
@@ -509,7 +513,7 @@ jobs:
             dockerfile: deploy/Dockerfile.browser
             target: runtime
             tag_suffix: ""
-            binary: oms-ext-browser
+            binaries: "oms-ext-browser"
             arch: amd64
             artifact_platform: linux-x86_64
             platform: linux/amd64
@@ -518,7 +522,7 @@ jobs:
             dockerfile: deploy/Dockerfile.browser
             target: runtime
             tag_suffix: ""
-            binary: oms-ext-browser
+            binaries: "oms-ext-browser"
             arch: arm64
             artifact_platform: linux-aarch64
             platform: linux/arm64
@@ -527,20 +531,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download prebuilt Linux binary (zero Rust recompile)
+      - name: Download prebuilt Linux binaries (zero Rust recompile)
         uses: actions/download-artifact@v4
         with:
           name: linux-bins-${{ matrix.artifact_platform }}
           path: prebuilt/usr/local/bin
 
-      - name: Mark prebuilt binary executable
+      - name: Mark prebuilt binaries executable
         shell: bash
         env:
-          BINARY: ${{ matrix.binary }}
+          BINARIES: ${{ matrix.binaries }}
         run: |
           set -euo pipefail
-          chmod 0755 "prebuilt/usr/local/bin/${BINARY}"
-          ls -lh "prebuilt/usr/local/bin/${BINARY}"
+          for bin in ${BINARIES}; do
+            chmod 0755 "prebuilt/usr/local/bin/${bin}"
+            ls -lh "prebuilt/usr/local/bin/${bin}"
+          done
 
       - name: Compute lowercase GHCR repository
         id: meta

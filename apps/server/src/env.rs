@@ -99,6 +99,12 @@ pub const OMACHINE_EXT_ALLOWED_INSTALL_HOSTS: &str = "OMACHINE_EXT_ALLOWED_INSTA
 pub const OMACHINE_EXT_TRUST_POLICY: &str = "OMACHINE_EXT_TRUST_POLICY";
 /// Overrides `[extensions].max_snapshot_mb` (`1024` default; non-CoW `data/` snapshot ceiling in MiB).
 pub const OMACHINE_EXT_MAX_SNAPSHOT_MB: &str = "OMACHINE_EXT_MAX_SNAPSHOT_MB";
+/// Overrides `[self_ops].enabled` (`true` default; `false` disables host-supervised `oms-ext-ops`).
+pub const OMACHINE_SELF_OPS: &str = "OMACHINE_SELF_OPS";
+/// Overrides `[self_ops].ops_bin` (explicit path to `oms-ext-ops` executable; empty clears).
+pub const OMACHINE_SELF_OPS_BIN: &str = "OMACHINE_SELF_OPS_BIN";
+/// Overrides `[self_ops].om_bin` (explicit path to `om` executable; empty clears).
+pub const OMACHINE_SELF_OPS_OM_BIN: &str = "OMACHINE_SELF_OPS_OM_BIN";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
 pub const OMACHINE_RECOVERY_KEY: &str = "OMACHINE_RECOVERY_KEY";
 /// Optional `0600` file path where first-boot `oms init` / `oms serve` writes the one-time
@@ -314,6 +320,27 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         description: "Maximum non-CoW extension data/ snapshot size in MiB before upgrade",
     },
     EnvVarSpec {
+        name: OMACHINE_SELF_OPS,
+        scope: "[self_ops]",
+        default_hint: "true",
+        sensitive: false,
+        description: "Host-supervise sibling oms-ext-ops with ephemeral Control-Plane-only token (true | false)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_SELF_OPS_BIN,
+        scope: "[self_ops]",
+        default_hint: "<sibling oms-ext-ops>",
+        sensitive: false,
+        description: "Explicit path to oms-ext-ops executable for host self-ops supervision",
+    },
+    EnvVarSpec {
+        name: OMACHINE_SELF_OPS_OM_BIN,
+        scope: "[self_ops]",
+        default_hint: "<sibling om>",
+        sensitive: false,
+        description: "Explicit path to om CLI executable used by host self-ops supervision",
+    },
+    EnvVarSpec {
         name: OMACHINE_RECOVERY_KEY,
         scope: "identity",
         default_hint: "<unset>",
@@ -496,6 +523,25 @@ pub fn apply_env_overrides_from(
         cfg.oracle.discover_from_env = parse_env_bool(OMACHINE_DISCOVER_FROM_ENV, &raw_bool)?;
     }
     apply_extension_env_overrides(&mut cfg.extensions, &lookup)?;
+    apply_self_ops_env_overrides(&mut cfg.self_ops, &lookup)?;
+    Ok(())
+}
+
+fn apply_self_ops_env_overrides(
+    self_ops: &mut crate::config::SelfOpsSection,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if let Some(raw_bool) = lookup(OMACHINE_SELF_OPS) {
+        self_ops.enabled = parse_env_bool(OMACHINE_SELF_OPS, &raw_bool)?;
+    }
+    if let Some(raw_path) = lookup(OMACHINE_SELF_OPS_BIN) {
+        let trimmed = raw_path.trim();
+        self_ops.ops_bin = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    }
+    if let Some(raw_path) = lookup(OMACHINE_SELF_OPS_OM_BIN) {
+        let trimmed = raw_path.trim();
+        self_ops.om_bin = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    }
     Ok(())
 }
 
@@ -806,6 +852,14 @@ impl fmt::Debug for ExtensionHostEnv {
 #[must_use]
 pub fn build_extension_host_env() -> ExtensionHostEnv {
     build_extension_host_env_from(std::env::vars())
+}
+
+/// Returns the parent directory of the running `oms` executable when resolvable.
+#[must_use]
+pub fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
 }
 
 /// Pure testable builder for [`ExtensionHostEnv`] from an explicit `(key, value)` iterator.

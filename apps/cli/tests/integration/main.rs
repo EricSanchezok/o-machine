@@ -5,5 +5,6 @@
 mod cli_end_to_end;
 mod ecosystem_cli;
 mod ext_cli;
+mod self_ops_cli;
 
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;

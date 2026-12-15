@@ -1,0 +1,59 @@
+[package]
+name = "om-ext-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "First-party host-managed self-configuration extension exposing the om CLI and bundled operational skills to authorized Bots (oms-ext-ops)"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-ops"
+path = "src/bin/oms_ext_ops.rs"
+test = false
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+proto.workspace = true
+host = { workspace = true, features = ["process"] }
+sdk = { workspace = true, default-features = false, features = ["client", "ext", "ext-daemon"] }
+
+async-trait.workspace = true
+bytes.workspace = true
+clap.workspace = true
+process-wrap = { workspace = true, features = ["tokio1", "kill-on-drop"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+process-wrap = { workspace = true, features = ["tokio1", "process-group", "kill-on-drop"] }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-drop"] }
+
+[dev-dependencies]
+gateway = { workspace = true, default-features = false, features = ["client"] }
+kernel.workspace = true
+o-machine-server = { path = "../../apps/server" }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -3273,6 +3273,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-ext-ops"
+version = "0.1.0-alpha.7"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "clap",
+ "gateway",
+ "host",
+ "kernel",
+ "o-machine-server",
+ "process-wrap",
+ "proto",
+ "reqwest 0.13.5",
+ "sdk",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "om-ext-realtime"
 version = "0.1.0-alpha.7"
 dependencies = [

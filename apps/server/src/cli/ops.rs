@@ -438,6 +438,8 @@ pub(crate) struct LiveDoctorContext {
     pub(crate) router: Option<Arc<OracleRouter>>,
     /// Effective external sidecar entries from the running daemon (`config.toml` + CLI flags).
     pub(crate) external_extensions: Vec<ExternalExtensionEntry>,
+    /// Live host-managed `self-ops` supervision status.
+    pub(crate) self_ops_state: Option<crate::self_ops::SelfOpsDoctorState>,
 }
 
 /// Runs strictly read-only host diagnostics against `<data-dir>` without mutating or creating files.
@@ -473,6 +475,7 @@ pub(crate) fn execute_doctor_with_live(
     checks.push(check_sqlite_database(&layout, loaded_cfg.as_ref()));
     checks.push(check_extensions(&layout));
     checks.push(check_external_extensions(&layout, loaded_cfg.as_ref()));
+    checks.push(check_self_ops(loaded_cfg.as_ref(), live));
     checks.push(check_disk_usage(&layout));
 
     let passed = checks
@@ -1472,6 +1475,103 @@ fn check_external_extensions(layout: &ServerLayout, cfg: Option<&DaemonConfig>) 
             status: DoctorStatus::Fail,
             summary: format!("{} invalid external extension binding(s)", bad.len()),
             details: Some(bad.join("; ")),
+        }
+    }
+}
+
+fn check_self_ops(cfg: Option<&DaemonConfig>, live: Option<&LiveDoctorContext>) -> DoctorCheck {
+    use crate::self_ops::SelfOpsDoctorState;
+
+    if let Some(state) = live.and_then(|l| l.self_ops_state.as_ref()) {
+        return match state {
+            SelfOpsDoctorState::Disabled => DoctorCheck {
+                name: "self_ops".to_owned(),
+                status: DoctorStatus::Pass,
+                summary: "disabled by configuration".to_owned(),
+                details: None,
+            },
+            SelfOpsDoctorState::Active { ops_bin, om_bin } => DoctorCheck {
+                name: "self_ops".to_owned(),
+                status: DoctorStatus::Pass,
+                summary: format!(
+                    "active (ext:ops supervised via '{}' + '{}')",
+                    ops_bin.display(),
+                    om_bin.display()
+                ),
+                details: None,
+            },
+            SelfOpsDoctorState::Unavailable { reason } => DoctorCheck {
+                name: "self_ops".to_owned(),
+                status: DoctorStatus::Warn,
+                summary: reason.clone(),
+                details: None,
+            },
+        };
+    }
+
+    let Some(self_ops) = cfg.map(|c| &c.self_ops) else {
+        return DoctorCheck {
+            name: "self_ops".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "skipped (config not loaded)".to_owned(),
+            details: None,
+        };
+    };
+    if !self_ops.enabled {
+        return DoctorCheck {
+            name: "self_ops".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "disabled by configuration".to_owned(),
+            details: None,
+        };
+    }
+
+    for (label, explicit) in [
+        ("self_ops.ops_bin", self_ops.ops_bin.as_ref()),
+        ("self_ops.om_bin", self_ops.om_bin.as_ref()),
+    ] {
+        if let Some(path) = explicit
+            && !path.is_file()
+        {
+            return DoctorCheck {
+                name: "self_ops".to_owned(),
+                status: DoctorStatus::Fail,
+                summary: format!("configured {label} '{}' not found", path.display()),
+                details: None,
+            };
+        }
+    }
+
+    let ops_name = if cfg!(windows) {
+        "oms-ext-ops.exe"
+    } else {
+        "oms-ext-ops"
+    };
+    let om_name = if cfg!(windows) { "om.exe" } else { "om" };
+    let sibling_dir = crate::env::current_exe_dir();
+    let ops_ok = self_ops.ops_bin.is_some()
+        || sibling_dir
+            .as_deref()
+            .is_some_and(|d| d.join(ops_name).is_file());
+    let om_ok = self_ops.om_bin.is_some()
+        || sibling_dir
+            .as_deref()
+            .is_some_and(|d| d.join(om_name).is_file());
+
+    if ops_ok && om_ok {
+        DoctorCheck {
+            name: "self_ops".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "enabled (co-located oms-ext-ops and om binaries present)".to_owned(),
+            details: None,
+        }
+    } else {
+        DoctorCheck {
+            name: "self_ops".to_owned(),
+            status: DoctorStatus::Warn,
+            summary: "enabled, but co-located oms-ext-ops / om binaries were not found next to oms"
+                .to_owned(),
+            details: None,
         }
     }
 }

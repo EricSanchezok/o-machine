@@ -16,6 +16,7 @@ members = [
     "extensions/browser",
     "extensions/realtime",
     "extensions/embodied",
+    "extensions/ops",
     "apps/server",
     "apps/cli",
 ]

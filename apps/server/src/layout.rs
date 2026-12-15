@@ -37,6 +37,8 @@ pub const WORKSPACE_DIR_NAME: &str = "workspace";
 pub const SECRETS_DIR_NAME: &str = "secrets";
 /// Default subdirectory holding installed out-of-process extensions (`<id>/extension.toml`, `bundle/`, `data/`).
 pub const EXTENSIONS_DIR_NAME: &str = "extensions";
+/// Default subdirectory holding host-managed `self-ops` isolated CLI state (`<root_dir>/self-ops/cli`).
+pub const SELF_OPS_DIR_NAME: &str = "self-ops";
 /// Canonical extension trust ring & registry watermark file inside `<root_dir>/extensions/`.
 pub const EXTENSION_TRUST_FILE_NAME: &str = "trust.json";
 /// Optional `0600` dotenv file holding operator/wizard-persisted static provider API keys.
@@ -63,6 +65,7 @@ pub struct ServerLayout {
     storage: PathBuf,
     secrets: PathBuf,
     extensions: PathBuf,
+    self_ops: PathBuf,
     backups: PathBuf,
     logs: PathBuf,
     workspace: PathBuf,
@@ -77,6 +80,7 @@ impl ServerLayout {
         let storage = root.join(STORAGE_DIR_NAME);
         let secrets = root.join(SECRETS_DIR_NAME);
         let extensions = root.join(EXTENSIONS_DIR_NAME);
+        let self_ops = root.join(SELF_OPS_DIR_NAME);
         let backups = root.join(BACKUPS_DIR_NAME);
         let logs = root.join(LOGS_DIR_NAME);
         let workspace = root.join(WORKSPACE_DIR_NAME);
@@ -86,6 +90,7 @@ impl ServerLayout {
             storage,
             secrets,
             extensions,
+            self_ops,
             backups,
             logs,
             workspace,
@@ -100,6 +105,7 @@ impl ServerLayout {
         let storage = root.join(STORAGE_DIR_NAME);
         let secrets = root.join(SECRETS_DIR_NAME);
         let extensions = root.join(EXTENSIONS_DIR_NAME);
+        let self_ops = root.join(SELF_OPS_DIR_NAME);
         let backups = root.join(BACKUPS_DIR_NAME);
         let logs = match &config.logging.file.dir {
             Some(custom) => resolve_under_root(&root, custom),
@@ -114,6 +120,7 @@ impl ServerLayout {
                 ("storage data", &storage),
                 ("secrets vault", &secrets),
                 ("extensions", &extensions),
+                ("self-ops", &self_ops),
                 ("backups", &backups),
                 ("logs", &logs),
             ],
@@ -126,6 +133,7 @@ impl ServerLayout {
             storage,
             secrets,
             extensions,
+            self_ops,
             backups,
             logs,
             workspace,
@@ -201,6 +209,12 @@ impl ServerLayout {
     #[must_use]
     pub fn extensions_dir(&self) -> &Path {
         &self.extensions
+    }
+
+    /// Private isolated `OMACHINE_CLI_DIR` root for host-managed `self-ops` (`<root_dir>/self-ops/cli`).
+    #[must_use]
+    pub fn self_ops_cli_dir(&self) -> PathBuf {
+        self.self_ops.join("cli")
     }
 
     /// Host extension Ed25519 trust ring and registry sequence watermark file

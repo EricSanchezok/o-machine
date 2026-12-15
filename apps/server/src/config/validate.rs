@@ -43,6 +43,25 @@ impl DaemonConfig {
         self.validate_kernel()?;
         self.validate_oracle()?;
         self.validate_extensions()?;
+        self.validate_self_ops()?;
+        Ok(())
+    }
+
+    fn validate_self_ops(&self) -> Result<()> {
+        if let Some(path) = &self.self_ops.ops_bin
+            && path.as_os_str().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "self_ops.ops_bin must not be empty when set".to_owned(),
+            ));
+        }
+        if let Some(path) = &self.self_ops.om_bin
+            && path.as_os_str().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "self_ops.om_bin must not be empty when set".to_owned(),
+            ));
+        }
         Ok(())
     }
 

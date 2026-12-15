@@ -60,6 +60,12 @@ pub struct ServeArgs {
     /// Suppress automatic startup pairing QR code even when zero paired devices exist.
     #[arg(long, conflicts_with = "pair")]
     pub no_pair: bool,
+    /// Enable host-managed `oms-ext-ops` self-administration for this run.
+    #[arg(long, conflicts_with = "no_self_ops")]
+    pub self_ops: bool,
+    /// Disable host-managed `oms-ext-ops` self-administration for this run.
+    #[arg(long, conflicts_with = "self_ops")]
+    pub no_self_ops: bool,
     /// Optional `0600` file path receiving the first-boot Recovery Key instead of stdout.
     #[arg(long, env = OMACHINE_RECOVERY_KEY_FILE)]
     pub recovery_key_file: Option<PathBuf>,
@@ -111,6 +117,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     } else {
         None
     };
+    let self_ops_enabled = if args.self_ops {
+        Some(true)
+    } else if args.no_self_ops {
+        Some(false)
+    } else {
+        None
+    };
 
     let external_extensions: Vec<ExternalExtensionEntry> = args
         .external_extensions
@@ -128,6 +141,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             workspace_dir: args.workspace,
             log_format,
             log_file_enabled,
+            self_ops_enabled,
             external_extensions,
         },
     )?;

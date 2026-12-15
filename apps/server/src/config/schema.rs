@@ -59,6 +59,9 @@ pub struct DaemonConfig {
     /// Remote extension download policies and external sidecar configuration (`[extensions]`).
     #[serde(default, skip_serializing_if = "is_default_extensions")]
     pub extensions: ExtensionsSection,
+    /// Host-managed self-administration extension supervision (`[self_ops]`).
+    #[serde(default, skip_serializing_if = "is_default_self_ops")]
+    pub self_ops: SelfOpsSection,
 }
 
 impl Default for DaemonConfig {
@@ -72,6 +75,7 @@ impl Default for DaemonConfig {
             kernel: KernelSection::default(),
             oracle: OracleSection::default(),
             extensions: ExtensionsSection::default(),
+            self_ops: SelfOpsSection::default(),
         }
     }
 }
@@ -611,6 +615,35 @@ const fn default_max_remote_bundle_mb() -> usize {
 
 const fn default_max_snapshot_mb() -> usize {
     1024
+}
+
+/// `[self_ops]` section controlling host-supervised `oms-ext-ops` self-administration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfOpsSection {
+    /// Host-supervise sibling `oms-ext-ops` with ephemeral in-memory tokens (`true` default).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional explicit path to `oms-ext-ops` (defaults to sibling of `oms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_bin: Option<PathBuf>,
+    /// Optional explicit path to `om` CLI (defaults to sibling of `oms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub om_bin: Option<PathBuf>,
+}
+
+impl Default for SelfOpsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ops_bin: None,
+            om_bin: None,
+        }
+    }
+}
+
+fn is_default_self_ops(self_ops: &SelfOpsSection) -> bool {
+    self_ops == &SelfOpsSection::default()
 }
 
 /// `[oracle]` section in `config.toml`.

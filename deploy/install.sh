@@ -5,7 +5,8 @@
 #
 # O-Machine zero-toolchain client/server binary installer for Linux & macOS.
 # Downloads the official GitHub Release tarball, verifies its SHA-256 against
-# SHA256SUMS, and installs `om` (and optionally `oms`) into ~/.local/bin.
+# SHA256SUMS, and installs `om` (or the `oms` server bundle `oms` + `om` +
+# `oms-ext-ops`) into ~/.local/bin.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh
@@ -31,7 +32,7 @@ Install prebuilt O-Machine binaries (`om` / `oms`) with SHA-256 verification.
 Options:
   --version <latest|vX.Y.Z>  Release tag to install (default: latest stable)
   --prerelease               Resolve the newest published release, including pre-releases (when --version is latest)
-  --bin <om|oms|all>         Which binary to install (default: om)
+  --bin <om|oms|all>         Which binaries to install: om, oms (oms + om + oms-ext-ops), or all (default: om)
   --install-dir <DIR>        Target directory (default: ~/.local/bin)
   --repo <OWNER/REPO>        GitHub repository (default: EricSanchezok/o-machine)
   --sync-skills              Run `om agent-skills sync` after installing `om`
@@ -216,10 +217,13 @@ case "${BIN_SELECTION}" in
     ;;
   oms)
     install_one oms
+    install_one om
+    install_one oms-ext-ops
     ;;
   all)
     install_one om
     install_one oms
+    install_one oms-ext-ops
     ;;
 esac
 

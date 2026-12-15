@@ -112,3 +112,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0042 — Embodied Turn-Scoped S1/S2 Yield, Emergency Release Parity, Non-Actuating Domain Tools, and Single-Option Short-Circuit](0042-embodied-turn-scoped-yield-release-and-single-option-short-circuit.md)
 - [0043 — Body-Declared Static Cerebellum Guidance and Bounded `ControlAck` Halt Barrier](0043-body-declared-cerebellum-guidance-and-control-ack-barrier.md)
 - [0044 — Domain-Agnostic Steady-State Decision Continuation](0044-embodied-steady-state-decision-continuation.md)
+- [0045 — Host-Managed Self-Administration Extension (`extensions/ops`)](0045-host-managed-self-ops-extension.md)

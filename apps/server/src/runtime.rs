@@ -39,6 +39,7 @@ use crate::host_control::HostControlService;
 use crate::keystore::Keystore;
 use crate::layout::{InstanceLock, ServerLayout};
 use crate::oracle_host::OracleHost;
+use crate::self_ops::{PreparedSelfOps, SelfOpsDoctorState, SelfOpsSupervisor};
 
 /// Controls whether [`ServerDaemon::start`] mints a single-use open peer pairing ticket on startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,7 @@ pub struct ServerDaemon {
     preflight: PreflightReport,
     kernel: Arc<Kernel>,
     extensions: Arc<ExtensionHost>,
+    self_ops: Option<SelfOpsSupervisor>,
     gateway_server: GatewayServer,
     startup_pairing: Option<StartupPairing>,
     generated_recovery_key: Option<RecoveryKey>,
@@ -119,8 +121,9 @@ impl ServerDaemon {
         let _migration_report =
             crate::migrate::prepare_server_data_dir(&layout, explicit_config_path)?;
 
-        let (loaded_external_extensions, reserved_external_ids) =
-            load_external_extensions(&opts.config.extensions.external, layout.extensions_dir())?;
+        let (loaded_external_extensions, reserved_external_ids, prepared_self_ops) =
+            prepare_external_and_self_ops(&opts.config, &layout)?;
+        let self_ops_doctor_state = prepared_self_ops.doctor_state();
 
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
@@ -156,19 +159,7 @@ impl ServerDaemon {
             deps,
         ));
 
-        kernel
-            .gateway()
-            .set_identity_sink(Arc::new(KeystoreIdentitySink { keystore }));
-        let machine_id = kernel
-            .gateway()
-            .install_identity(
-                outcome.identity.log,
-                outcome.identity.profile,
-                outcome.identity.signing_key,
-            )
-            .await?;
-        let _ = kernel.recover().await?;
-
+        let machine_id = install_identity_and_recover(&kernel, keystore, outcome.identity).await?;
         mount_oracle_host(&kernel, oracle_host.as_ref())?;
         mount_host_control(
             &kernel,
@@ -176,6 +167,7 @@ impl ServerDaemon {
             explicit_config_path,
             oracle_host.as_ref(),
             &opts.config.extensions.external,
+            self_ops_doctor_state,
         )?;
 
         let extensions = mount_extension_host(
@@ -198,21 +190,24 @@ impl ServerDaemon {
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
-        let kernel_runner = Arc::clone(&kernel);
-        let kernel_task = tokio::spawn(async move { kernel_runner.run().await });
-        let server_handle = gateway_server.clone();
-        let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+        let kernel_task = {
+            let runner = Arc::clone(&kernel);
+            tokio::spawn(async move { runner.run().await })
+        };
+        let server_task = {
+            let handle = gateway_server.clone();
+            tokio::spawn(async move { handle.serve_listener(listener).await })
+        };
         // Recover local extensions AFTER the gateway listener is accepting `/v1/extension` sockets.
         let _ = extensions.recover().await?;
+        let self_ops = prepared_self_ops.start(
+            &kernel,
+            resolve_loopback_endpoint(addr),
+            crate::env::build_extension_host_env(),
+        )?;
 
         let shutdown_timeout = Duration::from_secs(opts.config.server.shutdown_timeout_secs);
-        info!(
-            %addr,
-            %machine_id,
-            storage = preflight.storage_backend,
-            workspace = %layout.workspace_dir().display(),
-            "o-machine-server listening"
-        );
+        info!(%addr, %machine_id, storage = preflight.storage_backend, workspace = %layout.workspace_dir().display(), "o-machine-server listening");
 
         Ok(Self {
             layout,
@@ -224,6 +219,7 @@ impl ServerDaemon {
             preflight,
             kernel,
             extensions,
+            self_ops,
             gateway_server,
             startup_pairing,
             generated_recovery_key: outcome.recovery_key,
@@ -294,6 +290,9 @@ impl ServerDaemon {
             .kernel
             .gateway()
             .unregister_control_service(ORACLE_CONTROL_NAMESPACE);
+        if let Some(self_ops) = self.self_ops.take() {
+            self_ops.shutdown().await;
+        }
         self.kernel.gateway().detach_extension_supervisor();
         self.extensions.shutdown().await;
 
@@ -517,10 +516,12 @@ fn mount_host_control(
     explicit_config_path: Option<&Path>,
     oracle_host: Option<&Arc<OracleHost>>,
     external_extensions: &[ExternalExtensionEntry],
+    self_ops_state: SelfOpsDoctorState,
 ) -> Result<()> {
     let live = crate::cli::ops::LiveDoctorContext {
         router: oracle_host.map(|host| host.router()),
         external_extensions: external_extensions.to_vec(),
+        self_ops_state: Some(self_ops_state),
     };
     let svc: Arc<dyn ControlNamespace> = Arc::new(
         HostControlService::new(
@@ -635,6 +636,37 @@ pub(crate) fn resolve_external_extension_permissions(
                 .to_owned(),
         )),
     }
+}
+
+async fn install_identity_and_recover(
+    kernel: &Kernel,
+    keystore: Keystore,
+    identity: crate::keystore::LoadedIdentity,
+) -> Result<MachineId> {
+    kernel
+        .gateway()
+        .set_identity_sink(Arc::new(KeystoreIdentitySink { keystore }));
+    let machine_id = kernel
+        .gateway()
+        .install_identity(identity.log, identity.profile, identity.signing_key)
+        .await?;
+    let _ = kernel.recover().await?;
+    Ok(machine_id)
+}
+
+fn prepare_external_and_self_ops(
+    config: &DaemonConfig,
+    layout: &ServerLayout,
+) -> Result<(
+    Vec<LoadedExternalExtension>,
+    std::collections::BTreeSet<proto::ExtensionId>,
+    PreparedSelfOps,
+)> {
+    let (loaded, mut reserved) =
+        load_external_extensions(&config.extensions.external, layout.extensions_dir())?;
+    let prepared_self_ops = PreparedSelfOps::prepare(&config.self_ops, layout)?;
+    prepared_self_ops.reserve_extension_id(&mut reserved)?;
+    Ok((loaded, reserved, prepared_self_ops))
 }
 
 fn load_external_extensions(

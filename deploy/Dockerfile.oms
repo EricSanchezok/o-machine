@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1.7
-# Minimal O-Machine Server (`oms`) production image — zero extensions baked in.
-# Install extensions dynamically at runtime via `om ext install <id>` or pair
-# with an isolated `oms-ext-workspace` sidecar (`deploy/docker-compose.standard.yml`).
+# Minimal O-Machine Server (`oms`) production image — ships `oms` alongside
+# co-located `om` and `oms-ext-ops` for default-on host-managed self-administration
+# (`[self_ops]`), with zero runtime extensions baked in.
+# Install extensions dynamically at runtime via `om ext install <id>` (or through
+# chat via `ext_ops_control__om`), or pair with an isolated `oms-ext-workspace`
+# sidecar (`deploy/docker-compose.standard.yml`).
 #
 # Optional build-time mirror overrides (defaults stay global upstream for CI):
 #   docker build -f deploy/Dockerfile.oms --build-arg APT_MIRROR=mirrors.aliyun.com .
@@ -19,12 +22,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY apps ./apps
 COPY extensions ./extensions
+COPY skills ./skills
 
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-oms-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --release --locked --package o-machine-server --bin oms \
-    && cp /src/target/release/oms /usr/local/bin/oms
+    cargo build --release --locked \
+      --package o-machine-server --bin oms \
+      --package o-machine-cli --bin om \
+      --package om-ext-ops --bin oms-ext-ops \
+    && cp /src/target/release/oms /src/target/release/om /src/target/release/oms-ext-ops /usr/local/bin/
 
 FROM ${DEBIAN_IMAGE} AS runtime
 
@@ -48,6 +55,8 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     && install -d -m 0700 -o 10001 -g 10001 /var/lib/o-machine /run/handoff
 
 COPY --from=builder /usr/local/bin/oms /usr/local/bin/oms
+COPY --from=builder /usr/local/bin/om /usr/local/bin/om
+COPY --from=builder /usr/local/bin/oms-ext-ops /usr/local/bin/oms-ext-ops
 
 ENV OMACHINE_DATA_DIR=/var/lib/o-machine \
     OMACHINE_BIND=0.0.0.0:8080 \
@@ -61,7 +70,9 @@ EXPOSE 8080
 STOPSIGNAL SIGTERM
 
 # Build-time ABI & non-root smoke check across amd64/arm64.
-RUN /usr/local/bin/oms --version
+RUN /usr/local/bin/oms --version \
+    && /usr/local/bin/om --version \
+    && /usr/local/bin/oms-ext-ops --version
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8080/livez"]

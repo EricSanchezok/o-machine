@@ -21,6 +21,7 @@ pub mod migrate;
 pub mod oracle_host;
 pub mod runtime;
 pub mod secrets_env;
+pub mod self_ops;
 
 pub use assembly::{
     AssembledOracle, BaselineProvider, OracleBaseline, PreflightReport, assemble_oracle,
@@ -30,8 +31,8 @@ pub use config::{
     CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_BIND,
     DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL, DaemonConfig, ExtensionsSection,
     ExternalExtensionEntry, FileLoggingSection, KernelSection, LogFormat, LogRotation,
-    LoggingSection, OracleSection, ProviderEntry, RouteEntry, ServerSection, StorageSection,
-    WorkspaceSection,
+    LoggingSection, OracleSection, ProviderEntry, RouteEntry, SelfOpsSection, ServerSection,
+    StorageSection, WorkspaceSection,
 };
 pub use env::{
     ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ExtensionHostEnv, ProviderEnvStatus,
@@ -47,8 +48,8 @@ pub use keystore::{
 };
 pub use layout::{
     BACKUPS_DIR_NAME, EXTENSIONS_DIR_NAME, IDENTITY_DIR_NAME, InstanceLock, InstanceLockStatus,
-    LOGS_DIR_NAME, SECRETS_DIR_NAME, SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME, ServerLayout,
-    VAULT_KEY_FILE_NAME, WORKSPACE_DIR_NAME,
+    LOGS_DIR_NAME, SECRETS_DIR_NAME, SECRETS_ENV_FILE_NAME, SELF_OPS_DIR_NAME, STORAGE_DIR_NAME,
+    ServerLayout, VAULT_KEY_FILE_NAME, WORKSPACE_DIR_NAME,
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
 pub use migrate::{ServerMigrationReport, prepare_server_data_dir};

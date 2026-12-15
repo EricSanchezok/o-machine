@@ -27,7 +27,7 @@ pub use schema::{
     CONFIG_SCHEMA_VERSION, DEFAULT_BIND, DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL,
     DaemonConfig, ExtensionsSection, ExternalExtensionEntry, FileLoggingSection, KernelSection,
     LogFormat, LogRotation, LoggingSection, OracleSection, ProviderEntry, RateLimitSection,
-    RouteEntry, ServerSection, SqliteSyncMode, StorageSection, WorkspaceSection,
+    RouteEntry, SelfOpsSection, ServerSection, SqliteSyncMode, StorageSection, WorkspaceSection,
 };
 
 /// Default configuration filename inside `<data-dir>`.
@@ -51,6 +51,8 @@ pub struct CliConfigOverrides {
     pub log_format: Option<LogFormat>,
     /// Override `[logging.file].enabled`.
     pub log_file_enabled: Option<bool>,
+    /// Override `[self_ops].enabled` (`--self-ops` / `--no-self-ops`).
+    pub self_ops_enabled: Option<bool>,
     /// Additional or overriding external sidecar extensions (`--external-extension`).
     pub external_extensions: Vec<ExternalExtensionEntry>,
 }
@@ -129,6 +131,9 @@ impl DaemonConfig {
         }
         if let Some(enabled) = cli.log_file_enabled {
             self.logging.file.enabled = enabled;
+        }
+        if let Some(enabled) = cli.self_ops_enabled {
+            self.self_ops.enabled = enabled;
         }
         for entry in &cli.external_extensions {
             if let Some(existing) = self.extensions.external.iter_mut().find(|e| {
