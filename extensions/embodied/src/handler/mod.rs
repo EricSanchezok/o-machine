@@ -1033,7 +1033,7 @@ requires: Vec::new(),
                 let req: SetDirectiveToolArgs = decode_args(args)?;
                 match self
                     .sessions
-                    .set_directive(&bot_id, req, label_body)
+                    .set_directive(&bot_id, req, label_body, ctx.invocation_channel())
                     .await?
                 {
                     DirectiveOutcome::Applied(snap) => {
@@ -1065,6 +1065,7 @@ requires: Vec::new(),
                         label_body,
                         req.include_media,
                         req.stream_ids,
+                        ctx.invocation_channel(),
                         ctx.cancel(),
                     )
                     .await
@@ -1156,7 +1157,15 @@ impl ExtensionHandler for EmbodiedManager {
 
         let res = self
             .sessions
-            .invoke_body_domain_tool(&bot_id, &body_id, name, args, Some(prog_tx), ctx.cancel())
+            .invoke_body_domain_tool(
+                &bot_id,
+                &body_id,
+                name,
+                args,
+                Some(prog_tx),
+                ctx.invocation_channel(),
+                ctx.cancel(),
+            )
             .await
             .map_err(Into::into);
         let _ = prog_task.await;

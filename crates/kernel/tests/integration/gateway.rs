@@ -3497,6 +3497,24 @@ async fn capability_invoke_scope_enforces_mounted_bot_proof_and_executes_without
         "capability.bot_invoke must never pollute Timeline::Bot"
     );
 
+    // 4b. CliBridge blocks kernel `talk` (scripts must use `om-call notify`) and self-reentry on
+    //     the calling workspace extension's own capabilities.
+    let invoke_talk = serde_json::from_value::<proto::BotCapabilityInvokeResponse>(
+        h.control(
+            "tok-ws",
+            "capability.bot_invoke",
+            json!({
+                "bot_id": bot_a.id,
+                "capability": "talk",
+                "args": { "to": "foreground", "message": "bypass" }
+            }),
+        )
+        .await
+        .payload,
+    )?;
+    assert!(invoke_talk.is_error);
+    assert!(concat_parts_text(&invoke_talk.parts).contains("[cli_bridge_disallowed]"));
+
     // 5. Mounted Bot A can be woken via `bot.talk` under CapabilityInvoke.
     h.oracle
         .push_step("bot", ScriptedStep::turn(text_turn("woke up")));
@@ -3513,6 +3531,41 @@ async fn capability_invoke_scope_enforces_mounted_bot_proof_and_executes_without
         .await;
     assert!(talk_a.ok, "mounted bot.talk failed: {:?}", talk_a.payload);
     h.wait_until_bots_idle().await;
+
+    // 5b. When Bot A is stopped (Cancelled), CapabilityInvoke cannot execute tools or resurrect it.
+    h.bots
+        .update_status(
+            &bot_a.id,
+            kernel::store::BotStatus::Cancelled,
+            None,
+            h.clock.now_ms(),
+        )
+        .await?;
+    let stopped_invoke = h
+        .control(
+            "tok-ws",
+            "capability.bot_invoke",
+            json!({
+                "bot_id": bot_a.id,
+                "capability": "ext_craft_tools__act",
+                "args": {}
+            }),
+        )
+        .await;
+    assert!(!stopped_invoke.ok);
+    assert_eq!(stopped_invoke.payload["code"].as_str(), Some("cancelled"));
+    let stopped_talk = h
+        .control(
+            "tok-ws",
+            "bot.talk",
+            json!({
+                "bot_id": bot_a.id,
+                "parts": [{ "type": "text", "text": "do not resurrect" }]
+            }),
+        )
+        .await;
+    assert!(!stopped_talk.ok);
+    assert_eq!(stopped_talk.payload["code"].as_str(), Some("cancelled"));
 
     // 6. Closing Bot A immediately blocks capability.bot_list, capability.bot_invoke, and bot.talk.
     let _ = h.kernel.bots().close(&bot_a.id).await?;

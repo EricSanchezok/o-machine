@@ -814,7 +814,10 @@ pub struct BotCapabilityEntry {
     pub name: String,
     /// Owning group identifier (e.g. `"kernel"`, `"ext_embodied_b_minecraft"`).
     pub group: String,
-    /// Optional portable [`InterfaceContract`] advertised by `group` (used for short CLI aliases).
+    /// Kernel-derived authoritative collision-free short CLI alias for `group` (`None` for `"kernel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Optional portable [`InterfaceContract`] advertised by `group`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<InterfaceContract>,
     /// Concise model-facing description.

@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use proto::actor::Actor;
-use proto::capability::{encode_remote_capability_name, sanitize_group_segment};
+use proto::capability::{InvocationChannel, encode_remote_capability_name, sanitize_group_segment};
 use proto::event::Part;
 use proto::time::format_utc_rfc3339;
 use proto::{BotId, CapabilityOutput, Value};
@@ -139,6 +139,7 @@ impl SessionCoordinator {
     ///
     /// Omits System-1 `options[]` (which the Brain cannot execute directly) and never slices JSON
     /// fields mid-value when enforcing the output byte ceiling.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn observe(
         &self,
         bot_id: &BotId,
@@ -146,10 +147,35 @@ impl SessionCoordinator {
         label_body_id: Option<&str>,
         include_media: bool,
         stream_ids: Vec<String>,
+        invocation_channel: InvocationChannel,
         cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
         let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id, label_body_id)?;
-        let _call_guard = BrainCallGuard::enter(&self.sessions, &body_id);
+        let _call_guard = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = sessions.get_mut(&body_id) {
+                if let Some(ref owner) = session.bound_bot_id
+                    && owner != bot_id
+                {
+                    return Err(EmbodiedError::Unauthorized(format!(
+                        "bot '{bot_id}' does not own lease on body '{body_id}'"
+                    )));
+                }
+                if invocation_channel == InvocationChannel::DirectTool
+                    && session.bound_bot_id.as_ref() == Some(bot_id)
+                {
+                    let seq = session.dialogue.begin_brain_call();
+                    Some(BrainCallGuard::from_entered(&self.sessions, &body_id, seq))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
         let captured = self
             .capture_body_sense(&body_id, include_media, stream_ids, cancel)
             .await?;

@@ -11,10 +11,10 @@ use proto::Value;
 use proto::capability::{CapabilitySpec, is_valid_group_name, sanitize_group_segment};
 
 use super::cerebellum::{ActionMode, CerebellumProtocol, CerebellumSpec};
-use super::wire::{BodyHandshake, ToolBlobInputSpec};
+use super::wire::{BodyHandshake, BodySkillSpec, ToolBlobInputSpec};
 use super::{
     BODY_PROTOCOL_VERSION, EmbodiedError, MAX_CEREBELLUM_GUIDANCE_BYTES,
-    MAX_HANDSHAKE_SCHEMA_BYTES, MAX_IDENTIFIER_LEN, MAX_TOOL_BLOB_INPUT_BYTES, Result,
+    MAX_HANDSHAKE_SCHEMA_BYTES, MAX_IDENTIFIER_LEN, MAX_TOOL_BLOB_INPUT_BYTES, Result, TOOL_ATTACH,
 };
 
 /// Validates a Body or Cerebellum identifier: `1..=64` ASCII `[a-zA-Z0-9._-]`, no leading/trailing
@@ -241,6 +241,32 @@ pub fn validate_cerebellum_spec(spec: &CerebellumSpec) -> Result<()> {
     Ok(())
 }
 
+/// Computes the effective capability-group prerequisites for a Body's dynamic domain-tool group,
+/// merging any Body-declared `requires` with `embodied@1.0` (`attach`) without duplicating
+/// `embodied@1.x` entries. Shared by both handshake validation and group construction.
+#[must_use]
+pub fn effective_body_group_requires(
+    handshake: &BodyHandshake,
+) -> Vec<proto::InterfaceRequirement> {
+    let mut requires = handshake.requires.clone();
+    if let Ok(embodied_iface) = proto::InterfaceContract::parse("embodied@1.0") {
+        if let Some(existing) = requires.iter_mut().find(|r| {
+            r.interface.name() == embodied_iface.name()
+                && r.interface.version().major == embodied_iface.version().major
+        }) {
+            if !existing.operations.iter().any(|op| op == TOOL_ATTACH) {
+                existing.operations.push(TOOL_ATTACH.to_owned());
+            }
+        } else {
+            requires.push(proto::InterfaceRequirement {
+                interface: embodied_iface,
+                operations: vec![TOOL_ATTACH.to_owned()],
+            });
+        }
+    }
+    requires
+}
+
 /// Validates a [`BodyHandshake`] according to `om-body/0-beta` and Spec 0020 strict schema rules.
 #[allow(clippy::too_many_lines)]
 pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> Result<()> {
@@ -387,12 +413,19 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
                 tool.name
             )));
         }
+        tool.effect.validate_patterns().map_err(|(pattern, reason)| {
+            EmbodiedError::InvalidArgument(format!(
+                "Body domain_tool '{}' has invalid effect resource pattern '{pattern}': {reason}",
+                tool.name
+            ))
+        })?;
     }
     validate_tool_blob_inputs(&handshake.domain_tools, &handshake.tool_blob_inputs)?;
+    let effective_requires = effective_body_group_requires(handshake);
     proto::validate_capability_group_contracts(
         &handshake.body_id,
         handshake.domain_interface.as_ref(),
-        &handshake.requires,
+        &effective_requires,
         &handshake.domain_tools,
         proto::capability::AgentExposure::Bot,
     )
@@ -411,34 +444,117 @@ pub fn validate_body_handshake(handshake: &BodyHandshake, max_tools: usize) -> R
         }
     }
 
+    if handshake.skills.len() > proto::skill::MAX_REMOTE_SKILLS_PER_EXTENSION {
+        return Err(EmbodiedError::LimitExceeded(format!(
+            "body '{}' declared {} skills exceeding limit ({})",
+            handshake.body_id,
+            handshake.skills.len(),
+            proto::skill::MAX_REMOTE_SKILLS_PER_EXTENSION
+        )));
+    }
     let mut seen_skills = BTreeSet::new();
     for skill in &handshake.skills {
-        if !proto::skill::is_valid_skill_name(&skill.name) {
+        validate_body_skill_spec(skill, &mut seen_skills)?;
+    }
+    Ok(())
+}
+
+fn validate_body_skill_spec<'a>(
+    skill: &'a BodySkillSpec,
+    seen_skills: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    if !proto::skill::is_valid_skill_name(&skill.name) {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid Body skill name '{}'",
+            skill.name
+        )));
+    }
+    if !seen_skills.insert(skill.name.as_str()) {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "body.handshake declares duplicate skill '{}'",
+            skill.name
+        )));
+    }
+    if skill.description.trim().is_empty()
+        || skill.description.chars().count() > proto::skill::MAX_SKILL_DESCRIPTION_CHARS
+    {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "invalid Body skill '{}' description length",
+            skill.name
+        )));
+    }
+    proto::validate_interface_requirements(&skill.requires).map_err(|reason| {
+        EmbodiedError::InvalidArgument(format!(
+            "invalid Body skill '{}' requires: {reason}",
+            skill.name
+        ))
+    })?;
+
+    let has_top_content = !skill.content.trim().is_empty();
+    let mut seen_paths = BTreeSet::new();
+    let mut total_files = usize::from(has_top_content);
+    let mut total_bytes: u64 = if has_top_content {
+        u64::try_from(skill.content.len()).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+    let mut has_entry_in_files = false;
+
+    for file in &skill.files {
+        if !proto::skill::is_valid_skill_file_path(&file.path) {
             return Err(EmbodiedError::InvalidArgument(format!(
-                "invalid Body skill name '{}'",
-                skill.name
+                "invalid Body skill '{}' file path '{}'",
+                skill.name, file.path
             )));
         }
-        if !seen_skills.insert(skill.name.as_str()) {
+        if !seen_paths.insert(file.path.as_str()) {
             return Err(EmbodiedError::InvalidArgument(format!(
-                "body.handshake declares duplicate skill '{}'",
-                skill.name
+                "Body skill '{}' declares duplicate file path '{}'",
+                skill.name, file.path
             )));
         }
-        if skill.description.trim().is_empty()
-            || skill.description.chars().count() > proto::skill::MAX_SKILL_DESCRIPTION_CHARS
-        {
-            return Err(EmbodiedError::InvalidArgument(format!(
-                "invalid Body skill '{}' description length",
-                skill.name
-            )));
+        if file.path == proto::skill::SKILL_ENTRY_FILE {
+            if has_top_content {
+                return Err(EmbodiedError::InvalidArgument(format!(
+                    "Body skill '{}' must not provide both top-level content and files['{}']",
+                    skill.name,
+                    proto::skill::SKILL_ENTRY_FILE
+                )));
+            }
+            if file.content.trim().is_empty() {
+                return Err(EmbodiedError::InvalidArgument(format!(
+                    "Body skill '{}' entry file '{}' must not be empty",
+                    skill.name,
+                    proto::skill::SKILL_ENTRY_FILE
+                )));
+            }
+            has_entry_in_files = true;
         }
-        proto::validate_interface_requirements(&skill.requires).map_err(|reason| {
-            EmbodiedError::InvalidArgument(format!(
-                "invalid Body skill '{}' requires: {reason}",
-                skill.name
-            ))
-        })?;
+        total_files = total_files.saturating_add(1);
+        total_bytes =
+            total_bytes.saturating_add(u64::try_from(file.content.len()).unwrap_or(u64::MAX));
+    }
+
+    if !has_top_content && !has_entry_in_files {
+        return Err(EmbodiedError::InvalidArgument(format!(
+            "Body skill '{}' must provide non-empty content or files['{}']",
+            skill.name,
+            proto::skill::SKILL_ENTRY_FILE
+        )));
+    }
+    if total_files > proto::skill::MAX_SKILL_FILES {
+        return Err(EmbodiedError::LimitExceeded(format!(
+            "Body skill '{}' declares {total_files} files exceeding limit ({})",
+            skill.name,
+            proto::skill::MAX_SKILL_FILES
+        )));
+    }
+    if total_bytes > proto::skill::MAX_SKILL_TOTAL_BYTES {
+        return Err(EmbodiedError::LimitExceeded(format!(
+            "Body skill '{}' total size {total_bytes} bytes exceeds limit ({})",
+            skill.name,
+            proto::skill::MAX_SKILL_TOTAL_BYTES
+        )));
     }
     Ok(())
 }

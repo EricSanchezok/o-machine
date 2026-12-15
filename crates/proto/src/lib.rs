@@ -38,10 +38,10 @@ pub use bytes::Bytes;
 #[cfg(feature = "cancel")]
 pub use cancel::{CancelGuard, CancelToken};
 pub use capability::{
-    AgentExposure, CapabilityEffect, InvocationSurface, WORKSPACE_EXEC_OPERATION,
-    WORKSPACE_INTERFACE_NAME, WORKSPACE_PROC_OPERATION, derive_cli_group_aliases,
-    format_cli_capability_command, is_workspace_shell_capability, requires_workspace_exec,
-    validate_capability_group_contracts, validate_interface_requirements,
+    AgentExposure, CapabilityEffect, InvocationChannel, InvocationSurface,
+    WORKSPACE_EXEC_OPERATION, WORKSPACE_INTERFACE_NAME, WORKSPACE_PROC_OPERATION,
+    derive_cli_group_aliases, format_cli_capability_command, is_workspace_shell_capability,
+    requires_workspace_exec, validate_capability_group_contracts, validate_interface_requirements,
 };
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contract::{

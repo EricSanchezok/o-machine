@@ -131,6 +131,9 @@ pub enum SyscallArg {
     /// Cloud-authoritative skill catalog mutations (`skill.{put,delete}`).
     #[value(name = "skills")]
     Skills,
+    /// Bot-scoped capability proxy invocation (`capability.bot_list`, `capability.bot_invoke`, `bot.talk` bridge).
+    #[value(name = "capability_invoke")]
+    CapabilityInvoke,
 }
 
 impl From<SyscallArg> for SyscallScope {
@@ -146,6 +149,7 @@ impl From<SyscallArg> for SyscallScope {
             SyscallArg::Secrets => Self::Secrets,
             SyscallArg::IdentitySign => Self::IdentitySign,
             SyscallArg::Skills => Self::Skills,
+            SyscallArg::CapabilityInvoke => Self::CapabilityInvoke,
         }
     }
 }
@@ -204,7 +208,7 @@ pub struct ExtensionPermissionArgs {
     /// Granted Extension Plane Upcall slot (`capability`, `skill`, `hook`, `signal`, `control`; repeatable).
     #[arg(long = "upcall", value_enum)]
     pub upcalls: Vec<UpcallArg>,
-    /// Granted host Syscall scope (`storage`, `timeline_submit`, `timeline_read`, `timeline_append`, `bot_control`, `prompt`, `inference`, `secrets`, `identity_sign`, `skills`; repeatable).
+    /// Granted host Syscall scope (`storage`, `timeline_submit`, `timeline_read`, `timeline_append`, `bot_control`, `prompt`, `inference`, `secrets`, `identity_sign`, `skills`, `capability_invoke`; repeatable).
     #[arg(long = "syscall", value_enum)]
     pub syscalls: Vec<SyscallArg>,
     /// Allowed synchronous Hook point (`before_input`, `before_infer`, `before_capability`, `after_capability`; repeatable).

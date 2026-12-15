@@ -23,7 +23,7 @@ use proto::ExtensionId;
 use proto::cancel::CancelToken;
 use proto::hook::HookPoint;
 use proto::permissions::{CreateTokenRequest, ExtensionPermissions, SyscallScope, UpcallKind};
-use sdk::OMachineClient;
+use sdk::{ClientConfig, OMachineClient};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{ChildStderr, Command};
 use tokio::task::JoinHandle;
@@ -75,7 +75,7 @@ pub fn derive_workspace_extension_id(hint: &str) -> Result<ExtensionId> {
 /// Builds the exact least-privilege [`ExtensionPermissions`] required by `omachine/workspace`
 /// (`extension.toml` v2: `upcalls = [capability, hook, control, signal]`, `hook_points =
 /// [before_infer]`, `control_provide = [<id>]`, `signal_emit = [<id>]`, `syscalls = [storage,
-/// skills]`).
+/// skills, capability_invoke]`).
 pub fn build_workspace_permissions(extension_id: &ExtensionId) -> ExtensionPermissions {
     let ns = extension_id.as_str().to_owned();
     let mut perms = ExtensionPermissions::minimal(extension_id.clone());
@@ -88,7 +88,11 @@ pub fn build_workspace_permissions(extension_id: &ExtensionId) -> ExtensionPermi
     perms.hook_points = BTreeSet::from([HookPoint::BeforeInfer]);
     perms.control_provide = BTreeSet::from([ns.clone()]);
     perms.signal_emit = BTreeSet::from([ns]);
-    perms.syscalls = BTreeSet::from([SyscallScope::Storage, SyscallScope::Skills]);
+    perms.syscalls = BTreeSet::from([
+        SyscallScope::Storage,
+        SyscallScope::Skills,
+        SyscallScope::CapabilityInvoke,
+    ]);
     perms
 }
 
@@ -133,23 +137,56 @@ impl WorkspaceSupervisor {
         self.state.clone()
     }
 
-    /// Ensures a least-privilege `0600` sidecar token exists for `machine_name` and `extension_id`,
-    /// minting a fresh token on `oms` via `tokens().create` when missing.
+    /// Ensures a least-privilege `0600` sidecar token exists for `machine_name` and `extension_id`
+    /// with all currently required permissions, verifying any cached disk token via `token.whoami`
+    /// and automatically minting (and revoking the superseded token) when missing, revoked, or
+    /// missing newly required scopes such as `capability_invoke`.
     pub async fn ensure_sidecar_token(
         store: &HomieStore,
         client: &OMachineClient,
         machine_name: &str,
         extension_id: &ExtensionId,
+        allow_insecure_http: bool,
     ) -> Result<PathBuf> {
-        if let Some(existing) = store.existing_workspace_token_path(machine_name)? {
-            return Ok(existing);
+        let desired_perms = build_workspace_permissions(extension_id);
+        let mut stale_token_id: Option<String> = None;
+
+        if let Some((existing_path, existing_token)) =
+            store.existing_workspace_token(machine_name)?
+        {
+            let mut probe_cfg =
+                ClientConfig::with_endpoints(client.endpoints(), existing_token.as_str());
+            probe_cfg.allow_insecure_http = allow_insecure_http;
+            if let Ok(probe) = OMachineClient::new(probe_cfg)
+                && let Ok(info) = probe.tokens().whoami().await
+            {
+                let scopes_ok = info.source_id == extension_id.source_id()
+                    && info.extension.as_ref().is_some_and(|live| {
+                        desired_perms.upcalls.is_subset(&live.upcalls)
+                            && desired_perms.syscalls.is_subset(&live.syscalls)
+                            && desired_perms.hook_points.is_subset(&live.hook_points)
+                            && desired_perms
+                                .control_provide
+                                .is_subset(&live.control_provide)
+                            && desired_perms.signal_emit.is_subset(&live.signal_emit)
+                    });
+                if scopes_ok {
+                    return Ok(existing_path);
+                }
+                stale_token_id = Some(info.token_id);
+            }
         }
-        let perms = build_workspace_permissions(extension_id);
-        let mut req = CreateTokenRequest::extension(perms);
+
+        let mut req = CreateTokenRequest::extension(desired_perms);
         req.label = Some(format!("Homie Workspace ({machine_name})"));
         let created = client.tokens().create(&req).await?;
         let stored = StoredToken::new(created.token.as_str())?;
-        store.save_workspace_token(machine_name, extension_id.as_str(), &stored)
+        let saved_path =
+            store.save_workspace_token(machine_name, extension_id.as_str(), &stored)?;
+        if let Some(old_id) = stale_token_id {
+            let _ = client.tokens().revoke(&old_id).await;
+        }
+        Ok(saved_path)
     }
 
     /// Starts (or restarts) the bundled `oms-ext-workspace` sidecar bound strictly to `root_dir`,
@@ -199,17 +236,22 @@ impl WorkspaceSupervisor {
             return Err(self.fail_state(msg));
         }
 
-        let token_path =
-            match Self::ensure_sidecar_token(&shared.store, client, machine_name, extension_id)
-                .await
-            {
-                Ok(path) => path,
-                Err(err) => {
-                    self.state.status = LocalWorkspaceStatus::Error;
-                    self.state.last_error = Some(err.to_string());
-                    return Err(err);
-                }
-            };
+        let token_path = match Self::ensure_sidecar_token(
+            &shared.store,
+            client,
+            machine_name,
+            extension_id,
+            allow_insecure_http,
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(err) => {
+                self.state.status = LocalWorkspaceStatus::Error;
+                self.state.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
 
         if !shared.is_current_session(session_generation) {
             self.state = LocalWorkspaceState::default();

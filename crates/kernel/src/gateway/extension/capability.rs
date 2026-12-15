@@ -72,6 +72,7 @@ impl Capability for RemoteCapability {
             name: self.spec.name.clone(),
             args,
             bot_labels: (*ctx.bot_labels).clone(),
+            invocation_channel: ctx.invocation_channel,
         };
         match ctx
             .cancel

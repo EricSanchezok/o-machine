@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
-use crate::capability::CapabilityGroup;
+use crate::capability::{CapabilityGroup, InvocationChannel};
 use crate::contract::ExtensionFeature;
 use crate::control::ControlServiceSpec;
 use crate::event::{Event, Part, Priority, Source, StreamFrame};
@@ -28,6 +28,11 @@ pub const EXTENSION_API_LEVEL: u32 = 1;
 
 /// Oldest Extension Plane `api_level` still accepted by this host/kernel generation.
 pub const MIN_SUPPORTED_EXTENSION_API_LEVEL: u32 = 1;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_invocation_channel(channel: &InvocationChannel) -> bool {
+    channel.is_direct_tool()
+}
 
 /// Returns `true` when `api_level` falls within `[MIN_SUPPORTED_EXTENSION_API_LEVEL, EXTENSION_API_LEVEL]`.
 #[inline]
@@ -361,6 +366,9 @@ pub enum ExtensionServerFrame {
         /// (always empty for `Actor::Foreground`).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         bot_labels: BTreeMap<String, String>,
+        /// Execution channel through which this invocation arrived (`DirectTool` or `CliBridge`).
+        #[serde(default, skip_serializing_if = "is_default_invocation_channel")]
+        invocation_channel: InvocationChannel,
     },
     /// Upcall #1: cancels an in-flight capability `call_id` according to its `InterruptPolicy`.
     CapabilityCancel { call_id: String },

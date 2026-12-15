@@ -6,7 +6,9 @@
 //! workspace ID & persisted-state contracts, multi-directory `WorkspaceDirs` confinement (`cap-std`),
 //! O(1)-RAM `OutputSpool` + per-stream `CrFolder`, interactive prompt idle-flushing, limits,
 //! environment sanitization, Linux Landlock multi-dir plan, `<workspace_context>` `BeforeInfer`
-//! XML escaping/clamping/routing, Agent-Native 7-law static checks, and `om-workspace` CLI views.
+//! XML escaping/clamping/routing, Agent-Native 7-law static checks, `om-call` bridge/CLI unit tests, and `om-workspace` CLI views.
+
+mod call_bridge;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

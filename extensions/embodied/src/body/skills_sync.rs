@@ -16,8 +16,8 @@ use tracing::{info, warn};
 
 use crate::body::registry::{BodyRegistry, CachedBodySkills};
 use crate::contract::{
-    BodyHandshake, BodyTransportSpec, DEFAULT_EMBODIED_GROUP, EmbodiedError, Result, TOOL_ATTACH,
-    TOOL_OBSERVE, TOOL_SET_DIRECTIVE, sanitize_untrusted_text, validate_env_map,
+    BodyHandshake, BodyTransportSpec, DEFAULT_EMBODIED_GROUP, EmbodiedError, Result, TOOL_OBSERVE,
+    TOOL_SET_DIRECTIVE, effective_body_group_requires, sanitize_untrusted_text, validate_env_map,
 };
 
 const MAX_DYNAMIC_INSTRUCTIONS_BYTES: usize = 1_536;
@@ -51,32 +51,54 @@ impl BodyRegistry {
         }
         let mut uploaded = Vec::with_capacity(handshake.skills.len());
         for skill in &handshake.skills {
-            match self
-                .host
-                .upload_skill_blob(&skill.content, SKILL_ENTRY_FILE)
-                .await
-            {
-                Ok(blob_id) => {
-                    uploaded.push(RemoteSkillSpec {
-                        name: skill.name.clone(),
-                        description: skill.description.clone(),
-                        files: vec![SkillPutFile {
-                            path: SKILL_ENTRY_FILE.to_owned(),
+            let mut entries_to_upload: Vec<(&str, &str, bool)> =
+                Vec::with_capacity(skill.files.len() + 1);
+            if !skill.content.trim().is_empty() {
+                entries_to_upload.push((SKILL_ENTRY_FILE, skill.content.as_str(), false));
+            }
+            for file in &skill.files {
+                entries_to_upload.push((
+                    file.path.as_str(),
+                    file.content.as_str(),
+                    file.executable,
+                ));
+            }
+
+            let mut put_files = Vec::with_capacity(entries_to_upload.len());
+            let mut failed = false;
+            for (path, content, executable) in entries_to_upload {
+                match self.host.upload_skill_blob(content, path).await {
+                    Ok(blob_id) => {
+                        put_files.push(SkillPutFile {
+                            path: path.to_owned(),
                             blob_id,
-                            executable: false,
-                        }],
-                        requires: skill.requires.clone(),
-                    });
-                }
-                Err(err) => {
-                    warn!(
-                        body_id = %body_id,
-                        skill = %skill.name,
-                        error = %err,
-                        "failed to upload Body remote skill blob"
-                    );
+                            executable,
+                        });
+                    }
+                    Err(err) => {
+                        warn!(
+                            body_id = %body_id,
+                            skill = %skill.name,
+                            path = %path,
+                            error = %err,
+                            "failed to upload Body remote skill file; skipping entire skill"
+                        );
+                        failed = true;
+                        break;
+                    }
                 }
             }
+            if failed || put_files.is_empty() {
+                continue;
+            }
+            // Kernel remote skill contract requires strictly lexicographical `files` ordering.
+            put_files.sort_by(|a, b| a.path.cmp(&b.path));
+            uploaded.push(RemoteSkillSpec {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                files: put_files,
+                requires: skill.requires.clone(),
+            });
         }
         let mut cache = self.cached_skills.lock().await;
         let changed = cache
@@ -227,19 +249,7 @@ pub(super) fn build_dynamic_body_group(
             );
         }
     }
-    let mut requires = handshake.requires.clone();
-    if let Ok(embodied_iface) = proto::InterfaceContract::parse("embodied@1.0") {
-        if let Some(existing) = requires.iter_mut().find(|r| r.interface == embodied_iface) {
-            if !existing.operations.iter().any(|op| op == TOOL_ATTACH) {
-                existing.operations.push(TOOL_ATTACH.to_owned());
-            }
-        } else {
-            requires.push(proto::InterfaceRequirement {
-                interface: embodied_iface,
-                operations: vec![TOOL_ATTACH.to_owned()],
-            });
-        }
-    }
+    let requires = effective_body_group_requires(handshake);
     CapabilityGroup {
         name: raw_group_name.to_owned(),
         exposure: AgentExposure::Bot,

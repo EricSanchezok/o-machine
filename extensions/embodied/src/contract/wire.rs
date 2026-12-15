@@ -152,7 +152,20 @@ pub struct MediaStreamSpec {
     pub max_rate_hz: u32,
 }
 
-/// Lightweight Skill handbook declared by a Body on handshake (mounted as an ephemeral remote
+/// Supporting file bundled alongside `SKILL.md` inside a [`BodySkillSpec`] (such as
+/// `references/*.md` or `scripts/*.py`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodySkillFileSpec {
+    /// Relative POSIX path inside the skill directory (e.g. `"references/combat.md"` or `"scripts/mc_toolkit.py"`).
+    pub path: String,
+    /// UTF-8 file content uploaded verbatim to `BlobStore`.
+    pub content: String,
+    /// Preserves executable bit (`0o755`) when synced to `$OMACHINE_SKILLS_DIR/<skill>/<path>`.
+    #[serde(default)]
+    pub executable: bool,
+}
+
+/// Multi-file Skill handbook declared by a Body on handshake (mounted as an ephemeral remote
 /// `Skill` via `UpcallKind::Skill`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodySkillSpec {
@@ -160,8 +173,12 @@ pub struct BodySkillSpec {
     pub name: String,
     /// Concise Tier-1 summary (`<= 1024` chars).
     pub description: String,
-    /// Markdown body written as `SKILL.md`.
+    /// Markdown body written as `SKILL.md` (optional only when `files` already includes `SKILL.md`).
+    #[serde(default)]
     pub content: String,
+    /// Optional supporting files (`references/*`, `scripts/*`, etc.) bundled in this skill tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<BodySkillFileSpec>,
     /// Optional mounted capability interface prerequisites governing actor visibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<proto::InterfaceRequirement>,

@@ -10,11 +10,13 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, InvocationSurface,
-    KERNEL_GROUP_NAME, decode_capability_name, derive_cli_group_aliases, encode_capability_name,
-    format_cli_capability_command, is_valid_capability_name, is_valid_group_name,
-    is_workspace_shell_capability, link_capability_template, link_schema_descriptions,
-    namespace_remote_group, resolve_lock_keys, validate_capability_group_contracts,
+    AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, InvocationChannel,
+    InvocationSurface, KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, WORKSPACE_EXEC_OPERATION,
+    WORKSPACE_INTERFACE_NAME, decode_capability_name, derive_cli_group_aliases,
+    encode_capability_name, format_cli_capability_command, is_valid_capability_name,
+    is_valid_group_name, is_workspace_shell_capability, link_capability_template,
+    link_schema_descriptions, namespace_remote_group, resolve_lock_keys,
+    validate_capability_group_contracts,
 };
 use proto::control::BotCapabilityEntry;
 use proto::policy::BotPolicy;
@@ -89,6 +91,8 @@ pub struct InvokeContext {
     /// Authoritative read-only `Bot.labels` snapshot when invoked by a specialist `Bot`
     /// (empty map for Foreground).
     pub bot_labels: Arc<BTreeMap<String, String>>,
+    /// Channel through which this capability invocation arrived (`DirectTool` or `CliBridge`).
+    pub invocation_channel: InvocationChannel,
 }
 
 impl InvokeContext {
@@ -102,6 +106,7 @@ impl InvokeContext {
             heartbeat: Heartbeat::new(),
             bot_policy: None,
             bot_labels: Arc::clone(crate::hook::empty_bot_labels()),
+            invocation_channel: InvocationChannel::DirectTool,
         }
     }
 
@@ -116,6 +121,13 @@ impl InvokeContext {
     #[must_use]
     pub fn with_bot_labels(mut self, labels: Arc<BTreeMap<String, String>>) -> Self {
         self.bot_labels = labels;
+        self
+    }
+
+    /// Sets the [`InvocationChannel`] for this invocation (`DirectTool` or `CliBridge`).
+    #[must_use]
+    pub const fn with_invocation_channel(mut self, channel: InvocationChannel) -> Self {
+        self.invocation_channel = channel;
         self
     }
 }
@@ -166,15 +178,6 @@ pub struct CapabilityGroupMeta {
 
 pub use proto::capability::{GroupClaim, GroupInstructions};
 
-/// Channel through which a capability invocation arrives at the kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InvocationChannel {
-    /// Direct LLM JSON tool call inside a Foreground or Bot turn.
-    DirectTool,
-    /// Out-of-turn Bot capability invocation via the workspace `om-call` CLI bridge.
-    CliBridge,
-}
-
 /// Unsatisfied companion prerequisite for an explicitly requested Bot capability group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MissingGroupPrerequisite {
@@ -184,10 +187,76 @@ pub(crate) enum MissingGroupPrerequisite {
     NoOnlineProvider(proto::InterfaceRequirement),
 }
 
-/// Default group instructions synthesized when a group exposes `CliOnly` capabilities without
-/// custom group instructions so the Bot always knows how to invoke them via `om-call`.
-const DEFAULT_CLI_ONLY_INSTRUCTIONS: &str =
-    "Run `om-call <command> --help` inside `exec` to inspect arguments and invoke these commands.";
+fn find_mounted_workspace_exec_tool(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+    active: &BTreeMap<&str, Vec<&RegisteredCapability>>,
+) -> Option<String> {
+    for (group_name, entries) in active {
+        let is_ws = groups
+            .get(*group_name)
+            .and_then(|g| g.interface.as_ref())
+            .is_some_and(|iface| {
+                iface.name() == WORKSPACE_INTERFACE_NAME && iface.version().major == 1
+            });
+        if !is_ws {
+            continue;
+        }
+        for entry in entries {
+            let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
+            if raw_tool == WORKSPACE_EXEC_OPERATION && entry.encoded_spec.surface.is_direct() {
+                return Some(entry.encoded_spec.name.clone());
+            }
+        }
+    }
+    None
+}
+
+fn is_cli_bridge_disallowed_entry(
+    group_name: &str,
+    group_iface: Option<&proto::InterfaceContract>,
+    group_owner: Option<&SourceId>,
+    raw_tool: &str,
+    caller_source: Option<&SourceId>,
+) -> bool {
+    if group_name == KERNEL_GROUP_NAME && raw_tool == KERNEL_CAPABILITY_TALK {
+        return true;
+    }
+    if is_workspace_shell_capability(group_iface, raw_tool) {
+        return true;
+    }
+    if let (Some(owner), Some(caller)) = (group_owner, caller_source)
+        && owner == caller
+    {
+        return true;
+    }
+    false
+}
+
+/// Computes canonical short CLI aliases over the exact active group set that exposes at least one
+/// non-shell callable tool, guaranteeing 1:1 agreement between kernel prompts and `om-call`.
+fn derive_active_bot_cli_aliases(
+    groups: &BTreeMap<String, RegisteredGroupRecord>,
+    active: &BTreeMap<&str, Vec<&RegisteredCapability>>,
+) -> BTreeMap<String, String> {
+    derive_cli_group_aliases(active.iter().filter_map(|(&group_name, entries)| {
+        let rec = groups.get(group_name)?;
+        let iface = rec.interface.as_ref();
+        let has_non_shell = entries.iter().any(|entry| {
+            let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
+            !is_workspace_shell_capability(iface, raw_tool)
+        });
+        has_non_shell.then_some((group_name, iface))
+    }))
+}
+
+fn default_cli_only_instructions(exec_tool: Option<&str>) -> String {
+    match exec_tool {
+        Some(tool) => format!(
+            "Run `om-call <command> --help` inside `{tool}` to inspect arguments and invoke these commands."
+        ),
+        None => "Run `om-call <command> --help` inside your mounted workspace shell tool to inspect arguments and invoke these commands.".to_owned(),
+    }
+}
 
 /// Single-lock capability surface resolved once at the start of an actor turn.
 #[derive(Debug, Clone)]
@@ -481,12 +550,8 @@ fn project_bot_surface(
     groups: &BTreeMap<String, RegisteredGroupRecord>,
     active: &BTreeMap<&str, Vec<&RegisteredCapability>>,
 ) -> ProjectedBotSurface {
-    let aliases = derive_cli_group_aliases(active.keys().map(|group_name| {
-        (
-            *group_name,
-            groups.get(*group_name).and_then(|g| g.interface.as_ref()),
-        )
-    }));
+    let aliases = derive_active_bot_cli_aliases(groups, active);
+    let exec_tool = find_mounted_workspace_exec_tool(groups, active);
 
     let mut direct_specs = Vec::new();
     let mut cli_specs = Vec::new();
@@ -528,7 +593,7 @@ fn project_bot_surface(
                 capabilities: direct_names,
                 cli_capabilities: cli_commands,
                 instructions: clean_inst
-                    .unwrap_or_else(|| DEFAULT_CLI_ONLY_INSTRUCTIONS.to_owned()),
+                    .unwrap_or_else(|| default_cli_only_instructions(exec_tool.as_deref())),
             });
         }
     }
@@ -790,11 +855,6 @@ impl CapabilityRegistry {
         self.bot_surface_for(policy).capabilities
     }
 
-    /// Returns the sorted `Bot | Both` `CliOnly` [`CapabilitySpec`] set permitted by `policy`.
-    pub fn bot_cli_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
-        self.bot_surface_for(policy).cli_capabilities
-    }
-
     /// Returns sorted `(group, claim)` declarations of online `Bot | Both` groups for Foreground.
     pub fn bot_group_claims(&self) -> Arc<[GroupClaim]> {
         Arc::clone(
@@ -879,30 +939,40 @@ impl CapabilityRegistry {
     }
 
     /// Lists every active (`Direct` + `CliOnly`) capability callable by a Bot through the
-    /// workspace `om-call` bridge (`capability.bot_list`), excluding `workspace@1.x` `exec`/`proc`.
+    /// workspace `om-call` bridge (`capability.bot_list`), excluding `workspace@1.x` `exec`/`proc`,
+    /// `kernel.talk` (scripts use `om-call notify`), and self-reentrant tools owned by `caller_source`.
     pub(crate) fn bot_callable_capabilities_for(
         &self,
         policy: &BotPolicy,
+        caller_source: Option<&SourceId>,
     ) -> Vec<BotCapabilityEntry> {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = resolve_active_bot_groups(&state.groups, Some(policy));
+        let aliases = derive_active_bot_cli_aliases(&state.groups, &active);
         let mut out = Vec::new();
         for (group_name, entries) in active {
-            let iface = state
-                .groups
-                .get(group_name)
-                .and_then(|group| group.interface.clone());
+            let group_rec = state.groups.get(group_name);
+            let iface = group_rec.and_then(|group| group.interface.clone());
+            let owner = group_rec.and_then(|group| group.owner_node.as_ref().map(|(src, _)| src));
+            let alias = aliases.get(group_name).cloned();
             for entry in entries {
                 let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
-                if is_workspace_shell_capability(iface.as_ref(), raw_tool) {
+                if is_cli_bridge_disallowed_entry(
+                    group_name,
+                    iface.as_ref(),
+                    owner,
+                    raw_tool,
+                    caller_source,
+                ) {
                     continue;
                 }
                 out.push(BotCapabilityEntry {
                     name: entry.encoded_spec.name.clone(),
                     group: group_name.to_owned(),
+                    alias: alias.clone(),
                     interface: iface.clone(),
                     description: entry.encoded_spec.description.clone(),
                     params_schema: entry.encoded_spec.params_schema.clone(),
@@ -1305,13 +1375,15 @@ impl CapabilityRegistry {
         caller: &Caller,
         policy: Option<&BotPolicy>,
         channel: InvocationChannel,
+        caller_source: Option<&SourceId>,
     ) -> std::result::Result<ResolvedCapability, CapabilityRejection> {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((exposure, resolved)) = state.by_encoded_name.get(encoded_name) else {
-            let visible_names = collect_visible_names(&state, caller, policy, channel);
+            let visible_names =
+                collect_visible_names(&state, caller, policy, channel, caller_source);
             return Err(build_not_found_rejection(encoded_name, &visible_names));
         };
 
@@ -1361,28 +1433,37 @@ impl CapabilityRegistry {
                 if channel == InvocationChannel::DirectTool
                     && resolved.capability.spec().surface == InvocationSurface::CliOnly
                 {
-                    let aliases = derive_cli_group_aliases(active.keys().map(|g| {
-                        (
-                            *g,
-                            state.groups.get(*g).and_then(|rec| rec.interface.as_ref()),
-                        )
-                    }));
+                    let aliases = derive_active_bot_cli_aliases(&state.groups, &active);
                     let cli_command = format_cli_capability_command(
                         aliases.get(group_name).map(String::as_str),
                         raw_tool_name,
                     );
+                    let exec_tool = find_mounted_workspace_exec_tool(&state.groups, &active);
                     return Err(CapabilityRejection::CliOnlyTool {
                         name: encoded_name.to_owned(),
                         cli_command,
+                        exec_tool,
                     });
                 }
                 if channel == InvocationChannel::CliBridge {
-                    let group_iface = state
-                        .groups
-                        .get(group_name)
-                        .and_then(|rec| rec.interface.as_ref());
+                    if group_name == KERNEL_GROUP_NAME && raw_tool_name == KERNEL_CAPABILITY_TALK {
+                        return Err(CapabilityRejection::CliBridgeTalkDisallowed {
+                            name: encoded_name.to_owned(),
+                        });
+                    }
+                    let group_rec = state.groups.get(group_name);
+                    let group_iface = group_rec.and_then(|rec| rec.interface.as_ref());
                     if is_workspace_shell_capability(group_iface, raw_tool_name) {
                         return Err(CapabilityRejection::NestedWorkspaceExec {
+                            name: encoded_name.to_owned(),
+                        });
+                    }
+                    let group_owner =
+                        group_rec.and_then(|rec| rec.owner_node.as_ref().map(|(src, _)| src));
+                    if let (Some(owner), Some(caller_src)) = (group_owner, caller_source)
+                        && owner == caller_src
+                    {
+                        return Err(CapabilityRejection::CliBridgeSelfReentrant {
                             name: encoded_name.to_owned(),
                         });
                     }
@@ -1618,6 +1699,7 @@ fn collect_visible_names<'a>(
     caller: &Caller,
     policy: Option<&BotPolicy>,
     channel: InvocationChannel,
+    caller_source: Option<&SourceId>,
 ) -> Vec<&'a str> {
     match caller {
         Caller::Foreground => state
@@ -1629,16 +1711,21 @@ fn collect_visible_names<'a>(
             let active = resolve_active_bot_groups(&state.groups, policy);
             let mut names = Vec::new();
             for (group_name, entries) in active {
-                let iface = state
-                    .groups
-                    .get(group_name)
-                    .and_then(|rec| rec.interface.as_ref());
+                let group_rec = state.groups.get(group_name);
+                let iface = group_rec.and_then(|rec| rec.interface.as_ref());
+                let owner = group_rec.and_then(|rec| rec.owner_node.as_ref().map(|(src, _)| src));
                 for entry in entries {
                     let include = match channel {
                         InvocationChannel::DirectTool => entry.encoded_spec.surface.is_direct(),
                         InvocationChannel::CliBridge => {
                             let (_, raw_tool) = decode_capability_name(&entry.encoded_spec.name);
-                            !is_workspace_shell_capability(iface, raw_tool)
+                            !is_cli_bridge_disallowed_entry(
+                                group_name,
+                                iface,
+                                owner,
+                                raw_tool,
+                                caller_source,
+                            )
                         }
                     };
                     if include {

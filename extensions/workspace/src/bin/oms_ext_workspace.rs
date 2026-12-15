@@ -16,6 +16,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use om_ext_workspace::env::{
@@ -379,13 +380,17 @@ fn resolve_default_workdir(args: &ServeArgs, fallback_dir: Option<PathBuf>) -> R
     Ok(dir)
 }
 
+const WORKSPACE_CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
+
 fn resolve_daemon_config(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
     let standalone_mode =
         !args.endpoints.is_empty() || args.token.is_some() || args.token_file.is_some();
 
     if !standalone_mode && has_supervised_env() {
         let supervised = try_load_supervised_env().map_err(WorkspaceError::InvalidArgument)?;
-        let omachine = supervised.build_client().map_err(|err| {
+        let mut client_cfg = ClientConfig::new(&supervised.endpoint, supervised.token.as_str());
+        client_cfg.request_timeout = WORKSPACE_CLIENT_REQUEST_TIMEOUT;
+        let omachine = OMachineClient::new(client_cfg).map_err(|err| {
             WorkspaceError::Transport(format!("build OMachineClient failed: {err}"))
         })?;
         let default_workdir =
@@ -435,6 +440,7 @@ fn resolve_daemon_config(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
 
     let mut client_cfg = ClientConfig::with_endpoints(args.endpoints.clone(), token.as_str());
     client_cfg.allow_insecure_http = args.allow_insecure_http;
+    client_cfg.request_timeout = WORKSPACE_CLIENT_REQUEST_TIMEOUT;
     let omachine = OMachineClient::new(client_cfg)
         .map_err(|err| WorkspaceError::Transport(format!("build OMachineClient failed: {err}")))?;
 

@@ -25,8 +25,10 @@ pub mod client;
 #[cfg(feature = "host")]
 pub mod blob_bridge;
 #[cfg(feature = "host")]
+#[doc(hidden)]
 pub mod call_bridge;
 #[cfg(feature = "host")]
+#[doc(hidden)]
 pub mod call_cli;
 #[cfg(feature = "host")]
 mod handler;
@@ -51,12 +53,6 @@ pub mod spool;
 pub use blob_bridge::{
     PullBlobRequest, PullBlobResponse, PushBlobOutput, PushBlobRequest, PushBlobResponse,
     detect_mime, pull_blob, push_blob,
-};
-#[cfg(feature = "host")]
-pub use call_bridge::{
-    BridgeBlobFileArg, BridgeCapabilityItem, BridgeErrorBody, BridgeInvokeRequest,
-    BridgeInvokeResponse, BridgeListResponse, BridgeNotifyRequest, BridgeNotifyResponse,
-    BridgeSavedBlob, CallBridge, CallSessionLease, MaterializedCallBin, materialize_om_call_bin,
 };
 #[cfg(feature = "client")]
 pub use client::WorkspaceControlClient;
