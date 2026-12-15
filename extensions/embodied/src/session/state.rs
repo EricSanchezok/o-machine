@@ -20,6 +20,7 @@ use crate::cerebellum::ResolvedCerebellum;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{BodyHandshake, CerebellumTrajectoryRun, Directive, SessionState, Utterance};
 use crate::host_port::EmbodiedHostPort;
+use crate::session::activity::ActivityTracker;
 use crate::session::control_loop::LatestPerceptionSlot;
 use crate::session::escalation::EscalationGate;
 use crate::session::hysteresis::{CommittedAxisValue, HysteresisPolicy};
@@ -251,6 +252,7 @@ pub(super) struct BodySession {
     pub(super) last_action_chunk: Option<LastDispatchedChunk>,
     pub(super) axis_commits: BTreeMap<String, CommittedAxisValue>,
     pub(super) steady_state: SteadyStateTracker,
+    pub(super) activity: ActivityTracker,
     pub(super) escalation_gate: EscalationGate,
     pub(super) dialogue: DialogueWatermarkState,
     pub(super) recorder: SessionRecorder,
@@ -295,6 +297,7 @@ impl BodySession {
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
             steady_state: SteadyStateTracker::default(),
+            activity: ActivityTracker::default(),
             escalation_gate: EscalationGate::default(),
             dialogue: DialogueWatermarkState::default(),
             recorder: SessionRecorder::new(trace_capacity),
@@ -418,6 +421,7 @@ impl BodySession {
         self.is_default_activity = false;
         self.axis_commits.clear();
         self.steady_state.reset();
+        self.activity.reset_silent();
         self.directive_revision = self.directive_revision.saturating_add(1);
         if matches!(
             self.state,

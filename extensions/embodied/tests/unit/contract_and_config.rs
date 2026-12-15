@@ -39,8 +39,8 @@ fn manifest_enforces_least_privilege_and_zero_required_config() -> TestResult {
     assert!(perms.syscalls.contains(&SyscallScope::Storage));
     assert!(perms.syscalls.contains(&SyscallScope::Secrets));
     assert!(perms.syscalls.contains(&SyscallScope::BotControl));
+    assert!(perms.syscalls.contains(&SyscallScope::TimelineRead));
     assert!(!perms.syscalls.contains(&SyscallScope::TimelineSubmit));
-    assert!(!perms.syscalls.contains(&SyscallScope::TimelineRead));
     assert!(!perms.syscalls.contains(&SyscallScope::Inference));
     assert!(!perms.syscalls.contains(&SyscallScope::Prompt));
 
@@ -1309,5 +1309,45 @@ fn handshake_multi_file_body_skill_spec_validation_and_roundtrip() -> TestResult
     let mut empty = valid;
     empty.skills[0].content.clear();
     assert!(validate_body_handshake(&empty, 32).is_err());
+    Ok(())
+}
+
+#[test]
+fn body_activity_envelope_roundtrips_cleanly() -> TestResult {
+    use om_ext_embodied::{BodyActivityEvent, BodyActivityPhase, BodyOutboundEnvelope};
+
+    let env = BodyOutboundEnvelope::Activity(BodyActivityEvent {
+        phase: BodyActivityPhase::ToolRunning,
+        turn_id: Some(7),
+        tool_name: Some("ext_workspace_ws__exec".to_owned()),
+        tool_hint: Some("om-call minecraft design_blueprint dry_run".to_owned()),
+        started_at_ms: Some(1_700_000_000_000),
+        timestamp_ms: 1_700_000_001_250,
+    });
+    let val = serde_json::to_value(&env)?;
+    assert_eq!(val["type"], "body.activity");
+    assert_eq!(val["phase"], "tool_running");
+    assert_eq!(val["turn_id"], 7);
+    assert_eq!(val["tool_name"], "ext_workspace_ws__exec");
+    assert_eq!(
+        val["tool_hint"],
+        "om-call minecraft design_blueprint dry_run"
+    );
+    let decoded: BodyOutboundEnvelope = serde_json::from_value(val)?;
+    assert_eq!(decoded, env);
+
+    let idle = BodyOutboundEnvelope::Activity(BodyActivityEvent {
+        phase: BodyActivityPhase::Idle,
+        turn_id: None,
+        tool_name: None,
+        tool_hint: None,
+        started_at_ms: None,
+        timestamp_ms: 1_700_000_002_000,
+    });
+    let idle_val = serde_json::to_value(&idle)?;
+    assert_eq!(idle_val["type"], "body.activity");
+    assert_eq!(idle_val["phase"], "idle");
+    assert!(idle_val.get("tool_name").is_none());
+    assert!(idle_val.get("tool_hint").is_none());
     Ok(())
 }

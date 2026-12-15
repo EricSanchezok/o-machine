@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::body::transport::frame::DecodedMediaFrame;
 use crate::contract::{
-    BODY_PROTOCOL_VERSION, BodyControlCommand, BodyControlMode, BodyEvent, BodyExecuteAck,
-    BodyExecuteCommand, BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand,
+    BODY_PROTOCOL_VERSION, BodyActivityEvent, BodyControlCommand, BodyControlMode, BodyEvent,
+    BodyExecuteAck, BodyExecuteCommand, BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand,
     BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyToolCancelCommand,
     BodyToolProgress, BodyToolResult, EmbodiedError, Result, validate_body_handshake,
 };
@@ -105,6 +105,11 @@ impl BodyConnectionHandle {
     /// Sends cooperative cancellation for an in-flight tool call.
     pub(crate) async fn cancel_tool(&self, cmd: BodyToolCancelCommand) -> Result<()> {
         self.send(BodyOutboundEnvelope::ToolCancel(cmd)).await
+    }
+
+    /// Best-effort non-blocking sideband `body.activity` push (never back-pressures `SignalBus`).
+    pub(crate) fn try_send_activity(&self, event: BodyActivityEvent) {
+        let _ = self.tx.try_send(BodyOutboundEnvelope::Activity(event));
     }
 
     /// Actively closes this Body transport connection.

@@ -51,11 +51,11 @@ pub use client::{EmbodiedControlClient, EmbodiedControlHandle, EmbodiedControlTr
 pub use config::EmbodiedRuntimeConfig;
 pub use contract::{
     ActionChunkPayload, ActionDimensionSpec, ActionMode, ActionSpaceSpec, ActiveExecution,
-    AttachToolArgs, BODY_PROTOCOL_VERSION, BodyBindCerebellumRequest, BodyBlobAttachment,
-    BodyControlCommand, BodyControlMode, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
-    BodyExecutePayload, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyIdRequest,
-    BodyInboundEnvelope, BodyInvokeToolCommand, BodyListRequest, BodyListResponse,
-    BodyOutboundEnvelope, BodyPatchRequest, BodyPerceptionFrame, BodyProjection,
+    AttachToolArgs, BODY_PROTOCOL_VERSION, BodyActivityEvent, BodyActivityPhase,
+    BodyBindCerebellumRequest, BodyBlobAttachment, BodyControlCommand, BodyControlMode, BodyEvent,
+    BodyExecuteAck, BodyExecuteCommand, BodyExecutePayload, BodyExecuteStatus, BodyHandshake,
+    BodyHandshakeAck, BodyIdRequest, BodyInboundEnvelope, BodyInvokeToolCommand, BodyListRequest,
+    BodyListResponse, BodyOutboundEnvelope, BodyPatchRequest, BodyPerceptionFrame, BodyProjection,
     BodyProjectionContext, BodyProjectionTopic, BodySafetyLockRequest, BodySenseRequest,
     BodySenseRpcRequest, BodySenseRpcResponse, BodySetEnabledRequest, BodySkillFileSpec,
     BodySkillSpec, BodySpec, BodySummary, BodyTokenCreateResponse, BodyToolCancelCommand,

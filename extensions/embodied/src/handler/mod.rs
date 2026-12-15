@@ -370,8 +370,13 @@ impl EmbodiedManager {
             .with_capability_groups(vec![Self::base_capability_group()])
             .with_hooks(Self::hooks())
             .with_signal_filter(
-                SignalFilter::topics([SignalTopic::Bots, SignalTopic::Auth, SignalTopic::Custom])
-                    .with_exclude_self(true),
+                SignalFilter::topics([
+                    SignalTopic::Bots,
+                    SignalTopic::Auth,
+                    SignalTopic::Custom,
+                    SignalTopic::Stream,
+                ])
+                .with_exclude_self(true),
             )
             .with_signal_specs(signal_specs(&signal_prefix))
             .with_control_services(control_services)
@@ -1229,6 +1234,13 @@ impl ExtensionHandler for EmbodiedManager {
                     let label = format!("{source_id}/{token_id} ({reason})");
                     self.sessions.on_auth_token_revoked(&label).await;
                 }
+            }
+            Signal::Stream {
+                actor: proto::Actor::Bot { id: bot_id, .. },
+                turn_id,
+                frame,
+            } => {
+                self.sessions.on_bot_stream_frame(&bot_id, turn_id, &frame);
             }
             Signal::Custom(custom) => {
                 self.sessions

@@ -114,3 +114,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0044 — Domain-Agnostic Steady-State Decision Continuation](0044-embodied-steady-state-decision-continuation.md)
 - [0045 — Host-Managed Self-Administration Extension (`extensions/ops`)](0045-host-managed-self-ops-extension.md)
 - [0046 — CLI-First Capability Bridge (`om-call`), Group Prerequisites & Standalone-CLI Boundary](0046-cli-first-capability-bridge-and-group-prerequisites.md)
+- [0047 — Sideband Brain Activity Telemetry (`body.activity`) for Embodied Bodies](0047-embodied-sideband-brain-activity-telemetry.md)

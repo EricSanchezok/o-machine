@@ -854,4 +854,49 @@ pub enum BodyOutboundEnvelope {
         /// Sender timestamp in Unix ms.
         timestamp_ms: i64,
     },
+    /// Fire-and-forget System-2 Brain activity milestone (`thinking` / `tool_running` /
+    /// `responding` / `idle`) forwarded strictly as one-way sideband telemetry.
+    #[serde(rename = "body.activity")]
+    Activity(BodyActivityEvent),
+}
+
+/// Maximum character length of [`BodyActivityEvent::tool_hint`].
+pub const MAX_ACTIVITY_TOOL_HINT_CHARS: usize = 80;
+
+/// Coarse-grained System-2 Brain inference phase forwarded over `body.activity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyActivityPhase {
+    /// Brain turn is active and deliberating (or digesting tool output).
+    Thinking,
+    /// Brain has an in-flight capability call.
+    ToolRunning,
+    /// Brain is composing or sending its reply.
+    Responding,
+    /// Brain turn finished, cancelled, failed, or the Body lease detached.
+    Idle,
+}
+
+/// Domain-agnostic one-way sideband Brain activity milestone (`body.activity`).
+///
+/// Carries only coarse phase transitions plus a scrubbed, non-secret `tool_hint` — never raw
+/// reasoning text, transcripts, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyActivityEvent {
+    /// Current System-2 phase.
+    pub phase: BodyActivityPhase,
+    /// Active specialist Bot turn sequence when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    /// Canonical capability name when `phase == BodyActivityPhase::ToolRunning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Scrubbed, non-secret short hint (`<= 80` chars) derived strictly from allowlisted fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_hint: Option<String>,
+    /// Unix ms timestamp when the current turn started (if active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// Server-stamped Unix ms timestamp when this milestone was emitted.
+    pub timestamp_ms: i64,
 }

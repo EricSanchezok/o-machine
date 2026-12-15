@@ -29,12 +29,12 @@ use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_embodied::{
-    ActionMode, BODY_PROTOCOL_VERSION, BodyControlCommand, BodyEvent, BodyExecuteAck,
-    BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope,
-    BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame, BodyProjectionContext,
-    BodySenseRequest, BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
-    EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager, EmbodiedRuntimeConfig,
-    MediaFrameCodec, MediaFrameHeader, MediaKindByte,
+    ActionMode, BODY_PROTOCOL_VERSION, BodyActivityEvent, BodyControlCommand, BodyEvent,
+    BodyExecuteAck, BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck,
+    BodyInboundEnvelope, BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame,
+    BodyProjectionContext, BodySenseRequest, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
+    BodyToolResult, EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager,
+    EmbodiedRuntimeConfig, MediaFrameCodec, MediaFrameHeader, MediaKindByte,
 };
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
@@ -1011,6 +1011,7 @@ pub(crate) struct MockWsBody {
     pub(crate) executes: Arc<Mutex<Vec<BodyExecuteCommand>>>,
     pub(crate) controls: Arc<Mutex<Vec<BodyControlCommand>>>,
     pub(crate) projection_contexts: Arc<Mutex<Vec<BodyProjectionContext>>>,
+    pub(crate) activities: Arc<Mutex<Vec<BodyActivityEvent>>>,
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
@@ -1055,6 +1056,7 @@ impl MockWsBody {
         let executes = Arc::new(Mutex::new(Vec::new()));
         let controls = Arc::new(Mutex::new(Vec::new()));
         let projection_contexts = Arc::new(Mutex::new(Vec::new()));
+        let activities = Arc::new(Mutex::new(Vec::new()));
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
@@ -1065,6 +1067,7 @@ impl MockWsBody {
 
         let executes_bg = Arc::clone(&executes);
         let projection_contexts_bg = Arc::clone(&projection_contexts);
+        let activities_bg = Arc::clone(&activities);
         let controls_bg = Arc::clone(&controls);
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
@@ -1211,6 +1214,9 @@ impl MockWsBody {
                                 BodyOutboundEnvelope::ProjectionContext(ctx) => {
                                     projection_contexts_bg.lock().await.push(ctx);
                                 }
+                                BodyOutboundEnvelope::Activity(ev) => {
+                                    activities_bg.lock().await.push(ev);
+                                }
                                 BodyOutboundEnvelope::Ping { timestamp_ms } => {
                                     if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::Pong { timestamp_ms }) {
                                         let _ = tx_bg.send(Message::Text(s.into())).await;
@@ -1230,6 +1236,7 @@ impl MockWsBody {
             executes,
             controls,
             projection_contexts,
+            activities,
             tool_calls,
             tool_cancels,
             tool_delay_ms,

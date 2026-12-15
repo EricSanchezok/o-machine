@@ -10,6 +10,7 @@
 //! - Modularized across `state`, `steady_state`, `reconnect`, `takeover`, `dialogue`, `observe`,
 //!   `escalation_dispatch`, `control_loop`, `escalation`, `hysteresis`, and `recorder`.
 
+pub(crate) mod activity;
 pub(crate) mod control_loop;
 mod dialogue;
 pub(crate) mod escalation;
@@ -26,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use proto::capability::{InvocationChannel, encode_remote_capability_name, namespace_remote_group};
-use proto::event::Part;
+use proto::event::{Part, StreamFrame};
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
 use tokio::sync::{Mutex, oneshot};
@@ -485,7 +486,7 @@ impl SessionCoordinator {
         sync_label: bool,
     ) -> Result<SessionSnapshot> {
         let body_id = self.resolve_target_body(caller_bot, explicit_body_id, label_body_id)?;
-        let (prev_bot, rev, reset_pair, was_clearable_emergency_hold) = {
+        let (prev_bot, rev, reset_pair, was_clearable_emergency_hold, idle_activity) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -517,13 +518,26 @@ impl SessionCoordinator {
             session.escalation_gate.reset_for_new_directive();
             session.dialogue.reset_for_new_lease();
             session.bot_turn_active = None;
+            let idle_activity = session.activity.on_turn_ended(self.now_ms());
             let prev = session.bound_bot_id.take();
             let reset = session
                 .last_used_cerebellum_id
                 .take()
                 .map(|cid| (cid, session.remote_session_id.clone()));
-            (prev, rev, reset, was_clearable_emergency_hold)
+            (
+                prev,
+                rev,
+                reset,
+                was_clearable_emergency_hold,
+                idle_activity,
+            )
         };
+
+        if let Some(event) = idle_activity
+            && let Some(handle) = self.bodies.connection_handle(&body_id)
+        {
+            handle.try_send_activity(event);
+        }
 
         self.stop_dialogue_worker(&body_id).await;
         if sync_label && let Some(bot_id) = prev_bot {
@@ -1748,41 +1762,91 @@ impl SessionCoordinator {
     }
 
     /// Marks the bound specialist Bot as actively inside an inference turn so Turn-Scoped Brain
-    /// Yield applies to actuating domain tools invoked during this turn.
+    /// Yield applies to actuating domain tools invoked during this turn, and pushes a sideband
+    /// `body.activity(thinking)` milestone to each attached Body.
     pub(crate) fn on_bot_turn_started(&self, bot_id: &BotId) {
-        let mut sessions = self
-            .sessions
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for session in sessions.values_mut() {
-            if session.bound_bot_id.as_ref() == Some(bot_id) {
-                session.bot_turn_active = Some(true);
+        let now_ms = self.now_ms();
+        let outbound: Vec<(String, crate::contract::BodyActivityEvent)> = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .iter_mut()
+                .filter(|(_, s)| s.bound_bot_id.as_ref() == Some(bot_id))
+                .filter_map(|(body_id, s)| {
+                    s.bot_turn_active = Some(true);
+                    s.activity
+                        .on_turn_started(now_ms)
+                        .map(|ev| (body_id.clone(), ev))
+                })
+                .collect()
+        };
+        for (body_id, event) in outbound {
+            if let Some(handle) = self.bodies.connection_handle(&body_id) {
+                handle.try_send_activity(event);
+            }
+        }
+    }
+
+    /// Forwards coalesced `SignalTopic::Stream` frames for an attached specialist Bot into
+    /// fire-and-forget `body.activity` telemetry without ever leaking raw reasoning/text payloads.
+    pub(crate) fn on_bot_stream_frame(&self, bot_id: &BotId, turn_id: u64, frame: &StreamFrame) {
+        let now_ms = self.now_ms();
+        let outbound: Vec<(String, crate::contract::BodyActivityEvent)> = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .iter_mut()
+                .filter(|(_, s)| s.bound_bot_id.as_ref() == Some(bot_id))
+                .filter_map(|(body_id, s)| {
+                    s.activity
+                        .on_stream_frame(turn_id, frame, now_ms)
+                        .map(|ev| (body_id.clone(), ev))
+                })
+                .collect()
+        };
+        for (body_id, event) in outbound {
+            if let Some(handle) = self.bodies.connection_handle(&body_id) {
+                handle.try_send_activity(event);
             }
         }
     }
 
     /// Releases Turn-Scoped Brain Yield immediately when the bound specialist Bot finishes its
     /// turn (`Idle`, `Failed`, or `Cancelled`) so System-1 resumes seamlessly without ever getting
-    /// stuck paused.
+    /// stuck paused, and emits sideband `body.activity(idle)`.
     pub(crate) fn on_bot_turn_ended(&self, bot_id: &BotId) {
         let now_ms = self.now_ms();
-        let slots_to_wake: Vec<Arc<LatestPerceptionSlot>> = {
+        let mut slots_to_wake: Vec<Arc<LatestPerceptionSlot>> = Vec::new();
+        let mut outbound: Vec<(String, crate::contract::BodyActivityEvent)> = Vec::new();
+        {
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sessions
-                .values_mut()
-                .filter(|s| s.bound_bot_id.as_ref() == Some(bot_id))
-                .filter_map(|s| {
-                    s.bot_turn_active = Some(false);
-                    s.release_brain_turn_yield_if_ready(now_ms, true)
-                        .then(|| Arc::clone(&s.perception_slot))
-                })
-                .collect()
-        };
+            for (body_id, s) in sessions
+                .iter_mut()
+                .filter(|(_, s)| s.bound_bot_id.as_ref() == Some(bot_id))
+            {
+                s.bot_turn_active = Some(false);
+                if s.release_brain_turn_yield_if_ready(now_ms, true) {
+                    slots_to_wake.push(Arc::clone(&s.perception_slot));
+                }
+                if let Some(ev) = s.activity.on_turn_ended(now_ms) {
+                    outbound.push((body_id.clone(), ev));
+                }
+            }
+        }
         for slot in slots_to_wake {
             slot.wake();
+        }
+        for (body_id, event) in outbound {
+            if let Some(handle) = self.bodies.connection_handle(&body_id) {
+                handle.try_send_activity(event);
+            }
         }
     }
 
