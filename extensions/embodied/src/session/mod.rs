@@ -54,7 +54,9 @@ use crate::session::state::{
     BodySession, BrainCallGuard, ControlTickContext, KnownLabel, LastDispatchedChunk,
     LoopTaskHandle, ToolLeaseGuard, bodies_bound_to_bot,
 };
-use crate::session::steady_state::{CommittedDecision, SteadyStateAction};
+use crate::session::steady_state::{
+    CommittedDecision, ContinuationFingerprints, SteadyStateAction,
+};
 
 /// Outcome of `set_directive`: either applied normally or intercepted pre-commit by newer
 /// relevant dialogue / pending dialogue tail.
@@ -1551,7 +1553,8 @@ impl SessionCoordinator {
     }
 
     /// Checks whether the current perception tick can continue holding the committed decision in
-    /// steady state without invoking the remote Cerebellum.
+    /// steady-state, single-option quiet, or event-driven cruise mode without invoking the remote
+    /// Cerebellum.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_steady_state_continuation(
         &self,
@@ -1560,7 +1563,7 @@ impl SessionCoordinator {
         directive_revision: u64,
         control_revision: u64,
         cerebellum_id: &str,
-        fingerprint: [u8; 32],
+        fingerprints: ContinuationFingerprints,
         options: &[crate::contract::DiscreteOption],
         decision_axes: &[crate::contract::DecisionAxisSpec],
         active_execution: Option<&crate::contract::ActiveExecution>,
@@ -1586,7 +1589,7 @@ impl SessionCoordinator {
             directive_revision,
             control_revision,
             cerebellum_id,
-            fingerprint,
+            fingerprints,
             options,
             decision_axes,
             active_execution,
@@ -1601,6 +1604,7 @@ impl SessionCoordinator {
             }
             SteadyStateAction::CoastWithKeepalive {
                 record_entry_trace,
+                mode: coast_mode,
                 decision,
                 ..
             } => {
@@ -1612,6 +1616,7 @@ impl SessionCoordinator {
                 SteadyStateAction::CoastWithKeepalive {
                     step_sequence,
                     record_entry_trace,
+                    mode: coast_mode,
                     decision,
                 }
             }
@@ -1643,13 +1648,16 @@ impl SessionCoordinator {
         Some(s.step_sequence)
     }
 
-    /// Advances or starts the steady-state streak after a clean, non-escalating Cerebellum tick.
+    /// Advances or starts the steady-state, single-option quiet, and cruise continuation streaks
+    /// after a clean, non-escalating Cerebellum tick.
     pub(crate) fn record_steady_state_sample(
         &self,
         body_id: &str,
-        fingerprint: [u8; 32],
+        fingerprints: ContinuationFingerprints,
         decision: CommittedDecision,
+        active_execution: Option<&crate::contract::ActiveExecution>,
     ) {
+        let now_ms = self.now_ms();
         let mut sessions = self
             .sessions
             .write()
@@ -1661,7 +1669,8 @@ impl SessionCoordinator {
                 && s.control_revision == decision.control_revision
                 && !s.escalation_gate.has_pending()
             {
-                s.steady_state.record_decision(fingerprint, decision);
+                s.steady_state
+                    .record_decision(fingerprints, decision, active_execution, now_ms);
             } else {
                 s.steady_state.reset();
             }

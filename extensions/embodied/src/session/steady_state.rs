@@ -2,22 +2,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Domain-agnostic steady-state decision continuation ("coasting"):
+//! Domain-agnostic steady-state, single-option quiet, and event-driven cruise decision
+//! continuation ("coasting"):
 //!
-//! When a Body emits `STEADY_STATE_THRESHOLD` (`8`) consecutive perception frames whose
-//! normalized substantive decision context (directive, state, options, decision axes, topics,
-//! cues, active execution status, tensors, and vision frames — stripped of purely volatile
-//! clock/age/micro-jitter telemetry) produces the exact same discrete/structured decision with
-//! zero pending escalations or stalls, the session continues holding that committed decision
-//! without invoking the remote Cerebellum (`0 ms`, `0` tokens).
-//!
-//! While coasting:
-//! - Periodic local `body.execute` keepalives (`STEADY_STATE_KEEPALIVE_MS`) keep any Body's
-//!   System-0 deadman watchdog satisfied while preserving instant safety fail-stop on real
-//!   transport or daemon outages.
-//! - Any substantive change (or stall, revision change, missing option/axis, non-accepted
-//!   keepalive ack, or state transition) resets the tracker and wakes the remote Cerebellum
-//!   immediately on that tick.
+//! 1. **Substantive Steady-State Continuation (`STEADY_STATE_THRESHOLD = 3`)**:
+//!    When a Body emits `3` consecutive perception frames whose normalized substantive decision
+//!    context (stripped of purely volatile clock/age/countdown/micro-jitter telemetry) produces
+//!    the exact same discrete/structured decision with zero pending escalations or stalls, the
+//!    session holds that committed decision locally (`0 ms`, `0` tokens) with periodic local
+//!    `body.execute` keepalives (`STEADY_STATE_KEEPALIVE_MS`). Any substantive shift wakes the
+//!    remote Cerebellum immediately (`0 ms`).
+//! 2. **Single-Option Quiet Continuation (`SINGLE_OPTION_QUIET_THRESHOLD = 1`)**:
+//!    When there is only one valid action option, zero active topics, zero sensory cues, zero
+//!    vision frames, and no stall, once the Cerebellum has committed its decision (including any
+//!    multi-choice decision axes) under that quiet structure, the session continues holding that
+//!    decision locally (`0 ms`, `0` tokens) until a second option, topic, cue, axis-choice change,
+//!    stall, or revision change arrives (`0 ms` wakeup).
+//! 3. **Event-Driven Smooth-Cruise Continuation (`CRUISE_RECHECK_MS = 2_000 ms`)**:
+//!    While an `active_execution` is actively progressing across frames (`substantive` fingerprint
+//!    advancing) with `committed.option_id == exec.action_id` confirmed across `>= 2` remote ticks,
+//!    zero cues, zero `High`/`Urgent` topics, zero vision frames, and an unchanged menu/topic/axis
+//!    structure (`cruise` fingerprint), remote re-evaluation is throttled to `CRUISE_RECHECK_MS`
+//!    while preserving `0 ms` immediate wakeup on any cue, high-urgency topic, option/topic/axis
+//!    change, completion, stall, or revision bump.
 
 use std::collections::BTreeMap;
 
@@ -26,15 +33,57 @@ use sha2::{Digest as _, Sha256};
 
 use crate::contract::{
     ActionMode, ActiveExecution, CerebellumStepRequest, DecisionAxisSpec, DiscreteOption,
+    EscalationUrgency,
 };
 
-/// Consecutive unchanged ticks with identical decision required before entering steady-state
-/// continuation.
-pub(crate) const STEADY_STATE_THRESHOLD: u32 = 8;
+/// Consecutive unchanged ticks with identical decision required before entering substantive
+/// steady-state continuation.
+pub(crate) const STEADY_STATE_THRESHOLD: u32 = 3;
+
+/// Remote confirmations required under an unchanged single-option quiet menu before local
+/// continuation begins.
+pub(crate) const SINGLE_OPTION_QUIET_THRESHOLD: u32 = 1;
+
+/// Consecutive remote confirmations of an actively progressing `active_execution` required before
+/// event-driven cruise throttling engages.
+pub(crate) const CRUISE_STREAK_THRESHOLD: u32 = 2;
+
+/// Interval between routine remote Cerebellum rechecks during smooth active cruise.
+pub(crate) const CRUISE_RECHECK_MS: i64 = 2_000;
 
 /// Interval between lightweight local `body.execute` keepalives while coasting so Body-side
 /// System-0 deadman watchdogs stay alive without spamming transport or trace rings.
 pub(crate) const STEADY_STATE_KEEPALIVE_MS: i64 = 5_000;
+
+/// Active local continuation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContinuationMode {
+    Substantive,
+    SingleOptionQuiet,
+    Cruise,
+}
+
+impl ContinuationMode {
+    #[must_use]
+    pub(crate) const fn entry_note(self) -> &'static str {
+        match self {
+            Self::Substantive => "steady-state continuation active after 3 unchanged ticks",
+            Self::SingleOptionQuiet => {
+                "single-option quiet continuation active (1 option, 0 topics, 0 cues)"
+            }
+            Self::Cruise => "event-driven cruise continuation active (2000ms recheck)",
+        }
+    }
+}
+
+/// Multi-layer deterministic fingerprints computed per control tick for steady-state, single-option
+/// quiet, and event-driven cruise continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContinuationFingerprints {
+    pub(crate) substantive: [u8; 32],
+    pub(crate) single_option_quiet: Option<[u8; 32]>,
+    pub(crate) cruise: Option<[u8; 32]>,
+}
 
 /// Snapshot of a committed discrete/structured decision held across steady-state continuation.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,48 +96,62 @@ pub(crate) struct CommittedDecision {
     pub(crate) params: Map<String, Value>,
 }
 
-/// Outcome returned when checking whether the current perception tick can coast in steady state.
+/// Outcome returned when checking whether the current perception tick can coast locally.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SteadyStateAction {
-    /// World or decision context changed (or streak below threshold); invoke Cerebellum normally.
+    /// World or decision context changed (or recheck/streak requires evaluation); invoke Cerebellum.
     EvaluateRemote,
-    /// Already coasting and within the keepalive interval; skip remote call, `body.execute`, and
-    /// trace-ring append.
+    /// Already coasting and within the keepalive/recheck interval; skip remote call,
+    /// `body.execute`, and trace-ring append.
     CoastSilent,
     /// Coast without remote inference and dispatch a local `body.execute` keepalive.
-    /// When `record_entry_trace` is `true`, this is the entry tick into steady-state continuation
-    /// and should emit one `SteadyStateContinued` trace record.
+    /// When `record_entry_trace` is `true`, this is the entry tick into continuation and should
+    /// emit one `SteadyStateContinued` trace record carrying `mode.entry_note()`.
     CoastWithKeepalive {
         step_sequence: Option<u64>,
         record_entry_trace: bool,
+        mode: ContinuationMode,
         decision: CommittedDecision,
     },
 }
 
-/// Per-Body steady-state continuation tracker stored on `BodySession`.
+/// Per-Body continuation tracker stored on `BodySession`.
 #[derive(Debug, Default)]
 pub(crate) struct SteadyStateTracker {
-    last_fingerprint: Option<[u8; 32]>,
+    last_substantive_fp: Option<[u8; 32]>,
+    last_quiet_fp: Option<[u8; 32]>,
+    last_cruise_fp: Option<[u8; 32]>,
     committed: Option<CommittedDecision>,
-    unchanged_streak: u32,
-    coasting: bool,
+    substantive_streak: u32,
+    quiet_streak: u32,
+    cruise_streak: u32,
+    coasting_mode: Option<ContinuationMode>,
+    cruise_trace_emitted: bool,
+    last_remote_eval_ms: i64,
     last_keepalive_ms: i64,
 }
 
 impl SteadyStateTracker {
-    /// Clears all steady-state memory so the next perception evaluates the Cerebellum freshly.
+    /// Clears all continuation memory so the next perception evaluates the Cerebellum freshly.
     pub(crate) fn reset(&mut self) {
-        self.last_fingerprint = None;
+        self.last_substantive_fp = None;
+        self.last_quiet_fp = None;
+        self.last_cruise_fp = None;
         self.committed = None;
-        self.unchanged_streak = 0;
-        self.coasting = false;
+        self.substantive_streak = 0;
+        self.quiet_streak = 0;
+        self.cruise_streak = 0;
+        self.coasting_mode = None;
+        self.cruise_trace_emitted = false;
+        self.last_remote_eval_ms = 0;
         self.last_keepalive_ms = 0;
     }
 
-    /// Evaluates whether the current tick is eligible for steady-state continuation.
+    /// Evaluates whether the current tick is eligible for substantive steady-state, single-option
+    /// quiet, or event-driven cruise continuation.
     ///
-    /// Resets internal state immediately whenever the fingerprint, revisions, active cerebellum,
-    /// stall flag, escalation gate, or option/axis validity no longer match.
+    /// Resets internal state immediately whenever revisions, active cerebellum, stall flag,
+    /// escalation gate, option/axis validity, or active coasting invariants no longer match.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_continuation(
         &mut self,
@@ -96,7 +159,7 @@ impl SteadyStateTracker {
         directive_revision: u64,
         control_revision: u64,
         cerebellum_id: &str,
-        fingerprint: [u8; 32],
+        fingerprints: ContinuationFingerprints,
         options: &[DiscreteOption],
         decision_axes: &[DecisionAxisSpec],
         active_execution: Option<&ActiveExecution>,
@@ -114,15 +177,10 @@ impl SteadyStateTracker {
             self.reset();
             return SteadyStateAction::EvaluateRemote;
         }
-        if self.unchanged_streak < STEADY_STATE_THRESHOLD {
-            return SteadyStateAction::EvaluateRemote;
-        }
         let Some(ref committed) = self.committed else {
-            self.reset();
             return SteadyStateAction::EvaluateRemote;
         };
-        if self.last_fingerprint != Some(fingerprint)
-            || committed.directive_revision != directive_revision
+        if committed.directive_revision != directive_revision
             || committed.control_revision != control_revision
             || committed.cerebellum_id != cerebellum_id
             || !is_decision_still_valid(committed, options, decision_axes)
@@ -131,13 +189,87 @@ impl SteadyStateTracker {
             return SteadyStateAction::EvaluateRemote;
         }
 
-        if !self.coasting {
-            self.coasting = true;
+        // 1. Exact substantive steady state (stationary world & context).
+        if self.substantive_streak >= STEADY_STATE_THRESHOLD
+            && self.last_substantive_fp == Some(fingerprints.substantive)
+        {
+            return self.enter_or_keepalive(
+                ContinuationMode::Substantive,
+                committed.clone(),
+                now_ms,
+            );
+        }
+
+        // 2. Single-option quiet continuation (1 option, 0 topics, 0 cues, unchanged axis choices).
+        if self.quiet_streak >= SINGLE_OPTION_QUIET_THRESHOLD
+            && fingerprints.single_option_quiet.is_some()
+            && self.last_quiet_fp == fingerprints.single_option_quiet
+        {
+            return self.enter_or_keepalive(
+                ContinuationMode::SingleOptionQuiet,
+                committed.clone(),
+                now_ms,
+            );
+        }
+
+        // 3. Event-driven smooth-cruise continuation (actively progressing execution, unchanged
+        //    menu/topic/axis structure, 0 cues, 0 High/Urgent topics, 2000ms routine recheck).
+        if self.cruise_streak >= CRUISE_STREAK_THRESHOLD
+            && fingerprints.cruise.is_some()
+            && self.last_cruise_fp == fingerprints.cruise
+            && active_execution
+                .is_some_and(|exec| !exec.stalled && exec.action_id == committed.option_id)
+        {
+            if now_ms.saturating_sub(self.last_remote_eval_ms) >= CRUISE_RECHECK_MS {
+                // Trigger routine periodic recheck while retaining cruise_streak & trace flag so
+                // an identical confirmation resumes smoothly without re-paying 2 warm-up ticks.
+                return SteadyStateAction::EvaluateRemote;
+            }
+            if self.coasting_mode != Some(ContinuationMode::Cruise) {
+                self.coasting_mode = Some(ContinuationMode::Cruise);
+                if !self.cruise_trace_emitted {
+                    self.cruise_trace_emitted = true;
+                    self.last_keepalive_ms = now_ms;
+                    return SteadyStateAction::CoastWithKeepalive {
+                        step_sequence: None,
+                        record_entry_trace: true,
+                        mode: ContinuationMode::Cruise,
+                        decision: committed.clone(),
+                    };
+                }
+            }
+            if now_ms.saturating_sub(self.last_keepalive_ms) >= STEADY_STATE_KEEPALIVE_MS {
+                self.last_keepalive_ms = now_ms;
+                return SteadyStateAction::CoastWithKeepalive {
+                    step_sequence: None,
+                    record_entry_trace: false,
+                    mode: ContinuationMode::Cruise,
+                    decision: committed.clone(),
+                };
+            }
+            return SteadyStateAction::CoastSilent;
+        }
+
+        if self.coasting_mode.is_some() {
+            self.reset();
+        }
+        SteadyStateAction::EvaluateRemote
+    }
+
+    fn enter_or_keepalive(
+        &mut self,
+        target_mode: ContinuationMode,
+        decision: CommittedDecision,
+        now_ms: i64,
+    ) -> SteadyStateAction {
+        if self.coasting_mode != Some(target_mode) {
+            self.coasting_mode = Some(target_mode);
             self.last_keepalive_ms = now_ms;
             return SteadyStateAction::CoastWithKeepalive {
                 step_sequence: None,
                 record_entry_trace: true,
-                decision: committed.clone(),
+                mode: target_mode,
+                decision,
             };
         }
 
@@ -146,25 +278,78 @@ impl SteadyStateTracker {
             return SteadyStateAction::CoastWithKeepalive {
                 step_sequence: None,
                 record_entry_trace: false,
-                decision: committed.clone(),
+                mode: target_mode,
+                decision,
             };
         }
 
         SteadyStateAction::CoastSilent
     }
 
-    /// Records a completed non-escalating discrete/structured step to advance or restart the
-    /// steady-state streak.
-    pub(crate) fn record_decision(&mut self, fingerprint: [u8; 32], decision: CommittedDecision) {
-        if self.last_fingerprint == Some(fingerprint) && self.committed.as_ref() == Some(&decision)
-        {
-            self.unchanged_streak = self.unchanged_streak.saturating_add(1);
+    /// Records a completed non-escalating discrete/structured step to advance or restart
+    /// steady-state, single-option quiet, and cruise streaks.
+    pub(crate) fn record_decision(
+        &mut self,
+        fingerprints: ContinuationFingerprints,
+        decision: CommittedDecision,
+        active_execution: Option<&ActiveExecution>,
+        now_ms: i64,
+    ) {
+        let same_decision = self.committed.as_ref() == Some(&decision);
+        let substantive_same =
+            same_decision && self.last_substantive_fp == Some(fingerprints.substantive);
+        let substantive_changed = self
+            .last_substantive_fp
+            .is_some_and(|prev| prev != fingerprints.substantive);
+
+        if substantive_same {
+            self.substantive_streak = self.substantive_streak.saturating_add(1);
         } else {
-            self.last_fingerprint = Some(fingerprint);
-            self.committed = Some(decision);
-            self.unchanged_streak = 1;
-            self.coasting = false;
-            self.last_keepalive_ms = 0;
+            self.substantive_streak = 1;
+        }
+
+        if let Some(qfp) = fingerprints.single_option_quiet {
+            if same_decision && self.last_quiet_fp == Some(qfp) {
+                self.quiet_streak = self.quiet_streak.saturating_add(1);
+            } else {
+                self.quiet_streak = 1;
+            }
+            self.last_quiet_fp = Some(qfp);
+        } else {
+            self.quiet_streak = 0;
+            self.last_quiet_fp = None;
+        }
+
+        let cruise_matches_active = active_execution
+            .is_some_and(|exec| !exec.stalled && exec.action_id == decision.option_id);
+        if let Some(cfp) = fingerprints.cruise.filter(|_| cruise_matches_active) {
+            if same_decision && self.last_cruise_fp == Some(cfp) {
+                // Advance cruise streak only during active motion/progress (substantive state
+                // changing) or on a confirmed periodic cruise recheck, so stationary sessions
+                // still wake immediately on unexpected position disturbances.
+                if substantive_changed || self.cruise_streak >= CRUISE_STREAK_THRESHOLD {
+                    self.cruise_streak = self.cruise_streak.saturating_add(1);
+                }
+            } else {
+                self.cruise_streak = 1;
+                self.cruise_trace_emitted = false;
+            }
+            self.last_cruise_fp = Some(cfp);
+        } else {
+            self.cruise_streak = 0;
+            self.last_cruise_fp = None;
+            self.cruise_trace_emitted = false;
+        }
+
+        self.last_substantive_fp = Some(fingerprints.substantive);
+        self.committed = Some(decision);
+        self.last_remote_eval_ms = now_ms;
+        self.last_keepalive_ms = now_ms;
+        if !same_decision
+            || self.coasting_mode != Some(ContinuationMode::Cruise)
+            || self.cruise_streak < CRUISE_STREAK_THRESHOLD
+        {
+            self.coasting_mode = None;
         }
     }
 }
@@ -183,6 +368,143 @@ fn is_decision_still_valid(
             .find(|axis| axis.name == *axis_name)
             .is_some_and(|axis| axis.choices.contains_key(choice))
     })
+}
+
+/// Computes the multi-layer continuation fingerprints for a single control tick.
+#[must_use]
+pub(crate) fn compute_continuation_fingerprints(
+    step_req: &CerebellumStepRequest,
+    control_revision: u64,
+    cerebellum_id: &str,
+) -> ContinuationFingerprints {
+    let substantive = compute_substantive_fingerprint(step_req, control_revision, cerebellum_id);
+    let single_option_quiet =
+        compute_single_option_quiet_fingerprint(step_req, control_revision, cerebellum_id);
+    let cruise = compute_cruise_fingerprint(step_req, control_revision, cerebellum_id);
+    ContinuationFingerprints {
+        substantive,
+        single_option_quiet,
+        cruise,
+    }
+}
+
+fn compute_single_option_quiet_fingerprint(
+    step_req: &CerebellumStepRequest,
+    control_revision: u64,
+    cerebellum_id: &str,
+) -> Option<[u8; 32]> {
+    if step_req.action_request.options.len() != 1
+        || !step_req.action_request.topics.is_empty()
+        || !step_req.perception.cues.is_empty()
+        || !step_req.perception.frames.is_empty()
+        || !step_req.perception.tensors.is_empty()
+        || step_req
+            .perception
+            .active_execution
+            .as_ref()
+            .is_some_and(|exec| exec.stalled)
+    {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hash_u64(&mut hasher, b"dir_rev", step_req.directive_revision);
+    hash_u64(&mut hasher, b"ctrl_rev", control_revision);
+    hash_str(&mut hasher, b"cereb", cerebellum_id);
+    hash_str(&mut hasher, b"mode", step_req.action_request.mode.as_str());
+    hash_str(
+        &mut hasher,
+        b"sole_opt",
+        &step_req.action_request.options[0].id,
+    );
+    hash_decision_axis_structure(&mut hasher, &step_req.action_request.decision_axes);
+    hash_u64(
+        &mut hasher,
+        b"esc_len",
+        step_req.action_request.escalation_codes.len() as u64,
+    );
+    for code in &step_req.action_request.escalation_codes {
+        hash_str(&mut hasher, b"esc", code);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn compute_cruise_fingerprint(
+    step_req: &CerebellumStepRequest,
+    control_revision: u64,
+    cerebellum_id: &str,
+) -> Option<[u8; 32]> {
+    let exec = step_req
+        .perception
+        .active_execution
+        .as_ref()
+        .filter(|exec| !exec.stalled)?;
+    if !step_req.perception.cues.is_empty()
+        || !step_req.perception.frames.is_empty()
+        || !step_req.perception.tensors.is_empty()
+        || step_req.action_request.topics.values().any(|topic| {
+            matches!(
+                topic.urgency,
+                EscalationUrgency::High | EscalationUrgency::Urgent
+            )
+        })
+    {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hash_u64(&mut hasher, b"dir_rev", step_req.directive_revision);
+    hash_u64(&mut hasher, b"ctrl_rev", control_revision);
+    hash_str(&mut hasher, b"cereb", cerebellum_id);
+    hash_str(&mut hasher, b"mode", step_req.action_request.mode.as_str());
+    hash_str(&mut hasher, b"exec_id", &exec.action_id);
+    hasher.update([u8::from(exec.interruptible)]);
+
+    let mut opt_keys: Vec<(&str, bool, bool)> = step_req
+        .action_request
+        .options
+        .iter()
+        .map(|opt| (opt.id.as_str(), opt.interruptible, opt.preempt_hysteresis))
+        .collect();
+    opt_keys.sort_unstable();
+    hash_u64(&mut hasher, b"opts_len", opt_keys.len() as u64);
+    for (id, interruptible, preempt_hysteresis) in opt_keys {
+        hash_str(&mut hasher, b"opt_id", id);
+        hasher.update([u8::from(interruptible), u8::from(preempt_hysteresis)]);
+    }
+
+    hash_u64(
+        &mut hasher,
+        b"topics_len",
+        step_req.action_request.topics.len() as u64,
+    );
+    for (code, topic) in &step_req.action_request.topics {
+        hash_str(&mut hasher, b"topic_k", code);
+        hash_str(&mut hasher, b"topic_urg", topic.urgency.as_str());
+        hasher.update([u8::from(topic.halt_cerebellum)]);
+    }
+
+    hash_decision_axis_structure(&mut hasher, &step_req.action_request.decision_axes);
+    hash_u64(
+        &mut hasher,
+        b"esc_len",
+        step_req.action_request.escalation_codes.len() as u64,
+    );
+    for code in &step_req.action_request.escalation_codes {
+        hash_str(&mut hasher, b"esc", code);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn hash_decision_axis_structure(hasher: &mut Sha256, decision_axes: &[DecisionAxisSpec]) {
+    hash_u64(hasher, b"axes_len", decision_axes.len() as u64);
+    for axis in decision_axes {
+        hash_str(hasher, b"axis_name", &axis.name);
+        hash_u64(hasher, b"axis_choices", axis.choices.len() as u64);
+        for choice_id in axis.choices.keys() {
+            hash_str(hasher, b"ac_k", choice_id);
+        }
+    }
 }
 
 /// Computes a deterministic SHA-256 fingerprint over all semantically substantive inputs of a
@@ -283,7 +605,8 @@ fn hash_action_request(hasher: &mut Sha256, req: &crate::contract::CerebellumAct
     hash_u64(hasher, b"opts_len", req.options.len() as u64);
     for opt in &req.options {
         hash_str(hasher, b"opt_id", &opt.id);
-        hash_str(hasher, b"opt_lbl", &opt.label);
+        let normalized_label = normalize_volatile_clock_tokens(&opt.label);
+        hash_str(hasher, b"opt_lbl", &normalized_label);
         if let Some(ref target_ref) = opt.target_ref {
             hash_str(hasher, b"opt_ref", target_ref);
         }
@@ -350,8 +673,12 @@ fn is_volatile_state_key(key: &str) -> bool {
             | "time_of_day"
             | "steady_view_ms"
             | "look_angles_radians"
+            | "despawn_eta_s"
+            | "directive_ttl_remaining_s"
     ) || key.ends_with("_age_ms")
         || key.ends_with("_timestamp_ms")
+        || key.ends_with("_eta_s")
+        || key.ends_with("_remaining_s")
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -446,9 +773,9 @@ fn hash_exact_json(hasher: &mut Sha256, value: &Value) {
     }
 }
 
-/// Collapses purely monotonic tick/duration substrings (`(t=12340)` -> `(t=*)`, `for 12.5s` ->
-/// `for *s`) inside `summary_text` for steady-state comparison without altering the prompt sent
-/// to the Cerebellum.
+/// Collapses purely monotonic tick/duration/countdown substrings (`(t=12340)` -> `(t=*)`,
+/// `for 12.5s` -> `for *s`, `~297s` -> `~*s`) for steady-state comparison without altering the
+/// prompt sent to the Cerebellum.
 fn normalize_volatile_clock_tokens(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -463,6 +790,23 @@ fn normalize_volatile_clock_tokens(input: &str) -> String {
             }
             if j > i + 3 && j < bytes.len() && bytes[j] == b')' {
                 out.push_str("(t=*)");
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // Match `~<digits>s` countdown tokens bounded by non-alphanumeric after `s`
+        if bytes[i] == b'~' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < bytes.len()
+                && bytes[j] == b's'
+                && (j + 1 == bytes.len() || !bytes[j + 1].is_ascii_alphanumeric())
+            {
+                out.push_str("~*s");
                 i = j + 1;
                 continue;
             }

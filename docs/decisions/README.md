@@ -115,3 +115,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0045 — Host-Managed Self-Administration Extension (`extensions/ops`)](0045-host-managed-self-ops-extension.md)
 - [0046 — CLI-First Capability Bridge (`om-call`), Group Prerequisites & Standalone-CLI Boundary](0046-cli-first-capability-bridge-and-group-prerequisites.md)
 - [0047 — Sideband Brain Activity Telemetry (`body.activity`) for Embodied Bodies](0047-embodied-sideband-brain-activity-telemetry.md)
+- [0048 — Single-Option Quiet Continuation and Event-Driven Cruise Throttling in `oms-ext-embodied`](0048-embodied-single-option-quiet-and-cruise-continuation.md)

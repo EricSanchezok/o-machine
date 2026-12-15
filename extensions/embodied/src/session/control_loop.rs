@@ -30,7 +30,7 @@ use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
 use crate::session::hysteresis::{evaluate_axis_hysteresis, evaluate_discrete_hysteresis};
 use crate::session::steady_state::{
-    CommittedDecision, STEADY_STATE_THRESHOLD, SteadyStateAction, compute_substantive_fingerprint,
+    CommittedDecision, SteadyStateAction, compute_continuation_fingerprints,
 };
 
 const MAX_CARRIED_CUES: usize = 16;
@@ -427,18 +427,18 @@ async fn process_single_tick(
         recent_steps: ctx.recent_steps.clone(),
     };
 
-    // Domain-agnostic steady-state continuation: after STEADY_STATE_THRESHOLD unchanged ticks with
-    // the exact same committed decision, hold that decision locally (0ms, 0 tokens) and send a
-    // periodic local `body.execute` keepalive to satisfy Body System-0 deadman watchdogs.
-    let substantive_fp =
-        compute_substantive_fingerprint(&step_req, frame.control_revision, &ctx.resolved.spec.id);
+    // Domain-agnostic local continuation: substantive steady state, single-option quiet holding,
+    // and event-driven smooth-cruise throttling hold the committed decision locally (0ms, 0 tokens)
+    // with periodic local `body.execute` keepalives and 0ms immediate wakeup on any change.
+    let continuation_fps =
+        compute_continuation_fingerprints(&step_req, frame.control_revision, &ctx.resolved.spec.id);
     match coordinator.try_steady_state_continuation(
         body_id,
         step_req.action_request.mode,
         ctx.directive.directive_revision,
         frame.control_revision,
         &ctx.resolved.spec.id,
-        substantive_fp,
+        continuation_fps,
         &frame.options,
         &step_req.action_request.decision_axes,
         frame.active_execution.as_ref(),
@@ -447,6 +447,7 @@ async fn process_single_tick(
         SteadyStateAction::CoastWithKeepalive {
             step_sequence: entry_step_seq,
             record_entry_trace,
+            mode: coast_mode,
             decision,
         } => {
             let mut execute_sequence: Option<u64> = None;
@@ -529,9 +530,7 @@ async fn process_single_tick(
                         execute_status,
                         execute_sequence,
                         escalation_code: None,
-                        note: Some(format!(
-                            "steady-state continuation active after {STEADY_STATE_THRESHOLD} unchanged ticks"
-                        )),
+                        note: Some(coast_mode.entry_note().to_owned()),
                     },
                 );
             }
@@ -947,7 +946,12 @@ async fn process_single_tick(
     );
 
     if let Some(committed) = steady_decision {
-        coordinator.record_steady_state_sample(body_id, substantive_fp, committed);
+        coordinator.record_steady_state_sample(
+            body_id,
+            continuation_fps,
+            committed,
+            frame.active_execution.as_ref(),
+        );
     } else {
         coordinator.reset_steady_state(body_id);
     }
