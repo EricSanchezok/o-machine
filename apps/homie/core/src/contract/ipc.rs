@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symmetrical 10-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
+//! Symmetrical 11-domain IPC command and event identifiers (`CMD_<DOMAIN>_<VERB>` /
 //! `EVENT_<DOMAIN>_<FACT>`) shared 1:1 between `apps/homie/desktop` and `apps/homie/web`.
 
 // ---------------------------------------------------------------------------
@@ -144,6 +144,9 @@ pub const CMD_WINDOW_OPEN_PET_COMPOSER: &str = "homie_window_open_pet_composer";
 /// Open a native OS file picker for Panel composers (`ChatView` / `BotsView`) and approve
 /// selected local paths in Rust so attachment uploads can never read arbitrary unpicked files.
 pub const CMD_WINDOW_PICK_FILES: &str = "homie_window_pick_files";
+/// Open a native OS directory picker and approve the selected folder in Rust so settings updates
+/// can never point `download_dir` at arbitrary unpicked or sensitive system paths.
+pub const CMD_WINDOW_PICK_DIRECTORY: &str = "homie_window_pick_directory";
 /// Open a native file picker for `PetMiniComposer` while suspending tray blur auto-close.
 pub const CMD_WINDOW_PICK_PET_FILES: &str = "homie_window_pick_pet_files";
 /// Remove one staged attachment path (`Some`) or clear all staged attachments (`None`).
@@ -160,12 +163,16 @@ pub const CMD_WINDOW_TRACK_DRAG: &str = "homie_window_track_drag";
 pub const CMD_WINDOW_STOP_DRAG: &str = "homie_window_stop_drag";
 /// Open a validated external `http://` or `https://` URL in the user's default OS browser.
 pub const CMD_WINDOW_OPEN_EXTERNAL_URL: &str = "homie_window_open_external_url";
+/// Reveal a sandbox-validated file or folder inside the downloads, blob cache, or logs directories in the OS file manager.
+pub const CMD_WINDOW_REVEAL_PATH: &str = "homie_window_reveal_path";
 
 // ---------------------------------------------------------------------------
 // Domain 9: telemetry (live OMS status gauges, usage curves & call ledger)
 // ---------------------------------------------------------------------------
 /// Fetch combined live OMS status, aggregated usage, recent calls, and metrics curve.
 pub const CMD_TELEMETRY_OVERVIEW: &str = "homie_telemetry_overview";
+/// Forward a rate-limited `WebView` uncaught error or `ErrorBoundary` crash into Homie's rolling log.
+pub const CMD_TELEMETRY_REPORT_CLIENT_ERROR: &str = "homie_telemetry_report_client_error";
 
 // ---------------------------------------------------------------------------
 // Domain 10: oracle (default models, LLM providers, failover routes, catalog & probe)
@@ -192,6 +199,26 @@ pub const CMD_ORACLE_CATALOG: &str = "homie_oracle_catalog";
 pub const CMD_ORACLE_PROBE: &str = "homie_oracle_probe";
 
 // ---------------------------------------------------------------------------
+// Domain 11: blob (staged upload compression/progress, preview, download & native open)
+// ---------------------------------------------------------------------------
+/// Fetch all currently tracked staged attachment uploads (`Vec<BlobUploadItem>`).
+pub const CMD_BLOB_UPLOAD_SNAPSHOT: &str = "homie_blob_upload_snapshot";
+/// Register approved local files for immediate background compression and streaming upload.
+pub const CMD_BLOB_STAGE_UPLOADS: &str = "homie_blob_stage_uploads";
+/// Cancel an in-flight or staged attachment upload and remove it from the staging table.
+pub const CMD_BLOB_CANCEL_UPLOAD: &str = "homie_blob_cancel_upload";
+/// Retry a failed staged attachment upload in place, preserving its `upload_id`.
+pub const CMD_BLOB_RETRY_UPLOAD: &str = "homie_blob_retry_upload";
+/// Fetch a bounded UTF-8 text preview slice for a content-addressed blob (`GET /v1/blobs/{id}`).
+pub const CMD_BLOB_READ_TEXT: &str = "homie_blob_read_text";
+/// Download a content-addressed blob directly into the configured downloads directory (`~/Downloads`).
+pub const CMD_BLOB_DOWNLOAD: &str = "homie_blob_download";
+/// Cache a content-addressed blob locally with its real extension and open it in the default OS app.
+pub const CMD_BLOB_OPEN_NATIVE: &str = "homie_blob_open_native";
+/// Mint (or refresh) a short-lived inline presigned download URL for any content-addressed server blob.
+pub const CMD_BLOB_PRESIGN: &str = "homie_blob_presign";
+
+// ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
 // Tauri v2 EventName permits only `[A-Za-z0-9:/_-]` (never `.`), so every
 // canonical channel uses `homie://<domain>/<fact>`.
@@ -212,6 +239,8 @@ pub const EVENT_EXTENSION_SIGNAL: &str = "homie://extension/signal";
 pub const EVENT_WORKSPACE_CHANGED: &str = "homie://workspace/changed";
 /// Pushed whenever [`super::AvatarIntent`] changes.
 pub const EVENT_AVATAR_CHANGED: &str = "homie://avatar/changed";
+/// Pushed at up to 20Hz strictly to `pet` whenever global cursor [`super::AvatarGaze`] changes.
+pub const EVENT_AVATAR_GAZE_CHANGED: &str = "homie://avatar/gaze";
 /// Pushed whenever [`super::SettingsSnapshot`] changes.
 pub const EVENT_SETTINGS_CHANGED: &str = "homie://settings/changed";
 /// Pushed live while Box 1 (`pet`) is being dragged for 60fps lift tilt & magnetic edge preview.
@@ -222,6 +251,8 @@ pub const EVENT_WINDOW_PET_OVERLAY: &str = "homie://window/pet_overlay";
 pub const EVENT_WINDOW_PANEL_STATE: &str = "homie://window/panel_state";
 /// Pushed whenever remote default models, providers, or failover routes change (`Signal::RuntimeChanged`).
 pub const EVENT_ORACLE_CHANGED: &str = "homie://oracle/changed";
+/// Pushed whenever staged composer attachment upload progress, readiness, or cancellation changes.
+pub const EVENT_BLOB_UPLOADS_CHANGED: &str = "homie://blob/uploads_changed";
 
 /// Complete ordered table of canonical IPC commands exported into TypeScript bindings.
 pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
@@ -290,6 +321,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_SET_PET_TRAY", CMD_WINDOW_SET_PET_TRAY),
     ("WINDOW_OPEN_PET_COMPOSER", CMD_WINDOW_OPEN_PET_COMPOSER),
     ("WINDOW_PICK_FILES", CMD_WINDOW_PICK_FILES),
+    ("WINDOW_PICK_DIRECTORY", CMD_WINDOW_PICK_DIRECTORY),
     ("WINDOW_PICK_PET_FILES", CMD_WINDOW_PICK_PET_FILES),
     (
         "WINDOW_CLEAR_PET_ATTACHMENTS",
@@ -304,7 +336,12 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("WINDOW_TRACK_DRAG", CMD_WINDOW_TRACK_DRAG),
     ("WINDOW_STOP_DRAG", CMD_WINDOW_STOP_DRAG),
     ("WINDOW_OPEN_EXTERNAL_URL", CMD_WINDOW_OPEN_EXTERNAL_URL),
+    ("WINDOW_REVEAL_PATH", CMD_WINDOW_REVEAL_PATH),
     ("TELEMETRY_OVERVIEW", CMD_TELEMETRY_OVERVIEW),
+    (
+        "TELEMETRY_REPORT_CLIENT_ERROR",
+        CMD_TELEMETRY_REPORT_CLIENT_ERROR,
+    ),
     ("ORACLE_SNAPSHOT", CMD_ORACLE_SNAPSHOT),
     ("ORACLE_PATCH_DEFAULTS", CMD_ORACLE_PATCH_DEFAULTS),
     ("ORACLE_PUT_PROVIDER", CMD_ORACLE_PUT_PROVIDER),
@@ -315,6 +352,14 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("ORACLE_RESET_ROUTE", CMD_ORACLE_RESET_ROUTE),
     ("ORACLE_CATALOG", CMD_ORACLE_CATALOG),
     ("ORACLE_PROBE", CMD_ORACLE_PROBE),
+    ("BLOB_UPLOAD_SNAPSHOT", CMD_BLOB_UPLOAD_SNAPSHOT),
+    ("BLOB_STAGE_UPLOADS", CMD_BLOB_STAGE_UPLOADS),
+    ("BLOB_CANCEL_UPLOAD", CMD_BLOB_CANCEL_UPLOAD),
+    ("BLOB_RETRY_UPLOAD", CMD_BLOB_RETRY_UPLOAD),
+    ("BLOB_READ_TEXT", CMD_BLOB_READ_TEXT),
+    ("BLOB_DOWNLOAD", CMD_BLOB_DOWNLOAD),
+    ("BLOB_OPEN_NATIVE", CMD_BLOB_OPEN_NATIVE),
+    ("BLOB_PRESIGN", CMD_BLOB_PRESIGN),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.
@@ -327,9 +372,11 @@ pub const ALL_IPC_EVENTS: &[(&str, &str)] = &[
     ("EXTENSION_SIGNAL", EVENT_EXTENSION_SIGNAL),
     ("WORKSPACE_CHANGED", EVENT_WORKSPACE_CHANGED),
     ("AVATAR_CHANGED", EVENT_AVATAR_CHANGED),
+    ("AVATAR_GAZE_CHANGED", EVENT_AVATAR_GAZE_CHANGED),
     ("SETTINGS_CHANGED", EVENT_SETTINGS_CHANGED),
     ("WINDOW_PET_DRAG", EVENT_WINDOW_PET_DRAG),
     ("WINDOW_PET_OVERLAY", EVENT_WINDOW_PET_OVERLAY),
     ("WINDOW_PANEL_STATE", EVENT_WINDOW_PANEL_STATE),
     ("ORACLE_CHANGED", EVENT_ORACLE_CHANGED),
+    ("BLOB_UPLOADS_CHANGED", EVENT_BLOB_UPLOADS_CHANGED),
 ];

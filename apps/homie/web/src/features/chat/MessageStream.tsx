@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Fragment,
+  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -24,20 +25,32 @@ import {
 } from '@/design/icons';
 import { Markdown } from '@/design/Markdown';
 import {
+  type AttachmentChatPart,
   formatTimeDivider,
-  renderAttachmentPart,
+  MessageAttachmentGroup,
   shouldShowTimeDivider,
 } from '@/design/MessageAttachments';
-import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+import {
+  INCOMING_BUBBLE_VARIANTS,
+  ITEM_VARIANTS,
+  OUTGOING_BUBBLE_VARIANTS,
+  SPRING_BUBBLE,
+  SPRING_FLUID,
+  SPRING_SNAPPY,
+  TYPING_BUBBLE_VARIANTS,
+} from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
 import { formatMessageOrigin, UserMessageContent } from '@/design/UserMessageContent';
 
-const MAX_QUOTE_PREVIEW_CHARS = 72;
+const MAX_QUOTE_PREVIEW_CHARS = 44;
+
+type BubbleClusterPos = 'single' | 'first' | 'middle' | 'last';
 
 export interface ChatReplyTarget {
   eventId: number;
   preview: string;
   role: ChatMessageRole;
+  senderLabel: string;
 }
 
 function extractMessageText(message: ChatMessage): string {
@@ -48,6 +61,19 @@ function extractMessageText(message: ChatMessage): string {
     .trim();
 }
 
+function stripMarkdownForPreview(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/(\*\*|__|\*|_|~~)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function buildCompactQuotePreview(message: ChatMessage): string {
   const raw =
     extractMessageText(message) ||
@@ -55,36 +81,98 @@ function buildCompactQuotePreview(message: ChatMessage): string {
       .filter((p): p is Extract<ChatPart, { type: 'attachment' }> => p.type === 'attachment')
       .map((p) => p.name ?? '[附件]')
       .join(' · ');
-  const compact = raw.replace(/\s+/g, ' ').trim();
+  const compact = stripMarkdownForPreview(raw);
   if (!compact) return '消息';
   return compact.length <= MAX_QUOTE_PREVIEW_CHARS
     ? compact
     : `${compact.slice(0, MAX_QUOTE_PREVIEW_CHARS - 1)}…`;
 }
 
+function formatBubbleTime(timestampMs: number): string {
+  if (!timestampMs || timestampMs <= 0) return '';
+  const date = new Date(timestampMs);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function resolveQuoteSenderLabel(message: ChatMessage): string {
+  if (message.role === 'assistant') return '对方';
+  if (message.role === 'user') return formatMessageOrigin(message.origin) ?? '我';
+  return '系统';
+}
+
+function originClusterKey(msg: ChatMessage): string {
+  if (msg.role !== 'user' || !msg.origin) return '';
+  return `${msg.origin.kind}:${msg.origin.label ?? ''}`;
+}
+
+function canClusterTogether(a: ChatMessage | undefined, b: ChatMessage | undefined): boolean {
+  if (!a || !b) return false;
+  if (a.role === 'system' || b.role === 'system') return false;
+  if (a.role !== b.role) return false;
+  if (shouldShowTimeDivider(a.timestampMs, b.timestampMs)) return false;
+  if (a.role === 'user' && originClusterKey(a) !== originClusterKey(b)) return false;
+  return true;
+}
+
+function resolveBubbleClusterPos(
+  prev: ChatMessage | undefined,
+  curr: ChatMessage,
+  next: ChatMessage | undefined,
+): BubbleClusterPos {
+  const joinsPrev = canClusterTogether(prev, curr);
+  const joinsNext = canClusterTogether(curr, next);
+  if (joinsPrev && joinsNext) return 'middle';
+  if (joinsPrev) return 'last';
+  if (joinsNext) return 'first';
+  return 'single';
+}
+
+function incomingCornerClass(pos: BubbleClusterPos): string {
+  switch (pos) {
+    case 'single':
+      return 'rounded-md rounded-bl-[4px]';
+    case 'first':
+      return 'rounded-md rounded-bl-[5px]';
+    case 'middle':
+      return 'rounded-md rounded-l-[5px]';
+    case 'last':
+      return 'rounded-md rounded-tl-[5px] rounded-bl-[4px]';
+  }
+}
+
+function outgoingCornerClass(pos: BubbleClusterPos): string {
+  switch (pos) {
+    case 'single':
+      return 'rounded-md rounded-br-[4px]';
+    case 'first':
+      return 'rounded-md rounded-br-[5px]';
+    case 'middle':
+      return 'rounded-md rounded-r-[5px]';
+    case 'last':
+      return 'rounded-md rounded-tr-[5px] rounded-br-[4px]';
+  }
+}
+
 function MessageHoverActions({
   message,
   copyableText,
   onReply,
-  visible = false,
 }: {
   message: ChatMessage;
   copyableText: string;
   onReply: (target: ChatReplyTarget) => void;
-  visible?: boolean;
 }) {
   const { copied, copy } = useCopyFeedback();
 
   return (
-    <div
-      className={cn(
-        'flex shrink-0 items-center gap-0.5',
-        !visible && 'opacity-0 transition-opacity group-hover:opacity-100',
-      )}
-    >
+    <div className="flex shrink-0 items-center gap-0.5">
       {message.eventId !== null ? (
-        <button
+        <motion.button
           type="button"
+          whileTap={{ scale: 0.86 }}
+          transition={SPRING_SNAPPY}
           aria-label="引用回复"
           title="回复"
           onClick={() => {
@@ -93,61 +181,90 @@ function MessageHoverActions({
               eventId: message.eventId,
               preview: buildCompactQuotePreview(message),
               role: message.role,
+              senderLabel: resolveQuoteSenderLabel(message),
             });
           }}
           className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-sm text-muted transition-colors outline-none hover:bg-wash hover:text-primary"
         >
           <ReplyIcon className="h-3.5 w-3.5" />
-        </button>
+        </motion.button>
       ) : null}
       {copyableText ? (
-        <button
+        <motion.button
           type="button"
+          whileTap={{ scale: 0.86 }}
+          transition={SPRING_SNAPPY}
           aria-label="复制消息"
           title="复制"
           onClick={() => void copy(copyableText)}
           className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-sm text-muted transition-colors outline-none hover:bg-wash hover:text-primary"
         >
-          {copied ? (
-            <CheckIcon className="h-3.5 w-3.5 text-ok" />
-          ) : (
-            <CopyIcon className="h-3.5 w-3.5" />
-          )}
-        </button>
+          <AnimatePresence mode="wait" initial={false}>
+            {copied ? (
+              <motion.span
+                key="copied"
+                initial={{ scale: 0.65, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.65, opacity: 0 }}
+                transition={SPRING_SNAPPY}
+                className="flex items-center justify-center"
+              >
+                <CheckIcon className="h-3.5 w-3.5 text-ok" />
+              </motion.span>
+            ) : (
+              <motion.span
+                key="copy"
+                initial={{ scale: 0.8, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.8, opacity: 0 }}
+                transition={{ duration: 0.1 }}
+                className="flex items-center justify-center"
+              >
+                <CopyIcon className="h-3.5 w-3.5" />
+              </motion.span>
+            )}
+          </AnimatePresence>
+        </motion.button>
       ) : null}
     </div>
   );
 }
 
-function ReplyQuoteStrip({
+function ReplyQuoteBlock({
   replyTo,
   referencedMessage,
-  alignRight = false,
   onJumpTo,
 }: {
   replyTo: number;
   referencedMessage: ChatMessage | undefined;
-  alignRight?: boolean;
   onJumpTo: (eventId: number) => void;
 }) {
-  const preview = referencedMessage ? buildCompactQuotePreview(referencedMessage) : '较早的消息';
   const clickable = referencedMessage !== undefined;
+  const sender = referencedMessage ? resolveQuoteSenderLabel(referencedMessage) : null;
+  const preview = referencedMessage ? buildCompactQuotePreview(referencedMessage) : '较早的消息';
 
   return (
-    <button
+    <motion.button
       type="button"
       disabled={!clickable}
+      whileTap={clickable ? { scale: 0.985 } : undefined}
+      transition={SPRING_SNAPPY}
       onClick={() => {
         if (clickable) onJumpTo(replyTo);
       }}
       className={cn(
-        'flex max-w-full items-center gap-1.5 border-l-2 border-accent/45 pl-2 text-left text-2xs text-muted transition-colors outline-none',
-        clickable ? 'cursor-pointer hover:text-secondary' : 'cursor-default',
-        alignRight && 'self-end',
+        'inline-flex max-w-full items-center gap-1.5 rounded-[8px] px-2 py-1 text-left text-2xs leading-snug transition-colors outline-none',
+        clickable
+          ? 'cursor-pointer homie-bubble-quote-interactive'
+          : 'cursor-default homie-bubble-quote',
       )}
     >
-      <span className="truncate">{preview}</span>
-    </button>
+      <ReplyIcon className="h-3 w-3 shrink-0 text-muted/75" />
+      {sender ? <span className="shrink-0 font-medium text-muted">{sender}</span> : null}
+      <span className={cn('min-w-0 truncate', sender ? 'text-secondary' : 'text-muted')}>
+        {preview}
+      </span>
+    </motion.button>
   );
 }
 
@@ -168,11 +285,13 @@ function deliveryReceiptLabel(delivery: ChatDeliveryState): string | null {
 function UserBubbleSideSlot({
   message,
   copyableText,
+  timestamp,
   onReply,
   onCancelTurn,
 }: {
   message: ChatMessage;
   copyableText: string;
+  timestamp: string;
   onReply: (target: ChatReplyTarget) => void;
   onCancelTurn: (turnId: number) => void;
 }) {
@@ -181,24 +300,26 @@ function UserBubbleSideSlot({
 
   return (
     <div className="relative flex min-w-10 shrink-0 items-center justify-end pb-0.5">
-      <div className="pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
+      <div className="pointer-events-none flex translate-x-1 items-center gap-1 opacity-0 transition-[opacity,transform] duration-150 group-hover:pointer-events-auto group-hover:translate-x-0 group-hover:opacity-100">
+        {timestamp ? (
+          <span className="mr-0.5 whitespace-nowrap text-2xs leading-none tabular-nums text-muted/65 select-none">
+            {timestamp}
+          </span>
+        ) : null}
         {processingTurnId !== null ? (
-          <button
+          <motion.button
             type="button"
+            whileTap={{ scale: 0.86 }}
+            transition={SPRING_SNAPPY}
             aria-label="取消这条处理"
             title="取消"
             onClick={() => onCancelTurn(processingTurnId)}
             className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-sm text-muted transition-colors outline-none hover:bg-err-wash hover:text-err"
           >
             <CloseIcon className="h-3 w-3" />
-          </button>
+          </motion.button>
         ) : null}
-        <MessageHoverActions
-          message={message}
-          copyableText={copyableText}
-          onReply={onReply}
-          visible
-        />
+        <MessageHoverActions message={message} copyableText={copyableText} onReply={onReply} />
       </div>
 
       <span className="pointer-events-none absolute right-0 bottom-1 transition-opacity duration-150 group-hover:opacity-0">
@@ -206,9 +327,9 @@ function UserBubbleSideSlot({
           {receiptLabel ? (
             <motion.span
               key={receiptLabel}
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
+              initial={{ opacity: 0, y: 2 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -2 }}
               transition={{ duration: 0.14 }}
               className="block whitespace-nowrap text-2xs leading-none text-muted/60 select-none"
             >
@@ -221,61 +342,140 @@ function UserBubbleSideSlot({
   );
 }
 
+function AssistantMessageBubble({
+  msgId,
+  parts,
+  bubbleRadiusClassName,
+  quoteHeader,
+  highlighted,
+}: {
+  msgId: string;
+  parts: readonly ChatPart[];
+  bubbleRadiusClassName: string;
+  quoteHeader?: ReactNode;
+  highlighted: boolean;
+}) {
+  const attachments: AttachmentChatPart[] = [];
+  const texts: string[] = [];
+
+  for (const part of parts) {
+    if (part.type === 'attachment') {
+      attachments.push(part);
+    } else if (part.text.length > 0) {
+      texts.push(part.text);
+    }
+  }
+
+  const jumpTransition = { duration: 0.36, ease: [0.22, 1, 0.36, 1] as const };
+
+  return (
+    <div className="flex min-w-0 max-w-[min(80%,calc(100%-96px))] flex-col items-start gap-1.5">
+      {texts.length === 0 && quoteHeader ? (
+        <motion.div
+          animate={highlighted ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'max-w-full px-2.5 py-1.5 homie-bubble-incoming',
+            bubbleRadiusClassName,
+            highlighted && 'homie-bubble-jump-highlight',
+          )}
+        >
+          {quoteHeader}
+        </motion.div>
+      ) : null}
+
+      {texts.length > 0 ? (
+        <motion.div
+          animate={highlighted ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'min-w-0 max-w-full px-3.5 py-2 homie-bubble-incoming',
+            bubbleRadiusClassName,
+            highlighted && 'homie-bubble-jump-highlight',
+          )}
+        >
+          {quoteHeader ? <div className="mb-1.5">{quoteHeader}</div> : null}
+          <div className="min-w-0 space-y-2">
+            {texts.map((text, idx) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: immutable positional text segments within one message
+              <Markdown key={`${msgId}-t-${idx}`}>{text}</Markdown>
+            ))}
+          </div>
+        </motion.div>
+      ) : null}
+
+      {attachments.length > 0 ? (
+        <motion.div
+          animate={highlighted && texts.length === 0 ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'max-w-full rounded-md',
+            highlighted && texts.length === 0 && 'homie-bubble-jump-highlight',
+          )}
+        >
+          <MessageAttachmentGroup msgId={msgId} parts={attachments} align="start" />
+        </motion.div>
+      ) : null}
+    </div>
+  );
+}
+
 function MessageItem({
   message,
-  prevEventId,
+  clusterPos,
   referencedMessage,
   highlighted,
   animateEntrance,
+  spacingClass,
   onReply,
   onJumpTo,
   onCancelTurn,
 }: {
   message: ChatMessage;
-  prevEventId: number | null;
+  clusterPos: BubbleClusterPos;
   referencedMessage: ChatMessage | undefined;
   highlighted: boolean;
   animateEntrance: boolean;
+  spacingClass?: string;
   onReply: (target: ChatReplyTarget) => void;
   onJumpTo: (eventId: number) => void;
   onCancelTurn: (turnId: number) => void;
 }) {
   const motionInitial = animateEntrance ? 'initial' : false;
   const copyableText = extractMessageText(message);
-  // Hide redundant quotes when replying to the immediately preceding message (85% sequential chat).
-  const showQuote = message.replyTo !== null && message.replyTo !== prevEventId;
+  const bubbleTime = formatBubbleTime(message.timestampMs);
 
   if (message.role === 'user') {
-    const originLabel = formatMessageOrigin(message.origin);
+    const showOriginLabel = clusterPos === 'single' || clusterPos === 'first';
+    const originLabel = showOriginLabel ? formatMessageOrigin(message.origin) : null;
+    const quoteHeader =
+      message.replyTo !== null ? (
+        <ReplyQuoteBlock
+          replyTo={message.replyTo}
+          referencedMessage={referencedMessage}
+          onJumpTo={onJumpTo}
+        />
+      ) : null;
+
     return (
       <motion.div
         data-event-id={message.eventId ?? undefined}
-        variants={ITEM_VARIANTS}
+        variants={OUTGOING_BUBBLE_VARIANTS}
         initial={motionInitial}
         animate="animate"
-        transition={SPRING_FLUID}
-        className={cn(
-          'group flex flex-col items-end gap-1 rounded-lg transition-colors duration-300',
-          highlighted && 'bg-accent-wash px-2 py-1.5',
-        )}
+        transition={SPRING_BUBBLE}
+        style={{ transformOrigin: 'bottom right' }}
+        className={cn('group flex flex-col items-end gap-1', spacingClass)}
       >
         {originLabel ? (
-          <span className="pr-0.5 text-2xs leading-none text-muted select-none">{originLabel}</span>
+          <span className="pr-1 text-2xs leading-none text-muted select-none">{originLabel}</span>
         ) : null}
 
-        {showQuote && message.replyTo !== null ? (
-          <ReplyQuoteStrip
-            replyTo={message.replyTo}
-            referencedMessage={referencedMessage}
-            alignRight
-            onJumpTo={onJumpTo}
-          />
-        ) : null}
-
-        <div className="flex max-w-full items-end justify-end gap-1.5">
+        <div className="flex w-full max-w-full items-end justify-end gap-1.5">
           <UserBubbleSideSlot
             message={message}
             copyableText={copyableText}
+            timestamp={bubbleTime}
             onReply={onReply}
             onCancelTurn={onCancelTurn}
           />
@@ -283,11 +483,15 @@ function MessageItem({
             msgId={message.id}
             parts={message.parts}
             forceExpanded={highlighted}
+            surfaceClassName="homie-bubble-outgoing"
+            bubbleRadiusClassName={outgoingCornerClass(clusterPos)}
+            quoteHeader={quoteHeader}
+            highlighted={highlighted}
           />
         </div>
 
         {message.delivery.state === 'failed' ? (
-          <div className="inline-flex max-w-[80%] items-center gap-1 text-2xs text-err">
+          <div className="inline-flex max-w-[80%] items-center gap-1 pr-1 text-2xs text-err">
             <WarningIcon className="h-3 w-3 shrink-0" />
             <span className="truncate">{message.delivery.message}</span>
           </div>
@@ -308,64 +512,82 @@ function MessageItem({
         initial={motionInitial}
         animate="animate"
         transition={SPRING_FLUID}
-        className="flex justify-center"
+        className={cn('flex justify-center', spacingClass)}
       >
         <span className="rounded-pill bg-wash px-3 py-1 text-2xs text-muted">{text}</span>
       </motion.div>
     );
   }
 
+  const quoteHeader =
+    message.replyTo !== null ? (
+      <ReplyQuoteBlock
+        replyTo={message.replyTo}
+        referencedMessage={referencedMessage}
+        onJumpTo={onJumpTo}
+      />
+    ) : null;
+
   return (
     <motion.div
       data-event-id={message.eventId ?? undefined}
-      variants={ITEM_VARIANTS}
+      variants={INCOMING_BUBBLE_VARIANTS}
       initial={motionInitial}
       animate="animate"
-      transition={SPRING_FLUID}
-      className={cn(
-        'group flex flex-col items-start rounded-lg transition-colors duration-300',
-        highlighted && 'bg-accent-wash px-2 py-1.5',
-      )}
+      transition={SPRING_BUBBLE}
+      style={{ transformOrigin: 'bottom left' }}
+      className={cn('group flex flex-col items-start', spacingClass)}
     >
-      <div className="w-full max-w-[94%] space-y-1.5 py-0.5">
-        {showQuote && message.replyTo !== null ? (
-          <ReplyQuoteStrip
-            replyTo={message.replyTo}
-            referencedMessage={referencedMessage}
-            onJumpTo={onJumpTo}
-          />
+      <div className="flex w-full max-w-full items-end gap-1.5">
+        <AssistantMessageBubble
+          msgId={message.id}
+          parts={message.parts}
+          bubbleRadiusClassName={incomingCornerClass(clusterPos)}
+          quoteHeader={quoteHeader}
+          highlighted={highlighted}
+        />
+        {message.eventId !== null || copyableText || bubbleTime ? (
+          <div className="pointer-events-none flex shrink-0 -translate-x-1 items-center gap-1 pb-0.5 opacity-0 transition-[opacity,transform] duration-150 group-hover:pointer-events-auto group-hover:translate-x-0 group-hover:opacity-100">
+            <MessageHoverActions message={message} copyableText={copyableText} onReply={onReply} />
+            {bubbleTime ? (
+              <span className="ml-0.5 whitespace-nowrap text-2xs leading-none tabular-nums text-muted/65 select-none">
+                {bubbleTime}
+              </span>
+            ) : null}
+          </div>
         ) : null}
-
-        <div className="space-y-2">
-          {message.parts.map((part, idx) =>
-            part.type === 'text' ? (
-              // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-              <Markdown key={`${message.id}-p-${idx}`}>{part.text}</Markdown>
-            ) : (
-              renderAttachmentPart(message.id, part)
-            ),
-          )}
-        </div>
-
-        <div className="flex items-center gap-2 pt-0.5">
-          {message.interrupted ? <span className="text-2xs text-muted">已中止</span> : null}
-          <MessageHoverActions message={message} copyableText={copyableText} onReply={onReply} />
-        </div>
       </div>
+
+      {message.interrupted ? (
+        <span className="mt-1 block pl-1 text-2xs text-muted select-none">已中止</span>
+      ) : null}
     </motion.div>
   );
 }
 
-function TypingDotsBubble() {
+function TypingDotsBubble({
+  followsAssistant,
+  spacingClass,
+}: {
+  followsAssistant: boolean;
+  spacingClass?: string;
+}) {
   return (
     <motion.div
-      variants={ITEM_VARIANTS}
+      variants={TYPING_BUBBLE_VARIANTS}
       initial="initial"
       animate="animate"
       exit="exit"
-      transition={SPRING_FLUID}
+      transition={SPRING_BUBBLE}
+      style={{ transformOrigin: 'bottom left' }}
       aria-label="对方正在思考"
-      className="inline-flex items-center gap-1 rounded-pill bg-wash px-3 py-2"
+      className={cn(
+        'inline-flex items-center gap-1.5 px-3 py-2 homie-bubble-incoming',
+        followsAssistant
+          ? 'rounded-md rounded-tl-[5px] rounded-bl-[4px]'
+          : 'rounded-md rounded-bl-[4px]',
+        spacingClass,
+      )}
     >
       <span
         className="homie-think-dot h-1.5 w-1.5 rounded-pill bg-muted"
@@ -373,11 +595,11 @@ function TypingDotsBubble() {
       />
       <span
         className="homie-think-dot h-1.5 w-1.5 rounded-pill bg-muted"
-        style={{ animationDelay: '160ms' }}
+        style={{ animationDelay: '150ms' }}
       />
       <span
         className="homie-think-dot h-1.5 w-1.5 rounded-pill bg-muted"
-        style={{ animationDelay: '320ms' }}
+        style={{ animationDelay: '300ms' }}
       />
     </motion.div>
   );
@@ -456,14 +678,17 @@ export function MessageStream({ onReply }: MessageStreamProps) {
     const targetEl = container.querySelector<HTMLElement>(`[data-event-id="${eventId}"]`);
     if (!targetEl) return;
     targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setHighlightedEventId(eventId);
+    setHighlightedEventId(null);
+    requestAnimationFrame(() => {
+      setHighlightedEventId(eventId);
+    });
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
     }
     highlightTimerRef.current = window.setTimeout(() => {
       highlightTimerRef.current = null;
       setHighlightedEventId(null);
-    }, 1400);
+    }, 1300);
   }, []);
 
   const handleCancelSingleTurn = useCallback(
@@ -488,6 +713,7 @@ export function MessageStream({ onReply }: MessageStreamProps) {
   const showTypingDots = activity.activeCount > 0;
   const firstMsgId = messages[0]?.id;
   const latestMsgId = messages.at(-1)?.id;
+  const lastIsAssistant = messages.at(-1)?.role === 'assistant';
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-paint scroll anchoring on prepend, machine switch, and live tail growth
   useLayoutEffect(() => {
@@ -541,16 +767,29 @@ export function MessageStream({ onReply }: MessageStreamProps) {
         viewportRef={viewportRef}
         onScroll={handleScroll}
         className="h-full"
-        viewportClassName="px-6 pt-4 pb-8 space-y-4"
+        viewportClassName="px-6 pt-4 pb-8"
       >
         {messages.map((msg, idx) => {
           const prev = messages[idx - 1];
+          const next = messages[idx + 1];
+          const showDivider = shouldShowTimeDivider(prev?.timestampMs, msg.timestampMs);
+          const clusterPos = resolveBubbleClusterPos(prev, msg, next);
+          const joinsPrev = clusterPos === 'middle' || clusterPos === 'last';
+          const spacingClass = showDivider
+            ? 'mt-2'
+            : idx === 0
+              ? ''
+              : joinsPrev
+                ? 'mt-1.5'
+                : prev?.role === msg.role
+                  ? 'mt-3'
+                  : 'mt-4';
           const referencedMessage =
             msg.replyTo !== null ? messagesByEventId.get(msg.replyTo) : undefined;
           return (
             <Fragment key={msg.id}>
-              {shouldShowTimeDivider(prev?.timestampMs, msg.timestampMs) ? (
-                <div className="flex justify-center py-1">
+              {showDivider ? (
+                <div className={cn('flex justify-center py-1', idx > 0 && 'mt-4')}>
                   <span className="text-2xs text-muted select-none">
                     {formatTimeDivider(msg.timestampMs)}
                   </span>
@@ -558,10 +797,11 @@ export function MessageStream({ onReply }: MessageStreamProps) {
               ) : null}
               <MessageItem
                 message={msg}
-                prevEventId={prev?.eventId ?? null}
+                clusterPos={clusterPos}
                 referencedMessage={referencedMessage}
                 highlighted={msg.eventId !== null && highlightedEventId === msg.eventId}
                 animateEntrance={liveVisible && !settledIdsRef.current.has(msg.id)}
+                spacingClass={spacingClass}
                 onReply={onReply}
                 onJumpTo={handleJumpTo}
                 onCancelTurn={handleCancelSingleTurn}
@@ -571,11 +811,17 @@ export function MessageStream({ onReply }: MessageStreamProps) {
         })}
 
         <AnimatePresence>
-          {showTypingDots ? <TypingDotsBubble key="im-typing" /> : null}
+          {showTypingDots ? (
+            <TypingDotsBubble
+              key="im-typing"
+              followsAssistant={lastIsAssistant}
+              spacingClass={messages.length === 0 ? '' : lastIsAssistant ? 'mt-1.5' : 'mt-4'}
+            />
+          ) : null}
         </AnimatePresence>
 
         {activity.lastError ? (
-          <p className="inline-flex items-center gap-1.5 rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
+          <p className="mt-3 inline-flex items-center gap-1.5 rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
             <WarningIcon className="h-3.5 w-3.5 shrink-0" />
             <span>{activity.lastError}</span>
           </p>

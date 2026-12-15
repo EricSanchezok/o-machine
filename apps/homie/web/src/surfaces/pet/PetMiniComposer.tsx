@@ -1,11 +1,11 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { motion } from 'motion/react';
-import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { formatBridgeError } from '@/bridge/client';
-import type { ConnectionState, PetTrayPlacement } from '@/bridge/generated';
+import type { BlobUploadItem, ConnectionState, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ArrowUpIcon, PlusIcon, StopIcon } from '@/design/icons';
-import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
+import { ComposerAttachmentStrip, evaluateStagedAttachments } from '@/design/MessageAttachments';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { useTypingSignal } from '@/design/useTypingSignal';
 
@@ -21,10 +21,12 @@ export interface PetMiniComposerProps {
   streaming: boolean;
   placement?: PetTrayPlacement;
   draft: string;
-  attachments: string[];
+  attachments: readonly BlobUploadItem[];
+  expectedAttachmentCount?: number;
   className?: string;
   onDraftChange: (value: string) => void;
-  onRemoveAttachment: (path: string) => void;
+  onRemoveAttachment: (uploadId: string) => void;
+  onRetryAttachment: (uploadId: string) => void;
   onPickFiles: () => void;
   onSubmit: () => Promise<void>;
   onCancelTurn: () => void;
@@ -46,9 +48,11 @@ export function PetMiniComposer({
   placement = 'below',
   draft,
   attachments,
+  expectedAttachmentCount,
   className,
   onDraftChange,
   onRemoveAttachment,
+  onRetryAttachment,
   onPickFiles,
   onSubmit,
   onCancelTurn,
@@ -63,6 +67,10 @@ export function PetMiniComposer({
 
   const [sending, setSending] = useState(false);
   const [errorNote, setErrorNote] = useState<string | null>(null);
+  const attachmentGate = useMemo(
+    () => evaluateStagedAttachments(attachments, expectedAttachmentCount),
+    [attachments, expectedAttachmentCount],
+  );
 
   useEffect(() => {
     const focusInput = () => {
@@ -87,12 +95,12 @@ export function PetMiniComposer({
 
   async function handleFormSubmit(ev: FormEvent) {
     ev.preventDefault();
-    const hasContent = draft.trim().length > 0 || attachments.length > 0;
+    const hasContent = draft.trim().length > 0 || attachmentGate.hasAttachments;
     if (streaming && !hasContent) {
       onCancelTurn();
       return;
     }
-    if (!hasContent || sending) return;
+    if (!hasContent || !attachmentGate.allReady || sending) return;
     setErrorNote(null);
     setTypingSignal(false);
     setSending(true);
@@ -159,8 +167,10 @@ export function PetMiniComposer({
     );
   }
 
-  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const hasContent = draft.trim().length > 0 || attachmentGate.hasAttachments;
   const showStop = streaming && !hasContent;
+  const canSend = hasContent && attachmentGate.allReady && !sending;
+  const submitLabel = showStop ? '停止' : (attachmentGate.blockingReason ?? '发送');
 
   return (
     <motion.div
@@ -177,8 +187,9 @@ export function PetMiniComposer({
       className={cn('w-[276px] space-y-1.5', className)}
     >
       <ComposerAttachmentStrip
-        paths={attachments}
+        items={attachments}
         onRemove={onRemoveAttachment}
+        onRetry={onRetryAttachment}
         variant="compact"
         maxVisible={6}
         tooltipSide={tooltipSide}
@@ -257,15 +268,16 @@ export function PetMiniComposer({
 
         <motion.button
           type="submit"
-          disabled={!showStop && (!hasContent || sending)}
+          disabled={!showStop && !canSend}
           whileTap={{ scale: 0.9 }}
           transition={SPRING_SNAPPY}
-          aria-label={showStop ? '停止' : '发送'}
+          title={submitLabel}
+          aria-label={submitLabel}
           className={cn(
             'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
             showStop
               ? 'bg-err text-accent-fg shadow-float'
-              : hasContent && !sending
+              : canSend
                 ? 'homie-tactile-accent text-accent-fg'
                 : 'bg-wash-hover text-muted',
           )}

@@ -9,6 +9,7 @@ const DEFAULT_BOOPFACE_SIZE_PX = 108;
 const MIN_BOOPFACE_SIZE_PX = 72;
 const MAX_BOOPFACE_SIZE_PX = 160;
 const CHORD_HIT_PADDING_PX = 18;
+const CENTER_EASE_LEAD_MS = 3_000;
 
 /**
  * Hit-tests whether a pointer coordinate lands on BoopFace's top antenna ball so `PetSurface`
@@ -56,8 +57,11 @@ export interface BoopFaceBridgeHandle {
   boopFaceStateRef: RefObject<BoopFaceState>;
   gestureActiveRef: RefObject<boolean>;
   localPointerRef: RefObject<{ x: number; y: number; movedAt: number }>;
-  lastUserActivityAtRef: RefObject<number>;
   isLocalInteractionActive: () => boolean;
+  /** Synchronously exits static idle power-save (`motion="full"`) and resets idle rest timers. */
+  wakeMotion: () => void;
+  /** Configures whether calm idle static power-save may engage after `delayMs` of stillness. */
+  setIdlePowerSavePolicy: (eligible: boolean, delayMs: number) => void;
 }
 
 export interface UseBoopFaceBridgeOptions {
@@ -73,8 +77,8 @@ export interface UseBoopFaceBridgeOptions {
 
 /**
  * Owns `<boop-face>` Web Component lifecycle, 188-skin & roundness syncing, real BoopFace
- * `face-state`/`action-state` observation, and chorded-button (`buttons & 1`) pointer bridging
- * (including forehead petting forwarding when a secondary HID button bit such as `16` is held).
+ * `face-state`/`action-state` observation, chorded-button (`buttons & 1`) pointer bridging, and
+ * seamless zero-CPU static idle power-saving via BoopFace's public `motion="reduce" | "full"` API.
  */
 export function useBoopFaceBridge({
   panelSkin,
@@ -97,12 +101,106 @@ export function useBoopFaceBridge({
     y: 0,
     movedAt: 0,
   });
-  const lastUserActivityAtRef = useRef<number>(performance.now());
   const sessionRef = useRef<PrimaryPointerSessionHandle | null>(null);
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
 
-  // Mount native <boop-face> once so its internal 60fps loop never resets on React re-renders.
+  // Zero-CPU idle power-save state (all ref-backed -> zero React re-renders).
+  const osReducedMotionRef = useRef(false);
+  const powerSaveActiveRef = useRef(false);
+  const idlePolicyRef = useRef<{ eligible: boolean; delayMs: number }>({
+    eligible: false,
+    delayMs: 15_000,
+  });
+  const centerTimerRef = useRef<number | null>(null);
+  const restTimerRef = useRef<number | null>(null);
+
+  const isLocalInteractionActive = useCallback(
+    () => gestureActiveRef.current || Boolean(sessionRef.current?.isActive()),
+    [],
+  );
+
+  const clearIdleTimers = useCallback(() => {
+    if (centerTimerRef.current !== null) {
+      window.clearTimeout(centerTimerRef.current);
+      centerTimerRef.current = null;
+    }
+    if (restTimerRef.current !== null) {
+      window.clearTimeout(restTimerRef.current);
+      restTimerRef.current = null;
+    }
+  }, []);
+
+  const applyMotionAttribute = useCallback(() => {
+    const el = avatarRef.current;
+    if (!el) return;
+    const next = osReducedMotionRef.current || powerSaveActiveRef.current ? 'reduce' : 'full';
+    if (el.getAttribute('motion') !== next) {
+      el.setAttribute('motion', next);
+    }
+  }, []);
+
+  const armIdleRestTimers = useCallback(() => {
+    clearIdleTimers();
+    const { eligible, delayMs } = idlePolicyRef.current;
+    if (!eligible || osReducedMotionRef.current || powerSaveActiveRef.current) {
+      return;
+    }
+
+    if (delayMs > CENTER_EASE_LEAD_MS) {
+      centerTimerRef.current = window.setTimeout(() => {
+        centerTimerRef.current = null;
+        if (!idlePolicyRef.current.eligible || isLocalInteractionActive()) return;
+        // Stop ambient eye wandering 3s early so gaze glides naturally to center before resting.
+        avatarRef.current?.setIdleGaze(false);
+      }, delayMs - CENTER_EASE_LEAD_MS);
+    }
+
+    restTimerRef.current = window.setTimeout(() => {
+      restTimerRef.current = null;
+      const el = avatarRef.current;
+      if (!el || !idlePolicyRef.current.eligible || isLocalInteractionActive()) return;
+      if (boopFaceStateRef.current !== 'idle') {
+        armIdleRestTimers();
+        return;
+      }
+      powerSaveActiveRef.current = true;
+      applyMotionAttribute();
+    }, delayMs);
+  }, [applyMotionAttribute, clearIdleTimers, isLocalInteractionActive]);
+
+  const wakeMotion = useCallback(() => {
+    clearIdleTimers();
+    if (powerSaveActiveRef.current) {
+      powerSaveActiveRef.current = false;
+      applyMotionAttribute();
+      avatarRef.current?.setIdleGaze(true);
+    }
+    if (idlePolicyRef.current.eligible) {
+      armIdleRestTimers();
+    }
+  }, [applyMotionAttribute, armIdleRestTimers, clearIdleTimers]);
+
+  const setIdlePowerSavePolicy = useCallback(
+    (eligible: boolean, delayMs: number) => {
+      const prev = idlePolicyRef.current;
+      idlePolicyRef.current = { eligible, delayMs };
+      if (!eligible) {
+        clearIdleTimers();
+        if (powerSaveActiveRef.current) {
+          powerSaveActiveRef.current = false;
+          applyMotionAttribute();
+        }
+        return;
+      }
+      if (!prev.eligible || prev.delayMs !== delayMs) {
+        armIdleRestTimers();
+      }
+    },
+    [applyMotionAttribute, armIdleRestTimers, clearIdleTimers],
+  );
+
+  // Mount native <boop-face> once so its internal loop never resets on React re-renders.
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -129,7 +227,13 @@ export function useBoopFaceBridge({
 
     const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     const applyMotionPref = () => {
-      el.setAttribute('motion', motionQuery.matches ? 'reduce' : 'full');
+      osReducedMotionRef.current = motionQuery.matches;
+      if (motionQuery.matches) {
+        clearIdleTimers();
+      } else {
+        armIdleRestTimers();
+      }
+      applyMotionAttribute();
     };
     applyMotionPref();
     motionQuery.addEventListener('change', applyMotionPref);
@@ -140,22 +244,24 @@ export function useBoopFaceBridge({
       // enabled, drift cleanly back to sleep so the visual posture stays honest to DND.
       if (ev.detail.state === 'idle' && dndRef.current && !gestureActiveRef.current) {
         void el.sleep();
+      } else if (ev.detail.state === 'idle' && idlePolicyRef.current.eligible) {
+        armIdleRestTimers();
       }
     };
     const onActionState = (ev: CustomEvent<BoopFaceActionStateDetail>) => {
       const { action, phase } = ev.detail;
       if (action === 'antenna-drag' || action === 'squeeze') {
         gestureActiveRef.current = phase === 'start';
-        lastUserActivityAtRef.current = performance.now();
+        wakeMotion();
         if (phase !== 'start' && dndRef.current && boopFaceStateRef.current === 'idle') {
           void el.sleep();
         }
       } else if (action === 'reaction' && phase === 'start') {
-        lastUserActivityAtRef.current = performance.now();
+        wakeMotion();
       }
     };
     const onDblClick = () => {
-      lastUserActivityAtRef.current = performance.now();
+      wakeMotion();
       onInteractRef.current({ kind: 'poke' });
     };
 
@@ -174,7 +280,7 @@ export function useBoopFaceBridge({
         );
       },
       onStart: (ev, source) => {
-        lastUserActivityAtRef.current = performance.now();
+        wakeMotion();
         activePointerId = ev instanceof PointerEvent ? ev.pointerId : 1;
         lastX = ev.clientX;
         lastY = ev.clientY;
@@ -228,7 +334,7 @@ export function useBoopFaceBridge({
       },
       onTrustedPointerMove: (ev) => {
         const now = performance.now();
-        lastUserActivityAtRef.current = now;
+        wakeMotion();
         localPointerRef.current = { x: ev.clientX, y: ev.clientY, movedAt: now };
         lastX = ev.clientX;
         lastY = ev.clientY;
@@ -262,6 +368,8 @@ export function useBoopFaceBridge({
     el.addEventListener('dblclick', onDblClick);
 
     return () => {
+      clearIdleTimers();
+      powerSaveActiveRef.current = false;
       session.dispose();
       sessionRef.current = null;
       el.removeEventListener('face-state', onFaceState);
@@ -273,7 +381,7 @@ export function useBoopFaceBridge({
       host.replaceChildren();
       avatarRef.current = null;
     };
-  }, []);
+  }, [applyMotionAttribute, armIdleRestTimers, clearIdleTimers, wakeMotion]);
 
   // Sync BoopFace 188 pointer-lit material skins live.
   useEffect(() => {
@@ -283,6 +391,7 @@ export function useBoopFaceBridge({
       if (cancelled) return;
       const el = avatarRef.current;
       if (!el) return;
+      wakeMotion();
       try {
         el.setSkin(targetSkin);
       } catch {
@@ -292,28 +401,30 @@ export function useBoopFaceBridge({
     return () => {
       cancelled = true;
     };
-  }, [avatarSkin, panelSkin]);
+  }, [avatarSkin, panelSkin, wakeMotion]);
 
   // Sync companion size (`72..160px`) live — `boopface-3d.js` scales smoothly at 60fps during
   // slider drags and debounces its crisp Retina 3D rebuild 150ms after release.
   useEffect(() => {
     const el = avatarRef.current;
     if (!el) return;
+    wakeMotion();
     const clamped = Math.max(
       MIN_BOOPFACE_SIZE_PX,
       Math.min(MAX_BOOPFACE_SIZE_PX, Math.round(avatarSize)),
     );
     el.setAttribute('size', String(clamped));
-  }, [avatarSize]);
+  }, [avatarSize, wakeMotion]);
 
   // Sync head roundness (`0..100`) and wake paused sleep frames if needed.
   useEffect(() => {
     const el = avatarRef.current;
     if (!el) return;
+    wakeMotion();
     const clamped = Math.max(0, Math.min(100, Math.round(avatarRoundness)));
     el.setHeadRoundness(clamped);
     el.setView('3d');
-  }, [avatarRoundness]);
+  }, [avatarRoundness, wakeMotion]);
 
   // Disable forehead petting while sleeping in DND so accidental cursor sweeps over a resting
   // companion never trigger petting and wake his eyes.
@@ -327,15 +438,13 @@ export function useBoopFaceBridge({
   // (`lifting = true`) OR when Rust hardware polling confirms left-button release (`pressActive = false`),
   // so squishing never visually fights lifting/moving Homie across the desktop.
   useEffect(() => {
+    if (pressActive || lifting) {
+      wakeMotion();
+    }
     if (!pressActive || lifting) {
       sessionRef.current?.reset(true);
     }
-  }, [lifting, pressActive]);
-
-  const isLocalInteractionActive = useCallback(
-    () => gestureActiveRef.current || Boolean(sessionRef.current?.isActive()),
-    [],
-  );
+  }, [lifting, pressActive, wakeMotion]);
 
   return {
     hostRef,
@@ -343,7 +452,8 @@ export function useBoopFaceBridge({
     boopFaceStateRef,
     gestureActiveRef,
     localPointerRef,
-    lastUserActivityAtRef,
     isLocalInteractionActive,
+    wakeMotion,
+    setIdlePowerSavePolicy,
   };
 }

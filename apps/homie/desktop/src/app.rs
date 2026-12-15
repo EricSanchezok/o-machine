@@ -5,17 +5,21 @@
 //! Shared Tauri managed application state wrapping [`o_machine_homie_core::HomieRuntime`],
 //! pure window/overlay state machines, and active native drag coordination.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use o_machine_homie_core::contract::{HomieEvent, PetOverlayState, PetTrayMode};
+use o_machine_homie_core::contract::{
+    ClientErrorReportInput, DesktopWorkArea, HomieEvent, PetBodyRect, PetOverlayState, PetTrayMode,
+};
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::oauth::OAuthLoopbackRegistry;
+use crate::windows::{WINDOW_PANEL, WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY};
 
 #[derive(Debug, Default)]
 struct DragOwnership {
@@ -311,6 +315,137 @@ impl PetOverlayController {
     }
 }
 
+/// Cached logical visibility and desktop bounds of one satellite window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowBounds {
+    /// Whether the satellite window is currently visible on screen.
+    pub visible: bool,
+    /// Last sampled logical desktop rectangle in points.
+    pub rect: PetBodyRect,
+}
+
+impl Default for WindowBounds {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            rect: PetBodyRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+        }
+    }
+}
+
+impl WindowBounds {
+    /// Returns `true` when visible and `(cx, cy)` falls within `pad` points of this window.
+    #[must_use]
+    pub fn contains_point(self, cx: f64, cy: f64, pad: f64) -> bool {
+        self.visible
+            && self.rect.width > 0.0
+            && self.rect.height > 0.0
+            && cx >= self.rect.x - pad
+            && cx <= self.rect.x + self.rect.width + pad
+            && cy >= self.rect.y - pad
+            && cy <= self.rect.y + self.rect.height + pad
+    }
+}
+
+/// Event-updated cache of Box 1 (`pet`) and companion satellite logical window geometry so
+/// `gaze.rs` and `overlay.rs` avoid redundant cross-thread `AppKit` / `NSScreen` queries.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DesktopGeometryCache {
+    /// Whether Box 1 (`pet`) was visible at the last sample or lifecycle event.
+    pub pet_visible: bool,
+    /// Cached logical desktop rectangle of Box 1 (`pet`).
+    pub pet_rect: Option<PetBodyRect>,
+    /// Cached logical work area of the monitor hosting Box 1 (`pet`).
+    pub pet_work_area: Option<DesktopWorkArea>,
+    /// Cached backing scale factor of the primary monitor (for `tao`'s `cursor_position()`).
+    pub primary_scale: Option<f64>,
+    /// Cached bounds of `pet-tray`.
+    pub tray: WindowBounds,
+    /// Cached bounds of `pet-bubble`.
+    pub bubble: WindowBounds,
+    /// Monotonic timestamp when geometry was last refreshed from OS windows.
+    pub refreshed_at: Option<Instant>,
+}
+
+impl DesktopGeometryCache {
+    /// Returns `true` when cached `pet` geometry and primary scale are populated and within `ttl`.
+    #[must_use]
+    pub fn is_fresh(&self, now: Instant, ttl: Duration) -> bool {
+        self.pet_rect.is_some()
+            && self.primary_scale.is_some()
+            && self
+                .refreshed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+    }
+
+    /// Returns `true` when `(cx, cy)` falls within `pad` points of either visible satellite.
+    #[must_use]
+    pub fn point_in_satellite(&self, cx: f64, cy: f64, pad: f64) -> bool {
+        self.tray.contains_point(cx, cy, pad) || self.bubble.contains_point(cx, cy, pad)
+    }
+
+    /// Records a refreshed geometry snapshot sampled on the OS main thread.
+    pub fn record_pet_snapshot(
+        &mut self,
+        visible: bool,
+        rect: Option<PetBodyRect>,
+        work_area: Option<DesktopWorkArea>,
+        primary_scale: Option<f64>,
+        now: Instant,
+    ) {
+        self.pet_visible = visible;
+        if let Some(next_rect) = rect {
+            self.pet_rect = Some(next_rect);
+        }
+        if let Some(area) = work_area {
+            self.pet_work_area = Some(area);
+        }
+        if let Some(scale) = primary_scale {
+            self.primary_scale = Some(scale);
+        }
+        self.refreshed_at = Some(now);
+    }
+
+    /// Clears freshness so the next gaze tick or overlay sync re-reads live OS bounds once.
+    pub fn invalidate(&mut self) {
+        self.refreshed_at = None;
+    }
+}
+
+const CLIENT_ERROR_WINDOW: Duration = Duration::from_secs(60);
+const CLIENT_ERROR_MAX_PER_WINDOW: usize = 20;
+const CLIENT_ERROR_MAX_TAG_CHARS: usize = 64;
+const CLIENT_ERROR_MAX_BODY_CHARS: usize = 512;
+
+/// Sliding-window rate limiter protecting rolling disk logs from runaway `WebView` error loops.
+#[derive(Debug, Default)]
+pub struct ClientErrorRateLimiter {
+    recent: VecDeque<Instant>,
+}
+
+impl ClientErrorRateLimiter {
+    /// Returns `true` when a new report at `now` is admitted under the per-minute cap.
+    pub fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= CLIENT_ERROR_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= CLIENT_ERROR_MAX_PER_WINDOW {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 /// Managed desktop application state injected into Tauri IPC commands and window event handlers.
 #[derive(Debug, Clone)]
 pub(crate) struct HomieAppState {
@@ -318,26 +453,42 @@ pub(crate) struct HomieAppState {
     drag_state: Arc<DesktopDragState>,
     panel_ctrl: Arc<Mutex<PanelWindowController>>,
     pet_overlay: Arc<Mutex<PetOverlayController>>,
-    tray_blur_suspended: Arc<AtomicBool>,
+    geometry: Arc<Mutex<DesktopGeometryCache>>,
+    client_errors: Arc<Mutex<ClientErrorRateLimiter>>,
+    tray_blur_suspend_count: Arc<AtomicUsize>,
+    shutdown_flag: Arc<AtomicBool>,
     oauth_loopback: Arc<OAuthLoopbackRegistry>,
 }
 
+/// RAII guard keeping `pet-tray` auto-close on blur suspended while an OS modal dialog is open.
+pub(crate) struct TrayBlurSuspendGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for TrayBlurSuspendGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl HomieAppState {
-    /// Initializes a new [`HomieAppState`] with explicit environment-resolved paths injected by
-    /// the desktop binary entrypoint.
+    /// Initializes a new [`HomieAppState`] with a pre-built [`HomieLayout`] and optional sidecar
+    /// paths injected by the desktop binary entrypoint.
     pub(crate) fn new(
-        homie_dir: PathBuf,
+        layout: HomieLayout,
         workspace_bin_override: Option<PathBuf>,
         current_exe_dir: Option<PathBuf>,
     ) -> Self {
-        let layout = HomieLayout::new(homie_dir);
         let runtime = HomieRuntime::with_options(layout, workspace_bin_override, current_exe_dir);
         Self {
             runtime,
             drag_state: Arc::new(DesktopDragState::default()),
             panel_ctrl: Arc::new(Mutex::new(PanelWindowController::default())),
             pet_overlay: Arc::new(Mutex::new(PetOverlayController::default())),
-            tray_blur_suspended: Arc::new(AtomicBool::new(false)),
+            geometry: Arc::new(Mutex::new(DesktopGeometryCache::default())),
+            client_errors: Arc::new(Mutex::new(ClientErrorRateLimiter::default())),
+            tray_blur_suspend_count: Arc::new(AtomicUsize::new(0)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             oauth_loopback: Arc::new(OAuthLoopbackRegistry::default()),
         }
     }
@@ -387,21 +538,81 @@ impl HomieAppState {
         f(&mut guard)
     }
 
-    /// Suspends or resumes `pet-tray` auto-close on blur (e.g. while an OS file dialog is open).
-    #[inline]
-    pub(crate) fn set_tray_blur_suspended(&self, suspended: bool) {
-        self.tray_blur_suspended.store(suspended, Ordering::Release);
+    /// Mutates or inspects the cached desktop window geometry under a single lock.
+    pub(crate) fn with_geometry<R>(&self, f: impl FnOnce(&mut DesktopGeometryCache) -> R) -> R {
+        let mut guard = self
+            .geometry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+
+    /// Marks cached window geometry stale after any move, resize, scale, or visibility transition.
+    pub(crate) fn invalidate_geometry(&self) {
+        self.with_geometry(DesktopGeometryCache::invalidate);
+    }
+
+    /// Logs a bounded, rate-limited `WebView` error report into Homie's rolling diagnostic log.
+    pub(crate) fn record_client_error(&self, input: &ClientErrorReportInput) {
+        let allowed = self
+            .client_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow(Instant::now());
+        if !allowed {
+            return;
+        }
+        let surface = sanitize_client_error_field(&input.surface, CLIENT_ERROR_MAX_TAG_CHARS);
+        let kind = sanitize_client_error_field(&input.kind, CLIENT_ERROR_MAX_TAG_CHARS);
+        let message = sanitize_client_error_field(&input.message, CLIENT_ERROR_MAX_BODY_CHARS);
+        let detail = input
+            .detail
+            .as_deref()
+            .map(|d| sanitize_client_error_field(d, CLIENT_ERROR_MAX_BODY_CHARS))
+            .filter(|s| !s.is_empty());
+        if let Some(detail) = detail {
+            tracing::error!(
+                target: "homie::webview",
+                surface = %surface,
+                kind = %kind,
+                message = %message,
+                detail = %detail,
+                "webview uncaught error"
+            );
+        } else {
+            tracing::error!(
+                target: "homie::webview",
+                surface = %surface,
+                kind = %kind,
+                message = %message,
+                "webview uncaught error"
+            );
+        }
+    }
+
+    /// Suspends `pet-tray` auto-close on blur until the returned RAII guard is dropped.
+    pub(crate) fn suspend_tray_blur(&self) -> TrayBlurSuspendGuard {
+        self.tray_blur_suspend_count.fetch_add(1, Ordering::AcqRel);
+        TrayBlurSuspendGuard {
+            counter: Arc::clone(&self.tray_blur_suspend_count),
+        }
     }
 
     /// Returns `true` while `pet-tray` auto-close on blur is temporarily suspended.
     #[inline]
     pub(crate) fn is_tray_blur_suspended(&self) -> bool {
-        self.tray_blur_suspended.load(Ordering::Acquire)
+        self.tray_blur_suspend_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns `true` once desktop shutdown has begun so background samplers exit cleanly.
+    #[inline]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
     }
 
     /// Subscribes to [`HomieRuntime::subscribe`] and spawns the single event-bridge task that
-    /// forwards every [`HomieEvent`] 1:1 to all webview windows (and keeps `pet-bubble` synced
-    /// with live replies/streaming), then starts the runtime.
+    /// routes every [`HomieEvent`] strictly to the webview windows that consume it (and keeps
+    /// `pet-bubble` synced on semantic [`HomieEvent::AvatarChanged`] updates), then starts the runtime.
     pub(crate) fn start_background_bridge(&self, app: AppHandle) {
         let mut rx = self.runtime.subscribe();
         let emit_app = app;
@@ -409,11 +620,11 @@ impl HomieAppState {
             loop {
                 match rx.recv().await {
                     Ok(event) => {
-                        let sync_bubble = matches!(
-                            event,
-                            HomieEvent::AvatarChanged(_) | HomieEvent::ChatChanged(_)
-                        );
+                        let sync_bubble = matches!(event, HomieEvent::AvatarChanged(_));
                         emit_homie_event(&emit_app, &event);
+                        if let HomieEvent::BlobUploadsChanged(ref uploads) = event {
+                            crate::windows::reconcile_pet_staged_uploads(&emit_app, uploads);
+                        }
                         if sync_bubble {
                             crate::windows::sync_pet_bubble_from_runtime(&emit_app);
                         }
@@ -437,6 +648,7 @@ impl HomieAppState {
     /// Synchronously cancels active OAuth loopback listeners and shuts down [`HomieRuntime`]
     /// during application exit so WebSocket sessions and any bundled sidecar terminate cleanly.
     pub(crate) fn shutdown_blocking(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         self.oauth_loopback.cancel_all();
         let runtime = self.runtime.clone();
         tauri::async_runtime::block_on(async move {
@@ -445,21 +657,59 @@ impl HomieAppState {
     }
 }
 
+const ALL_SURFACES: &[&str] = &[WINDOW_PANEL, WINDOW_PET, WINDOW_PET_TRAY, WINDOW_PET_BUBBLE];
+const PANEL_ONLY: &[&str] = &[WINDOW_PANEL];
+const PANEL_AND_TRAY: &[&str] = &[WINDOW_PANEL, WINDOW_PET_TRAY];
+const PET_ONLY: &[&str] = &[WINDOW_PET];
+
+fn emit_to_targets<T: serde::Serialize + Clone>(
+    app: &AppHandle,
+    targets: &[&str],
+    channel: &str,
+    payload: &T,
+) {
+    for &label in targets {
+        if let Err(err) = app.emit_to(label, channel, payload.clone()) {
+            tracing::warn!(
+                channel,
+                label,
+                error = %err,
+                "failed to emit targeted runtime event"
+            );
+        }
+    }
+}
+
 fn emit_homie_event(app: &AppHandle, event: &HomieEvent) {
     let channel = event.ipc_name();
-    let res = match event {
-        HomieEvent::MachineChanged(payload) => app.emit(channel, payload),
-        HomieEvent::ChatChanged(payload) => app.emit(channel, payload),
-        HomieEvent::BotChanged(payload) => app.emit(channel, payload),
-        HomieEvent::BotThreadChanged(payload) => app.emit(channel, payload.as_deref()),
-        HomieEvent::ExtensionChanged(payload) => app.emit(channel, payload),
-        HomieEvent::ExtensionSignal(payload) => app.emit(channel, payload),
-        HomieEvent::WorkspaceChanged(payload) => app.emit(channel, payload),
-        HomieEvent::AvatarChanged(payload) => app.emit(channel, payload),
-        HomieEvent::SettingsChanged(payload) => app.emit(channel, payload),
-        HomieEvent::OracleChanged(payload) => app.emit(channel, payload),
-    };
-    if let Err(err) = res {
-        tracing::warn!(channel, error = %err, "failed to emit runtime event to webviews");
+    match event {
+        HomieEvent::MachineChanged(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::ChatChanged(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::BotChanged(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::BotThreadChanged(payload) => {
+            emit_to_targets(app, PANEL_ONLY, channel, &payload.as_deref());
+        }
+        HomieEvent::ExtensionChanged(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::ExtensionSignal(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::WorkspaceChanged(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::OracleChanged(payload) => emit_to_targets(app, PANEL_ONLY, channel, payload),
+        HomieEvent::BlobUploadsChanged(payload) => {
+            emit_to_targets(app, PANEL_AND_TRAY, channel, payload);
+        }
+        HomieEvent::AvatarGazeChanged(payload) => emit_to_targets(app, PET_ONLY, channel, payload),
+        HomieEvent::AvatarChanged(payload) => emit_to_targets(app, ALL_SURFACES, channel, payload),
+        HomieEvent::SettingsChanged(payload) => {
+            emit_to_targets(app, ALL_SURFACES, channel, payload);
+        }
     }
+}
+
+fn sanitize_client_error_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(max_chars)
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }

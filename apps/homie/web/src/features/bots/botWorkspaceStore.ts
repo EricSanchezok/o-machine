@@ -123,7 +123,7 @@ interface BotWorkspaceStoreState {
   draftReasoningEffort: OracleReasoningEffort | null;
   draftFocusSeq: number;
   draftTexts: Record<string, string>;
-  draftAttachments: Record<string, string[]>;
+  draftUploadIds: Record<string, string[]>;
   sidebarView: BotSidebarView;
   searchQuery: string;
   configSheetOpen: boolean;
@@ -139,7 +139,7 @@ interface BotWorkspaceStoreState {
   setDraftModel: (model: string | null) => void;
   setDraftReasoningEffort: (effort: OracleReasoningEffort | null) => void;
   setDraftText: (key: string, text: string) => void;
-  setDraftAttachments: (key: string, paths: string[]) => void;
+  setDraftUploadIds: (key: string, uploadIds: string[]) => void;
   clearDraft: (key: string) => void;
   reconcileOnTabExit: (machine: string | null) => void;
   openArchivedView: (keepQuery?: boolean) => void;
@@ -164,7 +164,7 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
   draftReasoningEffort: null,
   draftFocusSeq: 0,
   draftTexts: loadPersistedDraftTexts(),
-  draftAttachments: {},
+  draftUploadIds: {},
   sidebarView: 'active',
   searchQuery: '',
   configSheetOpen: false,
@@ -208,15 +208,15 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       return { draftTexts: next };
     }),
 
-  setDraftAttachments: (key, paths) =>
+  setDraftUploadIds: (key, uploadIds) =>
     set((state) => {
-      const next = { ...state.draftAttachments };
-      if (paths.length > 0) {
-        next[key] = paths;
+      const next = { ...state.draftUploadIds };
+      if (uploadIds.length > 0) {
+        next[key] = uploadIds;
       } else {
         delete next[key];
       }
-      return { draftAttachments: next };
+      return { draftUploadIds: next };
     }),
 
   clearDraft: (key) =>
@@ -224,9 +224,9 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       const nextTexts = { ...state.draftTexts };
       delete nextTexts[key];
       persistDraftTexts(nextTexts);
-      const nextAttachments = { ...state.draftAttachments };
-      delete nextAttachments[key];
-      return { draftTexts: nextTexts, draftAttachments: nextAttachments };
+      const nextUploads = { ...state.draftUploadIds };
+      delete nextUploads[key];
+      return { draftTexts: nextTexts, draftUploadIds: nextUploads };
     }),
 
   reconcileOnTabExit: (machine) =>
@@ -234,7 +234,7 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       if (state.mode !== 'draft') return state;
       const key = newBotDraftKey(machine);
       const hasText = Boolean(state.draftTexts[key]?.trim());
-      const hasAttachments = (state.draftAttachments[key]?.length ?? 0) > 0;
+      const hasAttachments = (state.draftUploadIds[key]?.length ?? 0) > 0;
       if (hasText || hasAttachments) {
         return state;
       }
@@ -285,6 +285,7 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       draftProject: null,
       draftModel: null,
       draftReasoningEffort: null,
+      draftUploadIds: {},
       sidebarView: 'active',
       searchQuery: '',
       configSheetOpen: false,

@@ -7,7 +7,7 @@
 //! `Signal::Custom` streaming contracts.
 //!
 //! Enables Homie to work dynamically with `memory@1.0`, `scheduler@1.0`, `todo@1.0`,
-//! `realtime@1.0`, or any future third-party extension with zero compile-time coupling.
+//! `embodied@1.0`, `realtime@1.0`, or any future third-party extension with zero compile-time coupling.
 
 use std::fmt;
 

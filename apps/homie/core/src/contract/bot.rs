@@ -335,9 +335,9 @@ pub struct BotSpawnInput {
     pub reasoning_effort: Option<OracleReasoningEffort>,
     /// Initial UTF-8 message body delivered atomically with `bot.spawn`.
     pub text: String,
-    /// Optional local file paths uploaded via `BlobsApi::upload` before spawning.
+    /// Optional staged Domain 11 upload IDs (`upl_<seq>`) that must already be in `ready` state.
     #[serde(default)]
-    pub attachment_paths: Vec<String>,
+    pub upload_ids: Vec<String>,
     /// When `true` and `name` is omitted, asynchronously invokes `inference.generate(ModelSlot::Utility)`
     /// to generate and lock a crisp `name + role` once without blocking execution.
     #[serde(default = "default_true")]
@@ -354,11 +354,11 @@ const fn default_true() -> bool {
 pub struct BotTalkInput {
     /// Target specialist Bot identifier.
     pub bot_id: String,
-    /// UTF-8 message body (may be empty if `attachment_paths` is non-empty).
+    /// UTF-8 message body (may be empty if `upload_ids` is non-empty).
     pub text: String,
-    /// Optional local file paths uploaded via `BlobsApi::upload` before delivery.
+    /// Optional staged Domain 11 upload IDs (`upl_<seq>`) that must already be in `ready` state.
     #[serde(default)]
-    pub attachment_paths: Vec<String>,
+    pub upload_ids: Vec<String>,
     /// Send with `Priority::Urgent` preemption instead of default `Priority::Normal`.
     #[serde(default)]
     pub urgent: bool,

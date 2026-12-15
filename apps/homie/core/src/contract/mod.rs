@@ -9,6 +9,7 @@
 //! enforced by `tests/unit/ts_bindings_parity.rs` to eliminate Rust ↔ TypeScript drift.
 
 pub mod avatar;
+pub mod blob;
 pub mod bot;
 pub mod chat;
 pub mod extension;
@@ -30,6 +31,12 @@ pub use avatar::{
     AvatarInteraction, AvatarMood, AvatarPhase, MAX_PET_BUBBLES, PetBubble, PetDockSide,
     PetDockState,
 };
+pub use blob::{
+    BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
+    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
+    BlobStageUploadsInput, BlobUploadItem, BlobUploadStage, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES,
+    MAX_BLOB_TEXT_PREVIEW_BYTES,
+};
 pub use bot::{
     BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProcessBlock,
     BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput,
@@ -49,7 +56,9 @@ pub use extension::{
 };
 pub use ipc::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, CMD_AVATAR_DISMISS_BUBBLE, CMD_AVATAR_INTERACT,
-    CMD_AVATAR_SNAPSHOT, CMD_BOT_CAPABILITY_GROUPS, CMD_BOT_CLOSE, CMD_BOT_LOAD_HISTORY,
+    CMD_AVATAR_SNAPSHOT, CMD_BLOB_CANCEL_UPLOAD, CMD_BLOB_DOWNLOAD, CMD_BLOB_OPEN_NATIVE,
+    CMD_BLOB_PRESIGN, CMD_BLOB_READ_TEXT, CMD_BLOB_RETRY_UPLOAD, CMD_BLOB_STAGE_UPLOADS,
+    CMD_BLOB_UPLOAD_SNAPSHOT, CMD_BOT_CAPABILITY_GROUPS, CMD_BOT_CLOSE, CMD_BOT_LOAD_HISTORY,
     CMD_BOT_OPEN, CMD_BOT_PATCH, CMD_BOT_QUERY, CMD_BOT_SNAPSHOT, CMD_BOT_SPAWN, CMD_BOT_STOP,
     CMD_BOT_SUMMARIZE_PROFILE, CMD_BOT_TALK, CMD_CHAT_CANCEL, CMD_CHAT_LOAD_HISTORY,
     CMD_CHAT_SEARCH, CMD_CHAT_SEND, CMD_CHAT_SNAPSHOT, CMD_EXTENSION_CONFIG_GET,
@@ -62,15 +71,17 @@ pub use ipc::{
     CMD_ORACLE_DELETE_ROUTE, CMD_ORACLE_PATCH_DEFAULTS, CMD_ORACLE_PROBE, CMD_ORACLE_PUT_PROVIDER,
     CMD_ORACLE_PUT_ROUTE, CMD_ORACLE_RESET_PROVIDER, CMD_ORACLE_RESET_ROUTE, CMD_ORACLE_SNAPSHOT,
     CMD_SETTINGS_PATCH, CMD_SETTINGS_SNAPSHOT, CMD_TELEMETRY_OVERVIEW,
-    CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL, CMD_WINDOW_HIDE_PET_SATELLITE,
-    CMD_WINDOW_OPEN_EXTERNAL_URL, CMD_WINDOW_OPEN_PANEL, CMD_WINDOW_OPEN_PET_COMPOSER,
-    CMD_WINDOW_PANEL_STATE, CMD_WINDOW_PET_OVERLAY_STATE, CMD_WINDOW_PICK_FILES,
-    CMD_WINDOW_PICK_PET_FILES, CMD_WINDOW_SET_PET_BUBBLE_FOLDED, CMD_WINDOW_SET_PET_TRAY,
+    CMD_TELEMETRY_REPORT_CLIENT_ERROR, CMD_WINDOW_CLEAR_PET_ATTACHMENTS, CMD_WINDOW_HIDE_PANEL,
+    CMD_WINDOW_HIDE_PET_SATELLITE, CMD_WINDOW_OPEN_EXTERNAL_URL, CMD_WINDOW_OPEN_PANEL,
+    CMD_WINDOW_OPEN_PET_COMPOSER, CMD_WINDOW_PANEL_STATE, CMD_WINDOW_PET_OVERLAY_STATE,
+    CMD_WINDOW_PICK_DIRECTORY, CMD_WINDOW_PICK_FILES, CMD_WINDOW_PICK_PET_FILES,
+    CMD_WINDOW_REVEAL_PATH, CMD_WINDOW_SET_PET_BUBBLE_FOLDED, CMD_WINDOW_SET_PET_TRAY,
     CMD_WINDOW_SHOW_PET_MENU, CMD_WINDOW_STOP_DRAG, CMD_WINDOW_TOGGLE_PANEL,
     CMD_WINDOW_TOGGLE_PET_DOCK, CMD_WINDOW_TRACK_DRAG, CMD_WORKSPACE_CONFIGURE,
-    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_BOT_CHANGED, EVENT_BOT_THREAD_CHANGED,
-    EVENT_CHAT_CHANGED, EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED,
-    EVENT_ORACLE_CHANGED, EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
+    CMD_WORKSPACE_SNAPSHOT, EVENT_AVATAR_CHANGED, EVENT_AVATAR_GAZE_CHANGED,
+    EVENT_BLOB_UPLOADS_CHANGED, EVENT_BOT_CHANGED, EVENT_BOT_THREAD_CHANGED, EVENT_CHAT_CHANGED,
+    EVENT_EXTENSION_CHANGED, EVENT_EXTENSION_SIGNAL, EVENT_MACHINE_CHANGED, EVENT_ORACLE_CHANGED,
+    EVENT_SETTINGS_CHANGED, EVENT_WINDOW_PANEL_STATE, EVENT_WINDOW_PET_DRAG,
     EVENT_WINDOW_PET_OVERLAY, EVENT_WORKSPACE_CHANGED,
 };
 pub use machine::{
@@ -90,14 +101,15 @@ pub use settings::{
     ThemeMode,
 };
 pub use telemetry::{
-    TelemetryOverview, TelemetryOverviewInput, TelemetrySeriesPoint, TelemetryStatusGauges,
-    TelemetryUsageItem, TelemetryUsageTotals, TelemetryWindow,
+    ClientErrorReportInput, TelemetryOverview, TelemetryOverviewInput, TelemetrySeriesPoint,
+    TelemetryStatusGauges, TelemetryUsageItem, TelemetryUsageTotals, TelemetryWindow,
 };
 pub use window::{
     DesktopWorkArea, PET_AVATAR_HEIGHT_PAD_PT, PET_AVATAR_WIDTH_PAD_PT, PET_BUBBLE_HEIGHT_PT,
     PET_BUBBLE_WIDTH_PT, PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT, PanelWindowState, PetBodyRect,
-    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetSatellitePlacement,
-    PetTrayMode, PetTrayPlacement, WindowDragOutcome, pet_tight_size_pt,
+    PetBubblePlacement, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind,
+    PetSatellitePlacement, PetTrayMode, PetTrayPlacement, WindowDragOutcome,
+    WindowPickDirectoryInput, pet_tight_size_pt,
 };
 pub use workspace::{LocalWorkspaceState, LocalWorkspaceStatus, WorkspaceConfigureInput};
 
@@ -123,10 +135,14 @@ pub enum HomieEvent {
     WorkspaceChanged(LocalWorkspaceState),
     /// Semantic [`AvatarIntent`] snapshot changed.
     AvatarChanged(AvatarIntent),
+    /// High-frequency global pointer [`AvatarGaze`] vector changed (routed strictly to `pet`).
+    AvatarGazeChanged(AvatarGaze),
     /// Persisted desktop preferences changed.
     SettingsChanged(SettingsSnapshot),
     /// Remote default models, providers, or failover routes changed.
     OracleChanged(OracleSnapshot),
+    /// Staged composer attachment upload state or byte progress changed.
+    BlobUploadsChanged(Vec<BlobUploadItem>),
 }
 
 impl HomieEvent {
@@ -142,8 +158,10 @@ impl HomieEvent {
             Self::ExtensionSignal(_) => EVENT_EXTENSION_SIGNAL,
             Self::WorkspaceChanged(_) => EVENT_WORKSPACE_CHANGED,
             Self::AvatarChanged(_) => EVENT_AVATAR_CHANGED,
+            Self::AvatarGazeChanged(_) => EVENT_AVATAR_GAZE_CHANGED,
             Self::SettingsChanged(_) => EVENT_SETTINGS_CHANGED,
             Self::OracleChanged(_) => EVENT_ORACLE_CHANGED,
+            Self::BlobUploadsChanged(_) => EVENT_BLOB_UPLOADS_CHANGED,
         }
     }
 }
@@ -270,12 +288,14 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<SettingsPatchInput>(&mut out, cfg);
 
     // Domain 8: window
+    push_decl::<WindowPickDirectoryInput>(&mut out, cfg);
     push_decl::<WindowDragOutcome>(&mut out, cfg);
     push_decl::<PetDragFeedback>(&mut out, cfg);
     push_decl::<PanelWindowState>(&mut out, cfg);
     push_decl::<PetTrayMode>(&mut out, cfg);
     push_decl::<PetOverlayAlign>(&mut out, cfg);
     push_decl::<PetTrayPlacement>(&mut out, cfg);
+    push_decl::<PetBubblePlacement>(&mut out, cfg);
     push_decl::<PetSatelliteKind>(&mut out, cfg);
     push_decl::<PetOverlayState>(&mut out, cfg);
 
@@ -287,9 +307,23 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<TelemetryUsageItem>(&mut out, cfg);
     push_decl::<TelemetrySeriesPoint>(&mut out, cfg);
     push_decl::<TelemetryOverview>(&mut out, cfg);
+    push_decl::<ClientErrorReportInput>(&mut out, cfg);
 
     // Domain 10: oracle
     push_oracle_contracts(&mut out, cfg);
+
+    // Domain 11: blob
+    push_decl::<BlobUploadStage>(&mut out, cfg);
+    push_decl::<BlobUploadItem>(&mut out, cfg);
+    push_decl::<BlobStageUploadsInput>(&mut out, cfg);
+    push_decl::<BlobReadTextInput>(&mut out, cfg);
+    push_decl::<BlobReadTextOutput>(&mut out, cfg);
+    push_decl::<BlobDownloadInput>(&mut out, cfg);
+    push_decl::<BlobDownloadOutput>(&mut out, cfg);
+    push_decl::<BlobOpenNativeInput>(&mut out, cfg);
+    push_decl::<BlobOpenNativeOutput>(&mut out, cfg);
+    push_decl::<BlobPresignInput>(&mut out, cfg);
+    push_decl::<BlobPresignOutput>(&mut out, cfg);
 
     out
 }

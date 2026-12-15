@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Universal extension catalog (`ext.list`, `control.list`, `signal.list`) and live
-//! `Signal::Custom` ring buffer supporting `memory@1.0`, `scheduler@1.0`, `todo@1.0`, and any
-//! future third-party extension with zero compile-time coupling.
+//! `Signal::Custom` ring buffer supporting `memory@1.0`, `scheduler@1.0`, `todo@1.0`,
+//! `embodied@1.0`, and any future third-party extension with zero compile-time coupling.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 

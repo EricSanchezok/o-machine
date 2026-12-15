@@ -3,11 +3,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
+use o_machine_homie_core::runtime::{
+    is_macos_package_bundle, is_safe_native_open_extension, prune_blob_cache_dir,
+};
 use o_machine_homie_core::{
     ENV_SPECS, HomieLayout, OMACHINE_HOMIE_DIR, OMACHINE_HOMIE_LOG_LEVEL,
-    OMACHINE_HOMIE_WORKSPACE_BIN, resolve_env_from,
+    OMACHINE_HOMIE_WORKSPACE_BIN, resolve_env_from, sanitize_download_filename,
 };
+use tempfile::TempDir;
 
 #[test]
 fn env_specs_enforce_canonical_omachine_homie_prefix() {
@@ -32,6 +37,10 @@ fn resolve_env_prefers_explicit_homie_dir_over_home() {
     });
     assert_eq!(resolved.homie_dir, PathBuf::from("/custom/homie-data"));
     assert_eq!(
+        resolved.download_dir,
+        PathBuf::from("/Users/demo/Downloads")
+    );
+    assert_eq!(
         resolved.workspace_bin,
         Some(PathBuf::from("/opt/oms-ext-workspace"))
     );
@@ -50,6 +59,10 @@ fn resolve_env_falls_back_through_home_userprofile_and_trims_whitespace() {
         from_home.homie_dir,
         PathBuf::from("/Users/alice/.o-machine-homie")
     );
+    assert_eq!(
+        from_home.download_dir,
+        PathBuf::from("/Users/alice/Downloads")
+    );
     assert!(from_home.workspace_bin.is_none());
     assert!(from_home.log_level.is_none());
 
@@ -61,14 +74,25 @@ fn resolve_env_falls_back_through_home_userprofile_and_trims_whitespace() {
         from_userprofile.homie_dir,
         PathBuf::from("C:\\Users\\alice").join(".o-machine-homie")
     );
+    assert_eq!(
+        from_userprofile.download_dir,
+        PathBuf::from("C:\\Users\\alice").join("Downloads")
+    );
 
     let fallback = resolve_env_from(|_| None);
     assert_eq!(fallback.homie_dir, PathBuf::from(".o-machine-homie"));
+    assert_eq!(
+        fallback.download_dir,
+        PathBuf::from(".o-machine-homie").join("downloads")
+    );
 }
 
 #[test]
-fn homie_layout_partitions_settings_machines_tokens_and_workspace() {
-    let layout = HomieLayout::new("/Users/demo/.o-machine-homie");
+fn homie_layout_partitions_settings_machines_tokens_cache_downloads_and_workspace() {
+    let layout = HomieLayout::with_default_downloads(
+        "/Users/demo/.o-machine-homie",
+        "/Users/demo/Downloads",
+    );
     assert_eq!(
         layout.settings_path(),
         PathBuf::from("/Users/demo/.o-machine-homie/settings.toml")
@@ -85,4 +109,154 @@ fn homie_layout_partitions_settings_machines_tokens_and_workspace() {
         layout.default_workspace_dir(),
         PathBuf::from("/Users/demo/.o-machine-homie/workspace")
     );
+    assert_eq!(
+        layout.blob_cache_dir(),
+        PathBuf::from("/Users/demo/.o-machine-homie/cache/blobs")
+    );
+    assert_eq!(
+        layout.logs_dir(),
+        PathBuf::from("/Users/demo/.o-machine-homie/logs")
+    );
+    assert_eq!(
+        layout.default_download_dir(),
+        PathBuf::from("/Users/demo/Downloads")
+    );
+}
+
+#[test]
+fn prune_blob_cache_dir_evicts_oldest_buckets_by_count_and_bytes() -> crate::TestResult {
+    let dir = TempDir::new()?;
+    let b1 = dir.path().join("bucket_old");
+    let b2 = dir.path().join("bucket_mid");
+    let b3 = dir.path().join("bucket_new");
+    std::fs::create_dir_all(&b1)?;
+    std::fs::write(b1.join("a.bin"), vec![1u8; 64])?;
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::create_dir_all(&b2)?;
+    std::fs::write(b2.join("b.bin"), vec![2u8; 64])?;
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::create_dir_all(&b3)?;
+    std::fs::write(b3.join("c.bin"), vec![3u8; 64])?;
+
+    // Evict down to max 2 buckets (oldest `bucket_old` removed first).
+    prune_blob_cache_dir(dir.path(), 1024, 2);
+    assert!(!b1.exists(), "oldest bucket should be evicted");
+    assert!(b2.exists());
+    assert!(b3.exists());
+
+    // Evict down to max 80 bytes (leaves only newest `bucket_new` at 64 bytes).
+    prune_blob_cache_dir(dir.path(), 80, 10);
+    assert!(
+        !b2.exists(),
+        "second-oldest bucket should be evicted by byte cap"
+    );
+    assert!(b3.exists(), "newest bucket should remain under byte cap");
+    Ok(())
+}
+
+#[test]
+fn sanitize_download_filename_strips_traversal_and_infers_mime_extensions() {
+    assert_eq!(
+        sanitize_download_filename(
+            Some("../../welding-robot-brief.md"),
+            Some("text/markdown; charset=utf-8")
+        ),
+        "welding-robot-brief.md"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("C:\\temp\\中文:简报?.csv"), Some("text/csv")),
+        "中文_简报_.csv"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("notes"), Some("text/markdown; charset=utf-8")),
+        "notes.md"
+    );
+    assert_eq!(
+        sanitize_download_filename(None, Some("application/pdf")),
+        "attachment.pdf"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("..."), Some("application/octet-stream")),
+        "attachment"
+    );
+    let very_long = format!("{}.md", "a".repeat(250));
+    let clamped = sanitize_download_filename(Some(&very_long), Some("text/markdown"));
+    assert!(
+        std::path::Path::new(&clamped)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    );
+    assert!(clamped.len() <= 180);
+
+    // 100 CJK chars = 300 UTF-8 bytes; must clamp by UTF-8 bytes (<= 180) so APFS/ext4 atomic
+    // temp suffixes (+38 bytes) never hit ENAMETOOLONG.
+    let long_cjk = format!("{}.md", "测".repeat(100));
+    let clamped_cjk = sanitize_download_filename(Some(&long_cjk), Some("text/markdown"));
+    assert!(
+        clamped_cjk.len() <= 180,
+        "expected <= 180 UTF-8 bytes, got {} bytes",
+        clamped_cjk.len()
+    );
+    assert!(
+        std::path::Path::new(&clamped_cjk)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    );
+
+    // BiDi override spoofing (`\u{202e}`) is stripped and Windows reserved device names are escaped.
+    assert_eq!(
+        sanitize_download_filename(Some("report\u{202e}fdp.exe"), None),
+        "reportfdp.exe"
+    );
+    assert_eq!(
+        sanitize_download_filename(Some("CON.txt"), Some("text/plain")),
+        "_CON.txt"
+    );
+    assert_eq!(sanitize_download_filename(Some("nul"), None), "_nul");
+}
+
+#[test]
+fn native_open_extension_allowlist_and_macos_bundle_guards_block_executables() {
+    for safe in [
+        "brief.md",
+        "photo.PNG",
+        "report.pdf",
+        "archive.zip",
+        "clip.mp4",
+        "data.csv",
+    ] {
+        assert!(
+            is_safe_native_open_extension(std::path::Path::new(safe)),
+            "expected safe preview extension for {safe}"
+        );
+        assert!(!is_macos_package_bundle(std::path::Path::new(safe)));
+    }
+    for dangerous in [
+        "run.command",
+        "exploit.sh",
+        "payload.bat",
+        "tool.exe",
+        "script.ps1",
+        "macro.vbs",
+        "page.html",
+        "vector.svg",
+        "Evil.app",
+        "Auto.workflow",
+        "Install.pkg",
+        "noext",
+    ] {
+        assert!(
+            !is_safe_native_open_extension(std::path::Path::new(dangerous)),
+            "expected unsafe native-open extension to be blocked: {dangerous}"
+        );
+    }
+    assert!(is_macos_package_bundle(std::path::Path::new(
+        "/tmp/Evil.app"
+    )));
+    assert!(is_macos_package_bundle(std::path::Path::new(
+        "/tmp/Auto.workflow"
+    )));
+    assert!(is_macos_package_bundle(std::path::Path::new(
+        "/tmp/Install.pkg"
+    )));
 }

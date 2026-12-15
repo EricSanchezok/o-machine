@@ -2,15 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 9 core domains (`machine`,
-//! `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`, `oracle`) and
-//! reactive [`HomieEvent`] broadcast streams.
+//! Pure-Rust, zero-GUI async [`HomieRuntime`] orchestrating all 10 core runtime domains
+//! (`machine`, `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`,
+//! `oracle`, `blob`) and reactive [`HomieEvent`] broadcast streams.
 
 mod avatar;
 mod blob;
 pub mod bot;
 pub mod chat;
 pub mod extension;
+pub mod image_compress;
 mod machine;
 mod oracle;
 pub mod reducer;
@@ -19,23 +20,27 @@ mod settings;
 mod telemetry;
 pub mod workspace;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 use crate::contract::{
-    AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, ConnectionState, HomieEvent,
-    HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES, MachineSnapshot,
-    MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
+    AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, BlobUploadItem, ConnectionState,
+    HomieEvent, HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES,
+    MachineSnapshot, MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
 };
 use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
+pub use blob::{
+    is_macos_package_bundle, is_safe_native_open_extension, prune_blob_cache_dir,
+    sanitize_download_filename,
+};
 pub use bot::{
     LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json, format_tool_output,
     merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
@@ -45,12 +50,18 @@ pub use chat::{
     ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
     generate_idempotency_key, resolve_presigned_url,
 };
+pub use image_compress::{
+    MAX_CLIENT_IMAGE_EDGE_PX, PASSTHROUGH_IMAGE_BYTES, PreparedBlobPayload,
+    TARGET_CLIENT_IMAGE_BYTES, is_compressible_raster_mime, optimize_image_for_upload,
+    sync_filename_extension,
+};
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
     WORKSPACE_SIDECAR_BINARY, build_workspace_permissions, derive_workspace_extension_id,
     resolve_workspace_binary,
 };
 
+use blob::{MAX_CONCURRENT_BLOB_UPLOADS, StagedBlobUpload};
 use bot::{ActiveBotStream, BotState};
 use extension::ExtensionState;
 use session::{ActiveSession, prepare_session, start_session_tasks};
@@ -58,6 +69,7 @@ use workspace::WorkspaceSupervisor;
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const MAX_APPROVED_ATTACHMENTS: usize = 512;
+const MAX_APPROVED_DOWNLOAD_DIRS: usize = 64;
 
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
@@ -81,6 +93,7 @@ pub(crate) struct RuntimeState {
     pub(crate) unread_count: u32,
     pub(crate) bubbles: Vec<PetBubble>,
     pub(crate) bubble_suppressed: bool,
+    pub(crate) blob_uploads: BTreeMap<u64, StagedBlobUpload>,
 }
 
 impl RuntimeState {
@@ -99,6 +112,7 @@ impl RuntimeState {
             connection: self.connection,
             dnd: self.preferences.dnd,
             activity: self.chat.activity(),
+            chat_activity: self.chat.chat_activity(),
             active_capability: self.chat.active_capability(),
             user_typing: self.user_typing,
             awaiting_approval: self.awaiting_approval,
@@ -128,11 +142,25 @@ impl RuntimeState {
         had
     }
 
-    pub(crate) fn settings_snapshot(&self, data_dir: String) -> SettingsSnapshot {
+    pub(crate) fn settings_snapshot(
+        &self,
+        data_dir: String,
+        resolved_download_dir: String,
+        logs_dir: String,
+    ) -> SettingsSnapshot {
         SettingsSnapshot {
             preferences: self.preferences.clone(),
             data_dir,
+            resolved_download_dir,
+            logs_dir,
         }
+    }
+
+    pub(crate) fn blob_upload_snapshot(&self) -> Vec<BlobUploadItem> {
+        self.blob_uploads
+            .values()
+            .map(|entry| entry.item.clone())
+            .collect()
     }
 
     pub(crate) fn clear_session_projections(&mut self) {
@@ -159,9 +187,12 @@ pub(crate) struct SharedRuntime {
     pub(crate) current_exe_dir: Option<PathBuf>,
     pub(crate) next_bubble_seq: AtomicU64,
     pub(crate) next_cue_seq: AtomicU64,
+    pub(crate) next_upload_seq: AtomicU64,
     pub(crate) session_gen: AtomicU64,
     pub(crate) bot_open_gen: AtomicU64,
     pub(crate) approved_attachments: RwLock<HashSet<PathBuf>>,
+    pub(crate) approved_download_dirs: RwLock<HashSet<PathBuf>>,
+    pub(crate) blob_upload_sem: Arc<Semaphore>,
 }
 
 impl SharedRuntime {
@@ -189,6 +220,59 @@ impl SharedRuntime {
     pub(crate) fn record_cue(&self, guard: &mut RuntimeState, kind: AvatarCueKind) {
         let id = self.next_cue_seq.fetch_add(1, Ordering::Relaxed) + 1;
         guard.cue = Some(AvatarCue { id, kind });
+    }
+
+    pub(crate) fn next_upload_seq(&self) -> u64 {
+        self.next_upload_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn cancel_and_clear_blob_uploads(&self) {
+        let removed: Vec<StagedBlobUpload> = {
+            let mut guard = self.write_state();
+            if guard.blob_uploads.is_empty() {
+                return;
+            }
+            std::mem::take(&mut guard.blob_uploads)
+                .into_values()
+                .collect()
+        };
+        for entry in removed {
+            entry.cancel.cancel();
+        }
+        self.emit(HomieEvent::BlobUploadsChanged(Vec::new()));
+    }
+
+    pub(crate) fn fail_prior_session_blob_uploads(&self, current_session_gen: u64, reason: &str) {
+        let mut to_cancel = Vec::new();
+        let snapshot = {
+            let mut guard = self.write_state();
+            let mut changed = false;
+            for entry in guard.blob_uploads.values_mut() {
+                if entry.session_gen == current_session_gen {
+                    continue;
+                }
+                let old_cancel =
+                    std::mem::replace(&mut entry.cancel, proto::cancel::CancelToken::new());
+                to_cancel.push(old_cancel);
+                entry.attempt_gen = entry.attempt_gen.saturating_add(1);
+                entry.presigned_expires_at_ms = None;
+                entry.item.stage = crate::contract::BlobUploadStage::Failed;
+                entry.item.progress = 0.0;
+                entry.item.uploaded_bytes = None;
+                entry.item.blob_id = None;
+                entry.item.presigned_url = None;
+                entry.item.error = Some(reason.to_owned());
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
+            guard.blob_upload_snapshot()
+        };
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
+        self.emit(HomieEvent::BlobUploadsChanged(snapshot));
     }
 
     pub(crate) fn is_current_session(&self, generation: u64) -> bool {
@@ -237,6 +321,42 @@ impl SharedRuntime {
 
     pub(crate) fn clear_approved_attachments(&self) {
         self.approved_attachments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn approve_download_directory(&self, raw: &Path) {
+        let normalized = host::fs::normalize_lexical(raw);
+        if !normalized.is_absolute() {
+            return;
+        }
+        let target = std::fs::canonicalize(&normalized).unwrap_or(normalized);
+        let mut guard = self
+            .approved_download_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_APPROVED_DOWNLOAD_DIRS
+            && !guard.contains(&target)
+            && let Some(evict) = guard.iter().next().cloned()
+        {
+            guard.remove(&evict);
+        }
+        guard.insert(target);
+    }
+
+    pub(crate) fn is_download_directory_approved(&self, path: &Path) -> bool {
+        let normalized = host::fs::normalize_lexical(path);
+        let canonical = std::fs::canonicalize(&normalized).ok();
+        let guard = self
+            .approved_download_dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains(&normalized) || canonical.as_ref().is_some_and(|c| guard.contains(c))
+    }
+
+    pub(crate) fn clear_approved_download_directories(&self) {
+        self.approved_download_dirs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -334,6 +454,7 @@ impl HomieRuntime {
                 unread_count: 0,
                 bubbles: Vec::new(),
                 bubble_suppressed: false,
+                blob_uploads: BTreeMap::new(),
             }),
             session: RwLock::new(None),
             active_bot_stream: std::sync::Mutex::new(None),
@@ -343,9 +464,12 @@ impl HomieRuntime {
             current_exe_dir,
             next_bubble_seq: AtomicU64::new(0),
             next_cue_seq: AtomicU64::new(0),
+            next_upload_seq: AtomicU64::new(0),
             session_gen: AtomicU64::new(0),
             bot_open_gen: AtomicU64::new(0),
             approved_attachments: RwLock::new(HashSet::new()),
+            approved_download_dirs: RwLock::new(HashSet::new()),
+            blob_upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_UPLOADS)),
         });
 
         Self { shared }
@@ -362,6 +486,18 @@ impl HomieRuntime {
     #[must_use]
     pub fn is_attachment_path_approved(&self, path: &Path) -> bool {
         self.shared.is_attachment_path_approved(path)
+    }
+
+    /// Registers a user-picked local directory in the runtime's download-directory allowlist so
+    /// `patch_settings` never accepts arbitrary unpicked filesystem paths from webview JavaScript.
+    pub fn approve_download_directory(&self, path: &Path) {
+        self.shared.approve_download_directory(path);
+    }
+
+    /// Returns `true` when `path` was explicitly approved via the native directory picker.
+    #[must_use]
+    pub fn is_download_directory_approved(&self, path: &Path) -> bool {
+        self.shared.is_download_directory_approved(path)
     }
 
     /// Subscribes to the live reactive [`HomieEvent`] broadcast stream.
@@ -394,6 +530,8 @@ impl HomieRuntime {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self.shared.next_bot_open_gen();
         self.shared.clear_approved_attachments();
+        self.shared.clear_approved_download_directories();
+        self.shared.cancel_and_clear_blob_uploads();
         self.shared.stop_active_bot_stream();
         let old = self
             .shared
@@ -453,6 +591,8 @@ impl HomieRuntime {
             .replace(new_session.clone());
         if let Some(old) = previous {
             old.cancel.cancel();
+            self.shared
+                .fail_prior_session_blob_uploads(generation, "会话已重连，请点击重试重新上传附件");
         }
 
         let (machine_snap, avatar_snap) = {
@@ -479,6 +619,8 @@ impl HomieRuntime {
         self.shared.session_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self.shared.next_bot_open_gen();
         self.shared.clear_approved_attachments();
+        self.shared.clear_approved_download_directories();
+        self.shared.cancel_and_clear_blob_uploads();
         self.shared.stop_active_bot_stream();
         let old = self
             .shared

@@ -351,3 +351,35 @@ pub(crate) async fn wait_for_event(
     })
     .await?
 }
+
+pub(crate) async fn stage_and_wait_ready(
+    runtime: &HomieRuntime,
+    rx: &mut broadcast::Receiver<HomieEvent>,
+    paths: Vec<String>,
+) -> TestResult<Vec<String>> {
+    use o_machine_homie_core::contract::{BlobStageUploadsInput, BlobUploadStage};
+
+    let staged = runtime
+        .stage_blob_uploads(&BlobStageUploadsInput { paths })
+        .await?;
+    let ids: Vec<String> = staged.iter().map(|item| item.upload_id.clone()).collect();
+    if !runtime
+        .blob_upload_snapshot()
+        .iter()
+        .all(|item| !ids.contains(&item.upload_id) || item.stage == BlobUploadStage::Ready)
+    {
+        wait_for_event(rx, "staged uploads ready", |ev| {
+            matches!(
+                ev,
+                HomieEvent::BlobUploadsChanged(items)
+                    if ids.iter().all(|id| {
+                        items
+                            .iter()
+                            .any(|it| it.upload_id == *id && it.stage == BlobUploadStage::Ready)
+                    })
+            )
+        })
+        .await?;
+    }
+    Ok(ids)
+}

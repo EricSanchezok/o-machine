@@ -8,11 +8,13 @@ import type {
 } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { useCopyFeedback } from '@/design/clipboard';
+import { cn } from '@/design/cn';
 import { ArrowDownIcon, CheckIcon, CopyIcon } from '@/design/icons';
 import { Markdown } from '@/design/Markdown';
 import {
+  type AttachmentChatPart,
   formatTimeDivider,
-  renderAttachmentPart,
+  MessageAttachmentGroup,
   shouldShowTimeDivider,
 } from '@/design/MessageAttachments';
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
@@ -37,7 +39,7 @@ function CopyTextButton({ text }: { text: string }) {
       aria-label="复制内容"
       title="复制"
       onClick={() => void copy(text)}
-      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-sm text-muted opacity-0 transition-all outline-none group-hover:opacity-100 hover:bg-wash hover:text-primary"
+      className="pointer-events-none inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted opacity-0 transition-all outline-none group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-wash hover:text-primary"
     >
       {copied ? (
         <CheckIcon className="h-3.5 w-3.5 text-ok" />
@@ -51,9 +53,11 @@ function CopyTextButton({ text }: { text: string }) {
 function BotMessageItem({
   message,
   defaultProcessOpen = false,
+  spacingClass,
 }: {
   message: BotThreadMessage;
   defaultProcessOpen?: boolean;
+  spacingClass?: string;
 }) {
   const copyableText = extractText(message.parts);
 
@@ -65,12 +69,12 @@ function BotMessageItem({
         initial={false}
         animate="animate"
         transition={SPRING_FLUID}
-        className="group flex flex-col items-end gap-1"
+        className={cn('group flex flex-col items-end gap-1', spacingClass)}
       >
         {originLabel ? (
           <span className="pr-0.5 text-2xs leading-none text-muted select-none">{originLabel}</span>
         ) : null}
-        <div className="flex max-w-full items-end justify-end gap-1.5">
+        <div className="flex w-full max-w-full items-end justify-end gap-1.5">
           <CopyTextButton text={copyableText} />
           <UserMessageContent msgId={message.id} parts={message.parts} />
         </div>
@@ -81,6 +85,15 @@ function BotMessageItem({
   const hasProcess = Boolean(
     message.process && (message.process.items.length > 0 || message.process.lastError),
   );
+  const attachments: AttachmentChatPart[] = [];
+  const texts: string[] = [];
+  for (const part of message.parts) {
+    if (part.type === 'attachment') {
+      attachments.push(part);
+    } else if (part.text.length > 0) {
+      texts.push(part.text);
+    }
+  }
 
   return (
     <motion.div
@@ -88,29 +101,36 @@ function BotMessageItem({
       initial={false}
       animate="animate"
       transition={SPRING_FLUID}
-      className="group flex flex-col items-start"
+      className={cn('group flex flex-col items-start', spacingClass)}
     >
-      <div className="w-full max-w-[94%] space-y-2 py-0.5">
+      <div className="w-full space-y-1.5">
         {hasProcess && message.process ? (
-          <BotProcessBlockView block={message.process} defaultOpen={defaultProcessOpen} />
-        ) : null}
-
-        {message.parts.length > 0 ? (
-          <div className="space-y-2">
-            {message.parts.map((part, idx) =>
-              part.type === 'text' ? (
-                // biome-ignore lint/suspicious/noArrayIndexKey: message parts are immutable positional segments
-                <Markdown key={`${message.id}-p-${idx}`}>{part.text}</Markdown>
-              ) : (
-                renderAttachmentPart(message.id, part)
-              ),
-            )}
+          <div className="max-w-[94%]">
+            <BotProcessBlockView block={message.process} defaultOpen={defaultProcessOpen} />
           </div>
         ) : null}
 
-        {copyableText ? (
-          <div className="flex items-center gap-1 pt-0.5">
-            <CopyTextButton text={copyableText} />
+        {attachments.length > 0 || texts.length > 0 ? (
+          <div className="flex max-w-full items-end gap-1.5">
+            <div
+              className={cn(
+                'min-w-0 space-y-2',
+                copyableText ? 'max-w-[calc(100%-30px)]' : 'max-w-[94%]',
+              )}
+            >
+              {texts.map((text, idx) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: message text parts are immutable positional segments
+                <Markdown key={`${message.id}-p-${idx}`}>{text}</Markdown>
+              ))}
+              {attachments.length > 0 ? (
+                <MessageAttachmentGroup msgId={message.id} parts={attachments} align="start" />
+              ) : null}
+            </div>
+            {copyableText ? (
+              <div className="shrink-0 pb-0.5">
+                <CopyTextButton text={copyableText} />
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -253,14 +273,22 @@ export function BotMessageStream({ thread }: BotMessageStreamProps) {
         viewportRef={viewportRef}
         onScroll={handleScroll}
         className="h-full"
-        viewportClassName="px-6 pt-4 pb-8 space-y-4"
+        viewportClassName="px-6 pt-4 pb-8"
       >
         {thread.messages.map((msg, idx) => {
           const prev = thread.messages[idx - 1];
+          const showDivider = shouldShowTimeDivider(prev?.timestampMs, msg.timestampMs);
+          const spacingClass = showDivider
+            ? 'mt-2'
+            : idx === 0
+              ? ''
+              : prev?.role === 'assistant' && msg.role === 'assistant'
+                ? 'mt-3'
+                : 'mt-5';
           return (
             <Fragment key={msg.id}>
-              {shouldShowTimeDivider(prev?.timestampMs, msg.timestampMs) ? (
-                <div className="flex justify-center py-1">
+              {showDivider ? (
+                <div className={cn('flex justify-center py-1', idx > 0 && 'mt-4')}>
                   <span className="text-2xs text-muted select-none">
                     {formatTimeDivider(msg.timestampMs)}
                   </span>
@@ -269,13 +297,23 @@ export function BotMessageStream({ thread }: BotMessageStreamProps) {
               <BotMessageItem
                 message={msg}
                 defaultProcessOpen={carryOpenToMsgIdRef.current === msg.id}
+                spacingClass={spacingClass}
               />
             </Fragment>
           );
         })}
 
         {liveProcess || thread.liveText ? (
-          <div className="w-full max-w-[94%] space-y-2 py-0.5">
+          <div
+            className={cn(
+              'w-full max-w-[94%] space-y-1.5',
+              thread.messages.length === 0
+                ? ''
+                : thread.messages.at(-1)?.role === 'assistant'
+                  ? 'mt-3'
+                  : 'mt-5',
+            )}
+          >
             {liveProcess ? (
               <BotProcessBlockView
                 block={liveProcess}

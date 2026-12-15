@@ -6,7 +6,14 @@ import type {
   ExtensionsSnapshot,
   LocalWorkspaceState,
 } from '@/bridge/generated';
-import { FolderIcon, McpIcon, MemoryIcon, SchedulerIcon, TodoIcon } from '@/design/icons';
+import {
+  EmbodiedIcon,
+  FolderIcon,
+  McpIcon,
+  MemoryIcon,
+  SchedulerIcon,
+  TodoIcon,
+} from '@/design/icons';
 import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 
 export interface ExtensionSlotSpec {
@@ -29,13 +36,17 @@ const MemoryExtensionView = lazy(
 const SchedulerExtensionView = lazy(
   () => import('@/features/extensions/views/scheduler/SchedulerExtensionView'),
 );
+const EmbodiedExtensionView = lazy(
+  () => import('@/features/extensions/views/embodied/EmbodiedExtensionView'),
+);
 
 /**
  * Pluggable L1 Interface-Contract View Router.
  *
  * Dispatches strictly by versioned O-Machine `InterfaceContract` family (`workspace@1`, `todo@1`,
- * `mcp@1`, `memory@1`, `scheduler@1`) so both first-party and third-party implementations receive
- * dedicated views automatically without overriding extension-declared names or descriptions.
+ * `mcp@1`, `memory@1`, `scheduler@1`, `embodied@1`) so both first-party and third-party
+ * implementations receive dedicated views automatically without overriding extension-declared names
+ * or descriptions.
  */
 const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
@@ -72,6 +83,13 @@ const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
     matchInterface: 'scheduler@1',
     icon: SchedulerIcon,
     component: SchedulerExtensionView,
+  },
+  {
+    slotId: 'embodied',
+    label: '具身',
+    matchInterface: 'embodied@1',
+    icon: EmbodiedIcon,
+    component: EmbodiedExtensionView,
   },
 ];
 

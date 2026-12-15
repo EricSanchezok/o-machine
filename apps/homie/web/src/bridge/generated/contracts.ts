@@ -240,13 +240,13 @@ oldestEventId: number | null, };
 
 export type SendMessageInput = {
 /**
- * UTF-8 message text (may be empty if `attachment_paths` is non-empty).
+ * UTF-8 message text (may be empty if `upload_ids` is non-empty).
  */
 text: string,
 /**
- * Optional local file paths to upload to `BlobStore` and attach as `Part::Blob`.
+ * Optional staged Domain 11 upload IDs (`upl_<seq>`) that must already be in `ready` state.
  */
-attachmentPaths: Array<string>,
+uploadIds: Array<string>,
 /**
  * Submit with `Priority::Urgent` preemption instead of default `Priority::High`.
  */
@@ -673,9 +673,9 @@ reasoningEffort: OracleReasoningEffort | null,
  */
 text: string,
 /**
- * Optional local file paths uploaded via `BlobsApi::upload` before spawning.
+ * Optional staged Domain 11 upload IDs (`upl_<seq>`) that must already be in `ready` state.
  */
-attachmentPaths: Array<string>,
+uploadIds: Array<string>,
 /**
  * When `true` and `name` is omitted, asynchronously invokes `inference.generate(ModelSlot::Utility)`
  * to generate and lock a crisp `name + role` once without blocking execution.
@@ -688,13 +688,13 @@ export type BotTalkInput = {
  */
 botId: string,
 /**
- * UTF-8 message body (may be empty if `attachment_paths` is non-empty).
+ * UTF-8 message body (may be empty if `upload_ids` is non-empty).
  */
 text: string,
 /**
- * Optional local file paths uploaded via `BlobsApi::upload` before delivery.
+ * Optional staged Domain 11 upload IDs (`upl_<seq>`) that must already be in `ready` state.
  */
-attachmentPaths: Array<string>,
+uploadIds: Array<string>,
 /**
  * Send with `Priority::Urgent` preemption instead of default `Priority::Normal`.
  */
@@ -1110,7 +1110,11 @@ dnd: boolean,
 /**
  * Newest-first stack of unread speech cards above Homie (capped at [`MAX_PET_BUBBLES`]).
  */
-bubbles: Array<PetBubble>, };
+bubbles: Array<PetBubble>,
+/**
+ * Lightweight active Foreground turn presence (`active_count`, `kind`) for Pet satellites.
+ */
+chatActivity: ChatActivity, };
 
 export type AvatarInteraction = { "kind": "poke" } | { "kind": "typing",
 /**
@@ -1156,7 +1160,11 @@ dnd: boolean,
 /**
  * Launch Homie automatically at OS login.
  */
-launchAtLogin: boolean, };
+launchAtLogin: boolean,
+/**
+ * Optional user-configured attachment download directory (`None` uses OS `~/Downloads`).
+ */
+downloadDir: string | null, };
 
 export type SettingsSnapshot = {
 /**
@@ -1166,7 +1174,15 @@ preferences: HomiePreferences,
 /**
  * Resolved local Homie data directory path (`~/.o-machine-homie`).
  */
-dataDir: string, };
+dataDir: string,
+/**
+ * Effective active attachment download directory (custom override or OS `~/Downloads`).
+ */
+resolvedDownloadDir: string,
+/**
+ * Local directory storing daily rolling redacted desktop logs (`~/.o-machine-homie/logs`).
+ */
+logsDir: string, };
 
 export type SettingsPatchInput = {
 /**
@@ -1204,7 +1220,21 @@ dnd: boolean | null,
 /**
  * Optional updated launch-at-login toggle.
  */
-launchAtLogin: boolean | null, };
+launchAtLogin: boolean | null,
+/**
+ * Optional updated attachment download directory (`Some("")` resets to system default).
+ */
+downloadDir: string | null, };
+
+export type WindowPickDirectoryInput = {
+/**
+ * Optional native dialog window title.
+ */
+title: string | null,
+/**
+ * Optional starting directory hint when the folder exists.
+ */
+defaultPath: string | null, };
 
 export type WindowDragOutcome = {
 /**
@@ -1250,6 +1280,8 @@ export type PetOverlayAlign = "left" | "center" | "right";
 
 export type PetTrayPlacement = "below" | "above";
 
+export type PetBubblePlacement = "above" | "left" | "right" | "below";
+
 export type PetSatelliteKind = "tray" | "bubble";
 
 export type PetOverlayState = {
@@ -1262,6 +1294,10 @@ tray: PetTrayMode,
  */
 trayPlacement: PetTrayPlacement,
 /**
+ * Adaptive placement side of `pet-bubble` (`above` normally, `left`/`right` near top, `below` fallback).
+ */
+bubblePlacement: PetBubblePlacement,
+/**
  * `true` when incoming bubbles have folded into Homie's shoulder unread badge (`15s` SMS rule).
  */
 bubbleFolded: boolean,
@@ -1270,9 +1306,9 @@ bubbleFolded: boolean,
  */
 bubbleVisible: boolean,
 /**
- * File paths staged via Finder drag-and-drop onto `pet`, consumed by `PetMiniComposer`.
+ * Staged Domain 11 upload IDs (`upl_<seq>`) queued for `PetMiniComposer` via Pet drop or picker.
  */
-stagedAttachments: Array<string>,
+stagedUploadIds: Array<string>,
 /**
  * Horizontal center of Homie's body inside `pet-tray` (`0..=PET_TRAY_WIDTH_PT`).
  */
@@ -1281,6 +1317,10 @@ trayAnchorXPt: number,
  * Horizontal center of Homie's body inside `pet-bubble` (`0..=PET_BUBBLE_WIDTH_PT`).
  */
 bubbleAnchorXPt: number,
+/**
+ * Vertical center of Homie's face inside `pet-bubble` (`0..=PET_BUBBLE_HEIGHT_PT`, used in wing mode).
+ */
+bubbleAnchorYPt: number,
 /**
  * Horizontal alignment of `PetActionBar` / `PetMiniComposer` inside `pet-tray`.
  */
@@ -1455,6 +1495,24 @@ recentUsage: Array<TelemetryUsageItem>,
  * Sampled time-series metrics points for `window`.
  */
 series: Array<TelemetrySeriesPoint>, };
+
+export type ClientErrorReportInput = {
+/**
+ * Originating `WebView` window label (`panel` | `pet` | `pet-tray` | `pet-bubble`).
+ */
+surface: string,
+/**
+ * Error category (`error_boundary` | `window_error` | `unhandled_rejection`).
+ */
+kind: string,
+/**
+ * Concise error message (truncated safely by the desktop host).
+ */
+message: string,
+/**
+ * Optional top stack frame or component context (truncated safely by the desktop host).
+ */
+detail: string | null, };
 
 export type OracleWireProtocol = "open_ai_chat" | "open_ai_responses" | "anthropic" | "gemini";
 
@@ -1799,4 +1857,162 @@ latencyMs: number,
  * Compact trimmed visible reply preview.
  */
 replyPreview: string, };
+
+export type BlobUploadStage = "preparing" | "uploading" | "ready" | "failed";
+
+export type BlobUploadItem = {
+/**
+ * Stable monotonic client staging identifier (`upl_<seq>`).
+ */
+uploadId: string,
+/**
+ * Original approved local filesystem path (for per-composer deduplication and retry).
+ */
+localPath: string,
+/**
+ * Human-readable display filename (extension synced when transcoded, e.g. `.png` -> `.jpg`).
+ */
+name: string,
+/**
+ * Detected or transcoded MIME type (`image/jpeg`, `application/pdf`, etc.).
+ */
+mime: string,
+/**
+ * `true` when this attachment is a raster image eligible for client-side compression.
+ */
+isImage: boolean,
+/**
+ * Current pipeline stage (`preparing` | `uploading` | `ready` | `failed`).
+ */
+stage: BlobUploadStage,
+/**
+ * Normalized progress (`0.0` while preparing, `0.0..=0.95` while uploading, `1.0` when ready).
+ */
+progress: number,
+/**
+ * Original file size on disk in bytes.
+ */
+originalBytes: number,
+/**
+ * Final uploaded payload size in bytes after optional compression (`None` before upload starts).
+ */
+uploadedBytes: number | null,
+/**
+ * Content-addressed server blob ID once uploaded (`None` until `ready`).
+ */
+blobId: string | null,
+/**
+ * Short-lived inline presigned URL once uploaded (powers instant chip thumbnail & optimistic bubble).
+ */
+presignedUrl: string | null,
+/**
+ * Concise user-facing failure reason when `stage == Failed`.
+ */
+error: string | null, };
+
+export type BlobStageUploadsInput = {
+/**
+ * Approved local file paths picked via native dialog or dropped onto a Homie window.
+ */
+paths: Array<string>, };
+
+export type BlobReadTextInput = {
+/**
+ * Content-addressed blob identifier (`sha256:...`).
+ */
+blobId: string,
+/**
+ * Optional maximum byte cap (clamped to `1..=MAX_BLOB_TEXT_PREVIEW_BYTES`).
+ */
+maxBytes: number | null, };
+
+export type BlobReadTextOutput = {
+/**
+ * Content-addressed blob identifier.
+ */
+blobId: string,
+/**
+ * UTF-8 text content (optional leading UTF-8 BOM stripped cleanly).
+ */
+text: string,
+/**
+ * Total authoritative blob size in bytes reported by the server.
+ */
+totalBytes: number,
+/**
+ * `true` when the blob exceeded `max_bytes` and only a clean UTF-8 prefix was returned.
+ */
+truncated: boolean, };
+
+export type BlobDownloadInput = {
+/**
+ * Content-addressed blob identifier (`sha256:...`).
+ */
+blobId: string,
+/**
+ * Optional original filename hint from message metadata.
+ */
+suggestedName: string | null,
+/**
+ * Optional MIME hint used to derive a fallback extension when `suggested_name` lacks one.
+ */
+mime: string | null, };
+
+export type BlobDownloadOutput = {
+/**
+ * Absolute local filesystem path written inside the configured downloads directory.
+ */
+savedPath: string,
+/**
+ * Final collision-free filename written on disk (e.g. `brief.md` or `brief (1).md`).
+ */
+fileName: string,
+/**
+ * Total written payload length in bytes.
+ */
+byteLen: number, };
+
+export type BlobOpenNativeInput = {
+/**
+ * Content-addressed blob identifier (`sha256:...`).
+ */
+blobId: string,
+/**
+ * Optional original filename hint so macOS/OS selects the right default application.
+ */
+suggestedName: string | null,
+/**
+ * Optional MIME hint used to derive a fallback extension when `suggested_name` lacks one.
+ */
+mime: string | null, };
+
+export type BlobOpenNativeOutput = {
+/**
+ * Local content-addressed cache path opened by the OS default application.
+ */
+openedPath: string, };
+
+export type BlobPresignInput = {
+/**
+ * Content-addressed `BlobId` (`sha256:...`).
+ */
+blobId: string,
+/**
+ * When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
+ */
+forceRefresh: boolean, };
+
+export type BlobPresignOutput = {
+/**
+ * Canonical `BlobId`.
+ */
+blobId: string,
+/**
+ * Full server URL carrying a short-lived `?ticket=` query token.
+ */
+presignedUrl: string,
+/**
+ * Server-reported expiration timestamp (Unix ms).
+ */
+expiresAtMs: number, };
 

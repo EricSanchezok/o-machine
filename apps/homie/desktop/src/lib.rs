@@ -8,15 +8,19 @@ mod app;
 mod commands;
 mod drag;
 pub mod env;
-mod gaze;
-mod logging;
+pub mod gaze;
+pub mod logging;
 mod menu;
 pub mod oauth;
 mod shortcuts;
 mod tray;
 mod windows;
 
-pub use app::{DesktopDragState, PanelWindowController, PetOverlayController};
+pub use app::{
+    ClientErrorRateLimiter, DesktopDragState, DesktopGeometryCache, PanelWindowController,
+    PetOverlayController, WindowBounds,
+};
+pub use gaze::next_gaze_poll_interval;
 pub use windows::validate_external_url;
 
 use std::process::ExitCode;
@@ -24,18 +28,22 @@ use std::process::ExitCode;
 use tauri::{Manager as _, RunEvent};
 
 use crate::app::HomieAppState;
-use crate::env::{current_exe_dir, resolve_process_env};
+use crate::env::{current_exe_dir, no_color_enabled, resolve_process_env};
 
 /// Boots the Tauri v2 desktop application with Homie's official plugin suite, native vibrancy,
-/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 10-domain IPC commands.
+/// global wake shortcut, reactive `HomieRuntime` event bridge, and symmetrical 11-domain IPC commands.
 pub fn run() -> ExitCode {
     let resolved_env = resolve_process_env();
-    logging::init_tracing(resolved_env.log_level.as_deref());
-    let state = HomieAppState::new(
+    let layout = o_machine_homie_core::HomieLayout::with_default_downloads(
         resolved_env.homie_dir,
-        resolved_env.workspace_bin,
-        current_exe_dir(),
+        resolved_env.download_dir,
     );
+    let _log_guard = logging::init_tracing(
+        resolved_env.log_level.as_deref(),
+        layout.logs_dir(),
+        no_color_enabled(),
+    );
+    let state = HomieAppState::new(layout, resolved_env.workspace_bin, current_exe_dir());
 
     let builder = tauri::Builder::default()
         .manage(state)
@@ -78,6 +86,7 @@ pub fn run() -> ExitCode {
 
             tracing::info!(
                 data_dir = %settings.data_dir,
+                logs_dir = %settings.logs_dir,
                 dnd = settings.preferences.dnd,
                 "homie desktop host initialized"
             );

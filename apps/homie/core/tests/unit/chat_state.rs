@@ -427,3 +427,223 @@ fn forward_sync_without_has_more_override_preserves_backward_history_flag() {
     assert!(chat.snapshot().has_more_history);
     assert_eq!(chat.last_seen_event_id(), 12);
 }
+
+#[test]
+fn presign_cache_prunes_expired_tickets_and_patches_messages() -> TestResult {
+    let mut chat = ChatState::default();
+    let blob_id = proto::BlobId::new(
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )?;
+    let event = Event {
+        id: 1,
+        stream: EventStream::Foreground,
+        kind: EventKind::User {
+            parts: vec![Part::Blob {
+                id: blob_id.clone(),
+                mime: "image/png".to_owned(),
+                name: Some("pic.png".to_owned()),
+            }],
+        },
+        created_at: 1_000,
+        source: None,
+        idempotency_key: None,
+        reply_to: None,
+        interrupted: false,
+    };
+    let uncached = chat.ingest_event(&event);
+    assert_eq!(uncached, vec![blob_id.clone()]);
+
+    // Recording an already-expired ticket must never be served as fresh.
+    chat.record_presigned_url("sha256:expired", "https://oms.local/old?ticket=0", 1);
+    assert!(chat.cached_presigned_url("sha256:expired").is_none());
+
+    // Recording a fresh ticket prunes expired ones and patches committed attachments in place.
+    let future_exp = i64::MAX / 2;
+    chat.record_presigned_url(
+        blob_id.as_str(),
+        "https://oms.local/v1/blobs/sha256:0123?ticket=fresh",
+        future_exp,
+    );
+    assert_eq!(
+        chat.cached_presigned_url(blob_id.as_str()),
+        Some((
+            "https://oms.local/v1/blobs/sha256:0123?ticket=fresh".to_owned(),
+            future_exp
+        ))
+    );
+    let snap = chat.snapshot();
+    assert!(matches!(
+        &snap.messages[0].parts[0],
+        ChatPart::Attachment {
+            presigned_url: Some(url),
+            ..
+        } if url == "https://oms.local/v1/blobs/sha256:0123?ticket=fresh"
+    ));
+    Ok(())
+}
+
+#[test]
+fn trim_history_preserves_active_turn_mappings_across_high_turn_volume() {
+    let mut chat = ChatState::default();
+    chat.record_pending(
+        "k1".to_owned(),
+        vec![ChatPart::Text {
+            text: "long task".to_owned(),
+        }],
+        None,
+    );
+    chat.apply_ack("k1", 1);
+    let _ = chat.ingest_live_event(&sample_user_event(1, "long task", Some("k1"), None));
+    let _ = chat.apply_stream_frame(
+        1,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(1))],
+            base_version: 1,
+        },
+    );
+
+    // Churn >1024 completed trajectories to trigger `trim_history_if_needed`.
+    for tid in 2..=1_100u64 {
+        let _ = chat.apply_stream_frame(
+            tid,
+            &StreamFrame::TrajectoryBound {
+                triggers: vec![TrajectoryTrigger::new(None, Some(tid))],
+                base_version: tid,
+            },
+        );
+        let _ = chat.apply_stream_frame(tid, &StreamFrame::End { event_id: None });
+    }
+
+    // Active turn 1's mapping must remain intact and settle cleanly when turn 1 ends.
+    assert_eq!(chat.snapshot().activity.active_count, 1);
+    assert_eq!(
+        chat.snapshot().messages[0].delivery,
+        ChatDeliveryState::Processing { turn_id: 1 }
+    );
+    let _ = chat.apply_stream_frame(1, &StreamFrame::End { event_id: None });
+    assert_eq!(chat.snapshot().activity.active_count, 0);
+    assert_eq!(
+        chat.snapshot().messages[0].delivery,
+        ChatDeliveryState::Settled
+    );
+}
+
+#[test]
+fn trajectory_bound_before_ack_keeps_active_count_monotonic_without_blip() {
+    let mut chat = ChatState::default();
+    chat.record_pending(
+        "k-race".to_owned(),
+        vec![ChatPart::Text {
+            text: "hello".to_owned(),
+        }],
+        None,
+    );
+    assert_eq!(chat.chat_activity().active_count, 1);
+
+    // `TrajectoryBound` arrives before `Ack` and before `Event`: must stay 1, never blip to 2.
+    let _ = chat.apply_stream_frame(
+        77,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(501))],
+            base_version: 1,
+        },
+    );
+    assert_eq!(chat.chat_activity().active_count, 1);
+
+    chat.apply_ack("k-race", 501);
+    assert_eq!(chat.chat_activity().active_count, 1);
+
+    let _ = chat.ingest_live_event(&sample_user_event(501, "hello", Some("k-race"), None));
+    assert_eq!(chat.chat_activity().active_count, 1);
+}
+
+#[test]
+fn trim_history_preserves_ack_raced_mapping_and_multihop_coalesced_error_chains() -> TestResult {
+    let mut chat = ChatState::default();
+
+    // 1. Multi-hop coalesced chain: ev 10 -> T1 -> T2 -> T3, where T3 ends with an error.
+    submit_user_message(&mut chat, "k-chain", "chain test");
+    chat.apply_ack("k-chain", 10);
+    let _ = chat.ingest_live_event(&sample_user_event(10, "chain test", Some("k-chain"), None));
+    let _ = chat.apply_stream_frame(
+        1,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(10))],
+            base_version: 1,
+        },
+    );
+    let _ = chat.apply_stream_frame(1, &StreamFrame::TrajectoryCoalesced { into_turn_id: 2 });
+    let _ = chat.apply_stream_frame(2, &StreamFrame::TrajectoryCoalesced { into_turn_id: 3 });
+
+    // 2. Churn > 600 unrelated turns AND coalesced entries to trigger `trim_history_if_needed`.
+    for i in 100..750u64 {
+        let tid = i * 2;
+        let _ = chat.apply_stream_frame(
+            tid,
+            &StreamFrame::TrajectoryBound {
+                triggers: vec![TrajectoryTrigger::new(None, Some(tid))],
+                base_version: tid,
+            },
+        );
+        let _ = chat.apply_stream_frame(
+            tid,
+            &StreamFrame::TrajectoryCoalesced {
+                into_turn_id: tid + 1,
+            },
+        );
+        let _ = chat.apply_stream_frame(tid + 1, &StreamFrame::End { event_id: None });
+    }
+
+    // 3. Turn 3 ends with Error + End after trim — ev 10 must STILL resolve through T1 -> T2 -> T3 -> Failed!
+    let _ = chat.apply_stream_frame(
+        3,
+        &StreamFrame::Error {
+            code: "upstream".to_owned(),
+            message: "chain boom".to_owned(),
+            retryable: false,
+        },
+    );
+    let _ = chat.apply_stream_frame(3, &StreamFrame::End { event_id: None });
+    assert!(matches!(
+        chat.snapshot().messages[0].delivery,
+        ChatDeliveryState::Failed { ref message } if message.contains("chain boom")
+    ));
+
+    // 4. Ack-raced recent turn: TrajectoryBound + Error + End arrive BEFORE Ack while map is over limit.
+    submit_user_message(&mut chat, "k-late-ack", "late ack");
+    let _ = chat.apply_stream_frame(
+        9_999,
+        &StreamFrame::TrajectoryBound {
+            triggers: vec![TrajectoryTrigger::new(None, Some(9_999))],
+            base_version: 9_999,
+        },
+    );
+    let _ = chat.apply_stream_frame(
+        9_999,
+        &StreamFrame::Error {
+            code: "upstream".to_owned(),
+            message: "late boom".to_owned(),
+            retryable: false,
+        },
+    );
+    let _ = chat.apply_stream_frame(9_999, &StreamFrame::End { event_id: None });
+    chat.apply_ack("k-late-ack", 9_999);
+    let _ = chat.ingest_live_event(&sample_user_event(
+        9_999,
+        "late ack",
+        Some("k-late-ack"),
+        None,
+    ));
+    let latest = chat
+        .snapshot()
+        .messages
+        .last()
+        .cloned()
+        .ok_or("late-ack message present")?;
+    assert!(matches!(
+        latest.delivery,
+        ChatDeliveryState::Failed { ref message } if message.contains("late boom")
+    ));
+    assert_eq!(chat.chat_activity().active_count, 0);
+    Ok(())
+}

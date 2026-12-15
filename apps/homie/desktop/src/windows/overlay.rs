@@ -7,8 +7,9 @@
 use std::time::Duration;
 
 use o_machine_homie_core::contract::{
-    EVENT_WINDOW_PET_OVERLAY, PetDockSide, PetOverlayState, PetSatelliteKind,
-    PetSatellitePlacement, PetTrayMode, pet_tight_size_pt,
+    BlobStageUploadsInput, BlobUploadItem, EVENT_WINDOW_PET_OVERLAY, PetBubblePlacement,
+    PetDockSide, PetOverlayState, PetSatelliteKind, PetSatellitePlacement, PetTrayMode,
+    PetTrayPlacement, pet_tight_size_pt,
 };
 use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
@@ -26,7 +27,7 @@ enum BubbleSyncAction {
     None,
     Show {
         state: PetOverlayState,
-        place: Option<PetSatellitePlacement>,
+        place: Option<PetSatellitePlacement<PetBubblePlacement>>,
         force_show: bool,
     },
     Hide {
@@ -35,26 +36,71 @@ enum BubbleSyncAction {
     },
 }
 
+fn apply_tray_placement(
+    state: &mut PetOverlayState,
+    place: PetSatellitePlacement<PetTrayPlacement>,
+) {
+    state.tray_placement = place.placement;
+    state.tray_anchor_x_pt = place.anchor_x_pt;
+    state.tray_align = place.align;
+}
+
+fn apply_bubble_placement(
+    state: &mut PetOverlayState,
+    place: PetSatellitePlacement<PetBubblePlacement>,
+) {
+    state.bubble_placement = place.placement;
+    state.bubble_anchor_x_pt = place.anchor_x_pt;
+    state.bubble_anchor_y_pt = place.anchor_y_pt;
+    state.bubble_align = place.align;
+}
+
 fn compute_satellite_placements(
     app: &AppHandle,
-) -> Option<(PetSatellitePlacement, PetSatellitePlacement)> {
-    let pet = app.get_webview_window(WINDOW_PET)?;
-    let (rect, area) = pet_body_and_area(&pet)?;
-    let dock_side = app
-        .state::<HomieAppState>()
-        .runtime()
-        .avatar_snapshot()
-        .dock
-        .side;
+    allow_cached: bool,
+) -> Option<(
+    PetSatellitePlacement<PetTrayPlacement>,
+    PetSatellitePlacement<PetBubblePlacement>,
+)> {
+    let app_state = app.state::<HomieAppState>();
+    let now = std::time::Instant::now();
+    let cached = allow_cached.then(|| {
+        app_state.with_geometry(|geo| match (geo.pet_rect, geo.pet_work_area) {
+            (Some(rect), Some(area)) if geo.is_fresh(now, Duration::from_secs(2)) => {
+                Some((rect, area))
+            }
+            _ => None,
+        })
+    });
+    let (rect, area) = if let Some(pair) = cached.flatten() {
+        pair
+    } else {
+        let pet = app.get_webview_window(WINDOW_PET)?;
+        let pair = pet_body_and_area(&pet)?;
+        let pet_visible = pet.is_visible().unwrap_or(false);
+        app_state.with_geometry(|geo| {
+            geo.record_pet_snapshot(
+                pet_visible,
+                Some(pair.0),
+                Some(pair.1),
+                None,
+                std::time::Instant::now(),
+            );
+        });
+        pair
+    };
+    let (_, dock, _) = app_state.runtime().gaze_context();
     Some((
-        PetSatellitePlacement::compute_tray(rect, area, dock_side),
-        PetSatellitePlacement::compute_bubble(rect, area, dock_side),
+        PetSatellitePlacement::compute_tray(rect, area, dock.side),
+        PetSatellitePlacement::compute_bubble(rect, area, dock.side),
     ))
 }
 
 fn emit_pet_overlay(app: &AppHandle, state: &PetOverlayState) {
-    if let Err(err) = app.emit(EVENT_WINDOW_PET_OVERLAY, state) {
-        tracing::warn!(error = %err, "failed to emit pet overlay state");
+    for label in [WINDOW_PET, WINDOW_PET_TRAY, WINDOW_PET_BUBBLE] {
+        if let Err(err) = app.emit_to(label, EVENT_WINDOW_PET_OVERLAY, state.clone()) {
+            tracing::warn!(error = %err, label, "failed to emit pet overlay state");
+        }
     }
 }
 
@@ -117,15 +163,12 @@ pub(crate) fn schedule_tray_blur_check(app: &AppHandle) {
 }
 
 pub(crate) fn refresh_overlay_anchors(app: &AppHandle) {
-    let Some((tray_place, bubble_place)) = compute_satellite_placements(app) else {
+    let Some((tray_place, bubble_place)) = compute_satellite_placements(app, false) else {
         return;
     };
     app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        ctrl.state.tray_placement = tray_place.placement;
-        ctrl.state.tray_anchor_x_pt = tray_place.anchor_x_pt;
-        ctrl.state.tray_align = tray_place.align;
-        ctrl.state.bubble_anchor_x_pt = bubble_place.anchor_x_pt;
-        ctrl.state.bubble_align = bubble_place.align;
+        apply_tray_placement(&mut ctrl.state, tray_place);
+        apply_bubble_placement(&mut ctrl.state, bubble_place);
     });
 }
 
@@ -154,18 +197,16 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     }
 
     let runtime = app_state.runtime();
-    let dock = runtime.avatar_snapshot().dock;
+    let (_, dock, _) = runtime.gaze_context();
     if dock.side != PetDockSide::None && !dock.peeking {
         let _ = runtime.set_pet_dock(dock.side, true);
     }
 
-    let tray_place = compute_satellite_placements(app).map(|(tray, _)| tray);
+    let tray_place = compute_satellite_placements(app, false).map(|(tray, _)| tray);
     let state = app_state.with_pet_overlay(|ctrl| {
         ctrl.state.tray = mode;
         if let Some(place) = tray_place {
-            ctrl.state.tray_placement = place.placement;
-            ctrl.state.tray_anchor_x_pt = place.anchor_x_pt;
-            ctrl.state.tray_align = place.align;
+            apply_tray_placement(&mut ctrl.state, place);
         }
         ctrl.tray_gen = ctrl.tray_gen.wrapping_add(1);
         ctrl.state.clone()
@@ -189,33 +230,65 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     state
 }
 
-/// Opens `pet-tray` directly in `composer` mode, appending any Rust-approved file paths to
-/// `staged_attachments` (used by Finder file-drop onto `pet`, bubble reply, and file picker).
-pub(crate) fn open_pet_composer(app: &AppHandle, attachments: Vec<String>) -> PetOverlayState {
+/// Opens `pet-tray` directly in `composer` mode, immediately staging any approved local file
+/// paths into Domain 11 (`blob`) so compression and streaming upload start right away.
+pub(crate) async fn open_pet_composer(
+    app: &AppHandle,
+    attachments: Vec<String>,
+) -> PetOverlayState {
     if !attachments.is_empty() {
         let app_state = app.state::<HomieAppState>();
         let runtime = app_state.runtime();
-        app_state.with_pet_overlay(|ctrl| {
-            for raw in attachments {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty()
-                    && runtime.is_attachment_path_approved(std::path::Path::new(trimmed))
-                    && !ctrl.state.staged_attachments.iter().any(|p| p == trimmed)
-                {
-                    ctrl.state.staged_attachments.push(trimmed.to_owned());
-                }
+        let existing_paths: std::collections::HashSet<String> = {
+            let staged_ids =
+                app_state.with_pet_overlay(|ctrl| ctrl.state.staged_upload_ids.clone());
+            let live = runtime.blob_upload_snapshot();
+            live.into_iter()
+                .filter(|item| staged_ids.iter().any(|id| id == &item.upload_id))
+                .map(|item| item.local_path)
+                .collect()
+        };
+
+        let mut to_stage = Vec::new();
+        for raw in attachments {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && runtime.is_attachment_path_approved(std::path::Path::new(trimmed))
+                && !existing_paths.contains(trimmed)
+                && !to_stage.iter().any(|p: &String| p == trimmed)
+            {
+                to_stage.push(trimmed.to_owned());
             }
-        });
+        }
+
+        if !to_stage.is_empty()
+            && let Ok(staged) = runtime
+                .stage_blob_uploads(&BlobStageUploadsInput { paths: to_stage })
+                .await
+        {
+            app_state.with_pet_overlay(|ctrl| {
+                for item in staged {
+                    if !ctrl
+                        .state
+                        .staged_upload_ids
+                        .iter()
+                        .any(|id| id == &item.upload_id)
+                    {
+                        ctrl.state.staged_upload_ids.push(item.upload_id);
+                    }
+                }
+            });
+        }
     }
     set_pet_tray(app, PetTrayMode::Composer)
 }
 
 /// Opens a native OS file picker for `PetMiniComposer` while temporarily suspending `pet-tray`
-/// blur auto-close, approves selected paths in Rust, stages them, and returns focus cleanly to
-/// `pet-tray`.
+/// blur auto-close, approves selected paths in Rust, immediately stages them for background
+/// compression/upload, and returns focus cleanly to `pet-tray`.
 pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
-    app_state.set_tray_blur_suspended(true);
+    let blur_guard = app_state.suspend_tray_blur();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_files(move |picked| {
         let paths: Vec<std::path::PathBuf> = picked
@@ -233,8 +306,8 @@ pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
-    let state = open_pet_composer(app, display_paths);
-    app_state.set_tray_blur_suspended(false);
+    let state = open_pet_composer(app, display_paths).await;
+    drop(blur_guard);
     focus_webview_window(app, WINDOW_PET_TRAY);
     state
 }
@@ -263,20 +336,54 @@ pub(crate) fn toggle_pet_composer(app: &AppHandle) {
     if revealed_pet {
         restore_pet_bubble_after_move(app);
     }
-    let _ = open_pet_composer(app, Vec::new());
+    let _ = set_pet_tray(app, PetTrayMode::Composer);
 }
 
-/// Removes one staged attachment path (`Some`) or clears all staged attachments (`None`).
-pub(crate) fn clear_pet_attachments(app: &AppHandle, path: Option<String>) -> PetOverlayState {
-    let state = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        match path {
-            Some(target) => ctrl.state.staged_attachments.retain(|item| item != &target),
-            None => ctrl.state.staged_attachments.clear(),
-        }
-        ctrl.state.clone()
+/// Removes and cancels one staged Pet upload (`Some(upload_id)`) or clears all (`None`).
+pub(crate) fn clear_pet_attachments(app: &AppHandle, upload_id: Option<String>) -> PetOverlayState {
+    let app_state = app.state::<HomieAppState>();
+    let (removed_ids, state) = app_state.with_pet_overlay(|ctrl| {
+        let removed = match upload_id {
+            Some(target) => {
+                let mut out = Vec::new();
+                ctrl.state.staged_upload_ids.retain(|item| {
+                    if item == &target {
+                        out.push(item.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                out
+            }
+            None => std::mem::take(&mut ctrl.state.staged_upload_ids),
+        };
+        (removed, ctrl.state.clone())
     });
+    for id in removed_ids {
+        app_state.runtime().cancel_blob_upload(&id);
+    }
     emit_pet_overlay(app, &state);
     state
+}
+
+/// Prunes any `staged_upload_ids` that were consumed on send or cleared during a host switch.
+pub(crate) fn reconcile_pet_staged_uploads(app: &AppHandle, live_uploads: &[BlobUploadItem]) {
+    let maybe_next = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
+        if ctrl.state.staged_upload_ids.is_empty() {
+            return None;
+        }
+        let before = ctrl.state.staged_upload_ids.len();
+        ctrl.state.staged_upload_ids.retain(|id| {
+            live_uploads
+                .iter()
+                .any(|item| item.upload_id.as_str() == id.as_str())
+        });
+        (ctrl.state.staged_upload_ids.len() != before).then(|| ctrl.state.clone())
+    });
+    if let Some(state) = maybe_next {
+        emit_pet_overlay(app, &state);
+    }
 }
 
 /// Folds (`true`) or unfolds (`false`) active replies between `pet-bubble` and Homie's unread badge.
@@ -309,19 +416,29 @@ pub(crate) fn hide_pet_satellite(app: &AppHandle, kind: PetSatelliteKind) {
     }
 }
 
-/// Synchronizes `pet-bubble` visibility, auto-unfold, and desktop anchor from live runtime state.
+/// Synchronizes `pet-bubble` visibility, auto-unfold, and desktop anchor from live runtime state
+/// without cloning chat history or forcing redundant OS geometry queries when idle.
 pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     let app_state = app.state::<HomieAppState>();
-    let runtime = app_state.runtime();
-    let avatar = runtime.avatar_snapshot();
-    let chat = runtime.chat_snapshot();
-    let streaming = chat.activity.active_count > 0;
-    let top_bubble_id = avatar.bubbles.first().map(|b| b.id.clone());
-    let pet_visible = app
-        .get_webview_window(WINDOW_PET)
-        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let (dnd, top_bubble_id, has_bubbles, streaming) = app_state.runtime().bubble_sync_state();
     let panel_viewing_chat = is_panel_viewing_chat(app);
-    let bubble_place = compute_satellite_placements(app).map(|(_, bubble)| bubble);
+    let now = std::time::Instant::now();
+    let pet_visible = app_state
+        .with_geometry(|geo| {
+            geo.is_fresh(now, Duration::from_secs(2))
+                .then_some(geo.pet_visible)
+        })
+        .unwrap_or_else(|| {
+            app.get_webview_window(WINDOW_PET)
+                .is_some_and(|w| w.is_visible().unwrap_or(false))
+        });
+
+    let wants_visible = !dnd && !panel_viewing_chat && pet_visible && (streaming || has_bubbles);
+    let bubble_place = if wants_visible {
+        compute_satellite_placements(app, true).map(|(_, bubble)| bubble)
+    } else {
+        None
+    };
 
     let action = app_state.with_pet_overlay(|ctrl| {
         let prev_state = ctrl.state.clone();
@@ -344,13 +461,12 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
 
         let should_show = !ctrl.dragging_hidden
             && pet_visible
-            && !avatar.dnd
+            && !dnd
             && !panel_viewing_chat
-            && (streaming || (!avatar.bubbles.is_empty() && !ctrl.state.bubble_folded));
+            && (streaming || (has_bubbles && !ctrl.state.bubble_folded));
 
         if let Some(place) = bubble_place {
-            ctrl.state.bubble_anchor_x_pt = place.anchor_x_pt;
-            ctrl.state.bubble_align = place.align;
+            apply_bubble_placement(&mut ctrl.state, place);
         }
 
         if should_show {
@@ -470,16 +586,14 @@ pub(crate) fn sync_pet_size(app: &AppHandle) {
         let _ = pet.set_position(LogicalPosition::new(target_x.round(), target_y.round()));
     }
     let _ = pet.set_size(LogicalSize::new(next_w, next_h));
+    app_state.invalidate_geometry();
 
-    let Some((tray_place, bubble_place)) = compute_satellite_placements(app) else {
+    let Some((tray_place, bubble_place)) = compute_satellite_placements(app, false) else {
         return;
     };
     let (state, tray_open, bubble_open) = app_state.with_pet_overlay(|ctrl| {
-        ctrl.state.tray_placement = tray_place.placement;
-        ctrl.state.tray_anchor_x_pt = tray_place.anchor_x_pt;
-        ctrl.state.tray_align = tray_place.align;
-        ctrl.state.bubble_anchor_x_pt = bubble_place.anchor_x_pt;
-        ctrl.state.bubble_align = bubble_place.align;
+        apply_tray_placement(&mut ctrl.state, tray_place);
+        apply_bubble_placement(&mut ctrl.state, bubble_place);
         (
             ctrl.state.clone(),
             ctrl.state.tray != PetTrayMode::Closed,

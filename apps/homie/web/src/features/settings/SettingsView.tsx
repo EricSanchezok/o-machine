@@ -1,7 +1,7 @@
 import { motion } from 'motion/react';
 import { type KeyboardEvent, lazy, Suspense, useState } from 'react';
 import { toast } from 'sonner';
-import { formatBridgeError } from '@/bridge/client';
+import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ThemeMode } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { copyToClipboard } from '@/design/clipboard';
@@ -13,7 +13,9 @@ import {
   CopyIcon,
   DarkThemeIcon,
   DndIcon,
+  ExportIcon,
   FolderIcon,
+  FolderOpenIcon,
   LightThemeIcon,
   PinIcon,
   ShortcutIcon,
@@ -21,7 +23,14 @@ import {
   SystemThemeIcon,
 } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { Button, ScrollArea, SectionGroup, SettingRow, Switch } from '@/design/primitives';
+import {
+  Button,
+  IconButton,
+  ScrollArea,
+  SectionGroup,
+  SettingRow,
+  Switch,
+} from '@/design/primitives';
 import { HOMIE_SKINS, resolveSkinId } from '@/design/skins';
 
 const AvatarSkinPicker = lazy(() => import('@/avatar/boopface/AvatarSkinPicker'));
@@ -87,6 +96,45 @@ export function SettingsView() {
     const ok = await copyToClipboard(settings.dataDir, '已复制本地数据目录');
     if (!ok) {
       toast(settings.dataDir);
+    }
+  }
+
+  async function handlePickDownloadDir() {
+    try {
+      const selected = await homieBridge.pickDirectory({
+        title: '选择附件下载目录',
+        defaultPath: settings.resolvedDownloadDir,
+      });
+      if (!selected) return;
+      await patchSettings({ downloadDir: selected });
+      toast.success('已更新附件下载目录');
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  async function handleResetDownloadDir() {
+    try {
+      await patchSettings({ downloadDir: '' });
+      toast.success('已恢复默认下载目录');
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  async function handleOpenDownloadDir() {
+    try {
+      await homieBridge.revealPath(settings.resolvedDownloadDir);
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    }
+  }
+
+  async function handleOpenLogsDir() {
+    try {
+      await homieBridge.revealPath(settings.logsDir);
+    } catch (err) {
+      toast.error(formatBridgeError(err));
     }
   }
 
@@ -240,6 +288,42 @@ export function SettingsView() {
         </SectionGroup>
 
         <SectionGroup title="本地存储">
+          <SettingRow
+            icon={<ExportIcon className="h-4 w-4" />}
+            label="附件下载目录"
+            description={settings.resolvedDownloadDir}
+          >
+            <div className="flex shrink-0 items-center gap-1.5">
+              {preferences.downloadDir ? (
+                <Button size="sm" variant="ghost" onClick={() => void handleResetDownloadDir()}>
+                  恢复默认
+                </Button>
+              ) : null}
+              <Button size="sm" variant="soft" onClick={() => void handlePickDownloadDir()}>
+                更改目录
+              </Button>
+              <IconButton
+                label="打开目录"
+                tooltipSide="top"
+                onClick={() => void handleOpenDownloadDir()}
+                className="h-7 w-7"
+              >
+                <FolderOpenIcon className="h-3.5 w-3.5" />
+              </IconButton>
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            icon={<FolderOpenIcon className="h-4 w-4" />}
+            label="运行日志目录"
+            description={settings.logsDir}
+          >
+            <Button size="sm" variant="soft" onClick={() => void handleOpenLogsDir()}>
+              <FolderOpenIcon className="h-3.5 w-3.5" />
+              <span>打开目录</span>
+            </Button>
+          </SettingRow>
+
           <SettingRow
             icon={<FolderIcon className="h-4 w-4" />}
             label="配置与令牌目录"

@@ -30,7 +30,6 @@ use crate::contract::{
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
-use crate::runtime::blob::upload_attachment_parts;
 use crate::runtime::chat::{generate_idempotency_key, now_epoch_ms};
 use crate::runtime::extension::is_workspace_interface_str;
 use crate::runtime::oracle::{from_proto_reasoning_effort, to_proto_reasoning_effort};
@@ -166,6 +165,14 @@ impl BotState {
 
     pub(crate) fn open_thread_mut(&mut self, bot_id: &str) -> Option<&mut BotThreadState> {
         self.open_thread.as_mut().filter(|t| t.bot_id() == bot_id)
+    }
+
+    pub(crate) fn active_open_thread(&self) -> Option<&BotThreadState> {
+        self.open_thread.as_ref()
+    }
+
+    pub(crate) fn active_open_thread_mut(&mut self) -> Option<&mut BotThreadState> {
+        self.open_thread.as_mut()
     }
 
     pub(crate) fn active_open_thread_snapshot(&self) -> Option<BotThreadSnapshot> {
@@ -609,11 +616,12 @@ impl HomieRuntime {
     pub async fn spawn_bot(&self, input: &BotSpawnInput) -> Result<BotThreadSnapshot> {
         let session = self.active_session()?;
         let trimmed_text = input.text.trim();
-        if trimmed_text.is_empty() && input.attachment_paths.is_empty() {
+        if trimmed_text.is_empty() && input.upload_ids.is_empty() {
             return Err(HomieError::InvalidArgument(
                 "bot initial message must contain text or at least one attachment".to_owned(),
             ));
         }
+        let uploaded = self.resolve_ready_uploads(session.generation, &input.upload_ids)?;
 
         let explicit_name = trim_non_empty(input.name.as_deref());
         let (placeholder_name, placeholder_role) =
@@ -640,8 +648,6 @@ impl HomieRuntime {
                 text: input.text.clone(),
             });
         }
-        let uploaded =
-            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 
@@ -657,6 +663,7 @@ impl HomieRuntime {
         if !self.shared.is_current_session(session.generation) {
             return Err(HomieError::NotConnected);
         }
+        self.consume_ready_uploads(&input.upload_ids);
 
         let snap = self
             .attach_spawned_bot_thread(&session, &created, ui_parts, &uploaded.presigned)
@@ -799,7 +806,7 @@ impl HomieRuntime {
         let session = self.active_session()?;
         let bot_id = parse_bot_id(&input.bot_id)?;
         let text = input.text.trim();
-        if text.is_empty() && input.attachment_paths.is_empty() {
+        if text.is_empty() && input.upload_ids.is_empty() {
             return Err(HomieError::InvalidArgument(
                 "bot message must contain text or at least one attachment".to_owned(),
             ));
@@ -813,8 +820,7 @@ impl HomieRuntime {
                 text: input.text.clone(),
             });
         }
-        let uploaded =
-            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
+        let uploaded = self.resolve_ready_uploads(session.generation, &input.upload_ids)?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 
@@ -863,6 +869,7 @@ impl HomieRuntime {
             return Err(err.into());
         }
 
+        self.consume_ready_uploads(&input.upload_ids);
         let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
         Ok(self.bot_snapshot())
     }

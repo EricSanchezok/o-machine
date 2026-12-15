@@ -32,6 +32,11 @@ export const DEFAULT_AVATAR: AvatarIntent = {
   unreadCount: 0,
   dnd: false,
   bubbles: [],
+  chatActivity: {
+    activeCount: 0,
+    kind: 'idle',
+    lastError: null,
+  },
 };
 
 export const DEFAULT_CHAT: ChatSnapshot = {
@@ -118,18 +123,23 @@ export const DEFAULT_SETTINGS: SettingsSnapshot = {
     petAlwaysOnTop: true,
     dnd: false,
     launchAtLogin: false,
+    downloadDir: null,
   },
   dataDir: '~/.o-machine-homie',
+  resolvedDownloadDir: '~/Downloads',
+  logsDir: '~/.o-machine-homie/logs',
 };
 
 export const DEFAULT_PET_OVERLAY: PetOverlayState = {
   tray: 'closed',
   trayPlacement: 'below',
+  bubblePlacement: 'above',
   bubbleFolded: false,
   bubbleVisible: false,
-  stagedAttachments: [],
+  stagedUploadIds: [],
   trayAnchorXPt: 156,
   bubbleAnchorXPt: 174,
+  bubbleAnchorYPt: 154,
   trayAlign: 'center',
   bubbleAlign: 'center',
 };

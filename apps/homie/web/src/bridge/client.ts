@@ -15,6 +15,16 @@ import {
 import {
   type AvatarIntent,
   type AvatarInteraction,
+  type BlobDownloadInput,
+  type BlobDownloadOutput,
+  type BlobOpenNativeInput,
+  type BlobOpenNativeOutput,
+  type BlobPresignInput,
+  type BlobPresignOutput,
+  type BlobReadTextInput,
+  type BlobReadTextOutput,
+  type BlobStageUploadsInput,
+  type BlobUploadItem,
   type BotCapabilityGroupItem,
   type BotHistoryInput,
   type BotPatchInput,
@@ -28,6 +38,7 @@ import {
   type ChatSearchInput,
   type ChatSearchResult,
   type ChatSnapshot,
+  type ClientErrorReportInput,
   type DirectConnectInput,
   type ExtensionConfigPatchInput,
   type ExtensionControlCallInput,
@@ -364,7 +375,17 @@ export const homieBridge = {
           ...(input.petAlwaysOnTop !== null ? { petAlwaysOnTop: input.petAlwaysOnTop } : {}),
           ...(input.dnd !== null ? { dnd: input.dnd } : {}),
           ...(input.launchAtLogin !== null ? { launchAtLogin: input.launchAtLogin } : {}),
+          ...(input.downloadDir !== null
+            ? { downloadDir: input.downloadDir.trim() ? input.downloadDir.trim() : null }
+            : {}),
         },
+        ...(input.downloadDir !== null
+          ? {
+              resolvedDownloadDir: input.downloadDir.trim()
+                ? input.downloadDir.trim()
+                : DEFAULT_SETTINGS.resolvedDownloadDir,
+            }
+          : {}),
       };
       return browserSettings;
     }
@@ -428,14 +449,14 @@ export const homieBridge = {
     if (!isTauriRuntime()) {
       const merged = Array.from(
         new Set([
-          ...browserPetOverlay.stagedAttachments,
+          ...browserPetOverlay.stagedUploadIds,
           ...attachments.map((p) => p.trim()).filter(Boolean),
         ]),
       );
       browserPetOverlay = {
         ...browserPetOverlay,
         tray: 'composer',
-        stagedAttachments: merged,
+        stagedUploadIds: merged,
       };
       return { ...browserPetOverlay };
     }
@@ -447,18 +468,18 @@ export const homieBridge = {
     return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_PICK_PET_FILES);
   },
 
-  async clearPetAttachments(path?: string): Promise<PetOverlayState> {
+  async clearPetAttachments(uploadId?: string): Promise<PetOverlayState> {
     if (!isTauriRuntime()) {
       browserPetOverlay = {
         ...browserPetOverlay,
-        stagedAttachments: path
-          ? browserPetOverlay.stagedAttachments.filter((item) => item !== path)
+        stagedUploadIds: uploadId
+          ? browserPetOverlay.stagedUploadIds.filter((item) => item !== uploadId)
           : [],
       };
       return { ...browserPetOverlay };
     }
     return invoke<PetOverlayState>(HOMIE_COMMANDS.WINDOW_CLEAR_PET_ATTACHMENTS, {
-      path: path ?? null,
+      uploadId: uploadId ?? null,
     });
   },
 
@@ -502,12 +523,26 @@ export const homieBridge = {
     await invoke<void>(HOMIE_COMMANDS.WINDOW_OPEN_EXTERNAL_URL, { url });
   },
 
+  async revealPath(path: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.WINDOW_REVEAL_PATH, { path });
+  },
+
   // Domain 9: telemetry
   async getTelemetryOverview(input: TelemetryOverviewInput): Promise<TelemetryOverview> {
     if (!isTauriRuntime()) {
       return { ...DEFAULT_TELEMETRY_OVERVIEW, window: input.window };
     }
     return invoke<TelemetryOverview>(HOMIE_COMMANDS.TELEMETRY_OVERVIEW, { input });
+  },
+
+  async reportClientError(input: ClientErrorReportInput): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke<void>(HOMIE_COMMANDS.TELEMETRY_REPORT_CLIENT_ERROR, { input });
+    } catch {
+      // Never cascade errors while logging a client error.
+    }
   },
 
   // Domain 10: oracle
@@ -569,6 +604,57 @@ export const homieBridge = {
     return invoke<OracleProbeReport>(HOMIE_COMMANDS.ORACLE_PROBE, { input });
   },
 
+  // Domain 11: blob
+  async getBlobUploadSnapshot(): Promise<BlobUploadItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<BlobUploadItem[]>(HOMIE_COMMANDS.BLOB_UPLOAD_SNAPSHOT);
+  },
+
+  async stageBlobUploads(input: BlobStageUploadsInput): Promise<BlobUploadItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<BlobUploadItem[]>(HOMIE_COMMANDS.BLOB_STAGE_UPLOADS, { input });
+  },
+
+  async cancelBlobUpload(uploadId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>(HOMIE_COMMANDS.BLOB_CANCEL_UPLOAD, { uploadId });
+  },
+
+  async retryBlobUpload(uploadId: string): Promise<BlobUploadItem> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后重试附件上传');
+    }
+    return invoke<BlobUploadItem>(HOMIE_COMMANDS.BLOB_RETRY_UPLOAD, { uploadId });
+  },
+
+  async readBlobText(input: BlobReadTextInput): Promise<BlobReadTextOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后预览附件内容');
+    }
+    return invoke<BlobReadTextOutput>(HOMIE_COMMANDS.BLOB_READ_TEXT, { input });
+  },
+
+  async downloadBlob(input: BlobDownloadInput): Promise<BlobDownloadOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后下载附件');
+    }
+    return invoke<BlobDownloadOutput>(HOMIE_COMMANDS.BLOB_DOWNLOAD, { input });
+  },
+
+  async openBlobNative(input: BlobOpenNativeInput): Promise<BlobOpenNativeOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后调用系统应用打开附件');
+    }
+    return invoke<BlobOpenNativeOutput>(HOMIE_COMMANDS.BLOB_OPEN_NATIVE, { input });
+  },
+
+  async presignBlob(input: BlobPresignInput): Promise<BlobPresignOutput> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端运行以预览媒体文件');
+    }
+    return invoke<BlobPresignOutput>(HOMIE_COMMANDS.BLOB_PRESIGN, { input });
+  },
+
   // Native OS plugins (strictly encapsulated in bridge/)
   async pickFiles(): Promise<string[]> {
     if (!isTauriRuntime()) return [];
@@ -577,15 +663,12 @@ export const homieBridge = {
 
   async pickDirectory(options?: { title?: string; defaultPath?: string }): Promise<string | null> {
     if (!isTauriRuntime()) return null;
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({
-      multiple: false,
-      directory: true,
-      title: options?.title,
-      defaultPath: options?.defaultPath,
+    return invoke<string | null>(HOMIE_COMMANDS.WINDOW_PICK_DIRECTORY, {
+      input: {
+        title: options?.title ?? null,
+        defaultPath: options?.defaultPath ?? null,
+      },
     });
-    if (!selected || Array.isArray(selected)) return null;
-    return selected;
   },
 
   async onFileDrop(

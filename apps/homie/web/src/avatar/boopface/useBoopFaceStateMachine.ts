@@ -1,9 +1,9 @@
-import { type RefObject, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import type { BoopFaceBridgeHandle } from '@/avatar/boopface/useBoopFaceBridge';
 import type { AvatarVisualIntent } from '@/avatar/types';
 
-const BORED_IDLE_MS = 35_000;
-const BORED_CHECK_INTERVAL_MS = 5_000;
+const IDLE_POWER_SAVE_MS = 15_000;
+const DOCK_TUCKED_POWER_SAVE_MS = 2_000;
 
 /** Strictly BoopFace's true continuous/looping modes (finite one-shots settle on their own). */
 type ContinuousAvatarMode = 'idle' | 'waiting' | 'typing' | 'sleep' | 'voice';
@@ -13,26 +13,32 @@ export interface UseBoopFaceStateMachineOptions {
   intent: AvatarVisualIntent;
   fileDropHover: boolean;
   pressActive: boolean;
+  lifting: boolean;
   tapNonce: number;
   dizzyNonce: number;
-  remoteGazeActiveRef: RefObject<boolean>;
 }
 
 /**
  * Translates Homie's semantic `AvatarVisualIntent` (phases, moods, monotonic cues, voice levels,
- * click affirm, shake dizzy, and ambient stillness glance) into clean BoopFace animations without
- * interrupting local gestures or snapping smooth voice transitions.
+ * click affirm, shake dizzy, and calm zero-CPU idle power-save) into clean BoopFace animations
+ * without interrupting local gestures or snapping smooth voice transitions.
  */
 export function useBoopFaceStateMachine({
   bridge,
   intent,
   fileDropHover,
   pressActive,
+  lifting,
   tapNonce,
   dizzyNonce,
-  remoteGazeActiveRef,
 }: UseBoopFaceStateMachineOptions): void {
-  const { avatarRef, boopFaceStateRef, lastUserActivityAtRef, isLocalInteractionActive } = bridge;
+  const {
+    avatarRef,
+    boopFaceStateRef,
+    isLocalInteractionActive,
+    wakeMotion,
+    setIdlePowerSavePolicy,
+  } = bridge;
 
   const activeModeRef = useRef<ContinuousAvatarMode>('idle');
   const prevPhaseRef = useRef(intent.phase);
@@ -41,8 +47,31 @@ export function useBoopFaceStateMachine({
   const lastCueIdRef = useRef<number>(intent.cue?.id ?? 0);
   const lastTapNonceRef = useRef<number>(tapNonce);
   const lastDizzyNonceRef = useRef<number>(dizzyNonce);
-  const pressActiveRef = useRef(pressActive);
-  pressActiveRef.current = pressActive;
+
+  const dockTucked = !lifting && intent.dock.side !== 'none' && !intent.dock.peeking;
+
+  // Arm zero-CPU static idle rest whenever Homie is calmly idle (or edge-tucked) with no active
+  // semantic animation or user interaction; disarms immediately on any phase/mood/gesture shift.
+  useEffect(() => {
+    const idleEligible =
+      !intent.dnd &&
+      !fileDropHover &&
+      !pressActive &&
+      !lifting &&
+      intent.phase === 'idle' &&
+      (intent.mood === 'neutral' || dockTucked);
+    const delayMs = dockTucked ? DOCK_TUCKED_POWER_SAVE_MS : IDLE_POWER_SAVE_MS;
+    setIdlePowerSavePolicy(idleEligible, delayMs);
+  }, [
+    dockTucked,
+    fileDropHover,
+    intent.dnd,
+    intent.mood,
+    intent.phase,
+    lifting,
+    pressActive,
+    setIdlePowerSavePolicy,
+  ]);
 
   // Drive continuous modes (`sleep`, `waiting`, `typing`, `voice`) and finite phase entrances
   // (`observe`, `wary`, `inspect`, `bounce`).
@@ -79,6 +108,7 @@ export function useBoopFaceStateMachine({
     const isSleepy = intent.phase === 'sleepy' || intent.dnd;
     if (isSleepy) {
       if (prevMode !== 'sleep') {
+        wakeMotion();
         transitionMode('sleep');
         void el.sleep();
       }
@@ -86,6 +116,7 @@ export function useBoopFaceStateMachine({
     }
 
     if (fileDropHover) {
+      wakeMotion();
       transitionMode('idle');
       if (!prevDrop) {
         void el.play('observe');
@@ -95,42 +126,49 @@ export function useBoopFaceStateMachine({
 
     switch (intent.phase) {
       case 'awaiting_approval':
+        wakeMotion();
         transitionMode('idle');
         if (prevPhase !== 'awaiting_approval') {
           void el.play('wary');
         }
         return;
       case 'speaking':
+        wakeMotion();
         transitionMode('voice');
         if (prevPhase !== 'speaking') {
           void el.startSpeaking();
         }
         return;
       case 'listening':
+        wakeMotion();
         transitionMode('voice');
         if (prevPhase !== 'listening') {
           void el.startListening();
         }
         return;
       case 'inspecting':
+        wakeMotion();
         transitionMode('idle');
         if (prevPhase !== 'inspecting') {
           void el.play('inspect');
         }
         return;
       case 'thinking':
+        wakeMotion();
         transitionMode('waiting');
         if (prevPhase !== 'thinking') {
           void el.startWaiting({ variant: 'bloom' });
         }
         return;
       case 'typing':
+        wakeMotion();
         transitionMode('typing');
         if (prevPhase !== 'typing') {
           void el.input(true);
         }
         return;
       case 'proactive':
+        wakeMotion();
         transitionMode('idle');
         if (prevPhase !== 'proactive') {
           void el.play('bounce');
@@ -142,6 +180,7 @@ export function useBoopFaceStateMachine({
         transitionMode('idle', true);
 
         if (leavingSleep) {
+          wakeMotion();
           // `boopface-core.js` takes ~2.25s in `sleepy` before entering `sleep`. Calling `wake()`
           // during that window is a silent no-op that leaves Homie permanently stuck half-asleep;
           // `reset()` immediately aborts the in-flight `sleep()` coroutine and opens the eyes.
@@ -156,10 +195,13 @@ export function useBoopFaceStateMachine({
         if (isLocalInteractionActive()) return;
 
         if (intent.mood === 'happy' && prevMood !== 'happy') {
+          wakeMotion();
           void el.play('love');
         } else if (intent.mood === 'concerned' && prevMood !== 'concerned') {
+          wakeMotion();
           void el.play('failure');
         } else if (leavingVoice) {
+          wakeMotion();
           // Leaving continuous `speaking`/`listening` smoothly eases eyes back via `_voiceExit`.
           el.reset();
         }
@@ -174,6 +216,7 @@ export function useBoopFaceStateMachine({
     intent.mood,
     intent.phase,
     isLocalInteractionActive,
+    wakeMotion,
   ]);
 
   // Stream live voice amplitude into BoopFace without restarting `startSpeaking`/`startListening`.
@@ -185,35 +228,6 @@ export function useBoopFaceStateMachine({
     }
   }, [avatarRef, intent.audioLevel, intent.phase]);
 
-  // Quiet idle "bored" micro-glance ONLY after 35s of true stillness (zero pointer movement,
-  // zero active gesture/drag, and idle neutral state).
-  useEffect(() => {
-    if (intent.phase !== 'idle' || intent.dnd || intent.mood !== 'neutral' || fileDropHover) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      const el = avatarRef.current;
-      if (!el) return;
-      if (pressActiveRef.current || isLocalInteractionActive() || remoteGazeActiveRef.current) {
-        return;
-      }
-      const now = performance.now();
-      if (now - lastUserActivityAtRef.current < BORED_IDLE_MS) return;
-      lastUserActivityAtRef.current = now;
-      void el.play('bored');
-    }, BORED_CHECK_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [
-    avatarRef,
-    fileDropHover,
-    intent.dnd,
-    intent.mood,
-    intent.phase,
-    isLocalInteractionActive,
-    lastUserActivityAtRef,
-    remoteGazeActiveRef,
-  ]);
-
   // Monotonic one-shot AvatarCue dispatcher.
   useEffect(() => {
     const cue = intent.cue;
@@ -222,6 +236,7 @@ export function useBoopFaceStateMachine({
 
     const el = avatarRef.current;
     if (!el || isLocalInteractionActive()) return;
+    wakeMotion();
 
     switch (cue.kind) {
       case 'celebrate':
@@ -250,7 +265,7 @@ export function useBoopFaceStateMachine({
         void el.play('failure');
         break;
     }
-  }, [avatarRef, boopFaceStateRef, intent.cue, isLocalInteractionActive]);
+  }, [avatarRef, boopFaceStateRef, intent.cue, isLocalInteractionActive, wakeMotion]);
 
   // Crisp, non-intrusive ~0.8s nod on single click (replaces 4.4s `bounce` gaze lock).
   useEffect(() => {
@@ -258,14 +273,20 @@ export function useBoopFaceStateMachine({
     lastTapNonceRef.current = tapNonce;
     if (intent.phase !== 'idle' || intent.dnd || isLocalInteractionActive()) return;
     const el = avatarRef.current;
-    if (el) void el.play('affirm');
-  }, [avatarRef, intent.dnd, intent.phase, isLocalInteractionActive, tapNonce]);
+    if (el) {
+      wakeMotion();
+      void el.play('affirm');
+    }
+  }, [avatarRef, intent.dnd, intent.phase, isLocalInteractionActive, tapNonce, wakeMotion]);
 
   // Fast-shake dizzy Easter egg triggered by rapid drag oscillations in `PetSurface`.
   useEffect(() => {
     if (dizzyNonce === lastDizzyNonceRef.current) return;
     lastDizzyNonceRef.current = dizzyNonce;
     const el = avatarRef.current;
-    if (el) void el.play('dizzy');
-  }, [avatarRef, dizzyNonce]);
+    if (el) {
+      wakeMotion();
+      void el.play('dizzy');
+    }
+  }, [avatarRef, dizzyNonce, wakeMotion]);
 }

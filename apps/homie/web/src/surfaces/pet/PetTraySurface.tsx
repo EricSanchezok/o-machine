@@ -6,6 +6,7 @@ import type { PetOverlayAlign, PetTrayMode, PetTrayPlacement } from '@/bridge/ge
 import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
+import { evaluateStagedAttachments, resolveStagedUploads } from '@/design/MessageAttachments';
 import { PetActionBar } from '@/surfaces/pet/PetActionBar';
 import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
 
@@ -38,14 +39,15 @@ function readBrowserTrayPreview(): {
  * droplet orbs (`PetActionBar`) and inline quick-chat capsule (`PetMiniComposer`).
  */
 export function PetTraySurface() {
-  useHomieSurfaceSync({ notifications: false });
+  useHomieSurfaceSync('pet-tray');
   const preview = useMemo(() => readBrowserTrayPreview(), []);
 
   const petOverlay = useHomieStore((s) => s.petOverlay);
+  const blobUploads = useHomieStore((s) => s.blobUploads);
   const dnd = useHomieStore((s) => s.avatar.dnd);
   const docked = useHomieStore((s) => s.avatar.dock.side !== 'none');
-  const machineConnection = useHomieStore((s) => s.machine.connection);
-  const streaming = useHomieStore((s) => s.chat.activity.activeCount > 0);
+  const machineConnection = useHomieStore((s) => s.avatar.connection);
+  const streaming = useHomieStore((s) => s.avatar.chatActivity.activeCount > 0);
   const panelOpen = useHomieStore((s) => s.panelOpen);
 
   const sendMessage = useHomieStore((s) => s.sendMessage);
@@ -55,8 +57,15 @@ export function PetTraySurface() {
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
   const togglePanel = useHomieStore((s) => s.togglePanel);
   const setPetTray = useHomieStore((s) => s.setPetTray);
+  const openPetComposer = useHomieStore((s) => s.openPetComposer);
   const pickPetFiles = useHomieStore((s) => s.pickPetFiles);
   const clearPetAttachments = useHomieStore((s) => s.clearPetAttachments);
+  const retryBlobUpload = useHomieStore((s) => s.retryBlobUpload);
+
+  const stagedItems = useMemo(
+    () => resolveStagedUploads(petOverlay.stagedUploadIds, blobUploads),
+    [petOverlay.stagedUploadIds, blobUploads],
+  );
 
   const [draft, setDraft] = useState('');
   const actionIdleTimerRef = useRef<number | null>(null);
@@ -115,6 +124,28 @@ export function PetTraySurface() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [setPetTray]);
 
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void homieBridge
+      .onFileDrop((paths) => {
+        if (paths.length > 0) {
+          void openPetComposer(paths);
+        }
+      })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        cleanup = unlisten;
+      });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [openPetComposer]);
+
   function handleOpenPanel() {
     void setPetTray('closed');
     void dismissAvatarBubble();
@@ -136,17 +167,20 @@ export function PetTraySurface() {
   }
 
   async function handleComposerSubmit() {
+    const gate = evaluateStagedAttachments(stagedItems, petOverlay.stagedUploadIds.length);
+    if (!gate.allReady || stagedItems.length !== petOverlay.stagedUploadIds.length) {
+      return;
+    }
     if (dnd) {
       await patchSettings({ dnd: false });
     }
     await sendMessage({
       text: draft,
-      attachmentPaths: petOverlay.stagedAttachments,
+      uploadIds: stagedItems.map((it) => it.uploadId),
       urgent: false,
       replyTo: null,
     });
     setDraft('');
-    await clearPetAttachments();
     await setPetTray('closed');
   }
 
@@ -218,10 +252,12 @@ export function PetTraySurface() {
                   streaming={streaming}
                   placement={placement}
                   draft={draft}
-                  attachments={petOverlay.stagedAttachments}
+                  attachments={stagedItems}
+                  expectedAttachmentCount={petOverlay.stagedUploadIds.length}
                   className={itemSlotClass}
                   onDraftChange={setDraft}
-                  onRemoveAttachment={(path) => void clearPetAttachments(path)}
+                  onRemoveAttachment={(uploadId) => void clearPetAttachments(uploadId)}
+                  onRetryAttachment={(uploadId) => void retryBlobUpload(uploadId)}
                   onPickFiles={() => void handlePickFiles()}
                   onSubmit={handleComposerSubmit}
                   onCancelTurn={() => void cancelTurn()}

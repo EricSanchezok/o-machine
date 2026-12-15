@@ -56,6 +56,7 @@ export const HOMIE_COMMANDS = {
   WINDOW_SET_PET_TRAY: 'homie_window_set_pet_tray',
   WINDOW_OPEN_PET_COMPOSER: 'homie_window_open_pet_composer',
   WINDOW_PICK_FILES: 'homie_window_pick_files',
+  WINDOW_PICK_DIRECTORY: 'homie_window_pick_directory',
   WINDOW_PICK_PET_FILES: 'homie_window_pick_pet_files',
   WINDOW_CLEAR_PET_ATTACHMENTS: 'homie_window_clear_pet_attachments',
   WINDOW_SET_PET_BUBBLE_FOLDED: 'homie_window_set_pet_bubble_folded',
@@ -64,7 +65,9 @@ export const HOMIE_COMMANDS = {
   WINDOW_TRACK_DRAG: 'homie_window_track_drag',
   WINDOW_STOP_DRAG: 'homie_window_stop_drag',
   WINDOW_OPEN_EXTERNAL_URL: 'homie_window_open_external_url',
+  WINDOW_REVEAL_PATH: 'homie_window_reveal_path',
   TELEMETRY_OVERVIEW: 'homie_telemetry_overview',
+  TELEMETRY_REPORT_CLIENT_ERROR: 'homie_telemetry_report_client_error',
   ORACLE_SNAPSHOT: 'homie_oracle_snapshot',
   ORACLE_PATCH_DEFAULTS: 'homie_oracle_patch_defaults',
   ORACLE_PUT_PROVIDER: 'homie_oracle_put_provider',
@@ -75,6 +78,14 @@ export const HOMIE_COMMANDS = {
   ORACLE_RESET_ROUTE: 'homie_oracle_reset_route',
   ORACLE_CATALOG: 'homie_oracle_catalog',
   ORACLE_PROBE: 'homie_oracle_probe',
+  BLOB_UPLOAD_SNAPSHOT: 'homie_blob_upload_snapshot',
+  BLOB_STAGE_UPLOADS: 'homie_blob_stage_uploads',
+  BLOB_CANCEL_UPLOAD: 'homie_blob_cancel_upload',
+  BLOB_RETRY_UPLOAD: 'homie_blob_retry_upload',
+  BLOB_READ_TEXT: 'homie_blob_read_text',
+  BLOB_DOWNLOAD: 'homie_blob_download',
+  BLOB_OPEN_NATIVE: 'homie_blob_open_native',
+  BLOB_PRESIGN: 'homie_blob_presign',
 } as const;
 
 export type HomieCommandName = (typeof HOMIE_COMMANDS)[keyof typeof HOMIE_COMMANDS];
@@ -88,11 +99,13 @@ export const HOMIE_EVENTS = {
   EXTENSION_SIGNAL: 'homie://extension/signal',
   WORKSPACE_CHANGED: 'homie://workspace/changed',
   AVATAR_CHANGED: 'homie://avatar/changed',
+  AVATAR_GAZE_CHANGED: 'homie://avatar/gaze',
   SETTINGS_CHANGED: 'homie://settings/changed',
   WINDOW_PET_DRAG: 'homie://window/pet_drag',
   WINDOW_PET_OVERLAY: 'homie://window/pet_overlay',
   WINDOW_PANEL_STATE: 'homie://window/panel_state',
   ORACLE_CHANGED: 'homie://oracle/changed',
+  BLOB_UPLOADS_CHANGED: 'homie://blob/uploads_changed',
 } as const;
 
 export type HomieEventName = (typeof HOMIE_EVENTS)[keyof typeof HOMIE_EVENTS];

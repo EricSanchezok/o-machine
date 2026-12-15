@@ -5,17 +5,20 @@
 use std::collections::BTreeSet;
 
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BotCapabilityGroupItem,
-    BotDetail, BotPatchInput, BotProcessBlock, BotProcessItem, BotProjectRef, BotQueryInput,
-    BotQueryPage, BotRunState, BotSpawnInput, BotTalkInput, BotThreadMessage, BotThreadSnapshot,
-    BotToolCall, BotToolStatus, BotUsageSummary, BotsSnapshot, ChatActivity, ChatDeliveryState,
-    ChatMessageRole, ChatPart, ChatPresenceKind, ChatSnapshot, DirectConnectInput,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarIntent, AvatarInteraction, BlobDownloadInput,
+    BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput, BlobPresignInput,
+    BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput, BlobStageUploadsInput,
+    BlobUploadItem, BlobUploadStage, BotCapabilityGroupItem, BotDetail, BotPatchInput,
+    BotProcessBlock, BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState,
+    BotSpawnInput, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus,
+    BotUsageSummary, BotsSnapshot, ChatActivity, ChatDeliveryState, ChatMessageRole, ChatPart,
+    ChatPresenceKind, ChatSnapshot, ClientErrorReportInput, DirectConnectInput,
     ExtensionConfigPatchInput, ExtensionsSnapshot, LocalWorkspaceState, MachineSnapshot,
     MessageOrigin, MessageOriginKind, OAuthLoopbackCallback, OAuthLoopbackStart,
     OracleAvailableModel, OracleDefaultsPatchInput, OracleEffortOverridePatch, OracleModelDefaults,
     OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
-    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetDockSide,
-    PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
+    OracleSnapshot, OracleWireProtocol, PairMachineInput, PanelWindowState, PetBubblePlacement,
+    PetDockSide, PetDragFeedback, PetOverlayAlign, PetOverlayState, PetSatelliteKind, PetTrayMode,
     PetTrayPlacement, RenameMachineInput, SettingsSnapshot, TelemetryOverview,
 };
 
@@ -23,8 +26,8 @@ use crate::TestResult;
 
 #[test]
 fn ipc_command_and_event_names_are_unique_and_prefixed() {
-    assert_eq!(ALL_IPC_COMMANDS.len(), 72);
-    assert_eq!(ALL_IPC_EVENTS.len(), 13);
+    assert_eq!(ALL_IPC_COMMANDS.len(), 83);
+    assert_eq!(ALL_IPC_EVENTS.len(), 15);
 
     let mut cmd_names = BTreeSet::new();
     for (key, name) in ALL_IPC_COMMANDS {
@@ -120,6 +123,33 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
     let oauth_cb_dbg = format!("{oauth_cb:?}");
     assert!(!oauth_cb_dbg.contains("pkce_secret_code"));
     assert!(oauth_cb_dbg.contains("[REDACTED]"));
+
+    let blob_presign = BlobPresignOutput {
+        blob_id: "b_1".to_owned(),
+        presigned_url: "https://host/v1/blobs/b_1?ticket=secret_ticket_xyz".to_owned(),
+        expires_at_ms: 1_700_000_000_000,
+    };
+    let blob_presign_dbg = format!("{blob_presign:?}");
+    assert!(!blob_presign_dbg.contains("secret_ticket_xyz"));
+    assert!(blob_presign_dbg.contains("[REDACTED]"));
+
+    let blob_upload = BlobUploadItem {
+        upload_id: "u_1".to_owned(),
+        local_path: "/tmp/file.png".to_owned(),
+        name: "file.png".to_owned(),
+        mime: "image/png".to_owned(),
+        is_image: true,
+        original_bytes: 1024,
+        uploaded_bytes: Some(512),
+        stage: BlobUploadStage::Ready,
+        progress: 1.0,
+        blob_id: Some("b_1".to_owned()),
+        presigned_url: Some("https://host/v1/blobs/b_1?ticket=upload_ticket_secret".to_owned()),
+        error: None,
+    };
+    let blob_upload_dbg = format!("{blob_upload:?}");
+    assert!(!blob_upload_dbg.contains("upload_ticket_secret"));
+    assert!(blob_upload_dbg.contains("[REDACTED]"));
 }
 
 #[test]
@@ -193,11 +223,13 @@ fn default_snapshots_round_trip_json() -> TestResult {
     let overlay = PetOverlayState {
         tray: PetTrayMode::Actions,
         tray_placement: PetTrayPlacement::Above,
+        bubble_placement: PetBubblePlacement::Left,
         bubble_folded: true,
         bubble_visible: true,
-        staged_attachments: vec!["/tmp/demo.png".to_owned()],
+        staged_upload_ids: vec!["upl_1".to_owned()],
         tray_anchor_x_pt: 242,
         bubble_anchor_x_pt: 278,
+        bubble_anchor_y_pt: 76,
         tray_align: PetOverlayAlign::Right,
         bubble_align: PetOverlayAlign::Right,
     };
@@ -320,7 +352,7 @@ fn bot_mutation_and_query_contracts_round_trip_json() -> TestResult {
         model: None,
         reasoning_effort: None,
         text: "看一下测试失败原因".to_owned(),
-        attachment_paths: vec![],
+        upload_ids: vec![],
         auto_title: true,
     };
     let decoded_spawn: BotSpawnInput = serde_json::from_str(&serde_json::to_string(&spawn)?)?;
@@ -329,7 +361,7 @@ fn bot_mutation_and_query_contracts_round_trip_json() -> TestResult {
     let talk = BotTalkInput {
         bot_id: "bot_1".to_owned(),
         text: "继续".to_owned(),
-        attachment_paths: vec!["/tmp/log.txt".to_owned()],
+        upload_ids: vec!["upl_1".to_owned()],
         urgent: true,
     };
     let decoded_talk: BotTalkInput = serde_json::from_str(&serde_json::to_string(&talk)?)?;
@@ -425,5 +457,116 @@ fn oauth_loopback_contracts_round_trip_json() -> TestResult {
     let decoded_cb: OAuthLoopbackCallback =
         serde_json::from_str(&serde_json::to_string(&oauth_cb)?)?;
     assert_eq!(decoded_cb, oauth_cb);
+    Ok(())
+}
+
+#[test]
+fn blob_domain_contracts_round_trip_json() -> TestResult {
+    let read_in = BlobReadTextInput {
+        blob_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        max_bytes: Some(1_048_576),
+    };
+    let decoded_read_in: BlobReadTextInput =
+        serde_json::from_str(&serde_json::to_string(&read_in)?)?;
+    assert_eq!(decoded_read_in, read_in);
+
+    let read_out = BlobReadTextOutput {
+        blob_id: read_in.blob_id.clone(),
+        text: "# 简报\n内容".to_owned(),
+        total_bytes: 15,
+        truncated: false,
+    };
+    let decoded_read_out: BlobReadTextOutput =
+        serde_json::from_str(&serde_json::to_string(&read_out)?)?;
+    assert_eq!(decoded_read_out, read_out);
+
+    let dl_in = BlobDownloadInput {
+        blob_id: read_in.blob_id.clone(),
+        suggested_name: Some("report.md".to_owned()),
+        mime: Some("text/markdown".to_owned()),
+    };
+    let decoded_dl_in: BlobDownloadInput = serde_json::from_str(&serde_json::to_string(&dl_in)?)?;
+    assert_eq!(decoded_dl_in, dl_in);
+
+    let dl_out = BlobDownloadOutput {
+        saved_path: "/Users/demo/Downloads/report (1).md".to_owned(),
+        file_name: "report (1).md".to_owned(),
+        byte_len: 14_881,
+    };
+    let decoded_dl_out: BlobDownloadOutput =
+        serde_json::from_str(&serde_json::to_string(&dl_out)?)?;
+    assert_eq!(decoded_dl_out, dl_out);
+
+    let open_in = BlobOpenNativeInput {
+        blob_id: read_in.blob_id,
+        suggested_name: Some("spec.pdf".to_owned()),
+        mime: Some("application/pdf".to_owned()),
+    };
+    let decoded_open_in: BlobOpenNativeInput =
+        serde_json::from_str(&serde_json::to_string(&open_in)?)?;
+    assert_eq!(decoded_open_in, open_in);
+
+    let open_out = BlobOpenNativeOutput {
+        opened_path: "/Users/demo/.o-machine-homie/cache/blobs/01234567/spec.pdf".to_owned(),
+    };
+    let decoded_open_out: BlobOpenNativeOutput =
+        serde_json::from_str(&serde_json::to_string(&open_out)?)?;
+    assert_eq!(decoded_open_out, open_out);
+
+    let stage_in = BlobStageUploadsInput {
+        paths: vec!["/Users/demo/Desktop/shot.png".to_owned()],
+    };
+    let decoded_stage_in: BlobStageUploadsInput =
+        serde_json::from_str(&serde_json::to_string(&stage_in)?)?;
+    assert_eq!(decoded_stage_in, stage_in);
+
+    let upload_item = BlobUploadItem {
+        upload_id: "upl_1".to_owned(),
+        local_path: "/Users/demo/Desktop/shot.png".to_owned(),
+        name: "shot.jpg".to_owned(),
+        mime: "image/jpeg".to_owned(),
+        is_image: true,
+        stage: BlobUploadStage::Ready,
+        progress: 1.0,
+        original_bytes: 3_736_455,
+        uploaded_bytes: Some(284_120),
+        blob_id: Some(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        ),
+        presigned_url: Some("https://oms.local/v1/blobs/sha256:0123?ticket=abc".to_owned()),
+        error: None,
+    };
+    let decoded_upload: BlobUploadItem =
+        serde_json::from_str(&serde_json::to_string(&upload_item)?)?;
+    assert_eq!(decoded_upload, upload_item);
+
+    let presign_in = BlobPresignInput {
+        blob_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        force_refresh: true,
+    };
+    let decoded_presign_in: BlobPresignInput =
+        serde_json::from_str(&serde_json::to_string(&presign_in)?)?;
+    assert_eq!(decoded_presign_in, presign_in);
+
+    let presign_out = BlobPresignOutput {
+        blob_id: presign_in.blob_id,
+        presigned_url: "https://oms.local/v1/blobs/sha256:0123?ticket=fresh".to_owned(),
+        expires_at_ms: 1_800_000_000_000,
+    };
+    let decoded_presign_out: BlobPresignOutput =
+        serde_json::from_str(&serde_json::to_string(&presign_out)?)?;
+    assert_eq!(decoded_presign_out, presign_out);
+
+    let client_err = ClientErrorReportInput {
+        surface: "panel".to_owned(),
+        kind: "react_boundary".to_owned(),
+        message: "TypeError: cannot read property".to_owned(),
+        detail: Some("at PanelSurface.tsx:42".to_owned()),
+    };
+    let decoded_client_err: ClientErrorReportInput =
+        serde_json::from_str(&serde_json::to_string(&client_err)?)?;
+    assert_eq!(decoded_client_err, client_err);
     Ok(())
 }

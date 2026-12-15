@@ -7,6 +7,7 @@
 
 use o_machine_homie_core::contract::{
     PanelWindowState, PetOverlayState, PetSatelliteKind, PetTrayMode, WindowDragOutcome,
+    WindowPickDirectoryInput,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, WebviewWindow};
@@ -70,14 +71,14 @@ pub(crate) fn homie_window_set_pet_tray(app: AppHandle, tray: PetTrayMode) -> Pe
     windows::set_pet_tray(&app, tray)
 }
 
-/// Opens `pet-tray` directly into `composer` mode, appending any staged file attachment paths.
+/// Opens `pet-tray` directly into `composer` mode, immediately staging any approved file paths
+/// for background compression & upload.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn homie_window_open_pet_composer(
+pub(crate) async fn homie_window_open_pet_composer(
     app: AppHandle,
     attachments: Vec<String>,
 ) -> PetOverlayState {
-    windows::open_pet_composer(&app, attachments)
+    windows::open_pet_composer(&app, attachments).await
 }
 
 /// Opens a native OS file picker for Panel composers and registers selected paths in Rust.
@@ -86,20 +87,29 @@ pub(crate) async fn homie_window_pick_files(app: AppHandle) -> Vec<String> {
     windows::pick_panel_files(&app).await
 }
 
+/// Opens a native OS directory picker and registers the selected directory in Rust's download allowlist.
+#[tauri::command]
+pub(crate) async fn homie_window_pick_directory(
+    app: AppHandle,
+    input: Option<WindowPickDirectoryInput>,
+) -> Option<String> {
+    windows::pick_directory(&app, input.unwrap_or_default()).await
+}
+
 /// Opens a native OS file picker for `PetMiniComposer` while suspending `pet-tray` blur auto-close.
 #[tauri::command]
 pub(crate) async fn homie_window_pick_pet_files(app: AppHandle) -> PetOverlayState {
     windows::pick_pet_files(&app).await
 }
 
-/// Removes one staged attachment path (`Some`) or clears all staged attachments (`None`).
+/// Removes and cancels one staged Pet upload (`Some(upload_id)`) or clears all (`None`).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn homie_window_clear_pet_attachments(
     app: AppHandle,
-    path: Option<String>,
+    upload_id: Option<String>,
 ) -> PetOverlayState {
-    windows::clear_pet_attachments(&app, path)
+    windows::clear_pet_attachments(&app, upload_id)
 }
 
 /// Folds (`true`) or unfolds (`false`) active bubbles between `pet-bubble` and Homie's unread badge.
@@ -147,4 +157,14 @@ pub(crate) fn homie_window_open_external_url(
     url: String,
 ) -> Result<(), HomieErrorPayload> {
     windows::open_external_url(&app, &url)
+}
+
+/// Reveals a validated file or opens the active downloads directory in the native OS file manager.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_window_reveal_path(
+    app: AppHandle,
+    path: String,
+) -> Result<(), HomieErrorPayload> {
+    windows::reveal_path(&app, &path)
 }

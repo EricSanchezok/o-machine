@@ -170,3 +170,17 @@ pub struct TelemetryOverview {
     /// Sampled time-series metrics points for `window`.
     pub series: Vec<TelemetrySeriesPoint>,
 }
+
+/// Bounded diagnostic error report forwarded from a `WebView` surface into Homie's rolling log file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientErrorReportInput {
+    /// Originating `WebView` window label (`panel` | `pet` | `pet-tray` | `pet-bubble`).
+    pub surface: String,
+    /// Error category (`error_boundary` | `window_error` | `unhandled_rejection`).
+    pub kind: String,
+    /// Concise error message (truncated safely by the desktop host).
+    pub message: String,
+    /// Optional top stack frame or component context (truncated safely by the desktop host).
+    pub detail: Option<String>,
+}

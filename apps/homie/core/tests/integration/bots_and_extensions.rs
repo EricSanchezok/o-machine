@@ -22,7 +22,7 @@ use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFr
 use serde_json::json;
 
 use crate::TestResult;
-use crate::harness::{HomieTestRig, ScriptedStep, text_turn, wait_for_event};
+use crate::harness::{HomieTestRig, ScriptedStep, stage_and_wait_ready, text_turn, wait_for_event};
 
 #[tokio::test]
 async fn bot_roster_receives_live_signals_and_supports_talk_stop_close() -> TestResult {
@@ -52,7 +52,7 @@ async fn bot_roster_receives_live_signals_and_supports_talk_stop_close() -> Test
         .talk_bot(&BotTalkInput {
             bot_id: spawned.id.as_str().to_owned(),
             text: "summarize latest notes".to_owned(),
-            attachment_paths: vec![],
+            upload_ids: vec![],
             urgent: false,
         })
         .await?;
@@ -82,15 +82,14 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
     let (dir, runtime, mut rx) = rig.pair_fresh_homie("bot-workbench-mac").await?;
     let admin = rig.admin_client()?;
 
-    // Prepare a real UTF-8 named attachment file to verify shared blob upload on Bot spawn.
+    // Prepare a real UTF-8 named attachment file to verify shared staged blob upload on Bot spawn.
     let note_path = dir.path().join("中文日志.txt");
     std::fs::write(&note_path, b"error: timeout on line 42")?;
     runtime.approve_attachment_paths([note_path.clone()]);
+    let upload_ids =
+        stage_and_wait_ready(&runtime, &mut rx, vec![note_path.display().to_string()]).await?;
 
-    // Script two Oracle steps:
-    // 1) Bot's own initial reply turn (streaming reasoning + text)
-    // 2) Background Utility auto-title JSON call (order may interleave; push both valid turns,
-    //    using a clean JSON-safe test via explicit re-summarize after spawn settles).
+    // Script Bot's initial streaming reply turn.
     rig.oracle.push(ScriptedStep::streaming(
         vec!["checking log file"],
         vec!["已定位超时日志"],
@@ -111,7 +110,7 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
             model: None,
             reasoning_effort: None,
             text: "帮我看下中文日志里的报错".to_owned(),
-            attachment_paths: vec![note_path.display().to_string()],
+            upload_ids,
             auto_title: false,
         })
         .await?;

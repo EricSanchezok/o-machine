@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ChatPart, MessageOrigin } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CaretUpIcon } from '@/design/icons';
-import { type AttachmentChatPart, UserAttachmentGroup } from '@/design/MessageAttachments';
+import { type AttachmentChatPart, MessageAttachmentGroup } from '@/design/MessageAttachments';
 
 /**
  * Trigger collapse only once rendered text exceeds ~7.2 lines (`164px` at `text-base` `14px` *
@@ -130,18 +131,30 @@ export interface UserMessageContentProps {
   parts: readonly ChatPart[];
   /** Auto-expand long text when jumped to / highlighted. */
   forceExpanded?: boolean;
+  /** Optional bubble surface utility (defaults to neutral `bg-wash` for Bot workbench). */
+  surfaceClassName?: string;
+  /** Optional adaptive corner radius utility (defaults to `rounded-md rounded-br-[4px]`). */
+  bubbleRadiusClassName?: string;
+  /** Optional reply-quote block rendered inside the top of the text bubble (or above attachments). */
+  quoteHeader?: ReactNode;
+  /** Plays a spring nudge and warm accent glow directly on the bubble when jumped to. */
+  highlighted?: boolean;
 }
 
 /**
  * Shared right-aligned User message content renderer for both Foreground (`MessageStream`) and
  * Specialist Bots (`BotMessageStream`):
  * - Attachments always render above text and are never swallowed by text collapse.
- * - Attachment-only messages render clean cards/media directly with zero empty gray text bubble.
+ * - Attachment-only messages render clean cards/media directly with zero empty text bubble.
  */
 export function UserMessageContent({
   msgId,
   parts,
   forceExpanded = false,
+  surfaceClassName = 'bg-wash',
+  bubbleRadiusClassName = 'rounded-md rounded-br-[4px]',
+  quoteHeader,
+  highlighted = false,
 }: UserMessageContentProps) {
   const attachments: AttachmentChatPart[] = [];
   const texts: string[] = [];
@@ -154,16 +167,52 @@ export function UserMessageContent({
     }
   }
 
+  const jumpTransition = { duration: 0.36, ease: [0.22, 1, 0.36, 1] as const };
+
   return (
-    <div className="flex min-w-0 max-w-[80%] flex-col items-end gap-1.5">
+    <div className="flex min-w-0 max-w-[min(80%,calc(100%-96px))] flex-col items-end gap-1.5">
+      {texts.length === 0 && quoteHeader ? (
+        <motion.div
+          animate={highlighted ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'max-w-full px-2.5 py-1.5',
+            bubbleRadiusClassName,
+            surfaceClassName,
+            highlighted && 'homie-bubble-jump-highlight',
+          )}
+        >
+          {quoteHeader}
+        </motion.div>
+      ) : null}
+
       {attachments.length > 0 ? (
-        <UserAttachmentGroup msgId={msgId} parts={attachments} align="end" />
+        <motion.div
+          animate={highlighted && texts.length === 0 ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'max-w-full rounded-md',
+            highlighted && texts.length === 0 && 'homie-bubble-jump-highlight',
+          )}
+        >
+          <MessageAttachmentGroup msgId={msgId} parts={attachments} align="end" />
+        </motion.div>
       ) : null}
 
       {texts.length > 0 ? (
-        <div className="max-w-full rounded-lg rounded-br-sm bg-wash px-4 py-2.5 text-base leading-relaxed text-primary">
+        <motion.div
+          animate={highlighted ? { scale: [1, 1.022, 1] } : { scale: 1 }}
+          transition={jumpTransition}
+          className={cn(
+            'max-w-full px-3.5 py-2 text-base leading-relaxed text-primary',
+            bubbleRadiusClassName,
+            surfaceClassName,
+            highlighted && 'homie-bubble-jump-highlight',
+          )}
+        >
+          {quoteHeader ? <div className="mb-1.5">{quoteHeader}</div> : null}
           <CollapsibleUserText msgId={msgId} texts={texts} forceExpanded={forceExpanded} />
-        </div>
+        </motion.div>
       ) : null}
     </div>
   );

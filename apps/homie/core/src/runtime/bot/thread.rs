@@ -44,6 +44,7 @@ pub(crate) struct BotThreadState {
     detail: BotDetail,
     self_source_id: String,
     committed: BTreeMap<u64, Event>,
+    projected_committed: Vec<BotThreadMessage>,
     presign_cache: HashMap<String, CachedPresign>,
     optimistic_user: Option<BotThreadMessage>,
     live_turn_id: Option<u64>,
@@ -64,6 +65,7 @@ impl BotThreadState {
             detail,
             self_source_id,
             committed: BTreeMap::new(),
+            projected_committed: Vec::new(),
             presign_cache: HashMap::new(),
             optimistic_user: None,
             live_turn_id: None,
@@ -139,7 +141,18 @@ impl BotThreadState {
         self.optimistic_user = None;
     }
 
+    pub(crate) fn cached_presigned_url(&self, blob_id: &str) -> Option<(String, i64)> {
+        let now_ms = now_epoch_ms();
+        self.presign_cache
+            .get(blob_id)
+            .filter(|entry| entry.expires_at_ms - now_ms > PRESIGN_REFRESH_MARGIN_MS)
+            .map(|entry| (entry.url.clone(), entry.expires_at_ms))
+    }
+
     pub(crate) fn record_presigned_url(&mut self, blob_id: &str, url: &str, expires_at_ms: i64) {
+        let now_ms = now_epoch_ms();
+        self.presign_cache
+            .retain(|_, entry| entry.expires_at_ms > now_ms);
         self.presign_cache.insert(
             blob_id.to_owned(),
             CachedPresign {
@@ -147,6 +160,19 @@ impl BotThreadState {
                 expires_at_ms,
             },
         );
+        self.rebuild_projected_committed();
+    }
+
+    fn rebuild_projected_committed(&mut self) {
+        let now_ms = now_epoch_ms();
+        let events: Vec<Event> = self.committed.values().cloned().collect();
+        self.projected_committed =
+            project_bot_timeline(&events, Some(self.self_source_id.as_str()), |blob_id| {
+                self.presign_cache
+                    .get(blob_id)
+                    .filter(|c| c.expires_at_ms > now_ms)
+                    .map(|c| c.url.clone())
+            });
     }
 
     /// Ingests persisted `Timeline::Bot` events (history page or live `EventAppended`) and returns
@@ -203,6 +229,7 @@ impl BotThreadState {
             }
         }
 
+        self.rebuild_projected_committed();
         self.collect_uncached_blobs(events)
     }
 
@@ -281,15 +308,7 @@ impl BotThreadState {
     }
 
     pub(crate) fn snapshot(&self) -> BotThreadSnapshot {
-        let now_ms = now_epoch_ms();
-        let events: Vec<Event> = self.committed.values().cloned().collect();
-        let mut messages =
-            project_bot_timeline(&events, Some(self.self_source_id.as_str()), |blob_id| {
-                self.presign_cache
-                    .get(blob_id)
-                    .filter(|c| c.expires_at_ms > now_ms)
-                    .map(|c| c.url.clone())
-            });
+        let mut messages = self.projected_committed.clone();
         if let Some(ref pending) = self.optimistic_user {
             messages.push(pending.clone());
         }

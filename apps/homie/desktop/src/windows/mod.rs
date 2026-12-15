@@ -31,8 +31,9 @@ use crate::{drag, menu};
 
 pub(crate) use overlay::{
     clear_pet_attachments, hide_pet_satellite, hide_pet_satellites_immediately, open_pet_composer,
-    pet_overlay_state, pick_pet_files, restore_pet_bubble_after_move, set_pet_bubble_folded,
-    set_pet_tray, sync_pet_bubble_from_runtime, sync_pet_size, toggle_pet_composer,
+    pet_overlay_state, pick_pet_files, reconcile_pet_staged_uploads, restore_pet_bubble_after_move,
+    set_pet_bubble_folded, set_pet_tray, sync_pet_bubble_from_runtime, sync_pet_size,
+    toggle_pet_composer,
 };
 
 /// Canonical Tauri window label for Box 1 (immutable tight desktop companion body).
@@ -232,6 +233,11 @@ fn configure_pet_window(app: &AppHandle, is_unpaired: bool) {
             overlay::schedule_tray_blur_check(&pet_app);
             schedule_panel_blur_check(&pet_app);
         }
+        WindowEvent::Moved(_)
+        | WindowEvent::Resized(_)
+        | WindowEvent::ScaleFactorChanged { .. } => {
+            pet_app.state::<HomieAppState>().invalidate_geometry();
+        }
         WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
             pet_app
                 .state::<HomieAppState>()
@@ -405,7 +411,10 @@ fn any_homie_window_focused(app: &AppHandle) -> bool {
 }
 
 fn emit_panel_open(app: &AppHandle, open: bool) {
-    let _ = app.emit(EVENT_WINDOW_PANEL_STATE, PanelWindowState { open });
+    let payload = PanelWindowState { open };
+    for label in [WINDOW_PANEL, WINDOW_PET_TRAY] {
+        let _ = app.emit_to(label, EVENT_WINDOW_PANEL_STATE, payload);
+    }
     sync_panel_chat_suppression(app);
 }
 
@@ -492,12 +501,17 @@ pub(crate) fn panel_window_state(app: &AppHandle) -> PanelWindowState {
     PanelWindowState { open }
 }
 
-/// Synchronizes Box 2 (`panel`)'s effective OS visibility across all windows.
-pub(crate) fn sync_panel_state(app: &AppHandle) {
-    let (visible_unminimized, focused) = read_panel_os_flags(app);
-    let transitioned = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
-        ctrl.sync_os_visibility(visible_unminimized, focused, Instant::now())
-    });
+/// Applies freshly sampled OS visibility flags for Box 2 (`panel`), broadcasting
+/// [`EVENT_WINDOW_PANEL_STATE`] strictly when effective visibility transitioned.
+pub(crate) fn apply_panel_os_flags(
+    app: &AppHandle,
+    visible_unminimized: bool,
+    focused: bool,
+    now: Instant,
+) {
+    let transitioned = app
+        .state::<HomieAppState>()
+        .with_panel_ctrl(|ctrl| ctrl.sync_os_visibility(visible_unminimized, focused, now));
     if let Some(open) = transitioned {
         emit_panel_open(app, open);
     }
@@ -510,6 +524,7 @@ pub(crate) fn focus_panel(app: &AppHandle) {
         return;
     };
     let was_minimized = panel.is_minimized().unwrap_or(false);
+    let was_hidden = !panel.is_visible().unwrap_or(false) || was_minimized;
     let (expected_gen, transitioned) = app.state::<HomieAppState>().with_panel_ctrl(|ctrl| {
         ctrl.begin_focus(
             was_minimized,
@@ -522,6 +537,9 @@ pub(crate) fn focus_panel(app: &AppHandle) {
     }
     let _ = panel.show();
     focus_webview_window(app, WINDOW_PANEL);
+    if was_hidden {
+        ensure_panel_webview_painted(&panel);
+    }
     if transitioned {
         emit_panel_open(app, true);
     }
@@ -540,6 +558,7 @@ pub(crate) fn focus_panel(app: &AppHandle) {
             };
             if let Some(win) = app_handle.get_webview_window(WINDOW_PANEL) {
                 let _ = win.show();
+                ensure_panel_webview_painted(&win);
             }
             focus_webview_window(&app_handle, WINDOW_PANEL);
             if transitioned {
@@ -547,6 +566,34 @@ pub(crate) fn focus_panel(app: &AppHandle) {
             }
         });
     }
+}
+
+/// Nudges a freshly revealed `panel` `WebView` to flush its GPU compositor layer (avoiding blank
+/// transparent `WKWebView` tiles on macOS after `visible: false` / `hide()`) and auto-reloads
+/// once (guarded against loops) if initial hidden-window navigation never mounted `#root`.
+fn ensure_panel_webview_painted(panel: &WebviewWindow) {
+    let _ = panel.eval(
+        r"(() => {
+            const root = document.getElementById('root');
+            const mounted = Boolean(root && root.childElementCount > 0);
+            if (!mounted && window.__HOMIE_BOOT_STATE__ !== 'loading') {
+                try {
+                    const retries = Number(sessionStorage.getItem('homie_panel_auto_reload') || '0');
+                    if (retries < 2) {
+                        sessionStorage.setItem('homie_panel_auto_reload', String(retries + 1));
+                        window.location.reload();
+                        return;
+                    }
+                } catch {}
+            }
+            requestAnimationFrame(() => {
+                const el = document.documentElement;
+                el.style.opacity = '0.9999';
+                void el.offsetHeight;
+                requestAnimationFrame(() => { el.style.opacity = ''; });
+            });
+        })();",
+    );
 }
 
 /// Brings Box 2 (`panel`) to the foreground: anchors beside Box 1 (`pet`) only when opening from
@@ -632,7 +679,8 @@ pub(crate) fn toggle_pet_dock(app: &AppHandle) {
 
     let app_state = app.state::<HomieAppState>();
     let runtime = app_state.runtime();
-    let current = runtime.avatar_snapshot().dock.side;
+    let (_, dock, _) = runtime.gaze_context();
+    let current = dock.side;
 
     let next_side = match current {
         PetDockSide::Left => {
@@ -666,6 +714,7 @@ pub(crate) fn toggle_pet_dock(app: &AppHandle) {
     };
 
     let _ = runtime.set_pet_dock(next_side, false);
+    app_state.invalidate_geometry();
     restore_pet_bubble_after_move(app);
 }
 
@@ -679,6 +728,7 @@ pub(crate) fn toggle_pet(app: &AppHandle) {
             let _ = pet.show();
             restore_pet_bubble_after_move(app);
         }
+        app.state::<HomieAppState>().invalidate_geometry();
     }
 }
 
@@ -705,6 +755,44 @@ pub(crate) async fn pick_panel_files(app: &AppHandle) -> Vec<String> {
         .into_iter()
         .map(|path| path.display().to_string())
         .collect()
+}
+
+/// Opens a native OS directory picker, registers the selected folder in `HomieRuntime`'s
+/// download-directory allowlist, and returns its display path.
+pub(crate) async fn pick_directory(
+    app: &AppHandle,
+    input: o_machine_homie_core::contract::WindowPickDirectoryInput,
+) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file();
+    if let Some(title) = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        builder = builder.set_title(title);
+    }
+    if let Some(default_path) = input
+        .default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let dir_path = std::path::Path::new(default_path);
+        if dir_path.is_dir() {
+            builder = builder.set_directory(dir_path);
+        }
+    }
+    builder.pick_folder(move |picked| {
+        let path = picked.and_then(|fp| fp.into_path().ok());
+        let _ = tx.send(path);
+    });
+    let picked = rx.await.ok().flatten()?;
+    app.state::<HomieAppState>()
+        .runtime()
+        .approve_download_directory(&picked);
+    Some(picked.display().to_string())
 }
 
 /// Validates and canonicalizes an external URL before handing it to the OS browser launcher.
@@ -748,4 +836,31 @@ pub(crate) fn open_external_url(app: &AppHandle, url: &str) -> Result<(), HomieE
             code: "io".to_owned(),
             message: format!("failed to open external URL: {err}"),
         })
+}
+
+/// Reveals a downloaded/cached/log file or opens an exact top-level allowed folder (`download_dir`
+/// or `logs_dir`) in the native OS file manager, strictly confined to Homie's allowed directories
+/// and never launching macOS `.app`/`.workflow` package bundles.
+pub(crate) fn reveal_path(app: &AppHandle, raw_path: &str) -> Result<(), HomieErrorPayload> {
+    let state = app.state::<HomieAppState>();
+    let runtime = state.runtime();
+    let canonical = runtime
+        .validate_reveal_path(std::path::Path::new(raw_path))
+        .map_err(|err| HomieErrorPayload::from(&err))?;
+
+    if runtime.is_exact_allowed_reveal_root(&canonical) {
+        app.opener()
+            .open_path(canonical.display().to_string(), None::<&str>)
+            .map_err(|err| HomieErrorPayload {
+                code: "io".to_owned(),
+                message: format!("failed to open folder in file manager: {err}"),
+            })
+    } else {
+        app.opener()
+            .reveal_item_in_dir(&canonical)
+            .map_err(|err| HomieErrorPayload {
+                code: "io".to_owned(),
+                message: format!("failed to reveal file in file manager: {err}"),
+            })
+    }
 }

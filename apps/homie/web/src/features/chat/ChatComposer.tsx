@@ -4,6 +4,7 @@ import {
   type KeyboardEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -12,7 +13,11 @@ import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { ArrowUpIcon, CloseIcon, PlusIcon, ReplyIcon, StopIcon, UrgentIcon } from '@/design/icons';
-import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
+import {
+  ComposerAttachmentStrip,
+  evaluateStagedAttachments,
+  resolveStagedUploads,
+} from '@/design/MessageAttachments';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { useTypingSignal } from '@/design/useTypingSignal';
@@ -27,19 +32,60 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
+  const stageBlobUploads = useHomieStore((s) => s.stageBlobUploads);
+  const cancelBlobUpload = useHomieStore((s) => s.cancelBlobUpload);
+  const retryBlobUpload = useHomieStore((s) => s.retryBlobUpload);
+  const blobUploads = useHomieStore((s) => s.blobUploads);
+  const uploadIds = useHomieStore((s) => s.chatDraftUploadIds);
+  const addChatDraftUploadIds = useHomieStore((s) => s.addChatDraftUploadIds);
+  const removeChatDraftUploadId = useHomieStore((s) => s.removeChatDraftUploadId);
+  const clearChatDraftUploadIds = useHomieStore((s) => s.clearChatDraftUploadIds);
   const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
   const connection = useHomieStore((s) => s.machine.connection);
 
   const streaming = activeCount > 0;
 
   const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<string[]>([]);
   const [urgent, setUrgent] = useState(false);
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
   const compositionEndedAtRef = useRef(0);
+
+  const stagedItems = useMemo(
+    () => resolveStagedUploads(uploadIds, blobUploads),
+    [uploadIds, blobUploads],
+  );
+  const attachmentGate = useMemo(
+    () => evaluateStagedAttachments(stagedItems, uploadIds.length),
+    [stagedItems, uploadIds.length],
+  );
+
+  const stageIncomingPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const storeState = useHomieStore.getState();
+      const existingPaths = new Set(
+        resolveStagedUploads(storeState.chatDraftUploadIds, storeState.blobUploads).map(
+          (it) => it.localPath,
+        ),
+      );
+      const fresh = Array.from(
+        new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0 && !existingPaths.has(p))),
+      );
+      if (fresh.length === 0) return;
+      try {
+        const created = await stageBlobUploads(fresh);
+        if (created.length > 0) {
+          addChatDraftUploadIds(created.map((it) => it.uploadId));
+        }
+      } catch (err) {
+        toast.error(formatBridgeError(err));
+      }
+    },
+    [addChatDraftUploadIds, stageBlobUploads],
+  );
 
   const handleTypingChange = useCallback(
     (active: boolean) => {
@@ -63,7 +109,7 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
     void homieBridge
       .onFileDrop(
         (paths) => {
-          setAttachments((prev) => Array.from(new Set([...prev, ...paths])));
+          void stageIncomingPaths(paths);
         },
         (hovering) => setDragHover(hovering),
       )
@@ -78,7 +124,7 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
       disposed = true;
       cleanup?.();
     };
-  }, []);
+  }, [stageIncomingPaths]);
 
   // Auto-grow textarea cleanly up to 5 lines.
   const adjustHeight = () => {
@@ -92,27 +138,36 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
     try {
       const picked = await homieBridge.pickFiles();
       if (picked.length > 0) {
-        setAttachments((prev) => Array.from(new Set([...prev, ...picked])));
+        await stageIncomingPaths(picked);
       }
     } catch (err) {
       toast.error(formatBridgeError(err));
     }
   }
 
+  function handleRemoveUpload(uploadId: string) {
+    removeChatDraftUploadId(uploadId);
+    void cancelBlobUpload(uploadId);
+  }
+
+  function handleRetryUpload(uploadId: string) {
+    void retryBlobUpload(uploadId).catch((err) => toast.error(formatBridgeError(err)));
+  }
+
   async function submitDraft() {
     const text = draft.trim();
-    if ((!text && attachments.length === 0) || sending) return;
+    if ((!text && stagedItems.length === 0) || !attachmentGate.allReady || sending) return;
     setTypingSignal(false);
     setSending(true);
     try {
       await sendMessage({
         text: draft,
-        attachmentPaths: attachments,
+        uploadIds: stagedItems.map((it) => it.uploadId),
         urgent: streaming && urgent,
         replyTo: replyTarget?.eventId ?? null,
       });
       setDraft('');
-      setAttachments([]);
+      clearChatDraftUploadIds();
       setUrgent(false);
       onClearReplyTarget();
       requestAnimationFrame(() => {
@@ -127,7 +182,7 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
 
   function handleFormSubmit(ev: FormEvent) {
     ev.preventDefault();
-    if (streaming && !draft.trim() && attachments.length === 0) {
+    if (streaming && !draft.trim() && stagedItems.length === 0) {
       void cancelTurn().catch((err) => toast.error(formatBridgeError(err)));
       return;
     }
@@ -153,10 +208,12 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
     }
   }
 
-  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const hasContent = draft.trim().length > 0 || stagedItems.length > 0;
   const showStop = streaming && !hasContent;
   const disabled = connection === 'unpaired';
+  const canSend = !disabled && hasContent && attachmentGate.allReady && !sending;
   const stopLabel = activeCount > 1 ? '停止全部' : '停止';
+  const submitLabel = showStop ? stopLabel : (attachmentGate.blockingReason ?? '发送');
 
   return (
     <div className="shrink-0 px-5 pt-1 pb-5">
@@ -164,31 +221,37 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
         {replyTarget ? (
           <motion.div
             key="chat-reply-bar"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 6 }}
+            initial={{ opacity: 0, height: 0, y: 4 }}
+            animate={{ opacity: 1, height: 'auto', y: 0 }}
+            exit={{ opacity: 0, height: 0, y: 4 }}
             transition={SPRING_FLUID}
-            className="mb-2 flex items-center justify-between gap-2 rounded-md bg-wash px-3 py-1.5 text-xs"
+            className="overflow-hidden"
           >
-            <span className="flex min-w-0 items-center gap-1.5 text-secondary">
-              <ReplyIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span className="truncate">{replyTarget.preview}</span>
-            </span>
-            <button
-              type="button"
-              aria-label="取消引用"
-              onClick={onClearReplyTarget}
-              className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
-            >
-              <CloseIcon className="h-3 w-3" />
-            </button>
+            <div className="mb-2 flex items-center">
+              <div className="inline-flex max-w-[min(100%,420px)] items-center gap-1.5 rounded-pill bg-wash py-1 pr-1.5 pl-2.5 text-2xs">
+                <ReplyIcon className="h-3 w-3 shrink-0 text-muted" />
+                <span className="shrink-0 font-medium text-muted">{replyTarget.senderLabel}</span>
+                <span className="min-w-0 truncate text-secondary">{replyTarget.preview}</span>
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.86 }}
+                  transition={SPRING_SNAPPY}
+                  aria-label="取消引用"
+                  onClick={onClearReplyTarget}
+                  className="ml-0.5 flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-pill text-muted transition-colors outline-none hover:bg-wash-hover hover:text-primary"
+                >
+                  <CloseIcon className="h-2.5 w-2.5" />
+                </motion.button>
+              </div>
+            </div>
           </motion.div>
         ) : null}
       </AnimatePresence>
 
       <ComposerAttachmentStrip
-        paths={attachments}
-        onRemove={(filePath) => setAttachments((prev) => prev.filter((p) => p !== filePath))}
+        items={stagedItems}
+        onRemove={handleRemoveUpload}
+        onRetry={handleRetryUpload}
       />
 
       <form
@@ -250,16 +313,16 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
 
         <motion.button
           type="submit"
-          disabled={disabled || (!showStop && (!hasContent || sending))}
+          disabled={disabled || (!showStop && !canSend)}
           whileTap={{ scale: 0.9 }}
           transition={SPRING_SNAPPY}
-          title={showStop ? stopLabel : '发送'}
-          aria-label={showStop ? stopLabel : '发送'}
+          title={submitLabel}
+          aria-label={submitLabel}
           className={cn(
             'flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-pill transition-all outline-none disabled:pointer-events-none',
             showStop
               ? 'bg-err text-accent-fg shadow-float'
-              : !disabled && hasContent && !sending
+              : canSend
                 ? 'homie-tactile-accent text-accent-fg'
                 : 'bg-wash-hover text-muted',
           )}

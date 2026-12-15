@@ -24,7 +24,6 @@ use crate::contract::{
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
-use crate::runtime::blob::upload_attachment_parts;
 use crate::runtime::reducer::ForegroundActivity;
 use crate::runtime::session::spawn_blob_hydration;
 
@@ -143,6 +142,11 @@ impl ChatState {
     /// Returns the highest-priority Foreground activity across all active trajectories.
     pub fn activity(&self) -> ForegroundActivity {
         self.aggregate_activity().1
+    }
+
+    /// Returns the lightweight active Foreground presence snapshot without cloning messages.
+    pub fn chat_activity(&self) -> ChatActivity {
+        self.aggregate_activity().0
     }
 
     /// Name of the capability/tool currently executing across active trajectories, if any.
@@ -628,8 +632,31 @@ impl ChatState {
         (!compact.is_empty()).then_some(compact)
     }
 
-    /// Records a newly minted presigned URL and patches any referencing messages in place.
+    /// Returns a fresh cached presigned URL `(url, expires_at_ms)` if still safely before expiry.
+    pub fn cached_presigned_url(&self, blob_id: &str) -> Option<(String, i64)> {
+        let now_ms = now_epoch_ms();
+        self.presign_cache
+            .get(blob_id)
+            .filter(|entry| entry.expires_at_ms.saturating_sub(now_ms) > PRESIGN_REFRESH_MARGIN_MS)
+            .map(|entry| (entry.url.clone(), entry.expires_at_ms))
+    }
+
+    /// Records a newly minted presigned URL, prunes expired tickets, and patches any referencing
+    /// messages in place.
     pub fn record_presigned_url(&mut self, blob_id: &str, url: &str, expires_at_ms: i64) {
+        let now_ms = now_epoch_ms();
+        self.presign_cache
+            .retain(|_, entry| entry.expires_at_ms > now_ms);
+        if self.presign_cache.len() >= MAX_TRACKED_STREAM_HISTORY
+            && !self.presign_cache.contains_key(blob_id)
+            && let Some(oldest_key) = self
+                .presign_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at_ms)
+                .map(|(key, _)| key.clone())
+        {
+            self.presign_cache.remove(&oldest_key);
+        }
         self.presign_cache.insert(
             blob_id.to_owned(),
             CachedPresign {
@@ -736,6 +763,7 @@ impl ChatState {
 
     fn aggregate_activity(&self) -> (ChatActivity, ForegroundActivity, Option<String>) {
         let mut active_turn_count: usize = 0;
+        let mut unseen_bound_turns: usize = 0;
         let mut best_fg = ForegroundActivity::Idle;
         let mut best_cap: Option<String> = None;
 
@@ -744,6 +772,13 @@ impl ChatState {
                 continue;
             }
             active_turn_count += 1;
+            if !turn.trigger_event_ids.is_empty()
+                && turn.trigger_event_ids.iter().all(|ev_id| {
+                    !self.committed.contains_key(ev_id) && !self.live_delivery.contains_key(ev_id)
+                })
+            {
+                unseen_bound_turns += 1;
+            }
             if activity_rank(turn.activity) > activity_rank(best_fg) {
                 best_fg = turn.activity;
                 best_cap.clone_from(&turn.active_capability);
@@ -757,7 +792,8 @@ impl ChatState {
                 p.acked_event_id.is_none()
                     && matches!(p.message.delivery, ChatDeliveryState::Sending)
             })
-            .count();
+            .count()
+            .saturating_sub(unseen_bound_turns);
         let delivered_waiting_count = self
             .live_delivery
             .values()
@@ -878,16 +914,54 @@ impl ChatState {
 
     fn trim_history_if_needed(&mut self) {
         if self.event_to_turn.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.event_to_turn.clear();
+            let keep_recent = MAX_TRACKED_STREAM_HISTORY / 2;
+            let mut sorted_ids: Vec<u64> = self.event_to_turn.keys().copied().collect();
+            sorted_ids.sort_unstable();
+            let cutoff_id = sorted_ids
+                .len()
+                .checked_sub(keep_recent)
+                .and_then(|idx| sorted_ids.get(idx).copied())
+                .unwrap_or(0);
+            let active_turns = &self.active_turns;
+            let live_delivery = &self.live_delivery;
+            self.event_to_turn.retain(|ev_id, turn_id| {
+                *ev_id >= cutoff_id
+                    || live_delivery.contains_key(ev_id)
+                    || active_turns.contains_key(turn_id)
+            });
         }
+
+        let needs_turn_prune = self.coalesced_into.len() > MAX_TRACKED_STREAM_HISTORY
+            || self.ended_turns.len() > MAX_TRACKED_STREAM_HISTORY
+            || self.ended_turn_errors.len() > MAX_TRACKED_STREAM_HISTORY;
+        if !needs_turn_prune {
+            return;
+        }
+
+        // Compute the full transitive closure of turns reachable from retained `event_to_turn`
+        // mappings and `active_turns` through `coalesced_into` so multi-hop chains (`T1 -> T2 -> T3`)
+        // never lose intermediate hops or terminal `ended_turns`/`ended_turn_errors` outcomes.
+        let mut reachable: HashSet<u64> = self.event_to_turn.values().copied().collect();
+        reachable.extend(self.active_turns.keys().copied());
+        let mut frontier: Vec<u64> = reachable.iter().copied().collect();
+        while let Some(tid) = frontier.pop() {
+            if let Some(&next) = self.coalesced_into.get(&tid)
+                && reachable.insert(next)
+            {
+                frontier.push(next);
+            }
+        }
+
         if self.coalesced_into.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.coalesced_into.clear();
+            self.coalesced_into
+                .retain(|from_id, to_id| reachable.contains(from_id) || reachable.contains(to_id));
         }
         if self.ended_turns.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.ended_turns.clear();
+            self.ended_turns.retain(|tid| reachable.contains(tid));
         }
         if self.ended_turn_errors.len() > MAX_TRACKED_STREAM_HISTORY {
-            self.ended_turn_errors.clear();
+            self.ended_turn_errors
+                .retain(|tid, _| reachable.contains(tid));
         }
     }
 }
@@ -1239,9 +1313,9 @@ impl HomieRuntime {
         self.shared.read_state().chat.snapshot()
     }
 
-    /// Uploads any attached local files via `BlobsApi::upload`, records an optimistic message,
-    /// and transmits an idempotent `DataClientFrame::Send` frame (with optional `reply_to`) over
-    /// the Data Plane without disturbing concurrently active Foreground trajectories.
+    /// Verifies all staged `upload_ids` are ready in the active session, records an optimistic
+    /// message with pre-warmed presigned URLs, transmits an idempotent `DataClientFrame::Send`
+    /// frame immediately over the Data Plane, and consumes the dispatched staged uploads.
     pub async fn send_message(&self, input: &SendMessageInput) -> Result<ChatSnapshot> {
         let session = self.active_session()?;
         let connection = self.shared.read_state().connection;
@@ -1253,7 +1327,7 @@ impl HomieRuntime {
             return Err(HomieError::NotConnected);
         }
         let trimmed_text = input.text.trim();
-        if trimmed_text.is_empty() && input.attachment_paths.is_empty() {
+        if trimmed_text.is_empty() && input.upload_ids.is_empty() {
             return Err(HomieError::InvalidArgument(
                 "message must contain text or at least one attachment".to_owned(),
             ));
@@ -1265,7 +1339,7 @@ impl HomieRuntime {
         }
         tracing::info!(
             text_len = trimmed_text.len(),
-            attachments = input.attachment_paths.len(),
+            attachments = input.upload_ids.len(),
             urgent = input.urgent,
             reply_to = ?input.reply_to,
             "homie chat send submitted"
@@ -1283,8 +1357,7 @@ impl HomieRuntime {
             });
         }
 
-        let uploaded =
-            upload_attachment_parts(&self.shared, &session.client, &input.attachment_paths).await?;
+        let uploaded = self.resolve_ready_uploads(session.generation, &input.upload_ids)?;
         proto_parts.extend(uploaded.proto_parts);
         ui_parts.extend(uploaded.ui_parts);
 
@@ -1340,6 +1413,7 @@ impl HomieRuntime {
             return Err(HomieError::NotConnected);
         }
 
+        self.consume_ready_uploads(&input.upload_ids);
         Ok(optimistic_snap)
     }
 
