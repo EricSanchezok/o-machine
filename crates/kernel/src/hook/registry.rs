@@ -16,6 +16,7 @@ use proto::hook::{
 
 use crate::error::{KernelError, Result};
 use crate::hook::Hook;
+use crate::telemetry::RuntimeMetrics;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HookOwner {
@@ -73,6 +74,7 @@ impl HookRegistryState {
 pub struct HookRegistry {
     state: RwLock<HookRegistryState>,
     empty_snapshot: Arc<[RegisteredHook]>,
+    metrics: Option<Arc<RuntimeMetrics>>,
 }
 
 impl std::fmt::Debug for HookRegistry {
@@ -94,6 +96,22 @@ impl HookRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty [`HookRegistry`] wired to live [`RuntimeMetrics`] counters.
+    #[must_use]
+    pub fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
+        Self {
+            metrics: Some(metrics),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_outcome(&self, is_error: bool) {
+        if let Some(ref metrics) = self.metrics {
+            metrics.record_hook_outcome(is_error);
+        }
     }
 
     /// Registers an in-process local hook under `owner_id` (e.g. a host or built-in module).

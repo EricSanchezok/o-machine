@@ -149,6 +149,7 @@ async fn e5_baseline_cosine_abstains_while_paraphrase_admits_and_memoizes() -> T
             allow_fast_skip: true,
             use_coreference: true,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -167,6 +168,7 @@ async fn e5_baseline_cosine_abstains_while_paraphrase_admits_and_memoizes() -> T
             allow_fast_skip: true,
             use_coreference: false,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -190,6 +192,7 @@ async fn e5_baseline_cosine_abstains_while_paraphrase_admits_and_memoizes() -> T
             allow_fast_skip: true,
             use_coreference: false,
             explain: false,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -206,6 +209,7 @@ async fn e5_baseline_cosine_abstains_while_paraphrase_admits_and_memoizes() -> T
             allow_fast_skip: true,
             use_coreference: true,
             explain: false,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -266,6 +270,7 @@ async fn reranker_low_probability_forces_abstention() -> TestResult {
             allow_fast_skip: false,
             use_coreference: false,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -362,6 +367,7 @@ async fn isolated_bm25_seed_does_not_bypass_fallback_lexical_floor() -> TestResu
             allow_fast_skip: false,
             use_coreference: false,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -438,5 +444,99 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
     assert!(packed.len() <= 180);
     assert!(packed.starts_with("<recalled_memory scope=\"self\">\n"));
     assert!(packed.ends_with("</recalled_memory>"));
+    Ok(())
+}
+
+struct SlowEmbedder {
+    delay: std::time::Duration,
+}
+
+#[async_trait]
+impl Embedder for SlowEmbedder {
+    fn model_id(&self) -> &'static str {
+        "slow-e5"
+    }
+
+    fn dim(&self) -> usize {
+        4
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::Ready
+    }
+
+    async fn embed_query(&self, _text: &str) -> MemoryResult<Option<Vec<f32>>> {
+        tokio::time::sleep(self.delay).await;
+        Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+    }
+
+    async fn embed_passages(&self, texts: &[String]) -> MemoryResult<Vec<Option<Vec<f32>>>> {
+        Ok(vec![None; texts.len()])
+    }
+}
+
+#[tokio::test]
+async fn recall_soft_embed_timeout_degrades_to_bm25_and_graph_without_failing() -> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("soft_timeout.db")).await?);
+    let now_ms = 1_796_644_800_000_i64;
+
+    backend
+        .remember(WriteMemoryInput {
+            bank: "work/o-machine".to_owned(),
+            kind: MemoryKind::World,
+            content: "Rust tokio runtime timeout fallback keeps recall hooks responsive".to_owned(),
+            tags: vec!["rust".to_owned()],
+            entities: vec!["Tokio".to_owned()],
+            origin: MemoryOrigin::Explicit,
+            source_actor: "foreground".to_owned(),
+            confidence: 1.0,
+            valid_from_ms: Some(now_ms),
+            ingested_at_ms: now_ms,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            embedding: None,
+            calibration: EmbeddingCalibration::default(),
+        })
+        .await?;
+
+    let engine = RecallEngine::new(
+        backend,
+        Arc::new(SlowEmbedder {
+            delay: std::time::Duration::from_millis(400),
+        }),
+        Arc::new(DisabledReranker),
+    );
+    let started = std::time::Instant::now();
+    let resp = engine
+        .search(&RecallQuery {
+            query: "Rust tokio runtime timeout fallback".to_owned(),
+            actor_key: Some("foreground".to_owned()),
+            opts: CandidateQueryOpts {
+                allowed_bank_patterns: vec!["work/*".to_owned()],
+                requested_bank_pattern: None,
+                kind: None,
+                tags: Vec::new(),
+                since_ms: None,
+                until_ms: None,
+                include_historical: false,
+                limit: 5,
+            },
+            now_ms,
+            recency_alpha: 0.1,
+            allow_fast_skip: false,
+            use_coreference: false,
+            explain: true,
+            embed_timeout: Some(std::time::Duration::from_millis(40)),
+            limit: 5,
+        })
+        .await?;
+
+    // Soft timeout must degrade cleanly to BM25/graph well before the 400ms slow embedder finishes.
+    assert!(started.elapsed() < std::time::Duration::from_millis(250));
+    assert!(!resp.abstained);
+    assert_eq!(resp.hits.len(), 1);
     Ok(())
 }

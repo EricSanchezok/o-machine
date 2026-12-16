@@ -15,6 +15,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
+use tracing::warn;
 
 use crate::backend::tokenize::{
     build_fts_match_query, extract_query_tokens, lexical_term_coverage, normalize_content,
@@ -44,6 +45,7 @@ const COREFERENCE_MAX_ACTORS: usize = 64;
 const COREFERENCE_MAX_ENTRY_CHARS: usize = 512;
 const TURN_EMBED_CACHE_CAPACITY: usize = 32;
 const TURN_EMBED_CACHE_TTL: Duration = Duration::from_secs(5);
+const MIN_COREF_EMBED_REMAINING: Duration = Duration::from_millis(200);
 
 const TRIVIAL_ACKS: &[&str] = &[
     "ok",
@@ -383,6 +385,9 @@ pub struct RecallQuery {
     pub use_coreference: bool,
     /// Populates [`RecallExplain`] per hit when `true`.
     pub explain: bool,
+    /// Optional soft deadline for dense query embedding; on expiry recall degrades cleanly to
+    /// lexical BM25 + graph retrieval instead of failing the caller's hook timeout.
+    pub embed_timeout: Option<Duration>,
     /// Maximum hits returned (`1..=50`).
     pub limit: usize,
 }
@@ -462,7 +467,12 @@ impl RecallEngine {
 
         let actor_cache_key = req.actor_key.as_deref().unwrap_or("global");
         let query_vec = self
-            .resolve_query_vector(actor_cache_key, trimmed, coref_context.as_deref())
+            .resolve_query_vector(
+                actor_cache_key,
+                trimmed,
+                coref_context.as_deref(),
+                req.embed_timeout,
+            )
             .await?;
 
         let mut effective_opts = req.opts.clone();
@@ -737,14 +747,32 @@ impl RecallEngine {
         actor_key: &str,
         current_query: &str,
         coref_context: Option<&str>,
+        embed_timeout: Option<Duration>,
     ) -> Result<Option<Vec<f32>>> {
-        let Some(curr_vec) = self.embed_query_cached(actor_key, current_query).await? else {
+        let started = Instant::now();
+        let Some(curr_vec) = self
+            .embed_query_cached(actor_key, current_query, embed_timeout)
+            .await?
+        else {
             return Ok(None);
         };
         let Some(window_text) = coref_context else {
             return Ok(Some(curr_vec));
         };
-        let Some(win_vec) = self.embed_query_cached(actor_key, window_text).await? else {
+        let win_budget = match embed_timeout {
+            Some(total) => {
+                let remaining = total.saturating_sub(started.elapsed());
+                if remaining < MIN_COREF_EMBED_REMAINING {
+                    return Ok(Some(curr_vec));
+                }
+                Some(remaining)
+            }
+            None => None,
+        };
+        let Some(win_vec) = self
+            .embed_query_cached(actor_key, window_text, win_budget)
+            .await?
+        else {
             return Ok(Some(curr_vec));
         };
         if curr_vec.len() != win_vec.len() {
@@ -763,12 +791,31 @@ impl RecallEngine {
         }
     }
 
-    async fn embed_query_cached(&self, actor_key: &str, text: &str) -> Result<Option<Vec<f32>>> {
+    async fn embed_query_cached(
+        &self,
+        actor_key: &str,
+        text: &str,
+        embed_timeout: Option<Duration>,
+    ) -> Result<Option<Vec<f32>>> {
         let model_id = self.embedder.model_id();
         if let Some(hit) = self.embed_cache.get(actor_key, model_id, text) {
             return Ok(Some(hit));
         }
-        let computed = self.embedder.embed_query(text).await?;
+        let computed = match embed_timeout {
+            Some(budget) => {
+                let Ok(res) = tokio::time::timeout(budget, self.embedder.embed_query(text)).await
+                else {
+                    warn!(
+                        timeout_ms = budget.as_millis(),
+                        actor = actor_key,
+                        "query embedding exceeded soft budget; falling back to BM25 + graph recall"
+                    );
+                    return Ok(None);
+                };
+                res?
+            }
+            None => self.embedder.embed_query(text).await?,
+        };
         if let Some(ref vec) = computed {
             self.embed_cache
                 .insert(actor_key, model_id, text, vec.clone());

@@ -12,11 +12,16 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::backend::is_hub_entity;
 use crate::backend::tokenize::normalize_alias;
 use crate::contract::EdgeKind;
 
 /// Default spreading activation depth (`2` hops balances multi-hop discovery and precision).
 pub const DEFAULT_SPREAD_HOPS: usize = 2;
+const MAX_ENTITY_SEEDS_PER_MATCH: usize = 32;
+const MAX_ENTITY_SEEDS_TOTAL: usize = 64;
+/// Upper saturation bound on accumulated spreading activation per node.
+pub const MAX_GRAPH_ACTIVATION: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 struct AdjNeighbor {
@@ -206,29 +211,48 @@ impl GraphCache {
         matched
     }
 
-    /// Collects entity-matched seed memories strictly inside banks satisfying `bank_filter`.
+    /// Collects IDF-weighted, hub-pruned entity-matched seed memories strictly inside banks
+    /// satisfying `bank_filter`.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn entity_seed_memories<F>(&self, query_text: &str, bank_filter: &F) -> Vec<(String, f32)>
     where
         F: Fn(&str) -> bool,
     {
         let entities = self.find_matched_entities(query_text);
+        let total_active = self.active_bank.len();
         let mut seeds: HashMap<String, f32> = HashMap::new();
         for entity_id in entities {
-            if let Some(mem_ids) = self.entity_to_memories.get(&entity_id) {
-                for mem_id in mem_ids {
-                    if self
-                        .active_bank
-                        .get(mem_id)
+            let Some(mem_ids) = self.entity_to_memories.get(&entity_id) else {
+                continue;
+            };
+            if is_hub_entity(mem_ids.len(), total_active) {
+                continue;
+            }
+            let idf = if total_active <= 1 {
+                1.0_f32
+            } else {
+                let denom = (total_active as f32 + 1.0).ln();
+                let ratio = (total_active as f32 + 1.0) / (mem_ids.len() as f32 + 1.0);
+                (ratio.ln() / denom).clamp(0.35, 1.0)
+            };
+            for mem_id in mem_ids
+                .iter()
+                .filter(|id| {
+                    self.active_bank
+                        .get(*id)
                         .is_some_and(|bank| bank_filter(bank))
-                    {
-                        let entry = seeds.entry(mem_id.clone()).or_insert(0.0);
-                        *entry = (*entry + 1.0).min(2.0);
-                    }
-                }
+                })
+                .take(MAX_ENTITY_SEEDS_PER_MATCH)
+            {
+                let entry = seeds.entry(mem_id.clone()).or_insert(0.0);
+                *entry = (*entry + idf).min(MAX_GRAPH_ACTIVATION);
             }
         }
-        seeds.into_iter().collect()
+        let mut ranked: Vec<(String, f32)> = seeds.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(MAX_ENTITY_SEEDS_TOTAL);
+        ranked
     }
 
     /// Executes dual-seeded, hub-damped spreading activation over allowed active memories.
@@ -279,7 +303,7 @@ impl GraphCache {
                 .and_modify(|(cur, _)| *cur = cur.max(*weight))
                 .or_insert((*weight, Some(mem_id.clone())));
             let total = scores.entry(mem_id.clone()).or_insert(0.0);
-            *total = total.max(*weight);
+            *total = total.max(*weight).min(MAX_GRAPH_ACTIVATION);
         }
 
         for _hop in 0..max_hops {
@@ -317,7 +341,7 @@ impl GraphCache {
                     }
                     propagated.insert(nbr.target_id.clone());
                     let total = scores.entry(nbr.target_id.clone()).or_insert(0.0);
-                    *total += delta;
+                    *total = (*total + delta).min(MAX_GRAPH_ACTIVATION);
                     next_frontier
                         .entry(nbr.target_id.clone())
                         .and_modify(|(nf_act, nf_origin)| {

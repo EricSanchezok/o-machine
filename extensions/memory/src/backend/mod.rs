@@ -27,6 +27,22 @@ use crate::embed::EmbeddingCalibration;
 
 pub use sqlite::SqliteBackend;
 
+/// Minimum active memory count before ubiquitous super-hub entity pruning activates.
+pub const HUB_ENTITY_MIN_ACTIVE_MEMORIES: usize = 20;
+/// An entity linked to strictly more than `1 / 4` (`25%`) of active memories is a hub stop-entity.
+pub const HUB_ENTITY_MAX_ACTIVE_SHARE_DENOM: usize = 4;
+
+/// Returns `true` when an entity appears on too large a fraction of active memories (`> 25%`,
+/// once at least `20` active memories exist) to be informative for co-occurrence edge weaving,
+/// direct entity graph seeding, or conflict candidate retrieval.
+#[inline]
+#[must_use]
+pub const fn is_hub_entity(entity_active_count: usize, total_active_memories: usize) -> bool {
+    total_active_memories >= HUB_ENTITY_MIN_ACTIVE_MEMORIES
+        && entity_active_count.saturating_mul(HUB_ENTITY_MAX_ACTIVE_SHARE_DENOM)
+            > total_active_memories
+}
+
 /// Storage health check result backing `memory.test_config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendHealth {
@@ -297,6 +313,17 @@ pub trait MemoryBackend: Send + Sync {
 
     /// Enumerates all distinct banks with active and historical counts.
     async fn list_banks(&self) -> Result<Vec<BankSummary>>;
+
+    /// Returns distinct known bank paths (served from RAM cache in `SqliteBackend`; default
+    /// delegates to [`Self::list_banks`]).
+    async fn list_bank_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_banks()
+            .await?
+            .into_iter()
+            .map(|summary| summary.bank)
+            .collect())
+    }
 
     /// Executes `FTS5` BM25 lexical search over CJK-bigram + Latin tokens.
     async fn bm25_search(

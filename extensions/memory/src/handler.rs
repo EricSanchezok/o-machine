@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::capability::{
@@ -27,7 +28,6 @@ use proto::hook::{
 };
 use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
-use proto::store::BotStatus;
 use proto::time::{format_utc_date, format_utc_rfc3339, parse_utc_date_or_rfc3339_ms};
 use proto::wire::ExtensionRegistration;
 use proto::{
@@ -68,6 +68,7 @@ use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
 use crate::util::{current_unix_ms, format_utc_datetime};
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
+const BEFORE_INFER_EMBED_TIMEOUT: Duration = Duration::from_millis(800);
 const DEFAULT_DRILL_DOWN_MAX_EVENTS: usize = 20;
 const MAX_DRILL_DOWN_EVENTS: usize = 100;
 
@@ -224,6 +225,12 @@ impl MemoryManager {
     #[must_use]
     pub const fn observer(&self) -> Option<&Arc<WarmObserver>> {
         self.observer.as_ref()
+    }
+
+    /// Returns the attached [`Dreamer`] handle when enabled.
+    #[must_use]
+    pub const fn dreamer(&self) -> Option<&Arc<Dreamer>> {
+        self.dreamer.as_ref()
     }
 
     /// Returns the currently active validated [`MemoryRuntimeConfig`].
@@ -528,13 +535,8 @@ requires: Vec::new(),
         }
 
         let access = self.acl.resolve_actor(&payload.actor).await?;
-        let known_banks: Vec<String> = if hook_id == HOOK_RECALL_SHARED {
-            self.backend
-                .list_banks()
-                .await?
-                .into_iter()
-                .map(|b| b.bank)
-                .collect()
+        let known_banks = if hook_id == HOOK_RECALL_SHARED {
+            self.backend.list_bank_names().await?
         } else {
             Vec::new()
         };
@@ -565,6 +567,7 @@ requires: Vec::new(),
                 allow_fast_skip: true,
                 use_coreference: true,
                 explain: false,
+                embed_timeout: Some(BEFORE_INFER_EMBED_TIMEOUT),
                 limit: 6,
             })
             .await?;
@@ -582,6 +585,15 @@ requires: Vec::new(),
                 .into_iter()
                 .collect()
         };
+
+        if !inject_texts.is_empty() {
+            let hit_ids: Vec<String> = resp.hits.iter().map(|h| h.memory.id.clone()).collect();
+            let backend = Arc::clone(&self.backend);
+            let accessed_ms = payload.now_ms;
+            tokio::spawn(async move {
+                let _ = backend.touch_accessed(&hit_ids, accessed_ms).await;
+            });
+        }
 
         Ok(HookOutput::BeforeInfer(BeforeInferOutput { inject_texts }))
     }
@@ -646,6 +658,7 @@ requires: Vec::new(),
                 allow_fast_skip: false,
                 use_coreference: false,
                 explain: false,
+                embed_timeout: None,
                 limit,
             })
             .await?;
@@ -917,6 +930,7 @@ requires: Vec::new(),
                     allow_fast_skip: false,
                     use_coreference: false,
                     explain: false,
+                    embed_timeout: None,
                     limit: 1,
                 })
                 .await?;
@@ -1122,6 +1136,7 @@ requires: Vec::new(),
                 allow_fast_skip: false,
                 use_coreference: false,
                 explain: req.explain,
+                embed_timeout: None,
                 limit,
             })
             .await?;
@@ -1278,14 +1293,17 @@ impl ExtensionHandler for MemoryManager {
     }
 
     async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
-        if let Some(ref dreamer) = self.dreamer
-            && matches!(
-                signal,
-                Signal::EventAppended { .. }
-                    | Signal::TurnFinished { .. }
-                    | Signal::BotStatusChanged { .. }
-            )
-        {
+        let is_foreground_activity = matches!(
+            &signal,
+            Signal::EventAppended { event, .. } if matches!(event.stream, EventStream::Foreground)
+        ) || matches!(
+            &signal,
+            Signal::TurnFinished {
+                actor: Actor::Foreground,
+                ..
+            }
+        );
+        if is_foreground_activity && let Some(ref dreamer) = self.dreamer {
             dreamer.record_activity();
         }
         match signal {
@@ -1305,10 +1323,16 @@ impl ExtensionHandler for MemoryManager {
                         }
                     }
                 }
-                if matches!(event.stream, EventStream::Foreground)
-                    && let Some(ref observer) = self.observer
-                {
-                    observer.notify_foreground_event(event.id, standalone);
+                if let Some(ref observer) = self.observer {
+                    match &event.stream {
+                        EventStream::Foreground => {
+                            observer.notify_foreground_event(event.id, standalone);
+                        }
+                        EventStream::Bot(bot_id) => {
+                            observer.notify_bot_event(bot_id.clone());
+                        }
+                        EventStream::Channel(_) => {}
+                    }
                 }
             }
             Signal::TurnFinished {
@@ -1328,12 +1352,8 @@ impl ExtensionHandler for MemoryManager {
                 ..
             } => {
                 self.acl.invalidate_bot(&bot_id);
-                if matches!(
-                    status,
-                    BotStatus::Idle | BotStatus::Closed | BotStatus::Failed
-                ) && let Some(ref observer) = self.observer
-                {
-                    observer.notify_bot_milestone(bot_id, status, status_note);
+                if let Some(ref observer) = self.observer {
+                    observer.notify_bot_status_changed(bot_id, status, status_note);
                 }
             }
             _ => {}

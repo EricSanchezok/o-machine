@@ -11,15 +11,19 @@
 
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use ort::execution_providers::CPUExecutionProvider;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::Tensor;
 use tokenizers::{
     EncodeInput, PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
 };
+use tokio::sync::Notify;
 use tracing::info;
 
 use crate::config::MemoryRuntimeConfig;
@@ -32,8 +36,11 @@ use crate::model::{
 use crate::util::truncate_utf8_bytes;
 
 const MAX_SEQUENCE_LENGTH: usize = 512;
-const MAX_ONNX_INPUT_BYTES: usize = 4_096;
-const INFERENCE_BATCH_SIZE: usize = 16;
+const MAX_QUERY_INPUT_BYTES: usize = 1_024;
+const MAX_PASSAGE_INPUT_BYTES: usize = 4_096;
+const PASSAGE_BATCH_SIZE: usize = 4;
+const RERANK_BATCH_SIZE: usize = 8;
+const MAX_HOT_YIELD_WAIT: Duration = Duration::from_secs(2);
 
 static SHARED_ORT_INIT: OnceLock<()> = OnceLock::new();
 
@@ -65,6 +72,43 @@ struct LoadedEmbedder {
     tokenizer: Tokenizer,
     has_token_type_ids: bool,
     dim: usize,
+    hot_waiters: AtomicUsize,
+    hot_idle: Notify,
+}
+
+impl LoadedEmbedder {
+    fn enter_hot_query(&self) -> HotWaiterGuard<'_> {
+        self.hot_waiters.fetch_add(1, Ordering::AcqRel);
+        HotWaiterGuard { inner: self }
+    }
+
+    async fn wait_for_hot_idle(&self) {
+        if self.hot_waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let _ = tokio::time::timeout(MAX_HOT_YIELD_WAIT, async {
+            loop {
+                let notified = self.hot_idle.notified();
+                if self.hot_waiters.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+struct HotWaiterGuard<'a> {
+    inner: &'a LoadedEmbedder,
+}
+
+impl Drop for HotWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.inner.hot_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.hot_idle.notify_waiters();
+        }
+    }
 }
 
 impl std::fmt::Debug for LoadedEmbedder {
@@ -196,6 +240,8 @@ impl LocalOnnxEmbedder {
                 tokenizer,
                 has_token_type_ids,
                 dim: expected_dim,
+                hot_waiters: AtomicUsize::new(0),
+                hot_idle: Notify::new(),
             })
         })
         .await
@@ -265,11 +311,16 @@ impl Embedder for LocalOnnxEmbedder {
         let Some(loaded) = self.loaded() else {
             return Ok(None);
         };
-        let bounded = truncate_utf8_bytes(text.trim(), MAX_ONNX_INPUT_BYTES);
+        let _hot_guard = loaded.enter_hot_query();
+        let bounded = truncate_utf8_bytes(text.trim(), MAX_QUERY_INPUT_BYTES);
         let prefixed = format!("query: {bounded}");
-        let vectors = tokio::task::spawn_blocking(move || embed_batch_sync(&loaded, &[prefixed]))
-            .await
-            .map_err(|err| MemoryError::Embedder(format!("embed_query task failed: {err}")))??;
+        let loaded_ref = Arc::clone(&loaded);
+        let vectors =
+            tokio::task::spawn_blocking(move || embed_batch_sync(&loaded_ref, &[prefixed]))
+                .await
+                .map_err(|err| {
+                    MemoryError::Embedder(format!("embed_query task failed: {err}"))
+                })??;
         Ok(vectors.into_iter().next())
     }
 
@@ -282,13 +333,16 @@ impl Embedder for LocalOnnxEmbedder {
         };
 
         let mut results: Vec<Option<Vec<f32>>> = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(INFERENCE_BATCH_SIZE) {
+        for chunk in texts.chunks(PASSAGE_BATCH_SIZE) {
+            // Cooperatively yield between short passage chunks so hot `BeforeInfer` queries
+            // preempt background WarmObserver/backfill batches instead of queuing behind them.
+            loaded.wait_for_hot_idle().await;
             let prefixed: Vec<String> = chunk
                 .iter()
                 .map(|t| {
                     format!(
                         "passage: {}",
-                        truncate_utf8_bytes(t.trim(), MAX_ONNX_INPUT_BYTES)
+                        truncate_utf8_bytes(t.trim(), MAX_PASSAGE_INPUT_BYTES)
                     )
                 })
                 .collect();
@@ -469,15 +523,15 @@ impl Reranker for LocalOnnxReranker {
             return Ok(Some(Vec::new()));
         }
 
-        let query_owned = truncate_utf8_bytes(query.trim(), MAX_ONNX_INPUT_BYTES).to_owned();
+        let query_owned = truncate_utf8_bytes(query.trim(), MAX_QUERY_INPUT_BYTES).to_owned();
         let mut scores = Vec::with_capacity(passages.len());
-        for chunk in passages.chunks(INFERENCE_BATCH_SIZE) {
+        for chunk in passages.chunks(RERANK_BATCH_SIZE) {
             let pairs: Vec<(String, String)> = chunk
                 .iter()
                 .map(|p| {
                     (
                         query_owned.clone(),
-                        truncate_utf8_bytes(p.trim(), MAX_ONNX_INPUT_BYTES).to_owned(),
+                        truncate_utf8_bytes(p.trim(), MAX_PASSAGE_INPUT_BYTES).to_owned(),
                     )
                 })
                 .collect();
@@ -606,14 +660,27 @@ fn ensure_ort_initialized() {
 fn build_cpu_session(model_path: &Path) -> Result<Session> {
     ensure_ort_initialized();
     let intra_threads = default_intra_threads();
+    // Disable ORT's sticky CPU arena, memory pattern planner (unsuitable for variable sequence
+    // lengths), and busy-spin worker loops so peak scratch tensors return to the OS instead of
+    // bloating resident RSS and contending with co-located services.
     let builder = Session::builder()
         .map_err(|err| MemoryError::Embedder(format!("create ORT session builder: {err}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|err| MemoryError::Embedder(format!("set ORT optimization level: {err}")))?
+        .with_memory_pattern(false)
+        .map_err(|err| MemoryError::Embedder(format!("disable ORT memory pattern: {err}")))?
         .with_intra_threads(intra_threads)
         .map_err(|err| MemoryError::Embedder(format!("set ORT intra threads: {err}")))?
         .with_inter_threads(1)
-        .map_err(|err| MemoryError::Embedder(format!("set ORT inter threads: {err}")))?;
+        .map_err(|err| MemoryError::Embedder(format!("set ORT inter threads: {err}")))?
+        .with_intra_op_spinning(false)
+        .map_err(|err| MemoryError::Embedder(format!("disable ORT intra-op spinning: {err}")))?
+        .with_inter_op_spinning(false)
+        .map_err(|err| MemoryError::Embedder(format!("disable ORT inter-op spinning: {err}")))?
+        .with_execution_providers([CPUExecutionProvider::default()
+            .with_arena_allocator(false)
+            .build()])
+        .map_err(|err| MemoryError::Embedder(format!("configure ORT CPU provider: {err}")))?;
     builder.commit_from_file(model_path).map_err(|err| {
         MemoryError::Embedder(format!("load ONNX model '{}': {err}", model_path.display()))
     })
@@ -649,9 +716,8 @@ fn load_configured_tokenizer(path: &Path, max_length: usize) -> Result<Tokenizer
 }
 
 fn default_intra_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(2, NonZeroUsize::get)
-        .clamp(1, 4)
+    let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
+    (cores / 2).clamp(1, 2)
 }
 
 struct EncodedBatchTensors {

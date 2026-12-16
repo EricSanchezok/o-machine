@@ -18,7 +18,8 @@ use om_ext_memory::{
     MemoryError, MemoryExportRequest, MemoryKind, MemoryMode, MemoryOrigin, MemoryRuntimeConfig,
     Result as MemoryResult, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend,
     TextGenerator, WriteMemoryInput, clamp_markdown_bytes, export_memory_markdown,
-    parse_conflict_response, run_conflict_resolution, run_entity_and_observation_consolidation,
+    parse_conflict_response, parse_entity_merge_response, parse_observation_response,
+    run_conflict_resolution, run_entity_and_observation_consolidation,
     run_mental_model_compilation, slot_budget_for_slug,
 };
 use proto::AgentExposure;
@@ -600,5 +601,88 @@ async fn sleep_only_dreamer_does_not_retrigger_repeatedly_while_idle() -> TestRe
     assert_ne!(ts_after_activity, ts_after_first);
 
     dreamer.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_resolution_clamps_valid_to_ms_against_date_only_inversion() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("conflict_clamp.db")).await?;
+
+    // 2026-04-06T00:00:00Z (date-only midnight) vs 2026-04-06T12:00:00Z (older fact) vs 15:00:00Z (newer ingestion).
+    let midnight_ms = 1_775_433_600_000_i64;
+    let noon_ms = midnight_ms + 12 * 3_600 * 1_000;
+    let afternoon_ms = midnight_ms + 15 * 3_600 * 1_000;
+
+    let m_older = backend
+        .remember(write_input(
+            "self/prefs",
+            "User drinks espresso every morning.",
+            MemoryOrigin::Extracted,
+            noon_ms,
+            &["Coffee"],
+            &["preference"],
+        ))
+        .await?
+        .memory;
+
+    // Newer memory carries date-only `valid_from_ms = midnight_ms < noon_ms` (exact WarmObserver shape).
+    let mut newer_in = write_input(
+        "self/prefs",
+        "User switched permanently from espresso to pour-over Ethiopian coffee.",
+        MemoryOrigin::Extracted,
+        afternoon_ms,
+        &["Coffee"],
+        &["preference"],
+    );
+    newer_in.valid_from_ms = Some(midnight_ms);
+    let m_newer = backend.remember(newer_in).await?.memory;
+
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let stats = run_conflict_resolution(
+        &backend,
+        &SemanticConflictGenerator,
+        &target,
+        afternoon_ms + 5_000,
+        &cancel,
+    )
+    .await?;
+    assert_eq!(stats.superseded, 1);
+
+    let older_detail = backend
+        .get_memory(&m_older.id)
+        .await?
+        .ok_or("missing older detail")?;
+    assert!(!older_detail.memory.is_active());
+    assert_eq!(
+        older_detail.memory.superseded_by.as_deref(),
+        Some(m_newer.id.as_str())
+    );
+    // Falls back to `newer.ingested_at_ms.max(older_start)` (`afternoon_ms`) instead of inverting to midnight!
+    assert_eq!(older_detail.memory.valid_to_ms, Some(afternoon_ms));
+    assert!(older_detail.memory.valid_to_ms >= older_detail.memory.valid_from_ms);
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[test]
+fn dream_parsers_tolerate_duplicate_json_keys() -> TestResult {
+    let conflict = parse_conflict_response(
+        r#"{"reasoning":"first","reasoning":"updated","is_hypothetical_or_question":false,"relation":"unrelated","relation":"supersede"}"#,
+    )?;
+    assert_eq!(conflict.relation, ConflictRelation::Supersede);
+
+    let merge = parse_entity_merge_response(
+        r#"{"reasoning":"check","same_entity":false,"same_entity":true,"canonical_id":"ent_1"}"#,
+    )?;
+    assert!(merge.same_entity);
+    assert_eq!(merge.canonical_id.as_deref(), Some("ent_1"));
+
+    let obs = parse_observation_response(
+        r#"{"observation":"Pattern observed","tags":["old"],"tags":["rust","wal"],"entities":["SQLite"],"confidence":0.9}"#,
+    )?;
+    assert_eq!(obs.tags, vec!["rust", "wal"]);
     Ok(())
 }

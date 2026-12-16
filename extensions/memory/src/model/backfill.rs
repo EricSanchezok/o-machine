@@ -24,9 +24,9 @@ use crate::model::onnx::{LocalOnnxEmbedder, LocalOnnxReranker};
 use crate::util::current_unix_ms;
 
 /// Default number of unembedded memories processed per async backfill transaction.
-pub const DEFAULT_BACKFILL_BATCH_SIZE: usize = 16;
+pub const DEFAULT_BACKFILL_BATCH_SIZE: usize = 8;
 /// Cooperative yield between backfill batches so live recall and SQLite writes stay low-latency.
-pub const DEFAULT_BACKFILL_YIELD: Duration = Duration::from_millis(25);
+pub const DEFAULT_BACKFILL_YIELD: Duration = Duration::from_millis(50);
 
 const INITIAL_CONFIG_GRACE_WINDOW: Duration = Duration::from_secs(5);
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(15);

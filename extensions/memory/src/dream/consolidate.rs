@@ -20,7 +20,7 @@ use crate::contract::{
 use crate::dream::race_cancel;
 use crate::embed::Embedder;
 use crate::observer::TextGenerator;
-use crate::util::{extract_outermost_json_object, format_utc_date, truncate_utf8_bytes};
+use crate::util::{format_utc_date, parse_llm_json_object, truncate_utf8_bytes};
 
 const MAX_ENTITY_PAIRS_PER_CYCLE: usize = 24;
 const MAX_CLUSTERS_PER_CYCLE: usize = 12;
@@ -107,15 +107,10 @@ pub fn build_entity_merge_request(
     }
 }
 
-/// Parses a reasoning-first entity merge JSON verdict.
+/// Parses a reasoning-first entity merge JSON verdict (tolerating markdown fences and duplicate
+/// JSON keys).
 pub fn parse_entity_merge_response(raw_text: &str) -> Result<EntityMergeVerdict> {
-    let slice = extract_outermost_json_object(raw_text).ok_or_else(|| {
-        MemoryError::InvalidArgument(
-            "entity merge response did not contain a JSON object".to_owned(),
-        )
-    })?;
-    let raw: RawEntityMergeVerdict = serde_json::from_str(slice)
-        .map_err(|err| MemoryError::InvalidArgument(format!("parse entity merge JSON: {err}")))?;
+    let raw: RawEntityMergeVerdict = parse_llm_json_object(raw_text, "entity merge response")?;
     Ok(EntityMergeVerdict {
         reasoning: raw.reasoning.trim().to_owned(),
         same_entity: raw.same_entity,
@@ -164,15 +159,10 @@ pub fn build_observation_request(
     }
 }
 
-/// Parses an observation synthesis JSON payload.
+/// Parses an observation synthesis JSON payload (tolerating markdown fences and duplicate JSON
+/// keys).
 pub fn parse_observation_response(raw_text: &str) -> Result<ObservationSynthesis> {
-    let slice = extract_outermost_json_object(raw_text).ok_or_else(|| {
-        MemoryError::InvalidArgument(
-            "observation response did not contain a JSON object".to_owned(),
-        )
-    })?;
-    let raw: RawObservationSynthesis = serde_json::from_str(slice)
-        .map_err(|err| MemoryError::InvalidArgument(format!("parse observation JSON: {err}")))?;
+    let raw: RawObservationSynthesis = parse_llm_json_object(raw_text, "observation response")?;
     let trimmed = raw.observation.trim();
     if trimmed.is_empty() {
         return Err(MemoryError::InvalidArgument(

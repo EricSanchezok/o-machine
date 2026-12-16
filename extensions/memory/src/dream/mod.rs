@@ -141,6 +141,13 @@ impl Dreamer {
             .store(current_unix_ms(), Ordering::Relaxed);
     }
 
+    /// Returns the last recorded Foreground/write activity timestamp in Unix epoch milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_activity_ms.load(Ordering::Relaxed)
+    }
+
     /// Applies hot-reloaded [`MemoryRuntimeConfig`] (`mode`, `dream_idle_mins`, `cluster_min_items`, `model`).
     pub fn notify_config_changed(&self, config: MemoryRuntimeConfig) {
         let _ = self.tx.send(DreamCommand::ConfigUpdated(config));
