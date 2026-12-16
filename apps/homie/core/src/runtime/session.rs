@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use proto::BlobId;
-use proto::actor::Actor;
 use proto::cancel::CancelToken;
 use proto::control::{BlobDisposition, ControlListScope};
 use proto::event::{EventKind, StreamFrame};
@@ -20,10 +19,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::contract::{AvatarCueKind, BotRunState, ConnectionState, HomieEvent, PetBubble};
 use crate::error::Result;
-use crate::runtime::SharedRuntime;
 use crate::runtime::chat::{
     DEFAULT_PRESIGN_TTL_SECS, extract_bubble_preview, resolve_presigned_url,
 };
+use crate::runtime::{ForegroundActivity, SharedRuntime};
 use crate::store::LoadedMachine;
 
 /// Initial page size hydrated from `Timeline::Channel` upon connecting to a paired server.
@@ -97,7 +96,6 @@ pub(crate) fn build_client_for_machine(
 pub(crate) fn homie_signal_filter() -> SignalFilter {
     SignalFilter::topics([
         SignalTopic::Bots,
-        SignalTopic::Turns,
         SignalTopic::Runtime,
         SignalTopic::Auth,
         SignalTopic::Custom,
@@ -469,6 +467,8 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
         let mut guard = shared.write_state();
         let started_turn =
             guard.chat.is_new_turn(turn_id) && !matches!(frame, StreamFrame::End { .. });
+        let clean_turn_end = matches!(frame, StreamFrame::End { event_id: Some(_) })
+            && guard.chat.is_clean_active_turn(turn_id);
         let prev_activity = guard.chat.activity();
         let prev_chat_activity = guard.chat.chat_activity();
         let prev_capability = guard.chat.active_capability();
@@ -476,6 +476,10 @@ fn handle_stream_frame(shared: &Arc<SharedRuntime>, turn_id: u64, frame: &Stream
         let mut avatar_changed = guard.chat.activity() != prev_activity
             || guard.chat.chat_activity() != prev_chat_activity
             || guard.chat.active_capability() != prev_capability;
+        if clean_turn_end && guard.chat.activity() == ForegroundActivity::Idle {
+            shared.record_cue(&mut guard, AvatarCueKind::Celebrate);
+            avatar_changed = true;
+        }
         if let Some(err_msg) = stream_error {
             shared.record_cue(&mut guard, AvatarCueKind::Error);
             if !guard.preferences.dnd && !guard.bubble_suppressed {
@@ -628,19 +632,6 @@ fn handle_live_signal(
             }
             shared.emit(HomieEvent::AvatarChanged(avatar_snap));
         }
-        Signal::TurnFinished { actor, .. } => {
-            // Do not call `clear_stream()` here: `WS /v1/signal` is independent of `WS /v1/data`
-            // and can arrive ahead of trailing `StreamFrame::Text` / `Event` / `StreamFrame::End`
-            // frames. `StreamFrame::End` on the Data Plane is the sole causal stream terminator.
-            if matches!(actor, Actor::Foreground) {
-                let avatar_snap = {
-                    let mut guard = shared.write_state();
-                    shared.record_cue(&mut guard, AvatarCueKind::Celebrate);
-                    guard.avatar_intent()
-                };
-                shared.emit(HomieEvent::AvatarChanged(avatar_snap));
-            }
-        }
         Signal::RuntimeChanged { kind } => {
             handle_runtime_changed(shared, client, cancel, generation, kind);
         }
@@ -671,7 +662,11 @@ fn handle_live_signal(
             }
         }
         Signal::Custom(custom) => handle_custom_signal(shared, &custom),
-        Signal::EventAppended { .. }
+        // Foreground turn completion (including `AvatarCueKind::Celebrate`) is driven causally
+        // by `StreamFrame::End` on `WS /v1/data` so `WS /v1/signal` can never race out of order
+        // ahead of `StreamFrame::End` or emit spurious `Celebrate` cues on aborted turns.
+        Signal::TurnFinished { .. }
+        | Signal::EventAppended { .. }
         | Signal::UsageRecorded { .. }
         | Signal::SkillsChanged { .. }
         | Signal::Stream { .. } => {}

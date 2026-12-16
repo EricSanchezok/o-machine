@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
-    AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobPresignInput, BlobReadTextInput,
-    BlobStageUploadsInput, BlobUploadStage, ChatDeliveryState, ChatHistoryInput, ChatMessageRole,
-    ChatPart, ChatSearchInput, HomieEvent, SendMessageInput, SettingsPatchInput,
+    AvatarCueKind, AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobPresignInput,
+    BlobReadTextInput, BlobStageUploadsInput, BlobUploadStage, ChatDeliveryState, ChatHistoryInput,
+    ChatMessageRole, ChatPart, ChatSearchInput, HomieEvent, SendMessageInput, SettingsPatchInput,
 };
 use proto::event::BlobData;
 use serde_json::json;
@@ -293,6 +293,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
         .ok_or("missing second bubble")?;
     assert_eq!(top_bubble.text, "Second reply bubble");
     assert_eq!(top_bubble.reply_preview.as_deref(), Some("turn 1"));
+    wait_for_idle_celebrate(&mut rx).await?;
 
     runtime.shutdown().await;
     Ok(())
@@ -793,4 +794,23 @@ async fn drain_turn_two_events(
         }
     }
     Ok((thinking_avatar_events, chat_events))
+}
+
+async fn wait_for_idle_celebrate(
+    rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+) -> TestResult {
+    // Clean Turn 2 completion emits `Celebrate` causally on `StreamFrame::End` once idle
+    // (never racing ahead on `WS /v1/signal` during `Thinking`).
+    let celebrate = wait_for_event(rx, "turn 2 causal celebrate", |ev| {
+        matches!(
+            ev,
+            HomieEvent::AvatarChanged(intent)
+                if intent.cue.is_some_and(|c| c.kind == AvatarCueKind::Celebrate)
+        )
+    })
+    .await?;
+    if let HomieEvent::AvatarChanged(intent) = celebrate {
+        assert_ne!(intent.phase, AvatarPhase::Thinking);
+    }
+    Ok(())
 }

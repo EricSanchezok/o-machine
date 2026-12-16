@@ -159,6 +159,17 @@ impl ChatState {
         turn_id > 0 && !self.active_turns.contains_key(&turn_id)
     }
 
+    /// Returns `true` when `turn_id` is an active, non-errored, non-coalesced Foreground
+    /// trajectory eligible to emit a completion celebration cue on `StreamFrame::End`.
+    pub(crate) fn is_clean_active_turn(&self, turn_id: u64) -> bool {
+        turn_id > 0
+            && !self.coalesced_into.contains_key(&turn_id)
+            && self
+                .active_turns
+                .get(&turn_id)
+                .is_some_and(|t| t.last_error.is_none())
+    }
+
     /// Records a local optimistic user message prior to receiving `DataServerFrame::Ack`.
     pub fn record_pending(
         &mut self,
