@@ -6,9 +6,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-alpha.8] - 2026-12-16
 
+### Features
 
+- **kernel**: overhaul Bot orchestration built-ins for agent-native ergonomics (ADR 0049) (`f20f5d6`)
+- **embodied**: add single-option quiet and event-driven cruise continuation (ADR 0048) (`449c776`)
+- **embodied**: add domain-agnostic body.activity sideband telemetry from SignalTopic::Stream (ADR 0047) (`30bf948`)
+- **cli-bridge**: migrate om-call to per-process UDS, harden CliBridge lifecycle, and support multi-file body skills (`e1f7270`)
+- **homie**: client image compression, eager streaming blob uploads, and send gate (`9ec04cc`)
+- **homie**: quadrant-aware PetBubble wing placement and stack headroom polish (`abb5020`)
+- **homie**: universal attachment preview/downloads, gateway UTF-8 text blobs, and blank-panel hardening (`054efab`)
+- **homie**: upgrade Pet Bot indicators to 3D orbiting satellites with hover-pause name pills (`54792f5`)
+- **homie**: redesign Foreground chat with borderless IM bubbles, quiet quotes, and hover timestamps (`478553c`)
+- **homie**: polish todo@1.0 view with 5-state icons, history, export, and non-wrapping Badge (`1967495`)
+- **homie**: add first-party embodied@1.0 L1 view and extension blob presign IPC (`2b45b2a`)
+- **ops**: add host-managed self-administration extension and oms [self_ops] supervision (`6103a20`)
+- **embodied**: emit non-halting directive_expired wakeup on stage ttl_secs expiry (`d2d328c`)
+- **embodied**: add domain-agnostic 8-tick steady-state decision continuation (ADR 0044) (`f0434a7`)
+- **embodied**: add BodyHandshake cerebellum_guidance prefix passthrough and ControlAck halt barrier (`d9f3ccd`)
+- **embodied**: turn-scoped S1/S2 yield, emergency release parity, non-actuating tools, and 1-option short-circuit (`138a0ce`)
 
+### Fixes
+
+- **homie**: drive foreground Celebrate cue causally from StreamFrame::End (`92c218d`)
+- **memory**: remediate PR #24 review blockers and sync spec 0016 (`0588c21`)
+- **memory**: harden memory extension and core hook observability (`a067e9c`)
+- **embodied**: retire expired directives silently on inactive bodies and clarify ttl_secs standby semantics (`76c3608`)
+- **homie**: harden security boundaries, embodied views, and doc parity (`dec80e2`)
+- **homie**: prevent active_count blip when TrajectoryBound arrives ahead of Ack (`403a95c`)
+- **homie**: handle steady_state_continued and unknown embodied trace dispositions safely (`bfde04a`)
+- **homie**: move assistant hover actions out of vertical flow and tighten stream cadence (`9bbc1f2`)
+- **homie**: omit empty Dialog body and align embodied ConfirmDialog layout (`94206ab`)
+- **kernel**: render multi-provider skill InterfaceRequirements as CNF one-of disjunctions (`d1898d3`)
+
+### Other Changes
+
+- refactor(kernel,homie): make bot post-turn finalization and compaction async (`203f61f`)
+- **homie**: harden desktop runtime idle power, rolling logs, media presign refresh, and surface isolation (`0719f70`)
+- feat(core,workspace,embodied): add CLI-first om-call bridge, group prerequisites, CliOnly surface, and inline blob_id passthrough (ADR 0046) (`e4b6488`)
+- **embodied**: generalize per-question 1-option short-circuit in DecisionDriver for all decision protocols (`5609d0a`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 
 ## [v0.1.0-alpha.7] - 2026-12-13
 
