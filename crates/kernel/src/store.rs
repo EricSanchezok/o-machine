@@ -458,6 +458,20 @@ pub trait BotStore: Send + Sync {
         updated_at: i64,
     ) -> Result<()>;
 
+    /// Atomically refines `BotRecord::status_note` iff the record currently has
+    /// `status == expected_status` and `status_note == Some(expected_note)`, without mutating
+    /// `status`, `updated_at`, or any other field.
+    ///
+    /// Returns `Ok(true)` when applied and `Ok(false)` if the Bot is missing or either guard
+    /// no longer matches (e.g., a newer run started, the Bot closed, or the note already changed).
+    async fn update_status_note(
+        &self,
+        id: &BotId,
+        expected_status: BotStatus,
+        expected_note: &str,
+        new_note: &str,
+    ) -> Result<bool>;
+
     /// Atomically updates mutable profile (`name`, `role`, `instructions`) and/or [`BotPolicy`]
     /// fields without touching `status`, `status_note`, `anchor`, compaction state, or `total_usage`.
     ///

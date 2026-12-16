@@ -28,6 +28,7 @@ pub(crate) async fn run(store: Arc<dyn BotStore>) -> TestResult {
     verify_roster_and_keyset_pagination(&store).await?;
     verify_concurrent_usage_accumulation(&store).await?;
     verify_labels_crud_limits_and_and_query(&store).await?;
+    verify_atomic_status_note_cas(&store).await?;
     Ok(())
 }
 
@@ -493,5 +494,70 @@ async fn verify_labels_crud_limits_and_and_query(store: &Arc<dyn BotStore>) -> T
     assert_eq!(err.code(), "invalid_argument");
     let intact = store.get(&b1.id).await?.ok_or("missing b1")?;
     assert_eq!(intact.labels.len(), 2);
+    Ok(())
+}
+
+async fn verify_atomic_status_note_cas(store: &Arc<dyn BotStore>) -> TestResult {
+    let missing = BotId::new("b_cas_missing")?;
+    assert!(
+        !store
+            .update_status_note(&missing, BotStatus::Idle, "old", "new")
+            .await?
+    );
+
+    let bot = sample_bot("b_cas_1", "CasBot", "CAS verifier", BotStatus::Idle, 3000)?;
+    store.create(&bot).await?;
+    store
+        .update_status(&bot.id, BotStatus::Idle, Some("truncated..."), 3050)
+        .await?;
+
+    // Status mismatch and expected_note mismatch both reject without mutating the record.
+    assert!(
+        !store
+            .update_status_note(&bot.id, BotStatus::Running, "truncated...", "refined")
+            .await?
+    );
+    assert!(
+        !store
+            .update_status_note(&bot.id, BotStatus::Idle, "different...", "refined")
+            .await?
+    );
+    let unchanged = store.get(&bot.id).await?.ok_or("missing b_cas_1")?;
+    assert_eq!(unchanged.status_note.as_deref(), Some("truncated..."));
+    assert_eq!(unchanged.updated_at, 3050);
+
+    // Exact (status, expected_note) match updates status_note without bumping updated_at.
+    assert!(
+        store
+            .update_status_note(&bot.id, BotStatus::Idle, "truncated...", "Refined summary.")
+            .await?
+    );
+    let refined = store.get(&bot.id).await?.ok_or("missing b_cas_1")?;
+    assert_eq!(refined.status, BotStatus::Idle);
+    assert_eq!(refined.status_note.as_deref(), Some("Refined summary."));
+    assert_eq!(
+        refined.updated_at, 3050,
+        "async status_note refinement must not perturb roster updated_at ordering"
+    );
+
+    // Subsequent stale CAS with the original fallback note rejects cleanly.
+    assert!(
+        !store
+            .update_status_note(&bot.id, BotStatus::Idle, "truncated...", "Stale rewrite")
+            .await?
+    );
+
+    // Closed Bots cannot be mutated or resurrected via update_status_note.
+    store
+        .update_status(&bot.id, BotStatus::Closed, None, 3100)
+        .await?;
+    assert!(
+        !store
+            .update_status_note(&bot.id, BotStatus::Idle, "Refined summary.", "Resurrect")
+            .await?
+    );
+    let closed = store.get(&bot.id).await?.ok_or("missing closed b_cas_1")?;
+    assert_eq!(closed.status, BotStatus::Closed);
+    assert_eq!(closed.status_note.as_deref(), Some("Refined summary."));
     Ok(())
 }

@@ -840,6 +840,27 @@ impl BotStore for TestBotStore {
         Ok(())
     }
 
+    async fn update_status_note(
+        &self,
+        id: &BotId,
+        expected_status: BotStatus,
+        expected_note: &str,
+        new_note: &str,
+    ) -> kernel::Result<bool> {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = map.get_mut(id) else {
+            return Ok(false);
+        };
+        if rec.status != expected_status || rec.status_note.as_deref() != Some(expected_note) {
+            return Ok(false);
+        }
+        rec.status_note = Some(new_note.to_owned());
+        Ok(true)
+    }
+
     async fn patch(
         &self,
         id: &BotId,

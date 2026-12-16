@@ -40,8 +40,8 @@ use crate::oracle::{
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
     TurnSurface, compute_usage_pct, estimate_context_tokens, estimate_parts_tokens,
-    flatten_parts_text, format_source_header, prepend_attribution, run_turn,
-    validate_non_empty_parts,
+    exceeds_compaction_watermark, flatten_parts_text, format_source_header, prepend_attribution,
+    run_turn, validate_non_empty_parts,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
@@ -72,12 +72,14 @@ pub struct BotConfig {
     pub max_bot_hops: u8,
     /// Optional per-run duration/token/cost guardrails (`RunBudget::default()` = all `None`).
     pub default_budget: RunBudget,
-    /// Context window percentage triggering step-synchronous Bot compaction (`75` default; `0` disables).
+    /// Context window percentage triggering proactive Bot compaction (mid-turn between steps and
+    /// asynchronously at turn end; `75` default; `0` disables).
     pub compaction_watermark_pct: u8,
     /// Minimum trailing atomic step units retained uncompressed when compacting (`6` default).
     pub min_recent_steps: usize,
-    /// Maximum UTF-8 bytes stored in `BotRecord::status_note` (`240` default; outputs exceeding
-    /// this threshold are distilled via `utility_model`; `0` disables `status_note` updates).
+    /// Maximum UTF-8 bytes stored in `BotRecord::status_note` (`240` default; completed outputs
+    /// exceeding this threshold are stored truncated immediately and distilled asynchronously via
+    /// `utility_model`; `0` disables `status_note` updates).
     pub max_status_note_bytes: usize,
 }
 
@@ -177,6 +179,159 @@ struct ExternalCallSlot {
     active_calls: usize,
 }
 
+struct BotBackgroundJob {
+    generation: u64,
+    cancel: CancelToken,
+}
+
+/// Per-Bot cancellation and single-flight registry for detached post-turn background jobs.
+#[derive(Default)]
+struct BotJobRegistry {
+    jobs: Arc<Mutex<HashMap<BotId, BotBackgroundJob>>>,
+    next_gen: AtomicU64,
+}
+
+struct BotJobGuard {
+    jobs: Arc<Mutex<HashMap<BotId, BotBackgroundJob>>>,
+    bot_id: BotId,
+    generation: u64,
+}
+
+impl Drop for BotJobGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&self.bot_id)
+            .is_some_and(|job| job.generation == self.generation)
+        {
+            guard.remove(&self.bot_id);
+        }
+    }
+}
+
+impl BotJobRegistry {
+    fn replace(&self, bot_id: &BotId, parent: &CancelToken) -> (CancelToken, BotJobGuard) {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let cancel = parent.child();
+        let prev = {
+            let mut guard = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(
+                bot_id.clone(),
+                BotBackgroundJob {
+                    generation,
+                    cancel: cancel.clone(),
+                },
+            )
+        };
+        if let Some(old) = prev {
+            old.cancel.cancel();
+        }
+        (
+            cancel,
+            BotJobGuard {
+                jobs: Arc::clone(&self.jobs),
+                bot_id: bot_id.clone(),
+                generation,
+            },
+        )
+    }
+
+    fn try_start(
+        &self,
+        bot_id: &BotId,
+        parent: &CancelToken,
+    ) -> Option<(CancelToken, BotJobGuard)> {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains_key(bot_id) {
+            return None;
+        }
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let cancel = parent.child();
+        guard.insert(
+            bot_id.clone(),
+            BotBackgroundJob {
+                generation,
+                cancel: cancel.clone(),
+            },
+        );
+        Some((
+            cancel,
+            BotJobGuard {
+                jobs: Arc::clone(&self.jobs),
+                bot_id: bot_id.clone(),
+                generation,
+            },
+        ))
+    }
+
+    fn cancel(&self, bot_id: &BotId) {
+        let removed = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bot_id);
+        if let Some(job) = removed {
+            job.cancel.cancel();
+        }
+    }
+
+    fn cancel_all(&self) {
+        let jobs: Vec<BotBackgroundJob> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, job)| job)
+            .collect();
+        for job in jobs {
+            job.cancel.cancel();
+        }
+    }
+}
+
+struct PendingNoteRefinement {
+    full_text: String,
+    fallback_note: String,
+    max_bytes: usize,
+}
+
+struct BotCompactionHint {
+    model: String,
+    max_context_tokens: usize,
+    last_used_tokens: u64,
+}
+
+struct BotRunReport {
+    outcome: TurnOutcome,
+    compaction_hint: Option<BotCompactionHint>,
+}
+
+impl BotRunReport {
+    const fn aborted() -> Self {
+        Self {
+            outcome: TurnOutcome::Aborted {
+                partial_event: None,
+            },
+            compaction_hint: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PostRunBackgroundWork {
+    note_refinement: Option<PendingNoteRefinement>,
+    compaction_hint: Option<BotCompactionHint>,
+}
+
 /// RAII registration linking an out-of-turn external call (`capability.bot_invoke`) to its owning
 /// Bot's `stop`/`close`/`shutdown` lifecycle cancellation.
 pub(crate) struct ExternalCallGuard {
@@ -233,6 +388,9 @@ pub struct BotPool {
     pending_idempotency: Mutex<HashMap<(BotId, String), IdempotencyState>>,
     roster_cache: RwLock<Arc<[BotSummary]>>,
     tasks: Mutex<JoinSet<()>>,
+    note_jobs: BotJobRegistry,
+    compaction_jobs: BotJobRegistry,
+    background_tasks: Mutex<JoinSet<()>>,
     next_id_seq: AtomicU64,
     next_turn_seq: AtomicU64,
     next_external_gen: AtomicU64,
@@ -273,6 +431,9 @@ impl BotPool {
             pending_idempotency: Mutex::new(HashMap::new()),
             roster_cache: RwLock::new(Arc::from([])),
             tasks: Mutex::new(JoinSet::new()),
+            note_jobs: BotJobRegistry::default(),
+            compaction_jobs: BotJobRegistry::default(),
+            background_tasks: Mutex::new(JoinSet::new()),
             next_id_seq: AtomicU64::new(1),
             next_turn_seq: AtomicU64::new(1),
             next_external_gen: AtomicU64::new(1),
@@ -456,6 +617,8 @@ impl BotPool {
             );
             ActivatingBotGuard::new(Arc::clone(self), bot_id.clone())
         };
+
+        self.compaction_jobs.cancel(bot_id);
 
         let mut record = self
             .bots
@@ -900,6 +1063,7 @@ impl BotPool {
         if record.status.is_closed() {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
+        self.note_jobs.cancel(bot_id);
         let now = self.clock.now_ms();
         self.bots
             .update_status(bot_id, BotStatus::Running, None, now)
@@ -1049,6 +1213,7 @@ impl BotPool {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
 
+        self.note_jobs.cancel(bot_id);
         let cancelled_external = self.cancel_external_calls(bot_id);
 
         // Cancel `turn_abort` and drain pre-stop envelopes atomically under `active` lock so
@@ -1105,6 +1270,8 @@ impl BotPool {
         if let Some(cancel) = token {
             cancel.cancel();
         }
+        self.note_jobs.cancel(bot_id);
+        self.compaction_jobs.cancel(bot_id);
         self.cancel_external_calls(bot_id);
         self.release_pending_idempotency_for_bot(bot_id);
         self.media_watermarks
@@ -1173,7 +1340,25 @@ impl BotPool {
         Ok(recovered)
     }
 
-    /// Cancels and awaits all running Bot tasks during graceful shutdown.
+    /// Awaits completion of all currently spawned post-turn background jobs (`status_note`
+    /// distillation and turn-end history compaction) without cancelling them.
+    pub async fn flush_background(&self) {
+        loop {
+            let mut set = {
+                let mut guard = self
+                    .background_tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut *guard)
+            };
+            while set.join_next().await.is_some() {}
+        }
+    }
+
+    /// Cancels and awaits all running Bot tasks and post-turn background jobs during graceful shutdown.
     pub async fn drain(&self) {
         {
             let slots: Vec<ExternalCallSlot> = self
@@ -1198,6 +1383,8 @@ impl BotPool {
                 }
             }
         }
+        self.note_jobs.cancel_all();
+        self.compaction_jobs.cancel_all();
         let mut set = {
             let mut guard = self
                 .tasks
@@ -1206,6 +1393,9 @@ impl BotPool {
             std::mem::take(&mut *guard)
         };
         while set.join_next().await.is_some() {}
+        self.note_jobs.cancel_all();
+        self.compaction_jobs.cancel_all();
+        self.flush_background().await;
     }
 
     pub(crate) async fn refresh_roster(&self) -> Result<()> {
@@ -1251,20 +1441,25 @@ impl BotPool {
                 .execute_single_bot_run(&bot_id, &inbox, turn_id, &turn_abort, &closing)
                 .await;
 
-            self.finalize_bot_run(&bot_id, turn_id, &close_cancel, &closing, exec_res)
+            let post_run = self
+                .finalize_bot_run(&bot_id, turn_id, &closing, exec_res)
                 .await;
 
             // Atomically either restart on a freshly minted `turn_abort` when new `talk` mail
             // arrived, or retire the worker and persist any shutdown-interrupted envelopes.
+            // Spawn detached post-turn background jobs BEFORE releasing the active slot so any
+            // observer waiting for `active_count() == 0` (including `flush_background()` and new
+            // `talk` cancellations) sees those jobs already registered.
             let (should_restart, shutdown_leftover) = {
                 let mut active = self
                     .active
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !closing.load(Ordering::Acquire)
+                let restart = !closing.load(Ordering::Acquire)
                     && !self.shutdown.is_cancelled()
-                    && !inbox.is_empty()
-                {
+                    && !inbox.is_empty();
+                self.spawn_post_run_background(&bot_id, post_run, restart, &closing);
+                if restart {
                     let next_abort = close_cancel.child();
                     if let Some(BotSlot::Active(handle)) = active.get_mut(&bot_id) {
                         handle.turn_abort = next_abort.clone();
@@ -1298,6 +1493,7 @@ impl BotPool {
     }
 
     async fn activate_runnable_bot(&self, bot_id: &BotId) -> Result<Option<BotRecord>> {
+        self.note_jobs.cancel(bot_id);
         let mut record = self
             .bots
             .get(bot_id)
@@ -1328,33 +1524,25 @@ impl BotPool {
         turn_id: u64,
         turn_abort: &CancelToken,
         closing: &AtomicBool,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<BotRunReport> {
         let Some(_permit) = turn_abort
             .run_until_cancelled(self.semaphore.acquire())
             .await
         else {
-            return Ok(TurnOutcome::Aborted {
-                partial_event: None,
-            });
+            return Ok(BotRunReport::aborted());
         };
 
         if closing.load(Ordering::Acquire) {
-            return Ok(TurnOutcome::Aborted {
-                partial_event: None,
-            });
+            return Ok(BotRunReport::aborted());
         }
 
         let Some(record) = self.activate_runnable_bot(bot_id).await? else {
-            return Ok(TurnOutcome::Aborted {
-                partial_event: None,
-            });
+            return Ok(BotRunReport::aborted());
         };
 
         let initial_envelopes = inbox.drain_ready();
         if initial_envelopes.is_empty() {
-            return Ok(TurnOutcome::Aborted {
-                partial_event: None,
-            });
+            return Ok(BotRunReport::aborted());
         }
 
         let cfg = self.live_config.snapshot();
@@ -1380,9 +1568,7 @@ impl BotPool {
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
         if initial_events.is_empty() {
-            return Ok(TurnOutcome::Aborted {
-                partial_event: None,
-            });
+            return Ok(BotRunReport::aborted());
         }
         host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
         host.turn_user_events = initial_events;
@@ -1415,7 +1601,16 @@ impl BotPool {
         };
 
         self.publish_bot_status(&host.record, BotStatus::Running, None);
-        run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
+        let outcome = run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await?;
+        let compaction_hint = (host.last_used_tokens > 0).then_some(BotCompactionHint {
+            model: effective_model,
+            max_context_tokens: host.max_context_tokens,
+            last_used_tokens: host.last_used_tokens,
+        });
+        Ok(BotRunReport {
+            outcome,
+            compaction_hint,
+        })
     }
 
     async fn prepare_bot_context(
@@ -1503,62 +1698,225 @@ impl BotPool {
         }
     }
 
-    async fn build_status_note(
+    fn initial_status_note(
         &self,
-        bot_id: &BotId,
         event: &Event,
-        close_cancel: &CancelToken,
-        closing: &AtomicBool,
-    ) -> Option<String> {
-        let cfg = self.live_config.snapshot();
-        let max_bytes = cfg.bot_max_status_note_bytes;
+        allow_async_refinement: bool,
+    ) -> (Option<String>, Option<PendingNoteRefinement>) {
+        let max_bytes = self.live_config.snapshot().bot_max_status_note_bytes;
         if max_bytes == 0 {
-            return None;
+            return (None, None);
         }
-        let text = extract_event_text(event)?;
+        let Some(text) = extract_event_text(event) else {
+            return (None, None);
+        };
         if text.len() <= max_bytes {
-            return Some(text);
+            return (Some(text), None);
         }
-        if close_cancel.is_cancelled() || closing.load(Ordering::Acquire) {
-            return Some(crate::text::truncate_utf8(&text, max_bytes, "..."));
-        }
+        let fallback_note = crate::text::truncate_utf8(&text, max_bytes, "...");
+        let pending = allow_async_refinement.then(|| PendingNoteRefinement {
+            full_text: text,
+            fallback_note: fallback_note.clone(),
+            max_bytes,
+        });
+        (Some(fallback_note), pending)
+    }
 
+    fn spawn_post_run_background(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        work: PostRunBackgroundWork,
+        should_restart: bool,
+        closing: &AtomicBool,
+    ) {
+        if closing.load(Ordering::Acquire) || self.shutdown.is_cancelled() {
+            return;
+        }
+        if !should_restart && let Some(refinement) = work.note_refinement {
+            self.spawn_status_note_refinement(bot_id, refinement);
+        }
+        if let Some(hint) = work.compaction_hint {
+            self.maybe_spawn_background_compaction(bot_id, hint);
+        }
+    }
+
+    fn spawn_status_note_refinement(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        refinement: PendingNoteRefinement,
+    ) {
+        let cfg = self.live_config.snapshot();
         let (utility_model, utility_effort) = cfg.resolve_slot(ModelSlot::Utility);
-        let caller = format!("kernel:bot_status_note:{bot_id}");
-        let excerpt = crate::text::excerpt_head_tail(
-            &text,
-            MAX_STATUS_NOTE_INPUT_BYTES,
-            STATUS_NOTE_EXCERPT_MARKER,
-        );
-        let mut req = GenerateRequest::prompt(
-            &caller,
-            utility_model,
-            BOT_STATUS_NOTE_SYSTEM_PROMPT,
-            excerpt,
-        )
-        .with_temperature(0.0);
-        if let Some(effort) = utility_effort {
-            req = req.with_reasoning_effort(effort);
-        }
+        let utility_model = utility_model.to_owned();
+        let (cancel, guard) = self.note_jobs.replace(bot_id, &self.shutdown);
+        let pool = Arc::clone(self);
+        let bot_id = bot_id.clone();
 
-        match self.infer.generate_text(req, close_cancel).await {
-            Ok(summary) => {
-                let compact = crate::text::collapse_whitespace(&summary);
-                if !compact.is_empty() {
-                    return Some(crate::text::truncate_utf8(&compact, max_bytes, "..."));
+        let mut tasks = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reap_finished_tasks(&mut tasks);
+        tasks.spawn(async move {
+            let _guard = guard;
+            let caller = format!("kernel:bot_status_note:{bot_id}");
+            let excerpt = crate::text::excerpt_head_tail(
+                &refinement.full_text,
+                MAX_STATUS_NOTE_INPUT_BYTES,
+                STATUS_NOTE_EXCERPT_MARKER,
+            );
+            let mut req = GenerateRequest::prompt(
+                &caller,
+                &utility_model,
+                BOT_STATUS_NOTE_SYSTEM_PROMPT,
+                excerpt,
+            )
+            .with_temperature(0.0);
+            if let Some(effort) = utility_effort {
+                req = req.with_reasoning_effort(effort);
+            }
+
+            let refined = match pool.infer.generate_text(req, &cancel).await {
+                Ok(summary) => {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let compact = crate::text::collapse_whitespace(&summary);
+                    if compact.is_empty() {
+                        pool.record_status_note_fallback(
+                            &bot_id,
+                            &utility_model,
+                            "empty_summary",
+                            None,
+                        );
+                        return;
+                    }
+                    crate::text::truncate_utf8(&compact, refinement.max_bytes, "...")
                 }
-                self.record_status_note_fallback(bot_id, utility_model, "empty_summary", None);
+                Err(KernelError::Cancelled) => return,
+                Err(err) => {
+                    pool.record_status_note_fallback(
+                        &bot_id,
+                        &utility_model,
+                        err.code(),
+                        Some(&err.to_string()),
+                    );
+                    return;
+                }
+            };
+
+            if cancel.is_cancelled() || refined == refinement.fallback_note {
+                return;
             }
-            Err(err) => {
-                self.record_status_note_fallback(
-                    bot_id,
-                    utility_model,
-                    err.code(),
-                    Some(&err.to_string()),
-                );
+
+            match pool
+                .bots
+                .update_status_note(
+                    &bot_id,
+                    BotStatus::Idle,
+                    &refinement.fallback_note,
+                    &refined,
+                )
+                .await
+            {
+                Ok(true) => {
+                    if let Err(err) = pool.refresh_roster().await {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            error = %err,
+                            "failed to refresh bot roster after async status_note refinement"
+                        );
+                    }
+                    match pool.bots.get(&bot_id).await {
+                        Ok(Some(updated)) => pool.publish_bot_updated(&updated),
+                        Ok(None) => {}
+                        Err(err) => tracing::warn!(
+                            bot_id = %bot_id,
+                            error = %err,
+                            "failed to reload bot record after async status_note refinement"
+                        ),
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!(
+                    bot_id = %bot_id,
+                    error = %err,
+                    "failed to persist async refined status_note"
+                ),
             }
+        });
+    }
+
+    fn maybe_spawn_background_compaction(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        hint: BotCompactionHint,
+    ) {
+        let cfg = self.live_config.snapshot();
+        if !exceeds_compaction_watermark(
+            hint.last_used_tokens,
+            hint.max_context_tokens,
+            cfg.bot_compaction_watermark_pct,
+        ) {
+            return;
         }
-        Some(crate::text::truncate_utf8(&text, max_bytes, "..."))
+        let Some((cancel, guard)) = self.compaction_jobs.try_start(bot_id, &self.shutdown) else {
+            return;
+        };
+        let min_recent_steps = cfg.bot_min_recent_steps;
+        let watermark_pct = cfg.bot_compaction_watermark_pct;
+        let pool = Arc::clone(self);
+        let bot_id = bot_id.clone();
+
+        let mut tasks = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reap_finished_tasks(&mut tasks);
+        tasks.spawn(async move {
+            let _guard = guard;
+            let mut record = match pool.bots.get(&bot_id).await {
+                Ok(Some(rec)) => rec,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        error = %err,
+                        "failed to load bot record for post-turn compaction"
+                    );
+                    return;
+                }
+            };
+            if record.status.is_closed() || cancel.is_cancelled() {
+                return;
+            }
+            let deps = BotTurnHost::build_compaction_deps(
+                pool.as_ref(),
+                &hint.model,
+                hint.max_context_tokens,
+                watermark_pct,
+                min_recent_steps,
+            );
+            match compact_bot_now(deps, &mut record, &cancel).await {
+                Ok(_) | Err(KernelError::Cancelled) => {}
+                Err(err) => {
+                    pool.telemetry.record(TelemetryEntry::Trace {
+                        kind: "bot.compaction_error".to_owned(),
+                        payload: json!({
+                            "bot_id": bot_id,
+                            "code": err.code(),
+                            "message": err.to_string(),
+                        }),
+                        created_at: pool.clock.now_ms(),
+                    });
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        error = %err,
+                        "post-turn async bot compaction failed; keeping committed turn intact"
+                    );
+                }
+            }
+        });
     }
 
     fn record_status_note_fallback(
@@ -1636,16 +1994,15 @@ impl BotPool {
         &self,
         bot_id: &BotId,
         turn_id: u64,
-        close_cancel: &CancelToken,
         closing: &AtomicBool,
-        outcome: Result<TurnOutcome>,
-    ) {
+        report: Result<BotRunReport>,
+    ) -> PostRunBackgroundWork {
         let record = match self.bots.get(bot_id).await {
             Ok(Some(rec)) => rec,
-            Ok(None) => return,
+            Ok(None) => return PostRunBackgroundWork::default(),
             Err(err) => {
                 tracing::warn!(bot_id = %bot_id, error = %err, "failed to load bot record during finalization");
-                return;
+                return PostRunBackgroundWork::default();
             }
         };
 
@@ -1660,81 +2017,118 @@ impl BotPool {
             self.publish_bot_stream(&record, turn_id, || StreamFrame::End { event_id: None });
             self.publish_bot_turn_finished(&record, turn_id, true, None);
             self.metrics.inc_cancelled_bot_runs();
-            return;
+            return PostRunBackgroundWork::default();
         }
 
-        match outcome {
-            Ok(TurnOutcome::Completed { final_event }) => {
-                let final_id = final_event.as_ref().map(|ev| ev.id);
-                let note = match final_event.as_ref() {
-                    Some(ev) => {
-                        self.build_status_note(bot_id, ev, close_cancel, closing)
-                            .await
-                    }
-                    None => None,
-                };
-                let res = self
-                    .bots
-                    .update_status(
-                        bot_id,
-                        BotStatus::Idle,
-                        note.as_deref(),
-                        self.clock.now_ms(),
-                    )
-                    .await;
-                match res {
-                    Ok(()) => {
-                        self.publish_bot_status(&record, BotStatus::Idle, note.as_deref());
-                        self.metrics.inc_completed_bot_runs();
-                    }
-                    Err(KernelError::BotClosed(_)) => self.metrics.inc_cancelled_bot_runs(),
-                    Err(err) => {
-                        tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition completed bot to idle");
-                        self.metrics.inc_completed_bot_runs();
-                    }
-                }
-                self.publish_bot_stream(&record, turn_id, || StreamFrame::End {
-                    event_id: final_id,
-                });
-                self.publish_bot_turn_finished(&record, turn_id, false, final_id);
+        match report {
+            Ok(BotRunReport {
+                outcome: TurnOutcome::Completed { final_event },
+                compaction_hint,
+            }) => {
+                self.finalize_completed_bot_run(
+                    &record,
+                    turn_id,
+                    final_event.as_ref(),
+                    compaction_hint,
+                )
+                .await
             }
-            Ok(aborted @ (TurnOutcome::Aborted { .. } | TurnOutcome::NeedsRebase)) => {
+            Ok(BotRunReport {
+                outcome: aborted @ (TurnOutcome::Aborted { .. } | TurnOutcome::NeedsRebase),
+                ..
+            }) => {
                 let partial_event = match aborted {
                     TurnOutcome::Aborted { partial_event } => partial_event,
                     TurnOutcome::NeedsRebase | TurnOutcome::Completed { .. } => None,
                 };
-                let final_id = partial_event.as_ref().map(|ev| ev.id);
-                let note = match partial_event {
-                    Some(ev) => {
-                        self.build_status_note(bot_id, &ev, close_cancel, closing)
-                            .await
-                    }
-                    None => None,
-                };
-                if let Err(err) = self
-                    .bots
-                    .update_status(
-                        bot_id,
-                        BotStatus::Cancelled,
-                        note.as_deref(),
-                        self.clock.now_ms(),
-                    )
-                    .await
-                    && !matches!(err, KernelError::BotClosed(_))
-                {
-                    tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition aborted bot to cancelled");
-                }
-                self.publish_bot_stream(&record, turn_id, || StreamFrame::End {
-                    event_id: final_id,
-                });
-                self.publish_bot_status(&record, BotStatus::Cancelled, note.as_deref());
-                self.publish_bot_turn_finished(&record, turn_id, true, final_id);
-                self.metrics.inc_cancelled_bot_runs();
+                self.finalize_aborted_bot_run(&record, turn_id, partial_event.as_ref())
+                    .await;
+                PostRunBackgroundWork::default()
             }
             Err(err) => {
                 self.finalize_failed_bot_run(&record, turn_id, &err).await;
+                PostRunBackgroundWork::default()
             }
         }
+    }
+
+    async fn finalize_completed_bot_run(
+        &self,
+        record: &BotRecord,
+        turn_id: u64,
+        final_event: Option<&Event>,
+        compaction_hint: Option<BotCompactionHint>,
+    ) -> PostRunBackgroundWork {
+        let final_id = final_event.map(|ev| ev.id);
+        let (note, pending_refinement) = match final_event {
+            Some(ev) => self.initial_status_note(ev, true),
+            None => (None, None),
+        };
+        let res = self
+            .bots
+            .update_status(
+                &record.id,
+                BotStatus::Idle,
+                note.as_deref(),
+                self.clock.now_ms(),
+            )
+            .await;
+        let transitioned_idle = match res {
+            Ok(()) => {
+                self.publish_bot_status(record, BotStatus::Idle, note.as_deref());
+                self.metrics.inc_completed_bot_runs();
+                true
+            }
+            Err(KernelError::BotClosed(_)) => {
+                self.metrics.inc_cancelled_bot_runs();
+                false
+            }
+            Err(err) => {
+                tracing::warn!(bot_id = %record.id, error = %err, "failed to transition completed bot to idle");
+                self.metrics.inc_completed_bot_runs();
+                false
+            }
+        };
+        self.publish_bot_stream(record, turn_id, || StreamFrame::End { event_id: final_id });
+        self.publish_bot_turn_finished(record, turn_id, false, final_id);
+        if transitioned_idle {
+            PostRunBackgroundWork {
+                note_refinement: pending_refinement,
+                compaction_hint,
+            }
+        } else {
+            PostRunBackgroundWork::default()
+        }
+    }
+
+    async fn finalize_aborted_bot_run(
+        &self,
+        record: &BotRecord,
+        turn_id: u64,
+        partial_event: Option<&Event>,
+    ) {
+        let final_id = partial_event.map(|ev| ev.id);
+        let (note, _) = match partial_event {
+            Some(ev) => self.initial_status_note(ev, false),
+            None => (None, None),
+        };
+        if let Err(err) = self
+            .bots
+            .update_status(
+                &record.id,
+                BotStatus::Cancelled,
+                note.as_deref(),
+                self.clock.now_ms(),
+            )
+            .await
+            && !matches!(err, KernelError::BotClosed(_))
+        {
+            tracing::warn!(bot_id = %record.id, error = %err, "failed to transition aborted bot to cancelled");
+        }
+        self.publish_bot_stream(record, turn_id, || StreamFrame::End { event_id: final_id });
+        self.publish_bot_status(record, BotStatus::Cancelled, note.as_deref());
+        self.publish_bot_turn_finished(record, turn_id, true, final_id);
+        self.metrics.inc_cancelled_bot_runs();
     }
 
     async fn finalize_failed_bot_run(&self, record: &BotRecord, turn_id: u64, err: &KernelError) {
@@ -1882,6 +2276,7 @@ struct BotTurnHost<'a> {
     effective_model: String,
     current_hop: u8,
     max_context_tokens: usize,
+    last_used_tokens: u64,
     media_pruned_through_id: u64,
     turn_start_id: u64,
     turn_user_events: Vec<Event>,
@@ -1910,6 +2305,7 @@ impl<'a> BotTurnHost<'a> {
             effective_model,
             current_hop: 0,
             max_context_tokens,
+            last_used_tokens: 0,
             media_pruned_through_id: 0,
             turn_start_id: u64::MAX,
             turn_user_events: Vec::new(),
@@ -1945,6 +2341,33 @@ impl<'a> BotTurnHost<'a> {
             telemetry: pool.telemetry.as_ref(),
             clock: pool.clock.as_ref(),
         }
+    }
+
+    async fn sync_compaction_checkpoint(&mut self) -> bool {
+        let Ok(Some(latest)) = self.pool.bots.get(&self.record.id).await else {
+            return false;
+        };
+        if latest.compacted_through_id > self.record.compacted_through_id {
+            self.record.compacted_through_id = latest.compacted_through_id;
+            self.record.compacted_summary = latest.compacted_summary;
+            return true;
+        }
+        false
+    }
+
+    async fn reproject_from_store(&self, ctx: &mut Context, cancel: &CancelToken) -> bool {
+        let Ok(remaining) = load_uncompacted_events(
+            self.pool.events.as_ref(),
+            Timeline::Bot(self.record.id.as_str()),
+            self.record.compacted_through_id,
+            None,
+        )
+        .await
+        else {
+            return false;
+        };
+        ctx.items = self.project_items(&remaining, cancel).await;
+        true
     }
 
     async fn project_items(
@@ -2114,6 +2537,7 @@ impl TurnHost for BotTurnHost<'_> {
     }
 
     async fn record_step_usage(&mut self, usage: &Usage) -> Result<()> {
+        self.last_used_tokens = usage.total_context_tokens();
         let now = self.pool.clock.now_ms();
         self.pool
             .bots
@@ -2124,11 +2548,16 @@ impl TurnHost for BotTurnHost<'_> {
         Ok(())
     }
 
-    async fn maybe_compact_after_step(
-        &mut self,
-        usage: &Usage,
-        ctx: Option<&mut Context>,
-    ) -> Result<()> {
+    async fn maybe_compact_after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
+        if !exceeds_compaction_watermark(
+            usage.total_context_tokens(),
+            self.max_context_tokens,
+            self.cfg.bot_compaction_watermark_pct,
+        ) {
+            return Ok(());
+        }
+        self.pool.compaction_jobs.cancel(&self.record.id);
+        let refreshed = self.sync_compaction_checkpoint().await;
         let deps = Self::build_compaction_deps(
             self.pool,
             &self.effective_model,
@@ -2138,9 +2567,10 @@ impl TurnHost for BotTurnHost<'_> {
         );
         match maybe_compact_bot(deps, &mut self.record, usage, &self.turn_abort).await {
             Ok(Some(remaining)) => {
-                if let Some(ctx) = ctx {
-                    ctx.items = self.project_items(&remaining, &self.turn_abort).await;
-                }
+                ctx.items = self.project_items(&remaining, &self.turn_abort).await;
+            }
+            Ok(None) if refreshed => {
+                let _ = self.reproject_from_store(ctx, &self.turn_abort).await;
             }
             Ok(None) => {}
             Err(err) => {
@@ -2155,6 +2585,8 @@ impl TurnHost for BotTurnHost<'_> {
     }
 
     async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
+        self.pool.compaction_jobs.cancel(&self.record.id);
+        let refreshed = self.sync_compaction_checkpoint().await;
         let deps = Self::build_compaction_deps(
             self.pool,
             &self.effective_model,
@@ -2167,6 +2599,7 @@ impl TurnHost for BotTurnHost<'_> {
                 ctx.items = self.project_items(&remaining, cancel).await;
                 Ok(true)
             }
+            Ok(None) if refreshed => Ok(self.reproject_from_store(ctx, cancel).await),
             Ok(None) => Ok(false),
             Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
             Err(err) => {

@@ -3,11 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    BotProcessBlock, BotProcessItem, BotThreadMessage, BotToolCall, BotToolStatus, ChatMessageRole,
-    ChatPart, MessageOrigin, MessageOriginKind,
+    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotThreadMessage, BotToolCall,
+    BotToolStatus, BotUsageSummary, ChatMessageRole, ChatPart, MessageOrigin, MessageOriginKind,
 };
 use o_machine_homie_core::runtime::{
-    classify_message_origin, merge_orphan_process_into_live, parse_profile_json,
+    BotThreadState, classify_message_origin, merge_orphan_process_into_live, parse_profile_json,
     project_bot_timeline, strip_bot_attribution,
 };
 use proto::capability::CapabilityCall;
@@ -520,5 +520,126 @@ fn classify_message_origin_distinguishes_self_cli_clients_bots_and_scheduler() -
             label: None,
         })
     );
+    Ok(())
+}
+
+fn sample_bot_detail(status: BotRunState) -> BotDetail {
+    BotDetail {
+        id: "bot_1".to_owned(),
+        owner: None,
+        name: "emily".to_owned(),
+        role: "Minecraft helper".to_owned(),
+        instructions: None,
+        model: None,
+        reasoning_effort: None,
+        project: None,
+        mounted_groups: None,
+        status,
+        status_note: None,
+        total_usage: BotUsageSummary::default(),
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    }
+}
+
+#[test]
+fn bot_thread_snapshot_omits_phantom_thinking_after_terminal_assistant_commit() -> TestResult {
+    let mut thread = BotThreadState::new(
+        sample_bot_detail(BotRunState::Running),
+        "control:homie-mac".to_owned(),
+    );
+
+    // 1. Freshly running Bot with no committed events shows the "思考中" placeholder.
+    assert!(
+        thread.snapshot().live_process.is_some(),
+        "empty running thread must show thinking placeholder"
+    );
+
+    // 2. Running Bot whose latest committed event is a User message still shows "思考中".
+    let user_ev = bot_event(
+        1,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("帮我看下基地坐标")],
+        },
+        1_100,
+    )?;
+    thread.ingest_events(&[user_ev], None);
+    assert!(thread.snapshot().live_process.is_some());
+
+    // 3. Mid-turn Assistant step with tool calls and CapabilityResult both preserve "思考中".
+    let tool_step = bot_event(
+        2,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![reasoning("checking position")],
+            parts: vec![],
+            calls: vec![call("c1", "ext_embodied__status", "")],
+        }),
+        1_200,
+    )?;
+    thread.ingest_events(&[tool_step], None);
+    assert!(thread.snapshot().live_process.is_some());
+
+    let tool_res = cap_ok(3, "c1", "x=10,y=64,z=-5", 1_300)?;
+    thread.ingest_events(&[tool_res], None);
+    assert!(thread.snapshot().live_process.is_some());
+
+    // 4. Final no-call Assistant reply committed BEFORE `BotStatusChanged(Idle)` arrives:
+    //    `live_process` must immediately become `None` (zero phantom "思考中" flicker/hang).
+    let final_reply = bot_event(
+        4,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![],
+            parts: vec![Part::text("当前基地在 (10, 64, -5)，周围安全。")],
+            calls: vec![],
+        }),
+        1_400,
+    )?;
+    thread.ingest_events(&[final_reply], None);
+    let snap = thread.snapshot();
+    assert_eq!(snap.detail.status, BotRunState::Running);
+    assert!(
+        snap.live_process.is_none(),
+        "terminal Assistant reply must not synthesize a phantom thinking block while Idle is in flight"
+    );
+
+    // 5. If the user sends a follow-up (optimistic user pending) while Running, "思考中" resumes.
+    thread.record_optimistic_user(
+        "opt-1".to_owned(),
+        vec![ChatPart::Text {
+            text: "顺便看看箱子".to_owned(),
+        }],
+    );
+    assert!(
+        thread.snapshot().live_process.is_some(),
+        "pending optimistic user message must restore thinking placeholder"
+    );
+
+    // 6. Settling to Idle then receiving an async `Signal::BotUpdated` status_note refinement
+    //    updates `detail.status_note` cleanly without resurrecting `live_process`.
+    thread.update_live_summary(None, None, BotRunState::Idle, Some("当前基地在..."), 1_500);
+    let idle_snap = thread.snapshot();
+    assert_eq!(idle_snap.detail.status, BotRunState::Idle);
+    assert_eq!(
+        idle_snap.detail.status_note.as_deref(),
+        Some("当前基地在...")
+    );
+    assert!(idle_snap.live_process.is_none());
+
+    thread.update_live_summary(
+        Some("emily"),
+        Some("Minecraft helper"),
+        BotRunState::Idle,
+        Some("已汇报基地坐标 (10, 64, -5)"),
+        1_500,
+    );
+    let refined_snap = thread.snapshot();
+    assert_eq!(
+        refined_snap.detail.status_note.as_deref(),
+        Some("已汇报基地坐标 (10, 64, -5)")
+    );
+    assert!(refined_snap.live_process.is_none());
     Ok(())
 }

@@ -193,6 +193,38 @@ impl BotStore for SqliteBotStore {
             .await
     }
 
+    async fn update_status_note(
+        &self,
+        id: &BotId,
+        expected_status: BotStatus,
+        expected_note: &str,
+        new_note: &str,
+    ) -> Result<bool> {
+        let bot_id = id.clone();
+        let expected_note = expected_note.to_owned();
+        let new_note = new_note.to_owned();
+        self.db
+            .write_tx(move |tx| {
+                let changed = tx
+                    .execute(
+                        "UPDATE bots
+                         SET status_note = ?1
+                         WHERE id = ?2
+                           AND status = ?3
+                           AND status_note = ?4",
+                        params![
+                            new_note,
+                            bot_id.as_str(),
+                            encode_bot_status(expected_status),
+                            expected_note,
+                        ],
+                    )
+                    .map_err(|err| map_sqlite_err("update bot status note", &err))?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
     async fn patch(&self, id: &BotId, patch: &BotPatch, updated_at: i64) -> Result<BotRecord> {
         let bot_id = id.clone();
         let patch = patch.clone();

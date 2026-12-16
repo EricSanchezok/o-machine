@@ -125,17 +125,10 @@ pub(crate) trait TurnHost: Send + Sync {
     /// `Oracle::infer` attempt (never skipped on preemption, abort, late arrivals, or budget breach).
     async fn record_step_usage(&mut self, usage: &Usage) -> Result<()>;
 
-    /// Optional proactive step-boundary compaction check (e.g. `Bot` checks 75% watermark after
-    /// healthy steps; Foreground compacts asynchronously after turn completion).
-    ///
-    /// `ctx` is `Some` when another step in the current Turn will follow (so `ctx.items` must be
-    /// re-projected with fresh `BeforeInfer` context), and `None` when the Turn has already
-    /// completed and `ctx` is about to be dropped.
-    async fn maybe_compact_after_step(
-        &mut self,
-        _usage: &Usage,
-        _ctx: Option<&mut Context>,
-    ) -> Result<()> {
+    /// Optional proactive mid-turn step-boundary compaction check (e.g. `Bot` checks the soft
+    /// context watermark after a tool step before the next inference step so `ctx.items` can be
+    /// re-projected in place; turn-end compaction runs asynchronously after turn finalization).
+    async fn maybe_compact_after_step(&mut self, _usage: &Usage, _ctx: &mut Context) -> Result<()> {
         Ok(())
     }
 
@@ -307,8 +300,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         drain_and_record_envelopes(host, ctx, inbox).await?;
-        host.maybe_compact_after_step(&outcome.usage, Some(ctx))
-            .await?;
+        host.maybe_compact_after_step(&outcome.usage, ctx).await?;
     }
 }
 
@@ -383,10 +375,9 @@ async fn finish_no_call_step<H: TurnHost>(
                 reason,
             });
         }
-        host.maybe_compact_after_step(usage, Some(ctx)).await?;
+        host.maybe_compact_after_step(usage, ctx).await?;
         return Ok(None);
     }
-    host.maybe_compact_after_step(usage, None).await?;
     Ok(Some(TurnOutcome::Completed {
         final_event: assistant_event,
     }))

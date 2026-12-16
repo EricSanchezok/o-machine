@@ -40,7 +40,7 @@ struct CachedPresign {
 
 /// In-memory projection of the single currently opened specialist `Bot` thread.
 #[derive(Debug)]
-pub(crate) struct BotThreadState {
+pub struct BotThreadState {
     detail: BotDetail,
     self_source_id: String,
     committed: BTreeMap<u64, Event>,
@@ -58,7 +58,8 @@ pub(crate) struct BotThreadState {
 }
 
 impl BotThreadState {
-    pub(crate) fn new(detail: BotDetail, self_source_id: String) -> Self {
+    /// Creates a fresh open thread projection from a fetched [`BotDetail`].
+    pub fn new(detail: BotDetail, self_source_id: String) -> Self {
         let initial_started =
             (detail.status == BotRunState::Running).then_some(detail.updated_at_ms);
         Self {
@@ -95,7 +96,8 @@ impl BotThreadState {
         }
     }
 
-    pub(crate) fn update_live_summary(
+    /// Applies live status / summary updates from `Signal::BotStatusChanged` or `Signal::BotUpdated`.
+    pub fn update_live_summary(
         &mut self,
         name: Option<&str>,
         role: Option<&str>,
@@ -123,7 +125,8 @@ impl BotThreadState {
         }
     }
 
-    pub(crate) fn record_optimistic_user(&mut self, id: String, parts: Vec<ChatPart>) {
+    /// Records an optimistic outgoing user message before `EventAppended` confirms persistence.
+    pub fn record_optimistic_user(&mut self, id: String, parts: Vec<ChatPart>) {
         let ts = now_epoch_ms();
         self.live_turn_started_at_ms = Some(ts);
         self.optimistic_user = Some(BotThreadMessage {
@@ -177,11 +180,7 @@ impl BotThreadState {
 
     /// Ingests persisted `Timeline::Bot` events (history page or live `EventAppended`) and returns
     /// any uncached or soon-expiring `BlobId`s requiring `blob.presign` hydration.
-    pub(crate) fn ingest_events(
-        &mut self,
-        events: &[Event],
-        has_more: Option<bool>,
-    ) -> Vec<BlobId> {
+    pub fn ingest_events(&mut self, events: &[Event], has_more: Option<bool>) -> Vec<BlobId> {
         let mut saw_user = false;
         let mut saw_assistant = false;
         let mut committed_call_ids = HashSet::new();
@@ -234,7 +233,7 @@ impl BotThreadState {
     }
 
     /// Applies one live `Signal::Stream` frame for this Bot and returns `true` when visible state changed.
-    pub(crate) fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) -> bool {
+    pub fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) -> bool {
         if turn_id > 0 && self.live_turn_id != Some(turn_id) {
             let now_ms = now_epoch_ms();
             self.live_turn_id = Some(turn_id);
@@ -307,7 +306,8 @@ impl BotThreadState {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> BotThreadSnapshot {
+    /// Projects the current UI snapshot for this opened Bot thread.
+    pub fn snapshot(&self) -> BotThreadSnapshot {
         let mut messages = self.projected_committed.clone();
         if let Some(ref pending) = self.optimistic_user {
             messages.push(pending.clone());
@@ -325,6 +325,7 @@ impl BotThreadState {
         if self.detail.status == BotRunState::Running
             && live_process.is_none()
             && self.live_text.is_empty()
+            && !self.latest_event_is_terminal_assistant()
         {
             live_process = Some(BotProcessBlock {
                 turn_id: self.live_turn_id,
@@ -343,6 +344,16 @@ impl BotThreadState {
             has_more_history: self.has_more_history,
             oldest_event_id: self.committed.keys().next().copied(),
         }
+    }
+
+    /// Returns `true` when the latest committed timeline event is already a final (no-call)
+    /// assistant reply and no newer optimistic user message is pending — avoiding a phantom
+    /// "思考中" placeholder during the brief window between `EventAppended` and `BotStatusChanged(Idle)`.
+    fn latest_event_is_terminal_assistant(&self) -> bool {
+        self.optimistic_user.is_none()
+            && self.committed.values().next_back().is_some_and(
+                |ev| matches!(&ev.kind, EventKind::Assistant(turn) if turn.calls.is_empty()),
+            )
     }
 
     pub(crate) fn committed_events(&self) -> Vec<Event> {

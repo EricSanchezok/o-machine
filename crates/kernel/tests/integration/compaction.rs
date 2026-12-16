@@ -4,8 +4,8 @@
 
 //! Compaction & KV-cache alignment integration tests:
 //! 1. Foreground post-turn single-flight async compaction (`StateStore[FOREGROUND_COMPACTION_KEY]`).
-//! 2. Bot step-synchronous single-summary compaction + deterministic `BotRecord.anchor` re-insertion
-//!    and expired ephemeral `Blob` placeholder fallback.
+//! 2. Bot mid-turn step-synchronous and turn-end single-flight async single-summary compaction +
+//!    deterministic `BotRecord.anchor` re-insertion and expired ephemeral `Blob` placeholder fallback.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -291,6 +291,117 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         })
         .count();
     assert_eq!(old_anchor_count, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_turn_end_compaction_runs_asynchronously_without_blocking_idle_or_stream_end()
+-> TestResult {
+    use proto::event::StreamFrame;
+    use proto::signal::{Signal, SignalFilter, SignalTopic};
+    use proto::store::BotStatus;
+    use tokio::sync::Notify;
+
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.compaction_watermark_pct = 75;
+    cfg.bot.min_recent_steps = 1;
+    let h = TestHarness::with_config(cfg);
+    h.oracle.set_max_context_tokens(1_000);
+    register_bot_compaction_tools(&h)?;
+
+    let mut sub = h.kernel.signals().subscribe(SignalFilter::topics([
+        SignalTopic::Bots,
+        SignalTopic::Stream,
+    ]));
+
+    // Step 1 (below watermark) runs a tool step; Step 2 (final no-call reply) crosses 75% watermark.
+    // Compaction at turn end must NOT block `BotStatus::Idle` or `StreamFrame::End`!
+    let comp_started = Arc::new(Notify::new());
+    let comp_release = Arc::new(Notify::new());
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::with_input_tokens(call_turn("s1", "work__step", json!({})), 300),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::with_input_tokens(text_turn("Final answer delivered."), 820),
+    );
+    h.oracle.push_step(
+        "generate:bot",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&comp_started)),
+            release: Arc::clone(&comp_release),
+            turn: text_turn("Async turn-end summary of s1."),
+        },
+    );
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("async-comp-bot", "Turn-end compactor")
+                .with_parts(vec![Part::text("Run step then reply")]),
+        )
+        .await?;
+
+    // Even while `generate:bot` compaction is blocked on the gate, the Bot must already be Idle
+    // and have emitted both `BotStatusChanged(Idle)` and `StreamFrame::End`.
+    h.wait_until_bots_idle().await;
+    let idle_rec = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing async-comp-bot")?;
+    assert_eq!(idle_rec.status, BotStatus::Idle);
+    assert_eq!(
+        idle_rec.status_note.as_deref(),
+        Some("Final answer delivered.")
+    );
+    assert_eq!(
+        idle_rec.compacted_through_id, 0,
+        "compaction is still blocked on gate while Bot is already Idle"
+    );
+
+    let mut saw_idle = false;
+    let mut saw_stream_end = false;
+    while let Ok(kernel::signal::SignalRecv::Signal(sig)) =
+        tokio::time::timeout(Duration::from_millis(20), sub.recv()).await
+    {
+        match sig.as_ref() {
+            Signal::BotStatusChanged {
+                bot_id,
+                status: BotStatus::Idle,
+                ..
+            } if *bot_id == bot.id => saw_idle = true,
+            Signal::Stream {
+                actor: proto::Actor::Bot { id, .. },
+                frame: StreamFrame::End { .. },
+                ..
+            } if *id == bot.id => saw_stream_end = true,
+            _ => {}
+        }
+    }
+    assert!(saw_idle, "expected immediate BotStatusChanged(Idle)");
+    assert!(saw_stream_end, "expected immediate StreamFrame::End");
+
+    // Release the gated background compaction and verify persistence.
+    comp_started.notified().await;
+    comp_release.notify_one();
+    h.kernel.bots().flush_background().await;
+
+    let compacted = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing compacted async-comp-bot")?;
+    assert!(compacted.compacted_through_id > 0);
+    assert_eq!(
+        compacted.compacted_summary.as_deref(),
+        Some("Async turn-end summary of s1.")
+    );
     Ok(())
 }
 

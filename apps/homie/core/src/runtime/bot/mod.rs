@@ -38,7 +38,7 @@ use crate::runtime::session::refresh_bots_roster;
 pub use naming::parse_profile_json;
 pub(crate) use stream::ActiveBotStream;
 pub use thread::{
-    format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
+    BotThreadState, format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
     project_bot_timeline, strip_bot_attribution, summarize_tool_args,
 };
 
@@ -47,7 +47,6 @@ use naming::{
     generate_bot_profile, spawn_auto_title_task,
 };
 use stream::{spawn_bot_blob_hydration, spawn_bot_stream};
-use thread::BotThreadState;
 
 /// Canonical `om-ext-workspace` Bot label key identifying the owning workspace node namespace.
 pub const LABEL_WORKSPACE_NODE: &str = "workspace.node";

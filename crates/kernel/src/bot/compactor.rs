@@ -2,8 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Step-synchronous `Bot` rolling compactor producing a single factual `compacted_summary`
-//! while deterministically preserving `BotRecord.anchor` (the latest `User` message).
+//! `Bot` rolling compactor producing a single factual `compacted_summary` while deterministically
+//! preserving `BotRecord.anchor` (the latest `User` message). Used synchronously between mid-turn
+//! steps (and during emergency overflow recovery / manual `bot.compact`) and asynchronously in
+//! single-flight background tasks after Turn completion.
 
 use proto::event::Event;
 use serde_json::json;
@@ -93,6 +95,9 @@ pub(crate) async fn compact_bot_now(
     let trimmed = summary.trim();
     if trimmed.is_empty() {
         return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(crate::error::KernelError::Cancelled);
     }
 
     let previous_cursor = record.compacted_through_id;
