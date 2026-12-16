@@ -514,6 +514,14 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
                     "minItems": 1,
                     "items": { "type": "string" }
                 },
+                "options": {
+                    "type": "object",
+                    "properties": {
+                        "dry_run": { "type": "boolean" },
+                        "timeout_secs": { "type": "integer", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                },
                 "payload": {
                     "oneOf": [
                         {
@@ -610,12 +618,22 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
                         "parts": [{ "type": "text", "text": "hi" }]
                     }),
                 ),
-                // Nested object unknown field on built-in `query_bots.cursor`.
+                // Nested object unknown field on `custom__run_job.options`.
                 CapabilityCall::new(
                     "c_nested",
+                    "custom__run_job",
+                    json!({
+                        "cmd": "ls",
+                        "mode": "fast",
+                        "options": { "dry_run": true, "extra_key": true }
+                    }),
+                ),
+                // Legacy object cursor rejected cleanly on flat opaque-string `query_bots.cursor`.
+                CapabilityCall::new(
+                    "c_bad_cursor",
                     "query_bots",
                     json!({
-                        "cursor": { "updated_at": 100, "id": "b_1", "extra_key": true }
+                        "cursor": { "updated_at": 100, "id": "b_1" }
                     }),
                 ),
                 // Error cap: 12 invalid array items -> capped at 8 + overflow line.
@@ -706,9 +724,17 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
     assert!(e_nested);
     assert!(
         t_nested.starts_with("[invalid_arguments]")
-            && t_nested.contains("cursor: unknown field 'extra_key'")
-            && t_nested.contains("allowed fields: id, updated_at"),
+            && t_nested.contains("options: unknown field 'extra_key'")
+            && t_nested.contains("allowed fields: dry_run, timeout_secs"),
         "expected nested additionalProperties error: {t_nested}"
+    );
+
+    let (e_cursor, _, t_cursor) =
+        find_cap_result(&after_batch1.items, "c_bad_cursor").ok_or("missing c_bad_cursor")?;
+    assert!(e_cursor);
+    assert!(
+        t_cursor.starts_with("[invalid_arguments]") && t_cursor.contains("cursor: expected string"),
+        "expected opaque string cursor type error: {t_cursor}"
     );
 
     let (e_cap, _, t_cap) = find_cap_result(&after_batch1.items, "c_cap").ok_or("missing c_cap")?;

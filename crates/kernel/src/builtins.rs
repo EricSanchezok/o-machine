@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use proto::capability::{
     AgentExposure, CapabilityEffect, CapabilitySpec, InterruptPolicy, InvocationSurface,
     KERNEL_CAPABILITY_CLOSE, KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS,
@@ -28,13 +30,13 @@ use proto::policy::{
 };
 use proto::skill::is_valid_skill_name;
 use proto::time::format_utc_rfc3339;
-use proto::{BlobId, CapabilityOutput, ReasoningEffort, SourceId, Value};
+use proto::{BlobId, BotId, CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
 use crate::capability::{
     Caller, Capability, CapabilityRegistry, InvokeContext, MissingGroupPrerequisite,
-    ReadBlobCapability,
+    ReadBlobCapability, suggest_similar_names,
 };
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
@@ -44,6 +46,12 @@ use crate::store::{
     BlobStore, BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore,
     NewEvent, pin_event_blobs, validate_channel_reply_to,
 };
+
+/// Maximum UTF-8 bytes of `instructions` returned inline by `query_bots(bot_id=...)`.
+const MAX_DETAIL_INSTRUCTIONS_BYTES: usize = 2048;
+
+/// Maximum available candidate names listed inline in `[unknown_group]` / `[unknown_skill]` errors.
+const MAX_AVAILABLE_HINT_ITEMS: usize = 16;
 
 /// Assembles all 9 `"kernel"` built-in `(AgentExposure, Arc<dyn Capability>)` pairs.
 ///
@@ -65,6 +73,7 @@ pub(crate) fn build_kernel_builtins(
             Arc::new(SpawnCapability::new(
                 Arc::downgrade(bots),
                 Arc::downgrade(capabilities),
+                Arc::downgrade(skills),
             )),
         ),
         (
@@ -72,6 +81,7 @@ pub(crate) fn build_kernel_builtins(
             Arc::new(PatchBotCapability::new(
                 Arc::downgrade(bots),
                 Arc::downgrade(capabilities),
+                Arc::downgrade(skills),
             )),
         ),
         (
@@ -131,10 +141,15 @@ struct SpawnCapability {
     spec: CapabilitySpec,
     bots: Weak<BotPool>,
     capabilities: Weak<CapabilityRegistry>,
+    skills: Weak<SkillRegistry>,
 }
 
 impl SpawnCapability {
-    fn new(bots: Weak<BotPool>, capabilities: Weak<CapabilityRegistry>) -> Self {
+    fn new(
+        bots: Weak<BotPool>,
+        capabilities: Weak<CapabilityRegistry>,
+        skills: Weak<SkillRegistry>,
+    ) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SPAWN.to_owned(),
@@ -149,7 +164,7 @@ impl SpawnCapability {
                         "groups": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Exact capability group names to grant. Omit to allow all otherwise permitted groups."
+                            "description": "Exact capability group names to grant. Include helpful supporting groups (such as task checklists, wakeups, or memory) alongside role-specific groups, or omit to allow all permitted groups."
                         },
                         "skills": {
                             "type": "array",
@@ -183,6 +198,7 @@ impl SpawnCapability {
             },
             bots,
             capabilities,
+            skills,
         }
     }
 }
@@ -221,28 +237,34 @@ impl Capability for SpawnCapability {
         let labels = parse_optional_labels_map(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
+
+        if let Some(groups) = mount_groups.as_deref()
+            && let Some(err_output) = validate_requested_bot_groups(&self.capabilities, groups)?
+        {
+            return Ok(err_output);
+        }
+        if let Some(skills) = mount_skills.as_deref()
+            && let Some(err_output) = validate_requested_skills(&self.skills, skills)?
+        {
+            return Ok(err_output);
+        }
+
         let has_explicit_groups = mount_groups.is_some();
-        let policy = if mount_groups.is_some() || mount_skills.is_some() {
-            let mut layer = BotPolicyLayer::default();
-            if let Some(groups) = mount_groups {
-                layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(groups));
-            }
-            if let Some(skills) = mount_skills {
-                layer.skills = Some(PolicyRule::allow_skills(skills));
-            }
-            let mut layers = BTreeMap::new();
-            layers.insert(MOUNT_POLICY_LAYER.to_owned(), layer);
-            Some(BotPolicy {
-                layers,
-                ..BotPolicy::default()
-            })
-        } else {
-            None
-        };
+        let has_explicit_skills = mount_skills.is_some();
+        let policy = build_spawn_policy(mount_groups, mount_skills);
+        let effective_policy = policy.clone().unwrap_or_default();
         if has_explicit_groups
-            && let Some(bot_policy) = policy.as_ref()
             && let Some(err_output) =
-                check_mounted_group_prerequisites(&self.capabilities, bot_policy)?
+                check_mounted_group_prerequisites(&self.capabilities, &effective_policy)?
+        {
+            return Ok(err_output);
+        }
+        if has_explicit_skills
+            && let Some(err_output) = check_mounted_skill_prerequisites(
+                &self.capabilities,
+                &self.skills,
+                &effective_policy,
+            )?
         {
             return Ok(err_output);
         }
@@ -264,24 +286,9 @@ impl Capability for SpawnCapability {
                 },
             )
             .await?;
-        let (mounted_groups, mounted_skills) = summarize_mounted_policy(&record.policy);
-        let mut receipt = serde_json::Map::new();
-        receipt.insert("bot_id".to_owned(), json!(record.id));
-        receipt.insert("name".to_owned(), json!(record.name));
-        receipt.insert("role".to_owned(), json!(record.role));
-        if let Some(model) = record.model {
-            receipt.insert("model".to_owned(), json!(model));
-        }
-        if let Some(effort) = record.reasoning_effort {
-            receipt.insert("reasoning_effort".to_owned(), json!(effort));
-        }
-        if !record.labels.is_empty() {
-            receipt.insert("labels".to_owned(), json!(record.labels));
-        }
-        receipt.insert("status".to_owned(), json!(record.status));
-        receipt.insert("mounted_groups".to_owned(), mounted_groups);
-        receipt.insert("mounted_skills".to_owned(), mounted_skills);
-        Ok(CapabilityOutput::text(Value::Object(receipt).to_string()))
+        Ok(CapabilityOutput::text(
+            build_spawn_receipt(&record).to_string(),
+        ))
     }
 }
 
@@ -289,34 +296,68 @@ struct PatchBotCapability {
     spec: CapabilitySpec,
     bots: Weak<BotPool>,
     capabilities: Weak<CapabilityRegistry>,
+    skills: Weak<SkillRegistry>,
 }
 
 impl PatchBotCapability {
-    fn new(bots: Weak<BotPool>, capabilities: Weak<CapabilityRegistry>) -> Self {
+    fn new(
+        bots: Weak<BotPool>,
+        capabilities: Weak<CapabilityRegistry>,
+        skills: Weak<SkillRegistry>,
+    ) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_PATCH_BOT.to_owned(),
-                description: "Change a Bot's lasting configuration. Changes persist immediately and apply on its next run. Send one-time requests as messages.".to_owned(),
+                description: "Update an existing Bot's lasting configuration (prefer incremental `add_groups`/`remove_groups`, `add_skills`/`remove_skills`, or `append_instructions` over full replacement). Changes persist immediately; pass optional `text`/`blobs` to wake or continue the Bot right after patching.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
                     "properties": {
-                        "bot_id": { "type": "string", "description": "Target persistent Bot ID" },
+                        "bot_id": { "type": "string", "description": "Target persistent Bot ID (`bot_...`)" },
                         "name": { "type": "string", "description": "Replacement short handle" },
                         "role": { "type": "string", "description": "Replacement ongoing responsibility." },
                         "instructions": {
                             "type": ["string", "null"],
-                            "description": "Replacement standing guidance, or null to clear it."
+                            "description": "Replacement standing guidance, or null to clear it (mutually exclusive with `append_instructions`)."
+                        },
+                        "append_instructions": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Additional standing guidance appended to existing instructions without overwriting them (mutually exclusive with `instructions`)."
                         },
                         "groups": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement group names, or null to clear this restriction."
+                            "description": "Full replacement capability group list, or null to allow all permitted groups (mutually exclusive with `add_groups`/`remove_groups`)."
+                        },
+                        "add_groups": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" },
+                            "description": "Capability group names to add to this Bot's mounted groups without dropping existing ones (mutually exclusive with `groups`)."
+                        },
+                        "remove_groups": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" },
+                            "description": "Capability group names to remove from this Bot's mounted groups (mutually exclusive with `groups`; cannot remove 'kernel')."
                         },
                         "skills": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement skill names, or null to clear this restriction."
+                            "description": "Full replacement skill list, or null to allow all permitted skills (mutually exclusive with `add_skills`/`remove_skills`)."
+                        },
+                        "add_skills": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" },
+                            "description": "Skill names to add without dropping existing mounted skills (mutually exclusive with `skills`)."
+                        },
+                        "remove_skills": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" },
+                            "description": "Skill names to remove from this Bot's mounted skills (mutually exclusive with `skills`)."
                         },
                         "model": {
                             "type": ["string", "null"],
@@ -331,14 +372,16 @@ impl PatchBotCapability {
                             "type": "object",
                             "additionalProperties": { "type": ["string", "null"] },
                             "description": "Partial label updates: string sets/updates a key, null deletes a key (lowercase ASCII keys; keys starting with 'kernel:' are reserved)"
-                        }
+                        },
+                        "text": message_text_schema("Optional follow-up message delivered to the Bot immediately after the configuration update commits (not sent if patching fails)."),
+                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the follow-up message (metadata is resolved automatically).")
                     },
                     "additionalProperties": false
                 }),
                 exposure: None,
                 locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
-                effect: CapabilityEffect::deferrable(
+                effect: CapabilityEffect::immediate(
                     vec!["bot:{bot_id}".to_owned()],
                     vec!["bot:{bot_id}".to_owned()],
                 ),
@@ -346,7 +389,45 @@ impl PatchBotCapability {
             },
             bots,
             capabilities,
+            skills,
         }
+    }
+    fn validate_and_build_policy(
+        &self,
+        existing_policy: &BotPolicy,
+        groups_mutation: &MountMutation,
+        skills_mutation: &MountMutation,
+    ) -> Result<std::result::Result<Option<BotPolicyPatch>, CapabilityOutput>> {
+        if let Some(requested_groups) = groups_mutation.requested_additions()
+            && let Some(err_output) =
+                validate_requested_bot_groups(&self.capabilities, requested_groups)?
+        {
+            return Ok(Err(err_output));
+        }
+        if let Some(requested_skills) = skills_mutation.requested_additions()
+            && let Some(err_output) = validate_requested_skills(&self.skills, requested_skills)?
+        {
+            return Ok(Err(err_output));
+        }
+        let (policy_patch, preview_policy) = build_mount_policy_patch_from_existing(
+            existing_policy,
+            groups_mutation,
+            skills_mutation,
+        );
+        if let Some(preview) = preview_policy.as_ref() {
+            if groups_mutation.restricts_or_mutates()
+                && let Some(err_output) =
+                    check_mounted_group_prerequisites(&self.capabilities, preview)?
+            {
+                return Ok(Err(err_output));
+            }
+            if let Some(err_output) =
+                check_mounted_skill_prerequisites(&self.capabilities, &self.skills, preview)?
+            {
+                return Ok(Err(err_output));
+            }
+        }
+        Ok(Ok(policy_patch))
     }
 }
 
@@ -357,86 +438,90 @@ impl Capability for PatchBotCapability {
     }
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
-        let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
-        let name = parse_optional_string(&args, "name")?;
-        let role = parse_optional_string(&args, "role")?;
-        let instructions = parse_string_field_patch(&args, "instructions")?;
-        let model = parse_string_field_patch(&args, "model")?;
-        let reasoning_effort = match args.get("reasoning_effort") {
-            None => FieldPatch::Unchanged,
-            Some(Value::Null) => FieldPatch::Clear,
-            Some(val) => FieldPatch::Set(
-                serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
-                    KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
-                })?,
-            ),
-        };
-        let labels = parse_optional_label_patch_map(&args)?;
-        let groups_patch = parse_mount_field_patch(args.get("groups"), parse_group_name_list)?;
-        let skills_patch = parse_mount_field_patch(args.get("skills"), parse_skill_name_list)?;
-        let mut updated_fields = Vec::new();
-        if name.is_some() {
-            updated_fields.push("name");
-        }
-        if role.is_some() {
-            updated_fields.push("role");
-        }
-        if !instructions.is_unchanged() {
-            updated_fields.push("instructions");
-        }
-        if !model.is_unchanged() {
-            updated_fields.push("model");
-        }
-        if !reasoning_effort.is_unchanged() {
-            updated_fields.push("reasoning_effort");
-        }
-        if !labels.is_empty() {
-            updated_fields.push("labels");
-        }
-        if !matches!(groups_patch, MountFieldPatch::Keep) {
-            updated_fields.push("groups");
-        }
-        if !matches!(skills_patch, MountFieldPatch::Keep) {
-            updated_fields.push("skills");
-        }
         let bots = upgrade_bots(&self.bots)?;
-        let sets_explicit_groups = matches!(groups_patch, MountFieldPatch::Set(_));
-        let (policy, preview_policy) =
-            build_mount_policy_patch(&bots, &bot_id, groups_patch, skills_patch).await?;
-        if sets_explicit_groups
-            && let Some(preview) = preview_policy.as_ref()
-            && let Some(err_output) =
-                check_mounted_group_prerequisites(&self.capabilities, preview)?
-        {
-            return Ok(err_output);
+        let bot_id = resolve_bot_id_with_hint(&bots, required_str(&args, "bot_id")?, "bot_id")?;
+        let parsed = parse_patch_bot_args(&args)?;
+        let wakeup_parts = resolve_optional_message_parts(&args, ctx.blobs.as_ref()).await?;
+
+        if parsed.updated_fields.is_empty() {
+            let msg = if wakeup_parts.is_some() {
+                format!(
+                    "no configuration fields specified; use '{KERNEL_CAPABILITY_TALK}' to message a Bot without changing its configuration"
+                )
+            } else {
+                "patch_bot requires at least one configuration field to update".to_owned()
+            };
+            return Err(KernelError::InvalidArgument(msg));
         }
 
-        let patch = BotPatch {
-            name,
-            role,
-            instructions,
-            policy,
-            model,
-            reasoning_effort,
-            labels,
+        let Some(existing) = bots.get(&bot_id).await? else {
+            return bot_not_found_with_hint(&bots, &bot_id);
         };
+        if existing.status.is_closed() {
+            return Err(KernelError::BotClosed(bot_id));
+        }
+
+        let policy_patch = match self.validate_and_build_policy(
+            &existing.policy,
+            &parsed.groups_mutation,
+            &parsed.skills_mutation,
+        )? {
+            Ok(patch) => patch,
+            Err(err_output) => return Ok(err_output),
+        };
+        let instructions = resolve_instructions_mutation(
+            parsed.instructions_mutation,
+            existing.instructions.as_deref(),
+        );
+
+        let was_running = existing.status == BotStatus::Running;
         let sender = BotSender::Agent(ctx.caller);
-        let updated = bots.patch(&sender, &bot_id, patch).await?;
-        let mut receipt = serde_json::Map::new();
-        receipt.insert("bot_id".to_owned(), json!(updated.id));
-        receipt.insert("updated_fields".to_owned(), json!(updated_fields));
-        if let Some(model) = updated.model {
-            receipt.insert("model".to_owned(), json!(model));
-        }
-        if let Some(effort) = updated.reasoning_effort {
-            receipt.insert("reasoning_effort".to_owned(), json!(effort));
-        }
-        if !updated.labels.is_empty() {
-            receipt.insert("labels".to_owned(), json!(updated.labels));
-        }
-        receipt.insert("status".to_owned(), json!(updated.status));
-        receipt.insert("applies_on".to_owned(), json!("next_run"));
-        Ok(CapabilityOutput::text(Value::Object(receipt).to_string()))
+        let updated = bots
+            .patch(
+                &sender,
+                &bot_id,
+                BotPatch {
+                    name: parsed.name,
+                    role: parsed.role,
+                    instructions,
+                    policy: policy_patch,
+                    model: parsed.model,
+                    reasoning_effort: parsed.reasoning_effort,
+                    labels: parsed.labels,
+                },
+            )
+            .await?;
+
+        let message_delivered = if let Some(parts) = wakeup_parts {
+            let _ = bots
+                .talk(&sender, &bot_id, parts, Priority::Normal, None)
+                .await?;
+            true
+        } else {
+            false
+        };
+        let effective_status = if message_delivered {
+            bots.get(&bot_id)
+                .await?
+                .map_or(updated.status, |rec| rec.status)
+        } else {
+            updated.status
+        };
+        let applies_on = if message_delivered && !was_running {
+            "this_run"
+        } else {
+            "next_run"
+        };
+        Ok(CapabilityOutput::text(
+            build_patch_receipt(
+                &updated,
+                &parsed.updated_fields,
+                effective_status,
+                applies_on,
+                message_delivered,
+            )
+            .to_string(),
+        ))
     }
 }
 
@@ -461,7 +546,7 @@ impl StopCapability {
                     "additionalProperties": false
                 }),
                 exposure: None,
-                locks: Vec::new(),
+                locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
                 surface: InvocationSurface::Direct,
@@ -478,8 +563,15 @@ impl Capability for StopCapability {
     }
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
-        let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
-        let stopped = upgrade_bots(&self.bots)?.stop(&bot_id).await?;
+        let bots = upgrade_bots(&self.bots)?;
+        let bot_id = resolve_bot_id_with_hint(&bots, required_str(&args, "bot_id")?, "bot_id")?;
+        let stopped = match bots.stop(&bot_id).await {
+            Ok(stopped) => stopped,
+            Err(KernelError::BotNotFound(missing)) => {
+                return bot_not_found_with_hint(&bots, &missing);
+            }
+            Err(err) => return Err(err),
+        };
         let receipt = if stopped {
             json!({ "bot_id": bot_id, "stopped": true })
         } else {
@@ -511,7 +603,7 @@ impl CloseCapability {
                     "additionalProperties": false
                 }),
                 exposure: None,
-                locks: Vec::new(),
+                locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{bot_id}".to_owned()]),
                 surface: InvocationSurface::Direct,
@@ -528,8 +620,15 @@ impl Capability for CloseCapability {
     }
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
-        let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
-        let closed = upgrade_bots(&self.bots)?.close(&bot_id).await?;
+        let bots = upgrade_bots(&self.bots)?;
+        let bot_id = resolve_bot_id_with_hint(&bots, required_str(&args, "bot_id")?, "bot_id")?;
+        let closed = match bots.close(&bot_id).await {
+            Ok(closed) => closed,
+            Err(KernelError::BotNotFound(missing)) => {
+                return bot_not_found_with_hint(&bots, &missing);
+            }
+            Err(err) => return Err(err),
+        };
         Ok(CapabilityOutput::text(
             json!({ "bot_id": closed.id, "status": closed.status }).to_string(),
         ))
@@ -671,7 +770,7 @@ impl TalkCapability {
                     "properties": {
                         "to": {
                             "type": "string",
-                            "description": "Target Bot ID (`bot_...`), or 'foreground' when replying from a Bot to Foreground."
+                            "description": "Target Bot ID (`bot_...`) — or 'foreground' (Bots only) when replying back to Foreground."
                         },
                         "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
                         "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
@@ -684,7 +783,7 @@ impl TalkCapability {
                     "additionalProperties": false
                 }),
                 exposure: None,
-                locks: Vec::new(),
+                locks: vec!["bot:{to}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
                 effect: CapabilityEffect::deferrable(Vec::new(), vec!["bot:{to}".to_owned()]),
                 surface: InvocationSurface::Direct,
@@ -733,11 +832,15 @@ impl Capability for TalkCapability {
             ));
         }
 
-        let bot_id = BotPool::parse_bot_id(to)?;
+        let bots = upgrade_bots(&self.bots)?;
+        let bot_id = resolve_bot_id_with_hint(&bots, to, "to")?;
         let sender = BotSender::Agent(ctx.caller);
-        let _ = upgrade_bots(&self.bots)?
-            .talk(&sender, &bot_id, parts, priority, None)
-            .await?;
+        if let Err(err) = bots.talk(&sender, &bot_id, parts, priority, None).await {
+            return match err {
+                KernelError::BotNotFound(missing) => bot_not_found_with_hint(&bots, &missing),
+                other => Err(other),
+            };
+        }
         Ok(CapabilityOutput::text(
             json!({ "to": bot_id, "status": "delivered", "priority": priority }).to_string(),
         ))
@@ -770,14 +873,9 @@ impl QueryBotsCapability {
                             "description": "Optional exact-match label filter (all specified key-value pairs must match)"
                         },
                         "cursor": {
-                            "type": "object",
-                            "description": "Pagination cursor copied verbatim from a previous `next_cursor`",
-                            "required": ["updated_at", "id"],
-                            "properties": {
-                                "updated_at": { "type": "integer", "description": "Cursor timestamp from prior `next_cursor`" },
-                                "id": { "type": "string", "description": "Cursor Bot ID from prior `next_cursor`" }
-                            },
-                            "additionalProperties": false
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Opaque pagination token copied verbatim from a previous `next_cursor`"
                         },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum Bots to return per page (default 20, max 100)" }
                     },
@@ -795,7 +893,6 @@ impl QueryBotsCapability {
 }
 
 fn project_bot_detail_json(record: crate::store::BotRecord) -> Value {
-    let (mounted_groups, mounted_skills) = summarize_mounted_policy(&record.policy);
     let mut obj = serde_json::Map::new();
     obj.insert("id".to_owned(), json!(record.id));
     if let Some(owner) = record.owner {
@@ -803,6 +900,20 @@ fn project_bot_detail_json(record: crate::store::BotRecord) -> Value {
     }
     obj.insert("name".to_owned(), json!(record.name));
     obj.insert("role".to_owned(), json!(record.role));
+    if let Some(instructions) = record
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if instructions.len() > MAX_DETAIL_INSTRUCTIONS_BYTES {
+            let end = instructions.floor_char_boundary(MAX_DETAIL_INSTRUCTIONS_BYTES);
+            obj.insert("instructions".to_owned(), json!(&instructions[..end]));
+            obj.insert("instructions_truncated".to_owned(), json!(true));
+        } else {
+            obj.insert("instructions".to_owned(), json!(instructions));
+        }
+    }
     if let Some(model) = record.model {
         obj.insert("model".to_owned(), json!(model));
     }
@@ -816,8 +927,14 @@ fn project_bot_detail_json(record: crate::store::BotRecord) -> Value {
     if let Some(note) = record.status_note {
         obj.insert("status_note".to_owned(), json!(note));
     }
-    obj.insert("mounted_groups".to_owned(), mounted_groups);
-    obj.insert("mounted_skills".to_owned(), mounted_skills);
+    obj.insert(
+        "mounted_groups".to_owned(),
+        json!(record.policy.mounted_groups_summary()),
+    );
+    obj.insert(
+        "mounted_skills".to_owned(),
+        json!(record.policy.mounted_skills_summary()),
+    );
     obj.insert(
         "updated_at_utc".to_owned(),
         json!(format_utc_rfc3339(record.updated_at)),
@@ -846,6 +963,8 @@ fn project_bot_summary_json(item: crate::store::BotSummary) -> Value {
     if let Some(note) = item.status_note {
         obj.insert("status_note".to_owned(), json!(note));
     }
+    obj.insert("mounted_groups".to_owned(), json!(item.mounted_groups));
+    obj.insert("mounted_skills".to_owned(), json!(item.mounted_skills));
     obj.insert(
         "updated_at_utc".to_owned(),
         json!(format_utc_rfc3339(item.updated_at)),
@@ -864,8 +983,10 @@ impl Capability for QueryBotsCapability {
         if let Some(raw_id) = args.get("bot_id").and_then(Value::as_str)
             && !raw_id.trim().is_empty()
         {
-            let id = BotPool::parse_bot_id(raw_id)?;
-            let record = bots.get(&id).await?.ok_or(KernelError::BotNotFound(id))?;
+            let id = resolve_bot_id_with_hint(&bots, raw_id, "bot_id")?;
+            let Some(record) = bots.get(&id).await? else {
+                return bot_not_found_with_hint(&bots, &id);
+            };
             return Ok(CapabilityOutput::text(
                 project_bot_detail_json(record).to_string(),
             ));
@@ -894,10 +1015,12 @@ impl Capability for QueryBotsCapability {
         let labels = parse_optional_labels_map(&args)?;
         let cursor = match args.get("cursor") {
             Some(Value::Null) | None => None,
-            Some(v) => Some(
-                serde_json::from_value::<BotCursor>(v.clone())
-                    .map_err(|e| KernelError::InvalidArgument(format!("invalid 'cursor': {e}")))?,
-            ),
+            Some(Value::String(token)) => Some(decode_bot_cursor_token(token)?),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'cursor': expected opaque pagination token string".to_owned(),
+                ));
+            }
         };
         let limit = args
             .get("limit")
@@ -925,7 +1048,10 @@ impl Capability for QueryBotsCapability {
         let mut resp = serde_json::Map::new();
         resp.insert("items".to_owned(), Value::Array(items));
         if let Some(next_cursor) = page.next_cursor {
-            resp.insert("next_cursor".to_owned(), json!(next_cursor));
+            resp.insert(
+                "next_cursor".to_owned(),
+                json!(encode_bot_cursor_token(&next_cursor)),
+            );
         }
         Ok(CapabilityOutput::text(Value::Object(resp).to_string()))
     }
@@ -1120,52 +1246,165 @@ fn ensure_bot_skill_allowed(
     Ok(())
 }
 
-fn summarize_mounted_policy(policy: &BotPolicy) -> (Value, Value) {
-    let groups = if policy.is_unrestricted_capabilities() {
-        json!("all")
-    } else if policy.layers.len() == 1
-        && let Some(layer) = policy.layers.get(MOUNT_POLICY_LAYER)
-        && let Some(PolicyRule::AllowOnly { allow, deny }) = &layer.capabilities
-        && deny.is_empty()
-        && allow
-            .iter()
-            .all(|sel| matches!(sel, CapabilitySelector::Group(_)))
-    {
-        let names: Vec<&str> = allow
-            .iter()
-            .filter_map(|sel| match sel {
-                CapabilitySelector::Group(g) if g != KERNEL_GROUP_NAME => Some(g.as_str()),
-                _ => None,
-            })
-            .collect();
-        json!(names)
-    } else {
-        json!("custom_policy")
-    };
+fn resolve_bot_id_with_hint(bots: &BotPool, raw: &str, field: &str) -> Result<BotId> {
+    BotPool::parse_bot_id(raw).map_err(|err| {
+        let trimmed = raw.trim();
+        let matches = matching_roster_bot_hints(bots, trimmed);
+        if matches.is_empty() {
+            err
+        } else {
+            KernelError::InvalidArgument(format!(
+                "invalid '{field}' '{trimmed}': pass the exact Bot ID (did you mean {}?)",
+                matches.join(", ")
+            ))
+        }
+    })
+}
 
-    let skills = if policy.is_unrestricted_skills() {
-        json!("all")
-    } else if policy.layers.len() == 1
-        && let Some(layer) = policy.layers.get(MOUNT_POLICY_LAYER)
-        && let Some(PolicyRule::AllowOnly { allow, deny }) = &layer.skills
-        && deny.is_empty()
-        && allow
-            .iter()
-            .all(|sel| matches!(sel, SkillSelector::Skill(_)))
-    {
-        let names: Vec<&str> = allow
-            .iter()
-            .filter_map(|sel| match sel {
-                SkillSelector::Skill(s) => Some(s.as_str()),
-                SkillSelector::Source(_) => None,
-            })
-            .collect();
-        json!(names)
-    } else {
-        json!("custom_policy")
-    };
+fn bot_not_found_with_hint(bots: &BotPool, missing: &BotId) -> Result<CapabilityOutput> {
+    let matches = matching_roster_bot_hints(bots, missing.as_str());
+    if matches.is_empty() {
+        return Err(KernelError::BotNotFound(missing.clone()));
+    }
+    let msg = format!(
+        "bot '{missing}' not found; pass the exact Bot ID (did you mean {}?)",
+        matches.join(", ")
+    );
+    Ok(CapabilityOutput::error(vec![Part::text(
+        format_capability_error("bot_not_found", &msg),
+    )]))
+}
 
-    (groups, skills)
+fn matching_roster_bot_hints(bots: &BotPool, query: &str) -> Vec<String> {
+    bots.roster_snapshot()
+        .iter()
+        .filter(|b| b.name.eq_ignore_ascii_case(query))
+        .map(|b| format!("'{}' ({})", b.id, b.name))
+        .collect()
+}
+
+fn encode_bot_cursor_token(cursor: &BotCursor) -> String {
+    let raw = format!("{}:{}", cursor.updated_at, cursor.id);
+    URL_SAFE_NO_PAD.encode(raw.as_bytes())
+}
+
+fn decode_bot_cursor_token(token: &str) -> Result<BotCursor> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "invalid 'cursor': expected non-empty opaque pagination token from a previous 'next_cursor'"
+                .to_owned(),
+        ));
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(trimmed).map_err(|_| {
+        KernelError::InvalidArgument(
+            "invalid 'cursor': malformed pagination token (copy 'next_cursor' verbatim)".to_owned(),
+        )
+    })?;
+    let decoded = std::str::from_utf8(&bytes).map_err(|_| {
+        KernelError::InvalidArgument(
+            "invalid 'cursor': malformed pagination token (copy 'next_cursor' verbatim)".to_owned(),
+        )
+    })?;
+    let Some((ts_str, id_str)) = decoded.split_once(':') else {
+        return Err(KernelError::InvalidArgument(
+            "invalid 'cursor': malformed pagination token (copy 'next_cursor' verbatim)".to_owned(),
+        ));
+    };
+    let updated_at = ts_str.parse::<i64>().map_err(|_| {
+        KernelError::InvalidArgument(
+            "invalid 'cursor': malformed pagination token (copy 'next_cursor' verbatim)".to_owned(),
+        )
+    })?;
+    let id = BotId::new(id_str).map_err(|_| {
+        KernelError::InvalidArgument(
+            "invalid 'cursor': malformed pagination token (copy 'next_cursor' verbatim)".to_owned(),
+        )
+    })?;
+    Ok(BotCursor { updated_at, id })
+}
+
+fn build_spawn_policy(
+    mount_groups: Option<Vec<String>>,
+    mount_skills: Option<Vec<String>>,
+) -> Option<BotPolicy> {
+    if mount_groups.is_none() && mount_skills.is_none() {
+        return None;
+    }
+    let mut layer = BotPolicyLayer::default();
+    if let Some(groups) = mount_groups {
+        layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(groups));
+    }
+    if let Some(skills) = mount_skills {
+        layer.skills = Some(PolicyRule::allow_skills(skills));
+    }
+    let mut layers = BTreeMap::new();
+    layers.insert(MOUNT_POLICY_LAYER.to_owned(), layer);
+    Some(BotPolicy {
+        layers,
+        ..BotPolicy::default()
+    })
+}
+
+fn build_spawn_receipt(record: &crate::store::BotRecord) -> Value {
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("bot_id".to_owned(), json!(record.id));
+    receipt.insert("name".to_owned(), json!(record.name));
+    receipt.insert("role".to_owned(), json!(record.role));
+    if let Some(ref model) = record.model {
+        receipt.insert("model".to_owned(), json!(model));
+    }
+    if let Some(effort) = record.reasoning_effort {
+        receipt.insert("reasoning_effort".to_owned(), json!(effort));
+    }
+    if !record.labels.is_empty() {
+        receipt.insert("labels".to_owned(), json!(record.labels));
+    }
+    receipt.insert("status".to_owned(), json!(record.status));
+    receipt.insert(
+        "mounted_groups".to_owned(),
+        json!(record.policy.mounted_groups_summary()),
+    );
+    receipt.insert(
+        "mounted_skills".to_owned(),
+        json!(record.policy.mounted_skills_summary()),
+    );
+    Value::Object(receipt)
+}
+
+fn build_patch_receipt(
+    updated: &crate::store::BotRecord,
+    updated_fields: &[&'static str],
+    effective_status: BotStatus,
+    applies_on: &str,
+    message_delivered: bool,
+) -> Value {
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("bot_id".to_owned(), json!(updated.id));
+    receipt.insert("updated_fields".to_owned(), json!(updated_fields));
+    receipt.insert(
+        "mounted_groups".to_owned(),
+        json!(updated.policy.mounted_groups_summary()),
+    );
+    receipt.insert(
+        "mounted_skills".to_owned(),
+        json!(updated.policy.mounted_skills_summary()),
+    );
+    if let Some(ref model) = updated.model {
+        receipt.insert("model".to_owned(), json!(model));
+    }
+    if let Some(effort) = updated.reasoning_effort {
+        receipt.insert("reasoning_effort".to_owned(), json!(effort));
+    }
+    if !updated.labels.is_empty() {
+        receipt.insert("labels".to_owned(), json!(updated.labels));
+    }
+    receipt.insert("status".to_owned(), json!(effective_status));
+    receipt.insert("applies_on".to_owned(), json!(applies_on));
+    if message_delivered {
+        receipt.insert("message_delivered".to_owned(), json!(true));
+    }
+    Value::Object(receipt)
 }
 
 fn message_text_schema(description: &str) -> Value {
@@ -1248,20 +1487,337 @@ async fn resolve_optional_message_parts(
         })
 }
 
-enum MountFieldPatch {
+enum InstructionsMutation {
     Keep,
-    Clear,
-    Set(Vec<String>),
+    Replace(FieldPatch<String>),
+    Append(String),
 }
 
-fn parse_mount_field_patch(
-    raw: Option<&Value>,
+enum MountMutation {
+    Keep,
+    Clear,
+    Replace(Vec<String>),
+    Delta {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+}
+
+impl MountMutation {
+    fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+
+    fn restricts_or_mutates(&self) -> bool {
+        matches!(self, Self::Replace(_) | Self::Delta { .. })
+    }
+
+    fn requested_additions(&self) -> Option<&[String]> {
+        match self {
+            Self::Replace(items) => Some(items),
+            Self::Delta { add, .. } if !add.is_empty() => Some(add),
+            Self::Keep | Self::Clear | Self::Delta { .. } => None,
+        }
+    }
+}
+
+struct ParsedPatchBotArgs {
+    name: Option<String>,
+    role: Option<String>,
+    instructions_mutation: InstructionsMutation,
+    model: FieldPatch<String>,
+    reasoning_effort: FieldPatch<ReasoningEffort>,
+    labels: BTreeMap<String, Option<String>>,
+    groups_mutation: MountMutation,
+    skills_mutation: MountMutation,
+    updated_fields: Vec<&'static str>,
+}
+
+fn parse_patch_bot_args(args: &Value) -> Result<ParsedPatchBotArgs> {
+    let name = parse_optional_string(args, "name")?;
+    let role = parse_optional_string(args, "role")?;
+    let instructions_mutation = parse_instructions_mutation(args)?;
+    let model = parse_string_field_patch(args, "model")?;
+    let reasoning_effort = match args.get("reasoning_effort") {
+        None => FieldPatch::Unchanged,
+        Some(Value::Null) => FieldPatch::Clear,
+        Some(val) => FieldPatch::Set(
+            serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+            })?,
+        ),
+    };
+    let labels = parse_optional_label_patch_map(args)?;
+    let groups_mutation = parse_mount_mutation(
+        args,
+        "groups",
+        "add_groups",
+        "remove_groups",
+        parse_group_name_list,
+        true,
+    )?;
+    let skills_mutation = parse_mount_mutation(
+        args,
+        "skills",
+        "add_skills",
+        "remove_skills",
+        parse_skill_name_list,
+        false,
+    )?;
+
+    let mut updated_fields = Vec::new();
+    if name.is_some() {
+        updated_fields.push("name");
+    }
+    if role.is_some() {
+        updated_fields.push("role");
+    }
+    if !matches!(instructions_mutation, InstructionsMutation::Keep) {
+        updated_fields.push("instructions");
+    }
+    if !model.is_unchanged() {
+        updated_fields.push("model");
+    }
+    if !reasoning_effort.is_unchanged() {
+        updated_fields.push("reasoning_effort");
+    }
+    if !labels.is_empty() {
+        updated_fields.push("labels");
+    }
+    if !groups_mutation.is_keep() {
+        updated_fields.push("groups");
+    }
+    if !skills_mutation.is_keep() {
+        updated_fields.push("skills");
+    }
+
+    Ok(ParsedPatchBotArgs {
+        name,
+        role,
+        instructions_mutation,
+        model,
+        reasoning_effort,
+        labels,
+        groups_mutation,
+        skills_mutation,
+        updated_fields,
+    })
+}
+
+fn parse_instructions_mutation(args: &Value) -> Result<InstructionsMutation> {
+    let has_replace = args.get("instructions").is_some();
+    let has_append = args.get("append_instructions").is_some();
+    if has_replace && has_append {
+        return Err(KernelError::InvalidArgument(
+            "pass either 'instructions' (full replacement) or 'append_instructions' (incremental), not both"
+                .to_owned(),
+        ));
+    }
+    if has_replace {
+        return Ok(InstructionsMutation::Replace(parse_string_field_patch(
+            args,
+            "instructions",
+        )?));
+    }
+    if let Some(raw) = args.get("append_instructions") {
+        let trimmed = raw
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                KernelError::InvalidArgument(
+                    "invalid 'append_instructions': expected non-empty string".to_owned(),
+                )
+            })?;
+        return Ok(InstructionsMutation::Append(trimmed.to_owned()));
+    }
+    Ok(InstructionsMutation::Keep)
+}
+
+fn resolve_instructions_mutation(
+    mutation: InstructionsMutation,
+    existing: Option<&str>,
+) -> FieldPatch<String> {
+    match mutation {
+        InstructionsMutation::Keep => FieldPatch::Unchanged,
+        InstructionsMutation::Replace(patch) => patch,
+        InstructionsMutation::Append(extra) => {
+            let combined = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(cur) => format!("{cur}\n\n{extra}"),
+                None => extra,
+            };
+            FieldPatch::Set(combined)
+        }
+    }
+}
+
+fn parse_mount_mutation(
+    args: &Value,
+    replace_key: &str,
+    add_key: &str,
+    remove_key: &str,
     parser: fn(&Value) -> Result<Vec<String>>,
-) -> Result<MountFieldPatch> {
-    match raw {
-        None => Ok(MountFieldPatch::Keep),
-        Some(Value::Null) => Ok(MountFieldPatch::Clear),
-        Some(val) => parser(val).map(MountFieldPatch::Set),
+    forbid_remove_kernel: bool,
+) -> Result<MountMutation> {
+    let has_replace = args.get(replace_key).is_some();
+    let has_add = args.get(add_key).is_some();
+    let has_remove = args.get(remove_key).is_some();
+    if has_replace && (has_add || has_remove) {
+        return Err(KernelError::InvalidArgument(format!(
+            "pass either '{replace_key}' (full replacement) or '{add_key}'/'{remove_key}' (incremental), not both"
+        )));
+    }
+    if let Some(val) = args.get(replace_key) {
+        return match val {
+            Value::Null => Ok(MountMutation::Clear),
+            other => parser(other).map(MountMutation::Replace),
+        };
+    }
+    if !has_add && !has_remove {
+        return Ok(MountMutation::Keep);
+    }
+
+    let add = match args.get(add_key) {
+        None => Vec::new(),
+        Some(val) => {
+            let parsed = parser(val)?;
+            if parsed.is_empty() {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid '{add_key}': expected at least one item"
+                )));
+            }
+            parsed
+        }
+    };
+    let remove = match args.get(remove_key) {
+        None => Vec::new(),
+        Some(val) => {
+            let parsed = parser(val)?;
+            if parsed.is_empty() {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid '{remove_key}': expected at least one item"
+                )));
+            }
+            if forbid_remove_kernel && parsed.iter().any(|g| g == KERNEL_GROUP_NAME) {
+                return Err(KernelError::InvalidArgument(
+                    "cannot remove reserved 'kernel' built-in group in 'remove_groups'".to_owned(),
+                ));
+            }
+            parsed
+        }
+    };
+    if let Some(dup) = add.iter().find(|item| remove.contains(item)) {
+        return Err(KernelError::InvalidArgument(format!(
+            "'{dup}' cannot appear in both '{add_key}' and '{remove_key}'"
+        )));
+    }
+    Ok(MountMutation::Delta { add, remove })
+}
+
+fn validate_requested_bot_groups(
+    capabilities: &Weak<CapabilityRegistry>,
+    groups: &[String],
+) -> Result<Option<CapabilityOutput>> {
+    let registry = capabilities.upgrade().ok_or(KernelError::ShuttingDown)?;
+    let online = registry.online_bot_group_names();
+    let candidates: Vec<&str> = online.iter().map(String::as_str).collect();
+    let mut fg_only = Vec::new();
+    let mut unknown = Vec::new();
+    for g in groups {
+        if g == KERNEL_GROUP_NAME || online.binary_search(g).is_ok() {
+            continue;
+        }
+        if registry.is_foreground_only_group(g) {
+            fg_only.push(g.as_str());
+        } else {
+            unknown.push(g.as_str());
+        }
+    }
+    if fg_only.is_empty() && unknown.is_empty() {
+        return Ok(None);
+    }
+
+    let available_suffix = format_available_list("available Bot groups", &candidates);
+    if !fg_only.is_empty() {
+        let formatted: Vec<String> = fg_only
+            .iter()
+            .map(|name| format_name_with_suggestion(name, &candidates))
+            .collect();
+        let msg = format!(
+            "Foreground-only capability group(s) cannot be mounted on a Bot: {}{available_suffix}",
+            formatted.join(", ")
+        );
+        return Ok(Some(CapabilityOutput::error(vec![Part::text(
+            format_capability_error("invalid_argument", &msg),
+        )])));
+    }
+    let formatted: Vec<String> = unknown
+        .iter()
+        .map(|name| format_name_with_suggestion(name, &candidates))
+        .collect();
+    let msg = format!(
+        "unknown or offline Bot capability group(s): {}{available_suffix}",
+        formatted.join(", ")
+    );
+    Ok(Some(CapabilityOutput::error(vec![Part::text(
+        format_capability_error("unknown_group", &msg),
+    )])))
+}
+
+fn validate_requested_skills(
+    skills: &Weak<SkillRegistry>,
+    requested: &[String],
+) -> Result<Option<CapabilityOutput>> {
+    let registry = upgrade_skills(skills)?;
+    let summaries = registry.list_summaries();
+    let candidates: Vec<&str> = summaries.iter().map(|s| s.name.as_str()).collect();
+    let unknown: Vec<&str> = requested
+        .iter()
+        .map(String::as_str)
+        .filter(|name| registry.get(name).is_none())
+        .collect();
+    if unknown.is_empty() {
+        return Ok(None);
+    }
+    let formatted: Vec<String> = unknown
+        .iter()
+        .map(|name| format_name_with_suggestion(name, &candidates))
+        .collect();
+    let available_suffix = format_available_list("available skills", &candidates);
+    let msg = format!(
+        "unknown skill(s): {}{available_suffix}",
+        formatted.join(", ")
+    );
+    Ok(Some(CapabilityOutput::error(vec![Part::text(
+        format_capability_error("unknown_skill", &msg),
+    )])))
+}
+
+fn format_name_with_suggestion(name: &str, candidates: &[&str]) -> String {
+    let suggestions = suggest_similar_names(name, candidates, 2);
+    if suggestions.is_empty() {
+        format!("'{name}'")
+    } else {
+        let joined = suggestions
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!("'{name}' (did you mean {joined}?)")
+    }
+}
+
+fn format_available_list(label: &str, candidates: &[&str]) -> String {
+    if candidates.is_empty() {
+        format!("; {label}: (none online)")
+    } else if candidates.len() <= MAX_AVAILABLE_HINT_ITEMS {
+        format!("; {label}: {}", candidates.join(", "))
+    } else {
+        format!(
+            "; {label}: {}, ... (+{} more)",
+            candidates[..MAX_AVAILABLE_HINT_ITEMS].join(", "),
+            candidates.len() - MAX_AVAILABLE_HINT_ITEMS
+        )
     }
 }
 
@@ -1271,13 +1827,48 @@ fn check_mounted_group_prerequisites(
 ) -> Result<Option<CapabilityOutput>> {
     let registry = capabilities.upgrade().ok_or(KernelError::ShuttingDown)?;
     let missing = registry.missing_group_prerequisites_for_bot(policy);
-    if missing.is_empty() {
+    Ok(format_prerequisite_error("group", missing))
+}
+
+fn check_mounted_skill_prerequisites(
+    capabilities: &Weak<CapabilityRegistry>,
+    skills: &Weak<SkillRegistry>,
+    policy: &BotPolicy,
+) -> Result<Option<CapabilityOutput>> {
+    let Some(layer) = policy.layers.get(MOUNT_POLICY_LAYER) else {
         return Ok(None);
+    };
+    let Some(PolicyRule::AllowOnly { allow, .. }) = layer.skills.as_ref() else {
+        return Ok(None);
+    };
+    let skill_registry = upgrade_skills(skills)?;
+    let cap_registry = capabilities.upgrade().ok_or(KernelError::ShuttingDown)?;
+    let records: Vec<_> = allow
+        .iter()
+        .filter_map(|sel| match sel {
+            SkillSelector::Skill(name) => skill_registry.get(name),
+            SkillSelector::Source(_) => None,
+        })
+        .collect();
+    let pairs: Vec<(&str, &[proto::InterfaceRequirement])> = records
+        .iter()
+        .map(|rec| (rec.name.as_str(), rec.requires.as_slice()))
+        .collect();
+    let missing = cap_registry.missing_skill_prerequisites_for_bot(policy, &pairs);
+    Ok(format_prerequisite_error("skill", missing))
+}
+
+fn format_prerequisite_error(
+    subject_kind: &str,
+    missing: Vec<(String, Vec<MissingGroupPrerequisite>)>,
+) -> Option<CapabilityOutput> {
+    if missing.is_empty() {
+        return None;
     }
     let mut details = Vec::with_capacity(missing.len());
     let mut has_online_fix = false;
     let mut has_offline_provider = false;
-    for (group, reqs) in missing {
+    for (subject, reqs) in missing {
         let parts: Vec<String> = reqs
             .into_iter()
             .map(|item| match item {
@@ -1299,60 +1890,43 @@ fn check_mounted_group_prerequisites(
                 }
             })
             .collect();
-        details.push(format!("group '{group}' requires {}", parts.join(", ")));
+        details.push(format!(
+            "{subject_kind} '{subject}' requires {}",
+            parts.join(", ")
+        ));
     }
     let guidance = match (has_online_fix, has_offline_provider) {
-        (true, false) => "include the required capability group(s) in 'groups'.",
+        (true, false) => "include the required capability group(s) in 'groups' or 'add_groups'.",
         (false, true) => {
-            "the required companion service is currently offline; omit the unavailable group or wait until the service reconnects."
+            "the required companion service is currently offline; omit the unavailable item or wait until the service reconnects."
         }
         (true, true) => {
-            "include the available companion group(s) in 'groups', and wait for any offline companion service to reconnect before mounting groups that require it."
+            "include the available companion group(s) in 'groups' or 'add_groups', and wait for any offline companion service to reconnect before mounting items that require it."
         }
         (false, false) => "check the required companion capability groups.",
     };
     let msg = format!("{}; {guidance}", details.join("; "));
-    Ok(Some(CapabilityOutput::error(vec![Part::text(
+    Some(CapabilityOutput::error(vec![Part::text(
         format_capability_error("missing_prerequisite", &msg),
-    )])))
+    )]))
 }
 
-async fn build_mount_policy_patch(
-    bots: &BotPool,
-    bot_id: &proto::BotId,
-    groups_patch: MountFieldPatch,
-    skills_patch: MountFieldPatch,
-) -> Result<(Option<BotPolicyPatch>, Option<BotPolicy>)> {
-    if matches!(groups_patch, MountFieldPatch::Keep)
-        && matches!(skills_patch, MountFieldPatch::Keep)
-    {
-        return Ok((None, None));
+fn build_mount_policy_patch_from_existing(
+    existing_policy: &BotPolicy,
+    groups_mutation: &MountMutation,
+    skills_mutation: &MountMutation,
+) -> (Option<BotPolicyPatch>, Option<BotPolicy>) {
+    if groups_mutation.is_keep() && skills_mutation.is_keep() {
+        return (None, None);
     }
-    let existing = bots
-        .get(bot_id)
-        .await?
-        .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
-    let mut layer = existing
-        .policy
+    let mut layer = existing_policy
         .layers
         .get(MOUNT_POLICY_LAYER)
         .cloned()
         .unwrap_or_default();
 
-    match groups_patch {
-        MountFieldPatch::Keep => {}
-        MountFieldPatch::Clear => layer.capabilities = None,
-        MountFieldPatch::Set(groups) => {
-            layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(groups));
-        }
-    }
-    match skills_patch {
-        MountFieldPatch::Keep => {}
-        MountFieldPatch::Clear => layer.skills = None,
-        MountFieldPatch::Set(skills) => {
-            layer.skills = Some(PolicyRule::allow_skills(skills));
-        }
-    }
+    apply_group_mutation(&mut layer.capabilities, groups_mutation);
+    apply_skill_mutation(&mut layer.skills, skills_mutation);
 
     let mut layers = BTreeMap::new();
     layers.insert(
@@ -1363,9 +1937,111 @@ async fn build_mount_policy_patch(
         layers,
         ..BotPolicyPatch::default()
     };
-    let mut preview = existing.policy;
+    let mut preview = existing_policy.clone();
     preview.apply_patch(&patch);
-    Ok((Some(patch), Some(preview)))
+    (Some(patch), Some(preview))
+}
+
+fn apply_group_mutation(
+    rule: &mut Option<PolicyRule<CapabilitySelector>>,
+    mutation: &MountMutation,
+) {
+    match mutation {
+        MountMutation::Keep => {}
+        MountMutation::Clear => *rule = None,
+        MountMutation::Replace(groups) => {
+            *rule = Some(PolicyRule::allow_groups_with_kernel(groups.iter().cloned()));
+        }
+        MountMutation::Delta { add, remove } => match rule {
+            None => {
+                if !remove.is_empty() {
+                    *rule = Some(PolicyRule::All {
+                        deny: remove
+                            .iter()
+                            .cloned()
+                            .map(CapabilitySelector::Group)
+                            .collect(),
+                    });
+                }
+            }
+            Some(PolicyRule::All { deny }) => {
+                for g in add {
+                    deny.retain(|sel| !matches!(sel, CapabilitySelector::Group(name) if name == g));
+                }
+                for g in remove {
+                    let sel = CapabilitySelector::Group(g.clone());
+                    if !deny.contains(&sel) {
+                        deny.push(sel);
+                    }
+                }
+                if deny.is_empty() {
+                    *rule = None;
+                }
+            }
+            Some(PolicyRule::AllowOnly { allow, deny }) => {
+                let kernel_sel = CapabilitySelector::Group(KERNEL_GROUP_NAME.to_owned());
+                if !allow.contains(&kernel_sel) {
+                    allow.insert(0, kernel_sel);
+                }
+                for g in remove {
+                    allow
+                        .retain(|sel| !matches!(sel, CapabilitySelector::Group(name) if name == g));
+                }
+                for g in add {
+                    let sel = CapabilitySelector::Group(g.clone());
+                    deny.retain(|d| d != &sel);
+                    if !allow.contains(&sel) {
+                        allow.push(sel);
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn apply_skill_mutation(rule: &mut Option<PolicyRule<SkillSelector>>, mutation: &MountMutation) {
+    match mutation {
+        MountMutation::Keep => {}
+        MountMutation::Clear => *rule = None,
+        MountMutation::Replace(skills) => {
+            *rule = Some(PolicyRule::allow_skills(skills.iter().cloned()));
+        }
+        MountMutation::Delta { add, remove } => match rule {
+            None => {
+                if !remove.is_empty() {
+                    *rule = Some(PolicyRule::All {
+                        deny: remove.iter().cloned().map(SkillSelector::Skill).collect(),
+                    });
+                }
+            }
+            Some(PolicyRule::All { deny }) => {
+                for s in add {
+                    deny.retain(|sel| !matches!(sel, SkillSelector::Skill(name) if name == s));
+                }
+                for s in remove {
+                    let sel = SkillSelector::Skill(s.clone());
+                    if !deny.contains(&sel) {
+                        deny.push(sel);
+                    }
+                }
+                if deny.is_empty() {
+                    *rule = None;
+                }
+            }
+            Some(PolicyRule::AllowOnly { allow, deny }) => {
+                for s in remove {
+                    allow.retain(|sel| !matches!(sel, SkillSelector::Skill(name) if name == s));
+                }
+                for s in add {
+                    let sel = SkillSelector::Skill(s.clone());
+                    deny.retain(|d| d != &sel);
+                    if !allow.contains(&sel) {
+                        allow.push(sel);
+                    }
+                }
+            }
+        },
+    }
 }
 
 fn parse_optional_mount_groups(args: &Value) -> Result<Option<Vec<String>>> {

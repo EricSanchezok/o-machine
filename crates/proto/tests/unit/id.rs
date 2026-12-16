@@ -107,6 +107,8 @@ fn bot_label_validators_extension_prefix_and_bot_updated_signal() -> TestResult 
             model: Some("smart".to_owned()),
             reasoning_effort: Some(ReasoningEffort::High),
             labels: normalized,
+            mounted_groups: proto::MountedScope::All,
+            mounted_skills: proto::MountedScope::All,
             status: BotStatus::Idle,
             status_note: None,
             updated_at: 42,

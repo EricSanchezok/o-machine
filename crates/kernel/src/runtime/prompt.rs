@@ -83,13 +83,13 @@ pub(crate) fn render_delegatable_capability_groups(
         surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT),
     ) {
         (true, true) => format!(
-            "\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` or `{KERNEL_CAPABILITY_PATCH_BOT}` (`groups`) to scope a Bot's capabilities:"
+            "\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` (`groups`) or `{KERNEL_CAPABILITY_PATCH_BOT}` (`add_groups`/`remove_groups`/`groups`) to manage a Bot's capabilities:"
         ),
         (true, false) => format!(
             "\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` (`groups`) to scope a Bot's capabilities:"
         ),
         (false, true) => format!(
-            "\nPass these exact group names in `{KERNEL_CAPABILITY_PATCH_BOT}` (`groups`) to scope a Bot's capabilities:"
+            "\nPass these exact group names in `{KERNEL_CAPABILITY_PATCH_BOT}` (`add_groups`/`remove_groups`/`groups`) to manage a Bot's capabilities:"
         ),
         (false, false) => String::new(),
     };

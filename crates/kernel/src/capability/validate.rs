@@ -512,7 +512,7 @@ pub(super) fn build_not_found_rejection(
 /// 1. Exact case-insensitive match or exact suffix match after `"__"` (catches omitted `<group>__` prefixes).
 /// 2. Partial suffix/substring match on the raw capability/field segment.
 /// 3. Small optimal-string-alignment (Damerau-Levenshtein) edit distance.
-pub(super) fn suggest_similar_names(query: &str, candidates: &[&str], limit: usize) -> Vec<String> {
+pub(crate) fn suggest_similar_names(query: &str, candidates: &[&str], limit: usize) -> Vec<String> {
     let needle = query.trim();
     if needle.is_empty() || candidates.is_empty() || limit == 0 {
         return Vec::new();

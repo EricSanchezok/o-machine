@@ -17,9 +17,7 @@ use proto::capability::{AgentExposure, CapabilityGroupSummary, KERNEL_GROUP_NAME
 use proto::control::{BotSpawnRequest, BotTalkRequest};
 use proto::event::{Part, Priority};
 use proto::identity::FieldPatch;
-use proto::policy::{
-    BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule,
-};
+use proto::policy::{BotPolicy, BotPolicyLayer, BotPolicyPatch, MOUNT_POLICY_LAYER, MountedScope};
 use proto::store::{BotPatch, BotQuery, BotRecord, BotStatus, BotSummary as ProtoBotSummary};
 
 use crate::contract::{
@@ -224,23 +222,10 @@ fn extract_project_ref(labels: &BTreeMap<String, String>) -> Option<BotProjectRe
     })
 }
 
-fn extract_mounted_groups(policy: &BotPolicy) -> Option<Vec<String>> {
-    let layer = policy.layers.get(MOUNT_POLICY_LAYER)?;
-    let rule = layer.capabilities.as_ref()?;
-    match rule {
-        PolicyRule::AllowOnly { allow, .. } => {
-            let groups = allow
-                .iter()
-                .filter_map(|sel| match sel {
-                    CapabilitySelector::Group(name) if name != KERNEL_GROUP_NAME => {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            Some(groups)
-        }
-        PolicyRule::All { .. } => None,
+fn mounted_allowlist_groups(policy: &BotPolicy) -> Option<Vec<String>> {
+    match policy.mounted_groups_summary() {
+        MountedScope::AllowList(groups) => Some(groups),
+        MountedScope::All | MountedScope::AllExcept(_) | MountedScope::CustomPolicy => None,
     }
 }
 
@@ -270,7 +255,7 @@ pub(super) fn map_proto_detail(record: &BotRecord) -> BotDetail {
         model: record.model.clone(),
         reasoning_effort: record.reasoning_effort.map(from_proto_reasoning_effort),
         project: extract_project_ref(&record.labels),
-        mounted_groups: extract_mounted_groups(&record.policy),
+        mounted_groups: mounted_allowlist_groups(&record.policy),
         status: map_bot_status(record.status),
         status_note: record.status_note.clone(),
         total_usage: BotUsageSummary {
@@ -932,7 +917,7 @@ impl HomieRuntime {
         let mut layer_patch = BTreeMap::new();
         if let Some(proj) = next_project {
             let catalog = self.list_bot_capability_groups().await?;
-            let current_non_ws = extract_mounted_groups(&current.policy);
+            let current_non_ws = mounted_allowlist_groups(&current.policy);
             let explicit = input
                 .capability_groups
                 .as_deref()
@@ -956,7 +941,7 @@ impl HomieRuntime {
                 .filter(|g| g.is_workspace)
                 .map(|g| g.name.as_str())
                 .collect();
-            if let Some(prev_groups) = extract_mounted_groups(&current.policy) {
+            if let Some(prev_groups) = mounted_allowlist_groups(&current.policy) {
                 let remaining: Vec<String> = prev_groups
                     .into_iter()
                     .filter(|g| !all_ws_names.contains(g.as_str()))

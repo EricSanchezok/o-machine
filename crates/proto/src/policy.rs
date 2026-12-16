@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::capability::{KERNEL_GROUP_NAME, is_valid_encoded_capability_name, is_valid_group_name};
 use crate::hook::is_valid_hook_id;
@@ -549,6 +551,93 @@ impl BotPolicy {
         })
     }
 
+    /// Projects this policy's effective capability-group mount scope independently of non-capability
+    /// dimensions (hooks, slots, skills).
+    #[must_use]
+    pub fn mounted_groups_summary(&self) -> MountedScope {
+        let mut cap_layers = self
+            .layers
+            .iter()
+            .filter_map(|(name, layer)| layer.capabilities.as_ref().map(|rule| (name, rule)));
+        let Some((first_name, first_rule)) = cap_layers.next() else {
+            return MountedScope::All;
+        };
+        if cap_layers.next().is_some() || first_name != MOUNT_POLICY_LAYER {
+            return MountedScope::CustomPolicy;
+        }
+        match first_rule {
+            PolicyRule::All { deny } => {
+                if deny.is_empty() {
+                    return MountedScope::All;
+                }
+                let mut excluded = Vec::with_capacity(deny.len());
+                for sel in deny {
+                    match sel {
+                        CapabilitySelector::Group(g) if g != KERNEL_GROUP_NAME => {
+                            excluded.push(g.clone());
+                        }
+                        _ => return MountedScope::CustomPolicy,
+                    }
+                }
+                MountedScope::AllExcept(excluded)
+            }
+            PolicyRule::AllowOnly { allow, deny } if deny.is_empty() => {
+                let mut groups = Vec::with_capacity(allow.len());
+                for sel in allow {
+                    match sel {
+                        CapabilitySelector::Group(g) if g == KERNEL_GROUP_NAME => {}
+                        CapabilitySelector::Group(g) => groups.push(g.clone()),
+                        _ => return MountedScope::CustomPolicy,
+                    }
+                }
+                MountedScope::AllowList(groups)
+            }
+            PolicyRule::AllowOnly { .. } => MountedScope::CustomPolicy,
+        }
+    }
+
+    /// Projects this policy's effective skill mount scope independently of non-skill dimensions
+    /// (capabilities, hooks, slots).
+    #[must_use]
+    pub fn mounted_skills_summary(&self) -> MountedScope {
+        let mut skill_layers = self
+            .layers
+            .iter()
+            .filter_map(|(name, layer)| layer.skills.as_ref().map(|rule| (name, rule)));
+        let Some((first_name, first_rule)) = skill_layers.next() else {
+            return MountedScope::All;
+        };
+        if skill_layers.next().is_some() || first_name != MOUNT_POLICY_LAYER {
+            return MountedScope::CustomPolicy;
+        }
+        match first_rule {
+            PolicyRule::All { deny } => {
+                if deny.is_empty() {
+                    return MountedScope::All;
+                }
+                let mut excluded = Vec::with_capacity(deny.len());
+                for sel in deny {
+                    match sel {
+                        SkillSelector::Skill(s) => excluded.push(s.clone()),
+                        SkillSelector::Source(_) => return MountedScope::CustomPolicy,
+                    }
+                }
+                MountedScope::AllExcept(excluded)
+            }
+            PolicyRule::AllowOnly { allow, deny } if deny.is_empty() => {
+                let mut skills = Vec::with_capacity(allow.len());
+                for sel in allow {
+                    match sel {
+                        SkillSelector::Skill(s) => skills.push(s.clone()),
+                        SkillSelector::Source(_) => return MountedScope::CustomPolicy,
+                    }
+                }
+                MountedScope::AllowList(skills)
+            }
+            PolicyRule::AllowOnly { .. } => MountedScope::CustomPolicy,
+        }
+    }
+
     /// Validates, normalizes, and folds empty layers out of this policy.
     pub fn normalize(&self) -> Result<Self, String> {
         let mut normalized_layers = BTreeMap::new();
@@ -645,4 +734,89 @@ pub fn is_valid_policy_layer_name(name: &str) -> bool {
         && name.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
         })
+}
+
+/// Compact projection of one Bot policy mount dimension (capability groups or skills).
+///
+/// Wire JSON representation:
+/// - `All` -> `"all"`
+/// - `AllowList(items)` -> `["item_1", ...]`
+/// - `AllExcept(denied)` -> `{"except": ["item_1", ...]}`
+/// - `CustomPolicy` -> `"custom_policy"`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MountedScope {
+    /// All eligible groups or skills permitted (no layer restricts this dimension).
+    #[default]
+    All,
+    /// Explicit `"mount"` layer allowlist (excluding the always-included `"kernel"` group).
+    AllowList(Vec<String>),
+    /// Unrestricted `"mount"` rule excluding specific groups or skills (`All { deny }`).
+    AllExcept(Vec<String>),
+    /// Multi-layer, mixed allow+deny, or tool/source-level custom policy.
+    CustomPolicy,
+}
+
+impl Serialize for MountedScope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::AllowList(items) => items.serialize(serializer),
+            Self::AllExcept(denied) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("except", denied)?;
+                map.end()
+            }
+            Self::CustomPolicy => serializer.serialize_str("custom_policy"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MountedScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MountedScopeVisitor;
+
+        impl<'de> Visitor<'de> for MountedScopeVisitor {
+            type Value = MountedScope;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    r#""all", "custom_policy", a string array of names, or {"except": [...]}"#,
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "all" => Ok(MountedScope::All),
+                    "custom_policy" => Ok(MountedScope::CustomPolicy),
+                    other => Err(E::unknown_variant(other, &["all", "custom_policy"])),
+                }
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    items.push(item);
+                }
+                Ok(MountedScope::AllowList(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut except: Option<Vec<String>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "except" {
+                        if except.is_some() {
+                            return Err(serde::de::Error::duplicate_field("except"));
+                        }
+                        except = Some(map.next_value()?);
+                    } else {
+                        return Err(serde::de::Error::unknown_field(&key, &["except"]));
+                    }
+                }
+                let denied = except.ok_or_else(|| serde::de::Error::missing_field("except"))?;
+                Ok(MountedScope::AllExcept(denied))
+            }
+        }
+
+        deserializer.deserialize_any(MountedScopeVisitor)
+    }
 }

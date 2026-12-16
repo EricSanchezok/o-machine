@@ -17,8 +17,8 @@ use kernel::store::{
 };
 use kernel::telemetry::{Telemetry, Usage, UsageSummary};
 use kernel::{KernelError, OracleErrorKind};
-use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
-use proto::event::{BlobData, EventKind, Part, Priority};
+use proto::capability::{AgentExposure, CapabilityCall, CapabilitySpec, InterruptPolicy};
+use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority};
 use proto::{BlobId, BotId, SourceId};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -2972,5 +2972,345 @@ async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution(
         !bot_sys.contains("ext:workspace:root") && !bot_sys.contains("/repo2"),
         "Zone B0 must not serialize raw Bot.labels into system prompt"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn patch_bot_incremental_wakeup_validation_roster_visibility_and_opaque_cursor() -> TestResult
+{
+    let h = TestHarness::new();
+    for (group, exposure, tool) in [
+        ("ext_embodied_body", AgentExposure::Bot, "observe"),
+        ("ext_todo_todo", AgentExposure::Bot, "set"),
+        ("ext_memory_mem", AgentExposure::Both, "recall"),
+        ("ext_scheduler_jobs", AgentExposure::Foreground, "list"),
+    ] {
+        h.kernel.capabilities().register_group(
+            CapabilityGroupMeta {
+                name: group.to_owned(),
+                exposure,
+                interface: None,
+                claim: Some(format!("Group {group}")),
+                instructions: None,
+                requires: Vec::new(),
+            },
+            vec![Arc::new(StaticCapability {
+                spec: CapabilitySpec {
+                    name: tool.to_owned(),
+                    description: "probe".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
+                },
+                output: "ok".to_owned(),
+            })],
+        )?;
+    }
+
+    let (session, _rx) = h.connect_channel("cli:orch", "cli", "tok-orch")?;
+
+    // Turn 1: test fail-closed unknown group + Foreground-only group + valid spawns for pagination.
+    send_text_frame(&h, &session, "o1", "setup bots").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "sp_bad_group",
+                    "spawn",
+                    json!({
+                        "name": "bad",
+                        "role": "Bad",
+                        "groups": ["todo"]
+                    }),
+                ),
+                CapabilityCall::new(
+                    "sp_fg_only",
+                    "spawn",
+                    json!({
+                        "name": "fgonly",
+                        "role": "Bad",
+                        "groups": ["ext_scheduler_jobs"]
+                    }),
+                ),
+                CapabilityCall::new(
+                    "sp_emily",
+                    "spawn",
+                    json!({
+                        "name": "emily",
+                        "role": "Minecraft companion",
+                        "instructions": "Be friendly in game.",
+                        "groups": ["ext_embodied_body"]
+                    }),
+                ),
+                CapabilityCall::new(
+                    "sp_helper",
+                    "spawn",
+                    json!({
+                        "name": "helper",
+                        "role": "Second bot for cursor pagination"
+                    }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("created")));
+    h.kernel.step().await?;
+
+    let roster = h.kernel.bots().roster_snapshot();
+    assert_eq!(roster.len(), 2);
+    let emily_id = roster
+        .iter()
+        .find(|b| b.name == "emily")
+        .ok_or("missing emily")?
+        .id
+        .clone();
+
+    // Turn 2: Foreground sees `mounted_groups` in `<runtime_snapshot>`, tests validation guards
+    // (roster name hint, message-only patch_bot, mutually exclusive groups+add_groups, kernel removal,
+    // unknown add_groups must NOT wake Bot), then incrementally patches + atomically wakes `emily`.
+    send_text_frame(&h, &session, "o2", "upgrade emily").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "pb_name_hint",
+                    "patch_bot",
+                    json!({ "bot_id": "emily", "add_groups": ["ext_todo_todo"] }),
+                ),
+                CapabilityCall::new(
+                    "pb_msg_only",
+                    "patch_bot",
+                    json!({ "bot_id": emily_id.as_str(), "text": "only text" }),
+                ),
+                CapabilityCall::new(
+                    "pb_mutex",
+                    "patch_bot",
+                    json!({
+                        "bot_id": emily_id.as_str(),
+                        "groups": ["ext_todo_todo"],
+                        "add_groups": ["ext_memory_mem"]
+                    }),
+                ),
+                CapabilityCall::new(
+                    "pb_rm_kernel",
+                    "patch_bot",
+                    json!({ "bot_id": emily_id.as_str(), "remove_groups": ["kernel"] }),
+                ),
+                CapabilityCall::new(
+                    "pb_bad_wake",
+                    "patch_bot",
+                    json!({
+                        "bot_id": emily_id.as_str(),
+                        "add_groups": ["nonexistent_group"],
+                        "text": "should NOT be delivered"
+                    }),
+                ),
+            ],
+        }),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "pb_upgrade",
+            "patch_bot",
+            json!({
+                "bot_id": emily_id.as_str(),
+                "add_groups": ["ext_todo_todo", "ext_memory_mem"],
+                "append_instructions": "Use todo for multi-step builds.",
+                "text": "You now have todo and memory; start building."
+            }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "qb_detail",
+                    "query_bots",
+                    json!({ "bot_id": emily_id.as_str() }),
+                ),
+                CapabilityCall::new("qb_page1", "query_bots", json!({ "limit": 1 })),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("upgraded")));
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("building with todo")));
+    h.kernel.step().await?;
+    h.wait_until_bots_idle().await;
+
+    let fg_reqs = h.oracle.recorded_requests();
+    // Verify Turn 2 Foreground `<runtime_snapshot>` surfaced `mounted_groups` and `patch_bot` protocol rule.
+    let turn2_fg = fg_reqs
+        .iter()
+        .find(|r| {
+            r.model == "foreground"
+                && r.items.iter().any(|it| match it {
+                    EventKind::User { parts } => concat_parts_text(parts).contains("upgrade emily"),
+                    _ => false,
+                })
+        })
+        .ok_or("missing turn 2 fg req")?;
+    let fg_sys = concat_parts_text(&turn2_fg.system);
+    assert!(
+        fg_sys.contains("Use `patch_bot` to adjust an existing Bot's capabilities"),
+        "Foreground protocol must advertise patch_bot: {fg_sys}"
+    );
+    let snapshot = turn2_fg
+        .items
+        .iter()
+        .find_map(|it| match it {
+            EventKind::User { parts } => {
+                let t = concat_parts_text(parts);
+                t.contains("<runtime_snapshot>").then_some(t)
+            }
+            _ => None,
+        })
+        .ok_or("missing runtime_snapshot")?;
+    assert!(
+        snapshot.contains("\"mounted_groups\":[\"ext_embodied_body\"]"),
+        "Foreground <runtime_snapshot> must surface mounted_groups: {snapshot}"
+    );
+
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 80).await?;
+    let cap_res = |cid: &str| {
+        fg_events.iter().find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == cid => Some((*is_error, concat_parts_text(parts))),
+            _ => None,
+        })
+    };
+
+    let (e_bad, t_bad) = cap_res("sp_bad_group").ok_or("missing sp_bad_group")?;
+    assert!(e_bad && t_bad.contains("[unknown_group]") && t_bad.contains("'ext_todo_todo'"));
+    let (e_fgo, t_fgo) = cap_res("sp_fg_only").ok_or("missing sp_fg_only")?;
+    assert!(e_fgo && t_fgo.contains("Foreground-only"));
+    let (e_hint, t_hint) = cap_res("pb_name_hint").ok_or("missing pb_name_hint")?;
+    assert!(e_hint && t_hint.contains(emily_id.as_str()));
+    let (err_msg_only, text_msg_only) = cap_res("pb_msg_only").ok_or("missing pb_msg_only")?;
+    assert!(err_msg_only && text_msg_only.contains("use 'talk'"));
+    let (err_mutex, _) = cap_res("pb_mutex").ok_or("missing pb_mutex")?;
+    assert!(err_mutex);
+    let (err_rm_kernel, text_rm_kernel) = cap_res("pb_rm_kernel").ok_or("missing pb_rm_kernel")?;
+    assert!(err_rm_kernel && text_rm_kernel.contains("kernel"));
+    let (err_bad_wake, text_bad_wake) = cap_res("pb_bad_wake").ok_or("missing pb_bad_wake")?;
+    assert!(err_bad_wake && text_bad_wake.contains("[unknown_group]"));
+
+    let (e_up, t_up) = cap_res("pb_upgrade").ok_or("missing pb_upgrade")?;
+    assert!(!e_up, "expected pb_upgrade success, got: {t_up}");
+    let up_json: serde_json::Value = serde_json::from_str(&t_up)?;
+    assert_eq!(
+        up_json["mounted_groups"],
+        json!(["ext_embodied_body", "ext_todo_todo", "ext_memory_mem"])
+    );
+    assert_eq!(up_json["applies_on"], "this_run");
+    assert_eq!(up_json["message_delivered"], true);
+
+    let (e_det, t_det) = cap_res("qb_detail").ok_or("missing qb_detail")?;
+    assert!(!e_det);
+    let det_json: serde_json::Value = serde_json::from_str(&t_det)?;
+    assert_eq!(
+        det_json["instructions"],
+        "Be friendly in game.\n\nUse todo for multi-step builds."
+    );
+    assert_eq!(
+        det_json["mounted_groups"],
+        json!(["ext_embodied_body", "ext_todo_todo", "ext_memory_mem"])
+    );
+
+    let (e_p1, t_p1) = cap_res("qb_page1").ok_or("missing qb_page1")?;
+    assert!(!e_p1);
+    let p1_json: serde_json::Value = serde_json::from_str(&t_p1)?;
+    assert!(p1_json["items"][0].get("mounted_groups").is_some());
+    let next_cursor = p1_json["next_cursor"]
+        .as_str()
+        .ok_or("expected opaque string next_cursor")?
+        .to_owned();
+    assert!(!next_cursor.contains('{'));
+
+    // Verify Bot woke strictly once (NOT on failed pb_bad_wake) with all 3 capability groups mounted!
+    let bot_reqs: Vec<_> = fg_reqs.iter().filter(|r| r.model == "bot").collect();
+    assert_eq!(bot_reqs.len(), 1);
+    assert!(
+        bot_reqs[0]
+            .capability_names
+            .iter()
+            .any(|n| n == "ext_todo_todo__set")
+    );
+    assert!(
+        bot_reqs[0]
+            .capability_names
+            .iter()
+            .any(|n| n == "ext_memory_mem__recall")
+    );
+    assert!(
+        bot_reqs[0]
+            .capability_names
+            .iter()
+            .any(|n| n == "ext_embodied_body__observe")
+    );
+
+    // Turn 3: paginate with opaque cursor token + verify malformed cursor fails cleanly.
+    send_text_frame(&h, &session, "o3", "page 2").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "qb_page2",
+                    "query_bots",
+                    json!({ "cursor": next_cursor, "limit": 5 }),
+                ),
+                CapabilityCall::new(
+                    "qb_bad_tok",
+                    "query_bots",
+                    json!({ "cursor": "not-valid-base64!!!" }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("paged")));
+    h.kernel.step().await?;
+
+    let fg_events_after = h.events.list_since(Timeline::Foreground, 0, 120).await?;
+    let cap_res_after = |cid: &str| {
+        fg_events_after.iter().find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == cid => Some((*is_error, concat_parts_text(parts))),
+            _ => None,
+        })
+    };
+    let (e_p2, t_p2) = cap_res_after("qb_page2").ok_or("missing qb_page2")?;
+    assert!(!e_p2, "opaque cursor pagination failed: {t_p2}");
+    let p2_json: serde_json::Value = serde_json::from_str(&t_p2)?;
+    assert_eq!(p2_json["items"].as_array().map(Vec::len), Some(1));
+    assert!(p2_json.get("next_cursor").is_none());
+    let (err_bad_cursor, text_bad_cursor) =
+        cap_res_after("qb_bad_tok").ok_or("missing qb_bad_tok")?;
+    assert!(err_bad_cursor && text_bad_cursor.contains("malformed pagination token"));
     Ok(())
 }

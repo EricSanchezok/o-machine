@@ -348,6 +348,32 @@ fn groups_for_requirements_in_pool(
     minimal
 }
 
+fn describe_missing_prerequisites(
+    state: &RegistryState,
+    missing_reqs: &[&proto::InterfaceRequirement],
+) -> Vec<MissingGroupPrerequisite> {
+    let mut online_reqs = Vec::new();
+    let mut missing_items = Vec::new();
+    for &req in missing_reqs {
+        let candidates = groups_for_requirements_in_pool(
+            &state.group_interfaces,
+            &state.bot_all_specs,
+            std::slice::from_ref(req),
+        );
+        if candidates.is_empty() {
+            missing_items.push(MissingGroupPrerequisite::NoOnlineProvider(req.clone()));
+        } else {
+            online_reqs.push(req.clone());
+        }
+    }
+    for clause in
+        groups_for_requirements_in_pool(&state.group_interfaces, &state.bot_all_specs, &online_reqs)
+    {
+        missing_items.push(MissingGroupPrerequisite::OnlineAlternatives(clause));
+    }
+    missing_items
+}
+
 fn surface_supports_requirements(
     interfaces: &BTreeMap<String, proto::InterfaceContract>,
     sorted_capabilities: &[CapabilitySpec],
@@ -987,6 +1013,72 @@ impl CapabilityRegistry {
     /// Identifies explicitly permitted Bot groups dropped during fixed-point prerequisite pruning
     /// along with exact online alternative groups (or missing interface providers) needed to mount
     /// them.
+    /// Returns sorted names of all currently registered Bot-delegatable capability groups
+    /// (excluding the reserved `"kernel"` group).
+    pub(crate) fn online_bot_group_names(&self) -> Vec<String> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .groups
+            .iter()
+            .filter(|(name, rec)| name.as_str() != KERNEL_GROUP_NAME && rec.exposure.allows_bot())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns `true` when `name` is registered strictly as a `Foreground`-only capability group.
+    pub(crate) fn is_foreground_only_group(&self, name: &str) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .groups
+            .get(name)
+            .is_some_and(|rec| rec.exposure == AgentExposure::Foreground)
+    }
+
+    /// Computes unmet interface prerequisites for explicitly requested skills against `policy`'s
+    /// active (post-pruning) Bot capability groups.
+    pub(crate) fn missing_skill_prerequisites_for_bot(
+        &self,
+        policy: &BotPolicy,
+        explicit_skills: &[(&str, &[proto::InterfaceRequirement])],
+    ) -> Vec<(String, Vec<MissingGroupPrerequisite>)> {
+        if explicit_skills.is_empty() {
+            return Vec::new();
+        }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = resolve_active_bot_groups(&state.groups, Some(policy));
+        let mut report = Vec::new();
+        for &(skill_name, reqs) in explicit_skills {
+            if reqs.is_empty() {
+                continue;
+            }
+            let missing: Vec<&proto::InterfaceRequirement> = reqs
+                .iter()
+                .filter(|req| {
+                    !active_entries_satisfy_requirement(&state.groups, &active, None, req)
+                })
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let items = describe_missing_prerequisites(&state, &missing);
+            if !items.is_empty() {
+                report.push((skill_name.to_owned(), items));
+            }
+        }
+        report
+    }
+
+    /// Computes unmet interface prerequisites for capability groups permitted by `policy` that
+    /// would be pruned out during fixed-point resolution.
     pub(crate) fn missing_group_prerequisites_for_bot(
         &self,
         policy: &BotPolicy,
@@ -1041,28 +1133,7 @@ impl CapabilityRegistry {
             if effective_missing.is_empty() {
                 continue;
             }
-
-            let mut online_reqs = Vec::new();
-            let mut missing_items = Vec::new();
-            for req in effective_missing {
-                let candidates = groups_for_requirements_in_pool(
-                    &state.group_interfaces,
-                    &state.bot_all_specs,
-                    std::slice::from_ref(req),
-                );
-                if candidates.is_empty() {
-                    missing_items.push(MissingGroupPrerequisite::NoOnlineProvider(req.clone()));
-                } else {
-                    online_reqs.push(req.clone());
-                }
-            }
-            for clause in groups_for_requirements_in_pool(
-                &state.group_interfaces,
-                &state.bot_all_specs,
-                &online_reqs,
-            ) {
-                missing_items.push(MissingGroupPrerequisite::OnlineAlternatives(clause));
-            }
+            let missing_items = describe_missing_prerequisites(&state, &effective_missing);
             if !missing_items.is_empty() {
                 report.push(((*group_name).to_owned(), missing_items));
             }

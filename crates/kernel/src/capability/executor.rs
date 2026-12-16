@@ -5,13 +5,14 @@
 //! Single-step concurrent capability batch executor (`execute_batch`) guaranteeing ordered
 //! `Resource` lease safety, sliding `Heartbeat` idle watchdogs, and strict 1:1 `call_id` pairing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use proto::capability::{
     CapabilityCall, InterruptPolicy, InvocationChannel, KERNEL_CAPABILITY_READ_BLOB,
+    resolve_lock_keys,
 };
 use proto::control::BotCapabilityInvokeResponse;
 use proto::event::{EventKind, Part};
@@ -19,10 +20,12 @@ use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
 use proto::policy::BotPolicy;
 use proto::{Actor, SourceId, Value};
 use serde_json::json;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::run_with_idle_timeout;
+use crate::capability::lease::Resource;
 use crate::capability::offload::offload_oversized_parts;
 use crate::capability::registry::{
     Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
@@ -147,6 +150,7 @@ pub(crate) async fn execute_batch(
     let mut outcomes: Vec<Option<CallOutcome>> = vec![None; calls.len()];
     let mut fallback_access: Vec<ResourceAccess> = vec![ResourceAccess::default(); calls.len()];
     let mut task_indices: HashMap<tokio::task::Id, usize> = HashMap::with_capacity(calls.len());
+    let mut lock_frontiers: HashMap<Resource, watch::Receiver<bool>> = HashMap::new();
     let mut set = JoinSet::new();
     let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
     let shared_labels = deps
@@ -168,28 +172,27 @@ pub(crate) async fn execute_batch(
             &call.args,
         );
         if mode == ExecutionMode::Speculative && resolved.capability.spec().effect.is_deferrable() {
-            let staged_action = StagedAction {
-                call_id: call.call_id.clone(),
-                name: call.name.clone(),
-                args: call.args.clone(),
-                access: pre_access.clone(),
-            };
-            outcomes[idx] = Some(CallOutcome {
-                parts: vec![Part::text(format_staged_receipt(&call.name))],
-                is_error: false,
-                was_cancelled: false,
-                staged: true,
-                access: pre_access,
-                staged_action: Some(staged_action),
-            });
+            outcomes[idx] = Some(staged_call_outcome(call, pre_access));
             continue;
         }
+
+        let (predecessors, done_signal) =
+            chain_batch_lock_predecessors(&mut lock_frontiers, &resolved, &call.args);
 
         fallback_access[idx] = pre_access;
         let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
             .with_bot_policy(shared_policy.clone())
             .with_bot_labels(Arc::clone(&shared_labels));
-        let abort_handle = spawn_batch_call(&mut set, deps, idx, call, resolved, invoke_ctx);
+        let abort_handle = spawn_batch_call(
+            &mut set,
+            deps,
+            idx,
+            call,
+            resolved,
+            invoke_ctx,
+            predecessors,
+            done_signal,
+        );
         task_indices.insert(abort_handle.id(), idx);
     }
 
@@ -363,6 +366,74 @@ pub(crate) async fn execute_bot_capability(
     }
 }
 
+fn staged_call_outcome(call: &CapabilityCall, access: ResourceAccess) -> CallOutcome {
+    let staged_action = StagedAction {
+        call_id: call.call_id.clone(),
+        name: call.name.clone(),
+        args: call.args.clone(),
+        access: access.clone(),
+    };
+    CallOutcome {
+        parts: vec![Part::text(format_staged_receipt(&call.name))],
+        is_error: false,
+        was_cancelled: false,
+        staged: true,
+        access,
+        staged_action: Some(staged_action),
+    }
+}
+
+struct BatchLockSignal(Option<watch::Sender<bool>>);
+
+impl Drop for BatchLockSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Chains FIFO predecessor handles for calls sharing any resolved lock resource while leaving
+/// lock-disjoint calls completely unconstrained and concurrent.
+fn chain_batch_lock_predecessors(
+    frontiers: &mut HashMap<Resource, watch::Receiver<bool>>,
+    resolved: &ResolvedCapability,
+    args: &Value,
+) -> (Vec<watch::Receiver<bool>>, BatchLockSignal) {
+    let lock_resources = resolve_batch_lock_resources(resolved, args);
+    if lock_resources.is_empty() {
+        return (Vec::new(), BatchLockSignal(None));
+    }
+    let mut predecessors = Vec::new();
+    for res in &lock_resources {
+        if let Some(prev) = frontiers.get(res) {
+            predecessors.push(prev.clone());
+        }
+    }
+    let (tx, rx) = watch::channel(false);
+    for res in lock_resources {
+        frontiers.insert(res, rx.clone());
+    }
+    (predecessors, BatchLockSignal(Some(tx)))
+}
+
+fn resolve_batch_lock_resources(resolved: &ResolvedCapability, args: &Value) -> BTreeSet<Resource> {
+    let locks = &resolved.capability.spec().locks;
+    if locks.is_empty() {
+        return BTreeSet::new();
+    }
+    resolve_lock_keys(locks, args)
+        .into_iter()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .map(|key| Resource {
+            scope: resolved.scope.clone(),
+            key,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_batch_call(
     set: &mut JoinSet<(usize, CallOutcome)>,
     deps: BatchDeps<'_>,
@@ -370,6 +441,8 @@ fn spawn_batch_call(
     call: &CapabilityCall,
     resolved: ResolvedCapability,
     invoke_ctx: InvokeContext,
+    predecessors: Vec<watch::Receiver<bool>>,
+    done_signal: BatchLockSignal,
 ) -> tokio::task::AbortHandle {
     let registry = Arc::clone(deps.registry);
     let hooks = Arc::clone(deps.hooks);
@@ -383,6 +456,16 @@ fn spawn_batch_call(
     let args = call.args.clone();
 
     set.spawn(async move {
+        let _done_guard = done_signal;
+        for mut pred in predecessors {
+            let waited = invoke_ctx
+                .cancel
+                .run_until_cancelled(pred.wait_for(|done| *done))
+                .await;
+            if waited.is_none() {
+                return (idx, cancelled_outcome(&call_name));
+            }
+        }
         let outcome = execute_call(
             CallDeps {
                 registry: &registry,

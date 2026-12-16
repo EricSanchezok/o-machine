@@ -32,3 +32,4 @@ pub(crate) use executor::{
 pub(crate) use guard::BudgetTracker;
 pub(crate) use offload::ReadBlobCapability;
 pub(crate) use registry::{MissingGroupPrerequisite, RemoteCapabilityGroup};
+pub(crate) use validate::suggest_similar_names;

@@ -96,6 +96,7 @@ pub use permissions::{
     is_valid_self_namespace_template, parse_control_call_interface_pattern,
     resolve_extension_control_namespace, resolve_self_namespace_template,
 };
+pub use policy::MountedScope;
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,
     SignalEmitRequest, SignalFilter, SignalSpec, SignalSummary, SignalTopic, TokenRevocationReason,

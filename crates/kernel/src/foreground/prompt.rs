@@ -38,7 +38,7 @@ pub(crate) fn compose_foreground_system(surface: &TurnSurface) -> Vec<Part> {
         && let Some(skills_part) = render_skills_section(
             "# Delegatable Bot Skills",
             Some(
-                "Use these exact names in `skills` when granting access (include every listed required capability group in `groups`, choosing one provider whenever `one of (...)` is shown).",
+                "Use these exact names in `skills` or `add_skills` when granting access (include every listed required capability group in `groups` or `add_groups`, choosing one provider whenever `one of (...)` is shown).",
             ),
             &surface.skills,
             Some(&surface.skill_required_groups),
@@ -84,7 +84,13 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_SPAWN) {
         rules.push(format!(
-            "Use `{KERNEL_CAPABILITY_SPAWN}` only when a new working context is useful and no suitable Bot exists. Choose the access needed for its role."
+            "Use `{KERNEL_CAPABILITY_SPAWN}` only when a new working context is useful and no suitable Bot exists. Grant every capability group helpful for its ongoing role (including supporting tools like task checklists, wakeups, or memory when relevant) rather than stripping them prematurely."
+        ));
+    }
+
+    if surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT) {
+        rules.push(format!(
+            "Use `{KERNEL_CAPABILITY_PATCH_BOT}` to adjust an existing Bot's capabilities (`add_groups`/`remove_groups`), skills (`add_skills`/`remove_skills`), standing instructions (`append_instructions`), model, or labels instead of spawning a duplicate Bot; pass optional `text`/`blobs` to wake or continue it right after patching."
         ));
     }
 
@@ -105,6 +111,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
         surface,
         &[
             KERNEL_CAPABILITY_SPAWN,
+            KERNEL_CAPABILITY_PATCH_BOT,
             KERNEL_CAPABILITY_TALK,
             KERNEL_CAPABILITY_SEND,
         ],

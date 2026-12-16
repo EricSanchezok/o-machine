@@ -356,3 +356,66 @@ fn token_policy_validate_enforces_symmetric_extension_invariants()
     assert!(bad_scoped_source.validate().is_err());
     Ok(())
 }
+
+#[test]
+fn mounted_scope_serde_and_dimension_isolated_summaries() -> Result<(), Box<dyn std::error::Error>>
+{
+    use proto::MountedScope;
+
+    for (scope, expected_json) in [
+        (MountedScope::All, json!("all")),
+        (
+            MountedScope::AllowList(vec!["ext_todo_todo".to_owned()]),
+            json!(["ext_todo_todo"]),
+        ),
+        (
+            MountedScope::AllExcept(vec!["ext_ops_control".to_owned()]),
+            json!({ "except": ["ext_ops_control"] }),
+        ),
+        (MountedScope::CustomPolicy, json!("custom_policy")),
+    ] {
+        let serialized = serde_json::to_value(&scope)?;
+        assert_eq!(serialized, expected_json);
+        let decoded: MountedScope = serde_json::from_value(serialized)?;
+        assert_eq!(decoded, scope);
+    }
+
+    // Sibling layer restricting ONLY hooks must NOT turn `mounted_groups_summary` into `CustomPolicy`.
+    let mut policy = BotPolicy::default();
+    policy.layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        BotPolicyLayer::mount_groups(["ext_embodied_body", "ext_todo_todo"]),
+    );
+    policy.layers.insert(
+        "privacy".to_owned(),
+        BotPolicyLayer {
+            before_infer_hooks: Some(PolicyRule::deny_all()),
+            ..BotPolicyLayer::default()
+        },
+    );
+    assert_eq!(
+        policy.mounted_groups_summary(),
+        MountedScope::AllowList(vec![
+            "ext_embodied_body".to_owned(),
+            "ext_todo_todo".to_owned()
+        ])
+    );
+    assert_eq!(policy.mounted_skills_summary(), MountedScope::All);
+
+    // `All { deny: [Group(...)] }` projects cleanly as `AllExcept`.
+    let mut deny_policy = BotPolicy::default();
+    deny_policy.layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![CapabilitySelector::Group("ext_ops_control".to_owned())],
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    assert_eq!(
+        deny_policy.mounted_groups_summary(),
+        MountedScope::AllExcept(vec!["ext_ops_control".to_owned()])
+    );
+    Ok(())
+}

@@ -438,7 +438,7 @@ impl BotStore for SqliteBotStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, owner, name, role, model, reasoning_effort, labels_json, status, status_note, updated_at
+                        "SELECT id, owner, name, role, model, reasoning_effort, labels_json, policy_json, status, status_note, updated_at
                          FROM bots
                          WHERE status != 'closed' AND in_roster = 1
                          ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
@@ -471,7 +471,7 @@ impl BotStore for SqliteBotStore {
         self.db
             .read(move |conn| {
                 let mut sql = String::from(
-                    "SELECT id, owner, name, role, model, reasoning_effort, labels_json, status, status_note, updated_at FROM bots WHERE 1=1",
+                    "SELECT id, owner, name, role, model, reasoning_effort, labels_json, policy_json, status, status_note, updated_at FROM bots WHERE 1=1",
                 );
                 let mut bind_vals: Vec<SqlValue> = Vec::new();
 
@@ -668,6 +668,7 @@ struct RawBotSummary {
     model: Option<String>,
     reasoning_effort: Option<String>,
     labels_json: String,
+    policy_json: String,
     status: String,
     status_note: Option<String>,
     updated_at: i64,
@@ -689,6 +690,8 @@ impl RawBotSummary {
         })?;
         let labels: BTreeMap<String, String> = serde_json::from_str(&self.labels_json)
             .map_err(|err| map_json_err("deserialize bot summary labels", &err))?;
+        let policy: BotPolicy = serde_json::from_str(&self.policy_json)
+            .map_err(|err| map_json_err("deserialize bot summary policy", &err))?;
         Ok(BotSummary {
             id,
             owner,
@@ -697,6 +700,8 @@ impl RawBotSummary {
             model: self.model,
             reasoning_effort: decode_opt_reasoning_effort(self.reasoning_effort.as_deref())?,
             labels,
+            mounted_groups: policy.mounted_groups_summary(),
+            mounted_skills: policy.mounted_skills_summary(),
             status: decode_bot_status(&self.status)?,
             status_note: self.status_note,
             updated_at: self.updated_at,
@@ -713,9 +718,10 @@ fn read_bot_summary_row(row: &Row<'_>) -> rusqlite::Result<RawBotSummary> {
         model: row.get(4)?,
         reasoning_effort: row.get(5)?,
         labels_json: row.get(6)?,
-        status: row.get(7)?,
-        status_note: row.get(8)?,
-        updated_at: row.get(9)?,
+        policy_json: row.get(7)?,
+        status: row.get(8)?,
+        status_note: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 

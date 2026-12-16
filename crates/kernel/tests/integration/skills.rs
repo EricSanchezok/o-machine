@@ -13,10 +13,12 @@ use kernel::bot::BotSender;
 use kernel::capability::{Capability, CapabilityGroupMeta};
 use kernel::gateway::TokenPolicy;
 use kernel::signal::{SignalRecv, SignalSubscription};
-use kernel::store::{BlobStore, BotPatch, BotPolicy, BotPolicyPatch, EventStore, StateStore};
+use kernel::store::{
+    BlobStore, BotPatch, BotPolicy, BotPolicyPatch, EventStore, StateStore, Timeline,
+};
 use kernel::{Clock, Kernel, KernelDeps};
-use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
-use proto::event::{BlobData, EventKind, Part, Priority, Source};
+use proto::capability::{AgentExposure, CapabilityCall, CapabilitySpec, InterruptPolicy};
+use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority, Source};
 use proto::policy::{
     BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule, SkillSelector,
 };
@@ -1535,6 +1537,159 @@ async fn multi_provider_interface_requirement_renders_one_of_disjunction_and_bot
             .iter()
             .any(|s| s.name == "mc-design-multi"),
         "Bot with exactly one workspace provider must satisfy workspace@1.0 requirement"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn spawn_and_patch_bot_fail_closed_on_unknown_skills_and_missing_skill_prerequisites()
+-> TestResult {
+    let h = TestHarness::new();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_ops_control".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: proto::InterfaceContract::parse("ops@1.0").ok(),
+            claim: Some("Server self-administration".to_owned()),
+            instructions: None,
+            requires: Vec::new(),
+        },
+        vec![make_group_cap("om", "ok")],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_todo_todo".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: proto::InterfaceContract::parse("todo@1.0").ok(),
+            claim: Some("Task checklist".to_owned()),
+            instructions: None,
+            requires: Vec::new(),
+        },
+        vec![make_group_cap("set", "ok")],
+    )?;
+    let skill_blob = put_blob_str(
+        &h,
+        "text/markdown",
+        "SKILL.md",
+        "# Ops Skill\nRun server admin.",
+    )
+    .await?;
+    let _ = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "omachine-ops".to_owned(),
+            description: "Self-admin operations".to_owned(),
+            files: vec![SkillPutFile {
+                path: "SKILL.md".to_owned(),
+                blob_id: skill_blob,
+                executable: false,
+            }],
+            content: None,
+            requires: vec![proto::InterfaceRequirement {
+                interface: proto::InterfaceContract::parse("ops@1.0")?,
+                operations: vec!["om".to_owned()],
+            }],
+        })
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:skreq", "cli", "tok-skreq")?;
+    send_text_frame(&h, &session, "sr-1", "test skill validation").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                // 1. Typo skill rejected with [unknown_skill] and fuzzy suggestion.
+                CapabilityCall::new(
+                    "sp_typo_skill",
+                    "spawn",
+                    json!({
+                        "name": "ops-bad",
+                        "role": "Ops",
+                        "groups": ["ext_ops_control"],
+                        "skills": ["omachine-op"]
+                    }),
+                ),
+                // 2. Explicit skill missing its required capability group fails closed.
+                CapabilityCall::new(
+                    "sp_missing_req",
+                    "spawn",
+                    json!({
+                        "name": "ops-incomplete",
+                        "role": "Ops",
+                        "groups": ["ext_todo_todo"],
+                        "skills": ["omachine-ops"]
+                    }),
+                ),
+                // 3. Valid spawn with both groups + explicit skill succeeds.
+                CapabilityCall::new(
+                    "sp_ok",
+                    "spawn",
+                    json!({
+                        "name": "ops-good",
+                        "role": "Ops",
+                        "groups": ["ext_ops_control", "ext_todo_todo"],
+                        "skills": ["omachine-ops"]
+                    }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("step 1 done")));
+    h.kernel.step().await?;
+
+    let roster = h.kernel.bots().roster_snapshot();
+    assert_eq!(roster.len(), 1, "only valid spawn should create a Bot");
+    let bot_id = roster[0].id.clone();
+
+    // Turn 2: removing `ext_ops_control` while `omachine-ops` stays explicitly mounted fails closed.
+    send_text_frame(&h, &session, "sr-2", "try removing required group").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "pb_rm_req",
+            "patch_bot",
+            json!({
+                "bot_id": bot_id.as_str(),
+                "remove_groups": ["ext_ops_control"]
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("step 2 done")));
+    h.kernel.step().await?;
+
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 50).await?;
+    let cap_result = |cid: &str| {
+        fg_events.iter().find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == cid => Some((*is_error, concat_parts_text(parts))),
+            _ => None,
+        })
+    };
+    let (e_typo, t_typo) = cap_result("sp_typo_skill").ok_or("missing sp_typo_skill")?;
+    assert!(
+        e_typo && t_typo.contains("[unknown_skill]") && t_typo.contains("'omachine-ops'"),
+        "expected [unknown_skill] suggestion: {t_typo}"
+    );
+    let (e_miss, t_miss) = cap_result("sp_missing_req").ok_or("missing sp_missing_req")?;
+    assert!(
+        e_miss
+            && t_miss.contains("[missing_prerequisite]")
+            && t_miss.contains("skill 'omachine-ops' requires 'ext_ops_control'"),
+        "expected [missing_prerequisite] on spawn: {t_miss}"
+    );
+    let (e_rm, t_rm) = cap_result("pb_rm_req").ok_or("missing pb_rm_req")?;
+    assert!(
+        e_rm && t_rm.contains("[missing_prerequisite]") && t_rm.contains("'ext_ops_control'"),
+        "expected [missing_prerequisite] on remove_groups: {t_rm}"
     );
     Ok(())
 }

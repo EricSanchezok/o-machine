@@ -189,6 +189,7 @@ fn scoped_avatar_record(owner: &SourceId) -> Result<BotRecord, proto::IdError> {
     Ok(rec)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult {
     let avatar_owner = SourceId::new("ext:avatar")?;
     let rec = scoped_avatar_record(&avatar_owner)?;
@@ -264,9 +265,21 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
     assert!(!patched.policy.allows_skill("private-skill", None));
     assert_eq!(patched.updated_at, 460);
 
-    // Now visible in roster after patching `in_roster = true`; remove `mount` layer and restore `in_roster = false`.
+    // Now visible in roster after patching `in_roster = true`; verify BotSummary projects
+    // `CustomPolicy` when a sibling `"privacy"` layer restricts capabilities/skills.
     let roster_mid = store.list_roster(64).await?;
-    assert!(roster_mid.iter().any(|b| b.id == rec.id));
+    let roster_entry = roster_mid
+        .iter()
+        .find(|b| b.id == rec.id)
+        .ok_or("patched bot missing from roster")?;
+    assert_eq!(
+        roster_entry.mounted_groups,
+        proto::MountedScope::CustomPolicy
+    );
+    assert_eq!(
+        roster_entry.mounted_skills,
+        proto::MountedScope::CustomPolicy
+    );
     let mut rm_layers = BTreeMap::new();
     rm_layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
     let cleaned = store
@@ -289,6 +302,11 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
 }
 
 async fn verify_roster_and_keyset_pagination(store: &Arc<dyn BotStore>) -> TestResult {
+    let mut b_02 = sample_bot("b_02", "beta-idle", "Data helper", BotStatus::Idle, 900)?;
+    b_02.policy.layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        BotPolicyLayer::mount_groups(["ext_todo_todo"]),
+    );
     let bots = [
         sample_bot(
             "b_01",
@@ -297,7 +315,7 @@ async fn verify_roster_and_keyset_pagination(store: &Arc<dyn BotStore>) -> TestR
             BotStatus::Running,
             500,
         )?,
-        sample_bot("b_02", "beta-idle", "Data helper", BotStatus::Idle, 900)?,
+        b_02,
         sample_bot("b_03", "gamma-run", "Live watcher", BotStatus::Running, 600)?,
         sample_bot("b_04", "delta-tie", "Tie breaker A", BotStatus::Idle, 700)?,
         sample_bot(
@@ -312,6 +330,17 @@ async fn verify_roster_and_keyset_pagination(store: &Arc<dyn BotStore>) -> TestR
     for bot in &bots {
         store.create(bot).await?;
     }
+
+    let roster_check = store.list_roster(64).await?;
+    let b02_summary = roster_check
+        .iter()
+        .find(|b| b.id.as_str() == "b_02")
+        .ok_or("missing b_02 in roster")?;
+    assert_eq!(
+        b02_summary.mounted_groups,
+        proto::MountedScope::AllowList(vec!["ext_todo_todo".to_owned()])
+    );
+    assert_eq!(b02_summary.mounted_skills, proto::MountedScope::All);
 
     // Roster excludes Closed, ranks Running strictly ahead of Idle/Failed, then (updated_at DESC, id DESC).
     let zero_roster = store.list_roster(0).await?;

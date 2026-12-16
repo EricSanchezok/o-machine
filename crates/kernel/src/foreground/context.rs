@@ -212,6 +212,10 @@ pub(crate) async fn project_foreground_items(
             if !bot.labels.is_empty() {
                 obj.insert("labels".to_owned(), json!(bot.labels));
             }
+            obj.insert("mounted_groups".to_owned(), json!(bot.mounted_groups));
+            if bot.mounted_skills != proto::MountedScope::All {
+                obj.insert("mounted_skills".to_owned(), json!(bot.mounted_skills));
+            }
             obj.insert("status".to_owned(), json!(bot.status));
             if let Some(note) = &bot.status_note {
                 obj.insert("status_note".to_owned(), json!(note));

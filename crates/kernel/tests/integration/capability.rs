@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::KernelError;
-use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
+use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityOutput, InvokeContext};
+use kernel::store::BlobStore;
 use proto::Value;
 use proto::capability::{
     AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, InterruptPolicy,
@@ -2104,7 +2105,7 @@ async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> Te
         ),
         (
             KERNEL_CAPABILITY_PATCH_BOT,
-            CapabilityEffect::deferrable(
+            CapabilityEffect::immediate(
                 vec!["bot:{bot_id}".to_owned()],
                 vec!["bot:{bot_id}".to_owned()],
             ),
@@ -2515,6 +2516,167 @@ async fn group_requires_and_cli_only_surface_enforce_prerequisites_prompt_and_di
             .iter()
             .any(|s| s.name.starts_with("craft_tools__")),
         "craft_tools capabilities must be pruned when workspace@1.0 goes offline"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_guidance()
+-> TestResult {
+    use std::sync::Mutex;
+
+    struct OrderProbeCap {
+        spec: CapabilitySpec,
+        delay_ms: u64,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Capability for OrderProbeCap {
+        fn spec(&self) -> &CapabilitySpec {
+            &self.spec
+        }
+
+        async fn invoke(
+            &self,
+            args: Value,
+            _ctx: InvokeContext,
+        ) -> kernel::Result<CapabilityOutput> {
+            let tag = args["tag"].as_str().unwrap_or("?").to_owned();
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            self.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(tag.clone());
+            Ok(CapabilityOutput::text(format!("ok:{tag}")))
+        }
+    }
+
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_concurrency.max_concurrent_trajectories = 1;
+    let h = TestHarness::with_config(cfg);
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mk_spec = |name: &str| CapabilitySpec {
+        name: name.to_owned(),
+        description: "Order probe".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "required": ["key", "tag"],
+            "properties": {
+                "key": { "type": "string", "description": "Lock key" },
+                "tag": { "type": "string", "description": "Event tag" }
+            },
+            "additionalProperties": false
+        }),
+        exposure: None,
+        locks: vec!["res:{key}".to_owned()],
+        interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::immediate(
+            Vec::new(),
+            vec!["res:{key}".to_owned()],
+        ),
+        surface: proto::InvocationSurface::Direct,
+    };
+
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ord".to_owned(),
+            exposure: AgentExposure::Foreground,
+            interface: None,
+            claim: None,
+            instructions: None,
+            requires: Vec::new(),
+        },
+        vec![
+            Arc::new(OrderProbeCap {
+                spec: mk_spec("slow"),
+                delay_ms: 45,
+                log: Arc::clone(&log),
+            }),
+            Arc::new(OrderProbeCap {
+                spec: mk_spec("fast"),
+                delay_ms: 0,
+                log: Arc::clone(&log),
+            }),
+        ],
+    )?;
+
+    let docx_blob = h
+        .blobs
+        .put(proto::event::BlobData::new(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            Some("spec.docx".to_owned()),
+            b"PK\x03\x04fake-docx".to_vec(),
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:fifo", "cli", "tok-fifo")?;
+    send_text_frame(&h, &session, "f1", "check fifo and binary blob").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new("c0", "ord__slow", json!({ "key": "k1", "tag": "first" })),
+                CapabilityCall::new("c1", "ord__fast", json!({ "key": "k1", "tag": "second" })),
+                CapabilityCall::new("c2", "ord__fast", json!({ "key": "k2", "tag": "disjoint" })),
+                CapabilityCall::new("c_blob", "read_blob", json!({ "id": docx_blob.as_str() })),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let order = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let idx_first = order
+        .iter()
+        .position(|t| t == "first")
+        .ok_or("missing first")?;
+    let idx_second = order
+        .iter()
+        .position(|t| t == "second")
+        .ok_or("missing second")?;
+    let idx_disjoint = order
+        .iter()
+        .position(|t| t == "disjoint")
+        .ok_or("missing disjoint")?;
+    assert!(
+        idx_first < idx_second,
+        "colliding lock calls must run strictly FIFO (first before second): {order:?}"
+    );
+    assert!(
+        idx_disjoint < idx_first,
+        "disjoint lock call should run concurrently without waiting on k1: {order:?}"
+    );
+
+    let reqs = h.oracle.recorded_requests();
+    let final_req = reqs.last().ok_or("missing final req")?;
+    let blob_res = final_req
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "c_blob" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing read_blob result")?;
+    assert!(
+        blob_res.contains("[binary blob id=")
+            && blob_res.contains("delegate to a workspace Bot")
+            && !blob_res.contains("pull_blob"),
+        "Foreground read_blob must classify OOXML as binary without suggesting pull_blob: {blob_res}"
     );
     Ok(())
 }

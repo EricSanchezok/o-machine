@@ -17,7 +17,7 @@ use proto::event::{BlobData, Part};
 use proto::{BlobId, CapabilityOutput, Value};
 use serde_json::json;
 
-use crate::capability::registry::{Capability, InvokeContext};
+use crate::capability::registry::{Caller, Capability, InvokeContext};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
@@ -97,8 +97,16 @@ impl Capability for ReadBlobCapability {
             ]));
         }
         if is_opaque_binary_mime(&meta.mime) {
+            let guidance = match ctx.caller {
+                Caller::Foreground => {
+                    "cannot be read as UTF-8 text inline — delegate to a workspace Bot or forward via blobs"
+                }
+                Caller::Bot { .. } => {
+                    "cannot be read as UTF-8 text inline — inspect with a workspace file tool (e.g. pull_blob) if mounted, or forward via blobs"
+                }
+            };
             return Ok(CapabilityOutput::text(format!(
-                "[binary blob id={id} mime={} total_bytes={}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]",
+                "[binary blob id={id} mime={} total_bytes={}; {guidance}]",
                 meta.mime, meta.size_bytes
             )));
         }
@@ -136,15 +144,26 @@ fn is_opaque_binary_mime(mime: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "application/octet-stream"
-            | "application/zip"
-            | "application/gzip"
-            | "application/wasm"
-            | "application/x-tar"
-            | "application/zstd"
-    )
+    lower.starts_with("font/")
+        || lower.starts_with("application/vnd.openxmlformats-officedocument.")
+        || matches!(
+            lower.as_str(),
+            "application/octet-stream"
+                | "application/zip"
+                | "application/gzip"
+                | "application/wasm"
+                | "application/x-tar"
+                | "application/zstd"
+                | "application/x-7z-compressed"
+                | "application/x-rar-compressed"
+                | "application/x-bzip2"
+                | "application/x-xz"
+                | "application/msword"
+                | "application/vnd.ms-excel"
+                | "application/vnd.ms-powerpoint"
+                | "application/vnd.sqlite3"
+                | "application/x-sqlite3"
+        )
 }
 
 async fn read_utf8_blob_slice(

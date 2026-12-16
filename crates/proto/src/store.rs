@@ -13,7 +13,7 @@ use crate::event::Part;
 use crate::id::{BlobId, BotId, SourceId};
 use crate::identity::FieldPatch;
 use crate::oracle::ReasoningEffort;
-use crate::policy::{BotPolicy, BotPolicyPatch, MAX_POLICY_LAYERS};
+use crate::policy::{BotPolicy, BotPolicyPatch, MAX_POLICY_LAYERS, MountedScope};
 use crate::telemetry::UsageSummary;
 
 /// Maximum number of `labels` entries allowed on a single specialist `Bot`.
@@ -343,6 +343,12 @@ pub struct BotSummary {
     /// Bounded semantic-free coordinate labels (`<= MAX_BOT_LABELS`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// Compact projection of the Bot's mounted capability groups.
+    #[serde(default)]
+    pub mounted_groups: MountedScope,
+    /// Compact projection of the Bot's mounted cloud/remote skills.
+    #[serde(default)]
+    pub mounted_skills: MountedScope,
     /// Current lifecycle state.
     pub status: BotStatus,
     /// Concise 1-2 sentence status note from the Bot's latest run or error.
@@ -362,6 +368,8 @@ impl From<&BotRecord> for BotSummary {
             model: rec.model.clone(),
             reasoning_effort: rec.reasoning_effort,
             labels: rec.labels.clone(),
+            mounted_groups: rec.policy.mounted_groups_summary(),
+            mounted_skills: rec.policy.mounted_skills_summary(),
             status: rec.status,
             status_note: rec.status_note.clone(),
             updated_at: rec.updated_at,
