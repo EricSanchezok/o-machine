@@ -466,7 +466,7 @@ surface: proto::InvocationSurface::Direct,
                             "intent": { "type": "string", "minLength": 1, "description": "Concise 1-2 sentence single-focus goal (under ~200 tokens); put standing boundaries in rules and targets/stop conditions in params." },
                             "rules": { "type": "array", "items": { "type": "string", "description": "Single behavioral constraint or escalation rule." }, "description": "Optional standing boundaries or escalation rules." },
                             "params": { "type": "object", "description": "Optional structured body settings matching the attached body's directive_params_schema (such as destination and stopping conditions). Omit when defaults suffice." },
-                            "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional stage duration in seconds (for example 30-60s in fluid or dynamic situations). When the timer expires, you are notified to reassess while the body smoothly falls back or pauses." }
+                            "ttl_secs": { "type": "integer", "minimum": 1, "description": format!("Optional stage duration in seconds for bounded dynamic phases (for example 30-60s). Omit for open-ended waiting or standby, or call `{{{{tool:{TOOL_STOP}}}}}` / `{{{{tool:{TOOL_DETACH}}}}}` when inactive so expired timers do not repeatedly wake you.") }
                         },
                         "required": ["intent"],
                         "additionalProperties": false

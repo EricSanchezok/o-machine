@@ -30,17 +30,15 @@ static NEXT_ESCALATION_SEQ: AtomicU64 = AtomicU64::new(1);
 fn format_stage_expiry_reason(ttl_secs: Option<u64>, intent: Option<&str>) -> String {
     match (ttl_secs, intent) {
         (Some(secs), Some(intent)) => format!(
-            "stage timer expired after {secs}s (previous goal: '{intent}'); body smoothly resumed free-roam/standby while awaiting your next stage directive"
+            "stage timer expired after {secs}s (previous goal: '{intent}'); body resumed default standby — set a new directive only if further action is needed, and omit ttl_secs for open-ended standby"
         ),
         (Some(secs), None) => format!(
-            "stage timer expired after {secs}s; body smoothly resumed free-roam/standby while awaiting your next stage directive"
+            "stage timer expired after {secs}s; body resumed default standby — set a new directive only if further action is needed, and omit ttl_secs for open-ended standby"
         ),
         (None, Some(intent)) => format!(
-            "stage timer expired (previous goal: '{intent}'); body smoothly resumed free-roam/standby while awaiting your next stage directive"
+            "stage timer expired (previous goal: '{intent}'); body resumed default standby — set a new directive only if further action is needed, and omit ttl_secs for open-ended standby"
         ),
-        (None, None) => {
-            "stage timer expired; body smoothly resumed free-roam/standby while awaiting your next stage directive".to_owned()
-        }
+        (None, None) => "stage timer expired; body resumed default standby — set a new directive only if further action is needed, and omit ttl_secs for open-ended standby".to_owned(),
     }
 }
 
@@ -103,7 +101,12 @@ impl SessionCoordinator {
         })
     }
 
-    pub(crate) async fn handle_directive_expired(&self, body_id: &str, revision: u64) {
+    pub(crate) async fn handle_directive_expired(
+        &self,
+        body_id: &str,
+        revision: u64,
+        notify_brain: bool,
+    ) {
         let body_spec = self.bodies.get_spec(body_id);
         let handshake = self.bodies.handshake(body_id);
         let default_intent = handshake.as_ref().and_then(|h| h.default_activity.clone());
@@ -138,7 +141,7 @@ impl SessionCoordinator {
             tx.slot.wake();
             self.emit_session_changed(body_id, EmbodiedSessionChangeKind::DirectiveUpdated)
                 .await;
-            if tx.expired_was_brain_directive {
+            if notify_brain && tx.expired_was_brain_directive {
                 let stage_note =
                     format_stage_expiry_reason(tx.expired_ttl_secs, tx.expired_intent.as_deref());
                 self.dispatch_escalation(
@@ -170,19 +173,21 @@ impl SessionCoordinator {
         .await;
         self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
             .await;
-        self.dispatch_escalation(
-            body_id,
-            EscalationDecision {
-                code: "directive_expired".to_owned(),
-                urgency: EscalationUrgency::Normal,
-                halt_cerebellum: false,
-                reason: "active directive TTL expired".to_owned(),
-                frame_id: None,
-                frame: None,
-            },
-            EmbodiedEmergencySource::Escalation,
-        )
-        .await;
+        if notify_brain {
+            self.dispatch_escalation(
+                body_id,
+                EscalationDecision {
+                    code: "directive_expired".to_owned(),
+                    urgency: EscalationUrgency::Normal,
+                    halt_cerebellum: false,
+                    reason: "active directive TTL expired".to_owned(),
+                    frame_id: None,
+                    frame: None,
+                },
+                EmbodiedEmergencySource::Escalation,
+            )
+            .await;
+        }
     }
 
     #[allow(clippy::too_many_lines)]

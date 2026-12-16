@@ -1494,10 +1494,20 @@ impl SessionCoordinator {
         };
 
         // Check Directive TTL expiration before skipping empty options or invoking remote Cerebellum.
+        // When a discrete Body currently exposes no actionable options (e.g., offline lobby or
+        // docked standby), retire the expired directive silently without waking the Brain.
         if let Some(exp) = directive.expires_at_ms
             && now_ms >= exp
         {
-            self.handle_directive_expired(body_id, directive.directive_revision)
+            let body_inactive = frame.options.is_empty()
+                && (handshake.supported_action_modes == [ActionMode::DiscreteChoice]
+                    || self
+                        .cerebellums
+                        .resolve_for_session(&body_spec, &handshake)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.action_mode == ActionMode::DiscreteChoice));
+            self.handle_directive_expired(body_id, directive.directive_revision, !body_inactive)
                 .await;
             return None;
         }

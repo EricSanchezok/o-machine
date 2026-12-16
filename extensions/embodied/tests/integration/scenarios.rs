@@ -9231,6 +9231,79 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         "BeforeInfer must surface directive_mode=default after stage fallback"
     );
 
+    // 4. Empty-options inactive Body (e.g. offline Lobby / docked standby): an expiring `ttl_secs`
+    //    directive MUST retire silently to default standby without dispatching `directive_expired`
+    //    or waking the Brain Bot.
+    let cap_directive_again = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "ttl_lobby_dir",
+        cap_directive_again,
+        json!({
+            "body_id": "ttl_bot",
+            "intent": "Stay offline in lobby until summoned.",
+            "ttl_secs": 1
+        }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Set a 1s lobby directive.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let _ = harness.oracle.take_seen();
+
+    let lobby_snap = harness.admin.embodied_session_inspect("ttl_bot").await?;
+    let lobby_stage_rev = lobby_snap.directive_revision;
+    let esc_before_lobby_expiry = lobby_snap.total_escalations;
+
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    body.send_perception(BodyPerceptionFrame {
+        projection: None,
+        control_revision: 0,
+        sequence: 2,
+        timestamp_ms: 1_796_741_002_000,
+        summary_text: "Offline Lobby (not connected; no actionable options).".to_owned(),
+        state: json!({ "connected": false, "lobby": true }),
+        tensors: Vec::new(),
+        frames: Vec::new(),
+        cues: Vec::new(),
+        active_execution: None,
+        options: Vec::new(),
+    })
+    .await?;
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("ttl_bot")
+                .await
+                .is_ok_and(|s| s.directive_revision > lobby_stage_rev)
+        })
+        .await,
+        "expired directive on empty-options inactive body must still retire to default standby"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_lobby_expiry = harness.admin.embodied_session_inspect("ttl_bot").await?;
+    assert_eq!(
+        after_lobby_expiry.total_escalations, esc_before_lobby_expiry,
+        "inactive empty-options body expiry must not emit directive_expired escalation"
+    );
+    assert!(
+        harness.oracle.take_seen().is_empty(),
+        "inactive empty-options body expiry must not wake the Brain Bot"
+    );
+
     body.disconnect().await;
     server.shutdown().await;
     harness.shutdown().await;
