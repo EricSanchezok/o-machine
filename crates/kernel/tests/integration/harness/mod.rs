@@ -54,13 +54,25 @@ impl TestHarness {
     }
 
     pub(crate) fn with_config(config: KernelConfig) -> Self {
+        let bots = Arc::new(TestBotStore::default());
+        Self::with_custom_bot_store_and_inner(config, Arc::clone(&bots), bots)
+    }
+
+    pub(crate) fn with_custom_bot_store(config: KernelConfig, bots: Arc<dyn BotStore>) -> Self {
+        Self::with_custom_bot_store_and_inner(config, Arc::new(TestBotStore::default()), bots)
+    }
+
+    fn with_custom_bot_store_and_inner(
+        config: KernelConfig,
+        inner_bots: Arc<TestBotStore>,
+        bots: Arc<dyn BotStore>,
+    ) -> Self {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
         let blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
         let events = Arc::new(TestEventStore::new(
             Arc::clone(&blobs),
             Arc::clone(&clock) as Arc<dyn Clock>,
         ));
-        let bots = Arc::new(TestBotStore::default());
         let state = Arc::new(TestStateStore::default());
         let secrets = Arc::new(TestSecretStore::default());
         let telemetry = Arc::new(TestTelemetry::default());
@@ -71,7 +83,7 @@ impl TestHarness {
             Arc::clone(&clock) as Arc<dyn Clock>,
             KernelDeps {
                 events: Arc::clone(&events) as Arc<dyn EventStore>,
-                bots: Arc::clone(&bots) as Arc<dyn BotStore>,
+                bots,
                 state: Arc::clone(&state) as Arc<dyn StateStore>,
                 blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
                 secrets: Some(Arc::clone(&secrets) as Arc<dyn SecretStore>),
@@ -84,7 +96,7 @@ impl TestHarness {
             kernel,
             clock,
             events,
-            bots,
+            bots: inner_bots,
             state,
             blobs,
             secrets,

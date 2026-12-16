@@ -42,8 +42,8 @@ pub use blob::{
     sanitize_download_filename,
 };
 pub use bot::{
-    LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json, format_tool_output,
-    merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
+    BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json,
+    format_tool_output, merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
     strip_bot_attribution, summarize_tool_args,
 };
 pub use chat::{

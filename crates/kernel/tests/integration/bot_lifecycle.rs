@@ -374,21 +374,45 @@ async fn talk_and_read_bot(
         .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))
 }
 
+async fn drain_signals(
+    sub: &mut kernel::signal::SignalSubscription,
+) -> Vec<Arc<proto::signal::Signal>> {
+    let mut out = Vec::new();
+    while let Ok(kernel::signal::SignalRecv::Signal(sig)) =
+        tokio::time::timeout(std::time::Duration::from_millis(20), sub.recv()).await
+    {
+        out.push(sig);
+    }
+    out
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back_on_error()
 -> TestResult {
+    use proto::signal::{Signal, SignalFilter, SignalTopic};
+
     let h = TestHarness::new();
+    let mut sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Bots]));
     let long_report = "Detailed audit finding across 12 modules: ".repeat(12);
     assert!(long_report.len() > 240);
 
-    // 1. Long report (>240B) triggers `utility_model` distillation for `status_note`.
+    // 1. Long report (>240B) transitions immediately to Idle with a truncated fallback note while
+    //    `utility_model` distills asynchronously, then silently upgrades via `Signal::BotUpdated`.
+    let utility_started = Arc::new(Notify::new());
+    let utility_release = Arc::new(Notify::new());
+    let expected_refined = "Audited 12 modules; all invariants passed with zero regressions.";
     h.oracle
         .push_step("bot", ScriptedStep::turn(text_turn(&long_report)));
     h.oracle.push_step(
         "utility",
-        ScriptedStep::turn(text_turn(
-            "Audited 12 modules; all invariants passed with zero regressions.",
-        )),
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&utility_started)),
+            release: Arc::clone(&utility_release),
+            turn: text_turn(expected_refined),
+        },
     );
     let auditor = h
         .kernel
@@ -399,7 +423,35 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
                 .with_parts(vec![Part::text("Audit all modules")]),
         )
         .await?;
+
+    // Bot must finish & enter Idle immediately WITHOUT waiting for the gated utility call!
     h.wait_until_bots_idle().await;
+    let immediate = h
+        .kernel
+        .bots()
+        .get(&auditor.id)
+        .await?
+        .ok_or("missing auditor record")?;
+    assert_eq!(immediate.status, BotStatus::Idle);
+    let immediate_note = immediate.status_note.as_deref().ok_or("missing fallback")?;
+    assert!(immediate_note.len() <= 240 && immediate_note.ends_with("..."));
+    let idle_updated_at = immediate.updated_at;
+
+    let idle_signals = drain_signals(&mut sub).await;
+    assert!(idle_signals.iter().any(|sig| matches!(
+        sig.as_ref(),
+        Signal::BotStatusChanged {
+            bot_id,
+            status: BotStatus::Idle,
+            status_note: Some(note),
+            ..
+        } if *bot_id == auditor.id && note.ends_with("...")
+    )));
+
+    // Release async utility distillation and await background completion.
+    utility_started.notified().await;
+    utility_release.notify_one();
+    h.kernel.bots().flush_background().await;
 
     let saved = h
         .kernel
@@ -408,10 +460,25 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
         .await?
         .ok_or("missing auditor record")?;
     assert_eq!(saved.status, BotStatus::Idle);
-    assert_eq!(
-        saved.status_note.as_deref(),
-        Some("Audited 12 modules; all invariants passed with zero regressions.")
-    );
+    assert_eq!(saved.status_note.as_deref(), Some(expected_refined));
+    assert_eq!(saved.updated_at, idle_updated_at);
+
+    // Refinement must emit Signal::BotUpdated without a duplicate BotStatusChanged(Idle).
+    let refine_signals = drain_signals(&mut sub).await;
+    assert!(refine_signals.iter().any(|sig| matches!(
+        sig.as_ref(),
+        Signal::BotUpdated { bot }
+            if bot.id == auditor.id && bot.status_note.as_deref() == Some(expected_refined)
+    )));
+    assert!(!refine_signals.iter().any(|sig| matches!(
+        sig.as_ref(),
+        Signal::BotStatusChanged {
+            bot_id,
+            status: BotStatus::Idle,
+            ..
+        } if *bot_id == auditor.id
+    )));
+
     let note_usage = h
         .telemetry
         .query_usage(0, i64::MAX, Some("kernel:bot_status_note:"), 16)
@@ -419,7 +486,14 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
     assert_eq!(note_usage.len(), 1);
     assert_eq!(note_usage[0].usage.model, "utility");
 
-    // 2. Utility model failure gracefully falls back to UTF-8-safe truncation without failing the Bot.
+    assert_status_note_fallback_and_short_bypass(&h, &auditor.id).await
+}
+
+async fn assert_status_note_fallback_and_short_bypass(
+    h: &TestHarness,
+    bot_id: &BotId,
+) -> TestResult {
+    // Utility model failure gracefully preserves UTF-8-safe truncation without failing the Bot.
     let long_cjk = "深度审计报告结论：已完成核心存储层并发竞态修复并通过回归验证。".repeat(6);
     assert!(long_cjk.len() > 240);
     h.oracle
@@ -431,21 +505,22 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
             "utility endpoint overloaded",
         )),
     );
-    let degraded = talk_and_read_bot(&h, &auditor.id, "Run Chinese audit").await?;
+    let degraded = talk_and_read_bot(h, bot_id, "Run Chinese audit").await?;
+    h.kernel.bots().flush_background().await;
     assert_eq!(degraded.status, BotStatus::Idle);
     let fallback_note = degraded.status_note.as_deref().ok_or("missing fallback")?;
-    assert!(fallback_note.len() <= 240);
-    assert!(fallback_note.ends_with("..."));
+    assert!(fallback_note.len() <= 240 && fallback_note.ends_with("..."));
     let traces = h
         .telemetry
         .query_traces(0, i64::MAX, Some("bot.status_note_fallback"), 16)
         .await?;
     assert_eq!(traces.len(), 1);
 
-    // 3. Short response (<=240B) stores directly with zero additional utility calls.
+    // Short response (<=240B) stores directly with zero additional utility calls.
     h.oracle
         .push_step("bot", ScriptedStep::turn(text_turn("Short OK.")));
-    let short = talk_and_read_bot(&h, &auditor.id, "Ping").await?;
+    let short = talk_and_read_bot(h, bot_id, "Ping").await?;
+    h.kernel.bots().flush_background().await;
     assert_eq!(short.status_note.as_deref(), Some("Short OK."));
     let utility_calls = h
         .oracle
@@ -496,6 +571,7 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
         )
         .await?;
     h.wait_until_bots_idle().await;
+    h.kernel.bots().flush_background().await;
 
     let saved = h
         .kernel
@@ -535,11 +611,11 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead_of_vanishing()
--> TestResult {
+async fn talk_arriving_during_async_status_note_cancels_stale_refinement_and_executes() -> TestResult
+{
     let h = TestHarness::new();
     let long_run1 =
-        "Long completion report triggering utility status_note distillation. ".repeat(6);
+        "Long completion report triggering async utility status_note distillation. ".repeat(6);
     assert!(long_run1.len() > 240);
 
     let note_started = Arc::new(Notify::new());
@@ -551,7 +627,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
         ScriptedStep::Gated {
             started: Some(Arc::clone(&note_started)),
             release: Arc::clone(&note_release),
-            turn: text_turn("run 1 summary"),
+            turn: text_turn("stale run 1 summary"),
         },
     );
     h.oracle
@@ -562,13 +638,16 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
         .bots()
         .spawn(
             &BotSender::foreground(),
-            proto::control::BotSpawnRequest::new("restart-bot", "Finalize race verifier")
+            proto::control::BotSpawnRequest::new("restart-bot", "Async status_note race verifier")
                 .with_parts(vec![Part::text("Run 1 task")]),
         )
         .await?;
 
-    // Wait until `finalize_bot_run` is actively inside `build_status_note`, then deliver Run 2.
+    // Run 1 finishes immediately while its async utility distillation is still blocked on the gate.
+    h.wait_until_bots_idle().await;
     note_started.notified().await;
+
+    // Delivering Run 2 must cancel Run 1's stale distillation (and CAS-guard against any late write).
     h.kernel
         .bots()
         .talk(
@@ -581,6 +660,165 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
         .await?;
     note_release.notify_one();
     h.wait_until_bots_idle().await;
+    h.kernel.bots().flush_background().await;
+
+    let saved = h
+        .kernel
+        .bots()
+        .get(&worker.id)
+        .await?
+        .ok_or("missing worker record")?;
+    assert_eq!(saved.status, BotStatus::Idle);
+    assert_eq!(
+        saved.status_note.as_deref(),
+        Some("Run 2 executed!"),
+        "stale Run 1 async status_note refinement must never overwrite Run 2"
+    );
+    assert_eq!(saved.total_usage.calls, 2);
+    Ok(())
+}
+
+struct GateFirstStatusUpdateBotStore {
+    inner: Arc<crate::harness::TestBotStore>,
+    target_status: BotStatus,
+    gate_once: std::sync::atomic::AtomicBool,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl BotStore for GateFirstStatusUpdateBotStore {
+    async fn create(&self, record: &BotRecord) -> kernel::Result<()> {
+        self.inner.create(record).await
+    }
+
+    async fn get(&self, id: &BotId) -> kernel::Result<Option<BotRecord>> {
+        self.inner.get(id).await
+    }
+
+    async fn update_status(
+        &self,
+        id: &BotId,
+        status: BotStatus,
+        status_note: Option<&str>,
+        updated_at: i64,
+    ) -> kernel::Result<()> {
+        if status == self.target_status
+            && self
+                .gate_once
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        self.inner
+            .update_status(id, status, status_note, updated_at)
+            .await
+    }
+
+    async fn update_status_note(
+        &self,
+        id: &BotId,
+        expected_status: BotStatus,
+        expected_note: &str,
+        new_note: &str,
+    ) -> kernel::Result<bool> {
+        self.inner
+            .update_status_note(id, expected_status, expected_note, new_note)
+            .await
+    }
+
+    async fn patch(
+        &self,
+        id: &BotId,
+        patch: &BotPatch,
+        updated_at: i64,
+    ) -> kernel::Result<BotRecord> {
+        self.inner.patch(id, patch, updated_at).await
+    }
+
+    async fn update_anchor(
+        &self,
+        id: &BotId,
+        anchor: &BotAnchor,
+        updated_at: i64,
+    ) -> kernel::Result<()> {
+        self.inner.update_anchor(id, anchor, updated_at).await
+    }
+
+    async fn update_compaction(
+        &self,
+        id: &BotId,
+        through_id: u64,
+        summary: &str,
+        updated_at: i64,
+    ) -> kernel::Result<bool> {
+        self.inner
+            .update_compaction(id, through_id, summary, updated_at)
+            .await
+    }
+
+    async fn record_usage(&self, id: &BotId, usage: &Usage, updated_at: i64) -> kernel::Result<()> {
+        self.inner.record_usage(id, usage, updated_at).await
+    }
+
+    async fn list_roster(&self, limit: usize) -> kernel::Result<Vec<kernel::store::BotSummary>> {
+        self.inner.list_roster(limit).await
+    }
+
+    async fn query(&self, query: &BotQuery) -> kernel::Result<kernel::store::BotPage> {
+        self.inner.query(query).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn talk_arriving_during_finalize_update_status_restarts_instead_of_vanishing() -> TestResult {
+    let inner_bots = Arc::new(crate::harness::TestBotStore::default());
+    let finalize_started = Arc::new(Notify::new());
+    let finalize_release = Arc::new(Notify::new());
+    let gated_bots: Arc<dyn BotStore> = Arc::new(GateFirstStatusUpdateBotStore {
+        inner: Arc::clone(&inner_bots),
+        target_status: BotStatus::Idle,
+        gate_once: std::sync::atomic::AtomicBool::new(true),
+        started: Arc::clone(&finalize_started),
+        release: Arc::clone(&finalize_release),
+    });
+    let h = TestHarness::with_custom_bot_store(TestHarness::default_config(), gated_bots);
+
+    let long_run1 =
+        "Long output whose async note should be skipped when Run 2 restarts. ".repeat(6);
+    assert!(long_run1.len() > 240);
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn(&long_run1)));
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("Run 2 executed!")));
+
+    let worker = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("finalize-race-bot", "Finalize race verifier")
+                .with_parts(vec![Part::text("Run 1 task")]),
+        )
+        .await?;
+
+    // Pause inside `finalize_bot_run`'s `update_status(Idle)` while the worker slot is still Active,
+    // then enqueue Run 2. Worker must restart cleanly and skip wasting a utility call for Run 1!
+    finalize_started.notified().await;
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &worker.id,
+            vec![Part::text("Run 2 follow-up task")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    finalize_release.notify_one();
+    h.wait_until_bots_idle().await;
+    h.kernel.bots().flush_background().await;
 
     let saved = h
         .kernel
@@ -591,19 +829,36 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
     assert_eq!(saved.status, BotStatus::Idle);
     assert_eq!(saved.status_note.as_deref(), Some("Run 2 executed!"));
     assert_eq!(saved.total_usage.calls, 2);
+    let utility_calls = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "utility")
+        .count();
+    assert_eq!(
+        utility_calls, 0,
+        "when Run 2 is already queued in inbox, Run 1 must skip async utility status_note distillation"
+    );
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestResult {
-    let h = TestHarness::new();
+    let inner_bots = Arc::new(crate::harness::TestBotStore::default());
+    let cancel_started = Arc::new(Notify::new());
+    let cancel_release = Arc::new(Notify::new());
+    let gated_bots: Arc<dyn BotStore> = Arc::new(GateFirstStatusUpdateBotStore {
+        inner: Arc::clone(&inner_bots),
+        target_status: BotStatus::Cancelled,
+        gate_once: std::sync::atomic::AtomicBool::new(true),
+        started: Arc::clone(&cancel_started),
+        release: Arc::clone(&cancel_release),
+    });
+    let h = TestHarness::with_custom_bot_store(TestHarness::default_config(), gated_bots);
     let long_partial = "Partial long work emitted right before stop cancellation. ".repeat(6);
     assert!(long_partial.len() > 240);
 
     let run1_started = Arc::new(Notify::new());
-    let note_started = Arc::new(Notify::new());
-    let note_release = Arc::new(Notify::new());
-
     h.oracle.push_step(
         "bot",
         ScriptedStep::WaitUntilPreempted {
@@ -612,14 +867,6 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
             text_prefix: Some(long_partial),
             uncommitted_calls: Vec::new(),
             output_tokens: 40,
-        },
-    );
-    h.oracle.push_step(
-        "utility",
-        ScriptedStep::Gated {
-            started: Some(Arc::clone(&note_started)),
-            release: Arc::clone(&note_release),
-            turn: text_turn("aborted run 1"),
         },
     );
     h.oracle.push_step(
@@ -640,8 +887,9 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
     run1_started.notified().await;
     assert!(h.kernel.bots().stop(&worker.id).await?);
 
-    // Wait inside `finalize_bot_run` (worker still active with cancelled `turn_abort`), then `talk`.
-    note_started.notified().await;
+    // Wait inside `finalize_bot_run` (`update_status(Cancelled)` while worker still holds cancelled
+    // `turn_abort`), then `talk` -> must mint a fresh `turn_abort` and execute without calling utility.
+    cancel_started.notified().await;
     h.kernel
         .bots()
         .talk(
@@ -652,8 +900,9 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
             None,
         )
         .await?;
-    note_release.notify_one();
+    cancel_release.notify_one();
     h.wait_until_bots_idle().await;
+    h.kernel.bots().flush_background().await;
 
     let saved = h
         .kernel
@@ -667,6 +916,16 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
         Some("Completed fresh task after stop")
     );
     assert_eq!(saved.total_usage.calls, 2);
+    let utility_calls = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "utility")
+        .count();
+    assert_eq!(
+        utility_calls, 0,
+        "aborted turns must truncate immediately without invoking utility_model"
+    );
     Ok(())
 }
 
@@ -1021,6 +1280,18 @@ impl BotStore for FailFirstRunningUpdateBotStore {
         }
         self.inner
             .update_status(id, status, status_note, updated_at)
+            .await
+    }
+
+    async fn update_status_note(
+        &self,
+        id: &BotId,
+        expected_status: BotStatus,
+        expected_note: &str,
+        new_note: &str,
+    ) -> kernel::Result<bool> {
+        self.inner
+            .update_status_note(id, expected_status, expected_note, new_note)
             .await
     }
 
