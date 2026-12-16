@@ -29,8 +29,9 @@ use crate::contract::{
     CONTROL_INBOX_LIST, CONTROL_INVITE_ACCEPT, CONTROL_INVITE_CREATE, CONTROL_POLICY_SET,
     CONTROL_PROFILE_INIT, CONTROL_PROFILE_REVOKE, ContactClientRequest, ContactError,
     ContactRevokeRequest, GatewayInvitationRedemptionRequest, GatewayReceiveRequest,
-    InboxListRequest, InvitationAcceptRequest, InvitationCreateRequest, PeerPolicySetRequest,
-    ProfileInitRequest, ProfileRevokeRequest, Result, SIGNAL_MESSAGE_RECEIVED, TOOL_REPLY,
+    InboxListRequest, InvitationAcceptRequest, InvitationCreateRequest, MessageDeliveryStatus,
+    PeerPolicySetRequest, ProfileInitRequest, ProfileRevokeRequest, Result,
+    SIGNAL_MESSAGE_RECEIVED, TOOL_REPLY,
 };
 use crate::service::{ContactRuntimeConfig, ContactService};
 use crate::store::SqliteContactStore;
@@ -152,7 +153,7 @@ impl ContactManager {
                         .service
                         .receive_from_gateway(request)
                         .await
-                        .map_err(to_handler_error)?,
+                        .map_err(to_gateway_handler_error)?,
                 )
             }
             CONTROL_GATEWAY_REDEEM_INVITATION => {
@@ -163,7 +164,7 @@ impl ContactManager {
                         .service
                         .redeem_invitation(request)
                         .await
-                        .map_err(to_handler_error)?,
+                        .map_err(to_gateway_handler_error)?,
                 )
             }
             CONTROL_CLIENT_DISPATCH => {
@@ -301,14 +302,24 @@ impl ExtensionHandler for ContactManager {
             .reply_from_bot(bot_id.as_str(), args.text)
             .await
         {
-            Ok(receipt) if receipt.delivered => Ok(CapabilityOutput::text(format!(
-                "Message {} was durably accepted by the recipient O-Machine. This confirms inbox receipt, not that a person has read it.",
-                receipt.message_id
-            ))),
-            Ok(receipt) => Ok(CapabilityOutput::text(format!(
-                "Message {} is queued locally for retry until expiry; delivery to the recipient is not yet confirmed.",
-                receipt.message_id
-            ))),
+            Ok(receipt) => match receipt.status {
+                MessageDeliveryStatus::Delivered => Ok(CapabilityOutput::text(format!(
+                    "Message {} was durably accepted by the recipient O-Machine. This confirms inbox receipt, not that a person has read it.",
+                    receipt.message_id
+                ))),
+                MessageDeliveryStatus::Queued => Ok(CapabilityOutput::text(format!(
+                    "Message {} is queued locally for retry until expiry; delivery to the recipient is not yet confirmed.",
+                    receipt.message_id
+                ))),
+                MessageDeliveryStatus::Rejected => Err(ExtensionHandlerError::new(
+                    "delivery_failed",
+                    "The recipient rejected this message. Do not retry it; ask the owner to review the contact relationship or policy.",
+                )),
+                MessageDeliveryStatus::Expired => Err(ExtensionHandlerError::new(
+                    "delivery_failed",
+                    "This message expired before delivery. Do not retry it automatically; ask the user whether to send a new message.",
+                )),
+            },
             Err(error) => Err(ExtensionHandlerError::new(
                 "delivery_failed",
                 safe_tool_error(&error),
@@ -388,6 +399,15 @@ fn to_handler_error(error: ContactError) -> ExtensionHandlerError {
                 "Contact operation failed; inspect local operator diagnostics",
             )
         }
+    }
+}
+
+fn to_gateway_handler_error(error: ContactError) -> ExtensionHandlerError {
+    match error {
+        ContactError::PolicyDenied(message) | ContactError::Identity(message) => {
+            ExtensionHandlerError::unauthorized(message)
+        }
+        other => to_handler_error(other),
     }
 }
 

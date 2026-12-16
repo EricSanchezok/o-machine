@@ -38,8 +38,8 @@ use tracing::{debug, warn};
 use crate::contract::rpc::{
     ContactRevokeRequest, ContactSummary, GatewayReceiveRequest, GatewayReceiveResponse,
     InboxListRequest, InboxMessageSummary, InvitationAcceptRequest, InvitationCreateResponse,
-    MessageSendRequest, MessageSendResponse, MessageStatusRequest, MessageStatusResponse,
-    PeerPolicySetRequest, ProfileInitRequest, ProfileInitResponse,
+    MessageDeliveryStatus, MessageSendRequest, MessageSendResponse, MessageStatusRequest,
+    MessageStatusResponse, PeerPolicySetRequest, ProfileInitRequest, ProfileInitResponse,
 };
 use crate::contract::{
     CLIENT_OPERATIONS, CONTACT_EXTENSION_ID, CONTACT_GROUP, ContactClientRequest, ContactError,
@@ -722,7 +722,7 @@ impl ContactService {
                 encode_value(&MessageStatusResponse {
                     message_id: summary.message_id,
                     recipient_machine_id: summary.recipient_machine_id,
-                    status: outbound_status_name(summary.status).to_owned(),
+                    status: outbound_delivery_status(summary.status),
                     attempts: summary.attempts,
                     expires_at_utc: proto::time::format_utc_rfc3339(summary.expires_at_ms),
                 })
@@ -1100,14 +1100,23 @@ impl ContactService {
             OutboundQueueOutcome::AlreadyDelivered => {
                 return Ok(MessageSendResponse {
                     message_id,
-                    delivered: true,
-                    queued: false,
+                    status: MessageDeliveryStatus::Delivered,
                 });
             }
             OutboundQueueOutcome::AlreadyFinished => {
-                return Err(ContactError::PolicyDenied(
-                    "this message has already expired or was rejected".to_owned(),
-                ));
+                let summary = self
+                    .store
+                    .outbound_status(message_id.clone(), None)
+                    .await?
+                    .ok_or_else(|| {
+                        ContactError::Storage(
+                            "finished Contact message could not be loaded".to_owned(),
+                        )
+                    })?;
+                return Ok(MessageSendResponse {
+                    message_id,
+                    status: outbound_delivery_status(summary.status),
+                });
             }
             OutboundQueueOutcome::Full => {
                 return Err(ContactError::Transport(
@@ -1131,8 +1140,7 @@ impl ContactService {
             {
                 return Ok(MessageSendResponse {
                     message_id,
-                    delivered: true,
-                    queued: false,
+                    status: MessageDeliveryStatus::Delivered,
                 });
             }
             return Err(ContactError::Storage(
@@ -1142,25 +1150,23 @@ impl ContactService {
         if queued.next_attempt_at_ms > now_ms() {
             return Ok(MessageSendResponse {
                 message_id,
-                delivered: false,
-                queued: true,
+                status: MessageDeliveryStatus::Queued,
             });
         }
         match self.attempt_queued_outbound(&mut queued).await? {
             OutboundAttempt::Delivered => Ok(MessageSendResponse {
                 message_id,
-                delivered: true,
-                queued: false,
+                status: MessageDeliveryStatus::Delivered,
             }),
-            OutboundAttempt::Rejected => Err(ContactError::PolicyDenied(
-                "the recipient rejected this Contact message".to_owned(),
-            )),
+            OutboundAttempt::Rejected => Ok(MessageSendResponse {
+                message_id,
+                status: MessageDeliveryStatus::Rejected,
+            }),
             OutboundAttempt::Retry => {
                 self.wake_outbound.notify_one();
                 Ok(MessageSendResponse {
                     message_id,
-                    delivered: false,
-                    queued: true,
+                    status: MessageDeliveryStatus::Queued,
                 })
             }
         }
@@ -1765,12 +1771,12 @@ fn peer_summary(peer: PeerRecord) -> ContactSummary {
     }
 }
 
-fn outbound_status_name(status: OutboundDeliveryStatus) -> &'static str {
+fn outbound_delivery_status(status: OutboundDeliveryStatus) -> MessageDeliveryStatus {
     match status {
-        OutboundDeliveryStatus::Queued => "queued",
-        OutboundDeliveryStatus::Delivered => "delivered",
-        OutboundDeliveryStatus::Rejected => "rejected",
-        OutboundDeliveryStatus::Expired => "expired",
+        OutboundDeliveryStatus::Queued => MessageDeliveryStatus::Queued,
+        OutboundDeliveryStatus::Delivered => MessageDeliveryStatus::Delivered,
+        OutboundDeliveryStatus::Rejected => MessageDeliveryStatus::Rejected,
+        OutboundDeliveryStatus::Expired => MessageDeliveryStatus::Expired,
     }
 }
 

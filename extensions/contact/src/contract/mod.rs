@@ -13,9 +13,9 @@ pub use rpc::{
     ContactRevokeRequest, ContactSummary, GatewayInvitationRedemptionRequest,
     GatewayInvitationRedemptionResponse, GatewayReceiveRequest, GatewayReceiveResponse,
     InboxListRequest, InboxMessageSummary, InvitationAcceptRequest, InvitationCreateRequest,
-    InvitationCreateResponse, MessageSendRequest, MessageSendResponse, MessageStatusRequest,
-    MessageStatusResponse, PeerPolicySetRequest, ProfileInitRequest, ProfileInitResponse,
-    ProfileRevokeRequest,
+    InvitationCreateResponse, MessageDeliveryStatus, MessageSendRequest, MessageSendResponse,
+    MessageStatusRequest, MessageStatusResponse, PeerPolicySetRequest, ProfileInitRequest,
+    ProfileInitResponse, ProfileRevokeRequest,
 };
 
 /// Canonical extension identifier.

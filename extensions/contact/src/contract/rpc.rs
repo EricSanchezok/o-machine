@@ -124,15 +124,27 @@ pub struct MessageSendRequest {
     pub reply_to: Option<String>,
 }
 
+/// Durable delivery state of an outbound Contact message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryStatus {
+    /// Recipient Gateway confirmed durable inbox persistence.
+    Delivered,
+    /// The local O-Machine retained the message for bounded retry.
+    Queued,
+    /// The recipient refused delivery.
+    Rejected,
+    /// The signed message expired before delivery.
+    Expired,
+}
+
 /// Receipt from `message.send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageSendResponse {
     /// Message ID used for retry idempotency.
     pub message_id: String,
-    /// Whether the recipient Gateway acknowledged durable inbox persistence.
-    pub delivered: bool,
-    /// True when the local O-Machine retained the message for retry until expiry.
-    pub queued: bool,
+    /// Current durable delivery state; use `message.status` to inspect the full record.
+    pub status: MessageDeliveryStatus,
 }
 
 /// Input to the bounded `message.status` query.
@@ -150,8 +162,8 @@ pub struct MessageStatusResponse {
     pub message_id: String,
     /// Recipient machine.
     pub recipient_machine_id: MachineId,
-    /// `queued`, `delivered`, `rejected`, or `expired`.
-    pub status: String,
+    /// Current durable delivery state.
+    pub status: MessageDeliveryStatus,
     /// Number of persisted retries, including failed endpoint identity checks.
     pub attempts: u32,
     /// Signed message expiry in RFC 3339 UTC.

@@ -98,7 +98,7 @@ pub enum ContactCommand {
     },
     /// Change the local relationship and inbound message policy for a peer.
     Policy {
-        machine_id: String,
+        peer_machine_id: String,
         #[arg(value_enum)]
         relationship: RelationshipArgument,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -110,7 +110,7 @@ pub enum ContactCommand {
         allowed_capability_groups: Vec<String>,
     },
     /// Block a peer and remove its local conversation routing state.
-    Revoke { machine_id: String },
+    Revoke { peer_machine_id: String },
     /// Revoke a local CLI profile credential and remove its private local copy.
     ProfileRevoke {
         #[arg(long)]
@@ -299,14 +299,14 @@ async fn execute(cli: ContactCli) -> crate::contract::Result<Value> {
             .await
         }
         ContactCommand::Policy {
-            machine_id,
+            peer_machine_id,
             relationship,
             allow_messages,
             allow_attachments,
             allowed_capability_groups,
         } => {
             let request = PeerPolicySetRequest {
-                machine_id: MachineId::new(machine_id.trim()).map_err(|error| {
+                machine_id: MachineId::new(peer_machine_id.trim()).map_err(|error| {
                     crate::contract::ContactError::InvalidArgument(format!(
                         "invalid MachineId: {error}"
                     ))
@@ -318,8 +318,8 @@ async fn execute(cli: ContactCli) -> crate::contract::Result<Value> {
             };
             operator_operation(target, "policy.set", json_value(&request)?).await
         }
-        ContactCommand::Revoke { machine_id } => {
-            let machine_id = MachineId::new(machine_id.trim()).map_err(|error| {
+        ContactCommand::Revoke { peer_machine_id } => {
+            let machine_id = MachineId::new(peer_machine_id.trim()).map_err(|error| {
                 crate::contract::ContactError::InvalidArgument(format!(
                     "invalid MachineId: {error}"
                 ))

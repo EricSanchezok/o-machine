@@ -192,6 +192,14 @@ async fn invoke_contact_value(state: &ServerState, action: &str, payload: Value)
         )
         .await
         .map_err(|error| match error {
+            KernelError::Unauthorized(message)
+                if matches!(
+                    action,
+                    CONTROL_GATEWAY_RECEIVE | CONTROL_GATEWAY_REDEEM_INVITATION
+                ) =>
+            {
+                GatewayError::Forbidden(message)
+            }
             KernelError::Unauthorized(message) => GatewayError::Unauthorized(message),
             KernelError::InvalidArgument(message) => GatewayError::InvalidArgument(message),
             KernelError::BotNotFound(_) | KernelError::BlobNotFound(_) => {
