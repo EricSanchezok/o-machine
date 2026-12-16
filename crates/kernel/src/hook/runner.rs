@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use proto::event::Part;
 use proto::hook::{
@@ -26,6 +26,9 @@ use crate::hook::{HookContext, empty_bot_labels};
 use crate::store::BotPolicy;
 use crate::telemetry::{Telemetry, TelemetryEntry};
 
+/// Minimum elapsed time before a slow-but-successful boundary hook emits a `hook.slow` trace.
+const MIN_SLOW_HOOK_TRACE_MS: u64 = 250;
+
 enum SingleHookOutcome {
     Output(HookOutput),
     Cancelled,
@@ -37,10 +40,12 @@ async fn invoke_single_hook(
     input: HookInput,
     bot_labels: &Arc<BTreeMap<String, String>>,
     cancel: &CancelToken,
-) -> SingleHookOutcome {
+) -> (SingleHookOutcome, u64) {
     if cancel.is_cancelled() {
-        return SingleHookOutcome::Cancelled;
+        return (SingleHookOutcome::Cancelled, 0);
     }
+    let started = Instant::now();
+    let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let child_cancel = cancel.child();
     let heartbeat = Heartbeat::new();
     let ctx = HookContext {
@@ -62,14 +67,17 @@ async fn invoke_single_hook(
         {
             None => {
                 child_cancel.cancel();
-                return SingleHookOutcome::Cancelled;
+                return (SingleHookOutcome::Cancelled, elapsed_ms());
             }
             Some(Err(())) => {
                 child_cancel.cancel();
-                return SingleHookOutcome::Failed(format!(
-                    "hook '{}' idle timed out after {}ms without heartbeat",
-                    entry.meta.hook_id, entry.meta.timeout_ms
-                ));
+                return (
+                    SingleHookOutcome::Failed(format!(
+                        "hook '{}' idle timed out after {}ms without heartbeat",
+                        entry.meta.hook_id, entry.meta.timeout_ms
+                    )),
+                    elapsed_ms(),
+                );
             }
             Some(Ok(res)) => res,
         }
@@ -80,20 +88,23 @@ async fn invoke_single_hook(
         {
             None => {
                 child_cancel.cancel();
-                return SingleHookOutcome::Cancelled;
+                return (SingleHookOutcome::Cancelled, elapsed_ms());
             }
             Some(Err(_)) => {
                 child_cancel.cancel();
-                return SingleHookOutcome::Failed(format!(
-                    "hook '{}' timed out after {}ms",
-                    entry.meta.hook_id, entry.meta.timeout_ms
-                ));
+                return (
+                    SingleHookOutcome::Failed(format!(
+                        "hook '{}' timed out after {}ms",
+                        entry.meta.hook_id, entry.meta.timeout_ms
+                    )),
+                    elapsed_ms(),
+                );
             }
             Some(Ok(res)) => res,
         }
     };
 
-    match raw {
+    let outcome = match raw {
         Ok(output) if output.point() == expected_point => SingleHookOutcome::Output(output),
         Ok(output) => SingleHookOutcome::Failed(format!(
             "hook '{}' returned mismatched output point '{}' for '{}'",
@@ -103,20 +114,74 @@ async fn invoke_single_hook(
         )),
         Err(KernelError::Cancelled) => SingleHookOutcome::Cancelled,
         Err(err) => SingleHookOutcome::Failed(err.to_string()),
+    };
+    (outcome, elapsed_ms())
+}
+
+#[inline]
+const fn is_slow_hook(elapsed_ms: u64, timeout_ms: u64) -> bool {
+    let half_budget = timeout_ms / 2;
+    let threshold = if half_budget > MIN_SLOW_HOOK_TRACE_MS {
+        half_budget
+    } else {
+        MIN_SLOW_HOOK_TRACE_MS
+    };
+    elapsed_ms >= threshold
+}
+
+fn record_hook_success(
+    hooks: &HookRegistry,
+    entry: &RegisteredHook,
+    elapsed_ms: u64,
+    telemetry: &dyn Telemetry,
+    clock: &dyn Clock,
+) {
+    hooks.record_outcome(false);
+    tracing::debug!(
+        owner = %entry.owner.label(),
+        hook_id = %entry.meta.hook_id,
+        point = entry.meta.point.as_str(),
+        elapsed_ms,
+        "boundary hook completed"
+    );
+    if is_slow_hook(elapsed_ms, entry.meta.timeout_ms) {
+        tracing::warn!(
+            owner = %entry.owner.label(),
+            hook_id = %entry.meta.hook_id,
+            point = entry.meta.point.as_str(),
+            elapsed_ms,
+            timeout_ms = entry.meta.timeout_ms,
+            "boundary hook completed slowly"
+        );
+        telemetry.record(TelemetryEntry::Trace {
+            kind: "hook.slow".to_owned(),
+            payload: json!({
+                "owner": entry.owner.label(),
+                "hook_id": entry.meta.hook_id,
+                "point": entry.meta.point.as_str(),
+                "elapsed_ms": elapsed_ms,
+                "timeout_ms": entry.meta.timeout_ms,
+            }),
+            created_at: clock.now_ms(),
+        });
     }
 }
 
 fn record_hook_failure(
+    hooks: &HookRegistry,
     entry: &RegisteredHook,
     reason: &str,
+    elapsed_ms: u64,
     telemetry: &dyn Telemetry,
     clock: &dyn Clock,
 ) {
+    hooks.record_outcome(true);
     tracing::warn!(
         owner = %entry.owner.label(),
         hook_id = %entry.meta.hook_id,
         point = entry.meta.point.as_str(),
         policy = ?entry.meta.on_error,
+        elapsed_ms,
         error = %reason,
         "boundary hook failed"
     );
@@ -127,6 +192,7 @@ fn record_hook_failure(
             "hook_id": entry.meta.hook_id,
             "point": entry.meta.point.as_str(),
             "policy": entry.meta.on_error,
+            "elapsed_ms": elapsed_ms,
             "error": reason,
         }),
         created_at: clock.now_ms(),
@@ -147,19 +213,20 @@ pub(crate) async fn run_before_input(
     }
 
     for entry in entries.iter() {
-        match invoke_single_hook(
+        let (outcome, elapsed_ms) = invoke_single_hook(
             entry,
             HookInput::BeforeInput(payload.clone()),
             empty_bot_labels(),
             cancel,
         )
-        .await
-        {
+        .await;
+        match outcome {
             SingleHookOutcome::Output(HookOutput::BeforeInput(BeforeInputVerdict::Rewrite {
                 parts,
                 priority,
                 meta,
             })) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
                 payload.parts = parts;
                 if let Some(p) = priority {
                     payload.priority = p;
@@ -171,6 +238,7 @@ pub(crate) async fn run_before_input(
             SingleHookOutcome::Output(HookOutput::BeforeInput(BeforeInputVerdict::Reject {
                 reason,
             })) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
                 return Err(KernelError::InvalidArgument(format!(
                     "input rejected by hook '{}': {reason}",
                     entry.meta.hook_id
@@ -178,7 +246,7 @@ pub(crate) async fn run_before_input(
             }
             SingleHookOutcome::Cancelled => return Err(KernelError::Cancelled),
             SingleHookOutcome::Failed(reason) => {
-                record_hook_failure(entry, &reason, telemetry, clock);
+                record_hook_failure(hooks, entry, &reason, elapsed_ms, telemetry, clock);
                 if entry.meta.on_error == HookFailurePolicy::FailClosed {
                     return Err(KernelError::HookFailed {
                         hook_id: entry.meta.hook_id.clone(),
@@ -186,7 +254,9 @@ pub(crate) async fn run_before_input(
                     });
                 }
             }
-            SingleHookOutcome::Output(_) => {}
+            SingleHookOutcome::Output(_) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
+            }
         }
     }
     Ok(payload)
@@ -243,15 +313,16 @@ pub(crate) async fn run_before_infer(
             now_ms: params.now_ms,
             remaining_bytes: remaining,
         };
-        match invoke_single_hook(
+        let (outcome, elapsed_ms) = invoke_single_hook(
             entry,
             HookInput::BeforeInfer(payload),
             params.bot_labels,
             params.cancel,
         )
-        .await
-        {
+        .await;
+        match outcome {
             SingleHookOutcome::Output(HookOutput::BeforeInfer(resp)) => {
+                record_hook_success(hooks, entry, elapsed_ms, params.telemetry, params.clock);
                 for raw in resp.inject_texts {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -266,9 +337,18 @@ pub(crate) async fn run_before_infer(
             }
             SingleHookOutcome::Cancelled => break,
             SingleHookOutcome::Failed(reason) => {
-                record_hook_failure(entry, &reason, params.telemetry, params.clock);
+                record_hook_failure(
+                    hooks,
+                    entry,
+                    &reason,
+                    elapsed_ms,
+                    params.telemetry,
+                    params.clock,
+                );
             }
-            SingleHookOutcome::Output(_) => {}
+            SingleHookOutcome::Output(_) => {
+                record_hook_success(hooks, entry, elapsed_ms, params.telemetry, params.clock);
+            }
         }
     }
 
@@ -299,27 +379,30 @@ pub(crate) async fn run_before_capability(
     }
 
     for entry in entries.iter() {
-        match invoke_single_hook(
+        let (outcome, elapsed_ms) = invoke_single_hook(
             entry,
             HookInput::BeforeCapability(payload.clone()),
             bot_labels,
             cancel,
         )
-        .await
-        {
+        .await;
+        match outcome {
             SingleHookOutcome::Output(HookOutput::BeforeCapability(
                 BeforeCapabilityVerdict::RewriteArgs { args },
             )) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
                 payload.args = args;
             }
             SingleHookOutcome::Output(HookOutput::BeforeCapability(
                 BeforeCapabilityVerdict::ShortCircuit { parts, is_error },
             )) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
                 return BeforeCapabilityOutcome::ShortCircuit { parts, is_error };
             }
             SingleHookOutcome::Output(HookOutput::BeforeCapability(
                 BeforeCapabilityVerdict::Deny { reason },
             )) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
                 return BeforeCapabilityOutcome::Denied {
                     hook_id: entry.meta.hook_id.clone(),
                     reason,
@@ -327,7 +410,7 @@ pub(crate) async fn run_before_capability(
             }
             SingleHookOutcome::Cancelled => return BeforeCapabilityOutcome::Cancelled,
             SingleHookOutcome::Failed(reason) => {
-                record_hook_failure(entry, &reason, telemetry, clock);
+                record_hook_failure(hooks, entry, &reason, elapsed_ms, telemetry, clock);
                 if entry.meta.on_error == HookFailurePolicy::FailClosed {
                     return BeforeCapabilityOutcome::Failed {
                         hook_id: entry.meta.hook_id.clone(),
@@ -335,7 +418,9 @@ pub(crate) async fn run_before_capability(
                     };
                 }
             }
-            SingleHookOutcome::Output(_) => {}
+            SingleHookOutcome::Output(_) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
+            }
         }
     }
 
@@ -367,17 +452,18 @@ pub(crate) async fn run_after_capability(
     }
 
     for entry in entries.iter() {
-        match invoke_single_hook(
+        let (outcome, elapsed_ms) = invoke_single_hook(
             entry,
             HookInput::AfterCapability(payload.clone()),
             bot_labels,
             cancel,
         )
-        .await
-        {
+        .await;
+        match outcome {
             SingleHookOutcome::Output(HookOutput::AfterCapability(
                 AfterCapabilityOutput::Replace { parts, is_error },
             )) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
                 payload.parts = parts;
                 if let Some(flag) = is_error {
                     payload.is_error = flag;
@@ -385,7 +471,7 @@ pub(crate) async fn run_after_capability(
             }
             SingleHookOutcome::Cancelled => return AfterCapabilityOutcome::Cancelled,
             SingleHookOutcome::Failed(reason) => {
-                record_hook_failure(entry, &reason, telemetry, clock);
+                record_hook_failure(hooks, entry, &reason, elapsed_ms, telemetry, clock);
                 if entry.meta.on_error == HookFailurePolicy::FailClosed {
                     return AfterCapabilityOutcome::Failed {
                         hook_id: entry.meta.hook_id.clone(),
@@ -393,7 +479,9 @@ pub(crate) async fn run_after_capability(
                     };
                 }
             }
-            SingleHookOutcome::Output(_) => {}
+            SingleHookOutcome::Output(_) => {
+                record_hook_success(hooks, entry, elapsed_ms, telemetry, clock);
+            }
         }
     }
 

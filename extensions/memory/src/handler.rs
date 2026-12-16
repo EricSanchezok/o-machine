@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::capability::{
@@ -27,7 +28,6 @@ use proto::hook::{
 };
 use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
-use proto::store::BotStatus;
 use proto::time::{format_utc_date, format_utc_rfc3339, parse_utc_date_or_rfc3339_ms};
 use proto::wire::ExtensionRegistration;
 use proto::{
@@ -68,6 +68,8 @@ use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
 use crate::util::{current_unix_ms, format_utc_datetime};
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
+const BEFORE_INFER_EMBED_TIMEOUT: Duration = Duration::from_millis(800);
+const ACCESS_TOUCH_QUEUE_CAPACITY: usize = 64;
 const DEFAULT_DRILL_DOWN_MAX_EVENTS: usize = 20;
 const MAX_DRILL_DOWN_EVENTS: usize = 100;
 
@@ -96,6 +98,60 @@ pub struct MemoryManagerInit {
     pub fallback_config: MemoryRuntimeConfig,
 }
 
+struct AccessTouchWorker {
+    tx: tokio::sync::mpsc::Sender<(Vec<String>, i64)>,
+    cancel: sdk::CancelToken,
+    handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl AccessTouchWorker {
+    fn spawn(backend: Arc<dyn MemoryBackend>) -> Self {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<(Vec<String>, i64)>(ACCESS_TOUCH_QUEUE_CAPACITY);
+        let cancel = sdk::CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let handle = tokio::runtime::Handle::try_current().ok().map(|rt| {
+            rt.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = worker_cancel.cancelled() => break,
+                        maybe_batch = rx.recv() => {
+                            let Some((hit_ids, accessed_ms)) = maybe_batch else {
+                                break;
+                            };
+                            if let Err(err) = backend.touch_accessed(&hit_ids, accessed_ms).await {
+                                debug!(error = %err, "non-fatal: failed to record BeforeInfer touch_accessed");
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        Self {
+            tx,
+            cancel,
+            handle: tokio::sync::Mutex::new(handle),
+        }
+    }
+
+    fn enqueue(&self, hit_ids: Vec<String>, accessed_ms: i64) {
+        if let Err(err) = self.tx.try_send((hit_ids, accessed_ms)) {
+            debug!(
+                error = %err,
+                "dropping best-effort BeforeInfer touch_accessed under queue saturation"
+            );
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.cancel.cancel();
+        if let Some(task) = self.handle.lock().await.take() {
+            let _ = task.await;
+        }
+    }
+}
+
 /// Top-level cognitive memory extension runtime implementing [`sdk::ExtensionHandler`].
 pub struct MemoryManager {
     db_path: PathBuf,
@@ -106,6 +162,7 @@ pub struct MemoryManager {
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     observer: Option<Arc<WarmObserver>>,
     dreamer: Option<Arc<Dreamer>>,
+    touch_worker: AccessTouchWorker,
     acl: Arc<BankAclResolver>,
     recall: Arc<RecallEngine>,
     fallback_config: MemoryRuntimeConfig,
@@ -136,6 +193,7 @@ impl MemoryManager {
             Arc::clone(&init.embedder),
             Arc::clone(&init.reranker),
         ));
+        let touch_worker = AccessTouchWorker::spawn(Arc::clone(&init.backend));
         let live_config = init.fallback_config.clone();
         Self {
             db_path: init.db_path,
@@ -146,6 +204,7 @@ impl MemoryManager {
             coordinator: init.coordinator,
             observer: init.observer,
             dreamer: init.dreamer,
+            touch_worker,
             acl: init.acl,
             recall,
             fallback_config: init.fallback_config,
@@ -226,6 +285,12 @@ impl MemoryManager {
         self.observer.as_ref()
     }
 
+    /// Returns the attached [`Dreamer`] handle when enabled.
+    #[must_use]
+    pub const fn dreamer(&self) -> Option<&Arc<Dreamer>> {
+        self.dreamer.as_ref()
+    }
+
     /// Returns the currently active validated [`MemoryRuntimeConfig`].
     #[must_use]
     pub fn current_config(&self) -> MemoryRuntimeConfig {
@@ -251,6 +316,7 @@ impl MemoryManager {
 
     /// Gracefully stops any background runtime workers before closing [`SqliteBackend`].
     pub async fn shutdown(&self) {
+        self.touch_worker.shutdown().await;
         if let Some(ref dreamer) = self.dreamer {
             dreamer.shutdown().await;
         }
@@ -528,13 +594,8 @@ requires: Vec::new(),
         }
 
         let access = self.acl.resolve_actor(&payload.actor).await?;
-        let known_banks: Vec<String> = if hook_id == HOOK_RECALL_SHARED {
-            self.backend
-                .list_banks()
-                .await?
-                .into_iter()
-                .map(|b| b.bank)
-                .collect()
+        let known_banks = if hook_id == HOOK_RECALL_SHARED {
+            self.backend.list_bank_names().await?
         } else {
             Vec::new()
         };
@@ -565,6 +626,7 @@ requires: Vec::new(),
                 allow_fast_skip: true,
                 use_coreference: true,
                 explain: false,
+                embed_timeout: Some(BEFORE_INFER_EMBED_TIMEOUT),
                 limit: 6,
             })
             .await?;
@@ -582,6 +644,11 @@ requires: Vec::new(),
                 .into_iter()
                 .collect()
         };
+
+        if !inject_texts.is_empty() {
+            let hit_ids: Vec<String> = resp.hits.iter().map(|h| h.memory.id.clone()).collect();
+            self.touch_worker.enqueue(hit_ids, payload.now_ms);
+        }
 
         Ok(HookOutput::BeforeInfer(BeforeInferOutput { inject_texts }))
     }
@@ -646,6 +713,7 @@ requires: Vec::new(),
                 allow_fast_skip: false,
                 use_coreference: false,
                 explain: false,
+                embed_timeout: None,
                 limit,
             })
             .await?;
@@ -830,6 +898,7 @@ requires: Vec::new(),
         ctx: Option<&ExtensionCallContext>,
     ) -> Result<MemoryRememberResponse> {
         let now_ms = current_unix_ms();
+        let is_bot_actor = source_actor.starts_with("bot:");
         let passages = [req.content.clone()];
         let embeddings = self.embedder.embed_passages(&passages).await?;
         let embedding = embeddings.into_iter().next().flatten();
@@ -862,7 +931,11 @@ requires: Vec::new(),
             coordinator.notify_backfill();
         }
         if let Some(ref dreamer) = self.dreamer {
-            dreamer.record_activity();
+            if is_bot_actor {
+                dreamer.record_bot_activity();
+            } else {
+                dreamer.record_activity();
+            }
         }
 
         if let Some(call_ctx) = ctx {
@@ -917,6 +990,7 @@ requires: Vec::new(),
                     allow_fast_skip: false,
                     use_coreference: false,
                     explain: false,
+                    embed_timeout: None,
                     limit: 1,
                 })
                 .await?;
@@ -1122,6 +1196,7 @@ requires: Vec::new(),
                 allow_fast_skip: false,
                 use_coreference: false,
                 explain: req.explain,
+                embed_timeout: None,
                 limit,
             })
             .await?;
@@ -1278,15 +1353,26 @@ impl ExtensionHandler for MemoryManager {
     }
 
     async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
-        if let Some(ref dreamer) = self.dreamer
-            && matches!(
-                signal,
-                Signal::EventAppended { .. }
-                    | Signal::TurnFinished { .. }
-                    | Signal::BotStatusChanged { .. }
-            )
-        {
-            dreamer.record_activity();
+        let is_foreground_activity = matches!(
+            &signal,
+            Signal::EventAppended { event, .. } if matches!(event.stream, EventStream::Foreground)
+        ) || matches!(
+            &signal,
+            Signal::TurnFinished {
+                actor: Actor::Foreground,
+                ..
+            }
+        );
+        let is_bot_activity = matches!(
+            &signal,
+            Signal::EventAppended { event, .. } if matches!(event.stream, EventStream::Bot(_))
+        ) || matches!(&signal, Signal::BotStatusChanged { .. });
+        if let Some(ref dreamer) = self.dreamer {
+            if is_foreground_activity {
+                dreamer.record_activity();
+            } else if is_bot_activity {
+                dreamer.record_bot_activity();
+            }
         }
         match signal {
             Signal::EventAppended { event, standalone } => {
@@ -1305,10 +1391,16 @@ impl ExtensionHandler for MemoryManager {
                         }
                     }
                 }
-                if matches!(event.stream, EventStream::Foreground)
-                    && let Some(ref observer) = self.observer
-                {
-                    observer.notify_foreground_event(event.id, standalone);
+                if let Some(ref observer) = self.observer {
+                    match &event.stream {
+                        EventStream::Foreground => {
+                            observer.notify_foreground_event(event.id, standalone);
+                        }
+                        EventStream::Bot(bot_id) => {
+                            observer.notify_bot_event(bot_id.clone());
+                        }
+                        EventStream::Channel(_) => {}
+                    }
                 }
             }
             Signal::TurnFinished {
@@ -1328,13 +1420,12 @@ impl ExtensionHandler for MemoryManager {
                 ..
             } => {
                 self.acl.invalidate_bot(&bot_id);
-                if matches!(
-                    status,
-                    BotStatus::Idle | BotStatus::Closed | BotStatus::Failed
-                ) && let Some(ref observer) = self.observer
-                {
-                    observer.notify_bot_milestone(bot_id, status, status_note);
+                if let Some(ref observer) = self.observer {
+                    observer.notify_bot_status_changed(bot_id, status, status_note);
                 }
+            }
+            Signal::BotUpdated { bot } => {
+                self.acl.invalidate_bot(&bot.id);
             }
             _ => {}
         }

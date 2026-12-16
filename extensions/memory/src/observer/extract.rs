@@ -20,11 +20,10 @@ use crate::contract::{
     BANK_SELF_PRIVATE, EntitySummary, MAX_MEMORY_CONTENT_BYTES, MemoryError, MemoryKind, Result,
 };
 use crate::observer::tape::{FormattedTapeChunk, TapeRenderMode};
-use crate::util::{
-    extract_outermost_json_object, parse_utc_date_or_rfc3339_ms, truncate_utf8_bytes,
-};
+use crate::util::{parse_llm_json_object, parse_utc_date_or_rfc3339_ms, truncate_utf8_bytes};
 
 const MAX_PREBLOCKED_ENTITIES: usize = 30;
+const MAX_GROUNDED_BANKS: usize = 24;
 const MAX_TAGS_PER_ITEM: usize = 12;
 const MAX_ENTITIES_PER_ITEM: usize = 12;
 const DEFAULT_CONFIDENCE: f32 = 0.85;
@@ -113,8 +112,9 @@ pub struct ExtractionOutput {
     pub memories: Vec<ExtractedMemoryCandidate>,
 }
 
-/// Builds a deterministic low-temperature `InferenceGenerateRequest` with transcript-scoped entity
-/// pre-blocking (`<= 30` entities) and allowed bank guidance.
+/// Builds a deterministic low-temperature `InferenceGenerateRequest` with existing writable bank
+/// grounding (`<= 24` banks), transcript-scoped entity pre-blocking (`<= 30` entities), and
+/// allowed bank pattern guidance.
 ///
 /// Leaves `max_tokens: None` so the host server's configured `ExtensionInferenceGuardrails`
 /// applies automatically without risking guardrail rejections.
@@ -123,6 +123,7 @@ pub fn build_extraction_request(
     chunk: &FormattedTapeChunk,
     mode: &TapeRenderMode,
     allowed_write_banks: &[String],
+    existing_banks: &[String],
     known_entities: &[EntitySummary],
     target: &InferenceTarget,
 ) -> InferenceGenerateRequest {
@@ -131,7 +132,7 @@ pub fn build_extraction_request(
             "You are extracting long-term memories from the user's Foreground assistant timeline."
         }
         TapeRenderMode::Bot { .. } => {
-            "You are extracting long-term memories from a specialist Bot's milestone timeline. Focus on task outcomes, decisions, domain findings, and resolved errors; ignore transient tool chatter."
+            "You are extracting long-term memories from a specialist Bot's milestone timeline. Focus strictly on durable task outcomes, architectural/domain findings, user preferences, and resolved root causes; skip routine status polls, expired short-lived operational directives, step-by-step state telemetry, and transient tool retries."
         }
     };
 
@@ -140,15 +141,27 @@ pub fn build_extraction_request(
          Rules:\n\
          1. Extract durable facts (`world`) and decisions/preferences/experiences (`experience`) ONLY from `[NEW EVENTS - EXTRACT FROM BELOW]`. NEVER re-extract items from `[PRIOR CONTEXT - DO NOT RE-EXTRACT]`.\n\
          2. Every `content` MUST be self-contained narrative prose: resolve pronouns to canonical names and resolve relative dates (e.g. yesterday, next Friday) using the `[YYYY-MM-DD Day HH:MM]` UTC timestamps.\n\
-         3. Skip greetings, acknowledgements, or transient one-off tool chatter; return `\"memories\": []` if nothing durable happened.\n\
-         4. Reuse exact canonical names from `[KNOWN ENTITIES]` when referring to existing people, projects, or tools.\n\
-         5. Set `bank` strictly within `[ALLOWED WRITE BANKS]` using lowercase `[a-z0-9_.-]` `/`-separated paths (prefer canonical hierarchy: `self/private`, `self/prefs`, `self/projects/<name>`, `work/<team>`, `share/<topic>`).\n\
+         3. Skip greetings, acknowledgements, routine status polls, expired short-lived directives, or transient one-off tool chatter; return `\"memories\": []` if nothing durable happened.\n\
+         4. Reuse exact canonical names from `[KNOWN ENTITIES]` when referring to existing people, projects, services, servers, or repositories; do NOT emit generic tool names, function calls, or common items as entities.\n\
+         5. Reuse an existing bank from `[EXISTING WRITABLE BANKS - REUSE BEFORE CREATING NEW]` (when provided) whenever the topic fits (NEVER invent synonym or sub-topic banks when an existing bank covers the project/domain). Only create a new lowercase `[a-z0-9_.-]` `/`-separated bank strictly matching `[ALLOWED WRITE BANK PATTERNS]` for a genuinely distinct project or topic.\n\
          6. Optionally set `valid_from_iso` (`YYYY-MM-DD`) when a fact anchors to a specific date, and `causal_links` (array of 0-based indices into `memories`) when one item caused or explains another.\n\
          7. Reply with ONLY a single JSON object (no surrounding prose):\n\
          {{\"episode_summary\":\"...\",\"episode_tags\":[\"...\"],\"memories\":[{{\"content\":\"...\",\"kind\":\"world|experience\",\"bank\":\"...\",\"tags\":[\"...\"],\"entities\":[\"...\"],\"confidence\":0.9,\"valid_from_iso\":\"YYYY-MM-DD\",\"causal_links\":[0]}}]}}"
     );
 
     let mut user_sections = Vec::new();
+    if !existing_banks.is_empty() {
+        let existing_block = existing_banks
+            .iter()
+            .take(MAX_GROUNDED_BANKS)
+            .map(|b| format!("- {b}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        user_sections.push(format!(
+            "[EXISTING WRITABLE BANKS - REUSE BEFORE CREATING NEW]\n{existing_block}"
+        ));
+    }
+
     let banks_block = if allowed_write_banks.is_empty() {
         format!("- {BANK_SELF_PRIVATE}")
     } else {
@@ -158,7 +171,7 @@ pub fn build_extraction_request(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    user_sections.push(format!("[ALLOWED WRITE BANKS]\n{banks_block}"));
+    user_sections.push(format!("[ALLOWED WRITE BANK PATTERNS]\n{banks_block}"));
 
     if !known_entities.is_empty() {
         let entities_block = known_entities
@@ -193,22 +206,14 @@ pub fn build_extraction_request(
     }
 }
 
-/// Parses a structured extraction LLM response (tolerating markdown code fences and surrounding
-/// whitespace), coercing Warm Path kinds to `World`/`Experience`, anchoring `valid_from_iso`,
-/// clamping confidences, and remapping `causal_links` safely across skipped items.
+/// Parses a structured extraction LLM response (tolerating markdown code fences, duplicate JSON
+/// keys, and surrounding whitespace), coercing Warm Path kinds to `World`/`Experience`, anchoring
+/// `valid_from_iso`, clamping confidences, and remapping `causal_links` safely across skipped items.
 pub fn parse_extraction_response(
     raw_text: &str,
     default_valid_from_ms: i64,
 ) -> Result<ExtractionOutput> {
-    let json_slice = extract_outermost_json_object(raw_text).ok_or_else(|| {
-        MemoryError::InvalidArgument(
-            "extraction response did not contain a valid JSON object".to_owned(),
-        )
-    })?;
-
-    let raw: RawExtractionResponse = serde_json::from_str(json_slice).map_err(|err| {
-        MemoryError::InvalidArgument(format!("failed to parse extraction JSON: {err}"))
-    })?;
+    let raw: RawExtractionResponse = parse_llm_json_object(raw_text, "extraction response")?;
 
     let mut index_map: Vec<Option<usize>> = Vec::with_capacity(raw.memories.len());
     let mut kept_raw_links: Vec<Vec<usize>> = Vec::new();

@@ -133,6 +133,12 @@ pub struct MetricsSnapshot {
     pub capability_calls_total: u64,
     /// Cumulative non-cancelled capability invocation failures since boot.
     pub capability_errors_total: u64,
+    /// Cumulative boundary hook invocations attempted since boot.
+    #[serde(default)]
+    pub hook_calls_total: u64,
+    /// Cumulative non-cancelled boundary hook failures (errors and timeouts) since boot.
+    #[serde(default)]
+    pub hook_errors_total: u64,
 }
 
 /// Timestamped metrics point returned when querying multi-day status curves.

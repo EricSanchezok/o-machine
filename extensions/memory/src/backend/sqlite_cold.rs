@@ -11,20 +11,26 @@ use std::sync::RwLock;
 use proto::AgentExposure;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
-use crate::backend::ObservationCluster;
 use crate::backend::cache::VectorCache;
 use crate::backend::sqlite::{
     MEMORY_SELECT_COLS, append_bank_pattern_sql, decode_memory_row, load_memories_by_ids_sync,
+    looks_like_state_change,
 };
-use crate::backend::tokenize::{build_fts_match_query, extract_tokens};
+use crate::backend::tokenize::{
+    build_fts_match_query, extract_query_tokens, extract_tokens, lexical_term_coverage,
+};
+use crate::backend::{ObservationCluster, is_hub_entity};
 use crate::contract::{
     BANK_SELF_PREFS, BANK_SELF_PRIVATE, EdgeKind, EntitySummary, MemoryError, MemoryOrigin,
     MemoryRecord, MentalModelRecord, Result, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
 };
-use crate::embed::{decode_f32_le, dot_product};
+use crate::embed::{DEFAULT_E5_SEMANTIC_EDGE_SIM, decode_f32_le, dot_product};
 use crate::util::current_unix_ms;
 
-const CONFLICT_VECTOR_THRESHOLD: f32 = 0.78;
+const CONFLICT_VECTOR_THRESHOLD: f32 = DEFAULT_E5_SEMANTIC_EDGE_SIM;
+const CONFLICT_MIN_LEXICAL_COVERAGE: f32 = 0.25;
+const CONFLICT_ENTITY_LEXICAL_FLOOR: f32 = 0.15;
+const CONFLICT_ENTITY_TIEBREAK_BOOST: f32 = 0.15;
 const ENTITY_MERGE_VECTOR_THRESHOLD: f32 = 0.85;
 const OBSERVATION_PROVENANCE_WEIGHT: f32 = 0.90;
 const META_KEY_REJECTED_ENTITY_PAIRS: &str = "dream_rejected_entity_pairs";
@@ -154,44 +160,49 @@ pub(super) fn find_conflict_candidates_sync(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let query_tokens = extract_query_tokens(&target.content);
     let mut scored: HashMap<String, f32> = HashMap::new();
 
-    // 1. Same-bank strictly older active memories sharing at least one linked entity.
-    let mut ent_stmt = conn
-        .prepare(
-            "SELECT DISTINCT m2.id
-             FROM memory_entities me1
-             JOIN memory_entities me2 ON me2.entity_id = me1.entity_id
-             JOIN memories m2 ON m2.id = me2.memory_id
-             WHERE me1.memory_id = ?1
-               AND m2.bank = ?2
-               AND m2.valid_to_ms IS NULL
-               AND m2.kind != 'observation'
-               AND (m2.ingested_at_ms < ?3 OR (m2.ingested_at_ms = ?3 AND m2.id < ?1))",
-        )
-        .map_err(|err| {
-            MemoryError::Storage(format!("prepare entity conflict candidates: {err}"))
-        })?;
-    let entity_ids: Vec<String> = ent_stmt
-        .query_map(
-            params![target.id, target.bank, target.ingested_at_ms],
-            |r| r.get(0),
-        )
-        .map_err(|err| MemoryError::Storage(format!("query entity conflict candidates: {err}")))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|err| {
-            MemoryError::Storage(format!("collect entity conflict candidates: {err}"))
-        })?;
-    drop(ent_stmt);
-    for id in entity_ids {
-        scored.entry(id).and_modify(|s| *s += 1.0).or_insert(1.0);
+    // 1. Primary gate when dense embeddings are present: calibrated same-bank vector similarity
+    //    (`>= DEFAULT_E5_SEMANTIC_EDGE_SIM = 0.84`) plus lexical fallback strictly for older
+    //    unembedded rows. Non-hub shared entities act strictly as a tie-break boost, never
+    //    admitting semantically unrelated memories on entity overlap alone.
+    let has_target_vec = score_vector_conflict_candidates(vector_cache, target, &mut scored);
+    if has_target_vec {
+        score_fts_conflict_candidates(conn, target, &query_tokens, true, &mut scored)?;
+        if !scored.is_empty() {
+            let non_hub_entity_peers = find_non_hub_entity_conflict_peers(conn, target)?;
+            for peer_id in &non_hub_entity_peers {
+                if let Some(score) = scored.get_mut(peer_id) {
+                    *score += CONFLICT_ENTITY_TIEBREAK_BOOST;
+                }
+            }
+        }
+    } else {
+        // 2. Embedder-disabled / offline fallback: require calibrated FTS lexical coverage, or a
+        //    non-hub shared entity backed by lexical overlap or explicit state-change cues.
+        let non_hub_entity_peers = find_non_hub_entity_conflict_peers(conn, target)?;
+        score_fts_conflict_candidates(conn, target, &query_tokens, false, &mut scored)?;
+        let target_state_change = looks_like_state_change(&target.content);
+        let peer_records = if non_hub_entity_peers.is_empty() {
+            Vec::new()
+        } else {
+            load_memories_by_ids_sync(conn, &non_hub_entity_peers)?
+        };
+        for rec in peer_records {
+            if let Some(score) = scored.get_mut(&rec.id) {
+                *score += CONFLICT_ENTITY_TIEBREAK_BOOST;
+                continue;
+            }
+            let cov = lexical_term_coverage(&query_tokens, &rec.content);
+            if cov >= CONFLICT_ENTITY_LEXICAL_FLOOR
+                || target_state_change
+                || query_tokens.len() <= 4
+            {
+                scored.insert(rec.id, 0.25 + cov * 0.5);
+            }
+        }
     }
-
-    // 2. Dense vector similarity scanned in RAM via VectorCache (avoids full-bank BLOB decode).
-    score_vector_conflict_candidates(vector_cache, target, &mut scored);
-
-    // 3. FTS5 lexical overlap in the same bank.
-    score_fts_conflict_candidates(conn, target, &mut scored)?;
 
     let mut ranked: Vec<(String, f32)> = scored.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -231,16 +242,90 @@ pub(super) fn find_conflict_candidates_sync(
     Ok(out)
 }
 
+fn find_non_hub_entity_conflict_peers(
+    conn: &Connection,
+    target: &MemoryRecord,
+) -> Result<Vec<String>> {
+    let total_active_raw: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE valid_to_ms IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!("count active memories for conflict: {err}"))
+        })?;
+    let total_active = usize::try_from(total_active_raw).unwrap_or(0);
+
+    let mut target_ents_stmt = conn
+        .prepare(
+            "SELECT me.entity_id,
+                    (SELECT COUNT(*)
+                     FROM memory_entities me_all
+                     JOIN memories m_all ON m_all.id = me_all.memory_id
+                     WHERE me_all.entity_id = me.entity_id AND m_all.valid_to_ms IS NULL)
+             FROM memory_entities me
+             WHERE me.memory_id = ?1",
+        )
+        .map_err(|err| MemoryError::Storage(format!("prepare target conflict entities: {err}")))?;
+    let non_hub_entity_ids: Vec<String> = target_ents_stmt
+        .query_map(params![target.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|err| MemoryError::Storage(format!("query target conflict entities: {err}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("collect target conflict entities: {err}")))?
+        .into_iter()
+        .filter(|(_, count)| !is_hub_entity(usize::try_from(*count).unwrap_or(0), total_active))
+        .map(|(id, _)| id)
+        .collect();
+    drop(target_ents_stmt);
+
+    if non_hub_entity_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut peers = BTreeSet::new();
+    let mut peer_stmt = conn
+        .prepare(
+            "SELECT m2.id
+             FROM memory_entities me2
+             JOIN memories m2 ON m2.id = me2.memory_id
+             WHERE me2.entity_id = ?1
+               AND m2.bank = ?2
+               AND m2.valid_to_ms IS NULL
+               AND m2.kind != 'observation'
+               AND (m2.ingested_at_ms < ?4 OR (m2.ingested_at_ms = ?4 AND m2.id < ?3))
+             ORDER BY m2.ingested_at_ms DESC
+             LIMIT 16",
+        )
+        .map_err(|err| MemoryError::Storage(format!("prepare entity conflict peers: {err}")))?;
+    for ent_id in non_hub_entity_ids {
+        let rows = peer_stmt
+            .query_map(
+                params![ent_id, target.bank, target.id, target.ingested_at_ms],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|err| MemoryError::Storage(format!("query entity conflict peers: {err}")))?;
+        for row in rows {
+            peers.insert(row.map_err(|err| {
+                MemoryError::Storage(format!("read entity conflict peer: {err}"))
+            })?);
+        }
+    }
+    Ok(peers.into_iter().collect())
+}
+
 fn score_vector_conflict_candidates(
     vector_cache: &RwLock<VectorCache>,
     target: &MemoryRecord,
     scored: &mut HashMap<String, f32>,
-) {
+) -> bool {
     let guard = vector_cache
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(target_vec) = guard.get_vector(&target.id).map(<[f32]>::to_vec) else {
-        return;
+        return false;
     };
     let hits = guard.search(
         &target_vec,
@@ -252,40 +337,61 @@ fn score_vector_conflict_candidates(
         if cand_id != target.id {
             scored
                 .entry(cand_id)
-                .and_modify(|s| *s += sim)
+                .and_modify(|s| *s = s.max(sim))
                 .or_insert(sim);
         }
     }
+    true
 }
 
 fn score_fts_conflict_candidates(
     conn: &Connection,
     target: &MemoryRecord,
+    query_tokens: &[String],
+    unembedded_only: bool,
     scored: &mut HashMap<String, f32>,
 ) -> Result<()> {
     let Some(fts_query) = build_fts_match_query(&target.content) else {
         return Ok(());
     };
+    let emb_clause = if unembedded_only {
+        "AND m.embedding IS NULL"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT f.memory_id, m.content
+         FROM memories_fts f
+         JOIN memories m ON m.id = f.memory_id
+         WHERE memories_fts MATCH ?1
+           AND m.bank = ?2
+           AND m.valid_to_ms IS NULL
+           AND m.kind != 'observation'
+           {emb_clause}
+           AND (m.ingested_at_ms < ?4 OR (m.ingested_at_ms = ?4 AND m.id < ?3))
+         ORDER BY bm25(memories_fts) ASC
+         LIMIT 16"
+    );
     let mut fts_stmt = conn
-        .prepare(
-            "SELECT f.memory_id
-             FROM memories_fts f
-             JOIN memories m ON m.id = f.memory_id
-             WHERE memories_fts MATCH ?1
-               AND m.bank = ?2
-               AND m.valid_to_ms IS NULL
-               AND m.kind != 'observation'
-               AND (m.ingested_at_ms < ?4 OR (m.ingested_at_ms = ?4 AND m.id < ?3))
-             ORDER BY bm25(memories_fts) ASC
-             LIMIT 16",
-        )
+        .prepare(&sql)
         .map_err(|err| MemoryError::Storage(format!("prepare fts conflict candidates: {err}")))?;
     if let Ok(rows) = fts_stmt.query_map(
         params![fts_query, target.bank, target.id, target.ingested_at_ms],
-        |r| r.get::<_, String>(0),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ) {
-        for id in rows.flatten() {
-            scored.entry(id).and_modify(|s| *s += 0.6).or_insert(0.6);
+        for (id, content) in rows.flatten() {
+            let coverage = lexical_term_coverage(query_tokens, &content);
+            if coverage >= CONFLICT_MIN_LEXICAL_COVERAGE {
+                let score = if unembedded_only {
+                    0.80 + coverage * 0.20
+                } else {
+                    coverage
+                };
+                scored
+                    .entry(id)
+                    .and_modify(|s| *s = s.max(score))
+                    .or_insert(score);
+            }
         }
     }
     Ok(())

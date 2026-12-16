@@ -452,7 +452,7 @@ fn mock_usage() -> Usage {
 pub(crate) struct MemoryE2eHarness {
     pub(crate) kernel: Arc<Kernel>,
     kernel_task: tokio::task::JoinHandle<()>,
-    bundle: StorageBundle,
+    pub(crate) bundle: StorageBundle,
     pub(crate) oracle: Arc<ScriptedOracle>,
     pub(crate) admin: OMachineClient,
     embedder: Arc<CountingTestEmbedder>,
@@ -827,6 +827,28 @@ async fn verify_before_infer_memoization_and_drill_down(
         "expected BeforeInfer to inject recalled espresso memory into Zone 3A; saw: {seen:?}"
     );
     assert_eq!(h.embedder.query_calls(), calls_before + 1);
+
+    // Async `BeforeInfer` `touch_accessed` feedback loop must increment `access_count` & `last_accessed_ms`.
+    let mut touched = false;
+    for _ in 0..100 {
+        let inspected = h
+            .admin
+            .memory_inspect(&MemoryInspectRequest {
+                memory_id: mem_id.to_owned(),
+            })
+            .await?;
+        if inspected.detail.memory.access_count >= 1
+            && inspected.detail.memory.last_accessed_ms.is_some()
+        {
+            touched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        touched,
+        "expected BeforeInfer injection to asynchronously update access_count and last_accessed_ms"
+    );
 
     let (drill_err, drill_text) =
         find_cap_result(&fg_after, "fg_drill_1").ok_or("missing fg_drill_1 result")?;
@@ -1517,6 +1539,7 @@ async fn verify_real_onnx_recall_engine(
             allow_fast_skip: false,
             use_coreference: false,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -1533,6 +1556,7 @@ async fn verify_real_onnx_recall_engine(
             allow_fast_skip: false,
             use_coreference: false,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;

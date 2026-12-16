@@ -387,3 +387,87 @@ async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() ->
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_timer() -> TestResult
+{
+    let dir = tempdir()?;
+    let cfg = MemoryRuntimeConfig {
+        mode: MemoryMode::ExplicitOnly,
+        reranker: RerankerMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_full_pipeline(dir.path(), cfg, None).await?;
+    let dreamer = Arc::clone(h.manager.dreamer().ok_or("missing dreamer")?);
+
+    // Let wall clock advance slightly past startup timestamp.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let activity_before_bot = dreamer.last_activity_ms();
+
+    // Background Bot traffic emits `EventAppended(Bot)` and `BotStatusChanged` signals,
+    // which MUST NOT reset Dreamer's Foreground idle activity timestamp.
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            proto::control::BotSpawnRequest::new("noisy_bg_bot", "Background heartbeat worker"),
+        )
+        .await?;
+    h.oracle.push_turn(Vec::new());
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Background cron heartbeat")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
+    // Wait deterministically for the Bot signal to reach MemoryManager::on_signal, then verify
+    // it marked `has_pending_bot_tape` for SleepOnly WITHOUT resetting Foreground's idle timer.
+    let bot_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !dreamer.has_pending_bot_tape() && tokio::time::Instant::now() < bot_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dreamer.has_pending_bot_tape(),
+        "Bot signals must mark pending Bot tape for SleepOnly consolidation"
+    );
+    assert_eq!(
+        dreamer.last_activity_ms(),
+        activity_before_bot,
+        "Bot signals must NOT starve Dreamer's Foreground idle timer"
+    );
+
+    // A live Foreground turn MUST advance Dreamer's activity timestamp.
+    h.oracle.push_turn(Vec::new());
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("Hello Foreground")],
+            priority: Priority::High,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: Some("dreamer_fg_activity_1".to_owned()),
+            reply_to: None,
+            meta: serde_json::Map::new(),
+        })
+        .await?;
+    let _ = h.wait_foreground_turns(1).await?;
+    let fg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while dreamer.last_activity_ms() <= activity_before_bot
+        && tokio::time::Instant::now() < fg_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dreamer.last_activity_ms() > activity_before_bot,
+        "Foreground activity must advance Dreamer's idle activity timer"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}

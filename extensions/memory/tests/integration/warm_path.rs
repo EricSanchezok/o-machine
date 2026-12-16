@@ -615,3 +615,293 @@ async fn extension_plane_e2e_warm_observer_arms_on_standalone_event_append() -> 
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_bot_idle_debounce_coalesces_burst_and_closed_flushes_immediately()
+-> TestResult {
+    verify_bot_idle_burst_coalescing().await?;
+    verify_bot_closed_urgent_flush().await
+}
+
+async fn verify_bot_idle_burst_coalescing() -> TestResult {
+    // 1. Rapid `Idle -> Running -> Idle` burst within the debounce window coalesces into ONE extraction.
+    let dir1 = tempdir()?;
+    let h1 = MemoryE2eHarness::start_with_warm_observer(
+        dir1.path(),
+        auto_runtime_config(),
+        Some(Duration::from_millis(500)),
+    )
+    .await?;
+    let mut sig_sub1 = h1
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+    let fg_sender = BotSender::Agent(kernel::capability::Caller::Foreground);
+    let bot1 = h1
+        .kernel
+        .bots()
+        .spawn(
+            &fg_sender,
+            proto::control::BotSpawnRequest::new("burst_bot", "Coalesces rapid turns"),
+        )
+        .await?;
+    let bot1_stream = format!("bot:{}", bot1.id);
+
+    h1.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Coalesced both rapid Kestrel turns.",
+        "episode_tags": ["kestrel"],
+        "memories": [
+            {"content": "Burst bot tuned Kestrel router and zero-copy buffer pool.", "kind": "experience", "bank": format!("bot/{}", bot1.id)}
+        ]
+    })
+    .to_string()));
+
+    h1.oracle.push_turn(Vec::new());
+    h1.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot1.id,
+            vec![Part::text("First rapid bot message about Kestrel router.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h1.wait_bot_idle(&bot1.id, 1).await?;
+
+    // Second turn arrives immediately before the 250ms debounce elapses -> slides deadline!
+    h1.oracle.push_turn(Vec::new());
+    h1.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot1.id,
+            vec![Part::text(
+                "Second rapid bot message about Kestrel zero-copy buffer pool.",
+            )],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h1.wait_bot_idle(&bot1.id, 2).await?;
+
+    let sig1 = next_ingested_signal(&mut sig_sub1, &bot1_stream).await?;
+    assert_eq!(sig1.payload["created"].as_u64(), Some(1));
+    let prompts1 = h1.oracle.seen_extraction_prompts();
+    assert_eq!(
+        prompts1.len(),
+        1,
+        "expected rapid bot turns to coalesce into a single extraction call"
+    );
+    assert!(
+        prompts1[0].contains("First rapid bot message")
+            && prompts1[0].contains("Second rapid bot message"),
+        "single coalesced extraction prompt must contain both turns"
+    );
+    h1.shutdown().await;
+    Ok(())
+}
+
+async fn verify_bot_closed_urgent_flush() -> TestResult {
+    // 2. Terminal `BotStatus::Closed` bypasses a long idle debounce and flushes immediately.
+    let dir2 = tempdir()?;
+    let h2 = MemoryE2eHarness::start_with_warm_observer(
+        dir2.path(),
+        auto_runtime_config(),
+        Some(Duration::from_secs(30)),
+    )
+    .await?;
+    let mut sig_sub2 = h2
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+    let fg_sender = BotSender::Agent(kernel::capability::Caller::Foreground);
+    let bot2 = h2
+        .kernel
+        .bots()
+        .spawn(
+            &fg_sender,
+            proto::control::BotSpawnRequest::new("closing_bot", "Flushes immediately on close"),
+        )
+        .await?;
+    let bot2_stream = format!("bot:{}", bot2.id);
+
+    h2.oracle.push_turn(Vec::new());
+    h2.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Flushed urgently upon bot close.",
+        "episode_tags": ["close"],
+        "memories": [
+            {"content": "Closing bot completed final migration check.", "kind": "experience", "bank": format!("bot/{}", bot2.id)}
+        ]
+    })
+    .to_string()));
+    h2.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot2.id,
+            vec![Part::text("Run final migration check before closing.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h2.wait_bot_idle(&bot2.id, 1).await?;
+
+    let close_started = tokio::time::Instant::now();
+    h2.kernel.bots().close(&bot2.id).await?;
+    let sig2 = next_ingested_signal(&mut sig_sub2, &bot2_stream).await?;
+    assert_eq!(sig2.payload["created"].as_u64(), Some(1));
+    assert!(
+        close_started.elapsed() < Duration::from_secs(3),
+        "BotStatus::Closed must flush urgently without waiting for the 30s idle debounce"
+    );
+    h2.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_bot_prefers_async_refined_status_note_from_bot_record()
+-> TestResult {
+    use kernel::store::BotStatus;
+    use proto::signal::Signal;
+
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        auto_runtime_config(),
+        Some(Duration::from_millis(450)),
+    )
+    .await?;
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+    let fg_sender = BotSender::Agent(kernel::capability::Caller::Foreground);
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &fg_sender,
+            proto::control::BotSpawnRequest::new("note_bot", "Refines status_note asynchronously"),
+        )
+        .await?;
+    let bot_stream = format!("bot:{}", bot.id);
+
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Captured refined status_note.",
+        "episode_tags": ["notes"],
+        "memories": [
+            {"content": "Note bot delivered refined summary.", "kind": "experience", "bank": format!("bot/{}", bot.id)}
+        ]
+    })
+    .to_string()));
+    h.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot.id,
+            vec![Part::text("Run audit and refine status note.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
+
+    // Simulate async `utility_model` refinement arriving during the idle debounce window via
+    // `BotStore::update_status_note` + `Signal::BotUpdated` (without a duplicate `BotStatusChanged`).
+    let idle_rec = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing note_bot")?;
+    let initial_note = idle_rec
+        .status_note
+        .as_deref()
+        .ok_or("missing initial status_note")?;
+    let refined_note = "Refined async utility summary: all 12 checks passed.";
+    assert!(
+        h.bundle
+            .bots
+            .update_status_note(&bot.id, BotStatus::Idle, initial_note, refined_note)
+            .await?
+    );
+    let updated_rec = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing updated note_bot")?;
+    h.kernel.signals().publish_fact_with(|| Signal::BotUpdated {
+        bot: Box::new(kernel::store::BotSummary::from(&updated_rec)),
+    });
+
+    let sig = next_ingested_signal(&mut sig_sub, &bot_stream).await?;
+    assert_eq!(sig.payload["created"].as_u64(), Some(1));
+    let prompts = h.oracle.seen_extraction_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains(refined_note),
+        "WarmObserver must prefer live persisted refined status_note over cached pre-refinement fallback, got: {}",
+        prompts[0]
+    );
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_sleep_only_bot_failure_in_flush_for_dream_does_not_spin() -> TestResult
+{
+    let dir = tempdir()?;
+    let cfg = om_ext_memory::MemoryRuntimeConfig {
+        mode: om_ext_memory::MemoryMode::SleepOnly,
+        reranker: om_ext_memory::RerankerMode::Disabled,
+        ..om_ext_memory::MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        cfg,
+        Some(Duration::from_millis(20)),
+    )
+    .await?;
+    let fg_sender = BotSender::Agent(kernel::capability::Caller::Foreground);
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &fg_sender,
+            proto::control::BotSpawnRequest::new("sleep_fail_bot", "SleepOnly error verifier"),
+        )
+        .await?;
+
+    h.oracle.push_turn(Vec::new());
+    h.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot.id,
+            vec![Part::text("Produce a durable fact under sleep_only.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
+
+    // Trigger `flush_for_dream` with a failing extraction -> must fail cleanly without leaving
+    // `bot_schedules` armed for a 100% CPU busy-spin on `ObserverWorker`.
+    h.oracle
+        .push_extraction_response(Err("simulated 503 upstream outage".to_owned()));
+    let observer = h.manager.observer().ok_or("missing observer")?;
+    let flush_res = observer.flush_for_dream(false).await;
+    assert!(flush_res.is_err(), "expected transient flush error");
+
+    // Wait well beyond the 20ms override: in SleepOnly mode, ObserverWorker must stay completely
+    // idle (no spurious retry loop) and shut down promptly.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(h.oracle.seen_extraction_prompts().len(), 1);
+    tokio::time::timeout(Duration::from_secs(3), h.shutdown())
+        .await
+        .map_err(|_| "shutdown timed out — observer worker may be spinning")?;
+    Ok(())
+}

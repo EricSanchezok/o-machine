@@ -703,7 +703,7 @@ impl CoreRegistries {
     fn new(config: &KernelConfig, deps: &KernelDeps, clock: &Arc<dyn Clock>) -> Self {
         let metrics = Arc::new(RuntimeMetrics::new());
         let capabilities = Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics)));
-        let hooks = Arc::new(HookRegistry::new());
+        let hooks = Arc::new(HookRegistry::with_metrics(Arc::clone(&metrics)));
         let signals = Arc::new(SignalBus::default());
         let foreground_inbox = Arc::new(PriorityInbox::with_metrics(
             config.foreground_inbox_capacity,

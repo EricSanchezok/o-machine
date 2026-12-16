@@ -209,6 +209,7 @@ async fn async_backfill_hydrates_unembedded_rows_weaves_edges_and_enables_paraph
             allow_fast_skip: false,
             use_coreference: false,
             explain: false,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -224,6 +225,7 @@ async fn async_backfill_hydrates_unembedded_rows_weaves_edges_and_enables_paraph
             allow_fast_skip: false,
             use_coreference: false,
             explain: false,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;
@@ -269,6 +271,7 @@ async fn async_backfill_hydrates_unembedded_rows_weaves_edges_and_enables_paraph
             allow_fast_skip: false,
             use_coreference: false,
             explain: true,
+            embed_timeout: None,
             limit: 5,
         })
         .await?;

@@ -43,6 +43,8 @@ pub struct RuntimeMetrics {
     reasoning_tokens_total: AtomicU64,
     capability_calls_total: AtomicU64,
     capability_errors_total: AtomicU64,
+    hook_calls_total: AtomicU64,
+    hook_errors_total: AtomicU64,
 }
 
 impl RuntimeMetrics {
@@ -81,6 +83,8 @@ impl RuntimeMetrics {
             reasoning_tokens_total: self.reasoning_tokens_total.load(Ordering::Relaxed),
             capability_calls_total: self.capability_calls_total.load(Ordering::Relaxed),
             capability_errors_total: self.capability_errors_total.load(Ordering::Relaxed),
+            hook_calls_total: self.hook_calls_total.load(Ordering::Relaxed),
+            hook_errors_total: self.hook_errors_total.load(Ordering::Relaxed),
         }
     }
 
@@ -219,6 +223,14 @@ impl RuntimeMetrics {
         self.capability_calls_total.fetch_add(1, Ordering::Relaxed);
         if is_error {
             self.capability_errors_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_hook_outcome(&self, is_error: bool) {
+        self.hook_calls_total.fetch_add(1, Ordering::Relaxed);
+        if is_error {
+            self.hook_errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

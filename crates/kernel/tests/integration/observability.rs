@@ -286,6 +286,67 @@ async fn failing_context_hook_degrades_gracefully_with_trace_and_preserves_healt
     assert_eq!(traces[0].payload["owner"], "broken");
     assert_eq!(traces[0].payload["hook_id"], "rag");
     assert_eq!(traces[0].payload["point"], "before_infer");
+    assert!(traces[0].payload["elapsed_ms"].is_u64());
+
+    h.kernel.sample_metrics();
+    let points = h.telemetry.query_metrics(0, i64::MAX, 8).await?;
+    let snap = &points.last().ok_or("missing sampled metrics")?.snapshot;
+    assert_eq!(snap.hook_calls_total, 2);
+    assert_eq!(snap.hook_errors_total, 1);
+    Ok(())
+}
+
+struct SlowContextHook {
+    delay: Duration,
+}
+
+#[async_trait]
+impl Hook for SlowContextHook {
+    async fn call(&self, _input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+        tokio::time::sleep(self.delay).await;
+        Ok(HookOutput::BeforeInfer(BeforeInferOutput {
+            inject_texts: vec!["slow-but-ok".to_owned()],
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_succeeding_hook_emits_hook_slow_trace_without_incrementing_hook_errors() -> TestResult
+{
+    let h = TestHarness::new();
+    h.kernel.hooks().register(
+        "slow_ext",
+        HookMeta::new("slow_recall", HookPoint::BeforeInfer).with_timeout_ms(500),
+        Arc::new(SlowContextHook {
+            delay: Duration::from_millis(280),
+        }),
+    )?;
+    let (session, _rx) = h.connect_channel("cli:slow", "cli", "tok-slow")?;
+    send_text_frame(&h, &session, "sl1", "hello slow hook").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok")));
+    h.kernel.step().await?;
+
+    let slow_traces = h
+        .telemetry
+        .query_traces(0, i64::MAX, Some("hook.slow"), 8)
+        .await?;
+    assert_eq!(slow_traces.len(), 1);
+    assert_eq!(slow_traces[0].payload["owner"], "slow_ext");
+    assert_eq!(slow_traces[0].payload["hook_id"], "slow_recall");
+    assert_eq!(slow_traces[0].payload["point"], "before_infer");
+    assert_eq!(slow_traces[0].payload["timeout_ms"], 500);
+    assert!(
+        slow_traces[0].payload["elapsed_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= 250)
+    );
+
+    h.kernel.sample_metrics();
+    let points = h.telemetry.query_metrics(0, i64::MAX, 8).await?;
+    let snap = &points.last().ok_or("missing sampled metrics")?.snapshot;
+    assert_eq!(snap.hook_calls_total, 1);
+    assert_eq!(snap.hook_errors_total, 0);
     Ok(())
 }
 

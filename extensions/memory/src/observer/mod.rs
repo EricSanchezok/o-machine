@@ -9,7 +9,7 @@
 pub mod extract;
 pub mod tape;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::acl::{BankAclResolver, BotMeta, EffectiveBankAccess};
 use crate::backend::{MemoryBackend, StreamCursor, WriteMemoryInput};
+use crate::bank::{is_bot_bank, is_self_bank};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
     EdgeKind, EpisodeRecord, MEMORY_CAPABILITY_GROUP, MemoryError, MemoryMode, MemoryOrigin,
@@ -35,7 +36,7 @@ use crate::contract::{
 };
 use crate::embed::Embedder;
 use crate::model::ModelRuntimeCoordinator;
-use crate::util::{current_unix_ms, truncate_utf8_bytes};
+use crate::util::current_unix_ms;
 
 pub use extract::{
     ExtractedMemoryCandidate, ExtractionOutput, ExtractionTarget, GatewayTextGenerator,
@@ -55,7 +56,9 @@ const MAX_BACKLOG_EVENTS_PER_PASS: usize = 512;
 const MAX_PARSE_RETRIES_PER_SPAN: u32 = 3;
 const MAX_TRACKED_PARSE_FAILURE_SPANS: usize = 256;
 const PREBLOCK_ENTITY_LIMIT: usize = 30;
-const PREBLOCK_QUERY_BYTES: usize = 2_048;
+const GROUNDED_BANK_LIMIT: usize = 24;
+const DEFAULT_BOT_IDLE_DEBOUNCE_SECS: u64 = 180;
+const DEFAULT_BOT_MAX_WAIT_SECS: u64 = 900;
 const CAUSAL_EDGE_WEIGHT: f32 = 0.85;
 const RETRY_BACKOFF_SECS: [u64; 3] = [30, 120, 300];
 
@@ -101,7 +104,10 @@ enum ObserverCommand {
         standalone: bool,
     },
     ForegroundTurnFinished(Option<u64>),
-    BotMilestone {
+    BotEvent {
+        bot_id: BotId,
+    },
+    BotStatusChanged {
         bot_id: BotId,
         status: BotStatus,
         status_note: Option<String>,
@@ -133,8 +139,7 @@ impl WarmObserver {
             debounce_override: init.debounce_override,
             cancel: cancel.clone(),
             fg_deadline: None,
-            bot_queue: VecDeque::new(),
-            bot_notes: HashMap::new(),
+            bot_schedules: HashMap::new(),
             fg_failures: 0,
             fg_retry_deadline: None,
             bot_failures: 0,
@@ -174,14 +179,21 @@ impl WarmObserver {
             .send(ObserverCommand::ForegroundTurnFinished(final_event_id));
     }
 
-    /// Enqueues a milestone Bot (`Idle` / `Closed` / `Failed`) for deduplicated Warm Path ingestion.
-    pub fn notify_bot_milestone(
+    /// Slides a debounced Bot's idle extraction deadline forward while it remains actively
+    /// producing tape events (bounded by the max-wait safety cap).
+    pub fn notify_bot_event(&self, bot_id: BotId) {
+        let _ = self.tx.send(ObserverCommand::BotEvent { bot_id });
+    }
+
+    /// Updates per-Bot Warm Path scheduling from lifecycle transitions (`Idle` debounced,
+    /// `Running` extends active debounce within max-wait, `Closed`/`Failed` extracted immediately).
+    pub fn notify_bot_status_changed(
         &self,
         bot_id: BotId,
         status: BotStatus,
         status_note: Option<String>,
     ) {
-        let _ = self.tx.send(ObserverCommand::BotMilestone {
+        let _ = self.tx.send(ObserverCommand::BotStatusChanged {
             bot_id,
             status,
             status_note,
@@ -232,6 +244,13 @@ impl WarmObserver {
     }
 }
 
+struct BotSchedule {
+    ready_at: Instant,
+    first_seen_at: Instant,
+    urgent: bool,
+    status_note: Option<String>,
+}
+
 struct ObserverWorker {
     omachine: OMachineClient,
     own_memory_group: String,
@@ -244,8 +263,7 @@ struct ObserverWorker {
     debounce_override: Option<Duration>,
     cancel: CancelToken,
     fg_deadline: Option<Instant>,
-    bot_queue: VecDeque<BotId>,
-    bot_notes: HashMap<BotId, Option<String>>,
+    bot_schedules: HashMap<BotId, BotSchedule>,
     fg_failures: u32,
     fg_retry_deadline: Option<Instant>,
     bot_failures: u32,
@@ -271,15 +289,15 @@ impl ObserverWorker {
 
             if self.config.mode == MemoryMode::Auto
                 && self.bot_retry_deadline.is_none()
-                && let Some(bot_id) = self.bot_queue.pop_front()
+                && let Some((bot_id, sched)) = self.pop_ready_bot(Instant::now())
             {
-                let note = self.bot_notes.remove(&bot_id).flatten();
+                let note = sched.status_note.clone();
                 match self.process_bot_backlog(&bot_id, note.clone()).await {
                     Ok(()) => self.clear_bot_retry(),
                     Err(MemoryError::Cancelled) => break,
                     Err(err) => {
                         warn!(bot_id = %bot_id, error = %err, "warm observer bot ingestion failed; preserving cursor");
-                        self.enqueue_bot(bot_id, note);
+                        self.schedule_bot_urgent(bot_id, note);
                         self.schedule_bot_retry();
                     }
                 }
@@ -326,21 +344,26 @@ impl ObserverWorker {
                 if self.config.mode == MemoryMode::Auto
                     && (standalone || self.fg_deadline.is_some())
                 {
-                    self.fg_deadline = Some(Instant::now() + self.debounce_duration());
+                    self.fg_deadline = Some(Instant::now() + self.fg_debounce_duration());
                 }
             }
             ObserverCommand::ForegroundTurnFinished(_final_event_id) => {
                 if self.config.mode == MemoryMode::Auto {
-                    self.fg_deadline = Some(Instant::now() + self.debounce_duration());
+                    self.fg_deadline = Some(Instant::now() + self.fg_debounce_duration());
                 }
             }
-            ObserverCommand::BotMilestone {
+            ObserverCommand::BotEvent { bot_id } => {
+                if self.config.mode == MemoryMode::Auto {
+                    self.extend_bot_debounce(&bot_id, Instant::now());
+                }
+            }
+            ObserverCommand::BotStatusChanged {
                 bot_id,
                 status,
                 status_note,
             } => {
-                if self.config.mode == MemoryMode::Auto && is_milestone_status(status) {
-                    self.enqueue_bot(bot_id, status_note);
+                if self.config.mode == MemoryMode::Auto {
+                    self.handle_bot_status_changed(bot_id, status, status_note, Instant::now());
                 }
             }
             ObserverCommand::ConfigUpdated(next_cfg) => {
@@ -367,14 +390,13 @@ impl ObserverWorker {
             self.fg_deadline = None;
             self.clear_fg_retry();
             self.clear_bot_retry();
-            self.bot_queue.clear();
-            self.bot_notes.clear();
+            self.bot_schedules.clear();
             self.parse_failures.clear();
         } else if !was_auto {
             self.reconcile_backlog_independent().await;
         } else if let Some(deadline) = self.fg_deadline {
             // Re-clamp armed Foreground debounce when `warm_debounce_secs` shrinks live.
-            let max_deadline = Instant::now() + self.debounce_duration();
+            let max_deadline = Instant::now() + self.fg_debounce_duration();
             if deadline > max_deadline {
                 self.fg_deadline = Some(max_deadline);
             }
@@ -388,8 +410,7 @@ impl ObserverWorker {
         if self.config.mode != MemoryMode::Auto {
             self.clear_fg_retry();
             self.clear_bot_retry();
-            self.bot_queue.clear();
-            self.bot_notes.clear();
+            self.bot_schedules.clear();
             return Ok(());
         }
         let res = self.flush_all_streams_now().await;
@@ -409,9 +430,15 @@ impl ObserverWorker {
         self.fg_retry_deadline = None;
         self.bot_retry_deadline = None;
         let res = self.flush_all_streams_now().await.map(|()| true);
-        if res.is_ok() {
+        if res.is_ok() || self.config.mode != MemoryMode::Auto {
+            // In non-`Auto` modes (`SleepOnly` / `ExplicitOnly`), `Dreamer` owns retry cadence;
+            // never leave deferred schedules or retry deadlines armed on `ObserverWorker`.
+            self.fg_deadline = None;
             self.clear_fg_retry();
             self.clear_bot_retry();
+            if self.config.mode != MemoryMode::Auto {
+                self.bot_schedules.clear();
+            }
         }
         res
     }
@@ -421,6 +448,7 @@ impl ObserverWorker {
             self.fg_deadline = None;
             self.clear_fg_retry();
             self.clear_bot_retry();
+            self.bot_schedules.clear();
             return;
         }
         let now = Instant::now();
@@ -430,7 +458,7 @@ impl ObserverWorker {
 
         if bot_retry_due {
             self.bot_retry_deadline = None;
-            if self.bot_queue.is_empty()
+            if self.bot_schedules.is_empty()
                 && let Err(err) = self.enqueue_idle_bots().await
                 && !matches!(err, MemoryError::Cancelled)
             {
@@ -464,7 +492,7 @@ impl ObserverWorker {
         }
         match self.enqueue_idle_bots().await {
             Ok(()) => {
-                if self.bot_queue.is_empty() {
+                if self.bot_schedules.is_empty() {
                     self.clear_bot_retry();
                 }
             }
@@ -490,10 +518,10 @@ impl ObserverWorker {
             }
             return Err(err);
         }
-        while let Some(bot_id) = self.bot_queue.pop_front() {
-            let note = self.bot_notes.remove(&bot_id).flatten();
+        while let Some((bot_id, sched)) = self.pop_any_bot() {
+            let note = sched.status_note;
             if let Err(err) = self.process_bot_backlog(&bot_id, note.clone()).await {
-                self.enqueue_bot(bot_id, note);
+                self.schedule_bot_urgent(bot_id, note);
                 if !matches!(err, MemoryError::Cancelled) {
                     self.schedule_bot_retry();
                 }
@@ -527,7 +555,7 @@ impl ObserverWorker {
             for bot in page.items {
                 scanned += 1;
                 if is_milestone_status(bot.status) {
-                    self.enqueue_bot(bot.id, bot.status_note);
+                    self.schedule_bot_urgent(bot.id, bot.status_note);
                 }
             }
             if page.next_cursor.is_none() {
@@ -567,7 +595,10 @@ impl ObserverWorker {
         let (name, role, anchor_text, status_note, preloaded_meta) = match bot_record {
             Some(rec) => {
                 let anchor = rec.anchor.as_ref().map(|a| render_anchor_parts(&a.parts));
-                let note = milestone_note.or(rec.status_note);
+                // Prefer the live persisted `BotRecord::status_note` so asynchronous `utility_model`
+                // refinements committed after `BotStatusChanged(Idle)` are never overwritten by an
+                // earlier truncated fallback cached during the idle debounce window.
+                let note = rec.status_note.or(milestone_note);
                 let meta = BotMeta {
                     owner: rec.owner,
                     name: rec.name.clone(),
@@ -734,31 +765,18 @@ impl ObserverWorker {
             return Ok(());
         }
 
-        let query_slice = truncate_utf8_bytes(&chunk.rendered_text, PREBLOCK_QUERY_BYTES);
-        let transcript_vec = match race_observer_cancel(
-            &self.cancel,
-            self.embedder.embed_query(query_slice),
-        )
-        .await
-        {
-            Ok(vec) => vec,
-            Err(MemoryError::Cancelled) => return Err(MemoryError::Cancelled),
-            Err(_) => None,
-        };
         let known_entities = self
             .backend
-            .find_relevant_entities(
-                &chunk.rendered_text,
-                transcript_vec.as_deref(),
-                PREBLOCK_ENTITY_LIMIT,
-            )
+            .find_relevant_entities(&chunk.rendered_text, PREBLOCK_ENTITY_LIMIT)
             .await?;
 
         let allowed_banks = prompt_allowed_write_banks(target, access);
+        let existing_banks = self.collect_existing_writable_banks(target, access).await?;
         let req = build_extraction_request(
             chunk,
             mode,
             &allowed_banks,
+            &existing_banks,
             &known_entities,
             &self.config.inference_target,
         );
@@ -1042,27 +1060,172 @@ impl ObserverWorker {
             .await
     }
 
-    fn enqueue_bot(&mut self, bot_id: BotId, status_note: Option<String>) {
-        if let Some(existing) = self.bot_notes.get_mut(&bot_id) {
-            if status_note.is_some() {
-                *existing = status_note;
+    async fn collect_existing_writable_banks(
+        &self,
+        target: &ExtractionTarget,
+        access: &EffectiveBankAccess,
+    ) -> Result<Vec<String>> {
+        let mut summaries = self.backend.list_banks().await?;
+        summaries.sort_by(|a, b| {
+            b.active_count
+                .cmp(&a.active_count)
+                .then_with(|| a.bank.cmp(&b.bank))
+        });
+        let mut banks = Vec::new();
+        for summary in summaries {
+            if summary.active_count == 0 {
+                continue;
             }
-        } else {
-            self.bot_notes.insert(bot_id.clone(), status_note);
-            self.bot_queue.push_back(bot_id);
+            let permitted = match target {
+                ExtractionTarget::Foreground => {
+                    !is_bot_bank(&summary.bank) && access.can_write(&summary.bank)
+                }
+                ExtractionTarget::Bot(_) => {
+                    !is_self_bank(&summary.bank) && access.can_write(&summary.bank)
+                }
+            };
+            if permitted {
+                banks.push(summary.bank);
+                if banks.len() >= GROUNDED_BANK_LIMIT {
+                    break;
+                }
+            }
+        }
+        Ok(banks)
+    }
+
+    fn handle_bot_status_changed(
+        &mut self,
+        bot_id: BotId,
+        status: BotStatus,
+        status_note: Option<String>,
+        now: Instant,
+    ) {
+        match status {
+            BotStatus::Closed | BotStatus::Failed => {
+                self.schedule_bot_urgent(bot_id, status_note);
+            }
+            BotStatus::Idle => {
+                self.schedule_bot_idle_debounced(bot_id, status_note, now);
+            }
+            BotStatus::Running => {
+                self.extend_bot_debounce(&bot_id, now);
+            }
+            BotStatus::Cancelled => {}
         }
     }
 
-    fn debounce_duration(&self) -> Duration {
+    fn schedule_bot_urgent(&mut self, bot_id: BotId, status_note: Option<String>) {
+        let now = Instant::now();
+        self.bot_schedules
+            .entry(bot_id)
+            .and_modify(|sched| {
+                sched.ready_at = now;
+                sched.urgent = true;
+                if status_note.is_some() {
+                    sched.status_note.clone_from(&status_note);
+                }
+            })
+            .or_insert(BotSchedule {
+                ready_at: now,
+                first_seen_at: now,
+                urgent: true,
+                status_note,
+            });
+    }
+
+    fn schedule_bot_idle_debounced(
+        &mut self,
+        bot_id: BotId,
+        status_note: Option<String>,
+        now: Instant,
+    ) {
+        let debounce = self.bot_idle_debounce_duration();
+        let max_wait = self.bot_max_wait_duration();
+        self.bot_schedules
+            .entry(bot_id)
+            .and_modify(|sched| {
+                if !sched.urgent {
+                    let cap = sched.first_seen_at + max_wait;
+                    sched.ready_at = (now + debounce).min(cap);
+                }
+                if status_note.is_some() {
+                    sched.status_note.clone_from(&status_note);
+                }
+            })
+            .or_insert(BotSchedule {
+                ready_at: now + debounce,
+                first_seen_at: now,
+                urgent: false,
+                status_note,
+            });
+    }
+
+    fn extend_bot_debounce(&mut self, bot_id: &BotId, now: Instant) {
+        let debounce = self.bot_idle_debounce_duration();
+        let max_wait = self.bot_max_wait_duration();
+        if let Some(sched) = self.bot_schedules.get_mut(bot_id)
+            && !sched.urgent
+        {
+            let cap = sched.first_seen_at + max_wait;
+            sched.ready_at = (now + debounce).min(cap);
+        }
+    }
+
+    fn pop_ready_bot(&mut self, now: Instant) -> Option<(BotId, BotSchedule)> {
+        let next_id = self
+            .bot_schedules
+            .iter()
+            .filter(|(_, sched)| sched.ready_at <= now)
+            .min_by_key(|(_, sched)| sched.ready_at)
+            .map(|(id, _)| id.clone())?;
+        self.bot_schedules
+            .remove(&next_id)
+            .map(|sched| (next_id, sched))
+    }
+
+    fn pop_any_bot(&mut self) -> Option<(BotId, BotSchedule)> {
+        let next_id = self
+            .bot_schedules
+            .iter()
+            .min_by_key(|(_, sched)| sched.ready_at)
+            .map(|(id, _)| id.clone())?;
+        self.bot_schedules
+            .remove(&next_id)
+            .map(|sched| (next_id, sched))
+    }
+
+    fn fg_debounce_duration(&self) -> Duration {
         self.debounce_override
             .unwrap_or_else(|| Duration::from_secs(self.config.warm_debounce_secs))
     }
 
+    fn bot_idle_debounce_duration(&self) -> Duration {
+        self.debounce_override
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_BOT_IDLE_DEBOUNCE_SECS))
+    }
+
+    fn bot_max_wait_duration(&self) -> Duration {
+        self.debounce_override.map_or_else(
+            || Duration::from_secs(DEFAULT_BOT_MAX_WAIT_SECS),
+            |d| d.saturating_mul(4),
+        )
+    }
+
     fn earliest_wake_deadline(&self) -> Option<Instant> {
+        if self.config.mode != MemoryMode::Auto {
+            return None;
+        }
+        let bot_min = if self.bot_retry_deadline.is_none() {
+            self.bot_schedules.values().map(|s| s.ready_at).min()
+        } else {
+            None
+        };
         [
             self.fg_deadline,
             self.fg_retry_deadline,
             self.bot_retry_deadline,
+            bot_min,
         ]
         .into_iter()
         .flatten()

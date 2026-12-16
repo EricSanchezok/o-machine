@@ -255,13 +255,7 @@ impl BankAclResolver {
                 read_set.insert(BANK_SELF_PREFS.to_owned());
                 write_set.insert(format!("{BANK_WORK_PREFIX}*"));
 
-                let known_banks: Vec<String> = self
-                    .backend
-                    .list_banks()
-                    .await?
-                    .into_iter()
-                    .map(|b| b.bank)
-                    .collect();
+                let known_banks = self.backend.list_bank_names().await?;
                 for matched_bank in auto_match_work_banks(info, &known_banks) {
                     read_set.insert(matched_bank);
                 }

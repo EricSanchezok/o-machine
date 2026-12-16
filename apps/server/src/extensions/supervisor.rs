@@ -44,7 +44,7 @@ const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
-const MAX_STDERR_LINES: usize = 32;
+const MAX_STDERR_LINES: usize = 256;
 const MAX_STDERR_LINE_BYTES: usize = 512;
 
 /// Event-driven lifecycle status published over `watch` on every spawn or state transition.

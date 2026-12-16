@@ -17,11 +17,11 @@ use crate::backend::{ForgetMemoryInput, MemoryBackend};
 use crate::contract::{MemoryError, MemoryOrigin, MemoryRecord, Result};
 use crate::dream::race_cancel;
 use crate::observer::TextGenerator;
-use crate::util::{extract_outermost_json_object, format_utc_date};
+use crate::util::{format_utc_date, parse_llm_json_object};
 
 pub(crate) const META_KEY_LAST_CONFLICT_MS: &str = "dream_last_conflict_ms";
 const MAX_NEW_MEMORIES_PER_CYCLE: usize = 48;
-const MAX_CANDIDATES_PER_MEMORY: usize = 6;
+const MAX_CANDIDATES_PER_MEMORY: usize = 3;
 
 /// Semantic relation determined by reasoning-first bi-temporal conflict comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +67,8 @@ pub fn build_conflict_request(
          Rules:\n\
          1. Always write concise step-by-step `reasoning` BEFORE choosing `relation`.\n\
          2. Set `is_hypothetical_or_question` to `true` if NEWER_MEMORY is a joke, hypothetical (\"what if...\"), question, or temporary counterfactual — in that case NEVER choose `supersede`.\n\
-         3. Choose `supersede` ONLY when NEWER_MEMORY clearly replaces, reverses, or updates a mutually exclusive current state/preference/decision stated in OLDER_MEMORY.\n\
-         4. Choose `confirm` when NEWER_MEMORY agrees with OLDER_MEMORY, or `unrelated` when both can remain true simultaneously.";
+         3. Choose `supersede` ONLY when OLDER_MEMORY and NEWER_MEMORY make directly contradictory claims about the exact same single-valued attribute, standing preference, server/config value, or ongoing state such that both cannot be true simultaneously (e.g. 'uses vim' -> 'switched to neovim', 'lives in A' -> 'moved to B').\n\
+         4. Chronological logs, separate dated events, milestones, session runs, tasks, lessons learned, bug reports, deployments, or distinct facts in the same project are NEVER conflicts — choose `confirm` when NEWER_MEMORY reinforces OLDER_MEMORY, or `unrelated` whenever both can coexist or when unsure.";
 
     let old_date = format_utc_date(older.valid_from_ms.unwrap_or(older.ingested_at_ms));
     let new_date = format_utc_date(newer.valid_from_ms.unwrap_or(newer.ingested_at_ms));
@@ -89,16 +89,10 @@ pub fn build_conflict_request(
     }
 }
 
-/// Parses a reasoning-first conflict verdict JSON response (tolerating markdown fences).
+/// Parses a reasoning-first conflict verdict JSON response (tolerating markdown fences and
+/// duplicate JSON keys).
 pub fn parse_conflict_response(raw_text: &str) -> Result<ConflictVerdict> {
-    let slice = extract_outermost_json_object(raw_text).ok_or_else(|| {
-        MemoryError::InvalidArgument(
-            "conflict resolution response did not contain a JSON object".to_owned(),
-        )
-    })?;
-    let raw: RawConflictVerdict = serde_json::from_str(slice).map_err(|err| {
-        MemoryError::InvalidArgument(format!("parse conflict verdict JSON: {err}"))
-    })?;
+    let raw: RawConflictVerdict = parse_llm_json_object(raw_text, "conflict resolution response")?;
 
     let relation = match raw.relation.trim().to_ascii_lowercase().as_str() {
         "supersede" | "supersedes" | "contradict" => ConflictRelation::Supersede,
@@ -185,7 +179,12 @@ pub async fn run_conflict_resolution(
                 if !verdict.is_hypothetical_or_question
                     && verdict.relation == ConflictRelation::Supersede
                 {
-                    let effective_valid_to = newer.valid_from_ms.unwrap_or(now_ms);
+                    let older_start = older.valid_from_ms.unwrap_or(older.ingested_at_ms);
+                    let effective_valid_to = match newer.valid_from_ms {
+                        Some(ts) if ts >= older_start => ts,
+                        Some(_) => newer.ingested_at_ms.max(older_start),
+                        None => now_ms.max(older_start),
+                    };
                     let outcome = backend
                         .forget(ForgetMemoryInput {
                             memory_id: older.id.clone(),

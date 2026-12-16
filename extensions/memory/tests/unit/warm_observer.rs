@@ -385,10 +385,12 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
         mention_count: 4,
     }];
     let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let existing_banks = vec!["work/o-machine".to_owned(), "peer/alice".to_owned()];
     let req = build_extraction_request(
         &chunks[0],
         &bot_mode,
         &["bot/b_social".to_owned(), "peer/alice".to_owned()],
+        &existing_banks,
         &known_entities,
         &target,
     );
@@ -590,4 +592,66 @@ fn hard_acl_bank_clamping_isolates_foreground_internal_and_extension_bots() -> T
         vec!["bot/b_social".to_owned(), "peer/alice".to_owned()]
     );
     Ok(())
+}
+
+#[test]
+fn structured_json_parser_tolerates_duplicate_json_keys() -> TestResult {
+    // Reproduces DeepSeek structured output emitting duplicate `episode_tags` / `tags` keys.
+    let raw_dup = r#"{
+        "episode_summary": "Deployed O-Machine memory update.",
+        "episode_tags": ["draft"],
+        "episode_tags": ["o-machine", "memory"],
+        "memories": [
+            {
+                "content": "O-Machine runs on Hetzner VPS.",
+                "kind": "world",
+                "bank": "work/o-machine",
+                "tags": ["old"],
+                "tags": ["infra", "hetzner"],
+                "entities": ["O-Machine"],
+                "confidence": 0.9
+            }
+        ]
+    }"#;
+    let parsed = parse_extraction_response(raw_dup, MON_2026_12_07_14_20_MS)?;
+    assert_eq!(parsed.episode_tags, vec!["o-machine", "memory"]);
+    assert_eq!(parsed.memories.len(), 1);
+    assert_eq!(parsed.memories[0].tags, vec!["infra", "hetzner"]);
+    Ok(())
+}
+
+#[test]
+fn build_extraction_request_grounds_existing_writable_banks() {
+    let events = vec![user_event(
+        1,
+        MON_2026_12_07_14_20_MS,
+        None,
+        "We finalized the deployment architecture for O-Machine.",
+    )];
+    let chunks =
+        chunk_events_for_extraction(&[], &events, &TapeRenderMode::Foreground, None, 4_000);
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+
+    let grounded = build_extraction_request(
+        &chunks[0],
+        &TapeRenderMode::Foreground,
+        &["*".to_owned()],
+        &["self/private".to_owned(), "work/o-machine".to_owned()],
+        &[],
+        &target,
+    );
+    let grounded_text = grounded.parts[0].as_text().unwrap_or_default();
+    assert!(grounded_text.contains("[EXISTING WRITABLE BANKS - REUSE BEFORE CREATING NEW]"));
+    assert!(grounded_text.contains("- self/private\n- work/o-machine"));
+
+    let empty = build_extraction_request(
+        &chunks[0],
+        &TapeRenderMode::Foreground,
+        &["*".to_owned()],
+        &[],
+        &[],
+        &target,
+    );
+    let empty_text = empty.parts[0].as_text().unwrap_or_default();
+    assert!(!empty_text.contains("[EXISTING WRITABLE BANKS - REUSE BEFORE CREATING NEW]"));
 }

@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
 use proto::{BotId, SourceId};
 use rand::RngExt as _;
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 use tokio_rusqlite::Connection as AsyncWriterConnection;
 
 use crate::backend::cache::VectorCache;
@@ -37,6 +37,7 @@ use crate::backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
     ObservationCluster, StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
+    is_hub_entity,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
@@ -54,7 +55,7 @@ const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 const WRITER_CACHE_KB: i64 = -16_000;
 const READER_CACHE_KB: i64 = -8_000;
 const TEMPORAL_PROXIMITY_MS: i64 = 10 * 60 * 1_000;
-const MAX_ENTITY_COOCCURRENCE_EDGES: usize = 5;
+const MAX_ENTITY_COOCCURRENCE_EDGES: usize = 3;
 const MAX_SEMANTIC_EDGES_PER_WRITE: usize = 3;
 const META_KEY_EMBEDDING_MODEL: &str = "embedding_model";
 const META_KEY_EMBEDDING_DIM: &str = "embedding_dim";
@@ -69,6 +70,7 @@ pub struct SqliteBackend {
     schema_version: u32,
     vector_cache: Arc<RwLock<VectorCache>>,
     graph_cache: Arc<RwLock<GraphCache>>,
+    known_banks: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for SqliteBackend {
@@ -96,14 +98,16 @@ impl SqliteBackend {
             MemoryError::Storage(format!("open sqlite writer '{}': {err}", db_path.display()))
         })?;
 
-        let (schema_version, vector_cache, graph_cache) = writer
-            .call(move |conn| -> Result<(u32, VectorCache, GraphCache)> {
-                configure_writer_connection(conn)?;
-                let version = apply_migrations(conn)?;
-                seed_default_mental_models(conn)?;
-                let (vcache, gcache) = hydrate_caches(conn)?;
-                Ok((version, vcache, gcache))
-            })
+        let (schema_version, vector_cache, graph_cache, known_banks) = writer
+            .call(
+                move |conn| -> Result<(u32, VectorCache, GraphCache, BTreeSet<String>)> {
+                    configure_writer_connection(conn)?;
+                    let version = apply_migrations(conn)?;
+                    seed_default_mental_models(conn)?;
+                    let (vcache, gcache, banks) = hydrate_caches(conn)?;
+                    Ok((version, vcache, gcache, banks))
+                },
+            )
             .await
             .map_err(map_writer_err)?;
 
@@ -131,6 +135,7 @@ impl SqliteBackend {
             schema_version,
             vector_cache: Arc::new(RwLock::new(vector_cache)),
             graph_cache: Arc::new(RwLock::new(graph_cache)),
+            known_banks: Arc::new(RwLock::new(known_banks)),
         })
     }
 
@@ -161,27 +166,43 @@ impl SqliteBackend {
 #[async_trait]
 impl MemoryBackend for SqliteBackend {
     async fn health_check(&self) -> Result<BackendHealth> {
+        // Use a fresh transient read-only connection rather than a long-lived pooled reader:
+        // SQLite 3.54.1's `fts5IntegrityMethod` invoked by `PRAGMA quick_check` omits
+        // `sqlite3Fts5IndexReset`, so pooled readers carrying a cached `pStruct` from prior
+        // `MATCH` queries falsely report FTS5 blob corruption after writer segment automerges.
+        let db_path = self.db_path.clone();
         let schema_version = self.schema_version;
-        let active_memories = self
-            .read_with(|conn| {
-                let quick: String = conn
-                    .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-                    .map_err(|err| MemoryError::Storage(format!("PRAGMA quick_check: {err}")))?;
-                if quick != "ok" {
-                    return Err(MemoryError::Storage(format!(
-                        "PRAGMA quick_check returned '{quick}'"
-                    )));
-                }
-                let active: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM memories WHERE valid_to_ms IS NULL",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|err| MemoryError::Storage(format!("count active memories: {err}")))?;
-                Ok(u64::try_from(active).unwrap_or(0))
-            })
-            .await?;
+        let active_memories = tokio::task::spawn_blocking(move || -> Result<u64> {
+            let mut conn = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|err| {
+                MemoryError::Storage(format!(
+                    "open sqlite health_check '{}': {err}",
+                    db_path.display()
+                ))
+            })?;
+            configure_reader_connection(&mut conn)?;
+            let quick: String = conn
+                .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+                .map_err(|err| MemoryError::Storage(format!("PRAGMA quick_check: {err}")))?;
+            if quick != "ok" {
+                return Err(MemoryError::Storage(format!(
+                    "PRAGMA quick_check returned '{quick}'"
+                )));
+            }
+            let active: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memories WHERE valid_to_ms IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|err| MemoryError::Storage(format!("count active memories: {err}")))?;
+            Ok(u64::try_from(active).unwrap_or(0))
+        })
+        .await
+        .map_err(|err| MemoryError::Storage(format!("sqlite health_check task failed: {err}")))??;
 
         Ok(BackendHealth {
             backend: "sqlite".to_owned(),
@@ -297,6 +318,7 @@ impl MemoryBackend for SqliteBackend {
         let suppress_semantic_dup = looks_like_state_change(&input.content);
         let vcache = Arc::clone(&self.vector_cache);
         let gcache = Arc::clone(&self.graph_cache);
+        let known_banks = Arc::clone(&self.known_banks);
 
         // Execute pre-query, SQLite IMMEDIATE commit, and RAM cache sync strictly serialized on
         // the dedicated writer thread so concurrent writers can never reorder cache state.
@@ -335,7 +357,13 @@ impl MemoryBackend for SqliteBackend {
                     &vec_near_dups,
                     &semantic_neighbors,
                 )?;
-                apply_remember_caches(&vcache, &gcache, &tx_res, normalized_embedding);
+                apply_remember_caches(
+                    &vcache,
+                    &gcache,
+                    &known_banks,
+                    &tx_res,
+                    normalized_embedding,
+                );
                 Ok(tx_res.outcome)
             })
             .await
@@ -442,6 +470,16 @@ impl MemoryBackend for SqliteBackend {
 
     async fn list_banks(&self) -> Result<Vec<BankSummary>> {
         self.read_with(list_banks_sync).await
+    }
+
+    async fn list_bank_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .known_banks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect())
     }
 
     async fn bm25_search(
@@ -821,7 +859,6 @@ impl MemoryBackend for SqliteBackend {
     async fn find_relevant_entities(
         &self,
         transcript: &str,
-        transcript_vec: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<EntitySummary>> {
         if limit == 0 {
@@ -832,11 +869,8 @@ impl MemoryBackend for SqliteBackend {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .find_matched_entities(transcript);
-        let query_vec = transcript_vec.map(ToOwned::to_owned);
-        self.read_with(move |conn| {
-            find_relevant_entities_sync(conn, &matched_ids, query_vec.as_deref(), limit)
-        })
-        .await
+        self.read_with(move |conn| find_relevant_entities_sync(conn, &matched_ids, limit))
+            .await
     }
 
     async fn add_memory_edge(
@@ -1254,6 +1288,7 @@ fn stage_backfill_items(
 fn apply_remember_caches(
     vector_cache: &RwLock<VectorCache>,
     graph_cache: &RwLock<GraphCache>,
+    known_banks: &RwLock<BTreeSet<String>>,
     tx_res: &WriteTxCommit,
     normalized_embedding: Option<Vec<f32>>,
 ) {
@@ -1270,6 +1305,10 @@ fn apply_remember_caches(
             );
     }
     if tx_res.outcome.created {
+        known_banks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tx_res.outcome.memory.bank.clone());
         let mut gcache = graph_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1665,7 +1704,18 @@ fn weave_entity_edges_tx(
     let mut linked_entities = Vec::new();
     let mut woven_edges = Vec::new();
 
-    for raw_entity in deduplicate_strings(&input.entities) {
+    let clean_entities = deduplicate_strings(&input.entities);
+    if clean_entities.is_empty() {
+        return Ok((linked_entities, woven_edges));
+    }
+
+    let total_active = usize::try_from(query_count(
+        tx,
+        "SELECT COUNT(*) FROM memories WHERE valid_to_ms IS NULL",
+    )?)
+    .unwrap_or(usize::MAX);
+
+    for raw_entity in clean_entities {
         let alias_norm = normalize_alias(&raw_entity);
         if alias_norm.is_empty() {
             continue;
@@ -1679,45 +1729,63 @@ fn weave_entity_edges_tx(
         )
         .map_err(|err| MemoryError::Storage(format!("link memory_entities: {err}")))?;
 
-        let mut peer_stmt = tx
-            .prepare(
-                "SELECT m.id FROM memory_entities me
+        let entity_active_raw: i64 = tx
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM memory_entities me
                  JOIN memories m ON m.id = me.memory_id
-                 WHERE me.entity_id = ?1 AND m.id != ?2 AND m.valid_to_ms IS NULL
-                 ORDER BY m.ingested_at_ms DESC
-                 LIMIT ?3",
-            )
-            .map_err(|err| MemoryError::Storage(format!("prepare entity peers: {err}")))?;
-        let peers: Vec<String> = peer_stmt
-            .query_map(
-                params![
-                    entity_id,
-                    mem_id,
-                    i64::try_from(MAX_ENTITY_COOCCURRENCE_EDGES).unwrap_or(5)
-                ],
+                 WHERE me.entity_id = ?1 AND m.valid_to_ms IS NULL",
+                params![entity_id],
                 |r| r.get(0),
             )
-            .map_err(|err| MemoryError::Storage(format!("query entity peers: {err}")))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| MemoryError::Storage(format!("collect entity peers: {err}")))?;
-        drop(peer_stmt);
+            .map_err(|err| MemoryError::Storage(format!("count entity active links: {err}")))?;
+        let entity_active = usize::try_from(entity_active_raw).unwrap_or(0);
 
-        for peer_id in peers {
-            if insert_edge_tx(
-                tx,
-                mem_id,
-                &peer_id,
-                EdgeKind::Entity,
-                0.85,
-                input.ingested_at_ms,
-            )? {
-                woven_edges.push(MemoryEdgeRecord {
-                    src_id: mem_id.to_owned(),
-                    dst_id: peer_id,
-                    edge_kind: EdgeKind::Entity,
-                    weight: 0.85,
-                    created_at_ms: input.ingested_at_ms,
-                });
+        if !is_hub_entity(entity_active, total_active) {
+            let mut peer_stmt = tx
+                .prepare(
+                    "SELECT m.id FROM memory_entities me
+                     JOIN memories m ON m.id = me.memory_id
+                     WHERE me.entity_id = ?1
+                       AND m.id != ?2
+                       AND m.bank = ?3
+                       AND m.valid_to_ms IS NULL
+                     ORDER BY m.ingested_at_ms DESC
+                     LIMIT ?4",
+                )
+                .map_err(|err| MemoryError::Storage(format!("prepare entity peers: {err}")))?;
+            let peers: Vec<String> = peer_stmt
+                .query_map(
+                    params![
+                        entity_id,
+                        mem_id,
+                        input.bank,
+                        i64::try_from(MAX_ENTITY_COOCCURRENCE_EDGES).unwrap_or(3)
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(|err| MemoryError::Storage(format!("query entity peers: {err}")))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| MemoryError::Storage(format!("collect entity peers: {err}")))?;
+            drop(peer_stmt);
+
+            for peer_id in peers {
+                if insert_edge_tx(
+                    tx,
+                    mem_id,
+                    &peer_id,
+                    EdgeKind::Entity,
+                    0.85,
+                    input.ingested_at_ms,
+                )? {
+                    woven_edges.push(MemoryEdgeRecord {
+                        src_id: mem_id.to_owned(),
+                        dst_id: peer_id,
+                        edge_kind: EdgeKind::Entity,
+                        weight: 0.85,
+                        created_at_ms: input.ingested_at_ms,
+                    });
+                }
             }
         }
         linked_entities.push((entity_id, entity_aliases));
@@ -1928,13 +1996,26 @@ fn configure_reader_connection(conn: &mut Connection) -> Result<()> {
     .map_err(|err| MemoryError::Storage(format!("configure reader pragmas: {err}")))
 }
 
-fn hydrate_caches(conn: &Connection) -> Result<(VectorCache, GraphCache)> {
+fn hydrate_caches(conn: &Connection) -> Result<(VectorCache, GraphCache, BTreeSet<String>)> {
     let mut vcache = VectorCache::new();
     let mut gcache = GraphCache::new();
     hydrate_active_memories(conn, &mut vcache, &mut gcache)?;
     hydrate_entity_links(conn, &mut gcache)?;
     hydrate_active_edges(conn, &mut gcache)?;
-    Ok((vcache, gcache))
+    let known_banks = hydrate_known_banks(conn)?;
+    Ok((vcache, gcache, known_banks))
+}
+
+fn hydrate_known_banks(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT bank FROM memories")
+        .map_err(|err| MemoryError::Storage(format!("hydrate known banks prepare: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|err| MemoryError::Storage(format!("hydrate known banks query: {err}")))?
+        .collect::<std::result::Result<BTreeSet<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("hydrate known banks collect: {err}")))?;
+    Ok(rows)
 }
 
 fn hydrate_active_memories(
@@ -2690,12 +2771,11 @@ fn decode_stream_cursor_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamC
 fn find_relevant_entities_sync(
     conn: &mut Connection,
     matched_ids: &BTreeSet<String>,
-    transcript_vec: Option<&[f32]>,
     limit: usize,
 ) -> Result<Vec<EntitySummary>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, canonical_name, kind, name_embedding, mention_count
+            "SELECT id, canonical_name, kind, mention_count
              FROM entities
              ORDER BY mention_count DESC, last_seen_ms DESC",
         )
@@ -2706,8 +2786,7 @@ fn find_relevant_entities_sync(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(3)?,
             ))
         })
         .map_err(|err| MemoryError::Storage(format!("query find_relevant_entities: {err}")))?
@@ -2715,26 +2794,17 @@ fn find_relevant_entities_sync(
         .map_err(|err| MemoryError::Storage(format!("collect find_relevant_entities: {err}")))?;
     drop(stmt);
 
-    let mut ranked: Vec<(u8, f32, u64, String, String, String)> = Vec::with_capacity(rows.len());
-    for (id, canonical_name, kind, emb_blob, mention_count_raw) in rows {
+    let mut ranked: Vec<(bool, u64, String, String, String)> = Vec::with_capacity(rows.len());
+    for (id, canonical_name, kind, mention_count_raw) in rows {
         let mention_count = u64::try_from(mention_count_raw).unwrap_or(0);
         let alias_hit = matched_ids.contains(&id);
-        let vec_sim = transcript_vec
-            .zip(emb_blob.as_deref().and_then(decode_f32_le))
-            .map_or(0.0_f32, |(q, e)| dot_product(q, &e));
-        let tier = if alias_hit {
-            2
-        } else {
-            u8::from(vec_sim >= 0.80)
-        };
-        ranked.push((tier, vec_sim, mention_count, id, canonical_name, kind));
+        ranked.push((alias_hit, mention_count, id, canonical_name, kind));
     }
 
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.cmp(&b.3))
     });
     ranked.truncate(limit);
 
@@ -2742,7 +2812,7 @@ fn find_relevant_entities_sync(
         .prepare("SELECT raw_alias FROM entity_aliases WHERE entity_id = ?1 ORDER BY raw_alias ASC")
         .map_err(|err| MemoryError::Storage(format!("prepare relevant entity aliases: {err}")))?;
     let mut out = Vec::with_capacity(ranked.len());
-    for (_, _, mention_count, id, canonical_name, kind) in ranked {
+    for (_, mention_count, id, canonical_name, kind) in ranked {
         let aliases = alias_stmt
             .query_map(params![id], |r| r.get::<_, String>(0))
             .map_err(|err| MemoryError::Storage(format!("query relevant entity aliases: {err}")))?
@@ -2772,7 +2842,7 @@ fn db_file_size_bytes(db_path: &Path) -> u64 {
     total
 }
 
-fn looks_like_state_change(content: &str) -> bool {
+pub(super) fn looks_like_state_change(content: &str) -> bool {
     const MARKERS: &[&str] = &[
         "switched",
         "no longer",

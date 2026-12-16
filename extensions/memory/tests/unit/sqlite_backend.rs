@@ -448,7 +448,7 @@ async fn sqlite_backend_warm_seams_episode_conflict_cursors_entities_and_causal_
     assert_eq!(detail2.evidence.len(), 1);
 
     let relevant = backend
-        .find_relevant_entities("Discussing SQLite performance", None, 1)
+        .find_relevant_entities("Discussing SQLite performance", 1)
         .await?;
     assert_eq!(relevant.len(), 1);
     assert_eq!(relevant[0].canonical_name, "SQLite");
@@ -1167,5 +1167,275 @@ async fn verify_episode_list_queries(backend: &SqliteBackend, t0: i64) -> TestRe
         .await?;
     assert_eq!(archived.total, 1);
     assert_eq!(archived.episodes[0].id, "ep_fg_2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_check_succeeds_after_fts5_automerge_on_warmed_reader_pool() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("fts5_health.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+    let opts = CandidateQueryOpts {
+        allowed_bank_patterns: vec!["*".to_owned()],
+        requested_bank_pattern: None,
+        kind: None,
+        tags: Vec::new(),
+        since_ms: None,
+        until_ms: None,
+        include_historical: false,
+        limit: 5,
+    };
+
+    // 1. Seed initial memories and warm pooled read-only connections via repeated FTS5 queries.
+    for i in 0..20_i64 {
+        backend
+            .remember(make_write(
+                "work/fts",
+                &format!("Initial FTS5 warmup record #{i} discussing distributed WAL storage"),
+                t0 + i * 100,
+            ))
+            .await?;
+    }
+    let fts_q = build_fts_match_query("distributed storage").ok_or("fts query")?;
+    for _ in 0..8 {
+        assert!(!backend.bm25_search(&fts_q, &opts).await?.is_empty());
+    }
+
+    // 2. Insert 320+ additional rows to force multiple FTS5 automerges on the writer connection.
+    for i in 20..340_i64 {
+        backend
+            .remember(make_write(
+                "work/fts",
+                &format!(
+                    "Automerge stress memory #{i} covering telemetry hook latency and compaction #{i}"
+                ),
+                t0 + i * 100,
+            ))
+            .await?;
+    }
+
+    // 3. Repeated `health_check()` calls must NEVER hit stale pooled FTS5 `pStruct` false corruption.
+    for _ in 0..10 {
+        let health = backend.health_check().await?;
+        assert_eq!(health.backend, "sqlite");
+        assert_eq!(health.active_memories, 340);
+    }
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_entity_pruning_skips_ubiquitous_edges_graph_flood_and_cross_bank_cooccurrence()
+-> TestResult {
+    use om_ext_memory::backend::graph::MAX_GRAPH_ACTIVATION;
+
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("hub_prune.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+    let step_ms = 24 * 3_600 * 1_000_i64; // > 6h apart so ZERO Temporal edges are woven.
+
+    // 1. Seed 24 active memories linked to ubiquitous hub entity "Eric" (> 25% of >= 20 active).
+    for i in 0..24_i64 {
+        let mut w = make_write(
+            "self/private",
+            &format!("Eric daily journal entry #{i} on distinct topic {i}"),
+            t0 + i * step_ms,
+        );
+        w.entities = vec!["Eric".to_owned()];
+        backend.remember(w).await?;
+    }
+
+    // 2. Insert two memories sharing both hub "Eric" AND rare entity "Kestrel".
+    let mut k1 = make_write(
+        "self/private",
+        "Eric prototyped Kestrel router benchmark",
+        t0 + 30 * step_ms,
+    );
+    k1.entities = vec!["Eric".to_owned(), "Kestrel".to_owned()];
+    let m_k1 = backend.remember(k1).await?.memory;
+
+    let mut k2 = make_write(
+        "self/private",
+        "Eric tuned Kestrel zero-copy buffer pool",
+        t0 + 31 * step_ms,
+    );
+    k2.entities = vec!["Eric".to_owned(), "Kestrel".to_owned()];
+    let m_k2 = backend.remember(k2).await?.memory;
+
+    // `m_k2` should weave an Entity edge ONLY to `m_k1` (via "Kestrel"), NOT to hub "Eric" peers!
+    let detail_k2 = backend
+        .get_memory(&m_k2.id)
+        .await?
+        .ok_or("missing m_k2 detail")?;
+    let entity_neighbors: Vec<&str> = detail_k2
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Entity)
+        .map(|e| {
+            if e.src_id == m_k2.id {
+                e.dst_id.as_str()
+            } else {
+                e.src_id.as_str()
+            }
+        })
+        .collect();
+    assert_eq!(entity_neighbors, vec![m_k1.id.as_str()]);
+
+    // 3. Direct entity seeding skips hub "Eric" (zero flood), while rare "Kestrel" spreads cleanly.
+    let opts = CandidateQueryOpts {
+        allowed_bank_patterns: vec!["*".to_owned()],
+        requested_bank_pattern: None,
+        kind: None,
+        tags: Vec::new(),
+        since_ms: None,
+        until_ms: None,
+        include_historical: false,
+        limit: 50,
+    };
+    assert!(backend.graph_search("Eric", &[], &opts).await?.is_empty());
+    let kestrel_hits = backend.graph_search("Kestrel", &[], &opts).await?;
+    assert_eq!(kestrel_hits.len(), 2);
+    assert!(
+        kestrel_hits
+            .iter()
+            .all(|h| h.activation <= MAX_GRAPH_ACTIVATION)
+    );
+
+    // 4. Cross-bank entity co-occurrence must NEVER weave Entity edges across distinct banks.
+    let mut b_alpha = make_write(
+        "work/alpha",
+        "Photon engine alpha module",
+        t0 + 40 * step_ms,
+    );
+    b_alpha.entities = vec!["Photon".to_owned()];
+    backend.remember(b_alpha).await?;
+
+    let mut b_beta = make_write("work/beta", "Photon engine beta module", t0 + 41 * step_ms);
+    b_beta.entities = vec!["Photon".to_owned()];
+    let m_beta = backend.remember(b_beta).await?.memory;
+    let detail_beta = backend
+        .get_memory(&m_beta.id)
+        .await?
+        .ok_or("missing m_beta")?;
+    assert!(
+        detail_beta
+            .edges
+            .iter()
+            .all(|e| e.edge_kind != EdgeKind::Entity)
+    );
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_candidates_reject_unrelated_memories_sharing_hub_entities() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("conflict_hub.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+
+    // 25 embedded memories sharing hub entity "Eric", with E5-like baseline cosine (~0.7225 < 0.84)
+    // relative to the target vector [0.85, 0.5268, 0.0, 0.0].
+    for i in 0..25_i64 {
+        let mut w = make_write(
+            "self/private",
+            &format!("Eric unrelated life log #{i} about travel itinerary #{i}"),
+            t0 + i * 1_000,
+        );
+        w.entities = vec!["Eric".to_owned()];
+        w.embedding = Some(vec![0.85, 0.0, 0.5268, 0.0]);
+        backend.remember(w).await?;
+    }
+
+    // One genuinely related memory with cosine 0.90 (>= 0.84, < 0.94 near-dup).
+    let mut related = make_write(
+        "self/private",
+        "Eric prefers dark roast pour-over coffee in the morning",
+        t0 + 50_000,
+    );
+    related.entities = vec!["Eric".to_owned()];
+    related.embedding = Some(vec![0.90, 0.4359, 0.0, 0.0]);
+    let m_related = backend.remember(related).await?.memory;
+
+    // Target memory with state-change update (`cos` with `m_related` = 0.85*0.90 + 0.5268*0.4359 ≈ 0.995,
+    // `cos` with unrelated 25 memories = 0.7225).
+    let mut target = make_write(
+        "self/private",
+        "Switched from dark roast pour-over coffee to matcha green tea",
+        t0 + 60_000,
+    );
+    target.entities = vec!["Eric".to_owned()];
+    target.embedding = Some(vec![0.85, 0.5268, 0.0, 0.0]);
+    let m_target = backend.remember(target).await?.memory;
+
+    let cands = backend.find_conflict_candidates(&m_target, 5).await?;
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].id, m_related.id);
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_bank_names_stays_synchronized_across_writes_and_reopen() -> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("bank_names.db");
+    let backend = SqliteBackend::open(&db_path).await?;
+    assert_eq!(backend.list_bank_names().await?, Vec::<String>::new());
+
+    let t0 = 1_733_529_600_000_i64;
+    for (idx, bank) in [
+        "work/o-machine",
+        "self/prefs",
+        "work/o-machine",
+        "peer/alice",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        backend
+            .remember(make_write(
+                bank,
+                &format!("Bank sync test record #{idx}"),
+                t0 + i64::try_from(idx).unwrap_or(0) * 1_000,
+            ))
+            .await?;
+    }
+    let expected = vec![
+        "peer/alice".to_owned(),
+        "self/prefs".to_owned(),
+        "work/o-machine".to_owned(),
+    ];
+    assert_eq!(backend.list_bank_names().await?, expected);
+
+    backend.close().await?;
+    let reopened = SqliteBackend::open(&db_path).await?;
+    assert_eq!(reopened.list_bank_names().await?, expected);
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_check_opens_read_only_and_never_recreates_unlinked_db_file() -> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("unlinked_health.db");
+    let backend = SqliteBackend::open(&db_path).await?;
+    assert_eq!(backend.health_check().await?.active_memories, 0);
+
+    std::fs::remove_file(&db_path)?;
+    assert!(!db_path.exists());
+    let err = backend
+        .health_check()
+        .await
+        .err()
+        .ok_or("expected health_check to fail when DB file is removed")?;
+    assert!(err.to_string().contains("open sqlite health_check"));
+    assert!(
+        !db_path.exists(),
+        "read-only health_check must never silently recreate a missing DB file"
+    );
+
+    backend.close().await?;
     Ok(())
 }
